@@ -130,6 +130,29 @@ impl KirBuilder {
         }
     }
 
+    pub fn reserve_lambda(
+        &mut self,
+        name: impl Into<String>,
+        sig: KirTypeId,
+        calling_conv: CallingConv,
+    ) -> KirLambdaId {
+        let placeholder = self.omega.regions.alloc(KirRegion {
+            params: Vec::new(),
+            nodes: Vec::new(),
+            results: Vec::new(),
+        });
+        self.omega.lambdas.alloc(KirLambda {
+            name: name.into(),
+            sig,
+            calling_conv,
+            root_region: placeholder,
+        })
+    }
+
+    pub fn set_lambda_root(&mut self, lambda: KirLambdaId, root_region: KirRegionId) {
+        self.omega.lambdas[lambda].root_region = root_region;
+    }
+
     pub fn finish_lambda(&mut self, draft: LambdaDraft, root_region: KirRegionId) -> KirLambdaId {
         self.omega.lambdas.alloc(KirLambda {
             name: draft.name,
