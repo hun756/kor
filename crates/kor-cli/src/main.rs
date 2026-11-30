@@ -3,11 +3,13 @@
 use std::process::ExitCode;
 
 use kor_base::FileId;
+use kor_cli::lower_to_kir;
+use kor_codegen_cranelift::compile_jit;
+use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
-use kor_kir::{KbcError, decode_kbc, verify_module};
-use kor_parser::parse;
+use kor_kir::{KbcError, decode_kbc, emit_kbc, emit_text, verify_module};
 
-const USAGE: &str = "usage: kor <check|build|dev|test|verify|fuzz|bench|doc|fmt|fix|ir|lsp> ...";
+const USAGE: &str = "usage: kor <check|ir|run> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -18,55 +20,141 @@ fn main() -> ExitCode {
 
     if matches!(command, "--help" | "-h" | "help") {
         println!("{USAGE}");
-        println!("  check [--json|--message-format=json] <file.kr>  lex and parse one source file");
-        println!("  ir verify <file.kbc>  decode and verify a KBC2 module");
+        println!("  check <file.kr> [--json]");
+        println!("  ir emit <file.kr> [--out <file.kbc>]");
+        println!("  ir verify <file.kbc>");
+        println!("  run <file.kr>");
         return ExitCode::SUCCESS;
     }
 
-    if command == "ir" {
-        return run_ir(&arguments[1..]);
+    match command {
+        "check" => run_check(&arguments[1..]),
+        "ir" => run_ir(&arguments[1..]),
+        "run" => run_source(&arguments[1..]),
+        _ => {
+            eprintln!("kor: `{command}` is not available");
+            ExitCode::from(2)
+        }
     }
+}
 
-    if command != "check" {
-        eprintln!("kor: `{command}` is reserved for a later KOR milestone");
-        return ExitCode::from(2);
-    }
-
+fn run_check(arguments: &[String]) -> ExitCode {
     let json = arguments
         .iter()
         .any(|argument| argument == "--json" || argument == "--message-format=json");
-    let Some(path) = arguments
-        .iter()
-        .skip(1)
-        .find(|argument| !argument.starts_with("--"))
-        .cloned()
-    else {
-        eprintln!("usage: kor check [--json|--message-format=json] <file.kr>");
+    let Some(path) = source_path(arguments) else {
+        eprintln!("usage: kor check [--json] <file.kr>");
         return ExitCode::from(2);
     };
+    match frontend(&path, json) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
 
+fn run_source(arguments: &[String]) -> ExitCode {
+    let Some(path) = source_path(arguments) else {
+        eprintln!("usage: kor run <file.kr>");
+        return ExitCode::from(2);
+    };
+    let mut frontend = match frontend(&path, false) {
+        Ok(frontend) => frontend,
+        Err(code) => return code,
+    };
+    let omega = match frontend.lower() {
+        Ok(omega) => omega,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(errors) = verify_module(&omega, u64::MAX) {
+        return render_kir_errors(&errors, &frontend.view);
+    }
+    let jit = match compile_jit(&omega) {
+        Ok(jit) => jit,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = match jit.call_i32_0("main") {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("result = {result}");
+    ExitCode::SUCCESS
+}
+
+struct Frontend {
+    db: QueryDb,
+    file: FileId,
+    typed: kor_sema::TypedModule,
+    view: SourceFileView,
+}
+
+impl Frontend {
+    fn lower(&mut self) -> Result<kor_kir::Omega, kor_cli::LowerError> {
+        let hir = self
+            .db
+            .hir(self.file)
+            .cloned()
+            .ok_or_else(|| kor_cli::LowerError {
+                message: "failed to produce HIR".into(),
+            })?;
+        lower_to_kir(&self.typed, &hir, self.db.interner())
+    }
+}
+
+fn frontend(path: &str, json: bool) -> Result<Frontend, ExitCode> {
     if !path.ends_with(".kr") {
         eprintln!("kor: source files must use the .kr extension: {path}");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
+    let source = match read_source(path) {
+        Ok(source) => source,
+        Err(()) => return Err(ExitCode::from(2)),
+    };
+    let mut db = QueryDb::new();
+    db.set_file_text(FileId(0), path.to_string(), source);
+    let text_for_view = db.file_text(FileId(0)).unwrap_or("").to_string();
+    let (typed, diagnostics) = db.check_file(FileId(0));
+    if diagnostics.has_errors() {
+        let view = SourceFileView::new(FileId(0), path, text_for_view);
+        let code = render_diagnostics(diagnostics, &view, json);
+        return Err(code);
+    }
+    let typed = typed.clone();
+    let view = SourceFileView::new(FileId(0), path, text_for_view);
+    Ok(Frontend {
+        db,
+        file: FileId(0),
+        typed,
+        view,
+    })
+}
 
-    let bytes = match std::fs::read(&path) {
+fn read_source(path: &str) -> Result<String, ()> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
             eprintln!("kor: cannot read {path}: {error}");
-            return ExitCode::from(2);
+            return Err(());
         }
     };
-
-    let source = match String::from_utf8(bytes) {
-        Ok(source) => source,
+    match String::from_utf8(bytes) {
+        Ok(source) => Ok(source),
         Err(error) => {
-            let utf8_error = error.utf8_error();
-            let start = u32::try_from(utf8_error.valid_up_to()).unwrap_or(u32::MAX);
-            let end = u32::try_from(utf8_error.valid_up_to() + utf8_error.error_len().unwrap_or(1))
-                .unwrap_or(u32::MAX);
-            let lossy = String::from_utf8_lossy(error.as_bytes());
-            let file = SourceFileView::new(FileId(0), &path, lossy.as_ref());
+            let start = u32::try_from(error.utf8_error().valid_up_to()).unwrap_or(u32::MAX);
+            let end = u32::try_from(
+                error.utf8_error().valid_up_to() + error.utf8_error().error_len().unwrap_or(1),
+            )
+            .unwrap_or(u32::MAX);
+            let lossy = String::from_utf8_lossy(error.as_bytes()).into_owned();
+            let view = SourceFileView::new(FileId(0), path, lossy);
             let mut diagnostics = DiagnosticBag::default();
             diagnostics.error(
                 DiagCode::InvalidUtf8Source,
@@ -75,29 +163,85 @@ fn main() -> ExitCode {
                 end,
                 "source is not valid UTF-8",
             );
-            diagnostics.sort_deterministic();
-            return render_diagnostics(&diagnostics, &file, json);
+            let _ = render_diagnostics(&diagnostics, &view, false);
+            Err(())
         }
-    };
+    }
+}
 
-    let file = SourceFileView::new(FileId(0), &path, source.clone());
-    let mut diagnostics = DiagnosticBag::default();
-    let _root = parse(&source, FileId(0), &mut diagnostics);
-    diagnostics.sort_deterministic();
-    render_diagnostics(&diagnostics, &file, json)
+fn source_path(arguments: &[String]) -> Option<String> {
+    let mut skip_next = false;
+    for argument in arguments {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if argument == "--out" {
+            skip_next = true;
+            continue;
+        }
+        if argument.starts_with("--") {
+            continue;
+        }
+        return Some(argument.clone());
+    }
+    None
 }
 
 fn run_ir(arguments: &[String]) -> ExitCode {
-    if arguments.first().map(String::as_str) != Some("verify") {
-        eprintln!("usage: kor ir verify <file.kbc>");
-        return ExitCode::from(2);
+    match arguments.first().map(String::as_str) {
+        Some("verify") => run_ir_verify(&arguments[1..]),
+        Some("emit") => run_ir_emit(&arguments[1..]),
+        _ => {
+            eprintln!("usage: kor ir <emit|verify> ...");
+            ExitCode::from(2)
+        }
     }
-    let Some(path) = arguments
+}
+
+fn run_ir_emit(arguments: &[String]) -> ExitCode {
+    let Some(path) = source_path(arguments) else {
+        eprintln!("usage: kor ir emit <file.kr> [--out <file.kbc>]");
+        return ExitCode::from(2);
+    };
+    let output = arguments
         .iter()
-        .skip(1)
-        .find(|argument| !argument.starts_with("--"))
-        .cloned()
-    else {
+        .position(|argument| argument == "--out")
+        .and_then(|index| arguments.get(index + 1))
+        .cloned();
+    let mut frontend = match frontend(&path, false) {
+        Ok(frontend) => frontend,
+        Err(code) => return code,
+    };
+    let omega = match frontend.lower() {
+        Ok(omega) => omega,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(errors) = verify_module(&omega, u64::MAX) {
+        return render_kir_errors(&errors, &frontend.view);
+    }
+    print!("{}", emit_text(&omega));
+    if let Some(output) = output {
+        let bytes = match emit_kbc(&omega, u64::MAX) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("kor: {error:?}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(error) = std::fs::write(&output, bytes) {
+            eprintln!("kor: cannot write {output}: {error}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_ir_verify(arguments: &[String]) -> ExitCode {
+    let Some(path) = source_path(arguments) else {
         eprintln!("usage: kor ir verify <file.kbc>");
         return ExitCode::from(2);
     };
@@ -123,12 +267,7 @@ fn run_ir(arguments: &[String]) -> ExitCode {
         Ok(summary) => summary,
         Err(errors) => {
             let file = SourceFileView::new(FileId(0), &path, "");
-            let renderer = DiagRenderer::new(std::slice::from_ref(&file));
-            for error in errors {
-                let diagnostic = Diagnostic::error(error.code, error.message);
-                eprint!("{}", renderer.render_terminal(&diagnostic));
-            }
-            return ExitCode::from(1);
+            return render_kir_errors(&errors, &file);
         }
     };
     let hash = summary.content_hash.to_string();
@@ -138,6 +277,15 @@ fn run_ir(arguments: &[String]) -> ExitCode {
         summary.lambda_count, prefix
     );
     ExitCode::SUCCESS
+}
+
+fn render_kir_errors(errors: &[kor_kir::KirVerifyError], file: &SourceFileView) -> ExitCode {
+    let renderer = DiagRenderer::new(std::slice::from_ref(file));
+    for error in errors {
+        let diagnostic = Diagnostic::error(error.code, error.message.clone());
+        eprint!("{}", renderer.render_terminal(&diagnostic));
+    }
+    ExitCode::from(1)
 }
 
 fn render_kbc_error(error: &KbcError, path: &str) {
