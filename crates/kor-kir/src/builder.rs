@@ -25,14 +25,14 @@ pub struct LambdaDraft {
 #[derive(Debug)]
 pub struct KirBuilder {
     omega: Omega,
-    current_region: Option<KirRegionId>,
+    region_stack: Vec<KirRegionId>,
 }
 
 impl KirBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             omega: Omega::new(name),
-            current_region: None,
+            region_stack: Vec::new(),
         }
     }
 
@@ -72,6 +72,10 @@ impl KirBuilder {
         self.intern_type(KirType::FnSig { params, results })
     }
 
+    pub fn ty(&mut self, ty: KirType) -> KirTypeId {
+        self.intern_type(ty)
+    }
+
     fn intern_type(&mut self, ty: KirType) -> KirTypeId {
         for (index, existing) in self.omega.types.iter() {
             if *existing == ty {
@@ -86,15 +90,12 @@ impl KirBuilder {
     }
 
     pub fn begin_region(&mut self, params: Vec<KirValId>) -> Result<KirRegionId, BuildError> {
-        if self.current_region.is_some() {
-            return Err(BuildError::RegionAlreadyOpen);
-        }
         let region = self.omega.regions.alloc(KirRegion {
             params,
             nodes: Vec::new(),
             results: Vec::new(),
         });
-        self.current_region = Some(region);
+        self.region_stack.push(region);
         Ok(region)
     }
 
@@ -103,7 +104,7 @@ impl KirBuilder {
         region: KirRegionId,
         results: Vec<KirValId>,
     ) -> Result<(), BuildError> {
-        if self.current_region != Some(region) {
+        if self.region_stack.last().copied() != Some(region) {
             return Err(BuildError::NoCurrentRegion);
         }
         for value in &results {
@@ -112,7 +113,7 @@ impl KirBuilder {
             }
         }
         self.omega.regions[region].results = results;
-        self.current_region = None;
+        self.region_stack.pop();
         Ok(())
     }
 
@@ -242,7 +243,11 @@ impl KirBuilder {
         op: KirOp,
         result_types: Vec<KirTypeId>,
     ) -> Result<Vec<KirValId>, BuildError> {
-        let region = self.current_region.ok_or(BuildError::NoCurrentRegion)?;
+        let region = self
+            .region_stack
+            .last()
+            .copied()
+            .ok_or(BuildError::NoCurrentRegion)?;
         let mut results = Vec::with_capacity(result_types.len());
         for ty in result_types {
             if self.omega.types.iter().all(|(index, _)| index != ty) {
