@@ -149,9 +149,10 @@ pub enum SyntaxKind {
     FieldExpr = 135,
     PostfixDerefExpr = 136,
     IfExpr = 137,
-    ArgList = 138,
-    ElseBranch = 139,
-    Eof = 140,
+    WhileExpr = 138,
+    ArgList = 139,
+    ElseBranch = 140,
+    Eof = 141,
 }
 
 #[rustfmt::skip]
@@ -309,9 +310,10 @@ impl rowan::Language for KorLanguage {
             135 => SyntaxKind::FieldExpr,
             136 => SyntaxKind::PostfixDerefExpr,
             137 => SyntaxKind::IfExpr,
-            138 => SyntaxKind::ArgList,
-            139 => SyntaxKind::ElseBranch,
-            140 => SyntaxKind::Eof,
+            138 => SyntaxKind::WhileExpr,
+            139 => SyntaxKind::ArgList,
+            140 => SyntaxKind::ElseBranch,
+            141 => SyntaxKind::Eof,
             _ => SyntaxKind::Error,
         }
     }
@@ -890,7 +892,7 @@ impl rowan::ast::AstNode for Expr {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::Literal | SyntaxKind::IdentRef | SyntaxKind::DotVariant | SyntaxKind::ParenExpr | SyntaxKind::PrefixExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr | SyntaxKind::FieldExpr | SyntaxKind::PostfixDerefExpr | SyntaxKind::IfExpr | SyntaxKind::Block)
+        matches!(kind, SyntaxKind::Literal | SyntaxKind::IdentRef | SyntaxKind::DotVariant | SyntaxKind::ParenExpr | SyntaxKind::PrefixExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr | SyntaxKind::FieldExpr | SyntaxKind::PostfixDerefExpr | SyntaxKind::IfExpr | SyntaxKind::WhileExpr | SyntaxKind::Block)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -925,6 +927,8 @@ impl Expr {
     pub fn postfix_deref_expr(&self) -> Option<PostfixDerefExpr> { PostfixDerefExpr::cast(self.syntax.clone()) }
 
     pub fn if_expr(&self) -> Option<IfExpr> { IfExpr::cast(self.syntax.clone()) }
+
+    pub fn while_expr(&self) -> Option<WhileExpr> { WhileExpr::cast(self.syntax.clone()) }
 
     pub fn block(&self) -> Option<Block> { Block::cast(self.syntax.clone()) }
 
@@ -2185,6 +2189,53 @@ impl IfExpr {
 
     pub fn else_branch(&self) -> Option<ElseBranch> {
         self.syntax.children().find_map(ElseBranch::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WhileExpr {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for WhileExpr {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for WhileExpr {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::WhileExpr)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl WhileExpr {
+    pub fn while_(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::While))
+    }
+
+    pub fn cond(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
+    pub fn body(&self) -> Option<Block> {
+        self.syntax.children().find_map(Block::cast)
     }
 
 }

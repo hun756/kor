@@ -562,6 +562,9 @@ impl Parser<'_> {
             SyntaxKind::If => {
                 self.parse_if();
             }
+            SyntaxKind::While => {
+                self.parse_while();
+            }
             _ => {
                 if self.peek() == SyntaxKind::ErrorToken {
                     self.bump();
@@ -603,6 +606,15 @@ impl Parser<'_> {
             }
             self.builder.finish_node();
         }
+        self.builder.finish_node();
+    }
+
+    fn parse_while(&mut self) {
+        self.builder.start_node(SyntaxKind::WhileExpr.into());
+        self.expect(SyntaxKind::While);
+        self.expression(0);
+        self.consume_trivia();
+        self.parse_block();
         self.builder.finish_node();
     }
 
@@ -714,6 +726,7 @@ fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::Move
             | SyntaxKind::Inout
             | SyntaxKind::If
+            | SyntaxKind::While
     )
 }
 
@@ -886,6 +899,24 @@ mod tests {
         .unwrap();
         assert!(function.body().is_none());
         assert!(function.arrow_body().is_some());
+    }
+
+    #[test]
+    fn while_expression_is_lossless() {
+        let source =
+            "func f(n: i32): i32 {\n  let x = n\n  while x > 0 {\n    x -= 1\n  }\n  return x\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        let while_expr = ast::WhileExpr::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::WhileExpr)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(while_expr.cond().is_some());
+        assert!(while_expr.body().is_some());
     }
 
     #[test]
