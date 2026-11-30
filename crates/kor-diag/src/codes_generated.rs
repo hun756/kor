@@ -55,6 +55,14 @@ pub enum DiagCode {
     DivergentWorkgroupBarrier,
     /// K0120 (RFC-0014): RVSDG linear value or state token was not consumed exactly once.
     KirLinearEdgeViolation,
+    /// K0100 (RFC-0014): Invalid KBC2 magic, unsupported ABI version, or corrupted section table.
+    KbcMalformedHeader,
+    /// K0101 (RFC-0014): .kbc BLAKE3 integrity digest or CAP_MANIFEST capability ceiling verification failed.
+    KbcChecksumOrCapMismatch,
+    /// K0110 (RFC-0014): RVSDG node operand/result type mismatch or unbalanced Gamma branch yields.
+    KirPortTypeMismatch,
+    /// K0135 (RFC-0014): .gpu profile forbids recursion (Rec) or disallowed host operations.
+    KirGpuProfileViolation,
 }
 
 #[rustfmt::skip]
@@ -85,6 +93,10 @@ impl DiagCode {
             Self::LockRankOrderViolation => "E0601",
             Self::DivergentWorkgroupBarrier => "G0101",
             Self::KirLinearEdgeViolation => "K0120",
+            Self::KbcMalformedHeader => "K0100",
+            Self::KbcChecksumOrCapMismatch => "K0101",
+            Self::KirPortTypeMismatch => "K0110",
+            Self::KirGpuProfileViolation => "K0135",
         }
     }
 
@@ -114,6 +126,10 @@ impl DiagCode {
             Self::LockRankOrderViolation => "RFC-0007",
             Self::DivergentWorkgroupBarrier => "RFC-0009",
             Self::KirLinearEdgeViolation => "RFC-0014",
+            Self::KbcMalformedHeader => "RFC-0014",
+            Self::KbcChecksumOrCapMismatch => "RFC-0014",
+            Self::KirPortTypeMismatch => "RFC-0014",
+            Self::KirGpuProfileViolation => "RFC-0014",
         }
     }
 
@@ -143,6 +159,10 @@ impl DiagCode {
             Self::LockRankOrderViolation => "Lock rank order violated (potential deadlock).",
             Self::DivergentWorkgroupBarrier => "@convergent(.workgroup) called inside divergent (varying) branch.",
             Self::KirLinearEdgeViolation => "RVSDG linear value or state token was not consumed exactly once.",
+            Self::KbcMalformedHeader => "Invalid KBC2 magic, unsupported ABI version, or corrupted section table.",
+            Self::KbcChecksumOrCapMismatch => ".kbc BLAKE3 integrity digest or CAP_MANIFEST capability ceiling verification failed.",
+            Self::KirPortTypeMismatch => "RVSDG node operand/result type mismatch or unbalanced Gamma branch yields.",
+            Self::KirGpuProfileViolation => ".gpu profile forbids recursion (Rec) or disallowed host operations.",
         }
     }
 
@@ -172,11 +192,15 @@ impl DiagCode {
             Self::LockRankOrderViolation => Severity::Error,
             Self::DivergentWorkgroupBarrier => Severity::Error,
             Self::KirLinearEdgeViolation => Severity::Error,
+            Self::KbcMalformedHeader => Severity::Error,
+            Self::KbcChecksumOrCapMismatch => Severity::Error,
+            Self::KirPortTypeMismatch => Severity::Error,
+            Self::KirGpuProfileViolation => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -205,6 +229,10 @@ impl DiagCode {
             "E0601" => Some(Self::LockRankOrderViolation),
             "G0101" => Some(Self::DivergentWorkgroupBarrier),
             "K0120" => Some(Self::KirLinearEdgeViolation),
+            "K0100" => Some(Self::KbcMalformedHeader),
+            "K0101" => Some(Self::KbcChecksumOrCapMismatch),
+            "K0110" => Some(Self::KirPortTypeMismatch),
+            "K0135" => Some(Self::KirGpuProfileViolation),
             _ => None,
         }
     }
