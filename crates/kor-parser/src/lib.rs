@@ -1,0 +1,833 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
+//! Error-recovering Pratt parser for the KOR-0 `.kr` grammar.
+
+use kor_base::FileId;
+use kor_diag::{DiagCode, DiagnosticBag};
+use kor_lexer::{Token, lex};
+use kor_syntax::{GreenNodeBuilder, KorNode, SyntaxKind};
+
+pub fn parse(source: &str, file: FileId, diagnostics: &mut DiagnosticBag) -> KorNode {
+    let tokens = lex(source, file, diagnostics);
+    let mut parser = Parser {
+        tokens,
+        position: 0,
+        builder: GreenNodeBuilder::new(),
+        diagnostics,
+        file,
+    };
+    parser.source_file();
+    let green = parser.builder.finish();
+    kor_syntax::SyntaxNode::new_root(green)
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
+    position: usize,
+    builder: GreenNodeBuilder<'static>,
+    diagnostics: &'a mut DiagnosticBag,
+    file: FileId,
+}
+
+impl Parser<'_> {
+    fn current(&self) -> &Token<'_> {
+        &self.tokens[self.position]
+    }
+
+    fn peek(&self) -> SyntaxKind {
+        self.current().kind
+    }
+
+    fn bump(&mut self) {
+        let token = &self.tokens[self.position];
+        let kind = token.kind;
+        let text = token.text;
+        if kind != SyntaxKind::Eof {
+            self.builder.token(kind.into(), text);
+            self.position += 1;
+        }
+    }
+
+    fn consume_trivia(&mut self) {
+        while self.peek().is_trivia() {
+            self.bump();
+        }
+    }
+
+    fn peek_significant(&self, skip: usize) -> Option<SyntaxKind> {
+        let mut position = self.position;
+        for _ in 0..skip {
+            position += 1;
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+        }
+        self.tokens.get(position).map(|token| token.kind)
+    }
+
+    fn error_here(&mut self, code: DiagCode, message: impl Into<String>) {
+        let token = self.current();
+        self.diagnostics
+            .error(code, self.file, token.span.start, token.span.end, message);
+    }
+
+    fn expect(&mut self, kind: SyntaxKind) {
+        self.consume_trivia();
+        if self.peek() == kind {
+            self.bump();
+        } else {
+            self.error_here(DiagCode::UnexpectedToken, format!("expected `{kind:?}`"));
+            self.builder.token(SyntaxKind::Missing.into(), "");
+        }
+    }
+
+    fn source_file(&mut self) {
+        self.builder.start_node(SyntaxKind::SourceFile.into());
+        while self.peek() != SyntaxKind::Eof {
+            let before = self.position;
+            self.source_item();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.consume_trivia();
+        self.builder.finish_node();
+    }
+
+    fn source_item(&mut self) {
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Eof {
+            return;
+        }
+        match self.peek() {
+            SyntaxKind::At => self.attributed_item(),
+            SyntaxKind::Module => self.module_decl(),
+            SyntaxKind::Import => self.import_decl(),
+            SyntaxKind::Func
+            | SyntaxKind::Export
+            | SyntaxKind::Internal
+            | SyntaxKind::Private
+            | SyntaxKind::Inout
+            | SyntaxKind::Move
+            | SyntaxKind::Raw
+            | SyntaxKind::Static => self.function_decl(),
+            SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
+            SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            _ => self.expression_statement(),
+        }
+    }
+
+    fn attributed_item(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_attributes();
+        self.consume_trivia();
+        match self.peek() {
+            SyntaxKind::Module => {
+                self.parse_module_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::ModuleDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Func
+            | SyntaxKind::Export
+            | SyntaxKind::Internal
+            | SyntaxKind::Private
+            | SyntaxKind::Inout
+            | SyntaxKind::Move
+            | SyntaxKind::Raw
+            | SyntaxKind::Static => {
+                self.parse_function_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
+                self.builder.finish_node();
+            }
+            _ => {
+                self.error_here(DiagCode::MalformedAttribute, "expected an attributed item");
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::Error.into());
+                self.builder.finish_node();
+            }
+        }
+    }
+
+    fn parse_attributes(&mut self) {
+        while self.peek() == SyntaxKind::At {
+            self.parse_attr();
+            self.consume_trivia();
+        }
+    }
+
+    fn parse_attr(&mut self) {
+        self.builder.start_node(SyntaxKind::Attr.into());
+        self.expect(SyntaxKind::At);
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LParen {
+            self.parse_attr_args();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_attr_args(&mut self) {
+        self.builder.start_node(SyntaxKind::AttrArgs.into());
+        self.expect(SyntaxKind::LParen);
+        if self.peek() != SyntaxKind::RParen {
+            self.parse_comma_separated(SyntaxKind::RParen, true);
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn parse_comma_separated(&mut self, terminator: SyntaxKind, expressions: bool) {
+        while !matches!(self.peek(), kind if kind == terminator || kind == SyntaxKind::Eof) {
+            let before = self.position;
+            if expressions {
+                self.expression(0);
+            } else {
+                self.import_item();
+            }
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn module_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::ModuleDecl.into());
+        self.parse_attributes();
+        self.parse_module_contents();
+        self.builder.finish_node();
+    }
+
+    fn parse_module_contents(&mut self) {
+        self.expect(SyntaxKind::Module);
+        self.parse_qual_ident();
+        self.finish_statement();
+    }
+
+    fn import_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportDecl.into());
+        self.expect(SyntaxKind::Import);
+        self.parse_qual_ident();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::As {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_import_list();
+        }
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn parse_import_list(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportList.into());
+        self.expect(SyntaxKind::LBrace);
+        if self.peek() != SyntaxKind::RBrace {
+            self.parse_comma_separated(SyntaxKind::RBrace, false);
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+    }
+
+    fn import_item(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportItem.into());
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::As {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_qual_ident(&mut self) {
+        self.builder.start_node(SyntaxKind::QualIdent.into());
+        self.expect(SyntaxKind::Ident);
+        loop {
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Dot && self.peek_significant(1) == Some(SyntaxKind::Ident)
+            {
+                self.bump();
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn function_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::FuncDecl.into());
+        self.parse_attributes();
+        self.parse_function_contents();
+        self.builder.finish_node();
+    }
+
+    fn parse_function_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        while matches!(
+            self.peek(),
+            SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
+        ) {
+            self.bump();
+        }
+        self.expect(SyntaxKind::Func);
+        self.expect(SyntaxKind::Ident);
+        self.parse_param_list();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.parse_return_type();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Bang {
+            self.parse_effect_clause();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_block();
+        } else if self.peek() == SyntaxKind::FatArrow {
+            self.bump();
+            self.expression(0);
+            self.finish_statement();
+        } else {
+            self.expect(SyntaxKind::LBrace);
+        }
+    }
+
+    fn parse_param_list(&mut self) {
+        self.builder.start_node(SyntaxKind::ParamList.into());
+        self.expect(SyntaxKind::LParen);
+        while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_param();
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn parse_param(&mut self) {
+        self.builder.start_node(SyntaxKind::Param.into());
+        if matches!(
+            self.peek(),
+            SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Out
+        ) {
+            self.bump();
+        }
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.builder.finish_node();
+    }
+
+    fn parse_return_type(&mut self) {
+        self.builder.start_node(SyntaxKind::ReturnType.into());
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.builder.finish_node();
+    }
+
+    fn parse_effect_clause(&mut self) {
+        self.builder.start_node(SyntaxKind::EffectClause.into());
+        self.expect(SyntaxKind::Bang);
+        self.parse_effect_atom();
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::Plus | SyntaxKind::Minus) {
+                self.bump();
+                self.parse_effect_atom();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_effect_atom(&mut self) {
+        self.builder.start_node(SyntaxKind::EffectAtom.into());
+        self.parse_qual_ident();
+        self.builder.finish_node();
+    }
+
+    fn parse_type_ref(&mut self) {
+        self.builder.start_node(SyntaxKind::TypeRef.into());
+        self.parse_qual_ident();
+        loop {
+            self.consume_trivia();
+            if matches!(
+                self.peek(),
+                SyntaxKind::Star
+                    | SyntaxKind::Question
+                    | SyntaxKind::LBracket
+                    | SyntaxKind::RBracket
+            ) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn let_or_const(&mut self, node: SyntaxKind) {
+        self.builder.start_node(node.into());
+        self.bump();
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            self.parse_type_ref();
+        }
+        self.expect(SyntaxKind::Eq);
+        self.expression(0);
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn return_statement(&mut self) {
+        self.builder.start_node(SyntaxKind::ReturnStmt.into());
+        self.expect(SyntaxKind::Return);
+        self.consume_trivia();
+        if !self.current().newline_before && can_start_expression(self.peek()) {
+            self.expression(0);
+        }
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn expression_statement(&mut self) {
+        self.builder.start_node(SyntaxKind::ExprStmt.into());
+        self.expression(0);
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn parse_block(&mut self) {
+        self.builder.start_node(SyntaxKind::Block.into());
+        self.expect(SyntaxKind::LBrace);
+        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+            let before = self.position;
+            self.block_statement();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+    }
+
+    fn block_statement(&mut self) {
+        self.consume_trivia();
+        match self.peek() {
+            SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
+            SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            SyntaxKind::Return => self.return_statement(),
+            SyntaxKind::RBrace | SyntaxKind::Eof => {}
+            _ => self.expression_statement(),
+        }
+    }
+
+    fn expression(&mut self, minimum_binding_power: u8) {
+        self.consume_trivia();
+        let checkpoint = self.builder.checkpoint();
+        self.parse_primary();
+        loop {
+            self.consume_trivia();
+            let kind = self.peek();
+            let newline_before = self.current().newline_before;
+            if kind == SyntaxKind::LParen && !newline_before {
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::CallExpr.into());
+                self.parse_arg_list();
+                self.builder.finish_node();
+                continue;
+            }
+            if kind == SyntaxKind::Dot {
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FieldExpr.into());
+                self.bump();
+                self.expect(SyntaxKind::Ident);
+                self.builder.finish_node();
+                continue;
+            }
+            if kind == SyntaxKind::DotStar {
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::PostfixDerefExpr.into());
+                self.bump();
+                self.builder.finish_node();
+                continue;
+            }
+            let Some((left_binding_power, right_binding_power)) = infix_binding(kind) else {
+                break;
+            };
+            if left_binding_power < minimum_binding_power
+                || !continues_after_newline(kind, newline_before)
+            {
+                break;
+            }
+            self.builder
+                .start_node_at(checkpoint, SyntaxKind::BinaryExpr.into());
+            self.bump();
+            self.expression(right_binding_power);
+            self.builder.finish_node();
+        }
+    }
+
+    fn parse_primary(&mut self) {
+        self.consume_trivia();
+        let checkpoint = self.builder.checkpoint();
+        match self.peek() {
+            SyntaxKind::Minus | SyntaxKind::Bang => {
+                self.bump();
+                self.expression(90);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Try | SyntaxKind::Move | SyntaxKind::Inout => {
+                self.bump();
+                self.expression(85);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::IntNumber
+            | SyntaxKind::FloatNumber
+            | SyntaxKind::DecNumber
+            | SyntaxKind::String
+            | SyntaxKind::True
+            | SyntaxKind::False
+            | SyntaxKind::Null
+            | SyntaxKind::Undefined => {
+                self.bump();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::Literal.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Ident => {
+                self.bump();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::IdentRef.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Dot => {
+                self.builder.start_node(SyntaxKind::DotVariant.into());
+                self.bump();
+                self.expect(SyntaxKind::Ident);
+                self.builder.finish_node();
+            }
+            SyntaxKind::LParen => {
+                self.bump();
+                self.expression(0);
+                self.expect(SyntaxKind::RParen);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::ParenExpr.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::LBrace => {
+                self.parse_block();
+            }
+            SyntaxKind::If => {
+                self.parse_if();
+            }
+            _ => {
+                if self.peek() == SyntaxKind::ErrorToken {
+                    self.bump();
+                    self.builder
+                        .start_node_at(checkpoint, SyntaxKind::Error.into());
+                    self.builder.finish_node();
+                } else {
+                    self.error_here(DiagCode::MissingExpression, "expected expression");
+                    if !matches!(
+                        self.peek(),
+                        SyntaxKind::Semicolon | SyntaxKind::RBrace | SyntaxKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    self.builder.token(SyntaxKind::Missing.into(), "");
+                    self.builder
+                        .start_node_at(checkpoint, SyntaxKind::Error.into());
+                    self.builder.finish_node();
+                }
+            }
+        }
+    }
+
+    fn parse_if(&mut self) {
+        self.builder.start_node(SyntaxKind::IfExpr.into());
+        self.expect(SyntaxKind::If);
+        self.expression(0);
+        self.consume_trivia();
+        self.parse_block();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Else {
+            self.bump();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::If {
+                self.parse_if();
+            } else {
+                self.parse_block();
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_arg_list(&mut self) {
+        self.builder.start_node(SyntaxKind::ArgList.into());
+        self.expect(SyntaxKind::LParen);
+        if self.peek() != SyntaxKind::RParen {
+            self.parse_comma_separated(SyntaxKind::RParen, true);
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn finish_statement(&mut self) {
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Semicolon {
+            self.bump();
+            return;
+        }
+        if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof)
+            || self.current().newline_before
+        {
+            return;
+        }
+        self.error_here(
+            DiagCode::UnexpectedToken,
+            "statement requires a semicolon or line break",
+        );
+    }
+}
+
+fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
+    match kind {
+        SyntaxKind::Star
+        | SyntaxKind::Slash
+        | SyntaxKind::Percent
+        | SyntaxKind::StarPercent
+        | SyntaxKind::StarPipe
+        | SyntaxKind::StarQuestion
+        | SyntaxKind::SlashQuestion => Some((70, 71)),
+        SyntaxKind::Plus
+        | SyntaxKind::Minus
+        | SyntaxKind::PlusPercent
+        | SyntaxKind::MinusPercent
+        | SyntaxKind::PlusPipe
+        | SyntaxKind::MinusPipe
+        | SyntaxKind::PlusQuestion
+        | SyntaxKind::MinusQuestion => Some((60, 61)),
+        SyntaxKind::EqEq
+        | SyntaxKind::BangEq
+        | SyntaxKind::Lt
+        | SyntaxKind::LtEq
+        | SyntaxKind::Gt
+        | SyntaxKind::GtEq => Some((50, 51)),
+        SyntaxKind::AmpAmp => Some((40, 41)),
+        SyntaxKind::PipePipe => Some((30, 31)),
+        SyntaxKind::Pipe => Some((28, 29)),
+        SyntaxKind::QuestionQuestion => Some((25, 24)),
+        SyntaxKind::Eq
+        | SyntaxKind::PlusEq
+        | SyntaxKind::MinusEq
+        | SyntaxKind::StarEq
+        | SyntaxKind::SlashEq => Some((10, 9)),
+        _ => None,
+    }
+}
+
+fn continues_after_newline(kind: SyntaxKind, newline_before: bool) -> bool {
+    if !newline_before {
+        return true;
+    }
+    matches!(
+        kind,
+        SyntaxKind::Dot
+            | SyntaxKind::DotStar
+            | SyntaxKind::AmpAmp
+            | SyntaxKind::PipePipe
+            | SyntaxKind::QuestionQuestion
+            | SyntaxKind::Plus
+            | SyntaxKind::Minus
+            | SyntaxKind::Star
+            | SyntaxKind::Slash
+            | SyntaxKind::PlusPercent
+            | SyntaxKind::PlusPipe
+            | SyntaxKind::PlusQuestion
+            | SyntaxKind::EqEq
+            | SyntaxKind::BangEq
+    )
+}
+
+fn can_start_expression(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::Ident
+            | SyntaxKind::IntNumber
+            | SyntaxKind::FloatNumber
+            | SyntaxKind::DecNumber
+            | SyntaxKind::String
+            | SyntaxKind::True
+            | SyntaxKind::False
+            | SyntaxKind::Null
+            | SyntaxKind::Undefined
+            | SyntaxKind::Dot
+            | SyntaxKind::LParen
+            | SyntaxKind::LBrace
+            | SyntaxKind::Minus
+            | SyntaxKind::Bang
+            | SyntaxKind::Try
+            | SyntaxKind::Move
+            | SyntaxKind::Inout
+            | SyntaxKind::If
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kor_base::TextSpan;
+    use kor_syntax::{AstNode, ast};
+
+    #[test]
+    fn parses_module_import_attributes_and_func_losslessly() {
+        let source = "@profile(.native | .gpu)\nmodule math.core\nimport core.mem { MemLayout }\nexport func compute(a: i32, b: i32): i32 ! Alloc - Blocking {\n  const wrapped = a +% b\n  return wrapped\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        let source_file = ast::SourceFile::cast(root).unwrap();
+        assert!(source_file.module_decl().is_some());
+        assert_eq!(source_file.import_decls().count(), 1);
+        assert_eq!(source_file.items().count(), 1);
+        assert!(source_file.items().next().unwrap().func_decl().is_some());
+    }
+
+    #[test]
+    fn binary_tree_respects_precedence_and_associativity() {
+        let source = "let x = 1 + 2 * 3 - 4;";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors());
+        let source_file = ast::SourceFile::cast(root).unwrap();
+        let statement = source_file.items().next().unwrap().let_stmt().unwrap();
+        let expression = statement.value().unwrap();
+        let subtraction = expression.binary_expr().unwrap();
+        assert_eq!(subtraction.op().unwrap().kind(), SyntaxKind::Minus);
+        let addition = subtraction.left().unwrap().binary_expr().unwrap();
+        assert_eq!(addition.op().unwrap().kind(), SyntaxKind::Plus);
+        let multiplication = addition.right().unwrap().binary_expr().unwrap();
+        assert_eq!(multiplication.op().unwrap().kind(), SyntaxKind::Star);
+    }
+
+    #[test]
+    fn asi_never_emits_missing_tokens() {
+        let source = "let x = 1\nlet y = 2\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors());
+        assert_eq!(root.to_string(), source);
+        assert!(
+            root.descendants_with_tokens()
+                .all(|element| element.kind() != SyntaxKind::Missing)
+        );
+    }
+
+    #[test]
+    fn same_line_statement_boundary_emits_e0101() {
+        let mut diagnostics = DiagnosticBag::default();
+        let _ = parse("let x = 1 let y = 2", FileId(0), &mut diagnostics);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken)
+        );
+    }
+
+    #[test]
+    fn field_without_identifier_emits_missing_and_e0101() {
+        let source = "let x = obj.\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert_eq!(root.to_string(), source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken)
+        );
+        assert!(
+            root.descendants_with_tokens()
+                .any(|element| element.kind() == SyntaxKind::Missing)
+        );
+    }
+
+    #[test]
+    fn postfix_call_on_a_new_line_does_not_attach() {
+        let source = "let x = f\n(1)\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors());
+        assert_eq!(root.to_string(), source);
+        assert!(
+            root.descendants()
+                .all(|node| node.kind() != SyntaxKind::CallExpr)
+        );
+    }
+
+    #[test]
+    fn recovers_from_missing_expression_without_losing_text() {
+        let source = "let x = ;\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(diagnostics.has_errors());
+        assert_eq!(root.to_string(), source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::MissingExpression)
+        );
+    }
+
+    #[test]
+    fn missing_token_has_a_useful_span() {
+        let mut diagnostics = DiagnosticBag::default();
+        let _ = parse("let = 1;", FileId(0), &mut diagnostics);
+        assert!(diagnostics.items().iter().any(|diagnostic| {
+            diagnostic.code == DiagCode::UnexpectedToken
+                && diagnostic.labels[0].span.span == TextSpan::new(4, 5)
+        }));
+    }
+}
