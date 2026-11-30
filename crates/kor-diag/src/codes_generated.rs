@@ -63,6 +63,22 @@ pub enum DiagCode {
     KirPortTypeMismatch,
     /// K0135 (RFC-0014): .gpu profile forbids recursion (Rec) or disallowed host operations.
     KirGpuProfileViolation,
+    /// E0201 (RFC-0002): Expression type does not match expected type.
+    TypeMismatch,
+    /// E0203 (RFC-0010): Referenced symbol is not defined in current scope.
+    UndefinedSymbol,
+    /// E0270 (RFC-0002): Callee requires an effect not declared in caller signature.
+    UnhandledEffect,
+    /// E0272 (RFC-0002): Function violates declared negative effect ceiling ('! -Effect').
+    EffectCeilingBreach,
+    /// E0311 (RFC-0002): Cannot assign to immutable 'const' binding or 'in' parameter.
+    AssignToImmutable,
+    /// E0401 (RFC-0006): Branches of value-producing 'if' expression have incompatible types.
+    IfBranchTypeMismatch,
+    /// E0402 (RFC-0006): Condition of 'if' or 'while' must have type 'bool'.
+    NonBoolCondition,
+    /// E0502 (RFC-0000): Active profile forbids this language construct (e.g. recursion in .gpu).
+    ProfileConstructForbidden,
 }
 
 #[rustfmt::skip]
@@ -97,6 +113,14 @@ impl DiagCode {
             Self::KbcChecksumOrCapMismatch => "K0101",
             Self::KirPortTypeMismatch => "K0110",
             Self::KirGpuProfileViolation => "K0135",
+            Self::TypeMismatch => "E0201",
+            Self::UndefinedSymbol => "E0203",
+            Self::UnhandledEffect => "E0270",
+            Self::EffectCeilingBreach => "E0272",
+            Self::AssignToImmutable => "E0311",
+            Self::IfBranchTypeMismatch => "E0401",
+            Self::NonBoolCondition => "E0402",
+            Self::ProfileConstructForbidden => "E0502",
         }
     }
 
@@ -130,6 +154,14 @@ impl DiagCode {
             Self::KbcChecksumOrCapMismatch => "RFC-0014",
             Self::KirPortTypeMismatch => "RFC-0014",
             Self::KirGpuProfileViolation => "RFC-0014",
+            Self::TypeMismatch => "RFC-0002",
+            Self::UndefinedSymbol => "RFC-0010",
+            Self::UnhandledEffect => "RFC-0002",
+            Self::EffectCeilingBreach => "RFC-0002",
+            Self::AssignToImmutable => "RFC-0002",
+            Self::IfBranchTypeMismatch => "RFC-0006",
+            Self::NonBoolCondition => "RFC-0006",
+            Self::ProfileConstructForbidden => "RFC-0000",
         }
     }
 
@@ -163,6 +195,14 @@ impl DiagCode {
             Self::KbcChecksumOrCapMismatch => ".kbc BLAKE3 integrity digest or CAP_MANIFEST capability ceiling verification failed.",
             Self::KirPortTypeMismatch => "RVSDG node operand/result type mismatch or unbalanced Gamma branch yields.",
             Self::KirGpuProfileViolation => ".gpu profile forbids recursion (Rec) or disallowed host operations.",
+            Self::TypeMismatch => "Expression type does not match expected type.",
+            Self::UndefinedSymbol => "Referenced symbol is not defined in current scope.",
+            Self::UnhandledEffect => "Callee requires an effect not declared in caller signature.",
+            Self::EffectCeilingBreach => "Function violates declared negative effect ceiling ('! -Effect').",
+            Self::AssignToImmutable => "Cannot assign to immutable 'const' binding or 'in' parameter.",
+            Self::IfBranchTypeMismatch => "Branches of value-producing 'if' expression have incompatible types.",
+            Self::NonBoolCondition => "Condition of 'if' or 'while' must have type 'bool'.",
+            Self::ProfileConstructForbidden => "Active profile forbids this language construct (e.g. recursion in .gpu).",
         }
     }
 
@@ -196,11 +236,19 @@ impl DiagCode {
             Self::KbcChecksumOrCapMismatch => Severity::Error,
             Self::KirPortTypeMismatch => Severity::Error,
             Self::KirGpuProfileViolation => Severity::Error,
+            Self::TypeMismatch => Severity::Error,
+            Self::UndefinedSymbol => Severity::Error,
+            Self::UnhandledEffect => Severity::Error,
+            Self::EffectCeilingBreach => Severity::Error,
+            Self::AssignToImmutable => Severity::Error,
+            Self::IfBranchTypeMismatch => Severity::Error,
+            Self::NonBoolCondition => Severity::Error,
+            Self::ProfileConstructForbidden => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -233,6 +281,14 @@ impl DiagCode {
             "K0101" => Some(Self::KbcChecksumOrCapMismatch),
             "K0110" => Some(Self::KirPortTypeMismatch),
             "K0135" => Some(Self::KirGpuProfileViolation),
+            "E0201" => Some(Self::TypeMismatch),
+            "E0203" => Some(Self::UndefinedSymbol),
+            "E0270" => Some(Self::UnhandledEffect),
+            "E0272" => Some(Self::EffectCeilingBreach),
+            "E0311" => Some(Self::AssignToImmutable),
+            "E0401" => Some(Self::IfBranchTypeMismatch),
+            "E0402" => Some(Self::NonBoolCondition),
+            "E0502" => Some(Self::ProfileConstructForbidden),
             _ => None,
         }
     }
