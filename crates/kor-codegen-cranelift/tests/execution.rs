@@ -1,0 +1,282 @@
+#![allow(clippy::unwrap_used)]
+
+use kor_codegen_cranelift::{CodegenError, compile_jit, emit_object};
+use kor_kir::{CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, Omega};
+
+fn finish_lambda(mut builder: KirBuilder, name: &str, sig: KirTypeId, root: KirRegionId) -> Omega {
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, root);
+    builder.finish()
+}
+
+fn binary_module(name: &str, kind: BinaryKind) -> Omega {
+    let mut builder = KirBuilder::new(name);
+    let i32_ty = builder.ty_i32();
+    let lhs = builder.alloc_value(i32_ty);
+    let rhs = builder.alloc_value(i32_ty);
+    let root = builder.begin_region(vec![lhs, rhs]).unwrap();
+    let result = match kind {
+        BinaryKind::Exact => builder.emit_add_exact(i32_ty, lhs, rhs).unwrap(),
+        BinaryKind::Wrap => builder.emit_add_wrap(i32_ty, lhs, rhs).unwrap(),
+        BinaryKind::Sat => builder.emit_add_sat(i32_ty, lhs, rhs).unwrap(),
+    };
+    builder.finish_region(root, vec![result]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![i32_ty]);
+    finish_lambda(builder, name, sig, root)
+}
+
+#[derive(Copy, Clone)]
+enum BinaryKind {
+    Exact,
+    Wrap,
+    Sat,
+}
+
+fn abs_module() -> Omega {
+    let mut builder = KirBuilder::new("abs");
+    let i32_ty = builder.ty_i32();
+    let bool_ty = builder.ty_bool();
+    let x = builder.alloc_value(i32_ty);
+    let root = builder.begin_region(vec![x]).unwrap();
+    let zero = builder.emit_const_int(i32_ty, 0).unwrap();
+    let cond = builder
+        .emit_op(KirOp::CmpSlt(x, zero), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_x = builder.alloc_value(i32_ty);
+    let then_region = builder.begin_region(vec![then_x]).unwrap();
+    let negated = builder
+        .emit_op(KirOp::SubWrap(zero, then_x), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(then_region, vec![negated]).unwrap();
+
+    let else_x = builder.alloc_value(i32_ty);
+    let else_region = builder.begin_region(vec![else_x]).unwrap();
+    builder.finish_region(else_region, vec![else_x]).unwrap();
+
+    let gamma = builder
+        .emit_gamma(cond, vec![x], vec![then_region, else_region], vec![i32_ty])
+        .unwrap();
+    builder.finish_region(root, vec![gamma[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    finish_lambda(builder, "abs", sig, root)
+}
+
+fn factorial_module() -> Omega {
+    let mut builder = KirBuilder::new("factorial");
+    let i64_ty = builder.ty(KirType::I64);
+    let bool_ty = builder.ty_bool();
+    let n = builder.alloc_value(i64_ty);
+    let root = builder.begin_region(vec![n]).unwrap();
+    let one = builder.emit_const_int(i64_ty, 1).unwrap();
+    let zero = builder.emit_const_int(i64_ty, 0).unwrap();
+
+    let body_n = builder.alloc_value(i64_ty);
+    let body_acc = builder.alloc_value(i64_ty);
+    let body = builder.begin_region(vec![body_n, body_acc]).unwrap();
+    let condition = builder
+        .emit_op(KirOp::CmpSgt(body_n, zero), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_n = builder.alloc_value(i64_ty);
+    let then_acc = builder.alloc_value(i64_ty);
+    let then_region = builder.begin_region(vec![then_n, then_acc]).unwrap();
+    let n_next = builder
+        .emit_op(KirOp::SubWrap(then_n, one), vec![i64_ty])
+        .unwrap()[0];
+    let acc_next = builder
+        .emit_op(KirOp::MulWrap(then_acc, then_n), vec![i64_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(then_region, vec![n_next, acc_next])
+        .unwrap();
+
+    let else_n = builder.alloc_value(i64_ty);
+    let else_acc = builder.alloc_value(i64_ty);
+    let else_region = builder.begin_region(vec![else_n, else_acc]).unwrap();
+    builder
+        .finish_region(else_region, vec![else_n, else_acc])
+        .unwrap();
+
+    let gamma = builder
+        .emit_gamma(
+            condition,
+            vec![body_n, body_acc],
+            vec![then_region, else_region],
+            vec![i64_ty, i64_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(body, vec![gamma[0], gamma[1], condition])
+        .unwrap();
+
+    let theta = builder
+        .emit_theta(vec![n, one], body, 2, vec![i64_ty, i64_ty])
+        .unwrap();
+    builder.finish_region(root, vec![theta[1]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i64_ty], vec![i64_ty]);
+    finish_lambda(builder, "factorial", sig, root)
+}
+
+fn call_module() -> Omega {
+    let mut builder = KirBuilder::new("call");
+    let i32_ty = builder.ty_i32();
+
+    let inc_x = builder.alloc_value(i32_ty);
+    let inc_root = builder.begin_region(vec![inc_x]).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    let inc_result = builder
+        .emit_op(KirOp::AddWrap(inc_x, one), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(inc_root, vec![inc_result]).unwrap();
+    let inc_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let inc_draft = builder.begin_lambda("inc", inc_sig, CallingConv::Kor);
+    let inc = builder.finish_lambda(inc_draft, inc_root);
+
+    let main_x = builder.alloc_value(i32_ty);
+    let main_root = builder.begin_region(vec![main_x]).unwrap();
+    let called = builder.emit_call(inc, vec![main_x], vec![i32_ty]).unwrap();
+    builder.finish_region(main_root, vec![called[0]]).unwrap();
+    let main_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let main_draft = builder.begin_lambda("call_main", main_sig, CallingConv::Kor);
+    builder.finish_lambda(main_draft, main_root);
+    builder.finish()
+}
+
+fn memory_module() -> Omega {
+    let mut builder = KirBuilder::new("memory");
+    let i64_ty = builder.ty(KirType::I64);
+    let state_ty = builder.ty_state_mem();
+    let ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i64_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let five = builder.emit_const_int(i64_ty, 5).unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(x, five), vec![i64_ty])
+        .unwrap()[0];
+    let ptr = builder
+        .emit_op(KirOp::StackSlot { elem_ty: i64_ty }, vec![ptr_ty])
+        .unwrap()[0];
+    let next_memory = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr,
+                value: sum,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: next_memory,
+                ptr,
+            },
+            vec![i64_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i64_ty, state_ty], vec![i64_ty]);
+    finish_lambda(builder, "roundtrip", sig, root)
+}
+
+fn leaky_module() -> Omega {
+    let mut builder = KirBuilder::new("leak");
+    let i32_ty = builder.ty_i32();
+    let linear_ty = builder.ty_linear(i32_ty);
+    let linear = builder.alloc_value(linear_ty);
+    let root = builder.begin_region(vec![linear]).unwrap();
+    builder.finish_region(root, Vec::new()).unwrap();
+    builder.finish()
+}
+
+#[test]
+fn jit_add_exact_and_wrap() {
+    let exact = compile_jit(&binary_module("add_exact", BinaryKind::Exact)).unwrap();
+    assert_eq!(exact.call_i32_i32("add_exact", 20, 22).unwrap(), 42);
+
+    let wrap = compile_jit(&binary_module("add_wrap", BinaryKind::Wrap)).unwrap();
+    assert_eq!(
+        wrap.call_i32_i32("add_wrap", i32::MAX, 1).unwrap(),
+        i32::MIN
+    );
+}
+
+#[test]
+fn jit_add_sat_clamps() {
+    let sat = compile_jit(&binary_module("add_sat", BinaryKind::Sat)).unwrap();
+    assert_eq!(sat.call_i32_i32("add_sat", i32::MAX, 10).unwrap(), i32::MAX);
+    assert_eq!(
+        sat.call_i32_i32("add_sat", i32::MIN, -10).unwrap(),
+        i32::MIN
+    );
+}
+
+#[test]
+fn jit_gamma_abs() {
+    let module = compile_jit(&abs_module()).unwrap();
+    assert_eq!(module.call_i32("abs", -42).unwrap(), 42);
+    assert_eq!(module.call_i32("abs", 17).unwrap(), 17);
+}
+
+#[test]
+fn jit_theta_factorial() {
+    let module = compile_jit(&factorial_module()).unwrap();
+    assert_eq!(module.call_i64("factorial", 0).unwrap(), 1);
+    assert_eq!(module.call_i64("factorial", 6).unwrap(), 720);
+    assert_eq!(module.call_i64("factorial", 10).unwrap(), 3_628_800);
+}
+
+#[test]
+fn jit_call_between_lambdas() {
+    let module = compile_jit(&call_module()).unwrap();
+    assert_eq!(module.call_i32("call_main", 41).unwrap(), 42);
+}
+
+#[test]
+fn jit_stack_load_store_with_linear_mem_state() {
+    let module = compile_jit(&memory_module()).unwrap();
+    assert_eq!(module.call_i64("roundtrip", 37).unwrap(), 42);
+}
+
+#[test]
+fn object_emission_produces_valid_host_binary() {
+    let object = emit_object(&binary_module("object_add", BinaryKind::Exact)).unwrap();
+    assert!(!object.is_empty());
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    assert!(object.starts_with(&[0x64, 0x86]));
+
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    assert!(object.starts_with(&[0x64, 0xaa]));
+
+    #[cfg(target_os = "linux")]
+    assert!(object.starts_with(b"\x7fELF"));
+
+    #[cfg(target_os = "macos")]
+    assert!(
+        object.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+            || object.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+    );
+}
+
+#[test]
+fn rejects_unverified_kir_before_codegen() {
+    let omega = leaky_module();
+    assert!(matches!(
+        compile_jit(&omega),
+        Err(CodegenError::VerificationFailed(_))
+    ));
+    assert!(matches!(
+        emit_object(&omega),
+        Err(CodegenError::VerificationFailed(_))
+    ));
+}
