@@ -275,10 +275,10 @@ summary = "BiDi controls are forbidden."
     }
 
     #[test]
-    fn sprint15_registry_is_exact() {
+    fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 24);
+        assert_eq!(registry.diag.len(), 28);
         assert!(
             registry
                 .diag
@@ -649,6 +649,9 @@ fn collect_fields(
 }
 
 fn abstract_node_kinds(rule: &Rule, grammar: &Grammar) -> Vec<String> {
+    if !matches!(rule, Rule::Alt(_)) {
+        return Vec::new();
+    }
     let mut names = Vec::new();
     if collect_abstract_nodes(rule, grammar, &mut names) && !names.is_empty() {
         names
