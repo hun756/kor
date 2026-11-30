@@ -151,6 +151,32 @@ pub(crate) fn run() -> Result<(), String> {
             if !source.contains("#![allow(unsafe_code)]") {
                 return Err("kor-kir-capi must explicitly allow its C ABI unsafe boundary".into());
             }
+        } else if package.name == "kor-codegen-cranelift" {
+            if !source.contains("#![forbid(unsafe_code)]") {
+                // The backend must not forbid unsafe crate-wide because its
+                // single JIT invocation boundary needs a controlled allowance.
+                let jit_path = directory.join("src/jit.rs");
+                let jit = fs::read_to_string(&jit_path)
+                    .map_err(|error| format!("missing {}: {error}", jit_path.display()))?;
+                if !jit.contains("#![allow(unsafe_code)]") {
+                    return Err(
+                        "kor-codegen-cranelift/src/jit.rs must explicitly allow unsafe".into(),
+                    );
+                }
+                for module in ["src/lib.rs", "src/lower.rs", "src/object.rs"] {
+                    let path = directory.join(module);
+                    let contents = fs::read_to_string(&path)
+                        .map_err(|error| format!("missing {}: {error}", path.display()))?;
+                    if contains_unsafe_block(&contents) {
+                        return Err(format!(
+                            "{} must not contain unsafe code; only jit.rs may",
+                            path.display()
+                        ));
+                    }
+                }
+            } else {
+                return Err("kor-codegen-cranelift must keep unsafe isolated to jit.rs".into());
+            }
         } else if !source.contains("#![forbid(unsafe_code)]") {
             return Err(format!(
                 "{} is missing #![forbid(unsafe_code)]",
@@ -163,6 +189,10 @@ pub(crate) fn run() -> Result<(), String> {
     names.sort();
     println!("layer DAG verified for {} crates", names.len());
     Ok(())
+}
+
+fn contains_unsafe_block(source: &str) -> bool {
+    source.contains("unsafe {") || source.contains("unsafe fn") || source.contains("unsafe impl")
 }
 
 #[cfg(test)]
