@@ -7,6 +7,7 @@
 //! live in contiguous vectors and references between them are 32-bit indices.
 
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -65,6 +66,18 @@ impl<T> PartialEq for Idx<T> {
 
 impl<T> Eq for Idx<T> {}
 
+impl<T> PartialOrd for Idx<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for Idx<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
 impl<T> Hash for Idx<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.raw.hash(state);
@@ -78,12 +91,16 @@ impl<T> fmt::Debug for Idx<T> {
 }
 
 /// A contiguous, cache-friendly arena of `T` values addressed by [`Idx<T>`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Arena<T> {
     items: Vec<T>,
 }
 
 impl<T> Arena<T> {
+    pub const fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
@@ -101,6 +118,11 @@ impl<T> Arena<T> {
     #[inline]
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    #[inline]
+    pub fn get(&self, index: Idx<T>) -> Option<&T> {
+        self.items.get(index.into_usize())
     }
 
     #[inline]
@@ -330,6 +352,7 @@ mod tests {
         let first = arena.alloc(10u32);
         let second = arena.alloc(20u32);
         assert_eq!(arena[first], 10);
+        assert_eq!(arena.get(first), Some(&10));
         arena[second] = 21;
         assert_eq!(
             arena.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
