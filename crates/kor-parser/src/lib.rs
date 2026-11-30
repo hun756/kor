@@ -308,9 +308,11 @@ impl Parser<'_> {
         if self.peek() == SyntaxKind::LBrace {
             self.parse_block();
         } else if self.peek() == SyntaxKind::FatArrow {
-            self.bump();
+            self.builder.start_node(SyntaxKind::ArrowBody.into());
+            self.expect(SyntaxKind::FatArrow);
             self.expression(0);
             self.finish_statement();
+            self.builder.finish_node();
         } else {
             self.expect(SyntaxKind::LBrace);
         }
@@ -591,6 +593,7 @@ impl Parser<'_> {
         self.parse_block();
         self.consume_trivia();
         if self.peek() == SyntaxKind::Else {
+            self.builder.start_node(SyntaxKind::ElseBranch.into());
             self.bump();
             self.consume_trivia();
             if self.peek() == SyntaxKind::If {
@@ -598,6 +601,7 @@ impl Parser<'_> {
             } else {
                 self.parse_block();
             }
+            self.builder.finish_node();
         }
         self.builder.finish_node();
     }
@@ -829,5 +833,73 @@ mod tests {
             diagnostic.code == DiagCode::UnexpectedToken
                 && diagnostic.labels[0].span.span == TextSpan::new(4, 5)
         }));
+    }
+
+    #[test]
+    fn else_branch_is_optional_and_wrapped() {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse("if a { 1 }\n", FileId(0), &mut diagnostics);
+        let if_expr = ast::IfExpr::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::IfExpr)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(if_expr.else_branch().is_none());
+
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse("if a { 1 } else { 2 }\n", FileId(0), &mut diagnostics);
+        let if_expr = ast::IfExpr::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::IfExpr)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            if_expr.then_branch().unwrap().syntax().text().to_string(),
+            "{ 1 }"
+        );
+        let else_branch = if_expr.else_branch().unwrap();
+        assert_eq!(else_branch.syntax().text().to_string(), "else { 2 }");
+    }
+
+    #[test]
+    fn arrow_body_is_a_distinct_node() {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse("func f() { return 1 }\n", FileId(0), &mut diagnostics);
+        let function = ast::FuncDecl::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::FuncDecl)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(function.body().is_some());
+        assert!(function.arrow_body().is_none());
+
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse("func f() => 1\n", FileId(0), &mut diagnostics);
+        let function = ast::FuncDecl::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::FuncDecl)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(function.body().is_none());
+        assert!(function.arrow_body().is_some());
+    }
+
+    #[test]
+    fn effect_clause_has_two_atoms() {
+        let source = "@profile(.native | .gpu)\nmodule m\nexport func f(): i32 ! Alloc - Blocking { return 1 }\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        let function = ast::FuncDecl::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::FuncDecl)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(function.effect_clause().unwrap().effect_atoms().count(), 2);
     }
 }
