@@ -64,6 +64,15 @@ impl JitCompiledModule {
         }
     }
 
+    /// Calls a zero-argument to one-`i32` lambda.
+    pub fn call_i32_0(&self, name: &str) -> Result<i32, CodegenError> {
+        let pointer = self.get_fn_ptr(name)?;
+        // SAFETY: the caller selected a lambda whose KIR signature is
+        // () -> I32, and Cranelift finalized that exact function.
+        let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(pointer) };
+        Ok(function())
+    }
+
     /// Calls a two-`i32` to one-`i32` lambda.
     pub fn call_i32_i32(&self, name: &str, a: i32, b: i32) -> Result<i32, CodegenError> {
         let pointer = self.get_fn_ptr(name)?;
