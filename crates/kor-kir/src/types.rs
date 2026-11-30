@@ -1,0 +1,65 @@
+//! KOR-0 type system for the universal RVSDG representation.
+
+use kor_base::Idx;
+
+pub type KirTypeId = Idx<KirType>;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum StateKind {
+    Mem,
+    Alloc,
+    Atomic,
+    Effect(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KirType {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Isize,
+    Usize,
+    F32,
+    F64,
+    Ptr {
+        pointee: KirTypeId,
+        mutable: bool,
+    },
+    Linear(KirTypeId),
+    State(StateKind),
+    Result {
+        ok: KirTypeId,
+        err: KirTypeId,
+    },
+    FnSig {
+        params: Vec<KirTypeId>,
+        results: Vec<KirTypeId>,
+    },
+}
+
+impl KirType {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Self::Linear(_) | Self::State(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linearity_is_exactly_linear_and_state() {
+        let mut types = kor_base::Arena::new();
+        let i32_ty = types.alloc(KirType::I32);
+        assert!(!types[i32_ty].is_linear());
+        assert!(KirType::Linear(i32_ty).is_linear());
+        assert!(KirType::State(StateKind::Mem).is_linear());
+    }
+}
