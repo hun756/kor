@@ -1,0 +1,235 @@
+//! Structural RVSDG graph model. No basic blocks, phi nodes, or gotos exist.
+
+use kor_base::{Arena, Idx};
+
+use crate::types::{KirType, KirTypeId};
+
+pub type KirValId = Idx<KirValue>;
+pub type KirNodeId = Idx<KirNode>;
+pub type KirRegionId = Idx<KirRegion>;
+pub type KirLambdaId = Idx<KirLambda>;
+
+pub const PROFILE_NATIVE: u32 = 1 << 0;
+pub const PROFILE_GPU: u32 = 1 << 1;
+pub const PROFILE_WASM: u32 = 1 << 2;
+pub const PROFILE_FREESTANDING: u32 = 1 << 3;
+
+pub const DIALECT_CORE: u32 = 1 << 0;
+pub const DIALECT_MEM: u32 = 1 << 1;
+pub const DIALECT_SYNC: u32 = 1 << 2;
+pub const DIALECT_GPU: u32 = 1 << 3;
+pub const DIALECT_SIMD: u32 = 1 << 4;
+pub const DIALECT_AD: u32 = 1 << 5;
+pub const DIALECT_MANAGED: u32 = 1 << 6;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum CallingConv {
+    Kor,
+    C,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirValue {
+    pub ty: KirTypeId,
+    pub producer: Option<KirNodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirNode {
+    pub op: KirOp,
+    pub results: Vec<KirValId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirRegion {
+    pub params: Vec<KirValId>,
+    pub nodes: Vec<KirNodeId>,
+    pub results: Vec<KirValId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirLambda {
+    pub name: String,
+    pub sig: KirTypeId,
+    pub calling_conv: CallingConv,
+    pub root_region: KirRegionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirDelta {
+    pub name: String,
+    pub lambda: KirLambdaId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KirOp {
+    ConstInt {
+        ty: KirTypeId,
+        value: i128,
+    },
+    ConstBool(bool),
+    ConstFloat {
+        ty: KirTypeId,
+        bits: u64,
+    },
+    AddExact(KirValId, KirValId),
+    SubExact(KirValId, KirValId),
+    MulExact(KirValId, KirValId),
+    AddWrap(KirValId, KirValId),
+    SubWrap(KirValId, KirValId),
+    MulWrap(KirValId, KirValId),
+    AddSat(KirValId, KirValId),
+    SubSat(KirValId, KirValId),
+    MulSat(KirValId, KirValId),
+    CmpEq(KirValId, KirValId),
+    CmpNe(KirValId, KirValId),
+    CmpSlt(KirValId, KirValId),
+    CmpSle(KirValId, KirValId),
+    CmpSgt(KirValId, KirValId),
+    CmpSge(KirValId, KirValId),
+    Gamma {
+        cond: KirValId,
+        inputs: Vec<KirValId>,
+        branches: Vec<KirRegionId>,
+    },
+    Theta {
+        init_args: Vec<KirValId>,
+        body: KirRegionId,
+        continue_cond_idx: usize,
+    },
+    Call {
+        callee: KirLambdaId,
+        args: Vec<KirValId>,
+    },
+    StackSlot {
+        elem_ty: KirTypeId,
+    },
+    MemLoad {
+        mem: KirValId,
+        ptr: KirValId,
+    },
+    MemStore {
+        mem: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+    },
+    Consume(KirValId),
+    OpaqueBarrier(KirValId),
+    Trap {
+        code: u16,
+    },
+}
+
+impl KirOp {
+    pub fn operands(&self) -> Vec<KirValId> {
+        match self {
+            Self::ConstInt { .. }
+            | Self::ConstBool(_)
+            | Self::ConstFloat { .. }
+            | Self::StackSlot { .. }
+            | Self::Trap { .. } => Vec::new(),
+            Self::AddExact(a, b)
+            | Self::SubExact(a, b)
+            | Self::MulExact(a, b)
+            | Self::AddWrap(a, b)
+            | Self::SubWrap(a, b)
+            | Self::MulWrap(a, b)
+            | Self::AddSat(a, b)
+            | Self::SubSat(a, b)
+            | Self::MulSat(a, b)
+            | Self::CmpEq(a, b)
+            | Self::CmpNe(a, b)
+            | Self::CmpSlt(a, b)
+            | Self::CmpSle(a, b)
+            | Self::CmpSgt(a, b)
+            | Self::CmpSge(a, b) => vec![*a, *b],
+            Self::Gamma { cond, inputs, .. } => {
+                let mut operands = Vec::with_capacity(inputs.len() + 1);
+                operands.push(*cond);
+                operands.extend(inputs.iter().copied());
+                operands
+            }
+            Self::Theta { init_args, .. } => init_args.clone(),
+            Self::Call { args, .. } => args.clone(),
+            Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
+            Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
+            Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Omega {
+    pub name: String,
+    pub abi_version: u16,
+    pub edition: u16,
+    pub profile_mask: u32,
+    pub dialect_mask: u32,
+    pub cap_mask: u64,
+    pub types: Arena<KirType>,
+    pub values: Arena<KirValue>,
+    pub nodes: Arena<KirNode>,
+    pub regions: Arena<KirRegion>,
+    pub lambdas: Arena<KirLambda>,
+    pub deltas: Vec<KirDelta>,
+    pub rec_groups: Vec<Vec<KirLambdaId>>,
+}
+
+impl Omega {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            abi_version: 2,
+            edition: 2026,
+            profile_mask: 0,
+            dialect_mask: 0,
+            cap_mask: 0,
+            types: Arena::new(),
+            values: Arena::new(),
+            nodes: Arena::new(),
+            regions: Arena::new(),
+            lambdas: Arena::new(),
+            deltas: Vec::new(),
+            rec_groups: Vec::new(),
+        }
+    }
+
+    pub fn value_type(&self, value: KirValId) -> Option<KirTypeId> {
+        self.values.get(value).map(|value| value.ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::StateKind;
+
+    #[test]
+    fn operands_are_reported_in_opcode_order() {
+        let mut omega = Omega::new("operands");
+        let i32_ty = omega.types.alloc(KirType::I32);
+        let a = omega.values.alloc(KirValue {
+            ty: i32_ty,
+            producer: None,
+        });
+        let b = omega.values.alloc(KirValue {
+            ty: i32_ty,
+            producer: None,
+        });
+        assert_eq!(KirOp::AddExact(a, b).operands(), vec![a, b]);
+        assert_eq!(KirOp::Trap { code: 1 }.operands(), Vec::new());
+    }
+
+    #[test]
+    fn value_type_reads_the_arena() {
+        let mut omega = Omega::new("types");
+        let bool_ty = omega.types.alloc(KirType::Bool);
+        let state_ty = omega.types.alloc(KirType::State(StateKind::Mem));
+        let value = omega.values.alloc(KirValue {
+            ty: bool_ty,
+            producer: None,
+        });
+        assert_eq!(omega.value_type(value), Some(bool_ty));
+        assert_ne!(omega.value_type(value), Some(state_ty));
+    }
+}
