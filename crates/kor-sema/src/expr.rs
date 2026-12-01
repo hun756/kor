@@ -478,12 +478,26 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        let external = matches!(&base_ty, Ty::Aggregate(id) if self.external_types.contains(id));
         match info
             .fields
             .iter()
             .find(|(field_name, _)| field_name == &field)
         {
-            Some((_, ty)) => ty.clone(),
+            Some((_, ty)) => {
+                if external && self.external_private_fields.contains(&(info.name, field)) {
+                    self.error(
+                        DiagCode::SymbolNotExported,
+                        span,
+                        format!(
+                            "private field `{}` is not accessible outside its module",
+                            self.resolve(field)
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                ty.clone()
+            }
             None => {
                 self.error(
                     DiagCode::UndefinedSymbol,

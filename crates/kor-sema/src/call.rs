@@ -162,6 +162,17 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        if self.external_private_methods.contains(&(owner, method)) {
+            self.error(
+                DiagCode::SymbolNotExported,
+                span,
+                format!(
+                    "private method `{}` is not accessible outside its module",
+                    self.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        }
         let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
         let receiver_path = self.place_path(target);
 
@@ -279,6 +290,17 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        if self.external_private_methods.contains(&(type_name, method)) {
+            self.error(
+                DiagCode::SymbolNotExported,
+                span,
+                format!(
+                    "private method `{}` is not accessible outside its module",
+                    self.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        }
         if info.receiver_mode != Some(ReceiverMode::Static) {
             self.error(
                 DiagCode::TypeMismatch,
