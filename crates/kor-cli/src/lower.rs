@@ -5,8 +5,8 @@ use std::fmt;
 
 use kor_base::{Arena, Interner, SymId};
 use kor_hir::{
-    BinaryOp, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, ParamMode, TypeRefSummary,
-    UnaryOp,
+    BinaryOp, DeferKind, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, ParamMode,
+    TypeRefSummary, UnaryOp,
 };
 use kor_kir::{
     CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega, verify_module,
@@ -41,6 +41,21 @@ struct FuncPlan {
     params: Vec<Ty>,
     param_modes: Vec<ParamMode>,
     ret: Ty,
+    fallible: Option<FallibleInfo>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FallibleInfo {
+    ok_ty: KirTypeId,
+    ok_is_void: bool,
+    err_ty: KirTypeId,
+    result_ty: KirTypeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeferHook {
+    kind: DeferKind,
+    body: HirExprId,
 }
 
 #[derive(Debug, Clone)]
@@ -79,13 +94,31 @@ pub fn lower_to_kir(
             &typed.types,
             interner,
         );
+        let fallible = function.signature.error_effects.first().map(|enum_id| {
+            let err_ty = typed
+                .enums
+                .get(*enum_id)
+                .map(|info| kir_value_type_of(&mut builder, &info.backing, &typed.types, interner))
+                .unwrap_or_else(|| builder.ty_i32());
+            let result_ty = builder.ty(KirType::Result {
+                ok: ret_ty,
+                err: err_ty,
+            });
+            FallibleInfo {
+                ok_ty: ret_ty,
+                ok_is_void: function.signature.ret == Ty::Void,
+                err_ty,
+                result_ty,
+            }
+        });
+        let signature_ret = fallible.map(|info| info.result_ty).unwrap_or(ret_ty);
         let signature = builder.ty_fn_sig(
             {
                 let mut types = param_types;
                 types.push(state_ty);
                 types
             },
-            vec![ret_ty, state_ty],
+            vec![signature_ret, state_ty],
         );
         let name = interner.resolve(function.name, str::to_string);
         let lambda = builder.reserve_lambda(name, signature, CallingConv::Kor);
@@ -96,6 +129,7 @@ pub fn lower_to_kir(
                 params: function.signature.params.clone(),
                 param_modes: function.signature.param_modes.clone(),
                 ret: function.signature.ret.clone(),
+                fallible,
             },
         );
     }
@@ -109,6 +143,10 @@ pub fn lower_to_kir(
         void_ty,
         plans,
         env: BTreeMap::new(),
+        defers: Vec::new(),
+        fallible: None,
+        ret_is_void: true,
+        function_result_ty: void_ty,
         state: None,
         void_value: None,
         linear_ops: 0,
@@ -142,6 +180,10 @@ struct Lowerer<'a> {
     void_ty: KirTypeId,
     plans: BTreeMap<SymId, FuncPlan>,
     env: BTreeMap<SymId, LocalSlot>,
+    defers: Vec<DeferHook>,
+    fallible: Option<FallibleInfo>,
+    ret_is_void: bool,
+    function_result_ty: KirTypeId,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
     linear_ops: usize,
@@ -177,6 +219,13 @@ impl Lowerer<'_> {
             .map_err(build_error)?;
         self.state = Some(state_value);
         self.env.clear();
+        self.defers.clear();
+        self.fallible = plan.fallible;
+        self.ret_is_void = plan.ret == Ty::Void;
+        self.function_result_ty = match plan.fallible {
+            Some(info) => info.result_ty,
+            None => self.kir_type(&plan.ret)?,
+        };
         self.void_value = Some(self.builder.alloc_value(self.void_ty));
 
         for (index, param) in function.params.iter().enumerate() {
@@ -213,12 +262,8 @@ impl Lowerer<'_> {
             self.env.insert(param.name, slot);
         }
 
-        let (value, state) = self.lower_block(&function.body)?;
-        let result_value = if plan.ret == Ty::Void {
-            self.void()?
-        } else {
-            value
-        };
+        let result_value = self.lower_scope(&function.body.stmts, 0, 0)?;
+        let state = self.state_value()?;
         self.builder
             .finish_region(root, vec![result_value, state])
             .map_err(build_error)?;
@@ -268,9 +313,489 @@ impl Lowerer<'_> {
                 HirStmtKind::Expr { expr } => {
                     last = self.lower_expr(expr)?;
                 }
+                HirStmtKind::Defer { kind, body, .. } => {
+                    self.defers.push(DeferHook { kind, body });
+                    last = self.void()?;
+                }
+                HirStmtKind::Guard { .. } => {
+                    return Err(LowerError::new(
+                        "guard is not lowered inside an expression block",
+                    ));
+                }
             }
         }
         Ok((last, self.state_value()?))
+    }
+
+    fn lower_scope(
+        &mut self,
+        stmts: &[kor_hir::HirStmtId],
+        start: usize,
+        base: usize,
+    ) -> Result<KirValId, LowerError> {
+        let Some(stmt_id) = stmts.get(start).copied() else {
+            self.run_hooks(base, false)?;
+            return self.finish_ok(None);
+        };
+        let Some(stmt) = self.hir.stmts.get(stmt_id).cloned() else {
+            return self.lower_scope(stmts, start + 1, base);
+        };
+        match stmt.kind {
+            HirStmtKind::Binding { name, init, ty, .. } => {
+                let binding_ty = ty
+                    .as_ref()
+                    .map(ty_from_summary)
+                    .unwrap_or_else(|| self.typed.expr_ty(init));
+                match self.hir.exprs.get(init).map(|expr| expr.kind.clone()) {
+                    Some(HirExprKind::Try(inner)) => {
+                        self.lower_try_flow(Some((name, binding_ty)), inner, stmts, start + 1, base)
+                    }
+                    Some(HirExprKind::Catch {
+                        expr: inner,
+                        fallback,
+                    }) => self.lower_catch_flow(
+                        Some((name, binding_ty)),
+                        inner,
+                        fallback,
+                        stmts,
+                        start + 1,
+                        base,
+                    ),
+                    _ => {
+                        let value = self.lower_expr(init)?;
+                        self.bind_value(name, binding_ty, value)?;
+                        self.lower_scope(stmts, start + 1, base)
+                    }
+                }
+            }
+            HirStmtKind::Return { value } => match value {
+                Some(value) => match self.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
+                    Some(HirExprKind::Try(inner)) => self.lower_try_return(inner),
+                    Some(HirExprKind::Catch {
+                        expr: inner,
+                        fallback,
+                    }) => self.lower_catch_return(inner, fallback),
+                    Some(HirExprKind::Throw(inner)) => self.lower_throw(inner),
+                    _ => {
+                        let value = self.lower_expr(value)?;
+                        self.run_exit_hooks(false)?;
+                        self.finish_ok(Some(value))
+                    }
+                },
+                None => {
+                    self.run_exit_hooks(false)?;
+                    self.finish_ok(None)
+                }
+            },
+            HirStmtKind::Guard {
+                cond, else_block, ..
+            } => self.lower_guard(cond, &else_block, stmts, start + 1, base),
+            HirStmtKind::Defer { kind, body, .. } => {
+                self.defers.push(DeferHook { kind, body });
+                self.lower_scope(stmts, start + 1, base)
+            }
+            HirStmtKind::Expr { expr } => {
+                match self.hir.exprs.get(expr).map(|expr| expr.kind.clone()) {
+                    Some(HirExprKind::Try(inner)) => {
+                        self.lower_try_flow(None, inner, stmts, start + 1, base)
+                    }
+                    Some(HirExprKind::Catch {
+                        expr: inner,
+                        fallback,
+                    }) => self.lower_catch_flow(None, inner, fallback, stmts, start + 1, base),
+                    Some(HirExprKind::Throw(inner)) => self.lower_throw(inner),
+                    _ => {
+                        let _ = self.lower_expr(expr)?;
+                        self.lower_scope(stmts, start + 1, base)
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_value(&mut self, name: SymId, ty: Ty, value: KirValId) -> Result<(), LowerError> {
+        let slot = if matches!(ty, Ty::Aggregate(_)) {
+            LocalSlot {
+                ptr: value,
+                ptr_ty: self.kir_type(&ty)?,
+                ty,
+                aggregate: true,
+            }
+        } else {
+            let slot = self.alloc_slot(&ty)?;
+            self.store(slot.ptr, value)?;
+            slot
+        };
+        self.env.insert(name, slot);
+        Ok(())
+    }
+
+    fn finish_ok(&mut self, value: Option<KirValId>) -> Result<KirValId, LowerError> {
+        match self.fallible {
+            Some(info) => {
+                let ok_val = if info.ok_is_void {
+                    None
+                } else {
+                    Some(match value {
+                        Some(value) => value,
+                        None => self.void()?,
+                    })
+                };
+                let results = self
+                    .builder
+                    .emit_op(
+                        KirOp::ResultOk {
+                            ok_val,
+                            result_ty: info.result_ty,
+                        },
+                        vec![info.result_ty],
+                    )
+                    .map_err(build_error)?;
+                results
+                    .first()
+                    .copied()
+                    .ok_or_else(|| LowerError::new("ResultOk produced no value"))
+            }
+            None => match value {
+                Some(value) => Ok(value),
+                None => self.void(),
+            },
+        }
+    }
+
+    fn finish_err(&mut self, err_value: KirValId) -> Result<KirValId, LowerError> {
+        let info = self
+            .fallible
+            .ok_or_else(|| LowerError::new("throw outside a fallible function"))?;
+        let results = self
+            .builder
+            .emit_op(
+                KirOp::ResultErr {
+                    err_val: err_value,
+                    result_ty: info.result_ty,
+                },
+                vec![info.result_ty],
+            )
+            .map_err(build_error)?;
+        results
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("ResultErr produced no value"))
+    }
+
+    fn run_hooks(&mut self, skip: usize, failure: bool) -> Result<(), LowerError> {
+        let hooks = self.defers.split_off(skip);
+        for hook in hooks.into_iter().rev() {
+            let wanted = match hook.kind {
+                DeferKind::Defer => true,
+                DeferKind::Errdefer => failure,
+                DeferKind::Okdefer => !failure,
+            };
+            if wanted {
+                let _ = self.lower_expr(hook.body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_exit_hooks(&mut self, failure: bool) -> Result<(), LowerError> {
+        self.run_hooks(0, failure)
+    }
+
+    fn lower_throw(&mut self, inner: HirExprId) -> Result<KirValId, LowerError> {
+        let err_value = self.lower_expr(inner)?;
+        self.run_exit_hooks(true)?;
+        self.finish_err(err_value)
+    }
+
+    fn emit_gamma_flow(
+        &mut self,
+        condition: KirValId,
+        branch_state: KirValId,
+        slots: &[(SymId, LocalSlot)],
+        branches: Vec<KirRegionId>,
+    ) -> Result<KirValId, LowerError> {
+        let mut inputs = vec![branch_state];
+        inputs.extend(slots.iter().map(|(_, slot)| slot.ptr));
+        let results = self
+            .builder
+            .emit_gamma(
+                condition,
+                inputs,
+                branches,
+                vec![self.function_result_ty, self.state_ty],
+            )
+            .map_err(build_error)?;
+        self.state = results.get(1).copied();
+        results
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("flow gamma produced no value"))
+    }
+
+    fn lower_guard(
+        &mut self,
+        cond: HirExprId,
+        else_block: &HirBlock,
+        stmts: &[kor_hir::HirStmtId],
+        next: usize,
+        base: usize,
+    ) -> Result<KirValId, LowerError> {
+        let condition = self.lower_expr(cond)?;
+        let branch_state = self.state_value()?;
+        let slots = self.capture_slots();
+        let saved_defers = self.defers.clone();
+
+        let (then_region, _params, saved) = self.begin_branch(&slots)?;
+        let then_value = self.lower_scope(stmts, next, base)?;
+        let then_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![then_value, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = self.begin_branch(&slots)?;
+        let else_base = self.defers.len();
+        let else_value = self.lower_scope(&else_block.stmts, 0, else_base)?;
+        self.defers.truncate(else_base);
+        let else_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![else_value, else_state])
+            .map_err(build_error)?;
+
+        self.emit_gamma_flow(
+            condition,
+            branch_state,
+            &slots,
+            vec![then_region, else_region],
+        )
+    }
+
+    fn result_info(&self, expr: HirExprId) -> Result<FallibleInfo, LowerError> {
+        match self.hir.exprs.get(expr).map(|node| node.kind.clone()) {
+            Some(HirExprKind::Call { callee, .. }) => self
+                .plans
+                .get(&callee)
+                .and_then(|plan| plan.fallible)
+                .ok_or_else(|| LowerError::new("call does not produce a result value")),
+            Some(HirExprKind::Try(inner)) => self.result_info(inner),
+            _ => Err(LowerError::new(
+                "expression does not produce a result value",
+            )),
+        }
+    }
+
+    fn lower_try_flow(
+        &mut self,
+        binding: Option<(SymId, Ty)>,
+        inner: HirExprId,
+        stmts: &[kor_hir::HirStmtId],
+        next: usize,
+        base: usize,
+    ) -> Result<KirValId, LowerError> {
+        let info = self.result_info(inner)?;
+        let result = self.lower_expr(inner)?;
+        let bool_ty = self.builder.ty_bool();
+        let is_ok = self
+            .builder
+            .emit_op(KirOp::ResultIsOk(result), vec![bool_ty])
+            .map_err(build_error)?[0];
+        let branch_state = self.state_value()?;
+        let slots = self.capture_slots();
+        let saved_defers = self.defers.clone();
+
+        let (then_region, _params, saved) = self.begin_branch(&slots)?;
+        let ok_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
+            .map_err(build_error)?[0];
+        if let Some((name, ty)) = binding {
+            self.bind_value(name, ty, ok_value)?;
+        }
+        let then_value = self.lower_scope(stmts, next, base)?;
+        let then_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![then_value, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = self.begin_branch(&slots)?;
+        let err_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapErr(result), vec![info.err_ty])
+            .map_err(build_error)?[0];
+        self.run_exit_hooks(true)?;
+        let err_result = self.finish_err(err_value)?;
+        let else_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![err_result, else_state])
+            .map_err(build_error)?;
+
+        self.emit_gamma_flow(is_ok, branch_state, &slots, vec![then_region, else_region])
+    }
+
+    fn lower_catch_flow(
+        &mut self,
+        binding: Option<(SymId, Ty)>,
+        inner: HirExprId,
+        fallback: HirExprId,
+        stmts: &[kor_hir::HirStmtId],
+        next: usize,
+        base: usize,
+    ) -> Result<KirValId, LowerError> {
+        let info = self.result_info(inner)?;
+        let result = self.lower_expr(inner)?;
+        let bool_ty = self.builder.ty_bool();
+        let is_ok = self
+            .builder
+            .emit_op(KirOp::ResultIsOk(result), vec![bool_ty])
+            .map_err(build_error)?[0];
+        let branch_state = self.state_value()?;
+        let slots = self.capture_slots();
+        let saved_defers = self.defers.clone();
+
+        let (then_region, _params, saved) = self.begin_branch(&slots)?;
+        let ok_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
+            .map_err(build_error)?[0];
+        if let Some((name, ty)) = binding.clone() {
+            self.bind_value(name, ty, ok_value)?;
+        }
+        let then_value = self.lower_scope(stmts, next, base)?;
+        let then_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![then_value, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = self.begin_branch(&slots)?;
+        let else_value = if self.typed.expr_ty(fallback) == Ty::Never {
+            self.lower_diverging_fallback(fallback)?
+        } else {
+            let fallback_value = self.lower_expr(fallback)?;
+            if let Some((name, ty)) = binding.clone() {
+                self.bind_value(name, ty, fallback_value)?;
+            }
+            self.lower_scope(stmts, next, base)?
+        };
+        let else_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![else_value, else_state])
+            .map_err(build_error)?;
+
+        self.emit_gamma_flow(is_ok, branch_state, &slots, vec![then_region, else_region])
+    }
+
+    fn lower_try_return(&mut self, inner: HirExprId) -> Result<KirValId, LowerError> {
+        let info = self.result_info(inner)?;
+        let result = self.lower_expr(inner)?;
+        let bool_ty = self.builder.ty_bool();
+        let is_ok = self
+            .builder
+            .emit_op(KirOp::ResultIsOk(result), vec![bool_ty])
+            .map_err(build_error)?[0];
+        let branch_state = self.state_value()?;
+        let slots = self.capture_slots();
+        let saved_defers = self.defers.clone();
+
+        let (then_region, _params, saved) = self.begin_branch(&slots)?;
+        let ok_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
+            .map_err(build_error)?[0];
+        self.run_exit_hooks(false)?;
+        let ok_result = self.finish_ok(Some(ok_value))?;
+        let then_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![ok_result, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = self.begin_branch(&slots)?;
+        let err_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapErr(result), vec![info.err_ty])
+            .map_err(build_error)?[0];
+        self.run_exit_hooks(true)?;
+        let err_result = self.finish_err(err_value)?;
+        let else_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![err_result, else_state])
+            .map_err(build_error)?;
+
+        self.emit_gamma_flow(is_ok, branch_state, &slots, vec![then_region, else_region])
+    }
+
+    fn lower_catch_return(
+        &mut self,
+        inner: HirExprId,
+        fallback: HirExprId,
+    ) -> Result<KirValId, LowerError> {
+        let info = self.result_info(inner)?;
+        let result = self.lower_expr(inner)?;
+        let bool_ty = self.builder.ty_bool();
+        let is_ok = self
+            .builder
+            .emit_op(KirOp::ResultIsOk(result), vec![bool_ty])
+            .map_err(build_error)?[0];
+        let branch_state = self.state_value()?;
+        let slots = self.capture_slots();
+        let saved_defers = self.defers.clone();
+
+        let (then_region, _params, saved) = self.begin_branch(&slots)?;
+        let ok_value = self
+            .builder
+            .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
+            .map_err(build_error)?[0];
+        self.run_exit_hooks(false)?;
+        let ok_result = self.finish_ok(Some(ok_value))?;
+        let then_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![ok_result, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = self.begin_branch(&slots)?;
+        let else_result = if self.typed.expr_ty(fallback) == Ty::Never {
+            self.lower_diverging_fallback(fallback)?
+        } else {
+            let fallback_value = self.lower_expr(fallback)?;
+            self.run_exit_hooks(false)?;
+            self.finish_ok(Some(fallback_value))?
+        };
+        let else_state = self.state_value()?;
+        self.restore_branch(saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![else_result, else_state])
+            .map_err(build_error)?;
+
+        self.emit_gamma_flow(is_ok, branch_state, &slots, vec![then_region, else_region])
+    }
+
+    fn lower_diverging_fallback(&mut self, fallback: HirExprId) -> Result<KirValId, LowerError> {
+        match self.hir.exprs.get(fallback).map(|expr| expr.kind.clone()) {
+            Some(HirExprKind::Throw(inner)) => self.lower_throw(inner),
+            Some(HirExprKind::Block(block)) => {
+                let base = self.defers.len();
+                self.lower_scope(&block.stmts, 0, base)
+            }
+            _ => Err(LowerError::new("diverging catch fallback is not lowered")),
+        }
     }
 
     fn lower_expr(&mut self, expr: HirExprId) -> Result<KirValId, LowerError> {
@@ -349,7 +874,26 @@ impl Lowerer<'_> {
             HirExprKind::StructLit { type_name, fields } => {
                 self.lower_struct_lit(type_name, &fields)
             }
-            HirExprKind::FieldAccess { base, field } => self.lower_field_access(base, field),
+            HirExprKind::FieldAccess { base, field } => {
+                if let Some(base_node) = self.hir.exprs.get(base)
+                    && let HirExprKind::LocalRef(name) = base_node.kind
+                    && let Some(enum_id) = self.typed.enum_ids.get(&name).copied()
+                {
+                    let Some(info) = self.typed.enums.get(enum_id).cloned() else {
+                        return Err(LowerError::new("enum declaration is missing"));
+                    };
+                    let Some(index) = info.variants.iter().position(|variant| *variant == field)
+                    else {
+                        return Err(LowerError::new("unknown enum variant"));
+                    };
+                    let ty_id = kir_scalar_type_of(&mut self.builder, &info.backing);
+                    return self
+                        .builder
+                        .emit_const_int(ty_id, index as i128)
+                        .map_err(build_error);
+                }
+                self.lower_field_access(base, field)
+            }
             HirExprKind::Deref(base) => {
                 let pointer = self.lower_expr(base)?;
                 let result_ty = self.kir_type(&ty)?;
@@ -382,6 +926,9 @@ impl Lowerer<'_> {
                 let (value, _) = self.lower_block(&block)?;
                 Ok(value)
             }
+            HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => Err(
+                LowerError::new("try/throw/catch must be lowered in flow position"),
+            ),
             HirExprKind::StringLit(_) | HirExprKind::Null => Err(LowerError::new(
                 "string and null values are not lowered by Tier-1",
             )),
@@ -578,7 +1125,8 @@ impl Lowerer<'_> {
                     self.emit_binary_value(KirOp::MulExact(old, rhs_value), &place_ty)?
                 }
                 BinaryOp::DivAssign => {
-                    return Err(LowerError::new("division assignment is not lowered"));
+                    let old = self.load(ptr, place_ty.clone())?;
+                    self.emit_binary_value(KirOp::DivExact(old, rhs_value), &place_ty)?
                 }
                 _ => {
                     return Err(LowerError::new("unknown assignment operator"));
@@ -593,6 +1141,8 @@ impl Lowerer<'_> {
             BinaryOp::Add => KirOp::AddExact(lhs_value, rhs_value),
             BinaryOp::Sub => KirOp::SubExact(lhs_value, rhs_value),
             BinaryOp::Mul => KirOp::MulExact(lhs_value, rhs_value),
+            BinaryOp::Div => KirOp::DivExact(lhs_value, rhs_value),
+            BinaryOp::Rem => KirOp::RemExact(lhs_value, rhs_value),
             BinaryOp::AddWrap => KirOp::AddWrap(lhs_value, rhs_value),
             BinaryOp::SubWrap => KirOp::SubWrap(lhs_value, rhs_value),
             BinaryOp::MulWrap => KirOp::MulWrap(lhs_value, rhs_value),
@@ -605,7 +1155,7 @@ impl Lowerer<'_> {
             BinaryOp::Le => KirOp::CmpSle(lhs_value, rhs_value),
             BinaryOp::Gt => KirOp::CmpSgt(lhs_value, rhs_value),
             BinaryOp::Ge => KirOp::CmpSge(lhs_value, rhs_value),
-            BinaryOp::Div | BinaryOp::Rem | BinaryOp::And | BinaryOp::Or | BinaryOp::Other => {
+            BinaryOp::And | BinaryOp::Or | BinaryOp::Other => {
                 return Err(LowerError::new("binary operation is not lowered"));
             }
             _ => return Err(LowerError::new("assignment reached arithmetic lowering")),
@@ -654,7 +1204,10 @@ impl Lowerer<'_> {
             }
         }
         values.push(self.state_value()?);
-        let ret_ty = self.kir_type(&plan.ret)?;
+        let ret_ty = match plan.fallible {
+            Some(info) => info.result_ty,
+            None => self.kir_type(&plan.ret)?,
+        };
         let results = self
             .builder
             .emit_op(
@@ -991,6 +1544,15 @@ impl Lowerer<'_> {
             };
             return Ok(self.builder.ty(ptr));
         }
+        if let Ty::Enum(id) = ty {
+            let backing = self
+                .typed
+                .enums
+                .get(*id)
+                .map(|info| info.backing.clone())
+                .unwrap_or(Ty::U8);
+            return Ok(kir_scalar_type_of(&mut self.builder, &backing));
+        }
         if let Ty::Ptr { inner, mutable } = ty {
             let pointee =
                 kir_value_type_of(&mut self.builder, inner, &self.typed.types, self.interner);
@@ -1082,7 +1644,8 @@ fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
         Ty::Usize => KirType::Usize,
         Ty::F32 => KirType::F32,
         Ty::F64 => KirType::F64,
-        Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Error => KirType::I32,
+        Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
+        Ty::Never => KirType::Void,
     };
     builder.ty(ty)
 }
