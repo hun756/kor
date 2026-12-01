@@ -147,10 +147,14 @@ pub(super) fn compare_value_types(
             continue;
         };
         if !same_type(omega, actual, *expected_ty) {
+            let actual_ty = omega.types.get(actual);
+            let expected = omega.types.get(*expected_ty);
             push_error(
                 errors,
                 DiagCode::KirPortTypeMismatch,
-                "value type mismatch",
+                format!(
+                    "value type mismatch: actual={actual_ty:?} expected={expected:?} region={region:?} node={node:?}"
+                ),
                 region,
                 node,
             );

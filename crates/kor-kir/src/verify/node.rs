@@ -161,11 +161,29 @@ pub(super) fn check_node(
                 );
                 branch_signatures.push(branch_region.results.clone());
             }
-            for signature in &branch_signatures {
+            for (branch_id, signature) in branches.iter().zip(&branch_signatures) {
                 if !same_value_signature(omega, signature, &expected_results) {
+                    let actual = signature
+                        .iter()
+                        .map(|value| {
+                            let ty = omega.value_type(*value);
+                            format!(
+                                "{value:?}->{ty:?}={:?}",
+                                ty.and_then(|ty| omega.types.get(ty))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let expected = expected_results
+                        .iter()
+                        .map(|ty| format!("{ty:?}={:?}", omega.types.get(*ty)))
+                        .collect::<Vec<_>>()
+                        .join(",");
                     errors.push(node_error(
                         DiagCode::KirPortTypeMismatch,
-                        "Gamma branches do not yield matching types",
+                        format!(
+                            "Gamma branches do not yield matching types: branch={branch_id:?} actual=[{actual}] expected=[{expected}]"
+                        ),
                         region,
                         node_id,
                     ));
