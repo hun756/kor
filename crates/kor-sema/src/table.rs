@@ -56,10 +56,22 @@ pub(crate) fn ty_from_summary_with(
     type_ids: &BTreeMap<SymId, TypeId>,
     enum_ids: &BTreeMap<SymId, EnumId>,
     interner: &Interner,
+    units: &BTreeMap<String, Ty>,
 ) -> Ty {
     let Some(summary) = summary else {
         return Ty::Error;
     };
+    if summary.array_len.is_none()
+        && summary.slice.is_none()
+        && !summary.pointer
+        && let Some(unit) = units.get(summary.name.trim())
+    {
+        let mut ty = unit.clone();
+        if summary.optional {
+            ty = Ty::Option(Box::new(ty));
+        }
+        return ty;
+    }
     let base = ty_from_name(&summary.name, type_ids, enum_ids, interner);
     let mut ty = if let Some(len) = summary.array_len {
         Ty::Array {

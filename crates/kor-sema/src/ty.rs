@@ -9,6 +9,23 @@ use crate::layout::{TypeId, TypeInfo};
 
 pub type EnumId = kor_base::Idx<EnumInfo>;
 
+pub(crate) fn normalize_dims(dims: &mut BTreeMap<String, i8>) {
+    dims.retain(|_, exponent| *exponent != 0);
+}
+
+pub(crate) fn combine_dims(
+    lhs: &BTreeMap<String, i8>,
+    rhs: &BTreeMap<String, i8>,
+    sign: i8,
+) -> BTreeMap<String, i8> {
+    let mut result = lhs.clone();
+    for (unit, exponent) in rhs {
+        *result.entry(unit.clone()).or_insert(0) += exponent * sign;
+    }
+    normalize_dims(&mut result);
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumInfo {
     pub name: SymId,
@@ -34,10 +51,28 @@ pub enum Ty {
     Usize,
     F32,
     F64,
-    Ptr { inner: Box<Ty>, mutable: bool },
+    Ptr {
+        inner: Box<Ty>,
+        mutable: bool,
+    },
     Option(Box<Ty>),
-    Array { elem: Box<Ty>, len: u64 },
-    Slice { elem: Box<Ty>, mutable: bool },
+    Array {
+        elem: Box<Ty>,
+        len: u64,
+    },
+    Slice {
+        elem: Box<Ty>,
+        mutable: bool,
+    },
+    Unit {
+        backing: Box<Ty>,
+        dims: BTreeMap<String, i8>,
+    },
+    AffineUnit {
+        name: String,
+        delta: BTreeMap<String, i8>,
+        backing: Box<Ty>,
+    },
     Aggregate(TypeId),
     Enum(EnumId),
     Never,
@@ -104,6 +139,8 @@ impl Ty {
             Self::Option(_) => "optional",
             Self::Array { .. } => "array",
             Self::Slice { .. } => "slice",
+            Self::Unit { .. } => "unit",
+            Self::AffineUnit { .. } => "affine unit",
             Self::Aggregate(_) => "aggregate",
             Self::Enum(_) => "enum",
             Self::Never => "never",
@@ -141,6 +178,7 @@ pub struct TypedModule {
     pub types: Arena<TypeInfo>,
     pub enums: Arena<EnumInfo>,
     pub enum_ids: BTreeMap<SymId, EnumId>,
+    pub units: BTreeMap<String, Ty>,
 }
 
 impl Default for TypedModule {
@@ -153,6 +191,7 @@ impl Default for TypedModule {
             types: Arena::new(),
             enums: Arena::new(),
             enum_ids: BTreeMap::new(),
+            units: BTreeMap::new(),
         }
     }
 }
