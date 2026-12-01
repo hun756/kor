@@ -44,6 +44,10 @@ fn push_signature_types(
                 out.push(AbiParam::new(ok_ty));
             }
         }
+        Some(KirType::Option(inner)) => {
+            let _ = inner;
+            out.push(AbiParam::new(types::I64));
+        }
         _ => {
             if let Some(clif) = clif_type(omega, ty, pointer_type)? {
                 out.push(AbiParam::new(clif));
@@ -75,6 +79,9 @@ pub(super) fn clif_type(
         KirType::Linear(inner) => clif_type(omega, *inner, pointer_type),
         KirType::Struct { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate values must be accessed through FieldPtr".into(),
+        )),
+        KirType::Option(_) => Err(CodegenError::UnsupportedOp(
+            "option values are expanded into flag and payload components".into(),
         )),
         KirType::Result { .. } | KirType::FnSig { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate and function-pointer values are not lowered by Tier-1".into(),

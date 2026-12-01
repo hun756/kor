@@ -64,6 +64,10 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::AddSat(a, b)
             | KirOp::SubSat(a, b)
             | KirOp::MulSat(a, b) => self.lower_arithmetic(op, *a, *b, results),
+            KirOp::AddChecked(a, b) | KirOp::SubChecked(a, b) | KirOp::MulChecked(a, b) => {
+                self.lower_checked(op, *a, *b, results)
+            }
+            KirOp::DivChecked(a, b) => self.lower_div_checked(*a, *b, results),
             KirOp::CmpEq(a, b)
             | KirOp::CmpNe(a, b)
             | KirOp::CmpSlt(a, b)
@@ -148,6 +152,52 @@ impl FunctionLowerer<'_, '_, '_> {
                     terminated: true,
                 })
             }
+            KirOp::OptionSome { val, opt_ty } => {
+                let _ = opt_ty;
+                let _ = self.single_result(results)?;
+                let payload = self.eval_operand(*val)?;
+                let is_some = self.builder.ins().iconst(types::I8, 1);
+                Ok(single_lowered(LoweredVal::Option {
+                    is_some,
+                    val: payload,
+                }))
+            }
+            KirOp::OptionNone { opt_ty } => {
+                let _ = self.single_result(results)?;
+                let Some(KirType::Option(inner)) = self.omega.types.get(*opt_ty) else {
+                    return Err(CodegenError::UnsupportedOp(
+                        "OptionNone type is not an option".into(),
+                    ));
+                };
+                let inner = *inner;
+                let inner_ty = self.omega.types.get(inner).cloned().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload type is missing".into())
+                })?;
+                let clif = self.clif_type_id(inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                let is_some = self.builder.ins().iconst(types::I8, 0);
+                let val = self.zero_value(&inner_ty, clif)?;
+                Ok(single_lowered(LoweredVal::Option { is_some, val }))
+            }
+            KirOp::OptionIsSome(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Option { is_some, .. } => Ok(single_scalar(is_some)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "OptionIsSome operand is not an option".into(),
+                    )),
+                }
+            }
+            KirOp::OptionUnwrap(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Option { val, .. } => Ok(single_scalar(val)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "OptionUnwrap operand is not an option".into(),
+                    )),
+                }
+            }
         }
     }
 
@@ -216,6 +266,142 @@ impl FunctionLowerer<'_, '_, '_> {
         };
         let _ = self.single_result(results)?;
         Ok(single_scalar(value))
+    }
+
+    fn lower_checked(
+        &mut self,
+        op: &KirOp,
+        a: KirValId,
+        b: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let (lhs, ty, clif) = self.operand_type(a)?;
+        let rhs = self.eval_operand(b)?;
+        let (value, overflow) = match op {
+            KirOp::AddChecked(..) => {
+                if is_signed(&ty) {
+                    self.builder.ins().sadd_overflow(lhs, rhs)
+                } else if is_unsigned(&ty) {
+                    self.builder.ins().uadd_overflow(lhs, rhs)
+                } else {
+                    return Err(unsupported_integer_op("AddChecked", &ty));
+                }
+            }
+            KirOp::SubChecked(..) => {
+                if is_signed(&ty) {
+                    self.builder.ins().ssub_overflow(lhs, rhs)
+                } else if is_unsigned(&ty) {
+                    self.builder.ins().usub_overflow(lhs, rhs)
+                } else {
+                    return Err(unsupported_integer_op("SubChecked", &ty));
+                }
+            }
+            KirOp::MulChecked(..) => {
+                if is_signed(&ty) {
+                    self.builder.ins().smul_overflow(lhs, rhs)
+                } else if is_unsigned(&ty) {
+                    self.builder.ins().umul_overflow(lhs, rhs)
+                } else {
+                    return Err(unsupported_integer_op("MulChecked", &ty));
+                }
+            }
+            _ => {
+                return Err(CodegenError::UnsupportedOp(
+                    "non-checked operation passed to checked lowering".into(),
+                ));
+            }
+        };
+        let zero_flag = self.builder.ins().iconst(types::I8, 0);
+        let is_some = self.builder.ins().icmp(IntCC::Equal, overflow, zero_flag);
+        let zero = self.zero_value(&ty, clif)?;
+        let val = self.builder.ins().select(overflow, zero, value);
+        let _ = self.single_result(results)?;
+        Ok(single_lowered(LoweredVal::Option { is_some, val }))
+    }
+
+    fn lower_div_checked(
+        &mut self,
+        a: KirValId,
+        b: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let (lhs, ty, clif) = self.operand_type(a)?;
+        let rhs = self.eval_operand(b)?;
+        let zero = self.zero_value(&ty, clif)?;
+        let divided_by_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
+        let mut invalid = divided_by_zero;
+        if is_signed(&ty) {
+            let bits = self.bits_for_type(&ty);
+            if bits > 0 {
+                let min = if bits >= 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << (bits - 1))
+                };
+                let min_value = self.builder.ins().iconst(clif, min);
+                let neg_one = self.builder.ins().iconst(clif, -1);
+                let lhs_min = self.builder.ins().icmp(IntCC::Equal, lhs, min_value);
+                let rhs_neg_one = self.builder.ins().icmp(IntCC::Equal, rhs, neg_one);
+                let overflow = self.builder.ins().band(lhs_min, rhs_neg_one);
+                invalid = self.builder.ins().bor(invalid, overflow);
+            }
+        }
+        let div_block = self.builder.create_block();
+        let none_block = self.builder.create_block();
+        let merge_block = self.builder.create_block();
+        self.builder.append_block_param(merge_block, types::I8);
+        self.builder.append_block_param(merge_block, clif);
+        self.builder
+            .ins()
+            .brif(invalid, none_block, &[], div_block, &[]);
+        self.builder.switch_to_block(div_block);
+        let quotient = if is_signed(&ty) {
+            self.builder.ins().sdiv(lhs, rhs)
+        } else {
+            self.builder.ins().udiv(lhs, rhs)
+        };
+        let some_flag = self.builder.ins().iconst(types::I8, 1);
+        self.builder.ins().jump(merge_block, &[some_flag, quotient]);
+        self.builder.switch_to_block(none_block);
+        let none_flag = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().jump(merge_block, &[none_flag, zero]);
+        self.builder.switch_to_block(merge_block);
+        let params = self.builder.block_params(merge_block).to_vec();
+        let _ = self.single_result(results)?;
+        let (Some(is_some), Some(val)) = (params.first().copied(), params.get(1).copied()) else {
+            return Err(CodegenError::UnsupportedOp(
+                "checked division merge block lost its results".into(),
+            ));
+        };
+        Ok(single_lowered(LoweredVal::Option { is_some, val }))
+    }
+
+    fn zero_value(&mut self, ty: &KirType, clif: Type) -> Result<Value, CodegenError> {
+        match ty {
+            KirType::F32 => Ok(self.builder.ins().f32const(Ieee32::with_bits(0))),
+            KirType::F64 => Ok(self.builder.ins().f64const(Ieee64::with_bits(0))),
+            KirType::Bool
+            | KirType::I8
+            | KirType::I16
+            | KirType::I32
+            | KirType::I64
+            | KirType::U8
+            | KirType::U16
+            | KirType::U32
+            | KirType::U64
+            | KirType::Isize
+            | KirType::Usize => Ok(self.builder.ins().iconst(clif, 0)),
+            KirType::Ptr { .. } => Ok(self.builder.ins().iconst(clif, 0)),
+            KirType::Linear(inner) => {
+                let inner_ty = self.omega.types.get(*inner).cloned().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("linear payload type is missing".into())
+                })?;
+                self.zero_value(&inner_ty, clif)
+            }
+            _ => Err(CodegenError::UnsupportedOp(format!(
+                "zero value is not defined for {ty:?}"
+            ))),
+        }
     }
 
     fn lower_div_exact(

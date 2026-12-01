@@ -1,6 +1,6 @@
 //! Component layout and ABI packing for scalar and Result values.
 
-use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
+use cranelift_codegen::ir::{InstBuilder, MemFlags, Type, Value, types};
 use kor_kir::{KirType, KirValId};
 
 use crate::CodegenError;
@@ -28,6 +28,12 @@ impl FunctionLowerer<'_, '_, '_> {
                 components.push(err_ty);
                 Ok(components)
             }
+            Some(KirType::Option(inner)) => {
+                let inner_ty = self.clif_type_id(*inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                Ok(vec![types::I8, inner_ty])
+            }
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
     }
@@ -52,6 +58,17 @@ impl FunctionLowerer<'_, '_, '_> {
                     components.push(ok_ty);
                 }
                 Ok(components)
+            }
+            Some(KirType::Option(inner)) => {
+                let inner_ty = self.clif_type_id(*inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                if inner_ty.bytes() > 8 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "Option payload must fit the ABI tag register".into(),
+                    ));
+                }
+                Ok(vec![types::I64])
             }
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
@@ -87,7 +104,81 @@ impl FunctionLowerer<'_, '_, '_> {
                 }
                 Ok(values)
             }
+            LoweredVal::Option { is_some, val } => {
+                let ty = self
+                    .omega
+                    .value_type(value)
+                    .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+                let Some(KirType::Option(inner)) = self.omega.types.get(ty).cloned() else {
+                    return Err(CodegenError::UnsupportedOp(
+                        "Option value has a non-option type".into(),
+                    ));
+                };
+                let inner_ty = self.clif_type_id(inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                Ok(vec![self.pack_option_tag(is_some, val, inner_ty)])
+            }
             other => Ok(self.flatten(other)),
+        }
+    }
+
+    fn pack_option_tag(&mut self, is_some: Value, val: Value, inner_ty: Type) -> Value {
+        let payload = self.encode_payload_bits(val, inner_ty);
+        let flag = self.builder.ins().uextend(types::I64, is_some);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let bit = self.builder.ins().band(flag, one);
+        let shifted = self.builder.ins().ishl_imm(payload, 1);
+        self.builder.ins().bor(shifted, bit)
+    }
+
+    fn unpack_option_tag(&mut self, tag: Value, inner_ty: Type) -> (Value, Value) {
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let bit = self.builder.ins().band(tag, one);
+        let is_some = self.builder.ins().ireduce(types::I8, bit);
+        let payload = self.builder.ins().ushr_imm(tag, 1);
+        let val = self.decode_payload_bits(payload, inner_ty);
+        (is_some, val)
+    }
+
+    fn encode_payload_bits(&mut self, value: Value, inner_ty: Type) -> Value {
+        if inner_ty == types::I64 || inner_ty == types::F64 {
+            if inner_ty == types::F64 {
+                self.builder
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), value)
+            } else {
+                value
+            }
+        } else if inner_ty == types::F32 {
+            let bits = self
+                .builder
+                .ins()
+                .bitcast(types::I32, MemFlags::new(), value);
+            self.builder.ins().uextend(types::I64, bits)
+        } else if inner_ty.is_int() && inner_ty.bits() < 64 {
+            self.builder.ins().uextend(types::I64, value)
+        } else {
+            value
+        }
+    }
+
+    fn decode_payload_bits(&mut self, payload: Value, inner_ty: Type) -> Value {
+        if inner_ty == types::I64 {
+            payload
+        } else if inner_ty == types::F64 {
+            self.builder
+                .ins()
+                .bitcast(types::F64, MemFlags::new(), payload)
+        } else if inner_ty == types::F32 {
+            let bits = self.builder.ins().ireduce(types::I32, payload);
+            self.builder
+                .ins()
+                .bitcast(types::F32, MemFlags::new(), bits)
+        } else if inner_ty.is_int() && inner_ty.bits() < 64 {
+            self.builder.ins().ireduce(inner_ty, payload)
+        } else {
+            payload
         }
     }
 
@@ -118,6 +209,18 @@ impl FunctionLowerer<'_, '_, '_> {
                     ok_val: has_ok.then(|| components[1]),
                     err_val,
                 })
+            }
+            Some(KirType::Option(inner)) => {
+                if components.len() != 1 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "option ABI component arity mismatch".into(),
+                    ));
+                }
+                let inner_ty = self.clif_type_id(inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                let (is_some, val) = self.unpack_option_tag(components[0], inner_ty);
+                Ok(LoweredVal::Option { is_some, val })
             }
             _ => self.lowered_from_components(value, components),
         }
@@ -174,6 +277,17 @@ impl FunctionLowerer<'_, '_, '_> {
                     err_val: components[expected - 1],
                 })
             }
+            Some(KirType::Option(_)) => {
+                if components.len() != 2 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "option component arity mismatch".into(),
+                    ));
+                }
+                Ok(LoweredVal::Option {
+                    is_some: components[0],
+                    val: components[1],
+                })
+            }
             _ => match components {
                 [] => Ok(LoweredVal::Void),
                 [value] => Ok(LoweredVal::Scalar(*value)),
@@ -188,6 +302,7 @@ impl FunctionLowerer<'_, '_, '_> {
         match value {
             LoweredVal::Scalar(value) => vec![value],
             LoweredVal::Void => Vec::new(),
+            LoweredVal::Option { is_some, val } => vec![is_some, val],
             LoweredVal::Result {
                 is_ok,
                 ok_val,

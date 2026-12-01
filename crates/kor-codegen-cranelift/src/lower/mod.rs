@@ -114,6 +114,10 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
 enum LoweredVal {
     Scalar(Value),
     Void,
+    Option {
+        is_some: Value,
+        val: Value,
+    },
     Result {
         is_ok: Value,
         ok_val: Option<Value>,
@@ -271,6 +275,9 @@ impl FunctionLowerer<'_, '_, '_> {
             )),
             LoweredVal::Result { .. } => Err(CodegenError::UnsupportedOp(
                 "result value used as a scalar operand".into(),
+            )),
+            LoweredVal::Option { .. } => Err(CodegenError::UnsupportedOp(
+                "option value used as a scalar operand".into(),
             )),
         }
     }
