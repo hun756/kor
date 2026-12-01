@@ -157,3 +157,56 @@ fn emits_and_verifies_kbc_with_structs() {
     assert!(verify.status.success(), "{verify:?}");
     assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
 }
+
+#[test]
+fn runs_methods_and_projection_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("methods_and_projection.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 72"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_switch_exhaustive_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("switch_exhaustive.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 151"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_methods() {
+    let path = temp_kbc("methods");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("methods_and_projection.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
