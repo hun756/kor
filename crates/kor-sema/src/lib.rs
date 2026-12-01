@@ -18,6 +18,7 @@ mod stmt;
 mod switch;
 mod table;
 mod ty;
+mod units;
 
 #[cfg(test)]
 mod tests;
@@ -49,27 +50,13 @@ pub fn check_module(
     for diagnostic in type_diagnostics.items() {
         enum_diagnostics.push(diagnostic.clone());
     }
-    let mut functions = BTreeMap::new();
-    for function in &item_tree.functions {
-        functions.insert(
-            function.name,
-            function_info(function, &type_ids, &enum_ids, interner),
-        );
-    }
-    let mut methods = BTreeMap::new();
-    for item in &item_tree.types {
-        for method in &item.methods {
-            methods.insert(
-                (item.name, method.name),
-                function_info(method, &type_ids, &enum_ids, interner),
-            );
-        }
-    }
+    let units = units::build_unit_table(item_tree, &type_ids, &enum_ids, interner);
     let mut checker = Checker {
         hir,
         interner,
-        functions,
-        methods,
+        functions: BTreeMap::new(),
+        methods: BTreeMap::new(),
+        units,
         types,
         type_ids,
         enums,
@@ -92,6 +79,28 @@ pub fn check_module(
         file,
         typed_functions: Vec::new(),
     };
+    for function in &item_tree.functions {
+        let info = function_info(
+            function,
+            &checker.type_ids,
+            &checker.enum_ids,
+            interner,
+            &checker.units,
+        );
+        checker.functions.insert(function.name, info);
+    }
+    for item in &item_tree.types {
+        for method in &item.methods {
+            let info = function_info(
+                method,
+                &checker.type_ids,
+                &checker.enum_ids,
+                interner,
+                &checker.units,
+            );
+            checker.methods.insert((item.name, method.name), info);
+        }
+    }
     let function_snapshot = hir
         .functions
         .iter()
@@ -110,6 +119,7 @@ pub fn check_module(
             types: checker.types,
             enums: checker.enums,
             enum_ids: checker.enum_ids,
+            units: checker.units,
         },
         checker.diagnostics,
     )
@@ -120,6 +130,7 @@ struct Checker<'a> {
     interner: &'a Interner,
     functions: BTreeMap<SymId, FunctionInfo>,
     methods: BTreeMap<(SymId, SymId), FunctionInfo>,
+    units: BTreeMap<String, Ty>,
     types: Arena<TypeInfo>,
     type_ids: BTreeMap<SymId, TypeId>,
     enums: Arena<EnumInfo>,
@@ -355,7 +366,13 @@ impl Checker<'_> {
     }
 
     pub(crate) fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
-        ty_from_summary_with(summary, &self.type_ids, &self.enum_ids, self.interner)
+        ty_from_summary_with(
+            summary,
+            &self.type_ids,
+            &self.enum_ids,
+            self.interner,
+            &self.units,
+        )
     }
 
     fn effects_contain(&self, name: &str) -> bool {
@@ -380,6 +397,7 @@ fn function_info(
     type_ids: &BTreeMap<SymId, TypeId>,
     enum_ids: &BTreeMap<SymId, EnumId>,
     interner: &Interner,
+    units: &BTreeMap<String, Ty>,
 ) -> FunctionInfo {
     let error_symbols = function
         .effects
@@ -396,13 +414,13 @@ fn function_info(
         params: function
             .params
             .iter()
-            .map(|param| ty_from_summary_with(Some(&param.ty), type_ids, enum_ids, interner))
+            .map(|param| ty_from_summary_with(Some(&param.ty), type_ids, enum_ids, interner, units))
             .collect(),
         param_modes: function.params.iter().map(|param| param.mode).collect(),
         ret: function
             .ret_ty
             .as_ref()
-            .map(|ty| ty_from_summary_with(Some(ty), type_ids, enum_ids, interner))
+            .map(|ty| ty_from_summary_with(Some(ty), type_ids, enum_ids, interner, units))
             .unwrap_or(Ty::Void),
         allowed: function.effects.allowed.clone(),
         forbidden: function.effects.forbidden.clone(),
