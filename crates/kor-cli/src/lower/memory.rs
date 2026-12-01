@@ -44,7 +44,6 @@ pub(super) fn store(
             vec![lowerer.state_ty],
         )
         .map_err(build_error)?;
-    lowerer.linear_ops = lowerer.linear_ops.saturating_add(1);
     lowerer.state = results.first().copied();
     Ok(())
 }

@@ -3,10 +3,9 @@
 use kor_base::SymId;
 use kor_hir::{HirBlock, HirExprId};
 use kor_kir::{KirRegionId, KirValId};
-use kor_sema::Ty;
 
 use super::expr::lower_expr;
-use super::memory::{alloc_slot, load, state_value, store, void};
+use super::memory::{state_value, void};
 use super::types::{build_error, kir_type};
 use super::{BranchStart, LocalSlot, LowerError, Lowerer};
 
@@ -21,16 +20,11 @@ pub(super) fn lower_if(
     let value_ty = lowerer.typed.expr_ty(expr);
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
-    let (then_region, then_ops) =
-        lower_if_branch(lowerer, Some(then_block), &slots, &value_ty, None)?;
-    let (else_region, _) = match else_branch {
-        Some(kor_hir::HirElse::Block(block)) => {
-            lower_if_branch(lowerer, Some(block), &slots, &value_ty, Some(then_ops))?
-        }
-        Some(kor_hir::HirElse::If(if_expr)) => {
-            lower_else_if_branch(lowerer, *if_expr, &slots, Some(then_ops))?
-        }
-        None => lower_if_branch(lowerer, None, &slots, &value_ty, Some(then_ops))?,
+    let then_region = lower_if_branch(lowerer, Some(then_block), &slots)?;
+    let else_region = match else_branch {
+        Some(kor_hir::HirElse::Block(block)) => lower_if_branch(lowerer, Some(block), &slots)?,
+        Some(kor_hir::HirElse::If(if_expr)) => lower_else_if_branch(lowerer, *if_expr, &slots)?,
+        None => lower_if_branch(lowerer, None, &slots)?,
     };
     let mut inputs = vec![branch_state];
     for (_, slot) in &slots {
@@ -57,11 +51,7 @@ fn lower_if_branch(
     lowerer: &mut Lowerer<'_>,
     block: Option<&HirBlock>,
     slots: &[(SymId, LocalSlot)],
-    _value_ty: &Ty,
-    target_linear_ops: Option<usize>,
-) -> Result<(KirRegionId, usize), LowerError> {
-    let saved_ops = lowerer.linear_ops;
-    lowerer.linear_ops = 0;
+) -> Result<KirRegionId, LowerError> {
     let (region, params, saved) = begin_branch(lowerer, slots)?;
     let value = if let Some(block) = block {
         let (value, _) = lowerer.lower_block(block)?;
@@ -69,46 +59,31 @@ fn lower_if_branch(
     } else {
         void(lowerer)?
     };
-    let branch_ops = lowerer.linear_ops;
-    if let Some(target) = target_linear_ops {
-        fill_linear_ops(lowerer, target.saturating_sub(branch_ops))?;
-    }
-    let actual_ops = lowerer.linear_ops;
     let state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
-    lowerer.linear_ops = saved_ops;
     lowerer
         .builder
         .finish_region(region, vec![value, state])
         .map_err(build_error)?;
     let _ = params;
-    Ok((region, actual_ops))
+    Ok(region)
 }
 
 fn lower_else_if_branch(
     lowerer: &mut Lowerer<'_>,
     if_expr: HirExprId,
     slots: &[(SymId, LocalSlot)],
-    target_linear_ops: Option<usize>,
-) -> Result<(KirRegionId, usize), LowerError> {
-    let saved_ops = lowerer.linear_ops;
-    lowerer.linear_ops = 0;
+) -> Result<KirRegionId, LowerError> {
     let (region, params, saved) = begin_branch(lowerer, slots)?;
     let value = lower_expr(lowerer, if_expr)?;
-    let branch_ops = lowerer.linear_ops;
-    if let Some(target) = target_linear_ops {
-        fill_linear_ops(lowerer, target.saturating_sub(branch_ops))?;
-    }
-    let actual_ops = lowerer.linear_ops;
     let state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
-    lowerer.linear_ops = saved_ops;
     lowerer
         .builder
         .finish_region(region, vec![value, state])
         .map_err(build_error)?;
     let _ = params;
-    Ok((region, actual_ops))
+    Ok(region)
 }
 
 pub(super) fn lower_while(
@@ -137,9 +112,8 @@ pub(super) fn lower_while(
 
     let condition = lower_expr(lowerer, cond)?;
     let branch_state = state_value(lowerer)?;
-    let (then_region, then_ops) =
-        lower_while_branch(lowerer, Some(body), &slots, branch_state, None)?;
-    let (else_region, _) = lower_while_branch(lowerer, None, &slots, branch_state, Some(then_ops))?;
+    let then_region = lower_while_branch(lowerer, Some(body), &slots, branch_state)?;
+    let else_region = lower_while_branch(lowerer, None, &slots, branch_state)?;
     let mut inputs = vec![branch_state];
     inputs.extend(body_params.iter().skip(1).copied());
     let mut result_types = vec![lowerer.state_ty];
@@ -182,44 +156,20 @@ fn lower_while_branch(
     block: Option<&HirBlock>,
     slots: &[(SymId, LocalSlot)],
     _base_state: KirValId,
-    target_linear_ops: Option<usize>,
-) -> Result<(KirRegionId, usize), LowerError> {
-    let saved_ops = lowerer.linear_ops;
-    lowerer.linear_ops = 0;
+) -> Result<KirRegionId, LowerError> {
     let (region, params, saved) = begin_branch(lowerer, slots)?;
     if let Some(block) = block {
         let _ = lowerer.lower_block(block)?;
     }
-    let branch_ops = lowerer.linear_ops;
-    if let Some(target) = target_linear_ops {
-        fill_linear_ops(lowerer, target.saturating_sub(branch_ops))?;
-    }
-    let actual_ops = lowerer.linear_ops;
     let state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
-    lowerer.linear_ops = saved_ops;
     let mut results = vec![state];
     results.extend(params.iter().skip(1).copied());
     lowerer
         .builder
         .finish_region(region, results)
         .map_err(build_error)?;
-    Ok((region, actual_ops))
-}
-
-fn fill_linear_ops(lowerer: &mut Lowerer<'_>, count: usize) -> Result<(), LowerError> {
-    if count == 0 {
-        return Ok(());
-    }
-    let slot = match lowerer.env.values().find(|slot| !slot.aggregate).cloned() {
-        Some(slot) => slot,
-        None => alloc_slot(lowerer, &Ty::I32)?,
-    };
-    for _ in 0..count {
-        let value = load(lowerer, slot.ptr, slot.ty.clone())?;
-        store(lowerer, slot.ptr, value)?;
-    }
-    Ok(())
+    Ok(region)
 }
 
 pub(super) fn begin_branch(

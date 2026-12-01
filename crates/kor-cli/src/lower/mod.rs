@@ -104,7 +104,6 @@ pub fn lower_to_kir(
         function_result_ty: void_ty,
         state: None,
         void_value: None,
-        linear_ops: 0,
     };
     for function in &typed.functions {
         let Some(hir_func) = hir.functions.get(function.func).cloned() else {
@@ -140,7 +139,6 @@ struct Lowerer<'a> {
     function_result_ty: KirTypeId,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
-    linear_ops: usize,
 }
 
 impl Lowerer<'_> {
