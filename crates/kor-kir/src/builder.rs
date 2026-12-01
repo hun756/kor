@@ -1,5 +1,7 @@
 //! Ergonomic, panic-free builder over the KOR-0 RVSDG model.
 
+use std::collections::HashMap;
+
 use crate::ir::{
     CallingConv, KirLambda, KirLambdaId, KirNode, KirOp, KirRegion, KirRegionId, KirValId,
     KirValue, Omega,
@@ -26,6 +28,7 @@ pub struct LambdaDraft {
 pub struct KirBuilder {
     omega: Omega,
     region_stack: Vec<KirRegionId>,
+    type_index: HashMap<KirType, KirTypeId>,
 }
 
 impl KirBuilder {
@@ -33,6 +36,7 @@ impl KirBuilder {
         Self {
             omega: Omega::new(name),
             region_stack: Vec::new(),
+            type_index: HashMap::new(),
         }
     }
 
@@ -77,12 +81,12 @@ impl KirBuilder {
     }
 
     fn intern_type(&mut self, ty: KirType) -> KirTypeId {
-        for (index, existing) in self.omega.types.iter() {
-            if *existing == ty {
-                return index;
-            }
+        if let Some(index) = self.type_index.get(&ty).copied() {
+            return index;
         }
-        self.omega.types.alloc(ty)
+        let index = self.omega.types.alloc(ty.clone());
+        self.type_index.insert(ty, index);
+        index
     }
 
     pub fn alloc_value(&mut self, ty: KirTypeId) -> KirValId {
@@ -273,7 +277,7 @@ impl KirBuilder {
             .ok_or(BuildError::NoCurrentRegion)?;
         let mut results = Vec::with_capacity(result_types.len());
         for ty in result_types {
-            if self.omega.types.iter().all(|(index, _)| index != ty) {
+            if ty.into_usize() >= self.omega.types.len() {
                 return Err(BuildError::UnknownType(ty));
             }
             results.push(self.alloc_value(ty));
