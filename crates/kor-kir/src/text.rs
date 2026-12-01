@@ -92,6 +92,24 @@ fn type_text(ty: &KirType) -> String {
             pointee.raw_u32(),
             if *mutable { "mut" } else { "imm" }
         ),
+        KirType::Struct {
+            name,
+            fields,
+            size,
+            align,
+            offsets,
+        } => format!(
+            "struct {} {{ fields=[{}] size={} align={} offsets=[{}] }}",
+            name,
+            type_list(fields),
+            size,
+            align,
+            offsets
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         KirType::Linear(inner) => format!("linear<@t{}>", inner.raw_u32()),
         KirType::State(kind) => match kind {
             StateKind::Mem => "state.mem".into(),
@@ -196,6 +214,15 @@ fn write_op(output: &mut String, node: &KirNode) {
         KirOp::StackSlot { elem_ty } => {
             write!(output, "stack.slot @t{}", elem_ty.raw_u32())
         }
+        KirOp::FieldPtr {
+            base_ptr,
+            field_index,
+            byte_offset,
+        } => write!(
+            output,
+            "field.ptr @v{} index={field_index} offset={byte_offset}",
+            base_ptr.raw_u32()
+        ),
         KirOp::MemLoad { mem, ptr } => {
             write!(output, "mem.load @v{}, @v{}", mem.raw_u32(), ptr.raw_u32())
         }

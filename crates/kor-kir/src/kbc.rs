@@ -474,6 +474,9 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
             KirType::Ptr { pointee, .. } | KirType::Linear(pointee) => {
                 (pointee.raw_u32() as usize) < type_len
             }
+            KirType::Struct { fields, .. } => {
+                fields.iter().all(|id| (id.raw_u32() as usize) < type_len)
+            }
             KirType::Result { ok, err } => {
                 (ok.raw_u32() as usize) < type_len && (err.raw_u32() as usize) < type_len
             }
@@ -641,6 +644,26 @@ fn write_type(output: &mut Vec<u8>, ty: &KirType) {
                 write_u32(output, result.raw_u32());
             }
         }
+        KirType::Struct {
+            name,
+            fields,
+            size,
+            align,
+            offsets,
+        } => {
+            write_u8(output, 19);
+            write_string(output, name);
+            write_u32(output, fields.len() as u32);
+            for field in fields {
+                write_u32(output, field.raw_u32());
+            }
+            write_u32(output, *size);
+            write_u32(output, *align);
+            write_u32(output, offsets.len() as u32);
+            for offset in offsets {
+                write_u32(output, *offset);
+            }
+        }
     }
 }
 
@@ -681,6 +704,24 @@ fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
             let results = read_type_ids(reader)?;
             KirType::FnSig { params, results }
         }
+        19 => {
+            let name = reader.string()?;
+            let fields = read_type_ids(reader)?;
+            let size = reader.u32()?;
+            let align = reader.u32()?;
+            let count = reader.u32()? as usize;
+            let mut offsets = Vec::with_capacity(count);
+            for _ in 0..count {
+                offsets.push(reader.u32()?);
+            }
+            KirType::Struct {
+                name,
+                fields,
+                size,
+                align,
+                offsets,
+            }
+        }
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }
@@ -714,6 +755,7 @@ fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::Consume(_) => 24,
         KirOp::OpaqueBarrier(_) => 25,
         KirOp::Trap { .. } => 26,
+        KirOp::FieldPtr { .. } => 27,
     };
     write_u8(output, tag);
     match op {
@@ -770,6 +812,15 @@ fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_id_list(output, args);
         }
         KirOp::StackSlot { elem_ty } => write_u32(output, elem_ty.raw_u32()),
+        KirOp::FieldPtr {
+            base_ptr,
+            field_index,
+            byte_offset,
+        } => {
+            write_u32(output, base_ptr.raw_u32());
+            write_u32(output, *field_index);
+            write_u32(output, *byte_offset);
+        }
         KirOp::MemLoad { mem, ptr } => {
             write_u32(output, mem.raw_u32());
             write_u32(output, ptr.raw_u32());
@@ -851,6 +902,11 @@ fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         25 => KirOp::OpaqueBarrier(read_idx(reader)?),
         26 => KirOp::Trap {
             code: reader.u16()?,
+        },
+        27 => KirOp::FieldPtr {
+            base_ptr: read_idx(reader)?,
+            field_index: reader.u32()?,
+            byte_offset: reader.u32()?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

@@ -32,6 +32,13 @@ pub enum KirType {
         pointee: KirTypeId,
         mutable: bool,
     },
+    Struct {
+        name: String,
+        fields: Vec<KirTypeId>,
+        size: u32,
+        align: u32,
+        offsets: Vec<u32>,
+    },
     Linear(KirTypeId),
     State(StateKind),
     Result {

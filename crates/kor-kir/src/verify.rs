@@ -434,6 +434,79 @@ fn check_node(
                 ));
             }
         }
+        KirOp::FieldPtr {
+            base_ptr,
+            field_index,
+            byte_offset,
+        } => {
+            let Some(base_ty) = omega.value_type(base_ptr) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown FieldPtr base",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::Ptr { pointee, mutable }) = omega.types.get(base_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FieldPtr base must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::Struct {
+                fields, offsets, ..
+            }) = omega.types.get(*pointee)
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FieldPtr base must point to a struct",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let index = usize::try_from(field_index).unwrap_or(usize::MAX);
+            let Some(field_ty) = fields.get(index) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FieldPtr index is out of bounds",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if offsets.get(index) != Some(&byte_offset) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FieldPtr byte offset does not match the layout",
+                    region,
+                    node_id,
+                ));
+            }
+            let expected = KirType::Ptr {
+                pointee: *field_ty,
+                mutable: *mutable,
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| ty == &expected,
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FieldPtr result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::MemLoad { mem, ptr } => {
             let Some(mem_ty) = omega.value_type(mem) else {
                 errors.push(node_error(
