@@ -75,6 +75,8 @@ pub enum KirOp {
     AddExact(KirValId, KirValId),
     SubExact(KirValId, KirValId),
     MulExact(KirValId, KirValId),
+    DivExact(KirValId, KirValId),
+    RemExact(KirValId, KirValId),
     AddWrap(KirValId, KirValId),
     SubWrap(KirValId, KirValId),
     MulWrap(KirValId, KirValId),
@@ -120,6 +122,17 @@ pub enum KirOp {
     },
     Consume(KirValId),
     OpaqueBarrier(KirValId),
+    ResultOk {
+        ok_val: Option<KirValId>,
+        result_ty: KirTypeId,
+    },
+    ResultErr {
+        err_val: KirValId,
+        result_ty: KirTypeId,
+    },
+    ResultIsOk(KirValId),
+    ResultUnwrapOk(KirValId),
+    ResultUnwrapErr(KirValId),
     Trap {
         code: u16,
     },
@@ -136,6 +149,8 @@ impl KirOp {
             Self::AddExact(a, b)
             | Self::SubExact(a, b)
             | Self::MulExact(a, b)
+            | Self::DivExact(a, b)
+            | Self::RemExact(a, b)
             | Self::AddWrap(a, b)
             | Self::SubWrap(a, b)
             | Self::MulWrap(a, b)
@@ -160,6 +175,11 @@ impl KirOp {
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
             Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],
+            Self::ResultOk { ok_val, .. } => ok_val.iter().copied().collect(),
+            Self::ResultErr { err_val, .. } => vec![*err_val],
+            Self::ResultIsOk(value)
+            | Self::ResultUnwrapOk(value)
+            | Self::ResultUnwrapErr(value) => vec![*value],
         }
     }
 }

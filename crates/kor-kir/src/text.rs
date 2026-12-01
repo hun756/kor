@@ -165,6 +165,8 @@ fn write_op(output: &mut String, node: &KirNode) {
         KirOp::AddExact(a, b) => write_binary(output, "add.exact", *a, *b),
         KirOp::SubExact(a, b) => write_binary(output, "sub.exact", *a, *b),
         KirOp::MulExact(a, b) => write_binary(output, "mul.exact", *a, *b),
+        KirOp::DivExact(a, b) => write_binary(output, "div.exact", *a, *b),
+        KirOp::RemExact(a, b) => write_binary(output, "rem.exact", *a, *b),
         KirOp::AddWrap(a, b) => write_binary(output, "add.wrap", *a, *b),
         KirOp::SubWrap(a, b) => write_binary(output, "sub.wrap", *a, *b),
         KirOp::MulWrap(a, b) => write_binary(output, "mul.wrap", *a, *b),
@@ -236,6 +238,28 @@ fn write_op(output: &mut String, node: &KirNode) {
         KirOp::Consume(value) => write!(output, "consume @v{}", value.raw_u32()),
         KirOp::OpaqueBarrier(value) => {
             write!(output, "opaque.barrier @v{}", value.raw_u32())
+        }
+        KirOp::ResultOk { ok_val, result_ty } => match ok_val {
+            Some(value) => write!(
+                output,
+                "result.ok @v{} : @t{}",
+                value.raw_u32(),
+                result_ty.raw_u32()
+            ),
+            None => write!(output, "result.ok - : @t{}", result_ty.raw_u32()),
+        },
+        KirOp::ResultErr { err_val, result_ty } => write!(
+            output,
+            "result.err @v{} : @t{}",
+            err_val.raw_u32(),
+            result_ty.raw_u32()
+        ),
+        KirOp::ResultIsOk(value) => write!(output, "result.is_ok @v{}", value.raw_u32()),
+        KirOp::ResultUnwrapOk(value) => {
+            write!(output, "result.unwrap_ok @v{}", value.raw_u32())
+        }
+        KirOp::ResultUnwrapErr(value) => {
+            write!(output, "result.unwrap_err @v{}", value.raw_u32())
         }
         KirOp::Trap { code } => write!(output, "trap {code}"),
     };

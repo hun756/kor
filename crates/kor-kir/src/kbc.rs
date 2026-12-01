@@ -756,6 +756,13 @@ fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::OpaqueBarrier(_) => 25,
         KirOp::Trap { .. } => 26,
         KirOp::FieldPtr { .. } => 27,
+        KirOp::DivExact(..) => 28,
+        KirOp::RemExact(..) => 29,
+        KirOp::ResultOk { .. } => 30,
+        KirOp::ResultErr { .. } => 31,
+        KirOp::ResultIsOk(_) => 32,
+        KirOp::ResultUnwrapOk(_) => 33,
+        KirOp::ResultUnwrapErr(_) => 34,
     };
     write_u8(output, tag);
     match op {
@@ -771,6 +778,8 @@ fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AddExact(a, b)
         | KirOp::SubExact(a, b)
         | KirOp::MulExact(a, b)
+        | KirOp::DivExact(a, b)
+        | KirOp::RemExact(a, b)
         | KirOp::AddWrap(a, b)
         | KirOp::SubWrap(a, b)
         | KirOp::MulWrap(a, b)
@@ -831,6 +840,17 @@ fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, value.raw_u32());
         }
         KirOp::Consume(value) | KirOp::OpaqueBarrier(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::ResultOk { ok_val, result_ty } => {
+            write_optional_idx(output, *ok_val);
+            write_u32(output, result_ty.raw_u32());
+        }
+        KirOp::ResultErr { err_val, result_ty } => {
+            write_u32(output, err_val.raw_u32());
+            write_u32(output, result_ty.raw_u32());
+        }
+        KirOp::ResultIsOk(value) | KirOp::ResultUnwrapOk(value) | KirOp::ResultUnwrapErr(value) => {
             write_u32(output, value.raw_u32());
         }
         KirOp::Trap { code } => write_u16(output, *code),
@@ -908,6 +928,19 @@ fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             field_index: reader.u32()?,
             byte_offset: reader.u32()?,
         },
+        28 => KirOp::DivExact(read_idx(reader)?, read_idx(reader)?),
+        29 => KirOp::RemExact(read_idx(reader)?, read_idx(reader)?),
+        30 => KirOp::ResultOk {
+            ok_val: read_optional_idx(reader)?,
+            result_ty: read_idx(reader)?,
+        },
+        31 => KirOp::ResultErr {
+            err_val: read_idx(reader)?,
+            result_ty: read_idx(reader)?,
+        },
+        32 => KirOp::ResultIsOk(read_idx(reader)?),
+        33 => KirOp::ResultUnwrapOk(read_idx(reader)?),
+        34 => KirOp::ResultUnwrapErr(read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }
@@ -976,6 +1009,10 @@ fn write_string(output: &mut Vec<u8>, value: &str) {
 
 fn write_u8(output: &mut Vec<u8>, value: u8) {
     output.push(value);
+}
+
+fn write_optional_idx<T>(output: &mut Vec<u8>, value: Option<Idx<T>>) {
+    write_u32(output, value.map_or(u32::MAX, |idx| idx.raw_u32()));
 }
 
 fn write_u16(output: &mut Vec<u8>, value: u16) {
@@ -1129,6 +1166,86 @@ mod tests {
         assert_eq!(decoded.omega.nodes.len(), omega.nodes.len());
         assert_eq!(decoded.allowed_cap_mask, u64::MAX);
         assert_eq!(decoded.proof.lambda_count, 1);
+    }
+
+    #[test]
+    fn kbc_round_trips_result_operations() {
+        let mut builder = KirBuilder::new("result");
+        let i32_ty = builder.ty_i32();
+        let u8_ty = builder.ty(KirType::U8);
+        let bool_ty = builder.ty_bool();
+        let result_ty = builder.ty(KirType::Result {
+            ok: i32_ty,
+            err: u8_ty,
+        });
+        let region = builder.begin_region(Vec::new()).unwrap();
+        let payload = builder
+            .emit_op(
+                KirOp::ConstInt {
+                    ty: i32_ty,
+                    value: 7,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0];
+        let ok = builder
+            .emit_op(
+                KirOp::ResultOk {
+                    ok_val: Some(payload),
+                    result_ty,
+                },
+                vec![result_ty],
+            )
+            .unwrap()[0];
+        let is_ok = builder
+            .emit_op(KirOp::ResultIsOk(ok), vec![bool_ty])
+            .unwrap()[0];
+        let unwrapped = builder
+            .emit_op(KirOp::ResultUnwrapOk(ok), vec![i32_ty])
+            .unwrap()[0];
+        let err_code = builder
+            .emit_op(
+                KirOp::ConstInt {
+                    ty: u8_ty,
+                    value: 1,
+                },
+                vec![u8_ty],
+            )
+            .unwrap()[0];
+        let err = builder
+            .emit_op(
+                KirOp::ResultErr {
+                    err_val: err_code,
+                    result_ty,
+                },
+                vec![result_ty],
+            )
+            .unwrap()[0];
+        let unwrapped_err = builder
+            .emit_op(KirOp::ResultUnwrapErr(err), vec![u8_ty])
+            .unwrap()[0];
+        let quotient = builder
+            .emit_op(KirOp::DivExact(payload, payload), vec![i32_ty])
+            .unwrap()[0];
+        let remainder = builder
+            .emit_op(KirOp::RemExact(payload, payload), vec![i32_ty])
+            .unwrap()[0];
+        builder
+            .finish_region(
+                region,
+                vec![is_ok, unwrapped, unwrapped_err, quotient, remainder],
+            )
+            .unwrap();
+        let sig = builder.ty_fn_sig(Vec::new(), vec![bool_ty, i32_ty, u8_ty, i32_ty, i32_ty]);
+        let lambda = builder.begin_lambda("main", sig, CallingConv::Kor);
+        builder.finish_lambda(lambda, region);
+        let omega = builder.finish();
+
+        let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+        let decoded = decode_kbc(&bytes).unwrap();
+        assert_eq!(decoded.omega, omega);
+        assert!(crate::verify::verify_module(&decoded.omega, u64::MAX).is_ok());
+        assert!(crate::text::emit_text(&decoded.omega).contains("result.unwrap_ok"));
     }
 
     #[test]

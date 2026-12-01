@@ -210,6 +210,9 @@ fn check_node(
         | KirOp::MulSat(a, b) => {
             check_same_binary_types(omega, a, b, results, region, node_id, errors);
         }
+        KirOp::DivExact(a, b) | KirOp::RemExact(a, b) => {
+            check_same_binary_types(omega, a, b, results, region, node_id, errors);
+        }
         KirOp::CmpEq(a, b)
         | KirOp::CmpNe(a, b)
         | KirOp::CmpSlt(a, b)
@@ -622,6 +625,132 @@ fn check_node(
             }
         }
         KirOp::OpaqueBarrier(_) => {}
+        KirOp::ResultOk { ok_val, result_ty } => {
+            let Some(KirType::Result { ok, .. }) = omega.types.get(result_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultOk result type is not a result",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let payload_matches = match ok_val {
+                Some(value) => omega
+                    .value_type(value)
+                    .is_some_and(|ty| same_type(omega, ty, *ok)),
+                None => matches!(omega.types.get(*ok), Some(KirType::Void)),
+            };
+            if !payload_matches
+                || !result_matches(omega, results, &[result_ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultOk payload or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::ResultErr { err_val, result_ty } => {
+            let Some(KirType::Result { err, .. }) = omega.types.get(result_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultErr result type is not a result",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let payload_matches = omega
+                .value_type(err_val)
+                .is_some_and(|ty| same_type(omega, ty, *err));
+            if !payload_matches
+                || !result_matches(omega, results, &[result_ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultErr payload or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::ResultIsOk(value) => {
+            let is_result = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Result { .. }));
+            if !is_result
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| matches!(ty, KirType::Bool),
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultIsOk operand or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::ResultUnwrapOk(value) => {
+            let ok_ty = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .and_then(|ty| match ty {
+                    KirType::Result { ok, .. } => Some(*ok),
+                    _ => None,
+                });
+            let Some(ok_ty) = ok_ty else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultUnwrapOk operand is not a result",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !result_matches(omega, results, &[ok_ty], region, node_id, errors) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultUnwrapOk result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::ResultUnwrapErr(value) => {
+            let err_ty = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .and_then(|ty| match ty {
+                    KirType::Result { err, .. } => Some(*err),
+                    _ => None,
+                });
+            let Some(err_ty) = err_ty else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultUnwrapErr operand is not a result",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !result_matches(omega, results, &[err_ty], region, node_id, errors) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ResultUnwrapErr result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::Trap { .. } => {
             if !results.is_empty() {
                 errors.push(node_error(
@@ -891,9 +1020,7 @@ fn linear_consumption_count(omega: &Omega, region: &crate::ir::KirRegion) -> usi
         .nodes
         .iter()
         .filter_map(|node| omega.nodes.get(*node))
-        .filter(|node| {
-            matches!(node.op, KirOp::Consume(_)) || matches!(node.op, KirOp::MemStore { .. })
-        })
+        .filter(|node| matches!(node.op, KirOp::Consume(_)))
         .count()
 }
 
