@@ -33,6 +33,16 @@ pub enum KirType {
         mutable: bool,
     },
     Option(KirTypeId),
+    Array {
+        elem: KirTypeId,
+        len: u64,
+        stride: u32,
+        align: u32,
+    },
+    Slice {
+        elem: KirTypeId,
+        mutable: bool,
+    },
     Struct {
         name: String,
         fields: Vec<KirTypeId>,

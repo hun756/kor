@@ -3,7 +3,7 @@
 use crate::types::{KirType, KirTypeId, StateKind};
 
 use super::KbcError;
-use super::codec::{Reader, read_idx, write_string, write_u8, write_u32};
+use super::codec::{Reader, read_idx, write_string, write_u8, write_u32, write_u64};
 
 pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
     match ty {
@@ -82,6 +82,23 @@ pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
             write_u8(output, 20);
             write_u32(output, inner.raw_u32());
         }
+        KirType::Array {
+            elem,
+            len,
+            stride,
+            align,
+        } => {
+            write_u8(output, 21);
+            write_u32(output, elem.raw_u32());
+            write_u64(output, *len);
+            write_u32(output, *stride);
+            write_u32(output, *align);
+        }
+        KirType::Slice { elem, mutable } => {
+            write_u8(output, 22);
+            write_u32(output, elem.raw_u32());
+            write_u8(output, u8::from(*mutable));
+        }
     }
 }
 
@@ -141,6 +158,16 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
             }
         }
         20 => KirType::Option(read_idx(reader)?),
+        21 => KirType::Array {
+            elem: read_idx(reader)?,
+            len: reader.u64()?,
+            stride: reader.u32()?,
+            align: reader.u32()?,
+        },
+        22 => KirType::Slice {
+            elem: read_idx(reader)?,
+            mutable: reader.u8()? != 0,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }

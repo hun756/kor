@@ -786,6 +786,209 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::ElemPtr {
+            base_ptr,
+            index,
+            elem_stride,
+        } => {
+            let base = omega
+                .value_type(base_ptr)
+                .and_then(|ty| omega.types.get(ty));
+            let index_ok = omega
+                .value_type(index)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Usize));
+            let Some(KirType::Ptr { pointee, mutable }) = base else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ElemPtr base must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let elem = match omega.types.get(*pointee) {
+                Some(KirType::Array { elem, stride, .. }) => {
+                    if *stride != elem_stride {
+                        errors.push(node_error(
+                            DiagCode::KirPortTypeMismatch,
+                            "ElemPtr stride does not match the array layout",
+                            region,
+                            node_id,
+                        ));
+                    }
+                    Some(*elem)
+                }
+                Some(_) => Some(*pointee),
+                None => None,
+            };
+            let Some(elem) = elem else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ElemPtr base pointee is unknown",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !index_ok
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| {
+                        matches!(
+                            ty,
+                            KirType::Ptr {
+                                pointee,
+                                mutable: result_mutable,
+                            } if *pointee == elem && *result_mutable == *mutable
+                        )
+                    },
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "ElemPtr requires a usize index and matching element pointer result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::BoundsCheck { index, len } => {
+            let operands_ok = omega
+                .value_type(index)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Usize))
+                && omega
+                    .value_type(len)
+                    .and_then(|ty| omega.types.get(ty))
+                    .is_some_and(|ty| matches!(ty, KirType::Usize));
+            if !operands_ok || !results.is_empty() {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "BoundsCheck requires usize operands and no results",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::SliceMake { ptr, len, slice_ty } => {
+            let expected = match omega.types.get(slice_ty) {
+                Some(KirType::Slice { elem, mutable }) => Some((*elem, *mutable)),
+                _ => None,
+            };
+            let Some((slice_elem, slice_mutable)) = expected else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SliceMake type is not a slice",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let ptr_info = omega.value_type(ptr).and_then(|ty| omega.types.get(ty));
+            let ptr_ok = match ptr_info {
+                Some(KirType::Ptr {
+                    pointee,
+                    mutable: true,
+                }) => match omega.types.get(*pointee) {
+                    Some(KirType::Array { elem, .. }) => *elem == slice_elem,
+                    Some(_) => *pointee == slice_elem,
+                    None => false,
+                },
+                Some(KirType::Ptr {
+                    pointee,
+                    mutable: false,
+                }) => {
+                    if slice_mutable {
+                        false
+                    } else {
+                        match omega.types.get(*pointee) {
+                            Some(KirType::Array { elem, .. }) => *elem == slice_elem,
+                            Some(_) => *pointee == slice_elem,
+                            None => false,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            let len_ok = omega
+                .value_type(len)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Usize));
+            if !ptr_ok
+                || !len_ok
+                || !result_matches(omega, results, &[slice_ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SliceMake pointer, length or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::SlicePtr(value) => {
+            let slice = omega.value_type(value).and_then(|ty| omega.types.get(ty));
+            let Some(KirType::Slice { elem, mutable }) = slice else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SlicePtr operand is not a slice",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| {
+                    matches!(
+                        ty,
+                        KirType::Ptr {
+                            pointee,
+                            mutable: result_mutable,
+                        } if *pointee == *elem && *result_mutable == *mutable
+                    )
+                },
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SlicePtr requires a pointer result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::SliceLen(value) => {
+            let is_slice = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Slice { .. }));
+            if !is_slice
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| matches!(ty, KirType::Usize),
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SliceLen requires a slice operand and usize result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
     }
 }
 

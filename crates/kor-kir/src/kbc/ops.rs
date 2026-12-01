@@ -53,6 +53,11 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::SubChecked(..) => 40,
         KirOp::MulChecked(..) => 41,
         KirOp::DivChecked(..) => 42,
+        KirOp::ElemPtr { .. } => 43,
+        KirOp::BoundsCheck { .. } => 44,
+        KirOp::SliceMake { .. } => 45,
+        KirOp::SlicePtr(_) => 46,
+        KirOp::SliceLen(_) => 47,
     };
     write_u8(output, tag);
     match op {
@@ -158,6 +163,27 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, a.raw_u32());
             write_u32(output, b.raw_u32());
         }
+        KirOp::ElemPtr {
+            base_ptr,
+            index,
+            elem_stride,
+        } => {
+            write_u32(output, base_ptr.raw_u32());
+            write_u32(output, index.raw_u32());
+            write_u32(output, *elem_stride);
+        }
+        KirOp::BoundsCheck { index, len } => {
+            write_u32(output, index.raw_u32());
+            write_u32(output, len.raw_u32());
+        }
+        KirOp::SliceMake { ptr, len, slice_ty } => {
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, len.raw_u32());
+            write_u32(output, slice_ty.raw_u32());
+        }
+        KirOp::SlicePtr(value) | KirOp::SliceLen(value) => {
+            write_u32(output, value.raw_u32());
+        }
         KirOp::Trap { code } => write_u16(output, *code),
     }
 }
@@ -259,6 +285,22 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         40 => KirOp::SubChecked(read_idx(reader)?, read_idx(reader)?),
         41 => KirOp::MulChecked(read_idx(reader)?, read_idx(reader)?),
         42 => KirOp::DivChecked(read_idx(reader)?, read_idx(reader)?),
+        43 => KirOp::ElemPtr {
+            base_ptr: read_idx(reader)?,
+            index: read_idx(reader)?,
+            elem_stride: reader.u32()?,
+        },
+        44 => KirOp::BoundsCheck {
+            index: read_idx(reader)?,
+            len: read_idx(reader)?,
+        },
+        45 => KirOp::SliceMake {
+            ptr: read_idx(reader)?,
+            len: read_idx(reader)?,
+            slice_ty: read_idx(reader)?,
+        },
+        46 => KirOp::SlicePtr(read_idx(reader)?),
+        47 => KirOp::SliceLen(read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }

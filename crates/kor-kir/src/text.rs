@@ -93,6 +93,20 @@ fn type_text(ty: &KirType) -> String {
             if *mutable { "mut" } else { "imm" }
         ),
         KirType::Option(inner) => format!("option<@t{}>", inner.raw_u32()),
+        KirType::Array {
+            elem,
+            len,
+            stride,
+            align,
+        } => format!(
+            "array<@t{}; {len}; stride={stride}; align={align}>",
+            elem.raw_u32()
+        ),
+        KirType::Slice { elem, mutable } => format!(
+            "slice<@t{}, {}>",
+            elem.raw_u32(),
+            if *mutable { "mut" } else { "imm" }
+        ),
         KirType::Struct {
             name,
             fields,
@@ -255,6 +269,33 @@ fn write_op(output: &mut String, node: &KirNode) {
         }
         KirOp::OptionIsSome(value) => write!(output, "option.is_some @v{}", value.raw_u32()),
         KirOp::OptionUnwrap(value) => write!(output, "option.unwrap @v{}", value.raw_u32()),
+        KirOp::ElemPtr {
+            base_ptr,
+            index,
+            elem_stride,
+        } => write!(
+            output,
+            "elem.ptr @v{}, @v{} stride={elem_stride}",
+            base_ptr.raw_u32(),
+            index.raw_u32()
+        ),
+        KirOp::BoundsCheck { index, len } => {
+            write!(
+                output,
+                "bounds.check @v{}, @v{}",
+                index.raw_u32(),
+                len.raw_u32()
+            )
+        }
+        KirOp::SliceMake { ptr, len, slice_ty } => write!(
+            output,
+            "slice.make @v{}, @v{} : @t{}",
+            ptr.raw_u32(),
+            len.raw_u32(),
+            slice_ty.raw_u32()
+        ),
+        KirOp::SlicePtr(value) => write!(output, "slice.ptr @v{}", value.raw_u32()),
+        KirOp::SliceLen(value) => write!(output, "slice.len @v{}", value.raw_u32()),
         KirOp::ResultOk { ok_val, result_ty } => match ok_val {
             Some(value) => write!(
                 output,

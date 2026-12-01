@@ -146,6 +146,22 @@ pub enum KirOp {
     SubChecked(KirValId, KirValId),
     MulChecked(KirValId, KirValId),
     DivChecked(KirValId, KirValId),
+    ElemPtr {
+        base_ptr: KirValId,
+        index: KirValId,
+        elem_stride: u32,
+    },
+    BoundsCheck {
+        index: KirValId,
+        len: KirValId,
+    },
+    SliceMake {
+        ptr: KirValId,
+        len: KirValId,
+        slice_ty: KirTypeId,
+    },
+    SlicePtr(KirValId),
+    SliceLen(KirValId),
     Trap {
         code: u16,
     },
@@ -200,6 +216,12 @@ impl KirOp {
             | Self::SubChecked(a, b)
             | Self::MulChecked(a, b)
             | Self::DivChecked(a, b) => vec![*a, *b],
+            Self::ElemPtr {
+                base_ptr, index, ..
+            } => vec![*base_ptr, *index],
+            Self::BoundsCheck { index, len } => vec![*index, *len],
+            Self::SliceMake { ptr, len, .. } => vec![*ptr, *len],
+            Self::SlicePtr(value) | Self::SliceLen(value) => vec![*value],
         }
     }
 }
