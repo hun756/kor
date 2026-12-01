@@ -32,7 +32,15 @@ fn collect_files(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), Stri
         let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
         let path = entry.path();
         if path.is_dir() {
-            collect_files(&path, output)?;
+            let main = path.join("main.kr");
+            let app_main = path.join("app").join("main.kr");
+            if main.exists() {
+                output.push(main);
+            } else if app_main.exists() {
+                output.push(app_main);
+            } else {
+                collect_files(&path, output)?;
+            }
         } else if path.extension().and_then(|extension| extension.to_str()) == Some("kr") {
             output.push(path);
         }
@@ -85,6 +93,15 @@ fn prepare_fixture(path: &Path, root: &Path, fixtures: &Path) -> Result<Prepared
         fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
+    if path.file_name().and_then(|name| name.to_str()) == Some("main.kr")
+        && let Some(directory) = path.parent()
+        && path
+            .strip_prefix(fixtures)
+            .map(|relative| relative.components().count() > 2)
+            .unwrap_or(false)
+    {
+        copy_tree(directory, sanitized.parent().unwrap_or(root))?;
+    }
     fs::write(&sanitized, sanitized_source)
         .map_err(|error| format!("failed to write {}: {error}", sanitized.display()))?;
 
@@ -93,6 +110,30 @@ fn prepare_fixture(path: &Path, root: &Path, fixtures: &Path) -> Result<Prepared
         sanitized,
         expected,
     })
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
+    let entries = fs::read_dir(source)
+        .map_err(|error| format!("failed to read {}: {error}", source.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("failed to read entry: {error}"))?;
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            fs::copy(&path, &target).map_err(|error| {
+                format!(
+                    "failed to copy {} to {}: {error}",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn run_fixture(binary: &Path, fixture: &PreparedFixture) -> Result<(), String> {
