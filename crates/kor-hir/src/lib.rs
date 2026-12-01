@@ -91,6 +91,15 @@ pub struct TypeDeclSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDeclSummary {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub backing_ty: Option<TypeRefSummary>,
+    pub variants: Vec<SymId>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportItemSummary {
     pub path: String,
     pub alias: Option<String>,
@@ -114,6 +123,7 @@ pub struct ItemTree {
     pub profiles: ProfileSet,
     pub imports: Vec<ImportItemSummary>,
     pub types: Vec<TypeDeclSummary>,
+    pub enums: Vec<EnumDeclSummary>,
     pub functions: Vec<FuncSigItem>,
     pub hash: ContentHash,
 }
@@ -133,6 +143,7 @@ pub struct KriInterface {
     pub profiles: ProfileSet,
     pub exported_functions: Vec<ExportFuncSummary>,
     pub exported_types: Vec<TypeDeclSummary>,
+    pub exported_enums: Vec<EnumDeclSummary>,
     pub kri_hash: ContentHash,
 }
 
@@ -177,6 +188,12 @@ pub enum HirExprKind {
     FieldAccess {
         base: HirExprId,
         field: SymId,
+    },
+    Try(HirExprId),
+    Throw(HirExprId),
+    Catch {
+        expr: HirExprId,
+        fallback: HirExprId,
     },
     If {
         cond: HirExprId,
@@ -255,9 +272,26 @@ pub enum HirStmtKind {
     Return {
         value: Option<HirExprId>,
     },
+    Guard {
+        cond: HirExprId,
+        else_block: HirBlock,
+        span: TextSpan,
+    },
+    Defer {
+        kind: DeferKind,
+        body: HirExprId,
+        span: TextSpan,
+    },
     Expr {
         expr: HirExprId,
     },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DeferKind {
+    Defer,
+    Errdefer,
+    Okdefer,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,12 +323,22 @@ pub struct HirFieldDecl {
     pub visibility: Visibility,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirEnumDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub backing_ty: Option<TypeRefSummary>,
+    pub variants: Vec<SymId>,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirModule {
     pub exprs: Arena<HirExpr>,
     pub stmts: Arena<HirStmt>,
     pub functions: Arena<HirFunc>,
     pub types: Arena<HirTypeDecl>,
+    pub enums: Arena<HirEnumDecl>,
 }
 
 impl Default for HirModule {
@@ -304,6 +348,7 @@ impl Default for HirModule {
             stmts: Arena::new(),
             functions: Arena::new(),
             types: Arena::new(),
+            enums: Arena::new(),
         }
     }
 }
@@ -348,6 +393,7 @@ pub fn lower_cst_to_hir(
         .collect::<Vec<_>>();
 
     let mut types = Vec::new();
+    let mut enums = Vec::new();
     let mut functions = Vec::new();
     for item in root.items() {
         if let Some(struct_decl) = item.struct_decl() {
@@ -361,6 +407,9 @@ pub fn lower_cst_to_hir(
             };
             let summary = lowerer.lower_class_decl(kind, &class_decl);
             types.push(summary);
+        } else if let Some(enum_decl) = item.enum_decl() {
+            let summary = lowerer.lower_enum_decl(&enum_decl);
+            enums.push(summary);
         } else if let Some(func) = item.func_decl() {
             let (summary, hir_func) = lowerer.lower_func(&func, module_profiles);
             functions.push(summary);
@@ -374,6 +423,7 @@ pub fn lower_cst_to_hir(
         module_profiles,
         &imports,
         &types,
+        &enums,
         &functions,
     );
     let item_tree = ItemTree {
@@ -381,6 +431,7 @@ pub fn lower_cst_to_hir(
         profiles: module_profiles,
         imports,
         types,
+        enums,
         functions,
         hash: item_hash,
     };
@@ -413,18 +464,27 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .cloned()
         .collect::<Vec<_>>();
     exported_types.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_enums = item_tree
+        .enums
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_enums.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let kri_hash = interface_hash(
         interner,
         item_tree.module_path.as_deref(),
         item_tree.profiles,
         &exported,
         &exported_types,
+        &exported_enums,
     );
     KriInterface {
         module_path: item_tree.module_path.clone(),
         profiles: item_tree.profiles,
         exported_functions: exported,
         exported_types,
+        exported_enums,
         kri_hash,
     }
 }
@@ -489,6 +549,35 @@ impl HirLowerer<'_> {
             span,
         });
         summary
+    }
+
+    fn lower_enum_decl(&mut self, decl: &ast::EnumDecl) -> EnumDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let backing_ty = decl.backing().as_ref().map(|ty| type_ref_summary(Some(ty)));
+        let variants = decl
+            .enum_variants()
+            .filter_map(|variant| variant.name())
+            .map(|token| self.interner.intern(token.text()))
+            .collect::<Vec<_>>();
+        self.module.enums.alloc(HirEnumDecl {
+            name,
+            visibility,
+            backing_ty: backing_ty.clone(),
+            variants: variants.clone(),
+            span,
+        });
+        EnumDeclSummary {
+            name,
+            visibility,
+            backing_ty,
+            variants,
+            span,
+        }
     }
 
     fn lower_field_decl(&mut self, field: &ast::FieldDecl) -> (FieldDeclSummary, HirFieldDecl) {
@@ -637,6 +726,35 @@ impl HirLowerer<'_> {
                     .value()
                     .map(|expression| self.lower_expr(&expression)),
             }
+        } else if let Some(guard) = stmt.guard_stmt() {
+            HirStmtKind::Guard {
+                cond: guard
+                    .cond()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                else_block: guard
+                    .else_block()
+                    .map(|block| self.lower_block(&block))
+                    .unwrap_or(HirBlock {
+                        span,
+                        stmts: Vec::new(),
+                    }),
+                span,
+            }
+        } else if let Some(defer) = stmt.defer_stmt() {
+            let kind = match defer.kind().map(|token| token.kind()) {
+                Some(SyntaxKind::Errdefer) => DeferKind::Errdefer,
+                Some(SyntaxKind::Okdefer) => DeferKind::Okdefer,
+                _ => DeferKind::Defer,
+            };
+            HirStmtKind::Defer {
+                kind,
+                body: defer
+                    .body()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                span,
+            }
         } else {
             let expr_stmt = stmt.expr_stmt()?;
             HirStmtKind::Expr {
@@ -734,8 +852,26 @@ impl HirLowerer<'_> {
                 },
                 Some(SyntaxKind::Move) => HirExprKind::Move(operand),
                 Some(SyntaxKind::Inout) => HirExprKind::Inout(operand),
+                Some(SyntaxKind::Try) => HirExprKind::Try(operand),
                 _ => HirExprKind::Missing,
             }
+        } else if let Some(throw) = expression.throw_expr() {
+            HirExprKind::Throw(
+                throw
+                    .value()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+            )
+        } else if let Some(catch) = expression.catch_expr() {
+            let expr = catch
+                .expr()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            let fallback = catch
+                .fallback()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            HirExprKind::Catch { expr, fallback }
         } else if let Some(field) = expression.field_expr() {
             let base = field
                 .base()
@@ -1052,6 +1188,7 @@ fn item_tree_hash(
     profiles: ProfileSet,
     imports: &[ImportItemSummary],
     types: &[TypeDeclSummary],
+    enums: &[EnumDeclSummary],
     functions: &[FuncSigItem],
 ) -> ContentHash {
     let mut canonical = String::new();
@@ -1062,6 +1199,9 @@ fn item_tree_hash(
     }
     for item in types {
         write_type_sig(&mut canonical, item, interner);
+    }
+    for item in enums {
+        write_enum_sig(&mut canonical, item, interner);
     }
     for function in functions {
         write_func_sig(&mut canonical, function, interner);
@@ -1075,6 +1215,7 @@ fn interface_hash(
     profiles: ProfileSet,
     functions: &[ExportFuncSummary],
     types: &[TypeDeclSummary],
+    enums: &[EnumDeclSummary],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -1108,6 +1249,14 @@ fn interface_hash(
         write_type_sig(&mut canonical, item, interner);
         let _ = writeln!(canonical, "export-type {name}");
     }
+    let mut sorted_enums = BTreeMap::new();
+    for item in enums {
+        sorted_enums.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_enums {
+        write_enum_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-enum {name}");
+    }
     ContentHash::of_bytes(canonical.as_bytes())
 }
 
@@ -1140,6 +1289,23 @@ fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Intern
             interner.resolve(field.name, str::to_string),
             type_summary_text(&field.ty)
         );
+    }
+    let _ = writeln!(output, " }}");
+}
+
+fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Interner) {
+    let _ = write!(
+        output,
+        "enum {:?} {}",
+        item.visibility,
+        interner.resolve(item.name, str::to_string)
+    );
+    if let Some(backing) = &item.backing_ty {
+        let _ = write!(output, ":{}", type_summary_text(backing));
+    }
+    output.push_str(" {");
+    for variant in &item.variants {
+        let _ = write!(output, " {},", interner.resolve(*variant, str::to_string));
     }
     let _ = writeln!(output, " }}");
 }
@@ -1235,5 +1401,40 @@ mod tests {
         let first = lower("export func f(): i32 { return 1 }\n");
         let second = lower("export func f(): i64 { return 1 }\n");
         assert_ne!(first.1.kri_hash, second.1.kri_hash);
+    }
+
+    #[test]
+    fn private_enum_changes_item_tree_but_not_kri() {
+        let first = lower("export enum E: u8 { A }\nprivate enum P: u8 { X }\n");
+        let second = lower("export enum E: u8 { A }\nprivate enum P: u8 { Y }\n");
+        assert_ne!(first.0.hash, second.0.hash);
+        assert_eq!(first.1.kri_hash, second.1.kri_hash);
+        assert_eq!(first.1.exported_enums.len(), 1);
+    }
+
+    #[test]
+    fn export_enum_changes_kri() {
+        let first = lower("export enum E: u8 { A }\n");
+        let second = lower("export enum E: u8 { A, B }\n");
+        assert_ne!(first.1.kri_hash, second.1.kri_hash);
+        assert_eq!(second.1.exported_enums[0].variants.len(), 2);
+    }
+
+    #[test]
+    fn guard_defer_throw_catch_lower_to_hir() {
+        let (_, _, module) = lower(
+            "func f(): i32 ! E {\n  defer { let a = 1 }\n  guard true else { throw E.Bad }\n  return try g() catch 0\n}\n",
+        );
+        let function = module.functions.iter().next().unwrap().1;
+        assert_eq!(function.body.stmts.len(), 3);
+        let kinds = function
+            .body
+            .stmts
+            .iter()
+            .map(|id| module.stmts[*id].kind.clone())
+            .collect::<Vec<_>>();
+        assert!(matches!(kinds[0], HirStmtKind::Defer { .. }));
+        assert!(matches!(kinds[1], HirStmtKind::Guard { .. }));
+        assert!(matches!(kinds[2], HirStmtKind::Return { .. }));
     }
 }
