@@ -14,7 +14,8 @@ use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, ItemTree, KriInterface, kri_from_item_tree, lower_cst_to_hir};
 use kor_parser::parse;
 use kor_sema::{
-    ImportedModuleEnv, TypedModule, check_module, check_module_with_imports,
+    ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector, TypedModule, check_module,
+    check_module_with_imports,
 };
 use kor_syntax::{AstNode, KorNode, ast};
 
@@ -65,6 +66,13 @@ impl FileEntry {
 pub struct WorkspaceCheckResult {
     pub diagnostics: DiagnosticBag,
     pub order: Vec<FileId>,
+}
+
+#[derive(Debug, Clone)]
+struct ImportDetail {
+    path: String,
+    module_alias: Option<String>,
+    items: Vec<(String, Option<String>)>,
 }
 
 #[derive(Debug)]
@@ -189,6 +197,7 @@ impl QueryDb {
             }
         }
         let mut imports = BTreeMap::<FileId, Vec<String>>::new();
+        let mut details = BTreeMap::<FileId, Vec<ImportDetail>>::new();
         let mut diagnostics = DiagnosticBag::default();
         for file in &files {
             let source = self.file_text(*file).unwrap_or("").to_string();
@@ -198,11 +207,13 @@ impl QueryDb {
                 continue;
             };
             let mut targets = Vec::new();
+            let mut file_details = Vec::new();
             for import in source_file.import_decls() {
                 let Some(path) = import.path() else {
                     continue;
                 };
                 let path = path.syntax().text().to_string().trim().to_string();
+                let module_alias = import.alias().map(|token| token.text().to_string());
                 let Some(&target) = module_paths.get(&path) else {
                     diagnostics.error(
                         DiagCode::ModuleNotFound,
@@ -213,6 +224,7 @@ impl QueryDb {
                     );
                     continue;
                 };
+                let mut items = Vec::new();
                 if let Some(list) = import.import_list() {
                     let kri = self.kri_interface(target).clone();
                     let item_tree = self.item_tree(target).clone();
@@ -221,20 +233,24 @@ impl QueryDb {
                             continue;
                         };
                         let name_text = name.text().to_string();
+                        let alias = item.alias().map(|token| token.text().to_string());
+                        items.push((name_text.clone(), alias));
                         let symbol = self.interner.intern(&name_text);
                         let exported = kri
                             .exported_functions
                             .iter()
                             .any(|function| function.name == symbol)
                             || kri.exported_types.iter().any(|ty| ty.name == symbol)
-                            || kri.exported_enums.iter().any(|item| item.name == symbol);
+                            || kri.exported_enums.iter().any(|item| item.name == symbol)
+                            || kri.exported_units.iter().any(|unit| unit.name == symbol);
                         if !exported {
                             let declared = item_tree
                                 .functions
                                 .iter()
                                 .any(|function| function.name == symbol)
                                 || item_tree.types.iter().any(|ty| ty.name == symbol)
-                                || item_tree.enums.iter().any(|item| item.name == symbol);
+                                || item_tree.enums.iter().any(|item| item.name == symbol)
+                                || item_tree.units.iter().any(|unit| unit.name == symbol);
                             let code = if declared {
                                 DiagCode::SymbolNotExported
                             } else {
@@ -250,9 +266,15 @@ impl QueryDb {
                         }
                     }
                 }
+                file_details.push(ImportDetail {
+                    path: path.clone(),
+                    module_alias,
+                    items,
+                });
                 targets.push(path);
             }
             imports.insert(*file, targets);
+            details.insert(*file, file_details);
         }
 
         let mut order = Vec::new();
@@ -302,8 +324,9 @@ impl QueryDb {
                 .files
                 .get(file)
                 .is_some_and(|entry| entry.typed.is_some());
+            let env = self.import_env(details.get(file), &module_paths);
             let diagnosed = {
-                let (_, file_diagnostics) = self.check_file(*file);
+                let (_, file_diagnostics) = self.check_file_with_imports(*file, &env);
                 file_diagnostics.items().to_vec()
             };
             for diagnostic in diagnosed {
@@ -316,6 +339,54 @@ impl QueryDb {
         }
         diagnostics.sort_deterministic();
         WorkspaceCheckResult { diagnostics, order }
+    }
+
+    fn import_env(
+        &self,
+        details: Option<&Vec<ImportDetail>>,
+        module_paths: &BTreeMap<String, FileId>,
+    ) -> ImportedModuleEnv {
+        let mut env = ImportedModuleEnv::default();
+        for detail in details.into_iter().flatten() {
+            let Some(&target_file) = module_paths.get(&detail.path) else {
+                continue;
+            };
+            let Some(entry) = self.files.get(&target_file) else {
+                continue;
+            };
+            let (Some(typed), Some(item_tree)) = (entry.typed.clone(), entry.item_tree.clone())
+            else {
+                continue;
+            };
+            let mut selectors = Vec::new();
+            for (name, alias) in &detail.items {
+                let symbol = self.interner.intern(name);
+                let Some(kind) = import_kind(&item_tree, symbol) else {
+                    continue;
+                };
+                if !import_exported(&item_tree, symbol, kind) {
+                    continue;
+                }
+                let alias = self.interner.intern(alias.as_deref().unwrap_or(name));
+                selectors.push(ImportedSelector {
+                    kind,
+                    name: symbol,
+                    alias,
+                });
+            }
+            let module_alias = detail
+                .module_alias
+                .as_deref()
+                .map(|alias| self.interner.intern(alias));
+            env.modules.push(ImportedModule {
+                path: detail.path.clone(),
+                typed,
+                item_tree,
+                selectors,
+                module_alias,
+            });
+        }
+        env
     }
 
     fn module_path_of(&self, file: FileId) -> String {
@@ -648,6 +719,49 @@ fn imports_fingerprint(imports: &ImportedModuleEnv) -> ContentHash {
         text.push(';');
     }
     ContentHash::of_bytes(text.as_bytes())
+}
+
+fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
+    if item
+        .functions
+        .iter()
+        .any(|function| function.name == name && function.owner_type.is_none())
+    {
+        return Some(ImportedKind::Function);
+    }
+    if item.types.iter().any(|ty| ty.name == name) {
+        return Some(ImportedKind::Type);
+    }
+    if item.enums.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::Enum);
+    }
+    if item.units.iter().any(|unit| unit.name == name) {
+        return Some(ImportedKind::Unit);
+    }
+    None
+}
+
+fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -> bool {
+    use kor_hir::Visibility;
+    match kind {
+        ImportedKind::Function => item.functions.iter().any(|function| {
+            function.name == name
+                && function.owner_type.is_none()
+                && function.visibility == Visibility::Export
+        }),
+        ImportedKind::Type => item
+            .types
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Enum => item
+            .enums
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Unit => item
+            .units
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+    }
 }
 
 #[cfg(test)]
