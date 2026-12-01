@@ -379,6 +379,71 @@ fn jit_result_ok_err_roundtrip() {
     assert_eq!(module.call_i32("result_probe", -1).unwrap(), 201);
 }
 
+#[derive(Copy, Clone)]
+enum CheckedKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+fn checked_probe_module(kind: CheckedKind) -> Omega {
+    let mut builder = KirBuilder::new("checked");
+    let i32_ty = builder.ty_i32();
+    let bool_ty = builder.ty_bool();
+    let option_ty = builder.ty(KirType::Option(i32_ty));
+    let lhs = builder.alloc_value(i32_ty);
+    let rhs = builder.alloc_value(i32_ty);
+    let root = builder.begin_region(vec![lhs, rhs]).unwrap();
+    let op = match kind {
+        CheckedKind::Add => KirOp::AddChecked(lhs, rhs),
+        CheckedKind::Sub => KirOp::SubChecked(lhs, rhs),
+        CheckedKind::Mul => KirOp::MulChecked(lhs, rhs),
+        CheckedKind::Div => KirOp::DivChecked(lhs, rhs),
+    };
+    let checked = builder.emit_op(op, vec![option_ty]).unwrap()[0];
+    let cond = builder
+        .emit_op(KirOp::OptionIsSome(checked), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_region = builder.begin_region(vec![]).unwrap();
+    let payload = builder
+        .emit_op(KirOp::OptionUnwrap(checked), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(then_region, vec![payload]).unwrap();
+
+    let else_region = builder.begin_region(vec![]).unwrap();
+    let none = builder.emit_const_int(i32_ty, -1).unwrap();
+    builder.finish_region(else_region, vec![none]).unwrap();
+
+    let gamma = builder
+        .emit_gamma(cond, vec![], vec![then_region, else_region], vec![i32_ty])
+        .unwrap();
+    builder.finish_region(root, vec![gamma[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![i32_ty]);
+    finish_lambda(builder, "checked_probe", sig, root)
+}
+
+#[test]
+fn jit_checked_arithmetic_and_option() {
+    let add = compile_jit(&checked_probe_module(CheckedKind::Add)).unwrap();
+    assert_eq!(add.call_i32_i32("checked_probe", i32::MAX, 1).unwrap(), -1);
+    assert_eq!(add.call_i32_i32("checked_probe", 20, 22).unwrap(), 42);
+
+    let div = compile_jit(&checked_probe_module(CheckedKind::Div)).unwrap();
+    assert_eq!(div.call_i32_i32("checked_probe", 10, 0).unwrap(), -1);
+    assert_eq!(div.call_i32_i32("checked_probe", i32::MIN, -1).unwrap(), -1);
+    assert_eq!(div.call_i32_i32("checked_probe", 42, 2).unwrap(), 21);
+
+    let sub = compile_jit(&checked_probe_module(CheckedKind::Sub)).unwrap();
+    assert_eq!(sub.call_i32_i32("checked_probe", i32::MIN, 1).unwrap(), -1);
+    assert_eq!(sub.call_i32_i32("checked_probe", 50, 8).unwrap(), 42);
+
+    let mul = compile_jit(&checked_probe_module(CheckedKind::Mul)).unwrap();
+    assert_eq!(mul.call_i32_i32("checked_probe", i32::MAX, 2).unwrap(), -1);
+    assert_eq!(mul.call_i32_i32("checked_probe", 6, 7).unwrap(), 42);
+}
+
 #[test]
 fn object_emission_produces_valid_host_binary() {
     let object = emit_object(&binary_module("object_add", BinaryKind::Exact)).unwrap();
