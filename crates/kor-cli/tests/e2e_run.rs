@@ -81,6 +81,59 @@ fn emits_and_verifies_kbc_from_source() {
 }
 
 #[test]
+fn runs_error_and_guard_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("error_and_guard.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 42"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_defer_lifo_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("defer_lifo_order.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 32154"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_defers() {
+    let path = temp_kbc("defers");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("defer_lifo_order.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
 fn emits_and_verifies_kbc_with_structs() {
     let path = temp_kbc("structs");
     let output = Command::new(env!("CARGO_BIN_EXE_kor"))
