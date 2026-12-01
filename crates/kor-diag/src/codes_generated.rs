@@ -79,6 +79,8 @@ pub enum DiagCode {
     NonBoolCondition,
     /// E0502 (RFC-0000): Active profile forbids this language construct (e.g. recursion in .gpu).
     ProfileConstructForbidden,
+    /// E0304 (RFC-0002): Control-flow branches consume a linear (q = 1) resource asymmetrically.
+    AsymmetricLinearBranch,
 }
 
 #[rustfmt::skip]
@@ -121,6 +123,7 @@ impl DiagCode {
             Self::IfBranchTypeMismatch => "E0401",
             Self::NonBoolCondition => "E0402",
             Self::ProfileConstructForbidden => "E0502",
+            Self::AsymmetricLinearBranch => "E0304",
         }
     }
 
@@ -162,6 +165,7 @@ impl DiagCode {
             Self::IfBranchTypeMismatch => "RFC-0006",
             Self::NonBoolCondition => "RFC-0006",
             Self::ProfileConstructForbidden => "RFC-0000",
+            Self::AsymmetricLinearBranch => "RFC-0002",
         }
     }
 
@@ -203,6 +207,7 @@ impl DiagCode {
             Self::IfBranchTypeMismatch => "Branches of value-producing 'if' expression have incompatible types.",
             Self::NonBoolCondition => "Condition of 'if' or 'while' must have type 'bool'.",
             Self::ProfileConstructForbidden => "Active profile forbids this language construct (e.g. recursion in .gpu).",
+            Self::AsymmetricLinearBranch => "Control-flow branches consume a linear (q = 1) resource asymmetrically.",
         }
     }
 
@@ -244,11 +249,12 @@ impl DiagCode {
             Self::IfBranchTypeMismatch => Severity::Error,
             Self::NonBoolCondition => Severity::Error,
             Self::ProfileConstructForbidden => Severity::Error,
+            Self::AsymmetricLinearBranch => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -289,6 +295,7 @@ impl DiagCode {
             "E0401" => Some(Self::IfBranchTypeMismatch),
             "E0402" => Some(Self::NonBoolCondition),
             "E0502" => Some(Self::ProfileConstructForbidden),
+            "E0304" => Some(Self::AsymmetricLinearBranch),
             _ => None,
         }
     }
