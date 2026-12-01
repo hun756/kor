@@ -1,0 +1,126 @@
+//! Statement and block checking, including guard and defer rules.
+
+use std::collections::BTreeMap;
+
+use kor_base::SymId;
+use kor_diag::DiagCode;
+use kor_hir::{HirBlock, HirStmt, HirStmtKind};
+
+use crate::Checker;
+use crate::ownership::{LocalInfo, OwnershipState};
+use crate::ty::Ty;
+
+impl Checker<'_> {
+    pub(crate) fn check_block(
+        &mut self,
+        block: &HirBlock,
+        expected: Option<Ty>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let mut last = Ty::Void;
+        for stmt_id in &block.stmts {
+            let Some(stmt) = self.hir.stmts.get(*stmt_id).cloned() else {
+                continue;
+            };
+            last = self.check_stmt(&stmt, expected.clone(), locals);
+        }
+        last
+    }
+
+    fn check_stmt(
+        &mut self,
+        stmt: &HirStmt,
+        expected: Option<Ty>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        match &stmt.kind {
+            HirStmtKind::Binding {
+                is_mut,
+                name,
+                ty,
+                init,
+            } => {
+                let declared = ty
+                    .as_ref()
+                    .map(|summary| self.ty_from_summary(Some(summary)));
+                let init_ty = self.check_expr(*init, declared.clone(), locals);
+                if let Some(declared) = declared.clone() {
+                    self.require_type(init_ty.clone(), declared, *init);
+                }
+                let binding_ty = declared.unwrap_or(init_ty);
+                locals.insert(
+                    *name,
+                    LocalInfo {
+                        ty: binding_ty,
+                        mutable: *is_mut,
+                        state: OwnershipState::Live,
+                    },
+                );
+                Ty::Void
+            }
+            HirStmtKind::Return { value } => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        DiagCode::ControlFlowEscapesDefer,
+                        stmt.span,
+                        "return is forbidden inside defer/errdefer/okdefer",
+                    );
+                }
+                match value {
+                    Some(value) => {
+                        let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
+                        self.require_type(actual, self.return_ty.clone(), *value);
+                        if let Some(path) = self.place_path(*value)
+                            && path.fields.is_empty()
+                            && let Some(local) = locals.get_mut(&path.root)
+                            && self.is_move_only_ty(&local.ty)
+                        {
+                            local.state = OwnershipState::Moved(stmt.span);
+                        }
+                    }
+                    None if self.return_ty != Ty::Void => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            stmt.span,
+                            format!("expected return value of type `{}`", self.return_ty.name()),
+                        );
+                    }
+                    None => {}
+                }
+                Ty::Never
+            }
+            HirStmtKind::Guard {
+                cond,
+                else_block,
+                span: guard_span,
+            } => {
+                let cond_ty = self.check_expr(*cond, Some(Ty::Bool), locals);
+                if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                    self.error(
+                        DiagCode::NonBoolCondition,
+                        *guard_span,
+                        "guard condition must be bool",
+                    );
+                }
+                let mut else_locals = locals.clone();
+                let else_ty = self.check_block(else_block, None, &mut else_locals);
+                if else_ty != Ty::Never {
+                    self.error(
+                        DiagCode::GuardElseMustDiverge,
+                        *guard_span,
+                        "guard else block must diverge with return or throw",
+                    );
+                }
+                Ty::Void
+            }
+            HirStmtKind::Defer { body, .. } => {
+                let mut defer_locals = locals.clone();
+                self.defer_depth += 1;
+                let _ = self.check_expr(*body, None, &mut defer_locals);
+                self.defer_depth -= 1;
+                Ty::Void
+            }
+            HirStmtKind::Expr { expr } => self.check_expr(*expr, expected, locals),
+        }
+    }
+}

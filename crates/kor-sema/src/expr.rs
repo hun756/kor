@@ -1,0 +1,447 @@
+//! Expression, aggregate literal, field access, and assignment checking.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kor_base::{SymId, TextSpan};
+use kor_diag::DiagCode;
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, UnaryOp};
+
+use crate::Checker;
+use crate::ownership::{LocalInfo, OwnershipState};
+use crate::ty::Ty;
+
+impl Checker<'_> {
+    pub(crate) fn check_expr(
+        &mut self,
+        expr_id: HirExprId,
+        expected: Option<Ty>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(expr) = self.hir.exprs.get(expr_id).cloned() else {
+            return Ty::Error;
+        };
+        let ty = match expr.kind {
+            HirExprKind::IntLit(value) => {
+                let ty = expected.filter(|ty| ty.is_integer()).unwrap_or(Ty::I32);
+                if let Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::Isize | Ty::Usize = ty {
+                    let _ = value;
+                    ty
+                } else {
+                    ty
+                }
+            }
+            HirExprKind::BoolLit(_) => Ty::Bool,
+            HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
+            HirExprKind::StringLit(_) | HirExprKind::Null => Ty::Error,
+            HirExprKind::LocalRef(name) => match locals.get(&name) {
+                Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
+                    self.error(
+                        DiagCode::ImplicitCopyOfMoveOnly,
+                        expr.span,
+                        format!("`{}` was moved and cannot be used", self.resolve(name)),
+                    );
+                    Ty::Error
+                }
+                Some(local) => local.ty.clone(),
+                None => {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        expr.span,
+                        format!("undefined symbol `{}`", self.resolve(name)),
+                    );
+                    Ty::Error
+                }
+            },
+            HirExprKind::Unary { op, operand } => {
+                let operand_ty = self.check_expr(operand, None, locals);
+                match op {
+                    UnaryOp::Neg if operand_ty.is_numeric() => operand_ty,
+                    UnaryOp::Not if operand_ty == Ty::Bool => Ty::Bool,
+                    _ => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            expr.span,
+                            "unary operator has incompatible operand",
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            HirExprKind::Binary { op, lhs, rhs } => {
+                self.check_binary(op, lhs, rhs, expr.span, locals)
+            }
+            HirExprKind::Call { callee, args } => self.check_call(callee, &args, expr.span, locals),
+            HirExprKind::Move(inner) => {
+                let ty = self.check_expr(inner, None, locals);
+                self.move_root(inner, expr.span, locals);
+                ty
+            }
+            HirExprKind::Inout(inner) => self.check_expr(inner, None, locals),
+            HirExprKind::Try(inner) => {
+                let saved = std::mem::take(&mut self.observed_errors);
+                self.try_depth += 1;
+                let ty = self.check_expr(inner, None, locals);
+                self.try_depth -= 1;
+                let observed = std::mem::replace(&mut self.observed_errors, saved);
+                if observed.is_empty() && ty != Ty::Error {
+                    self.error(
+                        DiagCode::RedundantTry,
+                        expr.span,
+                        "try applied to an expression that cannot fail",
+                    );
+                }
+                ty
+            }
+            HirExprKind::Throw(value) => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        DiagCode::ControlFlowEscapesDefer,
+                        expr.span,
+                        "throw is forbidden inside defer/errdefer/okdefer",
+                    );
+                }
+                let err_ty = self.check_expr(value, None, locals);
+                match err_ty {
+                    Ty::Enum(id) => {
+                        if !self.error_effects.contains(&id) {
+                            self.error(
+                                DiagCode::UnhandledEffect,
+                                expr.span,
+                                "thrown error effect is not declared by the caller",
+                            );
+                        }
+                    }
+                    Ty::Error => {}
+                    _ => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            expr.span,
+                            "throw requires an enum error value",
+                        );
+                    }
+                }
+                Ty::Never
+            }
+            HirExprKind::Catch {
+                expr: inner,
+                fallback,
+            } => {
+                self.catch_depth += 1;
+                let ty = self.check_expr(inner, expected.clone(), locals);
+                self.catch_depth -= 1;
+                let fallback_ty = self.check_expr(fallback, Some(ty.clone()), locals);
+                self.unify_branches(ty, fallback_ty, expr.span)
+            }
+            HirExprKind::StructLit { type_name, fields } => {
+                self.check_struct_lit(type_name, &fields, expr.span, locals)
+            }
+            HirExprKind::FieldAccess { base, field } => {
+                self.check_field_access(base, field, expr.span, locals)
+            }
+            HirExprKind::Deref(base) => {
+                let base_ty = self.check_expr(base, None, locals);
+                match base_ty {
+                    Ty::Ptr { inner, .. } => *inner,
+                    Ty::Error => Ty::Error,
+                    _ => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            expr.span,
+                            "dereference requires a pointer",
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            HirExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
+                if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                    self.error(
+                        DiagCode::NonBoolCondition,
+                        expr.span,
+                        "if condition must be bool",
+                    );
+                }
+                let mut then_locals = locals.clone();
+                let then_ty = self.check_block(&then_block, expected.clone(), &mut then_locals);
+                let (else_ty, else_locals) = match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => {
+                        let mut else_locals = locals.clone();
+                        let else_ty = self.check_block(&block, expected.clone(), &mut else_locals);
+                        (else_ty, else_locals)
+                    }
+                    Some(kor_hir::HirElse::If(if_expr)) => {
+                        let mut else_locals = locals.clone();
+                        let else_ty = self.check_expr(if_expr, expected.clone(), &mut else_locals);
+                        (else_ty, else_locals)
+                    }
+                    None => (Ty::Void, locals.clone()),
+                };
+                self.merge_linear_branches(locals, &then_locals, &else_locals, expr.span);
+                self.unify_branches(then_ty, else_ty, expr.span)
+            }
+            HirExprKind::While { cond, body } => {
+                let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
+                if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                    self.error(
+                        DiagCode::NonBoolCondition,
+                        expr.span,
+                        "while condition must be bool",
+                    );
+                }
+                let mut body_locals = locals.clone();
+                self.check_block(&body, None, &mut body_locals);
+                Ty::Void
+            }
+            HirExprKind::Block(block) => {
+                let mut block_locals = locals.clone();
+                self.check_block(&block, expected, &mut block_locals)
+            }
+            HirExprKind::Missing => Ty::Error,
+        };
+        if let Some(slot) = self.typed_exprs.get_mut(expr_id.into_usize()) {
+            *slot = ty.clone();
+        }
+        ty
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        type_name: SymId,
+        fields: &[(SymId, HirExprId)],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(type_id) = self.type_ids.get(&type_name).copied() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("undefined type `{}`", self.resolve(type_name)),
+            );
+            return Ty::Error;
+        };
+        let Some(info) = self.types.get(type_id).cloned() else {
+            return Ty::Error;
+        };
+        let mut seen = BTreeSet::new();
+        for (name, value) in fields {
+            if !seen.insert(*name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("duplicate field `{}`", self.resolve(*name)),
+                );
+                continue;
+            }
+            let Some((_, field_ty)) = info
+                .fields
+                .iter()
+                .find(|(field_name, _)| field_name == name)
+            else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!("unknown field `{}`", self.resolve(*name)),
+                );
+                continue;
+            };
+            let actual = self.check_expr(*value, Some(field_ty.clone()), locals);
+            self.require_type(actual, field_ty.clone(), *value);
+        }
+        for (field_name, _) in &info.fields {
+            if !seen.contains(field_name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("missing field `{}`", self.resolve(*field_name)),
+                );
+            }
+        }
+        Ty::Aggregate(type_id)
+    }
+
+    fn check_field_access(
+        &mut self,
+        base: HirExprId,
+        field: SymId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        if let Some(base_expr) = self.hir.exprs.get(base)
+            && let HirExprKind::LocalRef(name) = base_expr.kind
+            && let Some(enum_id) = self.enum_ids.get(&name).copied()
+        {
+            let has_variant = self
+                .enums
+                .get(enum_id)
+                .is_some_and(|info| info.variants.contains(&field));
+            if has_variant {
+                return Ty::Enum(enum_id);
+            }
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("unknown variant `{}`", self.resolve(field)),
+            );
+            return Ty::Error;
+        }
+        let base_ty = self.check_expr(base, None, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        let Some(info) = self.type_info(&base_ty).cloned() else {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "field access requires an aggregate value",
+            );
+            return Ty::Error;
+        };
+        match info
+            .fields
+            .iter()
+            .find(|(field_name, _)| field_name == &field)
+        {
+            Some((_, ty)) => ty.clone(),
+            None => {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!("unknown field `{}`", self.resolve(field)),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: HirExprId,
+        rhs: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        if matches!(
+            op,
+            BinaryOp::Assign
+                | BinaryOp::AddAssign
+                | BinaryOp::SubAssign
+                | BinaryOp::MulAssign
+                | BinaryOp::DivAssign
+        ) {
+            let lhs_ty = self.check_assignment_target(lhs, locals);
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            self.require_type(rhs_ty, lhs_ty, rhs);
+            return Ty::Void;
+        }
+        let lhs_ty = self.check_expr(lhs, None, locals);
+        let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                if lhs_ty != Ty::Bool || rhs_ty != Ty::Bool {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "logical operators require bool operands",
+                    );
+                    return Ty::Error;
+                }
+                Ty::Bool
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                self.require_type(rhs_ty, lhs_ty, rhs);
+                Ty::Bool
+            }
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::AddWrap
+            | BinaryOp::SubWrap
+            | BinaryOp::MulWrap
+            | BinaryOp::AddSat
+            | BinaryOp::SubSat
+            | BinaryOp::MulSat => {
+                if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
+                    Ty::Error
+                } else if lhs_ty.is_numeric() && rhs_ty.is_numeric() {
+                    if lhs_ty != rhs_ty {
+                        self.error(
+                            DiagCode::ImplicitNumericConversion,
+                            span,
+                            "implicit numeric conversion is forbidden",
+                        );
+                        Ty::Error
+                    } else {
+                        lhs_ty
+                    }
+                } else {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "arithmetic operators require numeric operands",
+                    );
+                    Ty::Error
+                }
+            }
+            BinaryOp::Other => Ty::Error,
+            _ => Ty::Error,
+        }
+    }
+
+    fn check_assignment_target(
+        &mut self,
+        lhs: HirExprId,
+        locals: &BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(path) = self.place_path(lhs) else {
+            self.error(
+                DiagCode::TypeMismatch,
+                self.hir
+                    .exprs
+                    .get(lhs)
+                    .map(|expr| expr.span)
+                    .unwrap_or(TextSpan::new(0, 0)),
+                "assignment target must be a place",
+            );
+            return Ty::Error;
+        };
+        let Some(local) = locals.get(&path.root) else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                self.hir
+                    .exprs
+                    .get(lhs)
+                    .map(|expr| expr.span)
+                    .unwrap_or(TextSpan::new(0, 0)),
+                format!("undefined symbol `{}`", self.resolve(path.root)),
+            );
+            return Ty::Error;
+        };
+        if !local.mutable {
+            let span = self
+                .hir
+                .exprs
+                .get(lhs)
+                .map(|expr| expr.span)
+                .unwrap_or(TextSpan::new(0, 0));
+            self.error(
+                DiagCode::AssignToImmutable,
+                span,
+                "cannot assign to an immutable binding or input parameter",
+            );
+        }
+        self.path_type(&path, locals).unwrap_or(Ty::Error)
+    }
+}
