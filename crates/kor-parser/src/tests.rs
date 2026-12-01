@@ -135,6 +135,86 @@ fn parses_optional_const_bindings_and_loops_losslessly() {
 }
 
 #[test]
+fn parses_arrays_slices_index_and_for_losslessly() {
+    let source = "func f(s: i32 ro[], m: i32[]) {\n  let a: i32[4] = [0; 4]\n  let b: i32[3] = [1, 2, 3]\n  const x = a[0]\n  a[1] = x\n  for i in 0..=3 {\n    a[i] += 1\n  }\n  for j in 0..a.len {\n    if j == 1 { continue }\n  }\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let params: Vec<_> = function.param_list().unwrap().params().collect();
+    assert!(
+        params[0]
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .any(|s| s.slice_suffix().is_some())
+    );
+    assert!(
+        params[1]
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .any(|s| s.slice_suffix().is_some())
+    );
+    let block = function.body().unwrap();
+    let exprs: Vec<_> = block
+        .stmts()
+        .filter_map(|statement| statement.expr_stmt())
+        .filter_map(|statement| statement.expr())
+        .collect();
+    let repeat = block
+        .stmts()
+        .find_map(|statement| statement.let_stmt())
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.array_lit_expr())
+        .unwrap();
+    assert_eq!(repeat.repeat_count().unwrap().text(), "4");
+    assert!(repeat.repeat_value().is_some());
+    assert!(exprs.iter().any(|expression| {
+        expression
+            .binary_expr()
+            .and_then(|binary| binary.left())
+            .is_some_and(|left| left.index_expr().is_some())
+    }));
+    let for_expr = exprs
+        .iter()
+        .find_map(|expression| expression.for_expr())
+        .unwrap();
+    assert_eq!(for_expr.binding().unwrap().text(), "i");
+    let range = for_expr.iterable().unwrap().range_expr().unwrap();
+    assert_eq!(range.op().unwrap().kind(), SyntaxKind::DotDotEq);
+}
+
+#[test]
+fn double_dot_is_lower_than_arithmetic() {
+    let source = "func f(n: i32) {\n  for i in 1 + 1..=n - 1 {\n    i\n  }\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let block = function.body().unwrap();
+    let for_expr = block
+        .stmts()
+        .filter_map(|statement| statement.expr_stmt())
+        .filter_map(|statement| statement.expr())
+        .find_map(|expression| expression.for_expr())
+        .unwrap();
+    let range = for_expr.iterable().unwrap().range_expr().unwrap();
+    assert!(range.start().unwrap().binary_expr().is_some());
+    assert!(range.end().unwrap().binary_expr().is_some());
+}
+
+#[test]
 fn asi_never_emits_missing_tokens() {
     let source = "let x = 1\nlet y = 2\n";
     let mut diagnostics = DiagnosticBag::default();

@@ -484,16 +484,44 @@ impl Parser<'_> {
         self.parse_qual_ident();
         loop {
             self.consume_trivia();
-            if matches!(
-                self.peek(),
-                SyntaxKind::Star
-                    | SyntaxKind::Question
-                    | SyntaxKind::LBracket
-                    | SyntaxKind::RBracket
-            ) {
-                self.bump();
-            } else {
-                break;
+            match self.peek() {
+                SyntaxKind::Star => {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Question => {
+                    self.builder.start_node(SyntaxKind::OptSuffix.into());
+                    self.bump();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
+                {
+                    self.builder.start_node(SyntaxKind::SliceSuffix.into());
+                    self.bump();
+                    self.expect(SyntaxKind::LBracket);
+                    self.expect(SyntaxKind::RBracket);
+                    self.builder.finish_node();
+                }
+                SyntaxKind::LBracket => {
+                    if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
+                        self.builder.start_node(SyntaxKind::SliceSuffix.into());
+                        self.bump();
+                        self.bump();
+                        self.builder.finish_node();
+                    } else if self.peek_significant(1) == Some(SyntaxKind::IntNumber) {
+                        self.builder.start_node(SyntaxKind::ArraySuffix.into());
+                        self.bump();
+                        self.bump();
+                        self.expect(SyntaxKind::RBracket);
+                        self.builder.finish_node();
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
             }
         }
         self.builder.finish_node();
