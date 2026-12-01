@@ -1,0 +1,131 @@
+//! KBC2 round-trip and corruption tests.
+
+use super::*;
+use crate::builder::KirBuilder;
+use crate::ir::CallingConv;
+
+fn demo_omega() -> Omega {
+    let mut builder = KirBuilder::new("demo");
+    let i32_ty = builder.ty_i32();
+    let lhs = builder.alloc_value(i32_ty);
+    let rhs = builder.alloc_value(i32_ty);
+    let region = builder.begin_region(vec![lhs, rhs]).unwrap();
+    let sum = builder.emit_add_exact(i32_ty, lhs, rhs).unwrap();
+    builder.finish_region(region, vec![sum]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![i32_ty]);
+    let lambda = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    builder.finish()
+}
+
+#[test]
+fn kbc_round_trips() {
+    let omega = demo_omega();
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    assert_eq!(&bytes[..4], b"KBC2");
+    assert_eq!(get_u16(&bytes, 4).unwrap(), 2);
+    assert_eq!(get_u16(&bytes, 6).unwrap(), 2026);
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert_eq!(decoded.omega.name, omega.name);
+    assert_eq!(decoded.omega.nodes.len(), omega.nodes.len());
+    assert_eq!(decoded.allowed_cap_mask, u64::MAX);
+    assert_eq!(decoded.proof.lambda_count, 1);
+}
+
+#[test]
+fn kbc_round_trips_result_operations() {
+    let mut builder = KirBuilder::new("result");
+    let i32_ty = builder.ty_i32();
+    let u8_ty = builder.ty(KirType::U8);
+    let bool_ty = builder.ty_bool();
+    let result_ty = builder.ty(KirType::Result {
+        ok: i32_ty,
+        err: u8_ty,
+    });
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let payload = builder
+        .emit_op(
+            KirOp::ConstInt {
+                ty: i32_ty,
+                value: 7,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    let ok = builder
+        .emit_op(
+            KirOp::ResultOk {
+                ok_val: Some(payload),
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    let is_ok = builder
+        .emit_op(KirOp::ResultIsOk(ok), vec![bool_ty])
+        .unwrap()[0];
+    let unwrapped = builder
+        .emit_op(KirOp::ResultUnwrapOk(ok), vec![i32_ty])
+        .unwrap()[0];
+    let err_code = builder
+        .emit_op(
+            KirOp::ConstInt {
+                ty: u8_ty,
+                value: 1,
+            },
+            vec![u8_ty],
+        )
+        .unwrap()[0];
+    let err = builder
+        .emit_op(
+            KirOp::ResultErr {
+                err_val: err_code,
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    let unwrapped_err = builder
+        .emit_op(KirOp::ResultUnwrapErr(err), vec![u8_ty])
+        .unwrap()[0];
+    let quotient = builder
+        .emit_op(KirOp::DivExact(payload, payload), vec![i32_ty])
+        .unwrap()[0];
+    let remainder = builder
+        .emit_op(KirOp::RemExact(payload, payload), vec![i32_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(
+            region,
+            vec![is_ok, unwrapped, unwrapped_err, quotient, remainder],
+        )
+        .unwrap();
+    let sig = builder.ty_fn_sig(Vec::new(), vec![bool_ty, i32_ty, u8_ty, i32_ty, i32_ty]);
+    let lambda = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let omega = builder.finish();
+
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert_eq!(decoded.omega, omega);
+    assert!(crate::verify::verify_module(&decoded.omega, u64::MAX).is_ok());
+    assert!(crate::text::emit_text(&decoded.omega).contains("result.unwrap_ok"));
+}
+
+#[test]
+fn kbc_rejects_checksum_corruption() {
+    let mut bytes = emit_kbc(&demo_omega(), u64::MAX).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    assert_eq!(decode_kbc(&bytes), Err(KbcError::ChecksumMismatch));
+}
+
+#[test]
+fn kbc_rejects_bad_magic() {
+    let mut bytes = emit_kbc(&demo_omega(), u64::MAX).unwrap();
+    bytes[0] = b'X';
+    assert!(matches!(
+        decode_kbc(&bytes),
+        Err(KbcError::MalformedHeader(_))
+    ));
+}
