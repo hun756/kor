@@ -2,10 +2,21 @@
 
 use kor_base::{Arena, Interner};
 use kor_kir::{KirBuilder, KirType, KirTypeId};
-use kor_sema::Ty;
 use kor_sema::layout::TypeInfo;
+use kor_sema::{EnumInfo, Ty};
 
 use super::{LowerError, Lowerer};
+
+pub(super) fn erase_enum(ty: &Ty, enums: &Arena<EnumInfo>) -> Ty {
+    if let Ty::Enum(id) = ty {
+        enums
+            .get(*id)
+            .map(|info| info.backing.clone())
+            .unwrap_or(Ty::U8)
+    } else {
+        ty.clone()
+    }
+}
 
 pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, LowerError> {
     if let Ty::Aggregate(id) = ty {
@@ -190,7 +201,7 @@ fn kir_field_type_of(
     }
 }
 
-fn kir_struct_type_of(
+pub(super) fn kir_struct_type_of(
     builder: &mut KirBuilder,
     id: kor_sema::layout::TypeId,
     types: &Arena<TypeInfo>,

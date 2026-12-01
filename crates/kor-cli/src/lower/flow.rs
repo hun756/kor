@@ -60,6 +60,14 @@ pub(super) fn lower_scope(
         }
         HirStmtKind::Return { value } => match value {
             Some(value) => match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
+                Some(HirExprKind::Switch { scrutinee, arms })
+                    if lowerer.fallible.is_some()
+                        && arms
+                            .iter()
+                            .any(|arm| lowerer.typed.expr_ty(arm.body) == Ty::Never) =>
+                {
+                    super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+                }
                 Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
                 Some(HirExprKind::Catch {
                     expr: inner,
@@ -67,9 +75,9 @@ pub(super) fn lower_scope(
                 }) => lower_catch_return(lowerer, inner, fallback),
                 Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
                 _ => {
-                    let value = lower_expr(lowerer, value)?;
+                    let value = prelower_return_operand(lowerer, value)?;
                     run_exit_hooks(lowerer, false)?;
-                    finish_ok(lowerer, Some(value))
+                    finish_return_value(lowerer, value)
                 }
             },
             None => {
@@ -95,11 +103,51 @@ pub(super) fn lower_scope(
                 }) => lower_catch_flow(lowerer, None, inner, fallback, stmts, start + 1, base),
                 Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
                 _ => {
-                    let _ = lower_expr(lowerer, expr)?;
-                    lower_scope(lowerer, stmts, start + 1, base)
+                    let value = lower_expr(lowerer, expr)?;
+                    if start + 1 == stmts.len() {
+                        run_exit_hooks(lowerer, false)?;
+                        finish_return_value(lowerer, value)
+                    } else {
+                        lower_scope(lowerer, stmts, start + 1, base)
+                    }
                 }
             }
         }
+    }
+}
+
+fn prelower_return_operand(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let sret = lowerer.function_sret;
+    let is_struct_lit = matches!(
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind),
+        Some(HirExprKind::StructLit { .. })
+    );
+    if let (Some(sret), true) = (sret, is_struct_lit) {
+        super::expr::lower_struct_into_sret(lowerer, sret, expr)?;
+        return Ok(sret);
+    }
+    lower_expr(lowerer, expr)
+}
+
+pub(super) fn finish_return_value(
+    lowerer: &mut Lowerer<'_>,
+    value: KirValId,
+) -> Result<KirValId, LowerError> {
+    if let Some(sret) = lowerer.function_sret {
+        if value != sret {
+            let ret = lowerer.function_ret.clone();
+            super::memory::copy_aggregate(lowerer, sret, value, &ret)?;
+        }
+        if lowerer.fallible.is_some() {
+            finish_ok(lowerer, Some(sret))
+        } else {
+            finish_ok(lowerer, None)
+        }
+    } else {
+        finish_ok(lowerer, Some(value))
     }
 }
 
@@ -203,13 +251,37 @@ fn lower_throw(lowerer: &mut Lowerer<'_>, inner: HirExprId) -> Result<KirValId, 
     finish_err(lowerer, err_value)
 }
 
+pub(super) fn lower_throw_expr(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    match lowerer.hir.exprs.get(expr).map(|node| node.kind.clone()) {
+        Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+        Some(HirExprKind::Block(block)) => {
+            let base = lowerer.defers.len();
+            lower_scope(lowerer, &block.stmts, 0, base)
+        }
+        _ => Err(LowerError::new("diverging arm is not lowered")),
+    }
+}
+
 fn result_info(lowerer: &Lowerer<'_>, expr: HirExprId) -> Result<FallibleInfo, LowerError> {
     match lowerer.hir.exprs.get(expr).map(|node| node.kind.clone()) {
         Some(HirExprKind::Call { callee, .. }) => lowerer
             .plans
-            .get(&callee)
+            .get(&(None, callee))
             .and_then(|plan| plan.fallible)
             .ok_or_else(|| LowerError::new("call does not produce a result value")),
+        Some(HirExprKind::MethodCall {
+            receiver, method, ..
+        }) => {
+            let receiver_ty = lowerer.typed.expr_ty(receiver);
+            let owner = super::types::type_info(lowerer, &receiver_ty).map(|info| info.name);
+            owner
+                .and_then(|owner| lowerer.plans.get(&(Some(owner), method)))
+                .and_then(|plan| plan.fallible)
+                .ok_or_else(|| LowerError::new("method call does not produce a result value"))
+        }
         Some(HirExprKind::Try(inner)) => result_info(lowerer, inner),
         _ => Err(LowerError::new(
             "expression does not produce a result value",
@@ -403,7 +475,7 @@ fn lower_try_return(lowerer: &mut Lowerer<'_>, inner: HirExprId) -> Result<KirVa
         .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
         .map_err(build_error)?[0];
     run_exit_hooks(lowerer, false)?;
-    let ok_result = finish_ok(lowerer, Some(ok_value))?;
+    let ok_result = finish_return_value(lowerer, ok_value)?;
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer.defers = saved_defers.clone();
@@ -458,7 +530,7 @@ fn lower_catch_return(
         .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
         .map_err(build_error)?[0];
     run_exit_hooks(lowerer, false)?;
-    let ok_result = finish_ok(lowerer, Some(ok_value))?;
+    let ok_result = finish_return_value(lowerer, ok_value)?;
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer.defers = saved_defers.clone();
@@ -473,7 +545,7 @@ fn lower_catch_return(
     } else {
         let fallback_value = lower_expr(lowerer, fallback)?;
         run_exit_hooks(lowerer, false)?;
-        finish_ok(lowerer, Some(fallback_value))?
+        finish_return_value(lowerer, fallback_value)?
     };
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);

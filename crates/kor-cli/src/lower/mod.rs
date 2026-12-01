@@ -52,6 +52,18 @@ struct FuncPlan {
     param_modes: Vec<ParamMode>,
     ret: Ty,
     fallible: Option<FallibleInfo>,
+    receiver: Option<kor_hir::ReceiverMode>,
+    receiver_ty: Option<Ty>,
+    this_ty: Option<KirTypeId>,
+    sret: Option<SretPlan>,
+}
+
+type PlanKey = (Option<SymId>, SymId);
+
+#[derive(Debug, Clone, Copy)]
+struct SretPlan {
+    struct_ty: KirTypeId,
+    ptr_ty: KirTypeId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +114,8 @@ pub fn lower_to_kir(
         defers: Vec::new(),
         fallible: None,
         function_result_ty: void_ty,
+        function_ret: Ty::Void,
+        function_sret: None,
         state: None,
         void_value: None,
     };
@@ -114,9 +128,10 @@ pub fn lower_to_kir(
     let omega = lowerer.builder.finish();
     verify_module(&omega, u64::MAX).map_err(|errors| {
         let detail = errors
-            .first()
-            .map(|error| format!("{}: {}", error.code, error.message))
-            .unwrap_or_else(|| "unknown verifier failure".into());
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         LowerError::new(format!(
             "Q5 produced invalid KIR: {} error(s); {detail}",
             errors.len()
@@ -132,11 +147,13 @@ struct Lowerer<'a> {
     interner: &'a Interner,
     state_ty: KirTypeId,
     void_ty: KirTypeId,
-    plans: BTreeMap<SymId, FuncPlan>,
+    plans: BTreeMap<PlanKey, FuncPlan>,
     env: BTreeMap<SymId, LocalSlot>,
     defers: Vec<DeferHook>,
     fallible: Option<FallibleInfo>,
     function_result_ty: KirTypeId,
+    function_ret: Ty,
+    function_sret: Option<KirValId>,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
 }
@@ -149,14 +166,23 @@ impl Lowerer<'_> {
     ) -> Result<(), LowerError> {
         let plan = self
             .plans
-            .get(&function.name)
+            .get(&(function.owner_type, function.name))
             .cloned()
             .ok_or_else(|| LowerError::new("function has no reserved lambda"))?;
-        let mut root_values = Vec::with_capacity(plan.params.len() + 1);
+        let mut root_values = Vec::with_capacity(plan.params.len() + 3);
+        if let Some(sret) = &plan.sret {
+            root_values.push(self.builder.alloc_value(sret.ptr_ty));
+        }
+        let sret_index = plan.sret.map(|_| 0usize);
+        let this_index = plan.this_ty.map(|this_ty| {
+            root_values.push(self.builder.alloc_value(this_ty));
+            root_values.len() - 1
+        });
+        let param_base = root_values.len();
         for (ty, mode) in plan.params.iter().zip(&plan.param_modes) {
             let ty_id = types::kir_param_type_of(
                 &mut self.builder,
-                ty,
+                &types::erase_enum(ty, &self.typed.enums),
                 *mode,
                 &self.typed.types,
                 self.interner,
@@ -173,12 +199,32 @@ impl Lowerer<'_> {
         self.env.clear();
         self.defers.clear();
         self.fallible = plan.fallible;
+        self.function_ret = plan.ret.clone();
+        self.function_sret = sret_index.map(|index| root_values[index]);
         self.function_result_ty = match plan.fallible {
             Some(info) => info.result_ty,
+            None if plan.sret.is_some() => self.void_ty,
             None => types::kir_type(self, &plan.ret)?,
         };
         self.void_value = Some(self.builder.alloc_value(self.void_ty));
 
+        if let (Some(this_ptr), Some(this_ty), Some(receiver_ty)) = (
+            this_index.map(|index| root_values[index]),
+            plan.this_ty,
+            plan.receiver_ty.clone(),
+        ) {
+            let this_symbol = self.interner.intern("this");
+            self.env.insert(
+                this_symbol,
+                LocalSlot {
+                    ptr: this_ptr,
+                    ty: receiver_ty,
+                    ptr_ty: this_ty,
+                    aggregate: true,
+                },
+            );
+        }
+        let _ = plan.receiver;
         for (index, param) in function.params.iter().enumerate() {
             let ty = plan
                 .params
@@ -194,20 +240,20 @@ impl Lowerer<'_> {
             let slot = if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
                 let ptr_ty = types::kir_param_type_of(
                     &mut self.builder,
-                    &ty,
+                    &types::erase_enum(&ty, &self.typed.enums),
                     mode,
                     &self.typed.types,
                     self.interner,
                 );
                 LocalSlot {
-                    ptr: root_values[index],
+                    ptr: root_values[param_base + index],
                     ty,
                     ptr_ty,
                     aggregate,
                 }
             } else {
                 let slot = alloc_slot(self, &ty)?;
-                store(self, slot.ptr, root_values[index])?;
+                store(self, slot.ptr, root_values[param_base + index])?;
                 slot
             };
             self.env.insert(param.name, slot);
@@ -259,7 +305,8 @@ impl Lowerer<'_> {
                         Some(value) => expr::lower_expr(self, value)?,
                         None => void(self)?,
                     };
-                    return Ok((value, state_value(self)?));
+                    let returned = flow::finish_return_value(self, value)?;
+                    return Ok((returned, state_value(self)?));
                 }
                 HirStmtKind::Expr { expr } => {
                     last = expr::lower_expr(self, expr)?;

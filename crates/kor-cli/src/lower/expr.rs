@@ -3,16 +3,18 @@
 use std::collections::BTreeMap;
 
 use kor_base::SymId;
-use kor_hir::{BinaryOp, HirExprId, HirExprKind, UnaryOp};
-use kor_kir::{KirOp, KirType, KirValId};
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, HirSwitchArm, HirSwitchPattern, UnaryOp};
+use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
-use super::control::{lower_if, lower_while};
-use super::memory::{load, state_value, store, void};
+use super::control::{
+    begin_branch, capture_slots, emit_gamma_typed, lower_if, lower_while, restore_branch,
+};
+use super::memory::{alloc_kir_slot, load, state_value, store, void};
 use super::types::{
     build_error, kir_field_type, kir_scalar_type_of, kir_struct_type, kir_type, resolve, type_info,
 };
-use super::{LowerError, Lowerer};
+use super::{FuncPlan, LowerError, Lowerer};
 
 pub(super) fn lower_expr(
     lowerer: &mut Lowerer<'_>,
@@ -94,6 +96,21 @@ pub(super) fn lower_expr(
         }
         HirExprKind::Binary { op, lhs, rhs } => lower_binary(lowerer, op, lhs, rhs, expr),
         HirExprKind::Call { callee, args } => lower_call(lowerer, callee, &args),
+        HirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => lower_method_call(lowerer, receiver, method, &args),
+        HirExprKind::This => {
+            let this_symbol = lowerer.interner.intern("this");
+            let slot = lowerer
+                .env
+                .get(&this_symbol)
+                .cloned()
+                .ok_or_else(|| LowerError::new("`this` is not bound outside a method"))?;
+            Ok(slot.ptr)
+        }
+        HirExprKind::Switch { scrutinee, arms } => lower_switch(lowerer, scrutinee, &arms, &ty),
         HirExprKind::Move(inner) => lower_expr(lowerer, inner),
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
         HirExprKind::StructLit { type_name, fields } => {
@@ -187,6 +204,40 @@ fn lower_struct_lit(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("struct allocation produced no pointer"))?;
+    fill_struct_fields(lowerer, base, &info, fields)?;
+    Ok(base)
+}
+
+pub(super) fn lower_struct_into_sret(
+    lowerer: &mut Lowerer<'_>,
+    base: KirValId,
+    expr: HirExprId,
+) -> Result<(), LowerError> {
+    let Some(node) = lowerer.hir.exprs.get(expr) else {
+        return Err(LowerError::new("struct literal is missing"));
+    };
+    let HirExprKind::StructLit { type_name, fields } = &node.kind else {
+        return Err(LowerError::new("sret return expects a struct literal"));
+    };
+    let Some(info) = lowerer
+        .typed
+        .types
+        .iter()
+        .find(|(_, info)| info.name == *type_name)
+        .map(|(_, info)| info.clone())
+    else {
+        return Err(LowerError::new("struct literal has no aggregate layout"));
+    };
+    let fields = fields.clone();
+    fill_struct_fields(lowerer, base, &info, &fields)
+}
+
+fn fill_struct_fields(
+    lowerer: &mut Lowerer<'_>,
+    base: KirValId,
+    info: &kor_sema::layout::TypeInfo,
+    fields: &[(SymId, HirExprId)],
+) -> Result<(), LowerError> {
     let mut by_name = BTreeMap::new();
     for (name, value) in fields {
         by_name.insert(*name, *value);
@@ -219,7 +270,7 @@ fn lower_struct_lit(
             .ok_or_else(|| LowerError::new("field address produced no pointer"))?;
         store(lowerer, pointer, value)?;
     }
-    Ok(base)
+    Ok(())
 }
 
 fn lower_field_access(
@@ -239,6 +290,10 @@ fn place_expr_type(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<Ty> {
     let node = lowerer.hir.exprs.get(expr)?;
     match &node.kind {
         HirExprKind::LocalRef(name) => lowerer.env.get(name).map(|slot| slot.ty.clone()),
+        HirExprKind::This => {
+            let this_symbol = lowerer.interner.intern("this");
+            lowerer.env.get(&this_symbol).map(|slot| slot.ty.clone())
+        }
         HirExprKind::FieldAccess { base, field } => {
             let base_ty = place_expr_type(lowerer, *base)?;
             let info = type_info(lowerer, &base_ty)?;
@@ -310,6 +365,15 @@ fn lower_place_ptr(
                 .get(&name)
                 .cloned()
                 .ok_or_else(|| LowerError::new("place local is unbound"))?;
+            Ok((slot.ptr, slot.ty))
+        }
+        HirExprKind::This => {
+            let this_symbol = lowerer.interner.intern("this");
+            let slot = lowerer
+                .env
+                .get(&this_symbol)
+                .cloned()
+                .ok_or_else(|| LowerError::new("`this` is unbound outside a method"))?;
             Ok((slot.ptr, slot.ty))
         }
         HirExprKind::FieldAccess { base, field } => lower_field_ptr(lowerer, base, field),
@@ -418,10 +482,84 @@ fn lower_call(
     }
     let plan = lowerer
         .plans
-        .get(&callee)
+        .get(&(None, callee))
         .cloned()
         .ok_or_else(|| LowerError::new("call target has no KIR lambda"))?;
-    let mut values = Vec::with_capacity(args.len() + 1);
+    let sret_slot = reserve_sret(lowerer, &plan)?;
+    let mut values = Vec::with_capacity(args.len() + 2);
+    if let Some(slot) = sret_slot {
+        values.push(slot);
+    }
+    push_call_args(lowerer, &plan, args, &mut values)?;
+    values.push(state_value(lowerer)?);
+    let results = emit_call(lowerer, &plan, values)?;
+    call_result(&plan, sret_slot, &results)
+}
+
+fn lower_method_call(
+    lowerer: &mut Lowerer<'_>,
+    receiver: HirExprId,
+    method: SymId,
+    args: &[HirExprId],
+) -> Result<KirValId, LowerError> {
+    let target = match lowerer.hir.exprs.get(receiver).map(|expr| &expr.kind) {
+        Some(HirExprKind::Move(inner)) => *inner,
+        _ => receiver,
+    };
+    let receiver_ty = lowerer.typed.expr_ty(target);
+    let owner = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
+        Some(HirExprKind::LocalRef(name))
+            if !lowerer.env.contains_key(name) && !lowerer.typed.enum_ids.contains_key(name) =>
+        {
+            lowerer
+                .typed
+                .types
+                .iter()
+                .find(|(_, info)| info.name == *name)
+                .map(|(_, info)| info.name)
+        }
+        _ => None,
+    }
+    .or_else(|| type_info(lowerer, &receiver_ty).map(|info| info.name));
+    let Some(owner) = owner else {
+        return Err(LowerError::new("method receiver is not an aggregate"));
+    };
+    let plan = lowerer
+        .plans
+        .get(&(Some(owner), method))
+        .cloned()
+        .ok_or_else(|| LowerError::new("method target has no KIR lambda"))?;
+    let sret_slot = reserve_sret(lowerer, &plan)?;
+    let mut values = Vec::with_capacity(args.len() + 3);
+    if let Some(slot) = sret_slot {
+        values.push(slot);
+    }
+    if plan.receiver.is_some() {
+        let (pointer, _) = lower_place_ptr(lowerer, target)?;
+        values.push(pointer);
+    }
+    push_call_args(lowerer, &plan, args, &mut values)?;
+    values.push(state_value(lowerer)?);
+    let results = emit_call(lowerer, &plan, values)?;
+    call_result(&plan, sret_slot, &results)
+}
+
+fn reserve_sret(
+    lowerer: &mut Lowerer<'_>,
+    plan: &FuncPlan,
+) -> Result<Option<KirValId>, LowerError> {
+    match &plan.sret {
+        Some(sret) => Ok(Some(alloc_kir_slot(lowerer, sret.struct_ty, sret.ptr_ty)?)),
+        None => Ok(None),
+    }
+}
+
+fn push_call_args(
+    lowerer: &mut Lowerer<'_>,
+    plan: &FuncPlan,
+    args: &[HirExprId],
+    values: &mut Vec<KirValId>,
+) -> Result<(), LowerError> {
     for (index, arg) in args.iter().enumerate() {
         let mode = plan
             .param_modes
@@ -439,9 +577,17 @@ fn lower_call(
             values.push(lower_expr(lowerer, *arg)?);
         }
     }
-    values.push(state_value(lowerer)?);
+    Ok(())
+}
+
+fn emit_call(
+    lowerer: &mut Lowerer<'_>,
+    plan: &FuncPlan,
+    values: Vec<KirValId>,
+) -> Result<Vec<KirValId>, LowerError> {
     let ret_ty = match plan.fallible {
         Some(info) => info.result_ty,
+        None if plan.sret.is_some() => lowerer.void_ty,
         None => kir_type(lowerer, &plan.ret)?,
     };
     let results = lowerer
@@ -455,8 +601,190 @@ fn lower_call(
         )
         .map_err(build_error)?;
     lowerer.state = results.get(1).copied();
+    Ok(results)
+}
+
+fn call_result(
+    plan: &FuncPlan,
+    sret_slot: Option<KirValId>,
+    results: &[KirValId],
+) -> Result<KirValId, LowerError> {
+    if plan.fallible.is_none()
+        && let Some(slot) = sret_slot
+    {
+        return Ok(slot);
+    }
     results
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("call produced no value"))
+}
+
+fn lower_switch(
+    lowerer: &mut Lowerer<'_>,
+    scrutinee: HirExprId,
+    arms: &[HirSwitchArm],
+    expr_ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    let value_ty = kir_type(lowerer, expr_ty)?;
+    lower_switch_chain(lowerer, scrutinee, arms, value_ty, false)
+}
+
+pub(super) fn lower_switch_return(
+    lowerer: &mut Lowerer<'_>,
+    scrutinee: HirExprId,
+    arms: &[HirSwitchArm],
+) -> Result<KirValId, LowerError> {
+    let value_ty = lowerer.function_result_ty;
+    lower_switch_chain(lowerer, scrutinee, arms, value_ty, true)
+}
+
+fn lower_switch_chain(
+    lowerer: &mut Lowerer<'_>,
+    scrutinee: HirExprId,
+    arms: &[HirSwitchArm],
+    value_ty: KirTypeId,
+    as_return: bool,
+) -> Result<KirValId, LowerError> {
+    if arms.is_empty() {
+        return void(lowerer);
+    }
+    let scrutinee_value = lower_expr(lowerer, scrutinee)?;
+    let scrutinee_ty = lowerer.typed.expr_ty(scrutinee);
+    lower_switch_from(
+        lowerer,
+        scrutinee_value,
+        &scrutinee_ty,
+        arms,
+        0,
+        value_ty,
+        as_return,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_switch_from(
+    lowerer: &mut Lowerer<'_>,
+    scrutinee_value: KirValId,
+    scrutinee_ty: &Ty,
+    arms: &[HirSwitchArm],
+    index: usize,
+    value_ty: KirTypeId,
+    as_return: bool,
+) -> Result<KirValId, LowerError> {
+    let arm = arms
+        .get(index)
+        .ok_or_else(|| LowerError::new("switch arm index is out of bounds"))?;
+    if index + 1 == arms.len() {
+        return lower_arm_value(lowerer, arm.body, as_return);
+    }
+    if matches!(&arm.pattern, HirSwitchPattern::Wildcard) {
+        return lower_arm_value(lowerer, arm.body, as_return);
+    }
+    let pattern = pattern_condition(lowerer, &arm.pattern, scrutinee_ty)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(scrutinee_value, pattern), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let then_value = lower_arm_value(lowerer, arm.body, as_return)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_value = lower_switch_from(
+        lowerer,
+        scrutinee_value,
+        scrutinee_ty,
+        arms,
+        index + 1,
+        value_ty,
+        as_return,
+    )?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        value_ty,
+    )
+}
+
+fn lower_arm_value(
+    lowerer: &mut Lowerer<'_>,
+    body: HirExprId,
+    as_return: bool,
+) -> Result<KirValId, LowerError> {
+    if as_return {
+        lower_arm_return(lowerer, body)
+    } else {
+        lower_expr(lowerer, body)
+    }
+}
+
+fn lower_arm_return(lowerer: &mut Lowerer<'_>, body: HirExprId) -> Result<KirValId, LowerError> {
+    if lowerer.typed.expr_ty(body) == Ty::Never {
+        super::flow::lower_throw_expr(lowerer, body)
+    } else {
+        let value = lower_expr(lowerer, body)?;
+        super::flow::finish_return_value(lowerer, value)
+    }
+}
+
+fn pattern_condition(
+    lowerer: &mut Lowerer<'_>,
+    pattern: &HirSwitchPattern,
+    scrutinee_ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    match pattern {
+        HirSwitchPattern::Wildcard => lowerer.builder.emit_const_bool(true).map_err(build_error),
+        HirSwitchPattern::BoolLit(value) => {
+            lowerer.builder.emit_const_bool(*value).map_err(build_error)
+        }
+        HirSwitchPattern::IntLit(value) => {
+            let ty_id = kir_scalar_type_of(&mut lowerer.builder, scrutinee_ty);
+            lowerer
+                .builder
+                .emit_const_int(ty_id, *value)
+                .map_err(build_error)
+        }
+        HirSwitchPattern::DotVariant(variant) | HirSwitchPattern::EnumVariant { variant, .. } => {
+            let Ty::Enum(enum_id) = scrutinee_ty else {
+                return Err(LowerError::new("enum pattern requires an enum scrutinee"));
+            };
+            let info = lowerer
+                .typed
+                .enums
+                .get(*enum_id)
+                .cloned()
+                .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
+            let Some(index) = info.variants.iter().position(|item| item == variant) else {
+                return Err(LowerError::new("unknown enum variant in switch pattern"));
+            };
+            let ty_id = kir_scalar_type_of(&mut lowerer.builder, &info.backing);
+            lowerer
+                .builder
+                .emit_const_int(ty_id, index as i128)
+                .map_err(build_error)
+        }
+    }
 }

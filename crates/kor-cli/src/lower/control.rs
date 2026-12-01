@@ -2,7 +2,7 @@
 
 use kor_base::SymId;
 use kor_hir::{HirBlock, HirExprId};
-use kor_kir::{KirRegionId, KirValId};
+use kor_kir::{KirRegionId, KirTypeId, KirValId};
 
 use super::expr::lower_expr;
 use super::memory::{state_value, void};
@@ -221,6 +221,18 @@ pub(super) fn emit_gamma_flow(
     slots: &[(SymId, LocalSlot)],
     branches: Vec<KirRegionId>,
 ) -> Result<KirValId, LowerError> {
+    let value_ty = lowerer.function_result_ty;
+    emit_gamma_typed(lowerer, condition, branch_state, slots, branches, value_ty)
+}
+
+pub(super) fn emit_gamma_typed(
+    lowerer: &mut Lowerer<'_>,
+    condition: KirValId,
+    branch_state: KirValId,
+    slots: &[(SymId, LocalSlot)],
+    branches: Vec<KirRegionId>,
+    value_ty: KirTypeId,
+) -> Result<KirValId, LowerError> {
     let mut inputs = vec![branch_state];
     inputs.extend(slots.iter().map(|(_, slot)| slot.ptr));
     let results = lowerer
@@ -229,7 +241,7 @@ pub(super) fn emit_gamma_flow(
             condition,
             inputs,
             branches,
-            vec![lowerer.function_result_ty, lowerer.state_ty],
+            vec![value_ty, lowerer.state_ty],
         )
         .map_err(build_error)?;
     lowerer.state = results.get(1).copied();

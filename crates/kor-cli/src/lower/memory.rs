@@ -1,9 +1,9 @@
 //! Stack slots and linear memory-state helpers.
 
-use kor_kir::{KirOp, KirType, KirValId};
+use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
-use super::types::{build_error, kir_type};
+use super::types::{build_error, kir_field_type, kir_type};
 use super::{LocalSlot, LowerError, Lowerer};
 
 pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot, LowerError> {
@@ -69,6 +69,78 @@ pub(super) fn load(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("memory load produced no value"))
+}
+
+pub(super) fn alloc_kir_slot(
+    lowerer: &mut Lowerer<'_>,
+    elem_ty: KirTypeId,
+    ptr_ty: KirTypeId,
+) -> Result<KirValId, LowerError> {
+    let results = lowerer
+        .builder
+        .emit_op(KirOp::StackSlot { elem_ty }, vec![ptr_ty])
+        .map_err(build_error)?;
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("stack slot produced no pointer"))
+}
+
+pub(super) fn copy_aggregate(
+    lowerer: &mut Lowerer<'_>,
+    dest: KirValId,
+    src: KirValId,
+    ty: &Ty,
+) -> Result<(), LowerError> {
+    let Ty::Aggregate(type_id) = ty else {
+        return Err(LowerError::new("aggregate copy requires an aggregate type"));
+    };
+    let Some(info) = lowerer.typed.types.get(*type_id).cloned() else {
+        return Err(LowerError::new("aggregate copy has no type layout"));
+    };
+    for (index, (_, field_ty)) in info.fields.iter().enumerate() {
+        let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
+        let field_elem = kir_field_type(lowerer, field_ty)?;
+        let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: true,
+        });
+        let dest_field = lowerer
+            .builder
+            .emit_op(
+                KirOp::FieldPtr {
+                    base_ptr: dest,
+                    field_index: u32::try_from(index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("dest field address produced no pointer"))?;
+        let src_field = lowerer
+            .builder
+            .emit_op(
+                KirOp::FieldPtr {
+                    base_ptr: src,
+                    field_index: u32::try_from(index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("source field address produced no pointer"))?;
+        if matches!(field_ty, Ty::Aggregate(_)) {
+            copy_aggregate(lowerer, dest_field, src_field, field_ty)?;
+        } else {
+            let value = load(lowerer, src_field, field_ty.clone())?;
+            store(lowerer, dest_field, value)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn state_value(lowerer: &Lowerer<'_>) -> Result<KirValId, LowerError> {
