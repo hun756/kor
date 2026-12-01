@@ -13,7 +13,9 @@ use kor_base::{ContentHash, FileId, Interner};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, ItemTree, KriInterface, kri_from_item_tree, lower_cst_to_hir};
 use kor_parser::parse;
-use kor_sema::{TypedModule, check_module};
+use kor_sema::{
+    ImportedModuleEnv, TypedModule, check_module, check_module_with_imports,
+};
 use kor_syntax::{AstNode, KorNode, ast};
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -37,6 +39,7 @@ struct FileEntry {
     typed: Option<TypedModule>,
     diagnostics: Option<DiagnosticBag>,
     workspace_key: Option<BTreeMap<String, ContentHash>>,
+    import_key: Option<ContentHash>,
 }
 
 impl FileEntry {
@@ -53,6 +56,7 @@ impl FileEntry {
             typed: None,
             diagnostics: None,
             workspace_key: None,
+            import_key: None,
         }
     }
 }
@@ -140,6 +144,7 @@ impl QueryDb {
         entry.typed = None;
         entry.diagnostics = None;
         entry.workspace_key = None;
+        entry.import_key = None;
     }
 
     pub fn register_file(&mut self, file: FileId, path: String, text: String) {
@@ -519,6 +524,58 @@ impl QueryDb {
         }
     }
 
+    /// Q4 for a module that imports symbols from already checked modules.
+    pub fn check_file_with_imports(
+        &mut self,
+        file: FileId,
+        imports: &ImportedModuleEnv,
+    ) -> (&TypedModule, &DiagnosticBag) {
+        if imports.is_empty() {
+            return self.check_file(file);
+        }
+        let _ = self.item_tree(file);
+        let _ = self.kri_interface(file);
+        let key = imports_fingerprint(imports);
+        let stale = self
+            .files
+            .get(&file)
+            .is_some_and(|entry| entry.typed.is_none() || entry.import_key != Some(key));
+        if stale {
+            let (hir, item) = match self.files.get(&file) {
+                Some(entry) => match (entry.hir.clone(), entry.item_tree.clone()) {
+                    (Some(hir), Some(item)) => (hir, item),
+                    _ => return (&self.fallback_typed, &self.fallback_diagnostics),
+                },
+                None => return (&self.fallback_typed, &self.fallback_diagnostics),
+            };
+            let (typed, mut diagnostics) =
+                check_module_with_imports(&hir, &item, file, &self.interner, imports);
+            if let Some(entry) = self.files.get(&file) {
+                for diagnostic in entry.parse_diagnostics.items() {
+                    diagnostics.push(diagnostic.clone());
+                }
+            }
+            diagnostics.sort_deterministic();
+            if let Some(entry) = self.files.get_mut(&file) {
+                entry.typed = Some(typed);
+                entry.diagnostics = Some(diagnostics);
+                entry.import_key = Some(key);
+                self.stats.q4_runs = self.stats.q4_runs.saturating_add(1);
+            }
+        }
+        let entry = self.files.get(&file);
+        match entry {
+            Some(entry) => (
+                entry.typed.as_ref().unwrap_or(&self.fallback_typed),
+                entry
+                    .diagnostics
+                    .as_ref()
+                    .unwrap_or(&self.fallback_diagnostics),
+            ),
+            None => (&self.fallback_typed, &self.fallback_diagnostics),
+        }
+    }
+
     fn ensure_file(&mut self, file: FileId) {
         self.files
             .entry(file)
@@ -567,9 +624,30 @@ fn empty_item_tree() -> ItemTree {
         imports: Vec::new(),
         types: Vec::new(),
         enums: Vec::new(),
+        units: Vec::new(),
         functions: Vec::new(),
         hash: ContentHash::of_bytes(b""),
     }
+}
+
+fn imports_fingerprint(imports: &ImportedModuleEnv) -> ContentHash {
+    let mut text = String::new();
+    for module in &imports.modules {
+        text.push_str(&module.path);
+        text.push('|');
+        text.push_str(&format!("{:?}", module.item_tree.hash));
+        if let Some(alias) = module.module_alias {
+            text.push_str(&format!("|a:{alias:?}"));
+        }
+        for selector in &module.selectors {
+            text.push_str(&format!(
+                "|{:?}:{:?}:{:?}",
+                selector.kind, selector.name, selector.alias
+            ));
+        }
+        text.push(';');
+    }
+    ContentHash::of_bytes(text.as_bytes())
 }
 
 #[cfg(test)]
