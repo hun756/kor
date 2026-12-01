@@ -335,7 +335,10 @@ impl Lowerer<'_> {
                     init,
                 } => {
                     let init_ty = self.typed.expr_ty(init);
-                    let binding_ty = ty.as_ref().map(types::ty_from_summary).unwrap_or(init_ty);
+                    let binding_ty = ty
+                        .as_ref()
+                        .map(|summary| types::binding_ty_from_summary(summary, &self.typed.units))
+                        .unwrap_or(init_ty);
                     let value = expr::lower_expr(self, init)?;
                     let slot = if matches!(binding_ty, Ty::Aggregate(_) | Ty::Array { .. }) {
                         let ptr_ty = match &binding_ty {
