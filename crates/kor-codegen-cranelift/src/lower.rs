@@ -136,6 +136,9 @@ fn clif_type(
         KirType::F32 => Ok(Some(types::F32)),
         KirType::F64 => Ok(Some(types::F64)),
         KirType::Linear(inner) => clif_type(omega, *inner, pointer_type),
+        KirType::Struct { .. } => Err(CodegenError::UnsupportedOp(
+            "aggregate values must be accessed through FieldPtr".into(),
+        )),
         KirType::Result { .. } | KirType::FnSig { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate and function-pointer values are not lowered by Tier-1".into(),
         )),
@@ -329,6 +332,11 @@ impl FunctionLowerer<'_, '_, '_> {
             } => self.lower_theta(init_args, *body, *continue_cond_idx, results),
             KirOp::Call { callee, args } => self.lower_call(*callee, args, results),
             KirOp::StackSlot { elem_ty } => self.lower_stack_slot(*elem_ty, results),
+            KirOp::FieldPtr {
+                base_ptr,
+                byte_offset,
+                ..
+            } => self.lower_field_ptr(*base_ptr, *byte_offset, results),
             KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
             KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
             KirOp::Consume(value) => {
@@ -782,11 +790,18 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.single_result(results)?;
-        let elem = self.clif_type_id(elem_ty)?.ok_or_else(|| {
-            CodegenError::UnsupportedOp("StackSlot element is not a runtime type".into())
-        })?;
-        let size = elem.bytes();
-        let align_shift = u8::try_from(size.trailing_zeros()).unwrap_or(0);
+        let (size, align) = match self.omega.types.get(elem_ty) {
+            Some(KirType::Struct { size, align, .. }) => (*size, *align),
+            _ => {
+                let elem = self.clif_type_id(elem_ty)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("StackSlot element is not a runtime type".into())
+                })?;
+                let size = elem.bytes();
+                (size, 1u32 << size.trailing_zeros().min(31))
+            }
+        };
+        let size = size.max(1);
+        let align_shift = u8::try_from(align.max(1).trailing_zeros()).unwrap_or(0);
         let slot = self
             .builder
             .func
@@ -796,6 +811,22 @@ impl FunctionLowerer<'_, '_, '_> {
                 align_shift,
             ));
         let address = self.builder.ins().stack_addr(self.pointer_type, slot, 0);
+        Ok(single(Some(address)))
+    }
+
+    fn lower_field_ptr(
+        &mut self,
+        base_ptr: KirValId,
+        byte_offset: u32,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let base = self.eval_operand(base_ptr)?;
+        let offset = self
+            .builder
+            .ins()
+            .iconst(self.pointer_type, i64::from(byte_offset));
+        let address = self.builder.ins().iadd(base, offset);
         Ok(single(Some(address)))
     }
 
@@ -896,9 +927,21 @@ impl FunctionLowerer<'_, '_, '_> {
     }
 
     fn value(&self, value: KirValId) -> Result<Option<Value>, CodegenError> {
-        self.values.get(&value).copied().ok_or_else(|| {
-            CodegenError::UnsupportedOp("KIR value used before its definition".into())
-        })
+        if let Some(value) = self.values.get(&value).copied() {
+            return Ok(value);
+        }
+        let Some(type_id) = self.omega.value_type(value) else {
+            return Err(CodegenError::UnsupportedOp(format!(
+                "KIR value {value:?} has no type"
+            )));
+        };
+        if self.clif_type_id(type_id)?.is_none() {
+            Ok(None)
+        } else {
+            Err(CodegenError::UnsupportedOp(format!(
+                "KIR value {value:?} used before its definition"
+            )))
+        }
     }
 
     fn single_result(&self, results: &[KirValId]) -> Result<KirValId, CodegenError> {
