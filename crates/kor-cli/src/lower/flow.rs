@@ -65,6 +65,9 @@ pub(super) fn lower_scope(
                 super::control::lower_early_return(lowerer, value)?;
                 return lower_scope(lowerer, stmts, start + 1, base);
             }
+            if lowerer.early_return.is_some() && lowerer.loop_stack.is_empty() {
+                return super::control::lower_guarded_return(lowerer, value);
+            }
             match value {
                 Some(value) => match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
                     Some(HirExprKind::Switch { scrutinee, arms })
@@ -195,6 +198,7 @@ fn bind_value(
             ptr_ty,
             ty,
             aggregate: true,
+            mutable: true,
             option: None,
             slice: None,
         }
@@ -260,6 +264,30 @@ fn finish_err(lowerer: &mut Lowerer<'_>, err_value: KirValId) -> Result<KirValId
         .ok_or_else(|| LowerError::new("ResultErr produced no value"))
 }
 
+pub(super) fn emit_hooks_range(
+    lowerer: &mut Lowerer<'_>,
+    skip: usize,
+    failure: bool,
+) -> Result<(), LowerError> {
+    let hooks = lowerer
+        .defers
+        .iter()
+        .skip(skip)
+        .cloned()
+        .collect::<Vec<_>>();
+    for hook in hooks.into_iter().rev() {
+        let wanted = match hook.kind {
+            DeferKind::Defer => true,
+            DeferKind::Errdefer => failure,
+            DeferKind::Okdefer => !failure,
+        };
+        if wanted {
+            let _ = lower_expr(lowerer, hook.body)?;
+        }
+    }
+    Ok(())
+}
+
 fn run_hooks(lowerer: &mut Lowerer<'_>, skip: usize, failure: bool) -> Result<(), LowerError> {
     let hooks = lowerer.defers.split_off(skip);
     for hook in hooks.into_iter().rev() {
@@ -275,7 +303,7 @@ fn run_hooks(lowerer: &mut Lowerer<'_>, skip: usize, failure: bool) -> Result<()
     Ok(())
 }
 
-fn run_exit_hooks(lowerer: &mut Lowerer<'_>, failure: bool) -> Result<(), LowerError> {
+pub(super) fn run_exit_hooks(lowerer: &mut Lowerer<'_>, failure: bool) -> Result<(), LowerError> {
     run_hooks(lowerer, 0, failure)
 }
 

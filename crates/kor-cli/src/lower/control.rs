@@ -42,6 +42,7 @@ pub(super) fn lower_early_return(
     };
     let raw = lower_expr(lowerer, value)?;
     store_slot(lowerer, &early.value_slot, raw)?;
+    super::flow::emit_hooks_range(lowerer, 0, false)?;
     let true_value = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
     store(lowerer, early.flag.ptr, true_value)?;
     Ok(())
@@ -231,6 +232,7 @@ pub(super) fn lower_while(
     lowerer.loop_stack.push(LoopContext {
         break_slot: break_slot.clone(),
         continue_slot: continue_slot.clone(),
+        defer_base: lowerer.defers.len(),
     });
     let cleared = lowerer
         .builder
@@ -377,6 +379,7 @@ pub(super) fn lower_for(
     lowerer.loop_stack.push(LoopContext {
         break_slot: break_slot.clone(),
         continue_slot: continue_slot.clone(),
+        defer_base: lowerer.defers.len(),
     });
     let cleared = lowerer
         .builder
@@ -590,6 +593,7 @@ pub(super) fn lower_loop(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(
     lowerer.loop_stack.push(LoopContext {
         break_slot: break_slot.clone(),
         continue_slot: continue_slot.clone(),
+        defer_base: lowerer.defers.len(),
     });
     let cleared = lowerer
         .builder
@@ -640,7 +644,11 @@ fn lower_loop_body(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), Low
     for stmt_id in &body.stmts {
         let escapes_binding = matches!(
             lowerer.hir.stmts.get(*stmt_id).map(|stmt| &stmt.kind),
-            Some(kor_hir::HirStmtKind::GuardConst { .. } | kor_hir::HirStmtKind::Binding { .. })
+            Some(
+                kor_hir::HirStmtKind::GuardConst { .. }
+                    | kor_hir::HirStmtKind::Binding { .. }
+                    | kor_hir::HirStmtKind::Defer { .. }
+            )
         );
         if escapes_binding {
             let single = HirBlock {
@@ -665,6 +673,12 @@ fn lower_loop_body(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), Low
             .builder
             .emit_op(KirOp::CmpEq(total, false_value), vec![bool_ty])
             .map_err(build_error)?[0];
+        let run = if let Some(early) = lowerer.early_return.clone() {
+            let returned = load_slot(lowerer, &early.flag)?;
+            and_not(lowerer, run, returned)?
+        } else {
+            run
+        };
 
         let branch_state = state_value(lowerer)?;
         let slots = capture_slots(lowerer);
@@ -703,7 +717,114 @@ fn lower_loop_body(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), Low
             lowerer.void_ty,
         )?;
     }
+    let base = context.defer_base;
+    if lowerer.defers.len() > base {
+        if let Some(early) = lowerer.early_return.clone() {
+            let returned = load_slot(lowerer, &early.flag)?;
+            let false_value = lowerer
+                .builder
+                .emit_const_bool(false)
+                .map_err(build_error)?;
+            let bool_ty = lowerer.builder.ty_bool();
+            let condition = lowerer
+                .builder
+                .emit_op(KirOp::CmpEq(returned, false_value), vec![bool_ty])
+                .map_err(build_error)?[0];
+            let slots = capture_slots(lowerer);
+            let branch_state = state_value(lowerer)?;
+            let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+            super::flow::emit_hooks_range(lowerer, base, false)?;
+            let then_state = state_value(lowerer)?;
+            let then_value = void(lowerer)?;
+            restore_branch(lowerer, saved);
+            lowerer
+                .builder
+                .finish_region(then_region, vec![then_value, then_state])
+                .map_err(build_error)?;
+            let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+            let else_state = state_value(lowerer)?;
+            let else_value = void(lowerer)?;
+            restore_branch(lowerer, saved);
+            lowerer
+                .builder
+                .finish_region(else_region, vec![else_value, else_state])
+                .map_err(build_error)?;
+            emit_gamma_typed(
+                lowerer,
+                condition,
+                branch_state,
+                &slots,
+                vec![then_region, else_region],
+                lowerer.void_ty,
+            )?;
+        } else {
+            super::flow::emit_hooks_range(lowerer, base, false)?;
+        }
+        lowerer.defers.truncate(base);
+    }
     Ok(())
+}
+
+pub(super) fn lower_guarded_return(
+    lowerer: &mut Lowerer<'_>,
+    value: Option<HirExprId>,
+) -> Result<KirValId, LowerError> {
+    let Some(early) = lowerer.early_return.clone() else {
+        return Err(LowerError::new("guarded return has no early slot"));
+    };
+    let returned = load_slot(lowerer, &early.flag)?;
+    let false_value = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(returned, false_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let slots = capture_slots(lowerer);
+    let branch_state = state_value(lowerer)?;
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let raw = match value {
+        Some(value) => lower_expr(lowerer, value)?,
+        None => void(lowerer)?,
+    };
+    super::flow::run_exit_hooks(lowerer, false)?;
+    let returned_value = super::flow::finish_return_value(lowerer, raw)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer
+        .builder
+        .finish_region(then_region, vec![returned_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let stored = load_slot(lowerer, &early.value_slot)?;
+    let early_value = super::flow::finish_return_value(lowerer, stored)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer
+        .builder
+        .finish_region(else_region, vec![early_value, else_state])
+        .map_err(build_error)?;
+
+    let mut inputs = vec![branch_state];
+    inputs.extend(slots.iter().map(|(_, slot)| slot.ptr));
+    let results = lowerer
+        .builder
+        .emit_gamma(
+            condition,
+            inputs,
+            vec![then_region, else_region],
+            vec![lowerer.function_result_ty, lowerer.state_ty],
+        )
+        .map_err(build_error)?;
+    lowerer.state = results.get(1).copied();
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("guarded return produced no value"))
 }
 
 pub(super) fn emit_gamma_flow(

@@ -29,6 +29,23 @@ pub(super) fn lower_expr(
     let ty = lowerer.typed.expr_ty(expr);
     if let Ty::Option(inner) = &ty {
         match &node.kind {
+            HirExprKind::Call { callee, args } if !call_returns_optional(lowerer, *callee) => {
+                let value = lower_call(lowerer, *callee, args)?;
+                return wrap_optional_value(lowerer, value, inner);
+            }
+            HirExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } if !method_returns_optional(lowerer, *receiver, *method) => {
+                let value = lower_method_call(lowerer, *receiver, *method, args)?;
+                return wrap_optional_value(lowerer, value, inner);
+            }
+            _ => {}
+        }
+    }
+    if let Ty::Option(inner) = &ty {
+        match &node.kind {
             HirExprKind::Null
             | HirExprKind::Coalesce { .. }
             | HirExprKind::IfConst { .. }
@@ -471,6 +488,39 @@ fn lower_binary_as(
     emit_binary_value(lowerer, op, ty)
 }
 
+fn call_returns_optional(lowerer: &Lowerer<'_>, callee: SymId) -> bool {
+    lowerer
+        .plans
+        .get(&(None, callee))
+        .is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, Ty::Option(_)))
+}
+
+fn method_returns_optional(lowerer: &Lowerer<'_>, receiver: HirExprId, method: SymId) -> bool {
+    let owner = match lowerer.typed.expr_ty(receiver) {
+        Ty::Aggregate(type_id) => lowerer.typed.types.get(type_id).map(|info| info.name),
+        _ => None,
+    };
+    let Some(owner) = owner else {
+        return true;
+    };
+    lowerer
+        .plans
+        .get(&(Some(owner), method))
+        .is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, Ty::Option(_)))
+}
+
+fn wrap_optional_value(
+    lowerer: &mut Lowerer<'_>,
+    value: KirValId,
+    inner: &Ty,
+) -> Result<KirValId, LowerError> {
+    let opt_ty = kir_type(lowerer, &Ty::Option(Box::new(inner.clone())))?;
+    Ok(lowerer
+        .builder
+        .emit_op(KirOp::OptionSome { val: value, opt_ty }, vec![opt_ty])
+        .map_err(build_error)?[0])
+}
+
 fn lower_lifted_scalar(
     lowerer: &mut Lowerer<'_>,
     node: &kor_hir::HirExpr,
@@ -864,6 +914,11 @@ fn lower_field_ptr(
 fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
     match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
         Some(HirExprKind::This) => lowerer.this_mutable,
+        Some(HirExprKind::LocalRef(name)) => lowerer
+            .env
+            .get(name)
+            .map(|slot| slot.mutable)
+            .unwrap_or(true),
         Some(
             HirExprKind::FieldAccess { base, .. }
             | HirExprKind::Inout(base)

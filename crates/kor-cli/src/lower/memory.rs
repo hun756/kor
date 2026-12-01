@@ -30,6 +30,7 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
             ty: ty.clone(),
             ptr_ty: flag_ptr_ty,
             aggregate: false,
+            mutable: true,
             option: Some(OptionSlot {
                 flag_ptr,
                 val_ptr,
@@ -70,6 +71,7 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
             ty: ty.clone(),
             ptr_ty: ptr_slot_ty,
             aggregate: false,
+            mutable: true,
             option: None,
             slice: Some(SliceSlot {
                 ptr_slot,
@@ -98,6 +100,7 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
         ty: ty.clone(),
         ptr_ty,
         aggregate: false,
+        mutable: true,
         option: None,
         slice: None,
     })

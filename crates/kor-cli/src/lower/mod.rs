@@ -86,6 +86,7 @@ struct LocalSlot {
     ty: Ty,
     ptr_ty: KirTypeId,
     aggregate: bool,
+    mutable: bool,
     option: Option<OptionSlot>,
     slice: Option<SliceSlot>,
 }
@@ -111,6 +112,7 @@ struct OptionSlot {
 struct LoopContext {
     break_slot: LocalSlot,
     continue_slot: LocalSlot,
+    defer_base: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +262,7 @@ impl Lowerer<'_> {
                     ty: receiver_ty,
                     ptr_ty: this_ty,
                     aggregate: true,
+                    mutable: self.this_mutable,
                     option: None,
                     slice: None,
                 },
@@ -295,6 +298,7 @@ impl Lowerer<'_> {
                     ty,
                     ptr_ty,
                     aggregate,
+                    mutable: matches!(mode, ParamMode::Inout | ParamMode::Out),
                     option: None,
                     slice: None,
                 }
@@ -349,6 +353,7 @@ impl Lowerer<'_> {
                             ptr_ty,
                             ty: binding_ty,
                             aggregate: true,
+                            mutable: true,
                             option: None,
                             slice: None,
                         }

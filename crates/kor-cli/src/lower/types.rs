@@ -236,9 +236,17 @@ pub(super) fn kir_param_type_of(
     types: &Arena<TypeInfo>,
     interner: &Interner,
 ) -> KirTypeId {
+    if let Ty::Aggregate(id) = ty {
+        let struct_ty = kir_struct_type_of(builder, *id, types, interner);
+        let mutable = matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out);
+        return builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable,
+        });
+    }
     let value = kir_value_type_of(builder, ty, types, interner);
     if matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out)
-        && !matches!(ty, Ty::Aggregate(_) | Ty::Ptr { .. } | Ty::Slice { .. })
+        && !matches!(ty, Ty::Ptr { .. } | Ty::Slice { .. })
     {
         builder.ty(KirType::Ptr {
             pointee: value,
