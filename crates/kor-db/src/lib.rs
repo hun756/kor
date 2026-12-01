@@ -3,10 +3,14 @@
 
 //! Incremental QueryDb for Q1..Q4 with deterministic early-cut barriers.
 
+pub mod workspace;
+
+pub use workspace::{LayerPolicy, WorkspacePolicy};
+
 use std::collections::BTreeMap;
 
 use kor_base::{ContentHash, FileId, Interner};
-use kor_diag::DiagnosticBag;
+use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, ItemTree, KriInterface, kri_from_item_tree, lower_cst_to_hir};
 use kor_parser::parse;
 use kor_sema::{TypedModule, check_module};
@@ -32,6 +36,7 @@ struct FileEntry {
     kri: Option<KriInterface>,
     typed: Option<TypedModule>,
     diagnostics: Option<DiagnosticBag>,
+    workspace_key: Option<BTreeMap<String, ContentHash>>,
 }
 
 impl FileEntry {
@@ -47,8 +52,15 @@ impl FileEntry {
             kri: None,
             typed: None,
             diagnostics: None,
+            workspace_key: None,
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub struct WorkspaceCheckResult {
+    pub diagnostics: DiagnosticBag,
+    pub order: Vec<FileId>,
 }
 
 #[derive(Debug)]
@@ -62,6 +74,8 @@ pub struct QueryDb {
     fallback_kri: KriInterface,
     fallback_typed: TypedModule,
     fallback_diagnostics: DiagnosticBag,
+    policy: Option<WorkspacePolicy>,
+    file_q4_runs: BTreeMap<FileId, u32>,
 }
 
 impl QueryDb {
@@ -81,6 +95,8 @@ impl QueryDb {
             fallback_kri,
             fallback_typed: TypedModule::default(),
             fallback_diagnostics: DiagnosticBag::default(),
+            policy: None,
+            file_q4_runs: BTreeMap::new(),
         }
     }
 
@@ -123,6 +139,269 @@ impl QueryDb {
         entry.hir = None;
         entry.typed = None;
         entry.diagnostics = None;
+        entry.workspace_key = None;
+    }
+
+    pub fn register_file(&mut self, file: FileId, path: String, text: String) {
+        self.set_file_text(file, path, text);
+    }
+
+    pub fn update_file(&mut self, file: FileId, text: String) {
+        let path = self
+            .files
+            .get(&file)
+            .map(|entry| entry.path.clone())
+            .unwrap_or_else(|| format!("file-{}", file.0));
+        self.set_file_text(file, path, text);
+    }
+
+    pub fn set_workspace_policy(&mut self, policy: Option<WorkspacePolicy>) {
+        self.policy = policy;
+    }
+
+    pub fn file_q4_runs(&self, file: FileId) -> u32 {
+        self.file_q4_runs.get(&file).copied().unwrap_or(0)
+    }
+
+    pub fn check_workspace(&mut self, entry: FileId) -> WorkspaceCheckResult {
+        let files = self.files.keys().copied().collect::<Vec<_>>();
+        let mut module_paths = BTreeMap::<String, FileId>::new();
+        for file in &files {
+            let path = self
+                .kri_interface(*file)
+                .module_path
+                .clone()
+                .map(|symbols| {
+                    symbols
+                        .iter()
+                        .map(|symbol| self.interner.resolve(*symbol, str::to_string))
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .unwrap_or_default();
+            if !path.is_empty() {
+                module_paths.insert(path, *file);
+            }
+        }
+        let mut imports = BTreeMap::<FileId, Vec<String>>::new();
+        let mut diagnostics = DiagnosticBag::default();
+        for file in &files {
+            let source = self.file_text(*file).unwrap_or("").to_string();
+            let mut parsed = DiagnosticBag::default();
+            let root = parse(&source, *file, &mut parsed);
+            let Some(source_file) = ast::SourceFile::cast(root) else {
+                continue;
+            };
+            let mut targets = Vec::new();
+            for import in source_file.import_decls() {
+                let Some(path) = import.path() else {
+                    continue;
+                };
+                let path = path.syntax().text().to_string().trim().to_string();
+                let Some(&target) = module_paths.get(&path) else {
+                    diagnostics.error(
+                        DiagCode::ModuleNotFound,
+                        *file,
+                        0,
+                        1,
+                        format!("module `{path}` was not found in the workspace"),
+                    );
+                    continue;
+                };
+                if let Some(list) = import.import_list() {
+                    let kri = self.kri_interface(target).clone();
+                    let item_tree = self.item_tree(target).clone();
+                    for item in list.import_items() {
+                        let Some(name) = item.name() else {
+                            continue;
+                        };
+                        let name_text = name.text().to_string();
+                        let symbol = self.interner.intern(&name_text);
+                        let exported = kri
+                            .exported_functions
+                            .iter()
+                            .any(|function| function.name == symbol)
+                            || kri.exported_types.iter().any(|ty| ty.name == symbol)
+                            || kri.exported_enums.iter().any(|item| item.name == symbol);
+                        if !exported {
+                            let declared = item_tree
+                                .functions
+                                .iter()
+                                .any(|function| function.name == symbol)
+                                || item_tree.types.iter().any(|ty| ty.name == symbol)
+                                || item_tree.enums.iter().any(|item| item.name == symbol);
+                            let code = if declared {
+                                DiagCode::SymbolNotExported
+                            } else {
+                                DiagCode::UndefinedSymbol
+                            };
+                            diagnostics.error(
+                                code,
+                                *file,
+                                0,
+                                1,
+                                format!("`{name_text}` is not exported by module `{path}`"),
+                            );
+                        }
+                    }
+                }
+                targets.push(path);
+            }
+            imports.insert(*file, targets);
+        }
+
+        let mut order = Vec::new();
+        let mut visiting = BTreeMap::<FileId, u8>::new();
+        let mut cyclic = Vec::new();
+        self.dfs_imports(
+            entry,
+            &imports,
+            &module_paths,
+            &mut visiting,
+            &mut order,
+            &mut cyclic,
+        );
+        for file in cyclic {
+            diagnostics.error(
+                DiagCode::CyclicModuleImport,
+                file,
+                0,
+                1,
+                "cyclic module import dependency detected",
+            );
+        }
+        if self.policy.is_some() {
+            self.check_policy(&module_paths, &imports, &mut diagnostics);
+        }
+
+        for file in &order {
+            let path = self.module_path_of(*file);
+            let mut deps = BTreeMap::new();
+            for target in imports.get(file).into_iter().flatten() {
+                if let Some(target_file) = module_paths.get(target) {
+                    let kri = self.kri_interface(*target_file);
+                    deps.insert(target.clone(), kri.kri_hash);
+                }
+            }
+            let same_key = self
+                .files
+                .get(file)
+                .and_then(|entry| entry.workspace_key.as_ref())
+                .is_some_and(|key| key == &deps);
+            if !same_key && let Some(entry) = self.files.get_mut(file) {
+                entry.typed = None;
+                entry.diagnostics = None;
+                entry.workspace_key = Some(deps);
+            }
+            let had_typed = self
+                .files
+                .get(file)
+                .is_some_and(|entry| entry.typed.is_some());
+            let diagnosed = {
+                let (_, file_diagnostics) = self.check_file(*file);
+                file_diagnostics.items().to_vec()
+            };
+            for diagnostic in diagnosed {
+                diagnostics.push(diagnostic);
+            }
+            if !had_typed {
+                *self.file_q4_runs.entry(*file).or_insert(0) += 1;
+            }
+            let _ = path;
+        }
+        diagnostics.sort_deterministic();
+        WorkspaceCheckResult { diagnostics, order }
+    }
+
+    fn module_path_of(&self, file: FileId) -> String {
+        self.files
+            .get(&file)
+            .and_then(|entry| entry.kri.as_ref())
+            .and_then(|kri| kri.module_path.as_ref())
+            .map(|symbols| {
+                symbols
+                    .iter()
+                    .map(|symbol| self.interner.resolve(*symbol, str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .unwrap_or_default()
+    }
+
+    fn dfs_imports(
+        &self,
+        file: FileId,
+        imports: &BTreeMap<FileId, Vec<String>>,
+        module_paths: &BTreeMap<String, FileId>,
+        visiting: &mut BTreeMap<FileId, u8>,
+        order: &mut Vec<FileId>,
+        cyclic: &mut Vec<FileId>,
+    ) {
+        match visiting.get(&file).copied().unwrap_or(0) {
+            1 => {
+                cyclic.push(file);
+                return;
+            }
+            2 => return,
+            _ => {}
+        }
+        visiting.insert(file, 1);
+        for target in imports.get(&file).into_iter().flatten() {
+            if let Some(target_file) = module_paths.get(target).copied() {
+                self.dfs_imports(target_file, imports, module_paths, visiting, order, cyclic);
+            }
+        }
+        visiting.insert(file, 2);
+        if !order.contains(&file) {
+            order.push(file);
+        }
+    }
+
+    fn check_policy(
+        &mut self,
+        module_paths: &BTreeMap<String, FileId>,
+        imports: &BTreeMap<FileId, Vec<String>>,
+        diagnostics: &mut DiagnosticBag,
+    ) {
+        let Some(policy) = self.policy.clone() else {
+            return;
+        };
+        for (path, file) in module_paths {
+            for target in imports.get(file).into_iter().flatten() {
+                if !policy.edge_allowed(path, target) {
+                    diagnostics.error(
+                        DiagCode::ArchitecturalLayerViolation,
+                        *file,
+                        0,
+                        1,
+                        format!("layer of `{path}` may not import `{target}`"),
+                    );
+                }
+            }
+            let mut effects = Vec::new();
+            if let Some(tree) = self
+                .files
+                .get(file)
+                .and_then(|entry| entry.item_tree.as_ref())
+            {
+                for function in &tree.functions {
+                    for effect in &function.effects.allowed {
+                        effects.push(self.interner.resolve(*effect, str::to_string));
+                    }
+                }
+            }
+            for effect in effects {
+                if policy.banned_effect(path, &effect) {
+                    diagnostics.error(
+                        DiagCode::SupplyChainCapabilityBreach,
+                        *file,
+                        0,
+                        1,
+                        format!("`{path}` exceeds ceiling `-{effect}`"),
+                    );
+                }
+            }
+        }
     }
 
     pub fn parse_cst(&mut self, file: FileId) -> &KorNode {
@@ -362,5 +641,75 @@ mod tests {
         assert_eq!(stats.q2_runs, 1);
         assert_eq!(stats.q3_runs, 1);
         assert_eq!(stats.q4_runs, 1);
+    }
+
+    const MATH_SOURCE: &str = "module math.lib\nprivate func helper(x: i32): i32 {\n  return x + 1\n}\nexport func scale(x: i32): i32 {\n  return helper(x) * 2\n}\n";
+    const APP_SOURCE: &str = "module app.main\nimport math.lib { scale }\nexport func main(): i32 {\n  return scale(2)\n}\n";
+
+    fn workspace_db() -> QueryDb {
+        let mut db = QueryDb::new();
+        db.register_file(FileId(0), "math.kr".into(), MATH_SOURCE.into());
+        db.register_file(FileId(1), "main.kr".into(), APP_SOURCE.into());
+        db
+    }
+
+    #[test]
+    fn cross_module_barrier2_skips_dependent_recheck() {
+        let mut db = workspace_db();
+        let result = db.check_workspace(FileId(1));
+        assert!(result.order.contains(&FileId(1)));
+        let app_runs = db.file_q4_runs(FileId(1));
+        assert_eq!(app_runs, 1);
+
+        db.update_file(
+            FileId(0),
+            MATH_SOURCE.replace("return x + 1", "return x + 2"),
+        );
+        let _ = db.check_workspace(FileId(1));
+        assert_eq!(db.file_q4_runs(FileId(1)), app_runs);
+    }
+
+    #[test]
+    fn cross_module_export_change_invalidates_dependent() {
+        let mut db = workspace_db();
+        let _ = db.check_workspace(FileId(1));
+        let app_runs = db.file_q4_runs(FileId(1));
+
+        db.update_file(
+            FileId(0),
+            MATH_SOURCE.replace("scale(x: i32): i32", "scale(x: i32, y: i32): i32"),
+        );
+        let _ = db.check_workspace(FileId(1));
+        assert!(db.file_q4_runs(FileId(1)) > app_runs);
+    }
+
+    #[test]
+    fn workspace_policy_enforces_layers_and_ceilings() {
+        let mut db = QueryDb::new();
+        db.register_file(
+            FileId(0),
+            "core/leaf.kr".into(),
+            "module core.leaf\nexport func alloc(): i32 ! Alloc {\n  return 1\n}\n".into(),
+        );
+        db.register_file(
+            FileId(1),
+            "main.kr".into(),
+            "module app.main\nimport core.leaf { alloc }\nexport func main(): i32 {\n  return alloc()\n}\n".into(),
+        );
+        db.set_workspace_policy(Some(
+            WorkspacePolicy::parse(
+                "workspace \"policy\" {\n  layer core {\n    modules = [\"core.*\"]\n    allow = []\n    ceilings = [\"-Alloc\"]\n  }\n  layer app {\n    modules = [\"app.*\"]\n    allow = []\n  }\n}\n",
+            )
+            .unwrap(),
+        ));
+        let result = db.check_workspace(FileId(1));
+        let codes = result
+            .diagnostics
+            .items()
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>();
+        assert!(codes.contains(&DiagCode::ArchitecturalLayerViolation));
+        assert!(codes.contains(&DiagCode::SupplyChainCapabilityBreach));
     }
 }
