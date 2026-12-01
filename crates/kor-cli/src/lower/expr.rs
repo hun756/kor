@@ -1160,6 +1160,36 @@ fn lower_method_call(
         Some(HirExprKind::Move(inner)) => *inner,
         _ => receiver,
     };
+    if resolve(lowerer, method) == "truncToI32" {
+        let value = lower_expr(lowerer, target)?;
+        let i32_ty = lowerer.builder.ty_i32();
+        return Ok(lowerer
+            .builder
+            .emit_op(KirOp::FloatToI32Sat(value), vec![i32_ty])
+            .map_err(build_error)?[0]);
+    }
+    let module_alias = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
+        Some(HirExprKind::LocalRef(name)) if lowerer.typed.module_aliases.contains(name) => {
+            Some(*name)
+        }
+        _ => None,
+    };
+    if let Some(alias) = module_alias {
+        let plan = lowerer
+            .plans
+            .get(&(Some(alias), method))
+            .cloned()
+            .ok_or_else(|| LowerError::new("module function target has no KIR lambda"))?;
+        let sret_slot = reserve_sret(lowerer, &plan)?;
+        let mut values = Vec::with_capacity(args.len() + 2);
+        if let Some(slot) = sret_slot {
+            values.push(slot);
+        }
+        push_call_args(lowerer, &plan, args, &mut values)?;
+        values.push(state_value(lowerer)?);
+        let results = emit_call(lowerer, &plan, values)?;
+        return call_result(&plan, sret_slot, &results);
+    }
     let receiver_ty = lowerer.typed.expr_ty(target);
     let owner = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
         Some(HirExprKind::LocalRef(name))
