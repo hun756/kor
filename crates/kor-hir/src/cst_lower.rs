@@ -1,5 +1,7 @@
 //! Lossless CST-to-HIR lowering plus `.kri` interface construction.
 
+use std::collections::BTreeSet;
+
 use kor_base::{FileId, Interner, SymId, TextSpan};
 use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 
@@ -147,12 +149,17 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported_types,
         &exported_enums,
     );
+    let mut transitive_effects = BTreeSet::new();
+    for function in &exported {
+        transitive_effects.extend(function.effects.allowed.iter().copied());
+    }
     KriInterface {
         module_path: item_tree.module_path.clone(),
         profiles: item_tree.profiles,
         exported_functions: exported,
         exported_types,
         exported_enums,
+        transitive_effects,
         kri_hash,
     }
 }

@@ -154,5 +154,6 @@ pub struct KriInterface {
     pub exported_functions: Vec<ExportFuncSummary>,
     pub exported_types: Vec<TypeDeclSummary>,
     pub exported_enums: Vec<EnumDeclSummary>,
+    pub transitive_effects: BTreeSet<SymId>,
     pub kri_hash: ContentHash,
 }
