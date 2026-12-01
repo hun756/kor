@@ -39,6 +39,7 @@ impl Parser<'_> {
             | SyntaxKind::Move
             | SyntaxKind::Raw
             | SyntaxKind::Static => self.function_decl(),
+            SyntaxKind::Unit | SyntaxKind::Affine => self.attributed_item(),
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
                 if self.peek_significant(1).is_some_and(|kind| {
                     matches!(
@@ -48,9 +49,11 @@ impl Parser<'_> {
                             | SyntaxKind::Linear
                             | SyntaxKind::Pinned
                             | SyntaxKind::Enum
+                            | SyntaxKind::Unit
+                            | SyntaxKind::Affine
                     )
                 }) {
-                    self.type_decl();
+                    self.attributed_item();
                 } else {
                     self.function_decl();
                 }
