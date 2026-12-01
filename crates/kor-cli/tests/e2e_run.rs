@@ -384,6 +384,54 @@ fn emits_and_verifies_kbc_for_multi_module_app() {
 }
 
 #[test]
+fn runs_units_physics_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("units_physics/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 76"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn units_erase_to_plain_float_signatures() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("units_physics/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("@phys_units__travelPosition"), "{text}");
+    assert!(!text.contains("struct "), "{text}");
+    assert!(!text.contains("unit<"), "{text}");
+}
+
+#[test]
+fn builds_units_physics_object_file() {
+    let path = temp_obj("units");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("units_physics/main.kr"))
+        .arg("--emit-obj")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        is_host_object(&bytes),
+        "unexpected object header: {bytes:?}"
+    );
+}
+
+#[test]
 fn builds_multi_module_object_file() {
     let path = temp_obj("multi");
     let output = Command::new(env!("CARGO_BIN_EXE_kor"))
