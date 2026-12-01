@@ -79,7 +79,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, std::slice::from_ref(&frontend.view));
     }
     let bytes = match kor_codegen_cranelift::emit_object(&omega) {
         Ok(bytes) => bytes,
@@ -113,7 +113,7 @@ fn run_source(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, std::slice::from_ref(&frontend.view));
     }
     let jit = match compile_jit(&omega) {
         Ok(jit) => jit,
@@ -173,13 +173,17 @@ fn frontend(path: &str, json: bool) -> Result<Frontend, ExitCode> {
     let text_for_view = loaded.source.clone();
     let view = SourceFileView::new(FileId(0), path, text_for_view.clone());
     if loaded.diagnostics.has_errors() {
-        return Err(render_diagnostics(&loaded.diagnostics, &view, json));
+        return Err(render_diagnostics(
+            &loaded.diagnostics,
+            std::slice::from_ref(&view),
+            json,
+        ));
     }
     let mut db = QueryDb::new();
     db.set_file_text(FileId(0), path.to_string(), loaded.source);
     let (typed, diagnostics) = db.check_file(FileId(0));
     if diagnostics.has_errors() {
-        let code = render_diagnostics(diagnostics, &view, json);
+        let code = render_diagnostics(diagnostics, std::slice::from_ref(&view), json);
         return Err(code);
     }
     let typed = typed.clone();
@@ -217,7 +221,7 @@ fn read_source(path: &str) -> Result<String, ()> {
                 end,
                 "source is not valid UTF-8",
             );
-            let _ = render_diagnostics(&diagnostics, &view, false);
+            let _ = render_diagnostics(&diagnostics, std::slice::from_ref(&view), false);
             Err(())
         }
     }
@@ -275,7 +279,7 @@ fn run_ir_emit(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, std::slice::from_ref(&frontend.view));
     }
     print!("{}", emit_text(&omega));
     if let Some(output) = output {
@@ -321,7 +325,7 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
         Ok(summary) => summary,
         Err(errors) => {
             let file = SourceFileView::new(FileId(0), &path, "");
-            return render_kir_errors(&errors, &file);
+            return render_kir_errors(&errors, std::slice::from_ref(&file));
         }
     };
     let hash = summary.content_hash.to_string();
@@ -333,8 +337,8 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn render_kir_errors(errors: &[kor_kir::KirVerifyError], file: &SourceFileView) -> ExitCode {
-    let renderer = DiagRenderer::new(std::slice::from_ref(file));
+fn render_kir_errors(errors: &[kor_kir::KirVerifyError], views: &[SourceFileView]) -> ExitCode {
+    let renderer = DiagRenderer::new(views);
     for error in errors {
         let diagnostic = Diagnostic::error(error.code, error.message.clone());
         eprint!("{}", renderer.render_terminal(&diagnostic));
@@ -365,8 +369,12 @@ fn render_kbc_error(error: &KbcError, path: &str) {
     );
 }
 
-fn render_diagnostics(diagnostics: &DiagnosticBag, file: &SourceFileView, json: bool) -> ExitCode {
-    let renderer = DiagRenderer::new(std::slice::from_ref(file));
+fn render_diagnostics(
+    diagnostics: &DiagnosticBag,
+    views: &[SourceFileView],
+    json: bool,
+) -> ExitCode {
+    let renderer = DiagRenderer::new(views);
     if json {
         for diagnostic in diagnostics.items() {
             match renderer.render_json_line(diagnostic) {
