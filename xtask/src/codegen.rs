@@ -428,6 +428,7 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("=>", "FatArrow"),
     ("::", "ColonColon"),
     ("..", "DotDot"),
+    ("^", "Caret"),
     ("+", "Plus"),
     ("-", "Minus"),
     ("*", "Star"),
