@@ -27,6 +27,15 @@ pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, 
         };
         return Ok(lowerer.builder.ty(ptr));
     }
+    if let Ty::Option(inner) = ty {
+        let inner = kir_value_type_of(
+            &mut lowerer.builder,
+            inner,
+            &lowerer.typed.types,
+            lowerer.interner,
+        );
+        return Ok(lowerer.builder.ty(KirType::Option(inner)));
+    }
     if let Ty::Enum(id) = ty {
         let backing = lowerer
             .typed
@@ -85,16 +94,21 @@ pub(super) fn resolve(lowerer: &Lowerer<'_>, symbol: kor_base::SymId) -> String 
 }
 
 pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
-    if summary.pointer {
-        return Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name)),
-            mutable: true,
-        };
-    }
-    if summary.optional || summary.array {
+    if summary.array {
         return Ty::Error;
     }
-    ty_from_name(&summary.name)
+    let mut ty = if summary.pointer {
+        Ty::Ptr {
+            inner: Box::new(ty_from_name(&summary.name)),
+            mutable: true,
+        }
+    } else {
+        ty_from_name(&summary.name)
+    };
+    if summary.optional {
+        ty = Ty::Option(Box::new(ty));
+    }
+    ty
 }
 
 fn ty_from_name(name: &str) -> Ty {
@@ -134,6 +148,7 @@ pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId
         Ty::F32 => KirType::F32,
         Ty::F64 => KirType::F64,
         Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
+        Ty::Option(inner) => KirType::Option(kir_scalar_type_of(builder, inner)),
         Ty::Never => KirType::Void,
     };
     builder.ty(ty)
@@ -151,6 +166,10 @@ pub(super) fn kir_value_type_of(
             pointee: struct_ty,
             mutable: true,
         });
+    }
+    if let Ty::Option(inner) = ty {
+        let inner = kir_value_type_of(builder, inner, types, interner);
+        return builder.ty(KirType::Option(inner));
     }
     if let Ty::Ptr { inner, mutable } = ty {
         let pointee = kir_value_type_of(builder, inner, types, interner);

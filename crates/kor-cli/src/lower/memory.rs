@@ -3,10 +3,41 @@
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
-use super::types::{build_error, kir_field_type, kir_type};
-use super::{LocalSlot, LowerError, Lowerer};
+use super::types::{build_error, kir_field_type, kir_type, kir_value_type_of};
+use super::{LocalSlot, LowerError, Lowerer, OptionSlot};
 
 pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot, LowerError> {
+    if let Ty::Option(inner) = ty {
+        let val_kir = kir_value_type_of(
+            &mut lowerer.builder,
+            inner,
+            &lowerer.typed.types,
+            lowerer.interner,
+        );
+        let bool_ty = lowerer.builder.ty_bool();
+        let flag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: bool_ty,
+            mutable: true,
+        });
+        let val_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: val_kir,
+            mutable: true,
+        });
+        let flag_ptr = alloc_kir_slot(lowerer, bool_ty, flag_ptr_ty)?;
+        let val_ptr = alloc_kir_slot(lowerer, val_kir, val_ptr_ty)?;
+        return Ok(LocalSlot {
+            ptr: flag_ptr,
+            ty: ty.clone(),
+            ptr_ty: flag_ptr_ty,
+            aggregate: false,
+            option: Some(OptionSlot {
+                flag_ptr,
+                val_ptr,
+                val_kir,
+                inner_ty: (**inner).clone(),
+            }),
+        });
+    }
     let elem_ty = kir_type(lowerer, ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_ty,
@@ -25,7 +56,102 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
         ty: ty.clone(),
         ptr_ty,
         aggregate: false,
+        option: None,
     })
+}
+
+pub(super) fn store_slot(
+    lowerer: &mut Lowerer<'_>,
+    slot: &LocalSlot,
+    value: KirValId,
+) -> Result<(), LowerError> {
+    if let Some(option) = &slot.option {
+        return store_option(lowerer, option, value);
+    }
+    store(lowerer, slot.ptr, value)
+}
+
+pub(super) fn load_slot(
+    lowerer: &mut Lowerer<'_>,
+    slot: &LocalSlot,
+) -> Result<KirValId, LowerError> {
+    if let Some(option) = &slot.option {
+        return load_option(lowerer, option, &slot.ty);
+    }
+    load(lowerer, slot.ptr, slot.ty.clone())
+}
+
+fn store_option(
+    lowerer: &mut Lowerer<'_>,
+    option: &OptionSlot,
+    value: KirValId,
+) -> Result<(), LowerError> {
+    let bool_ty = lowerer.builder.ty_bool();
+    let flag = lowerer
+        .builder
+        .emit_op(KirOp::OptionIsSome(value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    store(lowerer, option.flag_ptr, flag)?;
+    let payload = lowerer
+        .builder
+        .emit_op(KirOp::OptionUnwrap(value), vec![option.val_kir])
+        .map_err(build_error)?[0];
+    store(lowerer, option.val_ptr, payload)
+}
+
+fn load_option(
+    lowerer: &mut Lowerer<'_>,
+    option: &OptionSlot,
+    opt_ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    let flag = load(lowerer, option.flag_ptr, Ty::Bool)?;
+    let payload = load(lowerer, option.val_ptr, option.inner_ty.clone())?;
+    let opt_kir = kir_type(lowerer, opt_ty)?;
+    let then_param = lowerer.builder.alloc_value(option.val_kir);
+    let then_region = lowerer
+        .builder
+        .begin_region(vec![then_param])
+        .map_err(build_error)?;
+    let some = lowerer
+        .builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: then_param,
+                opt_ty: opt_kir,
+            },
+            vec![opt_kir],
+        )
+        .map_err(build_error)?[0];
+    lowerer
+        .builder
+        .finish_region(then_region, vec![some])
+        .map_err(build_error)?;
+    let else_param = lowerer.builder.alloc_value(option.val_kir);
+    let else_region = lowerer
+        .builder
+        .begin_region(vec![else_param])
+        .map_err(build_error)?;
+    let none_value = lowerer
+        .builder
+        .emit_op(KirOp::OptionNone { opt_ty: opt_kir }, vec![opt_kir])
+        .map_err(build_error)?[0];
+    lowerer
+        .builder
+        .finish_region(else_region, vec![none_value])
+        .map_err(build_error)?;
+    let gamma = lowerer
+        .builder
+        .emit_gamma(
+            flag,
+            vec![payload],
+            vec![then_region, else_region],
+            vec![opt_kir],
+        )
+        .map_err(build_error)?;
+    gamma
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("option pack produced no value"))
 }
 
 pub(super) fn store(

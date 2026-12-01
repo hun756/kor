@@ -21,7 +21,7 @@ use kor_hir::{DeferKind, HirBlock, HirExprId, HirFunc, HirStmtKind, ParamMode};
 use kor_kir::{KirBuilder, KirRegionId, KirTypeId, KirValId, Omega, verify_module};
 use kor_sema::{Ty, TypedModule};
 
-use memory::{alloc_slot, state_value, store, void};
+use memory::{alloc_slot, state_value, store_slot, void};
 use types::build_error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +86,21 @@ struct LocalSlot {
     ty: Ty,
     ptr_ty: KirTypeId,
     aggregate: bool,
+    option: Option<OptionSlot>,
+}
+
+#[derive(Debug, Clone)]
+struct OptionSlot {
+    flag_ptr: KirValId,
+    val_ptr: KirValId,
+    val_kir: KirTypeId,
+    inner_ty: Ty,
+}
+
+#[derive(Debug, Clone)]
+struct LoopContext {
+    break_slot: LocalSlot,
+    continue_slot: LocalSlot,
 }
 
 type BranchSave = (BTreeMap<SymId, LocalSlot>, Option<KirValId>);
@@ -112,10 +127,12 @@ pub fn lower_to_kir(
         plans,
         env: BTreeMap::new(),
         defers: Vec::new(),
+        loop_stack: Vec::new(),
         fallible: None,
         function_result_ty: void_ty,
         function_ret: Ty::Void,
         function_sret: None,
+        this_mutable: false,
         state: None,
         void_value: None,
     };
@@ -150,10 +167,12 @@ struct Lowerer<'a> {
     plans: BTreeMap<PlanKey, FuncPlan>,
     env: BTreeMap<SymId, LocalSlot>,
     defers: Vec<DeferHook>,
+    loop_stack: Vec<LoopContext>,
     fallible: Option<FallibleInfo>,
     function_result_ty: KirTypeId,
     function_ret: Ty,
     function_sret: Option<KirValId>,
+    this_mutable: bool,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
 }
@@ -201,6 +220,7 @@ impl Lowerer<'_> {
         self.fallible = plan.fallible;
         self.function_ret = plan.ret.clone();
         self.function_sret = sret_index.map(|index| root_values[index]);
+        self.this_mutable = !matches!(plan.receiver, Some(kor_hir::ReceiverMode::In));
         self.function_result_ty = match plan.fallible {
             Some(info) => info.result_ty,
             None if plan.sret.is_some() => self.void_ty,
@@ -221,6 +241,7 @@ impl Lowerer<'_> {
                     ty: receiver_ty,
                     ptr_ty: this_ty,
                     aggregate: true,
+                    option: None,
                 },
             );
         }
@@ -250,10 +271,11 @@ impl Lowerer<'_> {
                     ty,
                     ptr_ty,
                     aggregate,
+                    option: None,
                 }
             } else {
                 let slot = alloc_slot(self, &ty)?;
-                store(self, slot.ptr, root_values[param_base + index])?;
+                store_slot(self, &slot, root_values[param_base + index])?;
                 slot
             };
             self.env.insert(param.name, slot);
@@ -291,10 +313,11 @@ impl Lowerer<'_> {
                             ptr_ty: types::kir_type(self, &binding_ty)?,
                             ty: binding_ty,
                             aggregate: true,
+                            option: None,
                         }
                     } else {
                         let slot = alloc_slot(self, &binding_ty)?;
-                        store(self, slot.ptr, value)?;
+                        store_slot(self, &slot, value)?;
                         slot
                     };
                     self.env.insert(name, slot);
@@ -313,6 +336,23 @@ impl Lowerer<'_> {
                 }
                 HirStmtKind::Defer { kind, body, .. } => {
                     self.defers.push(DeferHook { kind, body });
+                    last = void(self)?;
+                }
+                HirStmtKind::Break { .. } => {
+                    flow::lower_break(self)?;
+                    last = void(self)?;
+                }
+                HirStmtKind::Continue { .. } => {
+                    flow::lower_continue(self)?;
+                    last = void(self)?;
+                }
+                HirStmtKind::GuardConst {
+                    name,
+                    value,
+                    else_block,
+                    ..
+                } => {
+                    flow::lower_guard_const_in_block(self, name, value, &else_block)?;
                     last = void(self)?;
                 }
                 HirStmtKind::Guard { .. } => {

@@ -60,7 +60,7 @@ pub(super) fn reserve_plans(
                                 kir_struct_type_of(builder, *type_id, &typed.types, interner);
                             Some(builder.ty(KirType::Ptr {
                                 pointee: struct_ty,
-                                mutable: true,
+                                mutable: !matches!(mode, ReceiverMode::In),
                             }))
                         }
                         _ => None,

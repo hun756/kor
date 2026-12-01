@@ -8,9 +8,12 @@ use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
 use super::control::{
-    begin_branch, capture_slots, emit_gamma_typed, lower_if, lower_while, restore_branch,
+    begin_branch, capture_slots, emit_gamma_typed, lower_if, lower_loop, lower_while,
+    restore_branch,
 };
-use super::memory::{alloc_kir_slot, load, state_value, store, void};
+use super::memory::{
+    alloc_kir_slot, alloc_slot, load, load_slot, state_value, store, store_slot, void,
+};
 use super::types::{
     build_error, kir_field_type, kir_scalar_type_of, kir_struct_type, kir_type, resolve, type_info,
 };
@@ -24,6 +27,28 @@ pub(super) fn lower_expr(
         return Err(LowerError::new("HIR expression is missing"));
     };
     let ty = lowerer.typed.expr_ty(expr);
+    if let Ty::Option(inner) = &ty {
+        match &node.kind {
+            HirExprKind::Null
+            | HirExprKind::Coalesce { .. }
+            | HirExprKind::IfConst { .. }
+            | HirExprKind::Switch { .. }
+            | HirExprKind::Call { .. }
+            | HirExprKind::MethodCall { .. }
+            | HirExprKind::Move(_)
+            | HirExprKind::Inout(_)
+            | HirExprKind::Block(_) => {}
+            HirExprKind::Binary {
+                op:
+                    BinaryOp::AddChecked
+                    | BinaryOp::SubChecked
+                    | BinaryOp::MulChecked
+                    | BinaryOp::DivChecked,
+                ..
+            } => {}
+            _ => return lower_lifted_scalar(lowerer, &node, inner),
+        }
+    }
     match node.kind {
         HirExprKind::IntLit(value) => {
             let ty_id = kir_type(lowerer, &ty)?;
@@ -56,7 +81,7 @@ pub(super) fn lower_expr(
             if slot.aggregate {
                 Ok(slot.ptr)
             } else {
-                load(lowerer, slot.ptr, slot.ty)
+                load_slot(lowerer, &slot)
             }
         }
         HirExprKind::Unary { op, operand } => {
@@ -111,6 +136,28 @@ pub(super) fn lower_expr(
             Ok(slot.ptr)
         }
         HirExprKind::Switch { scrutinee, arms } => lower_switch(lowerer, scrutinee, &arms, &ty),
+        HirExprKind::Coalesce { lhs, rhs } => lower_coalesce(lowerer, lhs, rhs, &ty),
+        HirExprKind::IfConst {
+            name,
+            value,
+            then_block,
+            else_branch,
+        } => lower_if_const(lowerer, name, value, &then_block, else_branch.as_ref(), &ty),
+        HirExprKind::Loop { body } => {
+            lower_loop(lowerer, &body)?;
+            void(lowerer)
+        }
+        HirExprKind::Null => {
+            let opt_ty = kir_type(lowerer, &ty)?;
+            let results = lowerer
+                .builder
+                .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
+                .map_err(build_error)?;
+            results
+                .first()
+                .copied()
+                .ok_or_else(|| LowerError::new("null produced no option value"))
+        }
         HirExprKind::Move(inner) => lower_expr(lowerer, inner),
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
         HirExprKind::StructLit { type_name, fields } => {
@@ -170,10 +217,224 @@ pub(super) fn lower_expr(
         HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => Err(
             LowerError::new("try/throw/catch must be lowered in flow position"),
         ),
-        HirExprKind::StringLit(_) | HirExprKind::Null => Err(LowerError::new(
-            "string and null values are not lowered by Tier-1",
-        )),
+        HirExprKind::StringLit(_) => {
+            Err(LowerError::new("string values are not lowered by Tier-1"))
+        }
         HirExprKind::Missing => void(lowerer),
+    }
+}
+
+fn lower_lifted_scalar(
+    lowerer: &mut Lowerer<'_>,
+    node: &kor_hir::HirExpr,
+    inner: &Ty,
+) -> Result<KirValId, LowerError> {
+    let value = match &node.kind {
+        HirExprKind::IntLit(value) => {
+            let ty_id = kir_type(lowerer, inner)?;
+            lowerer
+                .builder
+                .emit_const_int(ty_id, *value)
+                .map_err(build_error)?
+        }
+        HirExprKind::BoolLit(value) => lowerer
+            .builder
+            .emit_const_bool(*value)
+            .map_err(build_error)?,
+        HirExprKind::FloatLit(value) => {
+            let ty_id = kir_type(lowerer, inner)?;
+            let bits = if *inner == Ty::F32 {
+                u64::from((*value as f32).to_bits())
+            } else {
+                value.to_bits()
+            };
+            lowerer
+                .builder
+                .emit_op(KirOp::ConstFloat { ty: ty_id, bits }, vec![ty_id])
+                .map_err(build_error)?[0]
+        }
+        HirExprKind::LocalRef(name) => {
+            let slot = lowerer
+                .env
+                .get(name)
+                .cloned()
+                .ok_or_else(|| LowerError::new("lifted local is unbound"))?;
+            if slot.option.is_some() {
+                return load_slot(lowerer, &slot);
+            }
+            if slot.aggregate {
+                return Err(LowerError::new(
+                    "implicit option lift is not defined for aggregates",
+                ));
+            }
+            load_slot(lowerer, &slot)?
+        }
+        HirExprKind::FieldAccess { base, field } => lower_field_access(lowerer, *base, *field)?,
+        _ => {
+            return Err(LowerError::new(
+                "implicit option lift is not lowered for this expression",
+            ));
+        }
+    };
+    let opt_ty = kir_type(lowerer, &Ty::Option(Box::new(inner.clone())))?;
+    let results = lowerer
+        .builder
+        .emit_op(KirOp::OptionSome { val: value, opt_ty }, vec![opt_ty])
+        .map_err(build_error)?;
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("option lift produced no value"))
+}
+
+fn lower_coalesce(
+    lowerer: &mut Lowerer<'_>,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    let lhs_value = lower_expr(lowerer, lhs)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::OptionIsSome(lhs_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let then_value = if matches!(ty, Ty::Option(_)) {
+        lhs_value
+    } else {
+        let inner = lowerer
+            .typed
+            .expr_ty(lhs)
+            .option_inner()
+            .cloned()
+            .unwrap_or(Ty::Error);
+        let inner_ty = kir_type(lowerer, &inner)?;
+        lowerer
+            .builder
+            .emit_op(KirOp::OptionUnwrap(lhs_value), vec![inner_ty])
+            .map_err(build_error)?[0]
+    };
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_value = lower_expr(lowerer, rhs)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    let value_ty = kir_type(lowerer, ty)?;
+    emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        value_ty,
+    )
+}
+
+fn lower_if_const(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    value: HirExprId,
+    then_block: &kor_hir::HirBlock,
+    else_branch: Option<&kor_hir::HirElse>,
+    expr_ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    let opt_value = lower_expr(lowerer, value)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let inner = lowerer
+        .typed
+        .expr_ty(value)
+        .option_inner()
+        .cloned()
+        .unwrap_or(Ty::Error);
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let inner_ty = kir_type(lowerer, &inner)?;
+    let payload = lowerer
+        .builder
+        .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
+        .map_err(build_error)?[0];
+    let slot = alloc_slot(lowerer, &inner)?;
+    store_slot(lowerer, &slot, payload)?;
+    lowerer.env.insert(name, slot);
+    let (then_value, _then_state) = lowerer.lower_block(then_block)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_value = match else_branch {
+        Some(kor_hir::HirElse::Block(block)) => {
+            let (value, _state) = lowerer.lower_block(block)?;
+            value
+        }
+        Some(kor_hir::HirElse::If(if_expr)) => lower_expr(lowerer, *if_expr)?,
+        None => void(lowerer)?,
+    };
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    let value_ty = kir_type(lowerer, expr_ty)?;
+    emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        value_ty,
+    )
+}
+
+fn is_null_expr(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    matches!(
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind),
+        Some(HirExprKind::Null)
+    )
+}
+
+fn option_local_slot(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<super::LocalSlot> {
+    let node = lowerer.hir.exprs.get(expr)?;
+    match &node.kind {
+        HirExprKind::LocalRef(name) => lowerer
+            .env
+            .get(name)
+            .filter(|slot| slot.option.is_some())
+            .cloned(),
+        HirExprKind::Inout(inner) | HirExprKind::Move(inner) => option_local_slot(lowerer, *inner),
+        _ => None,
     }
 }
 
@@ -329,9 +590,10 @@ fn lower_field_ptr(
     let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
     let base_ptr = lower_expr(lowerer, base)?;
     let field_elem = kir_field_type(lowerer, field_ty)?;
+    let mutable = place_mutability(lowerer, base);
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: field_elem,
-        mutable: true,
+        mutable,
     });
     let results = lowerer
         .builder
@@ -349,6 +611,19 @@ fn lower_field_ptr(
         .copied()
         .ok_or_else(|| LowerError::new("field access produced no pointer"))?;
     Ok((pointer, field_ty.clone()))
+}
+
+fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::This) => lowerer.this_mutable,
+        Some(
+            HirExprKind::FieldAccess { base, .. }
+            | HirExprKind::Inout(base)
+            | HirExprKind::Move(base)
+            | HirExprKind::Deref(base),
+        ) => place_mutability(lowerer, *base),
+        _ => true,
+    }
 }
 
 fn lower_place_ptr(
@@ -397,6 +672,11 @@ fn lower_binary(
             | BinaryOp::MulAssign
             | BinaryOp::DivAssign
     ) {
+        if let Some(slot) = option_local_slot(lowerer, lhs) {
+            let rhs_value = lower_expr(lowerer, rhs)?;
+            store_slot(lowerer, &slot, rhs_value)?;
+            return void(lowerer);
+        }
         let (ptr, place_ty) = lower_place_ptr(lowerer, lhs)?;
         let rhs_value = lower_expr(lowerer, rhs)?;
         let value = match op {
@@ -424,6 +704,30 @@ fn lower_binary(
         store(lowerer, ptr, value)?;
         return void(lowerer);
     }
+    if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+        let lhs_null = is_null_expr(lowerer, lhs);
+        let rhs_null = is_null_expr(lowerer, rhs);
+        if lhs_null != rhs_null {
+            let optional = if lhs_null { rhs } else { lhs };
+            let opt_value = lower_expr(lowerer, optional)?;
+            let bool_ty = lowerer.builder.ty_bool();
+            let is_some = lowerer
+                .builder
+                .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
+                .map_err(build_error)?[0];
+            if op == BinaryOp::Ne {
+                return Ok(is_some);
+            }
+            let false_value = lowerer
+                .builder
+                .emit_const_bool(false)
+                .map_err(build_error)?;
+            return Ok(lowerer
+                .builder
+                .emit_op(KirOp::CmpEq(is_some, false_value), vec![bool_ty])
+                .map_err(build_error)?[0]);
+        }
+    }
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
     let op = match op {
@@ -438,6 +742,10 @@ fn lower_binary(
         BinaryOp::AddSat => KirOp::AddSat(lhs_value, rhs_value),
         BinaryOp::SubSat => KirOp::SubSat(lhs_value, rhs_value),
         BinaryOp::MulSat => KirOp::MulSat(lhs_value, rhs_value),
+        BinaryOp::AddChecked => KirOp::AddChecked(lhs_value, rhs_value),
+        BinaryOp::SubChecked => KirOp::SubChecked(lhs_value, rhs_value),
+        BinaryOp::MulChecked => KirOp::MulChecked(lhs_value, rhs_value),
+        BinaryOp::DivChecked => KirOp::DivChecked(lhs_value, rhs_value),
         BinaryOp::Eq => KirOp::CmpEq(lhs_value, rhs_value),
         BinaryOp::Ne => KirOp::CmpNe(lhs_value, rhs_value),
         BinaryOp::Lt => KirOp::CmpSlt(lhs_value, rhs_value),
