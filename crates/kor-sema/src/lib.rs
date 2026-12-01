@@ -196,15 +196,14 @@ impl Checker<'_> {
                 },
             );
         }
-        let mut locals = self.current.clone();
+        let mut locals = std::mem::take(&mut self.current);
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
-        self.current = locals;
-        for (name, local) in self.current.clone() {
+        for (name, local) in &locals {
             if self.is_linear_ty(&local.ty) && local.state == OwnershipState::Live {
                 self.error(
                     DiagCode::UnconsumedLinearResource,
                     function.span,
-                    format!("linear value `{}` is not consumed", self.resolve(name)),
+                    format!("linear value `{}` is not consumed", self.resolve(*name)),
                 );
             }
         }

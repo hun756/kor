@@ -17,10 +17,11 @@ impl Checker<'_> {
         expected: Option<Ty>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
-        let Some(expr) = self.hir.exprs.get(expr_id).cloned() else {
+        let hir = self.hir;
+        let Some(expr) = hir.exprs.get(expr_id) else {
             return Ty::Error;
         };
-        let ty = match expr.kind {
+        let ty = match &expr.kind {
             HirExprKind::IntLit(value) => {
                 let ty = expected.filter(|ty| ty.is_integer()).unwrap_or(Ty::I32);
                 if let Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::Isize | Ty::Usize = ty {
@@ -33,12 +34,12 @@ impl Checker<'_> {
             HirExprKind::BoolLit(_) => Ty::Bool,
             HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
             HirExprKind::StringLit(_) | HirExprKind::Null => Ty::Error,
-            HirExprKind::LocalRef(name) => match locals.get(&name) {
+            HirExprKind::LocalRef(name) => match locals.get(name) {
                 Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
                     self.error(
                         DiagCode::ImplicitCopyOfMoveOnly,
                         expr.span,
-                        format!("`{}` was moved and cannot be used", self.resolve(name)),
+                        format!("`{}` was moved and cannot be used", self.resolve(*name)),
                     );
                     Ty::Error
                 }
@@ -47,13 +48,13 @@ impl Checker<'_> {
                     self.error(
                         DiagCode::UndefinedSymbol,
                         expr.span,
-                        format!("undefined symbol `{}`", self.resolve(name)),
+                        format!("undefined symbol `{}`", self.resolve(*name)),
                     );
                     Ty::Error
                 }
             },
             HirExprKind::Unary { op, operand } => {
-                let operand_ty = self.check_expr(operand, None, locals);
+                let operand_ty = self.check_expr(*operand, None, locals);
                 match op {
                     UnaryOp::Neg if operand_ty.is_numeric() => operand_ty,
                     UnaryOp::Not if operand_ty == Ty::Bool => Ty::Bool,
@@ -68,19 +69,19 @@ impl Checker<'_> {
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => {
-                self.check_binary(op, lhs, rhs, expr.span, locals)
+                self.check_binary(*op, *lhs, *rhs, expr.span, locals)
             }
-            HirExprKind::Call { callee, args } => self.check_call(callee, &args, expr.span, locals),
+            HirExprKind::Call { callee, args } => self.check_call(*callee, args, expr.span, locals),
             HirExprKind::Move(inner) => {
-                let ty = self.check_expr(inner, None, locals);
-                self.move_root(inner, expr.span, locals);
+                let ty = self.check_expr(*inner, None, locals);
+                self.move_root(*inner, expr.span, locals);
                 ty
             }
-            HirExprKind::Inout(inner) => self.check_expr(inner, None, locals),
+            HirExprKind::Inout(inner) => self.check_expr(*inner, None, locals),
             HirExprKind::Try(inner) => {
                 let saved = std::mem::take(&mut self.observed_errors);
                 self.try_depth += 1;
-                let ty = self.check_expr(inner, None, locals);
+                let ty = self.check_expr(*inner, None, locals);
                 self.try_depth -= 1;
                 let observed = std::mem::replace(&mut self.observed_errors, saved);
                 if observed.is_empty() && ty != Ty::Error {
@@ -100,7 +101,7 @@ impl Checker<'_> {
                         "throw is forbidden inside defer/errdefer/okdefer",
                     );
                 }
-                let err_ty = self.check_expr(value, None, locals);
+                let err_ty = self.check_expr(*value, None, locals);
                 match err_ty {
                     Ty::Enum(id) => {
                         if !self.error_effects.contains(&id) {
@@ -127,19 +128,19 @@ impl Checker<'_> {
                 fallback,
             } => {
                 self.catch_depth += 1;
-                let ty = self.check_expr(inner, expected.clone(), locals);
+                let ty = self.check_expr(*inner, expected.clone(), locals);
                 self.catch_depth -= 1;
-                let fallback_ty = self.check_expr(fallback, Some(ty.clone()), locals);
+                let fallback_ty = self.check_expr(*fallback, Some(ty.clone()), locals);
                 self.unify_branches(ty, fallback_ty, expr.span)
             }
             HirExprKind::StructLit { type_name, fields } => {
-                self.check_struct_lit(type_name, &fields, expr.span, locals)
+                self.check_struct_lit(*type_name, fields, expr.span, locals)
             }
             HirExprKind::FieldAccess { base, field } => {
-                self.check_field_access(base, field, expr.span, locals)
+                self.check_field_access(*base, *field, expr.span, locals)
             }
             HirExprKind::Deref(base) => {
-                let base_ty = self.check_expr(base, None, locals);
+                let base_ty = self.check_expr(*base, None, locals);
                 match base_ty {
                     Ty::Ptr { inner, .. } => *inner,
                     Ty::Error => Ty::Error,
@@ -158,7 +159,7 @@ impl Checker<'_> {
                 then_block,
                 else_branch,
             } => {
-                let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
+                let cond_ty = self.check_expr(*cond, Some(Ty::Bool), locals);
                 if cond_ty != Ty::Bool && cond_ty != Ty::Error {
                     self.error(
                         DiagCode::NonBoolCondition,
@@ -167,16 +168,16 @@ impl Checker<'_> {
                     );
                 }
                 let mut then_locals = locals.clone();
-                let then_ty = self.check_block(&then_block, expected.clone(), &mut then_locals);
+                let then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
                 let (else_ty, else_locals) = match else_branch {
                     Some(kor_hir::HirElse::Block(block)) => {
                         let mut else_locals = locals.clone();
-                        let else_ty = self.check_block(&block, expected.clone(), &mut else_locals);
+                        let else_ty = self.check_block(block, expected.clone(), &mut else_locals);
                         (else_ty, else_locals)
                     }
                     Some(kor_hir::HirElse::If(if_expr)) => {
                         let mut else_locals = locals.clone();
-                        let else_ty = self.check_expr(if_expr, expected.clone(), &mut else_locals);
+                        let else_ty = self.check_expr(*if_expr, expected.clone(), &mut else_locals);
                         (else_ty, else_locals)
                     }
                     None => (Ty::Void, locals.clone()),
@@ -185,7 +186,7 @@ impl Checker<'_> {
                 self.unify_branches(then_ty, else_ty, expr.span)
             }
             HirExprKind::While { cond, body } => {
-                let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
+                let cond_ty = self.check_expr(*cond, Some(Ty::Bool), locals);
                 if cond_ty != Ty::Bool && cond_ty != Ty::Error {
                     self.error(
                         DiagCode::NonBoolCondition,
@@ -194,12 +195,12 @@ impl Checker<'_> {
                     );
                 }
                 let mut body_locals = locals.clone();
-                self.check_block(&body, None, &mut body_locals);
+                self.check_block(body, None, &mut body_locals);
                 Ty::Void
             }
             HirExprKind::Block(block) => {
                 let mut block_locals = locals.clone();
-                self.check_block(&block, expected, &mut block_locals)
+                self.check_block(block, expected, &mut block_locals)
             }
             HirExprKind::Missing => Ty::Error,
         };

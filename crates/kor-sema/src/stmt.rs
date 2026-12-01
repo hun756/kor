@@ -18,11 +18,12 @@ impl Checker<'_> {
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let mut last = Ty::Void;
+        let hir = self.hir;
         for stmt_id in &block.stmts {
-            let Some(stmt) = self.hir.stmts.get(*stmt_id).cloned() else {
+            let Some(stmt) = hir.stmts.get(*stmt_id) else {
                 continue;
             };
-            last = self.check_stmt(&stmt, expected.clone(), locals);
+            last = self.check_stmt(stmt, expected.clone(), locals);
         }
         last
     }
