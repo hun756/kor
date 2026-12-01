@@ -1,0 +1,365 @@
+//! Canonical, deterministic `.kir` text output.
+
+use std::fmt::Write as _;
+
+use crate::ir::{KirNode, KirNodeId, KirOp, KirValId, Omega};
+use crate::types::{KirType, KirTypeId, StateKind};
+
+pub fn emit_text(omega: &Omega) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "omega {:?} abi=\"kor-v2\" edition=\"2026\" profile=0x{:08x} dialect=0x{:08x} cap=0x{:016x} {{",
+        omega.name, omega.profile_mask, omega.dialect_mask, omega.cap_mask
+    );
+
+    for (index, ty) in omega.types.iter() {
+        let _ = writeln!(output, "  type @t{} = {}", index.raw_u32(), type_text(ty));
+    }
+    for (index, value) in omega.values.iter() {
+        let _ = writeln!(
+            output,
+            "  value @v{} : @t{}",
+            index.raw_u32(),
+            value.ty.raw_u32()
+        );
+    }
+    for (index, region) in omega.regions.iter() {
+        let _ = writeln!(
+            output,
+            "  region @r{} params={} results={} {{",
+            index.raw_u32(),
+            value_list(&region.params),
+            value_list(&region.results)
+        );
+        for node in &region.nodes {
+            write_node(&mut output, omega, *node);
+        }
+        let _ = writeln!(output, "  }}");
+    }
+    for (_index, lambda) in omega.lambdas.iter() {
+        let convention = match lambda.calling_conv {
+            crate::ir::CallingConv::Kor => "kor",
+            crate::ir::CallingConv::C => "c",
+        };
+        let _ = writeln!(
+            output,
+            "  lambda @{} sig=@t{} conv={} root=@r{}",
+            lambda.name,
+            lambda.sig.raw_u32(),
+            convention,
+            lambda.root_region.raw_u32()
+        );
+    }
+    for delta in &omega.deltas {
+        let _ = writeln!(
+            output,
+            "  delta @{} @l{}",
+            delta.name,
+            delta.lambda.raw_u32()
+        );
+    }
+    for group in &omega.rec_groups {
+        let lambdas = group
+            .iter()
+            .map(|lambda| format!("@l{}", lambda.raw_u32()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(output, "  rec_group [{lambdas}]");
+    }
+    let _ = writeln!(output, "}}");
+    output
+}
+
+fn type_text(ty: &KirType) -> String {
+    match ty {
+        KirType::Void => "void".into(),
+        KirType::Bool => "bool".into(),
+        KirType::I8 => "i8".into(),
+        KirType::I16 => "i16".into(),
+        KirType::I32 => "i32".into(),
+        KirType::I64 => "i64".into(),
+        KirType::U8 => "u8".into(),
+        KirType::U16 => "u16".into(),
+        KirType::U32 => "u32".into(),
+        KirType::U64 => "u64".into(),
+        KirType::Isize => "isize".into(),
+        KirType::Usize => "usize".into(),
+        KirType::F32 => "f32".into(),
+        KirType::F64 => "f64".into(),
+        KirType::Ptr { pointee, mutable } => format!(
+            "ptr<@t{}, {}>",
+            pointee.raw_u32(),
+            if *mutable { "mut" } else { "imm" }
+        ),
+        KirType::Option(inner) => format!("option<@t{}>", inner.raw_u32()),
+        KirType::Array {
+            elem,
+            len,
+            stride,
+            align,
+        } => format!(
+            "array<@t{}; {len}; stride={stride}; align={align}>",
+            elem.raw_u32()
+        ),
+        KirType::Slice { elem, mutable } => format!(
+            "slice<@t{}, {}>",
+            elem.raw_u32(),
+            if *mutable { "mut" } else { "imm" }
+        ),
+        KirType::Struct {
+            name,
+            fields,
+            size,
+            align,
+            offsets,
+        } => format!(
+            "struct {} {{ fields=[{}] size={} align={} offsets=[{}] }}",
+            name,
+            type_list(fields),
+            size,
+            align,
+            offsets
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        KirType::Linear(inner) => format!("linear<@t{}>", inner.raw_u32()),
+        KirType::State(kind) => match kind {
+            StateKind::Mem => "state.mem".into(),
+            StateKind::Alloc => "state.alloc".into(),
+            StateKind::Atomic => "state.atomic".into(),
+            StateKind::Effect(id) => format!("state.effect({id})"),
+        },
+        KirType::Result { ok, err } => {
+            format!("result<@t{}, @t{}>", ok.raw_u32(), err.raw_u32())
+        }
+        KirType::FnSig { params, results } => {
+            format!("fnsig({}) -> ({})", type_list(params), type_list(results))
+        }
+    }
+}
+
+fn type_list(types: &[KirTypeId]) -> String {
+    types
+        .iter()
+        .map(|ty| format!("@t{}", ty.raw_u32()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn value_list(values: &[KirValId]) -> String {
+    let values = values
+        .iter()
+        .map(|value| format!("@v{}", value.raw_u32()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{values}]")
+}
+
+fn write_node(output: &mut String, omega: &Omega, node_id: KirNodeId) {
+    let node = &omega.nodes[node_id];
+    let _ = write!(output, "    node @n{} = ", node_id.raw_u32());
+    write_op(output, node);
+    if !node.results.is_empty() {
+        let _ = write!(output, " -> {}", value_list(&node.results));
+    }
+    let _ = writeln!(output);
+}
+
+fn write_op(output: &mut String, node: &KirNode) {
+    let _ = match &node.op {
+        KirOp::ConstInt { ty, value } => {
+            write!(output, "const.int {value} : @t{}", ty.raw_u32())
+        }
+        KirOp::ConstBool(value) => write!(output, "const.bool {value}"),
+        KirOp::ConstFloat { ty, bits } => {
+            write!(output, "const.float {bits:016x} : @t{}", ty.raw_u32())
+        }
+        KirOp::AddExact(a, b) => write_binary(output, "add.exact", *a, *b),
+        KirOp::SubExact(a, b) => write_binary(output, "sub.exact", *a, *b),
+        KirOp::MulExact(a, b) => write_binary(output, "mul.exact", *a, *b),
+        KirOp::DivExact(a, b) => write_binary(output, "div.exact", *a, *b),
+        KirOp::RemExact(a, b) => write_binary(output, "rem.exact", *a, *b),
+        KirOp::AddWrap(a, b) => write_binary(output, "add.wrap", *a, *b),
+        KirOp::SubWrap(a, b) => write_binary(output, "sub.wrap", *a, *b),
+        KirOp::MulWrap(a, b) => write_binary(output, "mul.wrap", *a, *b),
+        KirOp::AddSat(a, b) => write_binary(output, "add.sat", *a, *b),
+        KirOp::SubSat(a, b) => write_binary(output, "sub.sat", *a, *b),
+        KirOp::MulSat(a, b) => write_binary(output, "mul.sat", *a, *b),
+        KirOp::AddChecked(a, b) => write_binary(output, "add.checked", *a, *b),
+        KirOp::SubChecked(a, b) => write_binary(output, "sub.checked", *a, *b),
+        KirOp::MulChecked(a, b) => write_binary(output, "mul.checked", *a, *b),
+        KirOp::DivChecked(a, b) => write_binary(output, "div.checked", *a, *b),
+        KirOp::CmpEq(a, b) => write_binary(output, "cmp.eq", *a, *b),
+        KirOp::CmpNe(a, b) => write_binary(output, "cmp.ne", *a, *b),
+        KirOp::CmpSlt(a, b) => write_binary(output, "cmp.slt", *a, *b),
+        KirOp::CmpSle(a, b) => write_binary(output, "cmp.sle", *a, *b),
+        KirOp::CmpSgt(a, b) => write_binary(output, "cmp.sgt", *a, *b),
+        KirOp::CmpSge(a, b) => write_binary(output, "cmp.sge", *a, *b),
+        KirOp::Gamma {
+            cond,
+            inputs,
+            branches,
+        } => {
+            let branches = branches
+                .iter()
+                .map(|region| format!("@r{}", region.raw_u32()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                output,
+                "gamma @v{} inputs={} branches=[{}]",
+                cond.raw_u32(),
+                value_list(inputs),
+                branches
+            )
+        }
+        KirOp::Theta {
+            init_args,
+            body,
+            continue_cond_idx,
+        } => write!(
+            output,
+            "theta init={} body=@r{} continue={continue_cond_idx}",
+            value_list(init_args),
+            body.raw_u32()
+        ),
+        KirOp::Call { callee, args } => write!(
+            output,
+            "call @l{} args={}",
+            callee.raw_u32(),
+            value_list(args)
+        ),
+        KirOp::StackSlot { elem_ty } => {
+            write!(output, "stack.slot @t{}", elem_ty.raw_u32())
+        }
+        KirOp::FieldPtr {
+            base_ptr,
+            field_index,
+            byte_offset,
+        } => write!(
+            output,
+            "field.ptr @v{} index={field_index} offset={byte_offset}",
+            base_ptr.raw_u32()
+        ),
+        KirOp::MemLoad { mem, ptr } => {
+            write!(output, "mem.load @v{}, @v{}", mem.raw_u32(), ptr.raw_u32())
+        }
+        KirOp::MemStore { mem, ptr, value } => write!(
+            output,
+            "mem.store @v{}, @v{}, @v{}",
+            mem.raw_u32(),
+            ptr.raw_u32(),
+            value.raw_u32()
+        ),
+        KirOp::Consume(value) => write!(output, "consume @v{}", value.raw_u32()),
+        KirOp::OpaqueBarrier(value) => {
+            write!(output, "opaque.barrier @v{}", value.raw_u32())
+        }
+        KirOp::OptionSome { val, opt_ty } => write!(
+            output,
+            "option.some @v{} : @t{}",
+            val.raw_u32(),
+            opt_ty.raw_u32()
+        ),
+        KirOp::OptionNone { opt_ty } => {
+            write!(output, "option.none : @t{}", opt_ty.raw_u32())
+        }
+        KirOp::OptionIsSome(value) => write!(output, "option.is_some @v{}", value.raw_u32()),
+        KirOp::OptionUnwrap(value) => write!(output, "option.unwrap @v{}", value.raw_u32()),
+        KirOp::ElemPtr {
+            base_ptr,
+            index,
+            elem_stride,
+        } => write!(
+            output,
+            "elem.ptr @v{}, @v{} stride={elem_stride}",
+            base_ptr.raw_u32(),
+            index.raw_u32()
+        ),
+        KirOp::BoundsCheck { index, len } => {
+            write!(
+                output,
+                "bounds.check @v{}, @v{}",
+                index.raw_u32(),
+                len.raw_u32()
+            )
+        }
+        KirOp::SliceMake { ptr, len, slice_ty } => write!(
+            output,
+            "slice.make @v{}, @v{} : @t{}",
+            ptr.raw_u32(),
+            len.raw_u32(),
+            slice_ty.raw_u32()
+        ),
+        KirOp::SlicePtr(value) => write!(output, "slice.ptr @v{}", value.raw_u32()),
+        KirOp::SliceLen(value) => write!(output, "slice.len @v{}", value.raw_u32()),
+        KirOp::ResultOk { ok_val, result_ty } => match ok_val {
+            Some(value) => write!(
+                output,
+                "result.ok @v{} : @t{}",
+                value.raw_u32(),
+                result_ty.raw_u32()
+            ),
+            None => write!(output, "result.ok - : @t{}", result_ty.raw_u32()),
+        },
+        KirOp::ResultErr { err_val, result_ty } => write!(
+            output,
+            "result.err @v{} : @t{}",
+            err_val.raw_u32(),
+            result_ty.raw_u32()
+        ),
+        KirOp::ResultIsOk(value) => write!(output, "result.is_ok @v{}", value.raw_u32()),
+        KirOp::ResultUnwrapOk(value) => {
+            write!(output, "result.unwrap_ok @v{}", value.raw_u32())
+        }
+        KirOp::ResultUnwrapErr(value) => {
+            write!(output, "result.unwrap_err @v{}", value.raw_u32())
+        }
+        KirOp::Trap { code } => write!(output, "trap {code}"),
+    };
+}
+
+fn write_binary(
+    output: &mut String,
+    name: &str,
+    lhs: crate::ir::KirValId,
+    rhs: crate::ir::KirValId,
+) -> std::fmt::Result {
+    write!(output, "{name} @v{}, @v{}", lhs.raw_u32(), rhs.raw_u32())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::KirBuilder;
+    use crate::ir::CallingConv;
+
+    fn demo_omega() -> Omega {
+        let mut builder = KirBuilder::new("demo");
+        let i32_ty = builder.ty_i32();
+        let lhs = builder.alloc_value(i32_ty);
+        let rhs = builder.alloc_value(i32_ty);
+        let region = builder.begin_region(Vec::new()).unwrap();
+        let sum = builder.emit_add_exact(i32_ty, lhs, rhs).unwrap();
+        builder.finish_region(region, vec![sum]).unwrap();
+        let sig = builder.ty_fn_sig(Vec::new(), vec![i32_ty]);
+        let draft = builder.begin_lambda("main", sig, CallingConv::Kor);
+        builder.finish_lambda(draft, region);
+        builder.finish()
+    }
+
+    #[test]
+    fn text_is_stable_and_indexed() {
+        let first = emit_text(&demo_omega());
+        let second = emit_text(&demo_omega());
+        assert_eq!(first, second);
+        assert!(first.starts_with("omega \"demo\" abi=\"kor-v2\" edition=\"2026\""));
+        assert!(first.contains("type @t0 = i32"));
+        assert!(first.contains("region @r0 params=[] results=[@v2]"));
+        assert!(first.contains("lambda @main sig=@t"));
+        assert!(first.ends_with("}\n"));
+    }
+}

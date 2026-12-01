@@ -1,0 +1,37 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
+mod codegen;
+mod conformance;
+mod layers;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn main() -> ExitCode {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let result = match arguments.first().map(String::as_str) {
+        Some("codegen") => codegen::run(&arguments[1..]),
+        Some("check-layers") => layers::run(),
+        Some("conformance") => conformance::run(),
+        _ => {
+            eprintln!("usage: cargo xtask <codegen [--check]|check-layers|conformance>");
+            return ExitCode::from(2);
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("xtask: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

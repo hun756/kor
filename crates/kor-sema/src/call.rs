@@ -1,0 +1,373 @@
+//! Call checking: effect rows, error handling, and inout exclusivity.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kor_base::{SymId, TextSpan};
+use kor_diag::DiagCode;
+use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode};
+
+use crate::Checker;
+use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
+use crate::ty::{FunctionInfo, Ty};
+
+impl Checker<'_> {
+    pub(crate) fn check_call(
+        &mut self,
+        callee: SymId,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        if self.resolve(callee) == "consume" {
+            if args.len() != 1 {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "consume expects exactly one move argument",
+                );
+                return Ty::Void;
+            }
+            let arg = args[0];
+            let is_move = self
+                .hir
+                .exprs
+                .get(arg)
+                .is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+            if !is_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "consume requires an explicit move",
+                );
+            }
+            let _ = self.check_expr(arg, None, locals);
+            return Ty::Void;
+        }
+        let Some(info) = self.functions.get(&callee).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("undefined function `{}`", self.resolve(callee)),
+            );
+            return Ty::Error;
+        };
+        if self.current_func == Some(callee) && self.profiles.contains(PROFILE_GPU) {
+            self.error(
+                DiagCode::ProfileConstructForbidden,
+                span,
+                "gpu profile forbids direct recursion",
+            );
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    pub(crate) fn check_method_call(
+        &mut self,
+        receiver: HirExprId,
+        method: SymId,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let hir = self.hir;
+        let receiver_expr = hir.exprs.get(receiver);
+        let explicit_move =
+            receiver_expr.is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+        let target = match receiver_expr.map(|expr| &expr.kind) {
+            Some(HirExprKind::Move(inner)) => *inner,
+            _ => receiver,
+        };
+        if !explicit_move
+            && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
+            && self.type_ids.contains_key(name)
+            && !locals.contains_key(name)
+        {
+            return self.check_static_method_call(*name, method, args, span, locals);
+        }
+
+        let receiver_ty = self.check_expr(target, None, locals);
+        let Some(owner) = self.type_info(&receiver_ty).map(|info| info.name) else {
+            if receiver_ty != Ty::Error {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "method call requires an aggregate receiver",
+                );
+            }
+            return Ty::Error;
+        };
+        let Some(info) = self.methods.get(&(owner, method)).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "undefined method `{}` on type `{}`",
+                    self.resolve(method),
+                    self.resolve(owner)
+                ),
+            );
+            return Ty::Error;
+        };
+        let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
+        let receiver_path = self.place_path(target);
+
+        if let Some(path) = &receiver_path {
+            if path.segments.is_empty() {
+                if let Some(local) = locals.get(&path.root) {
+                    if matches!(local.state, OwnershipState::Moved(_)) {
+                        self.error(
+                            DiagCode::ImplicitCopyOfMoveOnly,
+                            span,
+                            format!(
+                                "`{}` was moved and cannot be used as a receiver",
+                                self.resolve(path.root)
+                            ),
+                        );
+                    }
+                    if matches!(mode, ReceiverMode::Inout | ReceiverMode::InoutFields(_))
+                        && !local.mutable
+                    {
+                        self.error(
+                            DiagCode::AssignToImmutable,
+                            span,
+                            "method requires a mutable receiver",
+                        );
+                    }
+                }
+                if self.this_projection_violation(path) {
+                    self.error(
+                        DiagCode::FieldProjectionViolation,
+                        span,
+                        "`this` must not be used as a whole value inside an inout(...) method",
+                    );
+                }
+            } else if self.this_projection_violation(path) {
+                self.error(
+                    DiagCode::FieldProjectionViolation,
+                    span,
+                    "field is outside the declared inout(...) projection",
+                );
+            }
+        }
+
+        if mode == ReceiverMode::Move {
+            if !explicit_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "move method requires an explicit move receiver",
+                );
+            }
+            self.move_root(target, span, locals);
+        }
+
+        if let Some(path) = &receiver_path {
+            let mut arg_paths = Vec::new();
+            for arg in args {
+                if let Some(arg_path) = self.place_path(*arg) {
+                    arg_paths.push(arg_path);
+                }
+            }
+            let conflict = match &mode {
+                ReceiverMode::Inout => arg_paths
+                    .iter()
+                    .any(|arg_path| Self::paths_overlap(path, arg_path)),
+                ReceiverMode::InoutFields(allowed) => arg_paths.iter().any(|arg_path| {
+                    arg_path.root == path.root
+                        && arg_path
+                            .segments
+                            .first()
+                            .is_some_and(|segment| match segment {
+                                PlaceSegment::Field(field) => allowed.contains(field),
+                                PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex => false,
+                            })
+                }),
+                _ => false,
+            };
+            if conflict {
+                self.error(
+                    DiagCode::ExclusivityViolation,
+                    span,
+                    "overlapping inout receiver and argument paths",
+                );
+            }
+        }
+
+        if info.receiver_mode == Some(ReceiverMode::Static) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "static method cannot be called through a value receiver",
+            );
+            return Ty::Error;
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    fn check_static_method_call(
+        &mut self,
+        type_name: SymId,
+        method: SymId,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(info) = self.methods.get(&(type_name, method)).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "undefined method `{}` on type `{}`",
+                    self.resolve(method),
+                    self.resolve(type_name)
+                ),
+            );
+            return Ty::Error;
+        };
+        if info.receiver_mode != Some(ReceiverMode::Static) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "non-static method cannot be called through the type name",
+            );
+            return Ty::Error;
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    fn check_signature(
+        &mut self,
+        info: &FunctionInfo,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) {
+        if !info.error_effects.is_empty() {
+            self.observed_errors
+                .extend(info.error_effects.iter().copied());
+            if self.catch_depth == 0 {
+                if self.try_depth > 0 {
+                    for effect in &info.error_effects {
+                        if !self.error_effects.contains(effect) {
+                            self.error(
+                                DiagCode::UnhandledEffect,
+                                span,
+                                "callee error effect must be declared by the caller",
+                            );
+                        }
+                    }
+                } else {
+                    self.error(
+                        DiagCode::UnhandledErrorCall,
+                        span,
+                        "error-returning call must be wrapped in try or catch",
+                    );
+                }
+            }
+        }
+        let non_error_allowed = info
+            .allowed
+            .difference(&info.error_symbols)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if non_error_allowed.difference(&self.allowed).next().is_some() {
+            self.error(
+                DiagCode::UnhandledEffect,
+                span,
+                "callee requires an effect not declared by the caller",
+            );
+        }
+        if info.allowed.intersection(&self.forbidden).next().is_some() {
+            self.error(
+                DiagCode::EffectCeilingBreach,
+                span,
+                "callee effect violates the caller's negative ceiling",
+            );
+        }
+        if args.len() != info.params.len() {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "call argument count does not match the callee",
+            );
+        }
+
+        let mut arg_paths = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let mode = info
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            if let Some(path) = self.place_path(*arg) {
+                if self.this_projection_violation(&path) {
+                    self.error(
+                        DiagCode::FieldProjectionViolation,
+                        self.hir
+                            .exprs
+                            .get(*arg)
+                            .map(|expr| expr.span)
+                            .unwrap_or(span),
+                        "`this` or a projected field is passed outside the inout(...) list",
+                    );
+                }
+                if matches!(mode, ParamMode::Inout | ParamMode::Out)
+                    && let Some(local) = locals.get(&path.root)
+                    && !local.mutable
+                {
+                    self.error(
+                        DiagCode::AssignToImmutable,
+                        self.hir
+                            .exprs
+                            .get(*arg)
+                            .map(|expr| expr.span)
+                            .unwrap_or(span),
+                        "cannot pass an immutable place by inout/out",
+                    );
+                }
+                arg_paths.push((path, mode));
+            }
+        }
+        for left in 0..arg_paths.len() {
+            for right in (left + 1)..arg_paths.len() {
+                let (left_path, left_mode) = &arg_paths[left];
+                let (right_path, right_mode) = &arg_paths[right];
+                if (matches!(left_mode, ParamMode::Inout | ParamMode::Out)
+                    || matches!(right_mode, ParamMode::Inout | ParamMode::Out))
+                    && Self::paths_overlap(left_path, right_path)
+                {
+                    self.error(
+                        DiagCode::ExclusivityViolation,
+                        span,
+                        "overlapping inout/out arguments",
+                    );
+                }
+            }
+        }
+
+        for (index, (arg, expected)) in args.iter().zip(&info.params).enumerate() {
+            let mode = info
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            let is_move = self
+                .hir
+                .exprs
+                .get(*arg)
+                .is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+            if mode == ParamMode::Move && self.is_move_only_ty(expected) && !is_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "move-only argument requires an explicit move",
+                );
+            }
+            let actual = self.check_expr(*arg, Some(expected.clone()), locals);
+            self.require_type(actual, expected.clone(), *arg);
+        }
+    }
+}

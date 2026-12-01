@@ -1,0 +1,609 @@
+//! KBC2 container encoding and decoding.
+//!
+//! [`codec`] holds the byte primitives, [`types`] and [`ops`] hold the
+//! deterministic type/opcode tags, and this module owns the container layout.
+
+mod codec;
+mod ops;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use kor_base::{Arena, ContentHash};
+use kor_diag::DiagCode;
+
+use crate::ir::{
+    CallingConv, KirDelta, KirLambda, KirNode, KirNodeId, KirOp, KirRegion, KirValue, Omega,
+};
+use crate::text::emit_text;
+use crate::types::KirType;
+use crate::verify::{KirVerifyError, ProofCertSummary, verify_module};
+
+use codec::{
+    Reader, align8, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_id_list, read_idx,
+    read_node_id_list, read_optional_idx, write_id_list, write_node_id_list, write_string,
+    write_u8, write_u16, write_u32, write_u64,
+};
+use ops::{read_op, write_op};
+use types::{read_type, write_type};
+
+pub const KBC_MAGIC: &[u8; 4] = b"KBC2";
+pub const KBC_ABI_VERSION: u16 = 2;
+pub const KBC_EDITION: u16 = 2026;
+pub const SECTION_CAP_MANIFEST: u32 = 0x01;
+pub const SECTION_RVSDG_CODE_BODY: u32 = 0x04;
+pub const SECTION_PROOF_CERTS: u32 = 0x07;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct KbcHeader {
+    pub magic: [u8; 4],
+    pub abi_version: u16,
+    pub edition: u16,
+    pub profile_mask: u32,
+    pub dialect_mask: u32,
+    pub flags: u32,
+    pub section_count: u32,
+    pub section_table_off: u64,
+    pub content_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedKbc {
+    pub header: KbcHeader,
+    pub omega: Omega,
+    pub allowed_cap_mask: u64,
+    pub proof: ProofCertSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KbcError {
+    MalformedHeader(String),
+    ChecksumMismatch,
+    Verify(Vec<KirVerifyError>),
+}
+
+impl KbcError {
+    pub fn diagnostic_code(&self) -> DiagCode {
+        match self {
+            Self::MalformedHeader(_) => DiagCode::KbcMalformedHeader,
+            Self::ChecksumMismatch => DiagCode::KbcChecksumOrCapMismatch,
+            Self::Verify(errors) => errors
+                .first()
+                .map(|error| error.code)
+                .unwrap_or(DiagCode::KirPortTypeMismatch),
+        }
+    }
+}
+
+pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcError> {
+    let proof = verify_module(omega, allowed_cap_mask).map_err(KbcError::Verify)?;
+    let mut cap_payload = Vec::new();
+    write_u64(&mut cap_payload, allowed_cap_mask);
+
+    let mut proof_payload = Vec::new();
+    write_u32(&mut proof_payload, proof.lambda_count);
+    write_u32(&mut proof_payload, proof.value_count);
+    write_u32(&mut proof_payload, proof.node_count);
+    write_u32(&mut proof_payload, proof.region_count);
+    write_u64(&mut proof_payload, proof.cap_mask);
+
+    let sections = [
+        (SECTION_CAP_MANIFEST, cap_payload),
+        (SECTION_RVSDG_CODE_BODY, encode_omega(omega)),
+        (SECTION_PROOF_CERTS, proof_payload),
+    ];
+    encode_container(omega, allowed_cap_mask, sections)
+}
+
+fn encode_container(
+    omega: &Omega,
+    _allowed_cap_mask: u64,
+    sections: [(u32, Vec<u8>); 3],
+) -> Result<Vec<u8>, KbcError> {
+    let table_off = 64u64;
+    let table_len = 24u64 * sections.len() as u64;
+    let mut offset = align8(table_off + table_len);
+    let mut entries = Vec::with_capacity(sections.len());
+    for (id, payload) in &sections {
+        entries.push((*id, offset, payload.len() as u64));
+        offset = align8(offset + payload.len() as u64);
+    }
+    let total = usize::try_from(offset)
+        .map_err(|_| KbcError::MalformedHeader("KBC2 size overflow".into()))?;
+    let mut bytes = vec![0u8; 64];
+    bytes.resize(total, 0);
+
+    for (index, (id, section_offset, length)) in entries.iter().enumerate() {
+        let entry_offset = usize::try_from(table_off)
+            .map_err(|_| KbcError::MalformedHeader("table offset overflow".into()))?
+            + index * 24;
+        put_u32(&mut bytes, entry_offset, *id);
+        put_u32(&mut bytes, entry_offset + 4, 0);
+        put_u64(&mut bytes, entry_offset + 8, *section_offset);
+        put_u64(&mut bytes, entry_offset + 16, *length);
+    }
+    for ((_, payload), (_, section_offset, _)) in sections.iter().zip(entries.iter()) {
+        let start = usize::try_from(*section_offset)
+            .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
+        bytes[start..start + payload.len()].copy_from_slice(payload);
+    }
+
+    let content_hash = ContentHash::of_bytes(&bytes[64..]);
+    let header = KbcHeader {
+        magic: *KBC_MAGIC,
+        abi_version: KBC_ABI_VERSION,
+        edition: KBC_EDITION,
+        profile_mask: omega.profile_mask,
+        dialect_mask: omega.dialect_mask,
+        flags: 1,
+        section_count: sections.len() as u32,
+        section_table_off: table_off,
+        content_blake3: *content_hash.as_bytes(),
+    };
+    write_header(&mut bytes, &header);
+    Ok(bytes)
+}
+
+pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
+    let header = read_header(bytes)?;
+    let table_off = usize::try_from(header.section_table_off)
+        .map_err(|_| KbcError::MalformedHeader("section table offset overflow".into()))?;
+    if table_off < 64 || header.section_table_off % 8 != 0 {
+        return Err(KbcError::MalformedHeader(
+            "invalid section table offset".into(),
+        ));
+    }
+    let table_len = usize::try_from(header.section_count)
+        .map_err(|_| KbcError::MalformedHeader("section count overflow".into()))?
+        .checked_mul(24)
+        .ok_or_else(|| KbcError::MalformedHeader("section table size overflow".into()))?;
+    let table_end = table_off
+        .checked_add(table_len)
+        .ok_or_else(|| KbcError::MalformedHeader("section table end overflow".into()))?;
+    if table_end > bytes.len() {
+        return Err(KbcError::MalformedHeader(
+            "section table exceeds input".into(),
+        ));
+    }
+    let mut entries = Vec::new();
+    for index in 0..header.section_count as usize {
+        let entry = table_off + index * 24;
+        let id = get_u32(bytes, entry)?;
+        let flags = get_u32(bytes, entry + 4)?;
+        let offset = get_u64(bytes, entry + 8)?;
+        let length = get_u64(bytes, entry + 16)?;
+        let offset_usize = usize::try_from(offset)
+            .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
+        let length_usize = usize::try_from(length)
+            .map_err(|_| KbcError::MalformedHeader("section length overflow".into()))?;
+        if offset % 8 != 0
+            || offset_usize < table_end
+            || offset_usize
+                .checked_add(length_usize)
+                .is_none_or(|end| end > bytes.len())
+        {
+            return Err(KbcError::MalformedHeader(
+                "section bounds are invalid".into(),
+            ));
+        }
+        entries.push((id, flags, offset, length));
+    }
+    if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(KbcError::MalformedHeader(
+            "sections are not sorted by id".into(),
+        ));
+    }
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].2 + pair[0].3 > pair[1].2)
+    {
+        return Err(KbcError::MalformedHeader("sections overlap".into()));
+    }
+
+    let actual_hash = ContentHash::of_bytes(&bytes[64..]);
+    if actual_hash.as_bytes() != &header.content_blake3 {
+        return Err(KbcError::ChecksumMismatch);
+    }
+
+    let mut allowed_cap_mask = None;
+    let mut omega = None;
+    let mut proof_counts = None;
+    for (id, _flags, offset, length) in entries {
+        let offset = usize::try_from(offset)
+            .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
+        let length = usize::try_from(length)
+            .map_err(|_| KbcError::MalformedHeader("section length overflow".into()))?;
+        let payload = &bytes[offset..offset + length];
+        match id {
+            SECTION_CAP_MANIFEST => {
+                if payload.len() != 8 {
+                    return Err(KbcError::MalformedHeader(
+                        "CAP_MANIFEST must be 8 bytes".into(),
+                    ));
+                }
+                allowed_cap_mask = Some(get_u64(payload, 0)?);
+            }
+            SECTION_RVSDG_CODE_BODY => {
+                omega = Some(decode_omega(payload)?);
+            }
+            SECTION_PROOF_CERTS => {
+                if payload.len() != 24 {
+                    return Err(KbcError::MalformedHeader(
+                        "PROOF_CERTS must be 24 bytes".into(),
+                    ));
+                }
+                proof_counts = Some((
+                    get_u32(payload, 0)?,
+                    get_u32(payload, 4)?,
+                    get_u32(payload, 8)?,
+                    get_u32(payload, 12)?,
+                    get_u64(payload, 16)?,
+                ));
+            }
+            _ => {
+                return Err(KbcError::MalformedHeader(format!(
+                    "unknown section id 0x{id:02x}"
+                )));
+            }
+        }
+    }
+
+    let omega = omega.ok_or_else(|| KbcError::MalformedHeader("missing RVSDG_CODE_BODY".into()))?;
+    let allowed_cap_mask =
+        allowed_cap_mask.ok_or_else(|| KbcError::MalformedHeader("missing CAP_MANIFEST".into()))?;
+    let (lambda_count, value_count, node_count, region_count, cap_mask) =
+        proof_counts.ok_or_else(|| KbcError::MalformedHeader("missing PROOF_CERTS".into()))?;
+    let content_hash = ContentHash::of_bytes(emit_text(&omega).as_bytes());
+    Ok(DecodedKbc {
+        header,
+        omega,
+        allowed_cap_mask,
+        proof: ProofCertSummary {
+            lambda_count,
+            value_count,
+            node_count,
+            region_count,
+            cap_mask,
+            content_hash,
+        },
+    })
+}
+
+fn write_header(bytes: &mut [u8], header: &KbcHeader) {
+    bytes[0..4].copy_from_slice(&header.magic);
+    put_u16(bytes, 4, header.abi_version);
+    put_u16(bytes, 6, header.edition);
+    put_u32(bytes, 8, header.profile_mask);
+    put_u32(bytes, 12, header.dialect_mask);
+    put_u32(bytes, 16, header.flags);
+    put_u32(bytes, 20, header.section_count);
+    put_u64(bytes, 24, header.section_table_off);
+    bytes[32..64].copy_from_slice(&header.content_blake3);
+}
+
+fn read_header(bytes: &[u8]) -> Result<KbcHeader, KbcError> {
+    if bytes.len() < 64 {
+        return Err(KbcError::MalformedHeader("KBC2 header is truncated".into()));
+    }
+    if &bytes[0..4] != KBC_MAGIC {
+        return Err(KbcError::MalformedHeader("invalid KBC2 magic".into()));
+    }
+    let abi_version = get_u16(bytes, 4)?;
+    if abi_version != KBC_ABI_VERSION {
+        return Err(KbcError::MalformedHeader(
+            "unsupported KBC2 ABI version".into(),
+        ));
+    }
+    let edition = get_u16(bytes, 6)?;
+    if edition != KBC_EDITION {
+        return Err(KbcError::MalformedHeader("unsupported KBC2 edition".into()));
+    }
+    let mut content_blake3 = [0u8; 32];
+    content_blake3.copy_from_slice(&bytes[32..64]);
+    Ok(KbcHeader {
+        magic: *KBC_MAGIC,
+        abi_version,
+        edition,
+        profile_mask: get_u32(bytes, 8)?,
+        dialect_mask: get_u32(bytes, 12)?,
+        flags: get_u32(bytes, 16)?,
+        section_count: get_u32(bytes, 20)?,
+        section_table_off: get_u64(bytes, 24)?,
+        content_blake3,
+    })
+}
+
+fn encode_omega(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    write_string(&mut output, &omega.name);
+    write_u16(&mut output, omega.abi_version);
+    write_u16(&mut output, omega.edition);
+    write_u32(&mut output, omega.profile_mask);
+    write_u32(&mut output, omega.dialect_mask);
+    write_u64(&mut output, omega.cap_mask);
+
+    write_u32(&mut output, omega.types.len() as u32);
+    for (_, ty) in omega.types.iter() {
+        write_type(&mut output, ty);
+    }
+    write_u32(&mut output, omega.values.len() as u32);
+    for (_, value) in omega.values.iter() {
+        write_u32(&mut output, value.ty.raw_u32());
+        write_u32(
+            &mut output,
+            value.producer.map_or(u32::MAX, KirNodeId::raw_u32),
+        );
+    }
+    write_u32(&mut output, omega.nodes.len() as u32);
+    for (_, node) in omega.nodes.iter() {
+        write_op(&mut output, &node.op);
+        write_id_list(&mut output, &node.results);
+    }
+    write_u32(&mut output, omega.regions.len() as u32);
+    for (_, region) in omega.regions.iter() {
+        write_id_list(&mut output, &region.params);
+        write_node_id_list(&mut output, &region.nodes);
+        write_id_list(&mut output, &region.results);
+    }
+    write_u32(&mut output, omega.lambdas.len() as u32);
+    for (_, lambda) in omega.lambdas.iter() {
+        write_string(&mut output, &lambda.name);
+        write_u32(&mut output, lambda.sig.raw_u32());
+        write_u8(
+            &mut output,
+            match lambda.calling_conv {
+                CallingConv::Kor => 0,
+                CallingConv::C => 1,
+            },
+        );
+        write_u32(&mut output, lambda.root_region.raw_u32());
+    }
+    write_u32(&mut output, omega.deltas.len() as u32);
+    for delta in &omega.deltas {
+        write_string(&mut output, &delta.name);
+        write_u32(&mut output, delta.lambda.raw_u32());
+    }
+    write_u32(&mut output, omega.rec_groups.len() as u32);
+    for group in &omega.rec_groups {
+        write_u32(&mut output, group.len() as u32);
+        for lambda in group {
+            write_u32(&mut output, lambda.raw_u32());
+        }
+    }
+    output
+}
+
+fn decode_omega(bytes: &[u8]) -> Result<Omega, KbcError> {
+    let mut reader = Reader::new(bytes);
+    let name = reader.string()?;
+    let abi_version = reader.u16()?;
+    let edition = reader.u16()?;
+    let profile_mask = reader.u32()?;
+    let dialect_mask = reader.u32()?;
+    let cap_mask = reader.u64()?;
+    if abi_version != KBC_ABI_VERSION || edition != KBC_EDITION {
+        return Err(KbcError::MalformedHeader("Omega header mismatch".into()));
+    }
+
+    let mut types = Arena::new();
+    let type_count = reader.u32()? as usize;
+    for _ in 0..type_count {
+        types.alloc(read_type(&mut reader)?);
+    }
+    let mut values = Arena::new();
+    let value_count = reader.u32()? as usize;
+    for _ in 0..value_count {
+        let ty = read_idx(&mut reader)?;
+        let producer = read_optional_idx(&mut reader)?;
+        values.alloc(KirValue { ty, producer });
+    }
+    let mut nodes = Arena::new();
+    let node_count = reader.u32()? as usize;
+    for _ in 0..node_count {
+        let op = read_op(&mut reader)?;
+        let results = read_id_list(&mut reader)?;
+        nodes.alloc(KirNode { op, results });
+    }
+    let mut regions = Arena::new();
+    let region_count = reader.u32()? as usize;
+    for _ in 0..region_count {
+        let params = read_id_list(&mut reader)?;
+        let region_nodes = read_node_id_list(&mut reader)?;
+        let results = read_id_list(&mut reader)?;
+        regions.alloc(KirRegion {
+            params,
+            nodes: region_nodes,
+            results,
+        });
+    }
+    let mut lambdas = Arena::new();
+    let lambda_count = reader.u32()? as usize;
+    for _ in 0..lambda_count {
+        let name = reader.string()?;
+        let sig = read_idx(&mut reader)?;
+        let calling_conv = match reader.u8()? {
+            0 => CallingConv::Kor,
+            1 => CallingConv::C,
+            _ => {
+                return Err(KbcError::MalformedHeader(
+                    "invalid calling convention".into(),
+                ));
+            }
+        };
+        let root_region = read_idx(&mut reader)?;
+        lambdas.alloc(KirLambda {
+            name,
+            sig,
+            calling_conv,
+            root_region,
+        });
+    }
+    let mut deltas = Vec::new();
+    let delta_count = reader.u32()? as usize;
+    for _ in 0..delta_count {
+        let name = reader.string()?;
+        deltas.push(KirDelta {
+            name,
+            lambda: read_idx(&mut reader)?,
+        });
+    }
+    let mut rec_groups = Vec::new();
+    let group_count = reader.u32()? as usize;
+    for _ in 0..group_count {
+        let count = reader.u32()? as usize;
+        let mut group = Vec::with_capacity(count);
+        for _ in 0..count {
+            group.push(read_idx(&mut reader)?);
+        }
+        rec_groups.push(group);
+    }
+    if reader.remaining() != 0 {
+        return Err(KbcError::MalformedHeader("trailing Omega bytes".into()));
+    }
+    let omega = Omega {
+        name,
+        abi_version,
+        edition,
+        profile_mask,
+        dialect_mask,
+        cap_mask,
+        types,
+        values,
+        nodes,
+        regions,
+        lambdas,
+        deltas,
+        rec_groups,
+    };
+    validate_omega_refs(&omega)?;
+    Ok(omega)
+}
+
+fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
+    let type_len = omega.types.len();
+    let value_len = omega.values.len();
+    let node_len = omega.nodes.len();
+    let region_len = omega.regions.len();
+    let lambda_len = omega.lambdas.len();
+    for (_, ty) in omega.types.iter() {
+        let valid = match ty {
+            KirType::Ptr { pointee, .. } | KirType::Linear(pointee) => {
+                (pointee.raw_u32() as usize) < type_len
+            }
+            KirType::Struct { fields, .. } => {
+                fields.iter().all(|id| (id.raw_u32() as usize) < type_len)
+            }
+            KirType::Result { ok, err } => {
+                (ok.raw_u32() as usize) < type_len && (err.raw_u32() as usize) < type_len
+            }
+            KirType::FnSig { params, results } => params
+                .iter()
+                .chain(results)
+                .all(|id| (id.raw_u32() as usize) < type_len),
+            _ => true,
+        };
+        if !valid {
+            return Err(KbcError::MalformedHeader(
+                "type reference is out of bounds".into(),
+            ));
+        }
+    }
+    for (_, value) in omega.values.iter() {
+        if (value.ty.raw_u32() as usize) >= type_len
+            || value
+                .producer
+                .is_some_and(|node| (node.raw_u32() as usize) >= node_len)
+        {
+            return Err(KbcError::MalformedHeader(
+                "value reference is out of bounds".into(),
+            ));
+        }
+    }
+    for (_, node) in omega.nodes.iter() {
+        if node
+            .results
+            .iter()
+            .any(|value| (value.raw_u32() as usize) >= value_len)
+            || node
+                .op
+                .operands()
+                .iter()
+                .any(|value| (value.raw_u32() as usize) >= value_len)
+        {
+            return Err(KbcError::MalformedHeader(
+                "node reference is out of bounds".into(),
+            ));
+        }
+        match &node.op {
+            KirOp::Gamma { branches, .. } => {
+                if branches
+                    .iter()
+                    .any(|region| (region.raw_u32() as usize) >= region_len)
+                {
+                    return Err(KbcError::MalformedHeader(
+                        "Gamma region reference is out of bounds".into(),
+                    ));
+                }
+            }
+            KirOp::Theta { body, .. } => {
+                if (body.raw_u32() as usize) >= region_len {
+                    return Err(KbcError::MalformedHeader(
+                        "Theta region reference is out of bounds".into(),
+                    ));
+                }
+            }
+            KirOp::Call { callee, .. } if (callee.raw_u32() as usize) >= lambda_len => {
+                return Err(KbcError::MalformedHeader(
+                    "call target is out of bounds".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    for (_, region) in omega.regions.iter() {
+        if region
+            .params
+            .iter()
+            .chain(&region.results)
+            .any(|value| (value.raw_u32() as usize) >= value_len)
+            || region
+                .nodes
+                .iter()
+                .any(|node| (node.raw_u32() as usize) >= node_len)
+        {
+            return Err(KbcError::MalformedHeader(
+                "region reference is out of bounds".into(),
+            ));
+        }
+    }
+    for (_, lambda) in omega.lambdas.iter() {
+        if (lambda.sig.raw_u32() as usize) >= type_len
+            || (lambda.root_region.raw_u32() as usize) >= region_len
+        {
+            return Err(KbcError::MalformedHeader(
+                "lambda reference is out of bounds".into(),
+            ));
+        }
+    }
+    if omega
+        .deltas
+        .iter()
+        .any(|delta| (delta.lambda.raw_u32() as usize) >= lambda_len)
+    {
+        return Err(KbcError::MalformedHeader(
+            "delta reference is out of bounds".into(),
+        ));
+    }
+    if omega
+        .rec_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .any(|lambda| (lambda.raw_u32() as usize) >= lambda_len)
+    {
+        return Err(KbcError::MalformedHeader(
+            "rec group reference is out of bounds".into(),
+        ));
+    }
+    Ok(())
+}

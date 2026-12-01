@@ -1,0 +1,117 @@
+//! Stack slots and memory access lowering.
+
+use cranelift_codegen::ir::{InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value};
+use kor_kir::{KirType, KirTypeId, KirValId};
+
+use crate::CodegenError;
+
+use super::{FunctionLowerer, LoweredVal, NodeOutcome};
+
+impl FunctionLowerer<'_, '_, '_> {
+    pub(super) fn lower_stack_slot(
+        &mut self,
+        elem_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let (size, align) = match self.omega.types.get(elem_ty) {
+            Some(KirType::Struct { size, align, .. }) => (*size, *align),
+            Some(KirType::Array {
+                len, stride, align, ..
+            }) => {
+                let size = u32::try_from(*len)
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(*stride)
+                    .max(1);
+                (size, *align)
+            }
+            _ => {
+                let elem = self.clif_type_id(elem_ty)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("StackSlot element is not a runtime type".into())
+                })?;
+                let size = elem.bytes();
+                (size, 1u32 << size.trailing_zeros().min(31))
+            }
+        };
+        let size = size.max(1);
+        let align_shift = u8::try_from(align.max(1).trailing_zeros()).unwrap_or(0);
+        let slot = self
+            .builder
+            .func
+            .create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                size,
+                align_shift,
+            ));
+        let address = self.builder.ins().stack_addr(self.pointer_type, slot, 0);
+        Ok(single_scalar(address))
+    }
+
+    pub(super) fn lower_field_ptr(
+        &mut self,
+        base_ptr: KirValId,
+        byte_offset: u32,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let base = self.eval_operand(base_ptr)?;
+        let offset = self
+            .builder
+            .ins()
+            .iconst(self.pointer_type, i64::from(byte_offset));
+        let address = self.builder.ins().iadd(base, offset);
+        Ok(single_scalar(address))
+    }
+
+    pub(super) fn lower_load(
+        &mut self,
+        mem: KirValId,
+        ptr: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if results.len() != 2 {
+            return Err(CodegenError::UnsupportedOp(
+                "MemLoad must produce a value and a state".into(),
+            ));
+        }
+        let _ = self.value(mem)?;
+        let pointer = self.eval_operand(ptr)?;
+        let load_ty = self.value_type_clif(results[0])?.ok_or_else(|| {
+            CodegenError::UnsupportedOp("MemLoad result is not a runtime type".into())
+        })?;
+        let value = self
+            .builder
+            .ins()
+            .load(load_ty, MemFlags::trusted(), pointer, 0);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Scalar(value), LoweredVal::Void],
+            terminated: false,
+        })
+    }
+
+    pub(super) fn lower_store(
+        &mut self,
+        mem: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(mem)?;
+        let pointer = self.eval_operand(ptr)?;
+        let stored = self.eval_operand(value)?;
+        self.builder
+            .ins()
+            .store(MemFlags::trusted(), stored, pointer, 0);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+}
+
+fn single_scalar(value: Value) -> NodeOutcome {
+    NodeOutcome {
+        values: vec![LoweredVal::Scalar(value)],
+        terminated: false,
+    }
+}

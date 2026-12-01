@@ -1,0 +1,63 @@
+//! Source-file driver: the top-level item loop and item dispatch.
+
+use kor_syntax::SyntaxKind;
+
+use crate::Parser;
+
+impl Parser<'_> {
+    pub(super) fn source_file(&mut self) {
+        self.builder.start_node(SyntaxKind::SourceFile.into());
+        while self.peek() != SyntaxKind::Eof {
+            let before = self.position;
+            self.source_item();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.consume_trivia();
+        self.builder.finish_node();
+    }
+
+    fn source_item(&mut self) {
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Eof {
+            return;
+        }
+        match self.peek() {
+            SyntaxKind::At => self.attributed_item(),
+            SyntaxKind::Module => self.module_decl(),
+            SyntaxKind::Import => self.import_decl(),
+            SyntaxKind::Struct
+            | SyntaxKind::Class
+            | SyntaxKind::Linear
+            | SyntaxKind::Pinned
+            | SyntaxKind::Enum => {
+                self.type_decl();
+            }
+            SyntaxKind::Func
+            | SyntaxKind::Inout
+            | SyntaxKind::Move
+            | SyntaxKind::Raw
+            | SyntaxKind::Static => self.function_decl(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
+                if self.peek_significant(1).is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        SyntaxKind::Struct
+                            | SyntaxKind::Class
+                            | SyntaxKind::Linear
+                            | SyntaxKind::Pinned
+                            | SyntaxKind::Enum
+                    )
+                }) {
+                    self.type_decl();
+                } else {
+                    self.function_decl();
+                }
+            }
+            SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
+            SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            _ => self.expression_statement(),
+        }
+    }
+}

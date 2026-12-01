@@ -1,0 +1,529 @@
+//! Item and type declaration parsing: modules, imports, attributes, types,
+//! enums, functions, parameters, effects, and type references.
+
+use kor_diag::DiagCode;
+use kor_syntax::SyntaxKind;
+
+use crate::Parser;
+
+impl Parser<'_> {
+    pub(super) fn attributed_item(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_attributes();
+        self.consume_trivia();
+        match self.peek() {
+            SyntaxKind::Module => {
+                self.parse_module_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::ModuleDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Struct
+            | SyntaxKind::Class
+            | SyntaxKind::Linear
+            | SyntaxKind::Pinned
+            | SyntaxKind::Enum => {
+                let kind = self.type_decl_kind();
+                self.parse_type_contents();
+                self.builder.start_node_at(checkpoint, kind.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1).is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        SyntaxKind::Struct
+                            | SyntaxKind::Class
+                            | SyntaxKind::Linear
+                            | SyntaxKind::Pinned
+                            | SyntaxKind::Enum
+                    )
+                }) =>
+            {
+                let kind = self.type_decl_kind();
+                self.parse_type_contents();
+                self.builder.start_node_at(checkpoint, kind.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Func
+            | SyntaxKind::Export
+            | SyntaxKind::Internal
+            | SyntaxKind::Private
+            | SyntaxKind::Inout
+            | SyntaxKind::Move
+            | SyntaxKind::Raw
+            | SyntaxKind::Static => {
+                self.parse_function_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
+                self.builder.finish_node();
+            }
+            _ => {
+                self.error_here(DiagCode::MalformedAttribute, "expected an attributed item");
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::Error.into());
+                self.builder.finish_node();
+            }
+        }
+    }
+
+    pub(super) fn type_decl(&mut self) {
+        self.builder.start_node(self.type_decl_kind().into());
+        self.parse_attributes();
+        self.consume_trivia();
+        self.parse_type_contents();
+        self.builder.finish_node();
+    }
+
+    fn type_decl_kind(&self) -> SyntaxKind {
+        let mut position = self.position;
+        loop {
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            let Some(token) = self.tokens.get(position) else {
+                return SyntaxKind::ClassDecl;
+            };
+            match token.kind {
+                SyntaxKind::Struct => return SyntaxKind::StructDecl,
+                SyntaxKind::Enum => return SyntaxKind::EnumDecl,
+                SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
+                    return SyntaxKind::ClassDecl;
+                }
+                SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
+                    position += 1;
+                }
+                _ => return SyntaxKind::ClassDecl,
+            }
+        }
+    }
+
+    fn parse_type_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        while matches!(self.peek(), SyntaxKind::Linear | SyntaxKind::Pinned) {
+            self.bump();
+            self.consume_trivia();
+        }
+        if self.peek() == SyntaxKind::Enum {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Colon {
+                self.bump();
+                self.parse_type_ref();
+            }
+            self.parse_enum_block();
+            return;
+        }
+        if self.peek() == SyntaxKind::Struct {
+            self.bump();
+        } else {
+            self.expect(SyntaxKind::Class);
+        }
+        self.expect(SyntaxKind::Ident);
+        self.parse_field_block();
+    }
+
+    fn parse_enum_block(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_enum_variant();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+    }
+
+    fn parse_enum_variant(&mut self) {
+        self.builder.start_node(SyntaxKind::EnumVariant.into());
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Comma {
+            self.bump();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_field_block(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            if self.body_item_is_func() {
+                self.function_decl();
+            } else {
+                self.parse_field_decl();
+            }
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+    }
+
+    fn body_item_is_func(&self) -> bool {
+        let mut position = self.position;
+        loop {
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            let Some(token) = self.tokens.get(position) else {
+                return false;
+            };
+            match token.kind {
+                SyntaxKind::At => return true,
+                SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
+                    position += 1;
+                }
+                SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static => {
+                    position += 1;
+                    if token.kind == SyntaxKind::Inout {
+                        let mut lookahead = position;
+                        while self
+                            .tokens
+                            .get(lookahead)
+                            .is_some_and(|token| token.kind.is_trivia())
+                        {
+                            lookahead += 1;
+                        }
+                        if self.tokens.get(lookahead).map(|token| token.kind)
+                            == Some(SyntaxKind::LParen)
+                        {
+                            let mut depth = 0usize;
+                            while let Some(token) = self.tokens.get(lookahead) {
+                                match token.kind {
+                                    SyntaxKind::LParen => depth += 1,
+                                    SyntaxKind::RParen => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            lookahead += 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                lookahead += 1;
+                            }
+                            position = lookahead;
+                        }
+                    }
+                }
+                SyntaxKind::Func => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_field_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::FieldDecl.into());
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Eq {
+            self.bump();
+            self.expression(0, true);
+        }
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn parse_attributes(&mut self) {
+        while self.peek() == SyntaxKind::At {
+            self.parse_attr();
+            self.consume_trivia();
+        }
+    }
+
+    fn parse_attr(&mut self) {
+        self.builder.start_node(SyntaxKind::Attr.into());
+        self.expect(SyntaxKind::At);
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LParen {
+            self.parse_attr_args();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_attr_args(&mut self) {
+        self.builder.start_node(SyntaxKind::AttrArgs.into());
+        self.expect(SyntaxKind::LParen);
+        if self.peek() != SyntaxKind::RParen {
+            self.parse_comma_separated(SyntaxKind::RParen, true);
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    pub(super) fn module_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::ModuleDecl.into());
+        self.parse_attributes();
+        self.parse_module_contents();
+        self.builder.finish_node();
+    }
+
+    fn parse_module_contents(&mut self) {
+        self.expect(SyntaxKind::Module);
+        self.parse_qual_ident();
+        self.finish_statement();
+    }
+
+    pub(super) fn import_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportDecl.into());
+        self.expect(SyntaxKind::Import);
+        self.parse_qual_ident();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::As {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_import_list();
+        }
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn parse_import_list(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportList.into());
+        self.expect(SyntaxKind::LBrace);
+        if self.peek() != SyntaxKind::RBrace {
+            self.parse_comma_separated(SyntaxKind::RBrace, false);
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+    }
+
+    pub(super) fn import_item(&mut self) {
+        self.builder.start_node(SyntaxKind::ImportItem.into());
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::As {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+        }
+        self.builder.finish_node();
+    }
+
+    pub(super) fn function_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::FuncDecl.into());
+        self.parse_attributes();
+        self.parse_function_contents();
+        self.builder.finish_node();
+    }
+
+    fn parse_function_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        self.consume_trivia();
+        while matches!(
+            self.peek(),
+            SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
+        ) {
+            if self.peek() == SyntaxKind::Inout
+                && self.peek_significant(1) == Some(SyntaxKind::LParen)
+            {
+                self.parse_field_proj();
+            } else {
+                self.bump();
+            }
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Func);
+        self.expect(SyntaxKind::Ident);
+        self.parse_param_list();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.parse_return_type();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Bang {
+            self.parse_effect_clause();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_block();
+        } else if self.peek() == SyntaxKind::FatArrow {
+            self.builder.start_node(SyntaxKind::ArrowBody.into());
+            self.expect(SyntaxKind::FatArrow);
+            self.expression(0, true);
+            self.finish_statement();
+            self.builder.finish_node();
+        } else {
+            self.expect(SyntaxKind::LBrace);
+        }
+    }
+
+    fn parse_field_proj(&mut self) {
+        self.builder.start_node(SyntaxKind::FieldProj.into());
+        self.expect(SyntaxKind::Inout);
+        self.expect(SyntaxKind::LParen);
+        while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+            let before = self.position;
+            self.expect(SyntaxKind::Ident);
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn parse_param_list(&mut self) {
+        self.builder.start_node(SyntaxKind::ParamList.into());
+        self.expect(SyntaxKind::LParen);
+        while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_param();
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
+    }
+
+    fn parse_param(&mut self) {
+        self.builder.start_node(SyntaxKind::Param.into());
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Out
+        ) {
+            self.bump();
+        }
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.builder.finish_node();
+    }
+
+    fn parse_return_type(&mut self) {
+        self.builder.start_node(SyntaxKind::ReturnType.into());
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.builder.finish_node();
+    }
+
+    fn parse_effect_clause(&mut self) {
+        self.builder.start_node(SyntaxKind::EffectClause.into());
+        self.expect(SyntaxKind::Bang);
+        self.parse_effect_atom();
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::Plus | SyntaxKind::Minus) {
+                self.bump();
+                self.parse_effect_atom();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_effect_atom(&mut self) {
+        self.builder.start_node(SyntaxKind::EffectAtom.into());
+        self.parse_qual_ident();
+        self.builder.finish_node();
+    }
+
+    pub(super) fn parse_type_ref(&mut self) {
+        self.builder.start_node(SyntaxKind::TypeRef.into());
+        self.parse_qual_ident();
+        loop {
+            self.consume_trivia();
+            match self.peek() {
+                SyntaxKind::Star => {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Question => {
+                    self.builder.start_node(SyntaxKind::OptSuffix.into());
+                    self.bump();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
+                {
+                    self.builder.start_node(SyntaxKind::SliceSuffix.into());
+                    self.bump();
+                    self.expect(SyntaxKind::LBracket);
+                    self.expect(SyntaxKind::RBracket);
+                    self.builder.finish_node();
+                }
+                SyntaxKind::LBracket => {
+                    if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
+                        self.builder.start_node(SyntaxKind::SliceSuffix.into());
+                        self.bump();
+                        self.bump();
+                        self.builder.finish_node();
+                    } else if self.peek_significant(1) == Some(SyntaxKind::IntNumber) {
+                        self.builder.start_node(SyntaxKind::ArraySuffix.into());
+                        self.bump();
+                        self.bump();
+                        self.expect(SyntaxKind::RBracket);
+                        self.builder.finish_node();
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.builder.finish_node();
+    }
+}

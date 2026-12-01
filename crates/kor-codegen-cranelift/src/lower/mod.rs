@@ -1,0 +1,350 @@
+//! Pure RVSDG-to-Cranelift lowering. No `unsafe` code lives here.
+
+use std::collections::HashMap;
+
+use cranelift_codegen::ir::{Block, FuncRef, Function, InstBuilder, Type, UserFuncName, Value};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{FuncId, Linkage, Module};
+use kor_kir::{
+    KirLambda, KirLambdaId, KirNodeId, KirRegionId, KirType, KirTypeId, KirValId, Omega,
+};
+
+use crate::CodegenError;
+
+mod abi;
+mod control;
+mod memory;
+mod ops;
+mod signature;
+
+use signature::build_signature;
+
+pub(crate) struct LoweredFunction {
+    pub lambda: KirLambdaId,
+    pub function: Function,
+}
+
+pub(crate) fn declare_lambdas<M: Module>(
+    module: &mut M,
+    omega: &Omega,
+) -> Result<Vec<FuncId>, CodegenError> {
+    let call_conv = module.isa().default_call_conv();
+    let pointer_type = module.target_config().pointer_type();
+    let mut ids = Vec::with_capacity(omega.lambdas.len());
+    for (_, lambda) in omega.lambdas.iter() {
+        let signature = build_signature(omega, lambda, call_conv, pointer_type)?;
+        let id = module
+            .declare_function(&lambda.name, Linkage::Export, &signature)
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub(crate) fn lower_module<M: Module>(
+    module: &mut M,
+    omega: &Omega,
+    func_ids: &[FuncId],
+) -> Result<Vec<LoweredFunction>, CodegenError> {
+    if func_ids.len() != omega.lambdas.len() {
+        return Err(CodegenError::CraneliftError(
+            "function id table does not match lambda count".into(),
+        ));
+    }
+    let call_conv = module.isa().default_call_conv();
+    let pointer_type = module.target_config().pointer_type();
+    let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
+    let mut clif_types = HashMap::new();
+    for (ty_id, _) in omega.types.iter() {
+        if let Ok(Some(clif)) = signature::clif_type(omega, ty_id, pointer_type) {
+            clif_types.insert(ty_id, clif);
+        }
+    }
+    let mut lowered = Vec::with_capacity(omega.lambdas.len());
+
+    for (lambda_id, lambda) in omega.lambdas.iter() {
+        let signature = build_signature(omega, lambda, call_conv, pointer_type)?;
+        let mut function =
+            Function::with_name_signature(UserFuncName::user(0, lambda_id.raw_u32()), signature);
+        let mut func_refs = HashMap::new();
+        for (callee_id, _) in omega.lambdas.iter() {
+            let callee_func = *func_ids
+                .get(callee_id.into_usize())
+                .ok_or_else(|| CodegenError::CraneliftError("missing callee function id".into()))?;
+            let func_ref = module.declare_func_in_func(callee_func, &mut function);
+            func_refs.insert(callee_id, func_ref);
+        }
+
+        let mut builder_context = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+            let mut lowerer = FunctionLowerer {
+                omega,
+                builder: &mut builder,
+                values: HashMap::new(),
+                func_refs,
+                pointer_type,
+                pointer_bits,
+                clif_types: &clif_types,
+            };
+            lowerer.lower_lambda(lambda)?;
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        lowered.push(LoweredFunction {
+            lambda: lambda_id,
+            function,
+        });
+    }
+
+    Ok(lowered)
+}
+
+struct FunctionLowerer<'omega, 'func, 'builder> {
+    omega: &'omega Omega,
+    builder: &'builder mut FunctionBuilder<'func>,
+    values: HashMap<KirValId, LoweredVal>,
+    func_refs: HashMap<KirLambdaId, FuncRef>,
+    pointer_type: Type,
+    pointer_bits: u16,
+    clif_types: &'omega HashMap<KirTypeId, Type>,
+}
+
+#[derive(Copy, Clone)]
+enum LoweredVal {
+    Scalar(Value),
+    Void,
+    Option {
+        is_some: Value,
+        val: Value,
+    },
+    Slice {
+        ptr: Value,
+        len: Value,
+    },
+    Result {
+        is_ok: Value,
+        ok_val: Option<Value>,
+        err_val: Value,
+    },
+}
+
+struct NodeOutcome {
+    values: Vec<LoweredVal>,
+    terminated: bool,
+}
+
+struct RegionOutcome {
+    values: Vec<LoweredVal>,
+    terminated: bool,
+}
+
+impl FunctionLowerer<'_, '_, '_> {
+    fn lower_lambda(&mut self, lambda: &KirLambda) -> Result<(), CodegenError> {
+        let root = self
+            .omega
+            .regions
+            .get(lambda.root_region)
+            .ok_or_else(|| CodegenError::UnsupportedOp("lambda root region is missing".into()))?
+            .clone();
+        let entry = self.builder.create_block();
+        self.builder.switch_to_block(entry);
+        self.builder.append_block_params_for_function_params(entry);
+        let function_params = self.builder.block_params(entry).to_vec();
+
+        let mut next_param = 0usize;
+        let mut root_params = Vec::with_capacity(root.params.len());
+        for param in &root.params {
+            let components = self.abi_component_types(*param)?;
+            let end = next_param + components.len();
+            let slice = function_params.get(next_param..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("root parameter count exceeds ABI parameters".into())
+            })?;
+            root_params.push(self.abi_unpack(*param, slice)?);
+            next_param = end;
+        }
+        if next_param != function_params.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "ABI parameters do not match runtime root parameters".into(),
+            ));
+        }
+
+        let outcome = self.lower_region(lambda.root_region, entry, &root_params)?;
+        if !outcome.terminated {
+            let mut returns = Vec::new();
+            for (result, value) in root.results.iter().zip(&outcome.values) {
+                returns.extend(self.abi_flatten(*result, *value)?);
+            }
+            self.builder.ins().return_(&returns);
+        }
+        Ok(())
+    }
+
+    fn lower_region(
+        &mut self,
+        region_id: KirRegionId,
+        block: Block,
+        params: &[LoweredVal],
+    ) -> Result<RegionOutcome, CodegenError> {
+        let region = self
+            .omega
+            .regions
+            .get(region_id)
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown KIR region".into()))?
+            .clone();
+        if params.len() != region.params.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "region parameter arity mismatch".into(),
+            ));
+        }
+        self.builder.switch_to_block(block);
+        for (param, value) in region.params.iter().zip(params) {
+            self.values.insert(*param, *value);
+        }
+        for node_id in &region.nodes {
+            let outcome = self.lower_node(*node_id)?;
+            if outcome.terminated {
+                return Ok(RegionOutcome {
+                    values: vec![LoweredVal::Void; region.results.len()],
+                    terminated: true,
+                });
+            }
+        }
+        let mut values = Vec::with_capacity(region.results.len());
+        for result in &region.results {
+            values.push(self.value(*result)?);
+        }
+        Ok(RegionOutcome {
+            values,
+            terminated: false,
+        })
+    }
+
+    fn lower_node(&mut self, node_id: KirNodeId) -> Result<NodeOutcome, CodegenError> {
+        let node = self
+            .omega
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown KIR node".into()))?
+            .clone();
+        let outcome = self.lower_op(&node.op, &node.results)?;
+        if outcome.values.len() != node.results.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "lowering produced the wrong result arity".into(),
+            ));
+        }
+        for (result, value) in node.results.iter().zip(&outcome.values) {
+            self.values.insert(*result, *value);
+        }
+        Ok(outcome)
+    }
+
+    fn operand_type(&self, value: KirValId) -> Result<(Value, KirType, Type), CodegenError> {
+        let runtime = self.eval_operand(value)?;
+        let type_id = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("operand has no KIR type".into()))?;
+        let ty = self
+            .omega
+            .types
+            .get(type_id)
+            .ok_or_else(|| CodegenError::UnsupportedOp("operand KIR type is missing".into()))?;
+        let clif = self
+            .clif_type_id(type_id)?
+            .ok_or_else(|| CodegenError::UnsupportedOp("operand is not a runtime type".into()))?;
+        Ok((runtime, ty.clone(), clif))
+    }
+
+    fn value_type_clif(&self, value: KirValId) -> Result<Option<Type>, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        self.clif_type_id(ty)
+    }
+
+    fn clif_type_id(&self, ty: KirTypeId) -> Result<Option<Type>, CodegenError> {
+        if let Some(clif) = self.clif_types.get(&ty) {
+            return Ok(Some(*clif));
+        }
+        signature::clif_type(self.omega, ty, self.pointer_type)
+    }
+
+    fn eval_operand(&self, value: KirValId) -> Result<Value, CodegenError> {
+        match self.value(value)? {
+            LoweredVal::Scalar(value) => Ok(value),
+            LoweredVal::Void => Err(CodegenError::UnsupportedOp(
+                "state value used as a runtime operand".into(),
+            )),
+            LoweredVal::Result { .. } => Err(CodegenError::UnsupportedOp(
+                "result value used as a scalar operand".into(),
+            )),
+            LoweredVal::Option { .. } => Err(CodegenError::UnsupportedOp(
+                "option value used as a scalar operand".into(),
+            )),
+            LoweredVal::Slice { .. } => Err(CodegenError::UnsupportedOp(
+                "slice value used as a scalar operand".into(),
+            )),
+        }
+    }
+
+    fn value(&self, value: KirValId) -> Result<LoweredVal, CodegenError> {
+        if let Some(value) = self.values.get(&value).copied() {
+            return Ok(value);
+        }
+        let Some(type_id) = self.omega.value_type(value) else {
+            return Err(CodegenError::UnsupportedOp(format!(
+                "KIR value {value:?} has no type"
+            )));
+        };
+        if matches!(
+            self.omega.types.get(type_id),
+            Some(KirType::Void | KirType::State(_))
+        ) {
+            Ok(LoweredVal::Void)
+        } else {
+            Err(CodegenError::UnsupportedOp(format!(
+                "KIR value {value:?} used before its definition"
+            )))
+        }
+    }
+
+    fn scalar_or_void(
+        &self,
+        result: KirValId,
+        value: Option<Value>,
+    ) -> Result<LoweredVal, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(result)
+            .ok_or_else(|| CodegenError::UnsupportedOp("result has no KIR type".into()))?;
+        if self.clif_type_id(ty)?.is_none() {
+            Ok(LoweredVal::Void)
+        } else {
+            value.map(LoweredVal::Scalar).ok_or_else(|| {
+                CodegenError::UnsupportedOp("missing runtime payload for result".into())
+            })
+        }
+    }
+
+    fn single_result(&self, results: &[KirValId]) -> Result<KirValId, CodegenError> {
+        if results.len() != 1 {
+            return Err(CodegenError::UnsupportedOp(
+                "operation expected exactly one result".into(),
+            ));
+        }
+        Ok(results[0])
+    }
+
+    fn bits_for_type(&self, ty: &KirType) -> u16 {
+        match ty {
+            KirType::I8 | KirType::U8 => 8,
+            KirType::I16 | KirType::U16 => 16,
+            KirType::I32 | KirType::U32 => 32,
+            KirType::I64 | KirType::U64 => 64,
+            KirType::Isize | KirType::Usize => self.pointer_bits,
+            _ => 0,
+        }
+    }
+}

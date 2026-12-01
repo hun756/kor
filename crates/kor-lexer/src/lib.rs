@@ -1,0 +1,603 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
+//! UTF-8 `.kr` lexer with lossless trivia and source-safety diagnostics.
+
+use kor_base::{FileId, TextSpan};
+use kor_diag::{DiagCode, DiagnosticBag};
+use kor_syntax::SyntaxKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token<'a> {
+    pub kind: SyntaxKind,
+    pub span: TextSpan,
+    pub text: &'a str,
+    pub newline_before: bool,
+}
+
+pub fn lex<'a>(source: &'a str, file: FileId, diagnostics: &mut DiagnosticBag) -> Vec<Token<'a>> {
+    for (offset, character) in source.char_indices() {
+        if is_bidi_control(character) {
+            diagnostics.error(
+                DiagCode::ForbiddenBidiControlChar,
+                file,
+                offset_u32(offset),
+                offset_u32(offset + character.len_utf8()),
+                "bidirectional control character is forbidden",
+            );
+        }
+    }
+
+    let mut tokens = Vec::new();
+    let mut position = 0usize;
+    let mut newline_since_significant = false;
+
+    while position < source.len() {
+        let rest = &source[position..];
+        let character = rest.chars().next().unwrap_or('\0');
+        let start = position;
+        let (length, kind) = if character.is_whitespace() {
+            (
+                consume_while(rest, char::is_whitespace),
+                SyntaxKind::Whitespace,
+            )
+        } else if rest.starts_with("//") {
+            (
+                consume_while(rest, |candidate| candidate != '\n' && candidate != '\r'),
+                classify_comment(rest),
+            )
+        } else if rest.starts_with("/*") {
+            (
+                consume_block_comment(rest, file, start, diagnostics),
+                SyntaxKind::BlockComment,
+            )
+        } else if is_ident_start(character) {
+            let length = consume_while(rest, is_ident_continue);
+            (length, classify_word(&rest[..length]))
+        } else if character.is_ascii_digit() {
+            let scan = scan_number(rest);
+            if !scan.valid {
+                diagnostics.error(
+                    DiagCode::InvalidToken,
+                    file,
+                    offset_u32(start),
+                    offset_u32(start + scan.length),
+                    "malformed numeric literal",
+                );
+            }
+            (scan.length, scan.kind)
+        } else if character == '"' {
+            let (length, valid) = consume_string(rest, file, start, diagnostics);
+            (
+                length,
+                if valid {
+                    SyntaxKind::String
+                } else {
+                    SyntaxKind::ErrorToken
+                },
+            )
+        } else if let Some(length) = operator_length(rest) {
+            (
+                length,
+                SyntaxKind::from_token_text(&rest[..length]).unwrap_or(SyntaxKind::ErrorToken),
+            )
+        } else {
+            diagnostics.error(
+                DiagCode::InvalidToken,
+                file,
+                offset_u32(start),
+                offset_u32(start + character.len_utf8()),
+                format!("unexpected character `{character}`"),
+            );
+            (character.len_utf8(), SyntaxKind::ErrorToken)
+        };
+
+        let text = &source[start..start + length];
+        let newline_before = newline_since_significant;
+        if kind.is_trivia() {
+            if text.contains(['\n', '\r']) {
+                newline_since_significant = true;
+            }
+        } else {
+            newline_since_significant = false;
+        }
+        tokens.push(Token {
+            kind,
+            span: TextSpan::new(offset_u32(start), offset_u32(start + length)),
+            text,
+            newline_before,
+        });
+        position += length;
+    }
+
+    tokens.push(Token {
+        kind: SyntaxKind::Eof,
+        span: TextSpan::new(offset_u32(position), offset_u32(position)),
+        text: "",
+        newline_before: newline_since_significant,
+    });
+    tokens
+}
+
+fn offset_u32(offset: usize) -> u32 {
+    u32::try_from(offset).unwrap_or(u32::MAX)
+}
+
+fn classify_word(text: &str) -> SyntaxKind {
+    SyntaxKind::from_token_text(text).unwrap_or(SyntaxKind::Ident)
+}
+
+fn classify_comment(text: &str) -> SyntaxKind {
+    if text.starts_with("///") && text.get(3..4).is_none_or(|character| character != "/") {
+        SyntaxKind::DocComment
+    } else {
+        SyntaxKind::LineComment
+    }
+}
+
+fn is_ident_start(character: char) -> bool {
+    character == '_' || unicode_ident::is_xid_start(character)
+}
+
+fn is_ident_continue(character: char) -> bool {
+    character == '_' || unicode_ident::is_xid_continue(character)
+}
+
+fn consume_while(text: &str, mut predicate: impl FnMut(char) -> bool) -> usize {
+    let mut length = 0;
+    for character in text.chars() {
+        if !predicate(character) {
+            break;
+        }
+        length += character.len_utf8();
+    }
+    length
+}
+
+fn consume_block_comment(
+    text: &str,
+    file: FileId,
+    start: usize,
+    diagnostics: &mut DiagnosticBag,
+) -> usize {
+    let mut length = 2;
+    let mut depth = 1usize;
+    while length < text.len() {
+        let rest = &text[length..];
+        if rest.starts_with("/*") {
+            depth += 1;
+            length += 2;
+        } else if rest.starts_with("*/") {
+            depth -= 1;
+            length += 2;
+            if depth == 0 {
+                return length;
+            }
+        } else if let Some(character) = rest.chars().next() {
+            length += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    diagnostics.error(
+        DiagCode::UnclosedDelimiter,
+        file,
+        offset_u32(start),
+        offset_u32(start + length),
+        "unclosed block comment",
+    );
+    length
+}
+
+fn consume_string(
+    text: &str,
+    file: FileId,
+    start: usize,
+    diagnostics: &mut DiagnosticBag,
+) -> (usize, bool) {
+    let mut position = 1usize;
+    let mut valid = true;
+    while position < text.len() {
+        let Some(character) = char_at(text, position) else {
+            break;
+        };
+        match character {
+            '"' => return (position + 1, valid),
+            '\\' => {
+                let escape_position = position + character.len_utf8();
+                let Some(escape) = char_at(text, escape_position) else {
+                    position = text.len();
+                    break;
+                };
+                match escape {
+                    '"' | '\\' | 'n' | 'r' | 't' => {
+                        position = escape_position + escape.len_utf8();
+                    }
+                    'u' => {
+                        let brace_position = escape_position + escape.len_utf8();
+                        if char_at(text, brace_position) != Some('{') {
+                            valid = false;
+                            diagnostics.error(
+                                DiagCode::InvalidToken,
+                                file,
+                                offset_u32(start + position),
+                                offset_u32(start + brace_position),
+                                "invalid Unicode escape",
+                            );
+                            position = brace_position;
+                        } else {
+                            let mut scan = brace_position + 1;
+                            let mut closed = false;
+                            let mut digits = false;
+                            while scan < text.len() {
+                                let Some(digit) = char_at(text, scan) else {
+                                    break;
+                                };
+                                if digit == '}' {
+                                    scan += 1;
+                                    closed = true;
+                                    break;
+                                }
+                                if !(digit.is_ascii_hexdigit() || digit == '_') {
+                                    valid = false;
+                                    diagnostics.error(
+                                        DiagCode::InvalidToken,
+                                        file,
+                                        offset_u32(start + position),
+                                        offset_u32(start + scan + digit.len_utf8()),
+                                        "invalid Unicode escape",
+                                    );
+                                    scan += digit.len_utf8();
+                                    break;
+                                }
+                                digits = true;
+                                scan += digit.len_utf8();
+                            }
+                            if !closed || !digits {
+                                valid = false;
+                                diagnostics.error(
+                                    DiagCode::InvalidToken,
+                                    file,
+                                    offset_u32(start + position),
+                                    offset_u32(start + scan),
+                                    "invalid Unicode escape",
+                                );
+                            }
+                            position = scan;
+                        }
+                    }
+                    _ => {
+                        valid = false;
+                        diagnostics.error(
+                            DiagCode::InvalidToken,
+                            file,
+                            offset_u32(start + position),
+                            offset_u32(start + escape_position + escape.len_utf8()),
+                            "invalid string escape",
+                        );
+                        position = escape_position + escape.len_utf8();
+                    }
+                }
+            }
+            _ => position += character.len_utf8(),
+        }
+    }
+    diagnostics.error(
+        DiagCode::UnclosedDelimiter,
+        file,
+        offset_u32(start),
+        offset_u32(start + position),
+        "unclosed string literal",
+    );
+    (position, false)
+}
+
+fn char_at(text: &str, offset: usize) -> Option<char> {
+    text.get(offset..).and_then(|rest| rest.chars().next())
+}
+
+struct NumberScan {
+    length: usize,
+    kind: SyntaxKind,
+    valid: bool,
+}
+
+fn scan_number(text: &str) -> NumberScan {
+    if text.starts_with("0x") || text.starts_with("0b") || text.starts_with("0o") {
+        let mut length = 2;
+        while length < text.len() {
+            let Some(character) = text[length..].chars().next() else {
+                break;
+            };
+            if character == '_' || is_radix_digit(character, &text[..2]) {
+                length += 1;
+            } else {
+                break;
+            }
+        }
+        if length == 2 {
+            return NumberScan {
+                length,
+                kind: SyntaxKind::ErrorToken,
+                valid: false,
+            };
+        }
+        let suffix_start = length;
+        length += consume_while(&text[suffix_start..], |character| {
+            character.is_ascii_alphanumeric() || character == '_'
+        });
+        let suffix = &text[suffix_start..length];
+        let valid = suffix.is_empty() || INT_SUFFIXES.contains(&suffix);
+        return NumberScan {
+            length,
+            kind: if valid {
+                SyntaxKind::IntNumber
+            } else {
+                SyntaxKind::ErrorToken
+            },
+            valid,
+        };
+    }
+
+    let mut length = consume_while(text, |character| {
+        character.is_ascii_digit() || character == '_'
+    });
+    let mut has_float = false;
+    let mut has_decimal = false;
+
+    if length < text.len()
+        && text.as_bytes()[length] == b'.'
+        && text
+            .as_bytes()
+            .get(length + 1)
+            .is_some_and(u8::is_ascii_digit)
+    {
+        length += 1;
+        length += consume_while(&text[length..], |character| {
+            character.is_ascii_digit() || character == '_'
+        });
+        has_float = true;
+        has_decimal = true;
+    }
+
+    if text
+        .get(length..length + 1)
+        .is_some_and(|character| character == "e" || character == "E")
+    {
+        let mut exponent_length = length + 1;
+        if text
+            .get(exponent_length..exponent_length + 1)
+            .is_some_and(|character| character == "+" || character == "-")
+        {
+            exponent_length += 1;
+        }
+        let digits = consume_while(&text[exponent_length..], |character| {
+            character.is_ascii_digit() || character == '_'
+        });
+        if digits == 0 {
+            length = exponent_length;
+            return NumberScan {
+                length: scan_malformed_number_tail(text, length),
+                kind: SyntaxKind::ErrorToken,
+                valid: false,
+            };
+        }
+        length = exponent_length + digits;
+        has_float = true;
+    }
+
+    let suffix_start = length;
+    length += consume_while(&text[suffix_start..], |character| {
+        character.is_ascii_alphanumeric() || character == '_'
+    });
+    let suffix = &text[suffix_start..length];
+    has_float |= matches!(suffix, "f16" | "bf16" | "f32" | "f64");
+    has_decimal |= suffix == "d";
+    let valid = if has_float || has_decimal {
+        suffix.is_empty() || matches!(suffix, "f16" | "bf16" | "f32" | "f64" | "d")
+    } else {
+        suffix.is_empty() || INT_SUFFIXES.contains(&suffix)
+    };
+    let kind = if !valid {
+        SyntaxKind::ErrorToken
+    } else if has_decimal {
+        SyntaxKind::DecNumber
+    } else if has_float {
+        SyntaxKind::FloatNumber
+    } else {
+        SyntaxKind::IntNumber
+    };
+    NumberScan {
+        length,
+        kind,
+        valid,
+    }
+}
+
+fn scan_malformed_number_tail(text: &str, mut length: usize) -> usize {
+    length += consume_while(&text[length..], |character| {
+        character.is_ascii_alphanumeric() || character == '_' || character == '.'
+    });
+    length
+}
+
+fn is_radix_digit(character: char, prefix: &str) -> bool {
+    match prefix {
+        "0x" => character.is_ascii_hexdigit(),
+        "0b" => matches!(character, '0' | '1'),
+        "0o" => ('0'..='7').contains(&character),
+        _ => false,
+    }
+}
+
+const INT_SUFFIXES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+];
+
+fn operator_length(text: &str) -> Option<usize> {
+    for length in [3, 2, 1] {
+        if let Some(candidate) = text.get(..length)
+            && SyntaxKind::from_token_text(candidate).is_some()
+        {
+            return Some(length);
+        }
+    }
+    None
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visible_kinds(source: &str) -> Vec<SyntaxKind> {
+        let mut diagnostics = DiagnosticBag::default();
+        lex(source, FileId(0), &mut diagnostics)
+            .into_iter()
+            .filter(|token| token.kind != SyntaxKind::Whitespace)
+            .map(|token| token.kind)
+            .collect()
+    }
+
+    fn significant_kinds(source: &str) -> Vec<SyntaxKind> {
+        let mut diagnostics = DiagnosticBag::default();
+        lex(source, FileId(0), &mut diagnostics)
+            .into_iter()
+            .filter(|token| !token.kind.is_trivia())
+            .map(|token| token.kind)
+            .collect()
+    }
+
+    #[test]
+    fn distinguishes_doc_line_and_nested_block_comments() {
+        assert_eq!(
+            visible_kinds("/// doc\n//// line\n/* outer /* inner */ outer */"),
+            vec![
+                SyntaxKind::DocComment,
+                SyntaxKind::LineComment,
+                SyntaxKind::BlockComment,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_attributes_and_longest_match_operators() {
+        assert_eq!(
+            significant_kinds("@profile(.native | .gpu) => x +% y .* z?.q"),
+            vec![
+                SyntaxKind::At,
+                SyntaxKind::Ident,
+                SyntaxKind::LParen,
+                SyntaxKind::Dot,
+                SyntaxKind::Ident,
+                SyntaxKind::Pipe,
+                SyntaxKind::Dot,
+                SyntaxKind::Ident,
+                SyntaxKind::RParen,
+                SyntaxKind::FatArrow,
+                SyntaxKind::Ident,
+                SyntaxKind::PlusPercent,
+                SyntaxKind::Ident,
+                SyntaxKind::DotStar,
+                SyntaxKind::Ident,
+                SyntaxKind::QuestionDot,
+                SyntaxKind::Ident,
+                SyntaxKind::Eof,
+            ]
+        );
+        assert_eq!(
+            significant_kinds("..= .* ?. ?? => :: .."),
+            vec![
+                SyntaxKind::DotDotEq,
+                SyntaxKind::DotStar,
+                SyntaxKind::QuestionDot,
+                SyntaxKind::QuestionQuestion,
+                SyntaxKind::FatArrow,
+                SyntaxKind::ColonColon,
+                SyntaxKind::DotDot,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_numeric_forms_without_consuming_field_or_range_dots() {
+        assert_eq!(
+            significant_kinds("0xFF 0b1010 0o755 99.95d 10.ms 1e3 2f32 3i64"),
+            vec![
+                SyntaxKind::IntNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::DecNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::Dot,
+                SyntaxKind::Ident,
+                SyntaxKind::FloatNumber,
+                SyntaxKind::FloatNumber,
+                SyntaxKind::IntNumber,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_character_emits_error_token_and_e0002() {
+        let mut diagnostics = DiagnosticBag::default();
+        let tokens = lex("`", FileId(0), &mut diagnostics);
+        assert_eq!(tokens[0].kind, SyntaxKind::ErrorToken);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn unclosed_string_and_comment_emit_e0102() {
+        for source in ["\"unclosed", "/* outer /* inner */"] {
+            let mut diagnostics = DiagnosticBag::default();
+            let _ = lex(source, FileId(0), &mut diagnostics);
+            assert!(
+                diagnostics
+                    .items()
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == DiagCode::UnclosedDelimiter)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bidi_controls_even_in_comments() {
+        let mut diagnostics = DiagnosticBag::default();
+        let _ = lex("// safe\u{202e}comment\n", FileId(0), &mut diagnostics);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::ForbiddenBidiControlChar)
+        );
+    }
+
+    #[test]
+    fn tracks_newlines_for_asi() {
+        let mut diagnostics = DiagnosticBag::default();
+        let tokens = lex("1\n+ 2", FileId(0), &mut diagnostics);
+        let plus = tokens
+            .iter()
+            .find(|token| token.kind == SyntaxKind::Plus)
+            .unwrap();
+        assert!(plus.newline_before);
+    }
+}

@@ -1,0 +1,306 @@
+//! KBC2 opcode encoding and decoding.
+
+use crate::ir::KirOp;
+
+use super::KbcError;
+use super::codec::{
+    Reader, read_id_list, read_idx, read_optional_idx, write_i128, write_id_list,
+    write_optional_idx, write_u8, write_u16, write_u32, write_u64,
+};
+
+pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
+    let tag: u8 = match op {
+        KirOp::ConstInt { .. } => 0,
+        KirOp::ConstBool(_) => 1,
+        KirOp::ConstFloat { .. } => 2,
+        KirOp::AddExact(..) => 3,
+        KirOp::SubExact(..) => 4,
+        KirOp::MulExact(..) => 5,
+        KirOp::AddWrap(..) => 6,
+        KirOp::SubWrap(..) => 7,
+        KirOp::MulWrap(..) => 8,
+        KirOp::AddSat(..) => 9,
+        KirOp::SubSat(..) => 10,
+        KirOp::MulSat(..) => 11,
+        KirOp::CmpEq(..) => 12,
+        KirOp::CmpNe(..) => 13,
+        KirOp::CmpSlt(..) => 14,
+        KirOp::CmpSle(..) => 15,
+        KirOp::CmpSgt(..) => 16,
+        KirOp::CmpSge(..) => 17,
+        KirOp::Gamma { .. } => 18,
+        KirOp::Theta { .. } => 19,
+        KirOp::Call { .. } => 20,
+        KirOp::StackSlot { .. } => 21,
+        KirOp::MemLoad { .. } => 22,
+        KirOp::MemStore { .. } => 23,
+        KirOp::Consume(_) => 24,
+        KirOp::OpaqueBarrier(_) => 25,
+        KirOp::Trap { .. } => 26,
+        KirOp::FieldPtr { .. } => 27,
+        KirOp::DivExact(..) => 28,
+        KirOp::RemExact(..) => 29,
+        KirOp::ResultOk { .. } => 30,
+        KirOp::ResultErr { .. } => 31,
+        KirOp::ResultIsOk(_) => 32,
+        KirOp::ResultUnwrapOk(_) => 33,
+        KirOp::ResultUnwrapErr(_) => 34,
+        KirOp::OptionSome { .. } => 35,
+        KirOp::OptionNone { .. } => 36,
+        KirOp::OptionIsSome(_) => 37,
+        KirOp::OptionUnwrap(_) => 38,
+        KirOp::AddChecked(..) => 39,
+        KirOp::SubChecked(..) => 40,
+        KirOp::MulChecked(..) => 41,
+        KirOp::DivChecked(..) => 42,
+        KirOp::ElemPtr { .. } => 43,
+        KirOp::BoundsCheck { .. } => 44,
+        KirOp::SliceMake { .. } => 45,
+        KirOp::SlicePtr(_) => 46,
+        KirOp::SliceLen(_) => 47,
+    };
+    write_u8(output, tag);
+    match op {
+        KirOp::ConstInt { ty, value } => {
+            write_u32(output, ty.raw_u32());
+            write_i128(output, *value);
+        }
+        KirOp::ConstBool(value) => write_u8(output, u8::from(*value)),
+        KirOp::ConstFloat { ty, bits } => {
+            write_u32(output, ty.raw_u32());
+            write_u64(output, *bits);
+        }
+        KirOp::AddExact(a, b)
+        | KirOp::SubExact(a, b)
+        | KirOp::MulExact(a, b)
+        | KirOp::DivExact(a, b)
+        | KirOp::RemExact(a, b)
+        | KirOp::AddWrap(a, b)
+        | KirOp::SubWrap(a, b)
+        | KirOp::MulWrap(a, b)
+        | KirOp::AddSat(a, b)
+        | KirOp::SubSat(a, b)
+        | KirOp::MulSat(a, b)
+        | KirOp::CmpEq(a, b)
+        | KirOp::CmpNe(a, b)
+        | KirOp::CmpSlt(a, b)
+        | KirOp::CmpSle(a, b)
+        | KirOp::CmpSgt(a, b)
+        | KirOp::CmpSge(a, b) => {
+            write_u32(output, a.raw_u32());
+            write_u32(output, b.raw_u32());
+        }
+        KirOp::Gamma {
+            cond,
+            inputs,
+            branches,
+        } => {
+            write_u32(output, cond.raw_u32());
+            write_id_list(output, inputs);
+            write_u32(output, branches.len() as u32);
+            for branch in branches {
+                write_u32(output, branch.raw_u32());
+            }
+        }
+        KirOp::Theta {
+            init_args,
+            body,
+            continue_cond_idx,
+        } => {
+            write_id_list(output, init_args);
+            write_u32(output, body.raw_u32());
+            write_u32(output, *continue_cond_idx as u32);
+        }
+        KirOp::Call { callee, args } => {
+            write_u32(output, callee.raw_u32());
+            write_id_list(output, args);
+        }
+        KirOp::StackSlot { elem_ty } => write_u32(output, elem_ty.raw_u32()),
+        KirOp::FieldPtr {
+            base_ptr,
+            field_index,
+            byte_offset,
+        } => {
+            write_u32(output, base_ptr.raw_u32());
+            write_u32(output, *field_index);
+            write_u32(output, *byte_offset);
+        }
+        KirOp::MemLoad { mem, ptr } => {
+            write_u32(output, mem.raw_u32());
+            write_u32(output, ptr.raw_u32());
+        }
+        KirOp::MemStore { mem, ptr, value } => {
+            write_u32(output, mem.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::Consume(value) | KirOp::OpaqueBarrier(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::ResultOk { ok_val, result_ty } => {
+            write_optional_idx(output, *ok_val);
+            write_u32(output, result_ty.raw_u32());
+        }
+        KirOp::ResultErr { err_val, result_ty } => {
+            write_u32(output, err_val.raw_u32());
+            write_u32(output, result_ty.raw_u32());
+        }
+        KirOp::ResultIsOk(value) | KirOp::ResultUnwrapOk(value) | KirOp::ResultUnwrapErr(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::OptionSome { val, opt_ty } => {
+            write_u32(output, val.raw_u32());
+            write_u32(output, opt_ty.raw_u32());
+        }
+        KirOp::OptionNone { opt_ty } => write_u32(output, opt_ty.raw_u32()),
+        KirOp::OptionIsSome(value) | KirOp::OptionUnwrap(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::AddChecked(a, b)
+        | KirOp::SubChecked(a, b)
+        | KirOp::MulChecked(a, b)
+        | KirOp::DivChecked(a, b) => {
+            write_u32(output, a.raw_u32());
+            write_u32(output, b.raw_u32());
+        }
+        KirOp::ElemPtr {
+            base_ptr,
+            index,
+            elem_stride,
+        } => {
+            write_u32(output, base_ptr.raw_u32());
+            write_u32(output, index.raw_u32());
+            write_u32(output, *elem_stride);
+        }
+        KirOp::BoundsCheck { index, len } => {
+            write_u32(output, index.raw_u32());
+            write_u32(output, len.raw_u32());
+        }
+        KirOp::SliceMake { ptr, len, slice_ty } => {
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, len.raw_u32());
+            write_u32(output, slice_ty.raw_u32());
+        }
+        KirOp::SlicePtr(value) | KirOp::SliceLen(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::Trap { code } => write_u16(output, *code),
+    }
+}
+
+pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
+    Ok(match reader.u8()? {
+        0 => KirOp::ConstInt {
+            ty: read_idx(reader)?,
+            value: reader.i128()?,
+        },
+        1 => KirOp::ConstBool(reader.u8()? != 0),
+        2 => KirOp::ConstFloat {
+            ty: read_idx(reader)?,
+            bits: reader.u64()?,
+        },
+        3 => KirOp::AddExact(read_idx(reader)?, read_idx(reader)?),
+        4 => KirOp::SubExact(read_idx(reader)?, read_idx(reader)?),
+        5 => KirOp::MulExact(read_idx(reader)?, read_idx(reader)?),
+        6 => KirOp::AddWrap(read_idx(reader)?, read_idx(reader)?),
+        7 => KirOp::SubWrap(read_idx(reader)?, read_idx(reader)?),
+        8 => KirOp::MulWrap(read_idx(reader)?, read_idx(reader)?),
+        9 => KirOp::AddSat(read_idx(reader)?, read_idx(reader)?),
+        10 => KirOp::SubSat(read_idx(reader)?, read_idx(reader)?),
+        11 => KirOp::MulSat(read_idx(reader)?, read_idx(reader)?),
+        12 => KirOp::CmpEq(read_idx(reader)?, read_idx(reader)?),
+        13 => KirOp::CmpNe(read_idx(reader)?, read_idx(reader)?),
+        14 => KirOp::CmpSlt(read_idx(reader)?, read_idx(reader)?),
+        15 => KirOp::CmpSle(read_idx(reader)?, read_idx(reader)?),
+        16 => KirOp::CmpSgt(read_idx(reader)?, read_idx(reader)?),
+        17 => KirOp::CmpSge(read_idx(reader)?, read_idx(reader)?),
+        18 => {
+            let cond = read_idx(reader)?;
+            let inputs = read_id_list(reader)?;
+            let count = reader.u32()? as usize;
+            let mut branches = Vec::with_capacity(count);
+            for _ in 0..count {
+                branches.push(read_idx(reader)?);
+            }
+            KirOp::Gamma {
+                cond,
+                inputs,
+                branches,
+            }
+        }
+        19 => KirOp::Theta {
+            init_args: read_id_list(reader)?,
+            body: read_idx(reader)?,
+            continue_cond_idx: reader.u32()? as usize,
+        },
+        20 => KirOp::Call {
+            callee: read_idx(reader)?,
+            args: read_id_list(reader)?,
+        },
+        21 => KirOp::StackSlot {
+            elem_ty: read_idx(reader)?,
+        },
+        22 => KirOp::MemLoad {
+            mem: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+        },
+        23 => KirOp::MemStore {
+            mem: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            value: read_idx(reader)?,
+        },
+        24 => KirOp::Consume(read_idx(reader)?),
+        25 => KirOp::OpaqueBarrier(read_idx(reader)?),
+        26 => KirOp::Trap {
+            code: reader.u16()?,
+        },
+        27 => KirOp::FieldPtr {
+            base_ptr: read_idx(reader)?,
+            field_index: reader.u32()?,
+            byte_offset: reader.u32()?,
+        },
+        28 => KirOp::DivExact(read_idx(reader)?, read_idx(reader)?),
+        29 => KirOp::RemExact(read_idx(reader)?, read_idx(reader)?),
+        30 => KirOp::ResultOk {
+            ok_val: read_optional_idx(reader)?,
+            result_ty: read_idx(reader)?,
+        },
+        31 => KirOp::ResultErr {
+            err_val: read_idx(reader)?,
+            result_ty: read_idx(reader)?,
+        },
+        32 => KirOp::ResultIsOk(read_idx(reader)?),
+        33 => KirOp::ResultUnwrapOk(read_idx(reader)?),
+        34 => KirOp::ResultUnwrapErr(read_idx(reader)?),
+        35 => KirOp::OptionSome {
+            val: read_idx(reader)?,
+            opt_ty: read_idx(reader)?,
+        },
+        36 => KirOp::OptionNone {
+            opt_ty: read_idx(reader)?,
+        },
+        37 => KirOp::OptionIsSome(read_idx(reader)?),
+        38 => KirOp::OptionUnwrap(read_idx(reader)?),
+        39 => KirOp::AddChecked(read_idx(reader)?, read_idx(reader)?),
+        40 => KirOp::SubChecked(read_idx(reader)?, read_idx(reader)?),
+        41 => KirOp::MulChecked(read_idx(reader)?, read_idx(reader)?),
+        42 => KirOp::DivChecked(read_idx(reader)?, read_idx(reader)?),
+        43 => KirOp::ElemPtr {
+            base_ptr: read_idx(reader)?,
+            index: read_idx(reader)?,
+            elem_stride: reader.u32()?,
+        },
+        44 => KirOp::BoundsCheck {
+            index: read_idx(reader)?,
+            len: read_idx(reader)?,
+        },
+        45 => KirOp::SliceMake {
+            ptr: read_idx(reader)?,
+            len: read_idx(reader)?,
+            slice_ty: read_idx(reader)?,
+        },
+        46 => KirOp::SlicePtr(read_idx(reader)?),
+        47 => KirOp::SliceLen(read_idx(reader)?),
+        _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
+    })
+}
