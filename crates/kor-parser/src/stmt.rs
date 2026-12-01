@@ -40,6 +40,8 @@ impl Parser<'_> {
 
     pub(super) fn parse_block(&mut self) {
         self.builder.start_node(SyntaxKind::Block.into());
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = false;
         self.expect(SyntaxKind::LBrace);
         while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
             let before = self.position;
@@ -49,6 +51,7 @@ impl Parser<'_> {
             }
         }
         self.expect(SyntaxKind::RBrace);
+        self.stop_at_newline = saved;
         self.builder.finish_node();
     }
 

@@ -28,6 +28,7 @@ pub fn parse(source: &str, file: FileId, diagnostics: &mut DiagnosticBag) -> Kor
         builder: GreenNodeBuilder::new(),
         diagnostics,
         file,
+        stop_at_newline: false,
     };
     parser.source_file();
     let green = parser.builder.finish();
@@ -40,6 +41,7 @@ struct Parser<'a> {
     builder: GreenNodeBuilder<'static>,
     diagnostics: &'a mut DiagnosticBag,
     file: FileId,
+    stop_at_newline: bool,
 }
 
 impl Parser<'_> {

@@ -14,6 +14,9 @@ impl Parser<'_> {
             self.consume_trivia();
             let kind = self.peek();
             let newline_before = self.current().newline_before;
+            if newline_before && self.stop_at_newline {
+                break;
+            }
             if kind == SyntaxKind::LParen && !newline_before {
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::CallExpr.into());
@@ -105,6 +108,14 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::IdentRef.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::This => {
+                self.builder.start_node(SyntaxKind::ThisExpr.into());
+                self.bump();
+                self.builder.finish_node();
+            }
+            SyntaxKind::Switch => {
+                self.parse_switch();
+            }
             SyntaxKind::Dot => {
                 self.builder.start_node(SyntaxKind::DotVariant.into());
                 self.bump();
@@ -113,7 +124,10 @@ impl Parser<'_> {
             }
             SyntaxKind::LParen => {
                 self.bump();
+                let saved = self.stop_at_newline;
+                self.stop_at_newline = false;
                 self.expression(0, true);
+                self.stop_at_newline = saved;
                 self.expect(SyntaxKind::RParen);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::ParenExpr.into());
@@ -181,6 +195,83 @@ impl Parser<'_> {
         self.builder.finish_node();
     }
 
+    fn parse_switch(&mut self) {
+        self.builder.start_node(SyntaxKind::SwitchExpr.into());
+        self.expect(SyntaxKind::Switch);
+        self.expression(0, false);
+        self.consume_trivia();
+        self.expect(SyntaxKind::LBrace);
+        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_switch_arm();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+        self.builder.finish_node();
+    }
+
+    fn parse_switch_arm(&mut self) {
+        self.builder.start_node(SyntaxKind::SwitchArm.into());
+        self.parse_switch_pattern();
+        self.expect(SyntaxKind::FatArrow);
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = true;
+        self.expression(0, true);
+        self.stop_at_newline = saved;
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Comma {
+            self.bump();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_switch_pattern(&mut self) {
+        self.consume_trivia();
+        let checkpoint = self.builder.checkpoint();
+        match self.peek() {
+            SyntaxKind::Dot => {
+                self.bump();
+                self.expect(SyntaxKind::Ident);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::DotVariant.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Minus | SyntaxKind::Plus => {
+                self.bump();
+                let literal = self.builder.checkpoint();
+                self.expect(SyntaxKind::IntNumber);
+                self.builder
+                    .start_node_at(literal, SyntaxKind::Literal.into());
+                self.builder.finish_node();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::IntNumber
+            | SyntaxKind::FloatNumber
+            | SyntaxKind::DecNumber
+            | SyntaxKind::String
+            | SyntaxKind::True
+            | SyntaxKind::False
+            | SyntaxKind::Null
+            | SyntaxKind::Undefined => {
+                self.bump();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::Literal.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Ident => {
+                self.parse_qual_ident();
+            }
+            _ => {
+                self.error_here(DiagCode::MissingExpression, "expected switch pattern");
+                self.builder.token(SyntaxKind::Missing.into(), "");
+            }
+        }
+    }
+
     fn struct_lit_ahead(&self) -> bool {
         let mut position = self.position;
         while self
@@ -245,16 +336,22 @@ impl Parser<'_> {
         self.builder.start_node(SyntaxKind::FieldInit.into());
         self.expect(SyntaxKind::Ident);
         self.expect(SyntaxKind::Colon);
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = false;
         self.expression(0, true);
+        self.stop_at_newline = saved;
         self.builder.finish_node();
     }
 
     fn parse_arg_list(&mut self) {
         self.builder.start_node(SyntaxKind::ArgList.into());
         self.expect(SyntaxKind::LParen);
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = false;
         if self.peek() != SyntaxKind::RParen {
             self.parse_comma_separated(SyntaxKind::RParen, true);
         }
+        self.stop_at_newline = saved;
         self.expect(SyntaxKind::RParen);
         self.builder.finish_node();
     }
@@ -344,5 +441,7 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::Throw
             | SyntaxKind::If
             | SyntaxKind::While
+            | SyntaxKind::This
+            | SyntaxKind::Switch
     )
 }

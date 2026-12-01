@@ -36,6 +36,66 @@ fn binary_tree_respects_precedence_and_associativity() {
 }
 
 #[test]
+fn parses_methods_field_projection_and_this() {
+    let source = "struct Vec2 {\n  x: i32\n  export inout(x, y) func add(dx: i32) {\n    this.x += dx\n  }\n  export static func make(x: i32): Vec2 => Vec2 { x: x }\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decl = source_file.items().next().unwrap().struct_decl().unwrap();
+    assert_eq!(decl.func_decls().count(), 2);
+    let add = decl.func_decls().next().unwrap();
+    assert_eq!(add.field_projs().count(), 1);
+    assert!(add.param_list().is_some());
+    let make = decl.func_decls().nth(1).unwrap();
+    assert_eq!(make.field_projs().count(), 0);
+    assert!(make.static_s().next().is_some());
+}
+
+#[test]
+fn parses_move_method_call_and_switch_losslessly() {
+    let source = "@profile(.native)\nmodule flow.switch_demo\n\nexport func classify(n: i32): i32 ! EvalErr {\n    const s = Session { token: 17 }\n    const fin = (move s).finish()\n    return switch n {\n        0 => 100\n        -1 => throw EvalErr.Unsupported\n        _ => n * 10\n    }\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let block = function.body().unwrap();
+    let return_value = block
+        .stmts()
+        .find_map(|statement| statement.return_stmt())
+        .and_then(|statement| statement.value())
+        .unwrap();
+    let switch = return_value.switch_expr().unwrap();
+    assert!(switch.scrutinee().is_some());
+    let arms = switch.switch_arms().collect::<Vec<_>>();
+    assert_eq!(arms.len(), 3);
+    assert!(
+        arms[0]
+            .pattern()
+            .and_then(|pattern| pattern.literal())
+            .is_some()
+    );
+    assert!(
+        arms[1]
+            .pattern()
+            .and_then(|pattern| pattern.prefix_expr())
+            .is_some()
+    );
+    assert!(
+        arms[2]
+            .pattern()
+            .and_then(|pattern| pattern.qual_ident())
+            .is_some()
+    );
+}
+
+#[test]
 fn asi_never_emits_missing_tokens() {
     let source = "let x = 1\nlet y = 2\n";
     let mut diagnostics = DiagnosticBag::default();

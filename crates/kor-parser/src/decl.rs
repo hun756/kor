@@ -161,14 +161,79 @@ impl Parser<'_> {
 
     fn parse_field_block(&mut self) {
         self.expect(SyntaxKind::LBrace);
-        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
             let before = self.position;
-            self.parse_field_decl();
+            if self.body_item_is_func() {
+                self.function_decl();
+            } else {
+                self.parse_field_decl();
+            }
             if self.position == before {
                 self.bump();
             }
         }
         self.expect(SyntaxKind::RBrace);
+    }
+
+    fn body_item_is_func(&self) -> bool {
+        let mut position = self.position;
+        loop {
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            let Some(token) = self.tokens.get(position) else {
+                return false;
+            };
+            match token.kind {
+                SyntaxKind::At => return true,
+                SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
+                    position += 1;
+                }
+                SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static => {
+                    position += 1;
+                    if token.kind == SyntaxKind::Inout {
+                        let mut lookahead = position;
+                        while self
+                            .tokens
+                            .get(lookahead)
+                            .is_some_and(|token| token.kind.is_trivia())
+                        {
+                            lookahead += 1;
+                        }
+                        if self.tokens.get(lookahead).map(|token| token.kind)
+                            == Some(SyntaxKind::LParen)
+                        {
+                            let mut depth = 0usize;
+                            while let Some(token) = self.tokens.get(lookahead) {
+                                match token.kind {
+                                    SyntaxKind::LParen => depth += 1,
+                                    SyntaxKind::RParen => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            lookahead += 1;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                lookahead += 1;
+                            }
+                            position = lookahead;
+                        }
+                    }
+                }
+                SyntaxKind::Func => return true,
+                _ => return false,
+            }
+        }
     }
 
     fn parse_field_decl(&mut self) {
@@ -290,11 +355,19 @@ impl Parser<'_> {
             self.bump();
             self.builder.finish_node();
         }
+        self.consume_trivia();
         while matches!(
             self.peek(),
             SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
         ) {
-            self.bump();
+            if self.peek() == SyntaxKind::Inout
+                && self.peek_significant(1) == Some(SyntaxKind::LParen)
+            {
+                self.parse_field_proj();
+            } else {
+                self.bump();
+            }
+            self.consume_trivia();
         }
         self.expect(SyntaxKind::Func);
         self.expect(SyntaxKind::Ident);
@@ -319,6 +392,27 @@ impl Parser<'_> {
         } else {
             self.expect(SyntaxKind::LBrace);
         }
+    }
+
+    fn parse_field_proj(&mut self) {
+        self.builder.start_node(SyntaxKind::FieldProj.into());
+        self.expect(SyntaxKind::Inout);
+        self.expect(SyntaxKind::LParen);
+        while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+            let before = self.position;
+            self.expect(SyntaxKind::Ident);
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
     }
 
     fn parse_param_list(&mut self) {
