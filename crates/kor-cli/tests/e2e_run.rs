@@ -263,3 +263,56 @@ fn emits_and_verifies_kbc_with_optionals() {
     assert!(verify.status.success(), "{verify:?}");
     assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
 }
+
+#[test]
+fn runs_arrays_slices_and_for_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("arrays_slices_and_for.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 167"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_array_repeat_and_while_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("array_repeat_and_lift.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 84"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_arrays() {
+    let path = temp_kbc("arrays");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("arrays_slices_and_for.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
