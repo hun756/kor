@@ -4,7 +4,7 @@ use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
 use super::types::{build_error, kir_field_type, kir_type, kir_value_type_of};
-use super::{LocalSlot, LowerError, Lowerer, OptionSlot};
+use super::{LocalSlot, LowerError, Lowerer, OptionSlot, SliceSlot};
 
 pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot, LowerError> {
     if let Ty::Option(inner) = ty {
@@ -36,6 +36,48 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
                 val_kir,
                 inner_ty: (**inner).clone(),
             }),
+            slice: None,
+        });
+    }
+    if let Ty::Slice { elem, mutable } = ty {
+        let elem_kir = kir_value_type_of(
+            &mut lowerer.builder,
+            elem,
+            &lowerer.typed.types,
+            lowerer.interner,
+        );
+        let ptr_value_kir = lowerer.builder.ty(KirType::Ptr {
+            pointee: elem_kir,
+            mutable: *mutable,
+        });
+        let ptr_slot_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: ptr_value_kir,
+            mutable: true,
+        });
+        let len_kir = lowerer.builder.ty(KirType::Usize);
+        let len_slot_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: len_kir,
+            mutable: true,
+        });
+        let ptr_slot = alloc_kir_slot(lowerer, ptr_value_kir, ptr_slot_ty)?;
+        let len_slot = alloc_kir_slot(lowerer, len_kir, len_slot_ty)?;
+        let slice_kir = lowerer.builder.ty(KirType::Slice {
+            elem: elem_kir,
+            mutable: *mutable,
+        });
+        return Ok(LocalSlot {
+            ptr: ptr_slot,
+            ty: ty.clone(),
+            ptr_ty: ptr_slot_ty,
+            aggregate: false,
+            option: None,
+            slice: Some(SliceSlot {
+                ptr_slot,
+                len_slot,
+                ptr_value_kir,
+                slice_kir,
+                len_ty: len_kir,
+            }),
         });
     }
     let elem_ty = kir_type(lowerer, ty)?;
@@ -57,6 +99,7 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
         ptr_ty,
         aggregate: false,
         option: None,
+        slice: None,
     })
 }
 
@@ -68,6 +111,19 @@ pub(super) fn store_slot(
     if let Some(option) = &slot.option {
         return store_option(lowerer, option, value);
     }
+    if let Some(slice) = &slot.slice {
+        let ptr = lowerer
+            .builder
+            .emit_op(KirOp::SlicePtr(value), vec![slice.ptr_value_kir])
+            .map_err(build_error)?[0];
+        store(lowerer, slice.ptr_slot, ptr)?;
+        let len = lowerer
+            .builder
+            .emit_op(KirOp::SliceLen(value), vec![slice.len_ty])
+            .map_err(build_error)?[0];
+        store(lowerer, slice.len_slot, len)?;
+        return Ok(());
+    }
     store(lowerer, slot.ptr, value)
 }
 
@@ -78,7 +134,44 @@ pub(super) fn load_slot(
     if let Some(option) = &slot.option {
         return load_option(lowerer, option, &slot.ty);
     }
+    if let Some(slice) = &slot.slice {
+        let ptr = load_kir_ptr(lowerer, slice.ptr_slot, slice.ptr_value_kir)?;
+        let len = load_kir_ptr(lowerer, slice.len_slot, slice.len_ty)?;
+        return Ok(lowerer
+            .builder
+            .emit_op(
+                KirOp::SliceMake {
+                    ptr,
+                    len,
+                    slice_ty: slice.slice_kir,
+                },
+                vec![slice.slice_kir],
+            )
+            .map_err(build_error)?[0]);
+    }
     load(lowerer, slot.ptr, slot.ty.clone())
+}
+
+pub(super) fn load_kir_ptr(
+    lowerer: &mut Lowerer<'_>,
+    ptr: KirValId,
+    ty: KirTypeId,
+) -> Result<KirValId, LowerError> {
+    let results = lowerer
+        .builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: state_value(lowerer)?,
+                ptr,
+            },
+            vec![ty, lowerer.state_ty],
+        )
+        .map_err(build_error)?;
+    lowerer.state = results.get(1).copied();
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("memory load produced no value"))
 }
 
 fn store_option(

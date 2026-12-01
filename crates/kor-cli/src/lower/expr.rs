@@ -8,7 +8,7 @@ use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 use kor_sema::Ty;
 
 use super::control::{
-    begin_branch, capture_slots, emit_gamma_typed, lower_if, lower_loop, lower_while,
+    begin_branch, capture_slots, emit_gamma_typed, lower_for, lower_if, lower_loop, lower_while,
     restore_branch,
 };
 use super::memory::{
@@ -37,7 +37,8 @@ pub(super) fn lower_expr(
             | HirExprKind::MethodCall { .. }
             | HirExprKind::Move(_)
             | HirExprKind::Inout(_)
-            | HirExprKind::Block(_) => {}
+            | HirExprKind::Block(_)
+            | HirExprKind::If { .. } => {}
             HirExprKind::Binary {
                 op:
                     BinaryOp::AddChecked
@@ -147,6 +148,31 @@ pub(super) fn lower_expr(
             lower_loop(lowerer, &body)?;
             void(lowerer)
         }
+        HirExprKind::For {
+            binding,
+            iterable,
+            body,
+            ..
+        } => {
+            lower_for(lowerer, binding, iterable, &body)?;
+            void(lowerer)
+        }
+        HirExprKind::Range { .. } => Err(LowerError::new(
+            "range expression is only valid in a `for` header",
+        )),
+        HirExprKind::ArrayLit(elems) => lower_array_lit(lowerer, &elems, expr),
+        HirExprKind::ArrayRepeat { value, count } => {
+            lower_array_repeat(lowerer, value, count, expr)
+        }
+        HirExprKind::Index { base, index } => {
+            let base_ty = lowerer.typed.expr_ty(base);
+            let elem_ty = match base_ty {
+                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => *elem,
+                _ => return Err(LowerError::new("indexed value is not an array or slice")),
+            };
+            let (ptr, _) = lower_index_ptr(lowerer, base, index)?;
+            load(lowerer, ptr, elem_ty)
+        }
         HirExprKind::Null => {
             let opt_ty = kir_type(lowerer, &ty)?;
             let results = lowerer
@@ -164,6 +190,27 @@ pub(super) fn lower_expr(
             lower_struct_lit(lowerer, type_name, &fields)
         }
         HirExprKind::FieldAccess { base, field } => {
+            let base_ty = lowerer.typed.expr_ty(base);
+            if resolve(lowerer, field) == "len" {
+                match &base_ty {
+                    Ty::Array { len, .. } => {
+                        let usize_ty = lowerer.builder.ty(KirType::Usize);
+                        return lowerer
+                            .builder
+                            .emit_const_int(usize_ty, i128::from(*len))
+                            .map_err(build_error);
+                    }
+                    Ty::Slice { .. } => {
+                        let slice = lower_expr(lowerer, base)?;
+                        let usize_ty = lowerer.builder.ty(KirType::Usize);
+                        return Ok(lowerer
+                            .builder
+                            .emit_op(KirOp::SliceLen(slice), vec![usize_ty])
+                            .map_err(build_error)?[0]);
+                    }
+                    _ => {}
+                }
+            }
             if let Some(base_node) = lowerer.hir.exprs.get(base)
                 && let HirExprKind::LocalRef(name) = base_node.kind
                 && let Some(enum_id) = lowerer.typed.enum_ids.get(&name).copied()
@@ -224,6 +271,206 @@ pub(super) fn lower_expr(
     }
 }
 
+fn elem_stride_of(ty: &Ty) -> u32 {
+    match ty {
+        Ty::Bool | Ty::I8 | Ty::U8 => 1,
+        Ty::I16 | Ty::U16 => 2,
+        Ty::I32 | Ty::U32 | Ty::F32 => 4,
+        Ty::Option(inner) => elem_stride_of(inner).saturating_add(1),
+        _ => 8,
+    }
+}
+
+fn lower_array_lit(
+    lowerer: &mut Lowerer<'_>,
+    elems: &[HirExprId],
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let array_ty = lowerer.typed.expr_ty(expr);
+    let (elem_ty, _len) = match array_ty {
+        Ty::Array { elem, len } => (*elem, len),
+        _ => return Err(LowerError::new("array literal has no array type")),
+    };
+    let array_kir = kir_type(lowerer, &lowerer.typed.expr_ty(expr))?;
+    let slot_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: array_kir,
+        mutable: true,
+    });
+    let base = alloc_kir_slot(lowerer, array_kir, slot_ty)?;
+    let mut lowered = Vec::with_capacity(elems.len());
+    for element in elems {
+        lowered.push(lower_expr(lowerer, *element)?);
+    }
+    write_array_elements(lowerer, base, &elem_ty, lowered.into_iter())?;
+    Ok(base)
+}
+
+fn lower_array_repeat(
+    lowerer: &mut Lowerer<'_>,
+    value: HirExprId,
+    count: u64,
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let array_ty = lowerer.typed.expr_ty(expr);
+    let elem_ty = match array_ty {
+        Ty::Array { elem, .. } => *elem,
+        _ => return Err(LowerError::new("array repeat has no array type")),
+    };
+    let array_kir = kir_type(lowerer, &lowerer.typed.expr_ty(expr))?;
+    let slot_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: array_kir,
+        mutable: true,
+    });
+    let base = alloc_kir_slot(lowerer, array_kir, slot_ty)?;
+    let repeated = lower_expr(lowerer, value)?;
+    let values = std::iter::repeat_n(repeated, count as usize).collect::<Vec<_>>();
+    write_array_elements(lowerer, base, &elem_ty, values.into_iter())?;
+    Ok(base)
+}
+
+fn write_array_elements(
+    lowerer: &mut Lowerer<'_>,
+    base: KirValId,
+    elem_ty: &Ty,
+    values: impl Iterator<Item = KirValId>,
+) -> Result<(), LowerError> {
+    let elem_kir = super::types::kir_value_type_of(
+        &mut lowerer.builder,
+        elem_ty,
+        &lowerer.typed.types,
+        lowerer.interner,
+    );
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_kir,
+        mutable: true,
+    });
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let stride = elem_stride_of(elem_ty);
+    for (index, value) in values.enumerate() {
+        let index_value = lowerer
+            .builder
+            .emit_const_int(usize_ty, index as i128)
+            .map_err(build_error)?;
+        let ptr = lowerer
+            .builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: base,
+                    index: index_value,
+                    elem_stride: stride,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        store(lowerer, ptr, value)?;
+    }
+    Ok(())
+}
+
+fn lower_index_ptr(
+    lowerer: &mut Lowerer<'_>,
+    base: HirExprId,
+    index: HirExprId,
+) -> Result<(KirValId, Ty), LowerError> {
+    let base_ty = lowerer.typed.expr_ty(base);
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let pointer_mutable = match &base_ty {
+        Ty::Array { .. } => true,
+        Ty::Slice { mutable, .. } => *mutable,
+        _ => true,
+    };
+    let (base_ptr, len_value, elem_ty) = match base_ty {
+        Ty::Array { elem, len } => {
+            let value = lower_expr(lowerer, base)?;
+            let len_value = lowerer
+                .builder
+                .emit_const_int(usize_ty, i128::from(len))
+                .map_err(build_error)?;
+            (value, len_value, *elem)
+        }
+        Ty::Slice { elem, mutable } => {
+            let value = lower_expr(lowerer, base)?;
+            let elem_kir = super::types::kir_value_type_of(
+                &mut lowerer.builder,
+                &elem,
+                &lowerer.typed.types,
+                lowerer.interner,
+            );
+            let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: elem_kir,
+                mutable,
+            });
+            let base_ptr = lowerer
+                .builder
+                .emit_op(KirOp::SlicePtr(value), vec![ptr_ty])
+                .map_err(build_error)?[0];
+            let len_value = lowerer
+                .builder
+                .emit_op(KirOp::SliceLen(value), vec![usize_ty])
+                .map_err(build_error)?[0];
+            (base_ptr, len_value, *elem)
+        }
+        _ => return Err(LowerError::new("indexed value is not an array or slice")),
+    };
+    let index_value = lower_expr(lowerer, index)?;
+    lowerer
+        .builder
+        .emit_op(
+            KirOp::BoundsCheck {
+                index: index_value,
+                len: len_value,
+            },
+            vec![],
+        )
+        .map_err(build_error)?;
+    let elem_kir = super::types::kir_value_type_of(
+        &mut lowerer.builder,
+        &elem_ty,
+        &lowerer.typed.types,
+        lowerer.interner,
+    );
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_kir,
+        mutable: pointer_mutable,
+    });
+    let ptr = lowerer
+        .builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr,
+                index: index_value,
+                elem_stride: elem_stride_of(&elem_ty),
+            },
+            vec![ptr_ty],
+        )
+        .map_err(build_error)?[0];
+    Ok((ptr, elem_ty))
+}
+
+fn lower_binary_as(
+    lowerer: &mut Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    ty: &Ty,
+) -> Result<KirValId, LowerError> {
+    let lhs_value = lower_expr(lowerer, lhs)?;
+    let rhs_value = lower_expr(lowerer, rhs)?;
+    let op = match op {
+        BinaryOp::Add => KirOp::AddExact(lhs_value, rhs_value),
+        BinaryOp::Sub => KirOp::SubExact(lhs_value, rhs_value),
+        BinaryOp::Mul => KirOp::MulExact(lhs_value, rhs_value),
+        BinaryOp::Div => KirOp::DivExact(lhs_value, rhs_value),
+        BinaryOp::Rem => KirOp::RemExact(lhs_value, rhs_value),
+        _ => {
+            return Err(LowerError::new(
+                "implicit lift does not support this operator",
+            ));
+        }
+    };
+    emit_binary_value(lowerer, op, ty)
+}
+
 fn lower_lifted_scalar(
     lowerer: &mut Lowerer<'_>,
     node: &kor_hir::HirExpr,
@@ -270,6 +517,7 @@ fn lower_lifted_scalar(
             load_slot(lowerer, &slot)?
         }
         HirExprKind::FieldAccess { base, field } => lower_field_access(lowerer, *base, *field)?,
+        HirExprKind::Binary { op, lhs, rhs } => lower_binary_as(lowerer, *op, *lhs, *rhs, inner)?,
         _ => {
             return Err(LowerError::new(
                 "implicit option lift is not lowered for this expression",
@@ -652,6 +900,7 @@ fn lower_place_ptr(
             Ok((slot.ptr, slot.ty))
         }
         HirExprKind::FieldAccess { base, field } => lower_field_ptr(lowerer, base, field),
+        HirExprKind::Index { base, index } => lower_index_ptr(lowerer, base, index),
         HirExprKind::Inout(inner) | HirExprKind::Move(inner) => lower_place_ptr(lowerer, inner),
         _ => Err(LowerError::new("expression is not an addressable place")),
     }
@@ -869,6 +1118,76 @@ fn push_call_args(
     values: &mut Vec<KirValId>,
 ) -> Result<(), LowerError> {
     for (index, arg) in args.iter().enumerate() {
+        if let Some(slice_ty) = plan.params.get(index).cloned()
+            && let Ty::Slice { elem, .. } = &slice_ty
+        {
+            let inner = match lowerer.hir.exprs.get(*arg).map(|expr| &expr.kind) {
+                Some(HirExprKind::Inout(inner)) | Some(HirExprKind::Move(inner)) => *inner,
+                _ => *arg,
+            };
+            let actual_ty = lowerer.typed.expr_ty(inner);
+            let elem_kir = super::types::kir_value_type_of(
+                &mut lowerer.builder,
+                elem,
+                &lowerer.typed.types,
+                lowerer.interner,
+            );
+            let usize_ty = lowerer.builder.ty(KirType::Usize);
+            let slice_kir = super::types::kir_value_type_of(
+                &mut lowerer.builder,
+                &slice_ty,
+                &lowerer.typed.types,
+                lowerer.interner,
+            );
+            let (ptr, len) = match &actual_ty {
+                Ty::Array { len, .. } => {
+                    let ptr = lower_expr(lowerer, inner)?;
+                    let len = lowerer
+                        .builder
+                        .emit_const_int(usize_ty, i128::from(*len))
+                        .map_err(build_error)?;
+                    (ptr, len)
+                }
+                Ty::Slice {
+                    mutable: actual_mutable,
+                    ..
+                } => {
+                    let value = lower_expr(lowerer, inner)?;
+                    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                        pointee: elem_kir,
+                        mutable: *actual_mutable,
+                    });
+                    let ptr = lowerer
+                        .builder
+                        .emit_op(KirOp::SlicePtr(value), vec![ptr_ty])
+                        .map_err(build_error)?[0];
+                    let len = lowerer
+                        .builder
+                        .emit_op(KirOp::SliceLen(value), vec![usize_ty])
+                        .map_err(build_error)?[0];
+                    (ptr, len)
+                }
+                _ => {
+                    return Err(LowerError::new(
+                        "slice parameter requires an array or slice argument",
+                    ));
+                }
+            };
+            values.push(
+                lowerer
+                    .builder
+                    .emit_op(
+                        KirOp::SliceMake {
+                            ptr,
+                            len,
+                            slice_ty: slice_kir,
+                        },
+                        vec![slice_kir],
+                    )
+                    .map_err(build_error)?[0],
+            );
+            continue;
+        }
         let mode = plan
             .param_modes
             .get(index)

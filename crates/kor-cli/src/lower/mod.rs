@@ -18,7 +18,7 @@ use std::fmt;
 
 use kor_base::{Interner, SymId};
 use kor_hir::{DeferKind, HirBlock, HirExprId, HirFunc, HirStmtKind, ParamMode};
-use kor_kir::{KirBuilder, KirRegionId, KirTypeId, KirValId, Omega, verify_module};
+use kor_kir::{KirBuilder, KirRegionId, KirType, KirTypeId, KirValId, Omega, verify_module};
 use kor_sema::{Ty, TypedModule};
 
 use memory::{alloc_slot, state_value, store_slot, void};
@@ -87,6 +87,16 @@ struct LocalSlot {
     ptr_ty: KirTypeId,
     aggregate: bool,
     option: Option<OptionSlot>,
+    slice: Option<SliceSlot>,
+}
+
+#[derive(Debug, Clone)]
+struct SliceSlot {
+    ptr_slot: KirValId,
+    len_slot: KirValId,
+    ptr_value_kir: KirTypeId,
+    slice_kir: KirTypeId,
+    len_ty: KirTypeId,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +111,12 @@ struct OptionSlot {
 struct LoopContext {
     break_slot: LocalSlot,
     continue_slot: LocalSlot,
+}
+
+#[derive(Debug, Clone)]
+struct EarlyReturn {
+    value_slot: LocalSlot,
+    flag: LocalSlot,
 }
 
 type BranchSave = (BTreeMap<SymId, LocalSlot>, Option<KirValId>);
@@ -129,6 +145,7 @@ pub fn lower_to_kir(
         defers: Vec::new(),
         loop_stack: Vec::new(),
         fallible: None,
+        early_return: None,
         function_result_ty: void_ty,
         function_ret: Ty::Void,
         function_sret: None,
@@ -169,6 +186,7 @@ struct Lowerer<'a> {
     defers: Vec<DeferHook>,
     loop_stack: Vec<LoopContext>,
     fallible: Option<FallibleInfo>,
+    early_return: Option<EarlyReturn>,
     function_result_ty: KirTypeId,
     function_ret: Ty,
     function_sret: Option<KirValId>,
@@ -218,6 +236,7 @@ impl Lowerer<'_> {
         self.env.clear();
         self.defers.clear();
         self.fallible = plan.fallible;
+        self.early_return = None;
         self.function_ret = plan.ret.clone();
         self.function_sret = sret_index.map(|index| root_values[index]);
         self.this_mutable = !matches!(plan.receiver, Some(kor_hir::ReceiverMode::In));
@@ -242,6 +261,7 @@ impl Lowerer<'_> {
                     ptr_ty: this_ty,
                     aggregate: true,
                     option: None,
+                    slice: None,
                 },
             );
         }
@@ -258,7 +278,11 @@ impl Lowerer<'_> {
                 .copied()
                 .unwrap_or(ParamMode::In);
             let aggregate = matches!(ty, Ty::Aggregate(_));
-            let slot = if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
+            let slot = if matches!(ty, Ty::Slice { .. }) {
+                let slot = alloc_slot(self, &ty)?;
+                store_slot(self, &slot, root_values[param_base + index])?;
+                slot
+            } else if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
                 let ptr_ty = types::kir_param_type_of(
                     &mut self.builder,
                     &types::erase_enum(&ty, &self.typed.enums),
@@ -272,6 +296,7 @@ impl Lowerer<'_> {
                     ptr_ty,
                     aggregate,
                     option: None,
+                    slice: None,
                 }
             } else {
                 let slot = alloc_slot(self, &ty)?;
@@ -282,6 +307,7 @@ impl Lowerer<'_> {
         }
 
         let result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
+        let result_value = control::select_early_return(self, result_value)?;
         let state = state_value(self)?;
         self.builder
             .finish_region(root, vec![result_value, state])
@@ -307,13 +333,24 @@ impl Lowerer<'_> {
                     let init_ty = self.typed.expr_ty(init);
                     let binding_ty = ty.as_ref().map(types::ty_from_summary).unwrap_or(init_ty);
                     let value = expr::lower_expr(self, init)?;
-                    let slot = if matches!(binding_ty, Ty::Aggregate(_)) {
+                    let slot = if matches!(binding_ty, Ty::Aggregate(_) | Ty::Array { .. }) {
+                        let ptr_ty = match &binding_ty {
+                            Ty::Array { .. } => {
+                                let array_ty = types::kir_type(self, &binding_ty)?;
+                                self.builder.ty(KirType::Ptr {
+                                    pointee: array_ty,
+                                    mutable: true,
+                                })
+                            }
+                            _ => types::kir_type(self, &binding_ty)?,
+                        };
                         LocalSlot {
                             ptr: value,
-                            ptr_ty: types::kir_type(self, &binding_ty)?,
+                            ptr_ty,
                             ty: binding_ty,
                             aggregate: true,
                             option: None,
+                            slice: None,
                         }
                     } else {
                         let slot = alloc_slot(self, &binding_ty)?;
@@ -324,6 +361,12 @@ impl Lowerer<'_> {
                     last = void(self)?;
                 }
                 HirStmtKind::Return { value } => {
+                    if control::early_return_active(self)
+                        && let Some(value) = value
+                    {
+                        control::lower_early_return(self, value)?;
+                        return Ok((void(self)?, state_value(self)?));
+                    }
                     let value = match value {
                         Some(value) => expr::lower_expr(self, value)?,
                         None => void(self)?,

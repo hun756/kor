@@ -57,6 +57,14 @@ pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, 
             mutable: *mutable,
         }));
     }
+    if matches!(ty, Ty::Array { .. } | Ty::Slice { .. }) {
+        return Ok(kir_value_type_of(
+            &mut lowerer.builder,
+            ty,
+            &lowerer.typed.types,
+            lowerer.interner,
+        ));
+    }
     Ok(kir_scalar_type_of(&mut lowerer.builder, ty))
 }
 
@@ -94,17 +102,26 @@ pub(super) fn resolve(lowerer: &Lowerer<'_>, symbol: kor_base::SymId) -> String 
 }
 
 pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
-    if summary.array {
-        return Ty::Error;
-    }
-    let mut ty = if summary.pointer {
-        Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name)),
-            mutable: true,
+    let base = ty_from_name(&summary.name);
+    let mut ty = if let Some(len) = summary.array_len {
+        Ty::Array {
+            elem: Box::new(base),
+            len,
+        }
+    } else if let Some(mutable) = summary.slice {
+        Ty::Slice {
+            elem: Box::new(base),
+            mutable,
         }
     } else {
-        ty_from_name(&summary.name)
+        base
     };
+    if summary.pointer {
+        ty = Ty::Ptr {
+            inner: Box::new(ty),
+            mutable: true,
+        };
+    }
     if summary.optional {
         ty = Ty::Option(Box::new(ty));
     }
@@ -148,6 +165,7 @@ pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId
         Ty::F32 => KirType::F32,
         Ty::F64 => KirType::F64,
         Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
+        Ty::Array { .. } | Ty::Slice { .. } => KirType::I32,
         Ty::Option(inner) => KirType::Option(kir_scalar_type_of(builder, inner)),
         Ty::Never => KirType::Void,
     };
@@ -178,7 +196,37 @@ pub(super) fn kir_value_type_of(
             mutable: *mutable,
         });
     }
+    if let Ty::Array { elem, len } = ty {
+        let elem_ty = kir_value_type_of(builder, elem, types, interner);
+        let (stride, align) = elem_size_align(elem);
+        return builder.ty(KirType::Array {
+            elem: elem_ty,
+            len: *len,
+            stride,
+            align,
+        });
+    }
+    if let Ty::Slice { elem, mutable } = ty {
+        let elem_ty = kir_value_type_of(builder, elem, types, interner);
+        return builder.ty(KirType::Slice {
+            elem: elem_ty,
+            mutable: *mutable,
+        });
+    }
     kir_scalar_type_of(builder, ty)
+}
+
+fn elem_size_align(ty: &Ty) -> (u32, u32) {
+    match ty {
+        Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
+        Ty::I16 | Ty::U16 => (2, 2),
+        Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
+        Ty::Option(inner) => {
+            let (size, align) = elem_size_align(inner);
+            (size.saturating_add(1), align)
+        }
+        _ => (8, 8),
+    }
 }
 
 pub(super) fn kir_param_type_of(
@@ -190,7 +238,7 @@ pub(super) fn kir_param_type_of(
 ) -> KirTypeId {
     let value = kir_value_type_of(builder, ty, types, interner);
     if matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out)
-        && !matches!(ty, Ty::Aggregate(_) | Ty::Ptr { .. })
+        && !matches!(ty, Ty::Aggregate(_) | Ty::Ptr { .. } | Ty::Slice { .. })
     {
         builder.ty(KirType::Ptr {
             pointee: value,

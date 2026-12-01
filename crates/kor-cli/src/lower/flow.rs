@@ -58,33 +58,41 @@ pub(super) fn lower_scope(
                 }
             }
         }
-        HirStmtKind::Return { value } => match value {
-            Some(value) => match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
-                Some(HirExprKind::Switch { scrutinee, arms })
-                    if lowerer.fallible.is_some()
-                        && arms
-                            .iter()
-                            .any(|arm| lowerer.typed.expr_ty(arm.body) == Ty::Never) =>
-                {
-                    super::expr::lower_switch_return(lowerer, scrutinee, &arms)
-                }
-                Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
-                Some(HirExprKind::Catch {
-                    expr: inner,
-                    fallback,
-                }) => lower_catch_return(lowerer, inner, fallback),
-                Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
-                _ => {
-                    let value = prelower_return_operand(lowerer, value)?;
-                    run_exit_hooks(lowerer, false)?;
-                    finish_return_value(lowerer, value)
-                }
-            },
-            None => {
-                run_exit_hooks(lowerer, false)?;
-                finish_ok(lowerer, None)
+        HirStmtKind::Return { value } => {
+            if let Some(value) = value
+                && super::control::early_return_active(lowerer)
+            {
+                super::control::lower_early_return(lowerer, value)?;
+                return lower_scope(lowerer, stmts, start + 1, base);
             }
-        },
+            match value {
+                Some(value) => match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
+                    Some(HirExprKind::Switch { scrutinee, arms })
+                        if lowerer.fallible.is_some()
+                            && arms
+                                .iter()
+                                .any(|arm| lowerer.typed.expr_ty(arm.body) == Ty::Never) =>
+                    {
+                        super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+                    }
+                    Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
+                    Some(HirExprKind::Catch {
+                        expr: inner,
+                        fallback,
+                    }) => lower_catch_return(lowerer, inner, fallback),
+                    Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+                    _ => {
+                        let value = prelower_return_operand(lowerer, value)?;
+                        run_exit_hooks(lowerer, false)?;
+                        finish_return_value(lowerer, value)
+                    }
+                },
+                None => {
+                    run_exit_hooks(lowerer, false)?;
+                    finish_ok(lowerer, None)
+                }
+            }
+        }
         HirStmtKind::Guard {
             cond, else_block, ..
         } => lower_guard(lowerer, cond, &else_block, stmts, start + 1, base),
@@ -171,13 +179,24 @@ fn bind_value(
     ty: Ty,
     value: KirValId,
 ) -> Result<(), LowerError> {
-    let slot = if matches!(ty, Ty::Aggregate(_)) {
+    let slot = if matches!(ty, Ty::Aggregate(_) | Ty::Array { .. }) {
+        let ptr_ty = match &ty {
+            Ty::Array { .. } => {
+                let array_ty = super::types::kir_type(lowerer, &ty)?;
+                lowerer.builder.ty(kor_kir::KirType::Ptr {
+                    pointee: array_ty,
+                    mutable: true,
+                })
+            }
+            _ => super::types::kir_type(lowerer, &ty)?,
+        };
         super::LocalSlot {
             ptr: value,
-            ptr_ty: super::types::kir_type(lowerer, &ty)?,
+            ptr_ty,
             ty,
             aggregate: true,
             option: None,
+            slice: None,
         }
     } else {
         let slot = alloc_slot(lowerer, &ty)?;
