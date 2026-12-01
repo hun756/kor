@@ -1,4 +1,4 @@
-//! Workspace discovery and `kor.ws` policy checks.
+﻿//! Workspace discovery and `kor.ws` policy checks.
 //!
 //! Discovery only: every module keeps its own source, path, and [`FileId`].
 //! Checking happens per module in `kor-db`, and Q5 lowering joins the checked
@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kor_base::FileId;
-use kor_db::WorkspacePolicy;
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_parser::parse;
 use kor_syntax::{AstNode, ast};
 
 mod paths;
+mod policy;
 
 #[derive(Debug, Clone)]
 pub struct ModuleImport {
@@ -115,7 +115,7 @@ pub fn discover(entry: &str) -> Result<DiscoveredWorkspace, String> {
         diagnostics.error(diagnostic.code, file, 0, 1, diagnostic.message);
     }
     if let Some(policy) = &policy {
-        check_policy(&modules, policy, &mut diagnostics);
+        policy::check_policy(&modules, policy, &mut diagnostics);
     }
     let multi_module = modules.len() > 1 || modules.iter().any(|module| !module.imports.is_empty());
     diagnostics.sort_deterministic();
@@ -219,81 +219,4 @@ fn import_specs(source_file: &ast::SourceFile) -> Vec<ModuleImport> {
             })
         })
         .collect()
-}
-
-fn check_policy(
-    modules: &[DiscoveredModule],
-    policy: &WorkspacePolicy,
-    diagnostics: &mut DiagnosticBag,
-) {
-    let by_name = modules
-        .iter()
-        .map(|module| (module.name.clone(), module))
-        .collect::<BTreeMap<_, _>>();
-    for module in modules {
-        for import in &module.imports {
-            if !policy.edge_allowed(&module.name, &import.path) {
-                diagnostics.error(
-                    DiagCode::ArchitecturalLayerViolation,
-                    module.file,
-                    0,
-                    1,
-                    format!(
-                        "layer of `{}` may not import `{}`",
-                        module.name, import.path
-                    ),
-                );
-            }
-        }
-        let mut effects = BTreeSet::new();
-        collect_effects(module, &by_name, &mut effects, &mut BTreeSet::new());
-        for effect in effects {
-            if policy.banned_effect(&module.name, &effect) {
-                diagnostics.error(
-                    DiagCode::SupplyChainCapabilityBreach,
-                    module.file,
-                    0,
-                    1,
-                    format!("`{}` exceeds ceiling `-{effect}`", module.name),
-                );
-            }
-        }
-    }
-}
-
-fn collect_effects(
-    module: &DiscoveredModule,
-    by_name: &BTreeMap<String, &DiscoveredModule>,
-    effects: &mut BTreeSet<String>,
-    visited: &mut BTreeSet<String>,
-) {
-    if !visited.insert(module.name.clone()) {
-        return;
-    }
-    effects.extend(declared_effects(&module.source));
-    for import in &module.imports {
-        if let Some(target) = by_name.get(&import.path) {
-            collect_effects(target, by_name, effects, visited);
-        }
-    }
-}
-
-fn declared_effects(source: &str) -> BTreeSet<String> {
-    let mut effects = BTreeSet::new();
-    for line in source.lines() {
-        let Some(bang) = line.find('!') else {
-            continue;
-        };
-        let rest = &line[bang + 1..];
-        let end = rest
-            .find('{')
-            .or_else(|| rest.find("=>"))
-            .unwrap_or(rest.len());
-        for token in rest[..end].split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
-            if token.chars().next().is_some_and(char::is_uppercase) {
-                effects.insert(token.to_string());
-            }
-        }
-    }
-    effects
 }
