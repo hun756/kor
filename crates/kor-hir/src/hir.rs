@@ -2,7 +2,7 @@
 
 use kor_base::{Arena, Idx, SymId, TextSpan};
 
-use crate::item::{ParamSig, ProfileSet, TypeDeclKind, TypeRefSummary, Visibility};
+use crate::item::{ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeRefSummary, Visibility};
 
 pub type HirExprId = Idx<HirExpr>;
 pub type HirStmtId = Idx<HirStmt>;
@@ -34,6 +34,16 @@ pub enum HirExprKind {
     Call {
         callee: SymId,
         args: Vec<HirExprId>,
+    },
+    MethodCall {
+        receiver: HirExprId,
+        method: SymId,
+        args: Vec<HirExprId>,
+    },
+    This,
+    Switch {
+        scrutinee: HirExprId,
+        arms: Vec<HirSwitchArm>,
     },
     Deref(HirExprId),
     Move(HirExprId),
@@ -107,6 +117,22 @@ pub enum HirElse {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct HirSwitchArm {
+    pub pattern: HirSwitchPattern,
+    pub body: HirExprId,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirSwitchPattern {
+    Wildcard,
+    DotVariant(SymId),
+    EnumVariant { enum_name: SymId, variant: SymId },
+    BoolLit(bool),
+    IntLit(i128),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirBlock {
     pub span: TextSpan,
     pub stmts: Vec<HirStmtId>,
@@ -160,6 +186,8 @@ pub struct HirFunc {
     pub is_raw: bool,
     pub visibility: Visibility,
     pub profiles: ProfileSet,
+    pub owner_type: Option<SymId>,
+    pub receiver_mode: Option<ReceiverMode>,
     pub body: HirBlock,
     pub span: TextSpan,
 }
@@ -170,6 +198,7 @@ pub struct HirTypeDecl {
     pub kind: TypeDeclKind,
     pub visibility: Visibility,
     pub fields: Vec<HirFieldDecl>,
+    pub methods: Vec<HirFuncId>,
     pub span: TextSpan,
 }
 

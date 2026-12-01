@@ -70,6 +70,15 @@ pub enum TypeDeclKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverMode {
+    Static,
+    In,
+    Inout,
+    InoutFields(Vec<SymId>),
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDeclSummary {
     pub visibility: Visibility,
     pub name: SymId,
@@ -82,6 +91,7 @@ pub struct TypeDeclSummary {
     pub kind: TypeDeclKind,
     pub visibility: Visibility,
     pub fields: Vec<FieldDeclSummary>,
+    pub methods: Vec<FuncSigItem>,
     pub span: TextSpan,
 }
 
@@ -109,6 +119,8 @@ pub struct FuncSigItem {
     pub effects: EffectRowSummary,
     pub is_raw: bool,
     pub profiles: ProfileSet,
+    pub owner_type: Option<SymId>,
+    pub receiver_mode: Option<ReceiverMode>,
     pub span: TextSpan,
 }
 
