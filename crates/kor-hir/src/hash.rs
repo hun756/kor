@@ -1,0 +1,193 @@
+//! Deterministic early-cut barrier hashes for item trees and `.kri` interfaces.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use kor_base::{ContentHash, Interner, SymId};
+
+use crate::item::{
+    EnumDeclSummary, ExportFuncSummary, FuncSigItem, ImportItemSummary, ProfileSet,
+    TypeDeclSummary, TypeRefSummary,
+};
+
+pub(crate) fn item_tree_hash(
+    interner: &Interner,
+    module_path: Option<&[SymId]>,
+    profiles: ProfileSet,
+    imports: &[ImportItemSummary],
+    types: &[TypeDeclSummary],
+    enums: &[EnumDeclSummary],
+    functions: &[FuncSigItem],
+) -> ContentHash {
+    let mut canonical = String::new();
+    write_path(&mut canonical, module_path, interner);
+    let _ = writeln!(canonical, "profiles={:x}", profiles.0);
+    for import in imports {
+        let _ = writeln!(canonical, "import={} as {:?}", import.path, import.alias);
+    }
+    for item in types {
+        write_type_sig(&mut canonical, item, interner);
+    }
+    for item in enums {
+        write_enum_sig(&mut canonical, item, interner);
+    }
+    for function in functions {
+        write_func_sig(&mut canonical, function, interner);
+    }
+    ContentHash::of_bytes(canonical.as_bytes())
+}
+
+pub(crate) fn interface_hash(
+    interner: &Interner,
+    module_path: Option<&[SymId]>,
+    profiles: ProfileSet,
+    functions: &[ExportFuncSummary],
+    types: &[TypeDeclSummary],
+    enums: &[EnumDeclSummary],
+) -> ContentHash {
+    let mut canonical = String::new();
+    write_path(&mut canonical, module_path, interner);
+    let _ = writeln!(canonical, "profiles={:x}", profiles.0);
+    let mut sorted = BTreeMap::new();
+    for function in functions {
+        sorted.insert(interner.resolve(function.name, str::to_string), function);
+    }
+    for (name, function) in sorted {
+        let _ = write!(canonical, "export {name}(");
+        for param in &function.params {
+            let _ = write!(canonical, "{},", type_summary_text(param));
+        }
+        let _ = writeln!(
+            canonical,
+            ") -> {} effects={} - {}",
+            function
+                .ret_ty
+                .as_ref()
+                .map(type_summary_text)
+                .unwrap_or_else(|| "void".into()),
+            sym_set_text(interner, &function.effects.allowed),
+            sym_set_text(interner, &function.effects.forbidden)
+        );
+    }
+    let mut sorted_types = BTreeMap::new();
+    for item in types {
+        sorted_types.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_types {
+        write_type_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-type {name}");
+    }
+    let mut sorted_enums = BTreeMap::new();
+    for item in enums {
+        sorted_enums.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_enums {
+        write_enum_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-enum {name}");
+    }
+    ContentHash::of_bytes(canonical.as_bytes())
+}
+
+fn write_path(output: &mut String, path: Option<&[SymId]>, interner: &Interner) {
+    if let Some(path) = path {
+        let _ = write!(output, "module ");
+        for (index, symbol) in path.iter().enumerate() {
+            if index != 0 {
+                output.push('.');
+            }
+            output.push_str(&interner.resolve(*symbol, str::to_string));
+        }
+        output.push('\n');
+    }
+}
+
+fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Interner) {
+    let _ = write!(
+        output,
+        "type {:?} {:?} {} {{",
+        item.kind,
+        item.visibility,
+        interner.resolve(item.name, str::to_string)
+    );
+    for field in &item.fields {
+        let _ = write!(
+            output,
+            " {:?} {}:{},",
+            field.visibility,
+            interner.resolve(field.name, str::to_string),
+            type_summary_text(&field.ty)
+        );
+    }
+    let _ = writeln!(output, " }}");
+}
+
+fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Interner) {
+    let _ = write!(
+        output,
+        "enum {:?} {}",
+        item.visibility,
+        interner.resolve(item.name, str::to_string)
+    );
+    if let Some(backing) = &item.backing_ty {
+        let _ = write!(output, ":{}", type_summary_text(backing));
+    }
+    output.push_str(" {");
+    for variant in &item.variants {
+        let _ = write!(output, " {},", interner.resolve(*variant, str::to_string));
+    }
+    let _ = writeln!(output, " }}");
+}
+
+fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Interner) {
+    let _ = write!(
+        output,
+        "{:?} {}(",
+        function.visibility,
+        interner.resolve(function.name, str::to_string)
+    );
+    for param in &function.params {
+        let _ = write!(
+            output,
+            "{:?} {}:{},",
+            param.mode,
+            interner.resolve(param.name, str::to_string),
+            type_summary_text(&param.ty)
+        );
+    }
+    let _ = writeln!(
+        output,
+        ") -> {} raw={} profiles={:x} effects={} - {}",
+        function
+            .ret_ty
+            .as_ref()
+            .map(type_summary_text)
+            .unwrap_or_else(|| "void".into()),
+        function.is_raw,
+        function.profiles.0,
+        sym_set_text(interner, &function.effects.allowed),
+        sym_set_text(interner, &function.effects.forbidden)
+    );
+}
+
+fn type_summary_text(ty: &TypeRefSummary) -> String {
+    let mut text = ty.name.clone();
+    if ty.pointer {
+        text.push('*');
+    }
+    if ty.optional {
+        text.push('?');
+    }
+    if ty.array {
+        text.push_str("[]");
+    }
+    text
+}
+
+fn sym_set_text(interner: &Interner, symbols: &BTreeSet<SymId>) -> String {
+    let mut names = symbols
+        .iter()
+        .map(|symbol| interner.resolve(*symbol, str::to_string))
+        .collect::<Vec<_>>();
+    names.sort();
+    names.join(",")
+}

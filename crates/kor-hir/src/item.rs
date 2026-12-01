@@ -1,0 +1,143 @@
+//! Item-tree summaries and `.kri` interface types shared across layers.
+
+use std::collections::BTreeSet;
+
+use kor_base::{ContentHash, SymId, TextSpan};
+
+pub const PROFILE_NATIVE: u32 = 1 << 0;
+pub const PROFILE_GPU: u32 = 1 << 1;
+pub const PROFILE_WASM: u32 = 1 << 2;
+pub const PROFILE_FREESTANDING: u32 = 1 << 3;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct ProfileSet(pub u32);
+
+impl ProfileSet {
+    pub const fn native() -> Self {
+        Self(PROFILE_NATIVE)
+    }
+
+    pub const fn contains(self, flag: u32) -> bool {
+        self.0 & flag != 0
+    }
+
+    pub fn insert(&mut self, flag: u32) {
+        self.0 |= flag;
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Visibility {
+    Export,
+    Internal,
+    Private,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParamMode {
+    In,
+    Inout,
+    Move,
+    Out,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRefSummary {
+    pub name: String,
+    pub pointer: bool,
+    pub optional: bool,
+    pub array: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamSig {
+    pub name: SymId,
+    pub mode: ParamMode,
+    pub ty: TypeRefSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EffectRowSummary {
+    pub allowed: BTreeSet<SymId>,
+    pub forbidden: BTreeSet<SymId>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    Struct,
+    Class,
+    LinearClass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDeclSummary {
+    pub visibility: Visibility,
+    pub name: SymId,
+    pub ty: TypeRefSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDeclSummary {
+    pub name: SymId,
+    pub kind: TypeDeclKind,
+    pub visibility: Visibility,
+    pub fields: Vec<FieldDeclSummary>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDeclSummary {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub backing_ty: Option<TypeRefSummary>,
+    pub variants: Vec<SymId>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportItemSummary {
+    pub path: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncSigItem {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub params: Vec<ParamSig>,
+    pub ret_ty: Option<TypeRefSummary>,
+    pub effects: EffectRowSummary,
+    pub is_raw: bool,
+    pub profiles: ProfileSet,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemTree {
+    pub module_path: Option<Vec<SymId>>,
+    pub profiles: ProfileSet,
+    pub imports: Vec<ImportItemSummary>,
+    pub types: Vec<TypeDeclSummary>,
+    pub enums: Vec<EnumDeclSummary>,
+    pub functions: Vec<FuncSigItem>,
+    pub hash: ContentHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFuncSummary {
+    pub name: SymId,
+    pub params: Vec<TypeRefSummary>,
+    pub ret_ty: Option<TypeRefSummary>,
+    pub effects: EffectRowSummary,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KriInterface {
+    pub module_path: Option<Vec<SymId>>,
+    pub profiles: ProfileSet,
+    pub exported_functions: Vec<ExportFuncSummary>,
+    pub exported_types: Vec<TypeDeclSummary>,
+    pub exported_enums: Vec<EnumDeclSummary>,
+    pub kri_hash: ContentHash,
+}
