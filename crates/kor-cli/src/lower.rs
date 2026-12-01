@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use kor_base::{Interner, SymId};
+use kor_base::{Arena, Interner, SymId};
 use kor_hir::{
-    BinaryOp, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, TypeRefSummary, UnaryOp,
+    BinaryOp, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, ParamMode, TypeRefSummary,
+    UnaryOp,
 };
 use kor_kir::{
     CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega, verify_module,
 };
+use kor_sema::layout::TypeInfo;
 use kor_sema::{Ty, TypedModule};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,7 @@ impl std::error::Error for LowerError {}
 struct FuncPlan {
     lambda: kor_kir::KirLambdaId,
     params: Vec<Ty>,
+    param_modes: Vec<ParamMode>,
     ret: Ty,
 }
 
@@ -45,6 +48,7 @@ struct LocalSlot {
     ptr: KirValId,
     ty: Ty,
     ptr_ty: KirTypeId,
+    aggregate: bool,
 }
 
 type BranchSave = (BTreeMap<SymId, LocalSlot>, Option<KirValId>);
@@ -62,16 +66,22 @@ pub fn lower_to_kir(
     let mut plans = BTreeMap::new();
 
     for function in &typed.functions {
-        let mut param_types = function
+        let param_types = function
             .signature
             .params
             .iter()
-            .map(|ty| kir_type_of(&mut builder, ty))
+            .zip(&function.signature.param_modes)
+            .map(|(ty, mode)| kir_param_type_of(&mut builder, ty, *mode, &typed.types, interner))
             .collect::<Vec<_>>();
-        let ret_ty = kir_type_of(&mut builder, &function.signature.ret);
+        let ret_ty = kir_value_type_of(
+            &mut builder,
+            &function.signature.ret,
+            &typed.types,
+            interner,
+        );
         let signature = builder.ty_fn_sig(
             {
-                let mut types = std::mem::take(&mut param_types);
+                let mut types = param_types;
                 types.push(state_ty);
                 types
             },
@@ -84,6 +94,7 @@ pub fn lower_to_kir(
             FuncPlan {
                 lambda,
                 params: function.signature.params.clone(),
+                param_modes: function.signature.param_modes.clone(),
                 ret: function.signature.ret.clone(),
             },
         );
@@ -148,8 +159,14 @@ impl Lowerer<'_> {
             .cloned()
             .ok_or_else(|| LowerError::new("function has no reserved lambda"))?;
         let mut root_values = Vec::with_capacity(plan.params.len() + 1);
-        for ty in &plan.params {
-            let ty_id = self.kir_type(ty)?;
+        for (ty, mode) in plan.params.iter().zip(&plan.param_modes) {
+            let ty_id = kir_param_type_of(
+                &mut self.builder,
+                ty,
+                *mode,
+                &self.typed.types,
+                self.interner,
+            );
             root_values.push(self.builder.alloc_value(ty_id));
         }
         let state_value = self.builder.alloc_value(self.state_ty);
@@ -168,8 +185,31 @@ impl Lowerer<'_> {
                 .get(index)
                 .cloned()
                 .ok_or_else(|| LowerError::new("parameter/type arity mismatch"))?;
-            let slot = self.alloc_slot(&ty)?;
-            self.store(slot.ptr, root_values[index])?;
+            let mode = plan
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            let aggregate = matches!(ty, Ty::Aggregate(_));
+            let slot = if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
+                let ptr_ty = kir_param_type_of(
+                    &mut self.builder,
+                    &ty,
+                    mode,
+                    &self.typed.types,
+                    self.interner,
+                );
+                LocalSlot {
+                    ptr: root_values[index],
+                    ty,
+                    ptr_ty,
+                    aggregate,
+                }
+            } else {
+                let slot = self.alloc_slot(&ty)?;
+                self.store(slot.ptr, root_values[index])?;
+                slot
+            };
             self.env.insert(param.name, slot);
         }
 
@@ -203,8 +243,18 @@ impl Lowerer<'_> {
                     let init_ty = self.typed.expr_ty(init);
                     let binding_ty = ty.as_ref().map(ty_from_summary).unwrap_or(init_ty);
                     let value = self.lower_expr(init)?;
-                    let slot = self.alloc_slot(&binding_ty)?;
-                    self.store(slot.ptr, value)?;
+                    let slot = if matches!(binding_ty, Ty::Aggregate(_)) {
+                        LocalSlot {
+                            ptr: value,
+                            ptr_ty: self.kir_type(&binding_ty)?,
+                            ty: binding_ty,
+                            aggregate: true,
+                        }
+                    } else {
+                        let slot = self.alloc_slot(&binding_ty)?;
+                        self.store(slot.ptr, value)?;
+                        slot
+                    };
                     self.env.insert(name, slot);
                     last = self.void()?;
                 }
@@ -256,7 +306,11 @@ impl Lowerer<'_> {
                 let slot = self.env.get(&name).cloned().ok_or_else(|| {
                     LowerError::new(format!("unbound local `{}`", self.resolve(name)))
                 })?;
-                self.load(slot.ptr, slot.ty)
+                if slot.aggregate {
+                    Ok(slot.ptr)
+                } else {
+                    self.load(slot.ptr, slot.ty)
+                }
             }
             HirExprKind::Unary { op, operand } => {
                 let operand = self.lower_expr(operand)?;
@@ -290,6 +344,12 @@ impl Lowerer<'_> {
             }
             HirExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, expr),
             HirExprKind::Call { callee, args } => self.lower_call(callee, &args),
+            HirExprKind::Move(inner) => self.lower_expr(inner),
+            HirExprKind::Inout(inner) => self.lower_expr(inner),
+            HirExprKind::StructLit { type_name, fields } => {
+                self.lower_struct_lit(type_name, &fields)
+            }
+            HirExprKind::FieldAccess { base, field } => self.lower_field_access(base, field),
             HirExprKind::Deref(base) => {
                 let pointer = self.lower_expr(base)?;
                 let result_ty = self.kir_type(&ty)?;
@@ -329,6 +389,163 @@ impl Lowerer<'_> {
         }
     }
 
+    fn lower_struct_lit(
+        &mut self,
+        type_name: SymId,
+        fields: &[(SymId, HirExprId)],
+    ) -> Result<KirValId, LowerError> {
+        let Some((type_id, info)) = self
+            .typed
+            .types
+            .iter()
+            .find(|(_, info)| info.name == type_name)
+            .map(|(id, info)| (id, info.clone()))
+        else {
+            return Err(LowerError::new("struct literal has no aggregate layout"));
+        };
+        let struct_ty = self.kir_struct_type(type_id)?;
+        let ptr_ty = self.builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        });
+        let results = self
+            .builder
+            .emit_op(KirOp::StackSlot { elem_ty: struct_ty }, vec![ptr_ty])
+            .map_err(build_error)?;
+        let base = results
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("struct allocation produced no pointer"))?;
+        let mut by_name = BTreeMap::new();
+        for (name, value) in fields {
+            by_name.insert(*name, *value);
+        }
+        for (index, (field_name, field_ty)) in info.fields.iter().enumerate() {
+            let Some(value_id) = by_name.get(field_name).copied() else {
+                return Err(LowerError::new("struct literal is missing a field"));
+            };
+            let value = self.lower_expr(value_id)?;
+            let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
+            let field_elem = self.kir_field_type(field_ty)?;
+            let field_ptr_ty = self.builder.ty(KirType::Ptr {
+                pointee: field_elem,
+                mutable: true,
+            });
+            let pointers = self
+                .builder
+                .emit_op(
+                    KirOp::FieldPtr {
+                        base_ptr: base,
+                        field_index: u32::try_from(index).unwrap_or(u32::MAX),
+                        byte_offset: offset,
+                    },
+                    vec![field_ptr_ty],
+                )
+                .map_err(build_error)?;
+            let pointer = pointers
+                .first()
+                .copied()
+                .ok_or_else(|| LowerError::new("field address produced no pointer"))?;
+            self.store(pointer, value)?;
+        }
+        Ok(base)
+    }
+
+    fn lower_field_access(
+        &mut self,
+        base: HirExprId,
+        field: SymId,
+    ) -> Result<KirValId, LowerError> {
+        let (pointer, field_ty) = self.lower_field_ptr(base, field)?;
+        if matches!(field_ty, Ty::Aggregate(_)) {
+            Ok(pointer)
+        } else {
+            self.load(pointer, field_ty)
+        }
+    }
+
+    fn place_expr_type(&self, expr: HirExprId) -> Option<Ty> {
+        let node = self.hir.exprs.get(expr)?;
+        match &node.kind {
+            HirExprKind::LocalRef(name) => self.env.get(name).map(|slot| slot.ty.clone()),
+            HirExprKind::FieldAccess { base, field } => {
+                let base_ty = self.place_expr_type(*base)?;
+                let info = self.type_info(&base_ty)?;
+                info.fields
+                    .iter()
+                    .find(|(name, _)| name == field)
+                    .map(|(_, ty)| ty.clone())
+            }
+            HirExprKind::Move(inner) | HirExprKind::Inout(inner) => self.place_expr_type(*inner),
+            _ => None,
+        }
+    }
+
+    fn lower_field_ptr(
+        &mut self,
+        base: HirExprId,
+        field: SymId,
+    ) -> Result<(KirValId, Ty), LowerError> {
+        let base_ty = self
+            .place_expr_type(base)
+            .unwrap_or_else(|| self.typed.expr_ty(base));
+        let Some(info) = self.type_info(&base_ty).cloned() else {
+            return Err(LowerError::new(format!(
+                "field access base is not an aggregate: {base_ty:?}"
+            )));
+        };
+        let Some((index, (_, field_ty))) = info
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name == &field)
+        else {
+            return Err(LowerError::new("unknown aggregate field"));
+        };
+        let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
+        let base_ptr = self.lower_expr(base)?;
+        let field_elem = self.kir_field_type(field_ty)?;
+        let ptr_ty = self.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: true,
+        });
+        let results = self
+            .builder
+            .emit_op(
+                KirOp::FieldPtr {
+                    base_ptr,
+                    field_index: u32::try_from(index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?;
+        let pointer = results
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("field access produced no pointer"))?;
+        Ok((pointer, field_ty.clone()))
+    }
+
+    fn lower_place_ptr(&mut self, expr: HirExprId) -> Result<(KirValId, Ty), LowerError> {
+        let Some(node) = self.hir.exprs.get(expr).cloned() else {
+            return Err(LowerError::new("place expression is missing"));
+        };
+        match node.kind {
+            HirExprKind::LocalRef(name) => {
+                let slot = self
+                    .env
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| LowerError::new("place local is unbound"))?;
+                Ok((slot.ptr, slot.ty))
+            }
+            HirExprKind::FieldAccess { base, field } => self.lower_field_ptr(base, field),
+            HirExprKind::Inout(inner) | HirExprKind::Move(inner) => self.lower_place_ptr(inner),
+            _ => Err(LowerError::new("expression is not an addressable place")),
+        }
+    }
+
     fn lower_binary(
         &mut self,
         op: BinaryOp,
@@ -344,31 +561,21 @@ impl Lowerer<'_> {
                 | BinaryOp::MulAssign
                 | BinaryOp::DivAssign
         ) {
-            let Some(lhs_node) = self.hir.exprs.get(lhs).cloned() else {
-                return Err(LowerError::new("assignment target is missing"));
-            };
-            let HirExprKind::LocalRef(name) = lhs_node.kind else {
-                return Err(LowerError::new("assignment target is not a local"));
-            };
-            let slot = self
-                .env
-                .get(&name)
-                .cloned()
-                .ok_or_else(|| LowerError::new("assignment target is unbound"))?;
+            let (ptr, place_ty) = self.lower_place_ptr(lhs)?;
             let rhs_value = self.lower_expr(rhs)?;
             let value = match op {
                 BinaryOp::Assign => rhs_value,
                 BinaryOp::AddAssign => {
-                    let old = self.load(slot.ptr, slot.ty.clone())?;
-                    self.emit_binary_value(KirOp::AddExact(old, rhs_value), &slot.ty)?
+                    let old = self.load(ptr, place_ty.clone())?;
+                    self.emit_binary_value(KirOp::AddExact(old, rhs_value), &place_ty)?
                 }
                 BinaryOp::SubAssign => {
-                    let old = self.load(slot.ptr, slot.ty.clone())?;
-                    self.emit_binary_value(KirOp::SubExact(old, rhs_value), &slot.ty)?
+                    let old = self.load(ptr, place_ty.clone())?;
+                    self.emit_binary_value(KirOp::SubExact(old, rhs_value), &place_ty)?
                 }
                 BinaryOp::MulAssign => {
-                    let old = self.load(slot.ptr, slot.ty.clone())?;
-                    self.emit_binary_value(KirOp::MulExact(old, rhs_value), &slot.ty)?
+                    let old = self.load(ptr, place_ty.clone())?;
+                    self.emit_binary_value(KirOp::MulExact(old, rhs_value), &place_ty)?
                 }
                 BinaryOp::DivAssign => {
                     return Err(LowerError::new("division assignment is not lowered"));
@@ -377,7 +584,7 @@ impl Lowerer<'_> {
                     return Err(LowerError::new("unknown assignment operator"));
                 }
             };
-            self.store(slot.ptr, value)?;
+            self.store(ptr, value)?;
             return self.void();
         }
         let lhs_value = self.lower_expr(lhs)?;
@@ -417,14 +624,34 @@ impl Lowerer<'_> {
     }
 
     fn lower_call(&mut self, callee: SymId, args: &[HirExprId]) -> Result<KirValId, LowerError> {
+        if self.resolve(callee) == "consume" {
+            if let Some(arg) = args.first() {
+                let _ = self.lower_expr(*arg)?;
+            }
+            return self.void();
+        }
         let plan = self
             .plans
             .get(&callee)
             .cloned()
             .ok_or_else(|| LowerError::new("call target has no KIR lambda"))?;
         let mut values = Vec::with_capacity(args.len() + 1);
-        for arg in args {
-            values.push(self.lower_expr(*arg)?);
+        for (index, arg) in args.iter().enumerate() {
+            let mode = plan
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            if matches!(mode, ParamMode::Inout | ParamMode::Out) {
+                let inner = match self.hir.exprs.get(*arg).map(|expr| &expr.kind) {
+                    Some(HirExprKind::Inout(inner)) | Some(HirExprKind::Move(inner)) => *inner,
+                    _ => *arg,
+                };
+                let (pointer, _) = self.lower_place_ptr(inner)?;
+                values.push(pointer);
+            } else {
+                values.push(self.lower_expr(*arg)?);
+            }
         }
         values.push(self.state_value()?);
         let ret_ty = self.kir_type(&plan.ret)?;
@@ -639,7 +866,7 @@ impl Lowerer<'_> {
         if count == 0 {
             return Ok(());
         }
-        let slot = match self.env.values().next().cloned() {
+        let slot = match self.env.values().find(|slot| !slot.aggregate).cloned() {
             Some(slot) => slot,
             None => self.alloc_slot(&Ty::I32)?,
         };
@@ -700,6 +927,7 @@ impl Lowerer<'_> {
             ptr,
             ty: ty.clone(),
             ptr_ty,
+            aggregate: false,
         })
     }
 
@@ -755,31 +983,49 @@ impl Lowerer<'_> {
     }
 
     fn kir_type(&mut self, ty: &Ty) -> Result<KirTypeId, LowerError> {
-        let ty = match ty {
-            Ty::Void => KirType::Void,
-            Ty::Bool => KirType::Bool,
-            Ty::I8 => KirType::I8,
-            Ty::I16 => KirType::I16,
-            Ty::I32 => KirType::I32,
-            Ty::I64 => KirType::I64,
-            Ty::U8 => KirType::U8,
-            Ty::U16 => KirType::U16,
-            Ty::U32 => KirType::U32,
-            Ty::U64 => KirType::U64,
-            Ty::Isize => KirType::Isize,
-            Ty::Usize => KirType::Usize,
-            Ty::F32 => KirType::F32,
-            Ty::F64 => KirType::F64,
-            Ty::Ptr { inner, mutable } => {
-                let pointee = self.kir_type(inner)?;
-                KirType::Ptr {
-                    pointee,
-                    mutable: *mutable,
-                }
-            }
-            Ty::Error => KirType::I32,
-        };
-        Ok(self.builder.ty(ty))
+        if let Ty::Aggregate(id) = ty {
+            let struct_ty = self.kir_struct_type(*id)?;
+            let ptr = KirType::Ptr {
+                pointee: struct_ty,
+                mutable: true,
+            };
+            return Ok(self.builder.ty(ptr));
+        }
+        if let Ty::Ptr { inner, mutable } = ty {
+            let pointee =
+                kir_value_type_of(&mut self.builder, inner, &self.typed.types, self.interner);
+            return Ok(self.builder.ty(KirType::Ptr {
+                pointee,
+                mutable: *mutable,
+            }));
+        }
+        Ok(kir_scalar_type_of(&mut self.builder, ty))
+    }
+
+    fn type_info(&self, ty: &Ty) -> Option<&TypeInfo> {
+        if let Ty::Aggregate(id) = ty {
+            self.typed.types.get(*id)
+        } else {
+            None
+        }
+    }
+
+    fn kir_struct_type(&mut self, id: kor_sema::layout::TypeId) -> Result<KirTypeId, LowerError> {
+        Ok(kir_struct_type_of(
+            &mut self.builder,
+            id,
+            &self.typed.types,
+            self.interner,
+        ))
+    }
+
+    fn kir_field_type(&mut self, ty: &Ty) -> Result<KirTypeId, LowerError> {
+        Ok(kir_field_type_of(
+            &mut self.builder,
+            ty,
+            &self.typed.types,
+            self.interner,
+        ))
     }
 
     fn resolve(&self, symbol: SymId) -> String {
@@ -820,7 +1066,7 @@ fn ty_from_name(name: &str) -> Ty {
     }
 }
 
-fn kir_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
+fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
     let ty = match ty {
         Ty::Void => KirType::Void,
         Ty::Bool => KirType::Bool,
@@ -836,16 +1082,95 @@ fn kir_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
         Ty::Usize => KirType::Usize,
         Ty::F32 => KirType::F32,
         Ty::F64 => KirType::F64,
-        Ty::Ptr { inner, mutable } => {
-            let pointee = kir_type_of(builder, inner);
-            KirType::Ptr {
-                pointee,
-                mutable: *mutable,
-            }
-        }
-        Ty::Error => KirType::I32,
+        Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Error => KirType::I32,
     };
     builder.ty(ty)
+}
+
+fn kir_value_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    if let Ty::Aggregate(id) = ty {
+        let struct_ty = kir_struct_type_of(builder, *id, types, interner);
+        return builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        });
+    }
+    if let Ty::Ptr { inner, mutable } = ty {
+        let pointee = kir_value_type_of(builder, inner, types, interner);
+        return builder.ty(KirType::Ptr {
+            pointee,
+            mutable: *mutable,
+        });
+    }
+    kir_scalar_type_of(builder, ty)
+}
+
+fn kir_param_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    mode: ParamMode,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    let value = kir_value_type_of(builder, ty, types, interner);
+    if matches!(mode, ParamMode::Inout | ParamMode::Out)
+        && !matches!(ty, Ty::Aggregate(_) | Ty::Ptr { .. })
+    {
+        builder.ty(KirType::Ptr {
+            pointee: value,
+            mutable: true,
+        })
+    } else {
+        value
+    }
+}
+
+fn kir_field_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    if let Ty::Aggregate(id) = ty {
+        kir_struct_type_of(builder, *id, types, interner)
+    } else if let Ty::Ptr { inner, mutable } = ty {
+        let pointee = kir_value_type_of(builder, inner, types, interner);
+        builder.ty(KirType::Ptr {
+            pointee,
+            mutable: *mutable,
+        })
+    } else {
+        kir_scalar_type_of(builder, ty)
+    }
+}
+
+fn kir_struct_type_of(
+    builder: &mut KirBuilder,
+    id: kor_sema::layout::TypeId,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    let Some(info) = types.get(id) else {
+        return builder.ty_i32();
+    };
+    let fields = info
+        .fields
+        .iter()
+        .map(|(_, ty)| kir_field_type_of(builder, ty, types, interner))
+        .collect::<Vec<_>>();
+    let name = interner.resolve(info.name, str::to_string);
+    builder.ty(KirType::Struct {
+        name,
+        fields,
+        size: info.layout.size,
+        align: info.layout.align,
+        offsets: info.layout.field_offsets.clone(),
+    })
 }
 
 fn build_error(error: kor_kir::BuildError) -> LowerError {
