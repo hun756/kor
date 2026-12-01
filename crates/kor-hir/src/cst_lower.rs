@@ -14,7 +14,8 @@ use crate::hir::{
 use crate::item::{
     EnumDeclSummary, ExportFuncSummary, FieldDeclSummary, FuncSigItem, ImportItemSummary, ItemTree,
     KriInterface, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode,
-    ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary, TypeRefSummary, Visibility,
+    ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary, TypeRefSummary,
+    UnitDeclSummary, UnitExprSummary, Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -58,6 +59,7 @@ pub fn lower_cst_to_hir(
 
     let mut types = Vec::new();
     let mut enums = Vec::new();
+    let mut units = Vec::new();
     let mut functions = Vec::new();
     for item in root.items() {
         if let Some(struct_decl) = item.struct_decl() {
@@ -74,6 +76,10 @@ pub fn lower_cst_to_hir(
         } else if let Some(enum_decl) = item.enum_decl() {
             let summary = lowerer.lower_enum_decl(&enum_decl);
             enums.push(summary);
+        } else if let Some(unit_decl) = item.unit_decl() {
+            units.push(lower_unit_decl(&unit_decl, interner));
+        } else if let Some(affine) = item.affine_unit_decl() {
+            units.push(lower_affine_unit_decl(&affine, interner));
         } else if let Some(func) = item.func_decl() {
             let (summary, hir_func) = lowerer.lower_func(&func, module_profiles, None, None);
             functions.push(summary);
@@ -88,6 +94,7 @@ pub fn lower_cst_to_hir(
         &imports,
         &types,
         &enums,
+        &units,
         &functions,
     );
     let item_tree = ItemTree {
@@ -96,6 +103,7 @@ pub fn lower_cst_to_hir(
         imports,
         types,
         enums,
+        units,
         functions,
         hash: item_hash,
     };
@@ -141,6 +149,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .cloned()
         .collect::<Vec<_>>();
     exported_enums.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_units = item_tree
+        .units
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_units.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let kri_hash = interface_hash(
         interner,
         item_tree.module_path.as_deref(),
@@ -148,6 +163,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported,
         &exported_types,
         &exported_enums,
+        &exported_units,
     );
     let mut transitive_effects = BTreeSet::new();
     for function in &exported {
@@ -159,9 +175,82 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         exported_functions: exported,
         exported_types,
         exported_enums,
+        exported_units,
         transitive_effects,
         kri_hash,
     }
+}
+
+fn lower_unit_decl(decl: &ast::UnitDecl, interner: &Interner) -> UnitDeclSummary {
+    let name = decl
+        .name()
+        .map(|token| interner.intern(token.text()))
+        .unwrap_or_else(|| interner.intern("<missing>"));
+    let backing = decl.backing().map(|ty| type_ref_summary(Some(&ty)));
+    let expr = decl.expr().map(|expr| UnitExprSummary {
+        factors: unit_factors(&expr, interner),
+    });
+    UnitDeclSummary {
+        name,
+        visibility: visibility_of(decl.visibility()),
+        affine: false,
+        backing,
+        expr,
+        delta_unit: None,
+        span: span_of(decl.syntax()),
+    }
+}
+
+fn lower_affine_unit_decl(decl: &ast::AffineUnitDecl, interner: &Interner) -> UnitDeclSummary {
+    UnitDeclSummary {
+        name: decl
+            .name()
+            .map(|token| interner.intern(token.text()))
+            .unwrap_or_else(|| interner.intern("<missing>")),
+        visibility: visibility_of(decl.visibility()),
+        affine: true,
+        backing: decl.backing().map(|ty| type_ref_summary(Some(&ty))),
+        expr: None,
+        delta_unit: decl
+            .delta_unit()
+            .map(|path| path.syntax().text().to_string().trim().to_string()),
+        span: span_of(decl.syntax()),
+    }
+}
+
+fn unit_factors(expr: &ast::UnitExpr, interner: &Interner) -> Vec<(String, i8)> {
+    let mut factors = Vec::new();
+    let mut sign = 1i8;
+    for element in expr.syntax().children_with_tokens() {
+        match element {
+            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Star => sign = 1,
+            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Slash => sign = -1,
+            NodeOrToken::Node(node) => {
+                let Some(factor) = ast::UnitFactor::cast(node) else {
+                    continue;
+                };
+                let Some(unit) = factor.unit() else {
+                    continue;
+                };
+                let exponent = factor
+                    .exp()
+                    .and_then(|token| token.text().parse::<i8>().ok())
+                    .unwrap_or(1);
+                let exponent = if factor.neg().is_some() {
+                    -exponent
+                } else {
+                    exponent
+                };
+                factors.push((
+                    unit.syntax().text().to_string().trim().to_string(),
+                    sign * exponent,
+                ));
+            }
+            _ => {}
+        }
+    }
+    let _ = interner;
+    factors
 }
 
 struct HirLowerer<'a> {
