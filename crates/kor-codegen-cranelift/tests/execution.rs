@@ -247,6 +247,138 @@ fn jit_stack_load_store_with_linear_mem_state() {
     assert_eq!(module.call_i64("roundtrip", 37).unwrap(), 42);
 }
 
+fn result_roundtrip_module() -> Omega {
+    let mut builder = KirBuilder::new("result");
+    let i32_ty = builder.ty_i32();
+    let u8_ty = builder.ty(KirType::U8);
+    let bool_ty = builder.ty_bool();
+    let result_ty = builder.ty(KirType::Result {
+        ok: i32_ty,
+        err: u8_ty,
+    });
+
+    let x = builder.alloc_value(i32_ty);
+    let root = builder.begin_region(vec![x]).unwrap();
+    let zero = builder.emit_const_int(i32_ty, 0).unwrap();
+    let cond = builder
+        .emit_op(KirOp::CmpSge(x, zero), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_param = builder.alloc_value(i32_ty);
+    let then_region = builder.begin_region(vec![then_param]).unwrap();
+    let ok_result = builder
+        .emit_op(
+            KirOp::ResultOk {
+                ok_val: Some(then_param),
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(then_region, vec![ok_result]).unwrap();
+
+    let else_param = builder.alloc_value(i32_ty);
+    let else_region = builder.begin_region(vec![else_param]).unwrap();
+    let err_seven = builder.emit_const_int(u8_ty, 7).unwrap();
+    let err_result = builder
+        .emit_op(
+            KirOp::ResultErr {
+                err_val: err_seven,
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    builder
+        .finish_region(else_region, vec![err_result])
+        .unwrap();
+
+    let make_gamma = builder
+        .emit_gamma(
+            cond,
+            vec![x],
+            vec![then_region, else_region],
+            vec![result_ty],
+        )
+        .unwrap();
+    builder.finish_region(root, vec![make_gamma[0]]).unwrap();
+    let make_sig = builder.ty_fn_sig(vec![i32_ty], vec![result_ty]);
+    let make_draft = builder.begin_lambda("make_result", make_sig, CallingConv::Kor);
+    let make_result = builder.finish_lambda(make_draft, root);
+
+    let probe_x = builder.alloc_value(i32_ty);
+    let probe_root = builder.begin_region(vec![probe_x]).unwrap();
+    let called = builder
+        .emit_call(make_result, vec![probe_x], vec![result_ty])
+        .unwrap();
+    let is_ok = builder
+        .emit_op(KirOp::ResultIsOk(called[0]), vec![bool_ty])
+        .unwrap()[0];
+
+    let ok_param = builder.alloc_value(result_ty);
+    let ok_region = builder.begin_region(vec![ok_param]).unwrap();
+    let ok_val = builder
+        .emit_op(KirOp::ResultUnwrapOk(ok_param), vec![i32_ty])
+        .unwrap()[0];
+    let hundred = builder.emit_const_int(i32_ty, 100).unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(ok_val, hundred), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(ok_region, vec![sum]).unwrap();
+
+    let err_param = builder.alloc_value(result_ty);
+    let err_region = builder.begin_region(vec![err_param]).unwrap();
+    let err_val = builder
+        .emit_op(KirOp::ResultUnwrapErr(err_param), vec![u8_ty])
+        .unwrap()[0];
+    let seven = builder.emit_const_int(u8_ty, 7).unwrap();
+    let is_seven = builder
+        .emit_op(KirOp::CmpEq(err_val, seven), vec![bool_ty])
+        .unwrap()[0];
+
+    let match_region = builder.begin_region(Vec::new()).unwrap();
+    let v201 = builder.emit_const_int(i32_ty, 201).unwrap();
+    builder.finish_region(match_region, vec![v201]).unwrap();
+    let other_region = builder.begin_region(Vec::new()).unwrap();
+    let v202 = builder.emit_const_int(i32_ty, 202).unwrap();
+    builder.finish_region(other_region, vec![v202]).unwrap();
+    let inner_gamma = builder
+        .emit_gamma(
+            is_seven,
+            Vec::new(),
+            vec![match_region, other_region],
+            vec![i32_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(err_region, vec![inner_gamma[0]])
+        .unwrap();
+
+    let probe_gamma = builder
+        .emit_gamma(
+            is_ok,
+            vec![called[0]],
+            vec![ok_region, err_region],
+            vec![i32_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(probe_root, vec![probe_gamma[0]])
+        .unwrap();
+    let probe_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let probe_draft = builder.begin_lambda("result_probe", probe_sig, CallingConv::Kor);
+    builder.finish_lambda(probe_draft, probe_root);
+    builder.finish()
+}
+
+#[test]
+fn jit_result_ok_err_roundtrip() {
+    let module = compile_jit(&result_roundtrip_module()).unwrap();
+    assert_eq!(module.call_i32("result_probe", 5).unwrap(), 105);
+    assert_eq!(module.call_i32("result_probe", 0).unwrap(), 100);
+    assert_eq!(module.call_i32("result_probe", -1).unwrap(), 201);
+}
+
 #[test]
 fn object_emission_produces_valid_host_binary() {
     let object = emit_object(&binary_module("object_add", BinaryKind::Exact)).unwrap();

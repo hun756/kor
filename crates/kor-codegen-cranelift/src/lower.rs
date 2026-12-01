@@ -104,16 +104,35 @@ fn build_signature(
     };
     let mut signature = Signature::new(call_conv);
     for param in params {
-        if let Some(ty) = clif_type(omega, *param, pointer_type)? {
-            signature.params.push(AbiParam::new(ty));
-        }
+        push_signature_types(omega, *param, pointer_type, &mut signature.params)?;
     }
     for result in results {
-        if let Some(ty) = clif_type(omega, *result, pointer_type)? {
-            signature.returns.push(AbiParam::new(ty));
-        }
+        push_signature_types(omega, *result, pointer_type, &mut signature.returns)?;
     }
     Ok(signature)
+}
+
+fn push_signature_types(
+    omega: &Omega,
+    ty: KirTypeId,
+    pointer_type: Type,
+    out: &mut Vec<AbiParam>,
+) -> Result<(), CodegenError> {
+    match omega.types.get(ty) {
+        Some(KirType::Result { ok, err }) => {
+            let _ = err;
+            out.push(AbiParam::new(types::I64));
+            if let Some(ok_ty) = clif_type(omega, *ok, pointer_type)? {
+                out.push(AbiParam::new(ok_ty));
+            }
+        }
+        _ => {
+            if let Some(clif) = clif_type(omega, ty, pointer_type)? {
+                out.push(AbiParam::new(clif));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn clif_type(
@@ -148,19 +167,30 @@ fn clif_type(
 struct FunctionLowerer<'omega, 'func, 'builder> {
     omega: &'omega Omega,
     builder: &'builder mut FunctionBuilder<'func>,
-    values: HashMap<KirValId, Option<Value>>,
+    values: HashMap<KirValId, LoweredVal>,
     func_refs: HashMap<KirLambdaId, FuncRef>,
     pointer_type: Type,
     pointer_bits: u16,
 }
 
+#[derive(Copy, Clone)]
+enum LoweredVal {
+    Scalar(Value),
+    Void,
+    Result {
+        is_ok: Value,
+        ok_val: Option<Value>,
+        err_val: Value,
+    },
+}
+
 struct NodeOutcome {
-    values: Vec<Option<Value>>,
+    values: Vec<LoweredVal>,
     terminated: bool,
 }
 
 struct RegionOutcome {
-    values: Vec<Option<Value>>,
+    values: Vec<LoweredVal>,
     terminated: bool,
 }
 
@@ -186,17 +216,13 @@ impl FunctionLowerer<'_, '_, '_> {
         let mut next_param = 0usize;
         let mut root_params = Vec::with_capacity(root.params.len());
         for param in &root.params {
-            if self.value_type_clif(*param)?.is_some() {
-                let value = *function_params.get(next_param).ok_or_else(|| {
-                    CodegenError::UnsupportedOp(
-                        "root parameter count exceeds ABI parameters".into(),
-                    )
-                })?;
-                next_param += 1;
-                root_params.push(Some(value));
-            } else {
-                root_params.push(None);
-            }
+            let components = self.abi_component_types(*param)?;
+            let end = next_param + components.len();
+            let slice = function_params.get(next_param..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("root parameter count exceeds ABI parameters".into())
+            })?;
+            root_params.push(self.abi_unpack(*param, slice)?);
+            next_param = end;
         }
         if next_param != function_params.len() {
             return Err(CodegenError::UnsupportedOp(
@@ -206,7 +232,10 @@ impl FunctionLowerer<'_, '_, '_> {
 
         let outcome = self.lower_region(lambda.root_region, entry, &root_params)?;
         if !outcome.terminated {
-            let returns = self.runtime_values(&outcome.values);
+            let mut returns = Vec::new();
+            for (result, value) in root.results.iter().zip(&outcome.values) {
+                returns.extend(self.abi_flatten(*result, *value)?);
+            }
             self.builder.ins().return_(&returns);
         }
         Ok(())
@@ -216,7 +245,7 @@ impl FunctionLowerer<'_, '_, '_> {
         &mut self,
         region_id: KirRegionId,
         block: Block,
-        params: &[Option<Value>],
+        params: &[LoweredVal],
     ) -> Result<RegionOutcome, CodegenError> {
         let region = self
             .omega
@@ -237,7 +266,7 @@ impl FunctionLowerer<'_, '_, '_> {
             let outcome = self.lower_node(*node_id)?;
             if outcome.terminated {
                 return Ok(RegionOutcome {
-                    values: vec![None; region.results.len()],
+                    values: vec![LoweredVal::Void; region.results.len()],
                     terminated: true,
                 });
             }
@@ -279,7 +308,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     CodegenError::UnsupportedOp("ConstInt result is not a runtime type".into())
                 })?;
                 let value = self.builder.ins().iconst(ty, *value as i64);
-                Ok(single(Some(value)))
+                Ok(single_scalar(value))
             }
             KirOp::ConstBool(value) => {
                 let _ = self.single_result(results)?;
@@ -287,7 +316,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     .builder
                     .ins()
                     .iconst(types::I8, i64::from(u8::from(*value)));
-                Ok(single(Some(value)))
+                Ok(single_scalar(value))
             }
             KirOp::ConstFloat { bits, .. } => {
                 let result = self.single_result(results)?;
@@ -303,11 +332,13 @@ impl FunctionLowerer<'_, '_, '_> {
                         ));
                     }
                 };
-                Ok(single(Some(value)))
+                Ok(single_scalar(value))
             }
             KirOp::AddExact(a, b)
             | KirOp::SubExact(a, b)
             | KirOp::MulExact(a, b)
+            | KirOp::DivExact(a, b)
+            | KirOp::RemExact(a, b)
             | KirOp::AddWrap(a, b)
             | KirOp::SubWrap(a, b)
             | KirOp::MulWrap(a, b)
@@ -342,13 +373,50 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::Consume(value) => {
                 let _ = self.value(*value)?;
                 Ok(NodeOutcome {
-                    values: vec![None; results.len()],
+                    values: vec![LoweredVal::Void; results.len()],
                     terminated: false,
                 })
             }
             KirOp::OpaqueBarrier(value) => {
                 let _ = self.single_result(results)?;
-                Ok(single(self.value(*value)?))
+                Ok(single_lowered(self.value(*value)?))
+            }
+            KirOp::ResultOk { ok_val, result_ty } => {
+                self.lower_result_ok(*ok_val, *result_ty, results)
+            }
+            KirOp::ResultErr { err_val, result_ty } => {
+                self.lower_result_err(*err_val, *result_ty, results)
+            }
+            KirOp::ResultIsOk(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { is_ok, .. } => Ok(single_scalar(is_ok)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultIsOk operand is not a result value".into(),
+                    )),
+                }
+            }
+            KirOp::ResultUnwrapOk(value) => {
+                let result = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { ok_val, .. } => {
+                        Ok(single_lowered(self.scalar_or_void(result, ok_val)?))
+                    }
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultUnwrapOk operand is not a result value".into(),
+                    )),
+                }
+            }
+            KirOp::ResultUnwrapErr(value) => {
+                let result = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { err_val, .. } => {
+                        Ok(single_lowered(self.scalar_or_void(result, Some(err_val))?))
+                    }
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultUnwrapErr operand is not a result value".into(),
+                    )),
+                }
             }
             KirOp::Trap { code } => {
                 let trap_code = u8::try_from(*code)
@@ -357,7 +425,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     .unwrap_or(TrapCode::INTEGER_OVERFLOW);
                 self.builder.ins().trap(trap_code);
                 Ok(NodeOutcome {
-                    values: vec![None; results.len()],
+                    values: vec![LoweredVal::Void; results.len()],
                     terminated: true,
                 })
             }
@@ -416,6 +484,8 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::AddWrap(..) => self.builder.ins().iadd(lhs, rhs),
             KirOp::SubWrap(..) => self.builder.ins().isub(lhs, rhs),
             KirOp::MulWrap(..) => self.builder.ins().imul(lhs, rhs),
+            KirOp::DivExact(..) => self.lower_div_exact(lhs, rhs, &ty, clif, false)?,
+            KirOp::RemExact(..) => self.lower_div_exact(lhs, rhs, &ty, clif, true)?,
             KirOp::AddSat(..) => self.lower_saturating(lhs, rhs, &ty, clif, SaturatingOp::Add)?,
             KirOp::SubSat(..) => self.lower_saturating(lhs, rhs, &ty, clif, SaturatingOp::Sub)?,
             KirOp::MulSat(..) => self.lower_mul_sat(lhs, rhs, &ty, clif)?,
@@ -426,7 +496,51 @@ impl FunctionLowerer<'_, '_, '_> {
             }
         };
         let _ = self.single_result(results)?;
-        Ok(single(Some(value)))
+        Ok(single_scalar(value))
+    }
+
+    fn lower_div_exact(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        ty: &KirType,
+        clif: Type,
+        remainder: bool,
+    ) -> Result<Value, CodegenError> {
+        self.builder
+            .ins()
+            .trapz(rhs, TrapCode::INTEGER_DIVISION_BY_ZERO);
+        if is_signed(ty) {
+            let bits = self.bits_for_type(ty);
+            if bits > 0 {
+                let min = if bits >= 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << (bits - 1))
+                };
+                let min_value = self.builder.ins().iconst(clif, min);
+                let neg_one = self.builder.ins().iconst(clif, -1);
+                let lhs_min = self.builder.ins().icmp(IntCC::Equal, lhs, min_value);
+                let rhs_neg_one = self.builder.ins().icmp(IntCC::Equal, rhs, neg_one);
+                let overflow = self.builder.ins().band(lhs_min, rhs_neg_one);
+                self.builder
+                    .ins()
+                    .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+            }
+            Ok(if remainder {
+                self.builder.ins().srem(lhs, rhs)
+            } else {
+                self.builder.ins().sdiv(lhs, rhs)
+            })
+        } else if is_unsigned(ty) {
+            Ok(if remainder {
+                self.builder.ins().urem(lhs, rhs)
+            } else {
+                self.builder.ins().udiv(lhs, rhs)
+            })
+        } else {
+            Err(unsupported_integer_op("DivExact", ty))
+        }
     }
 
     fn lower_saturating(
@@ -536,7 +650,7 @@ impl FunctionLowerer<'_, '_, '_> {
         };
         let value = self.builder.ins().icmp(cc, lhs, rhs);
         let _ = self.single_result(results)?;
-        Ok(single(Some(value)))
+        Ok(single_scalar(value))
     }
 
     fn lower_gamma(
@@ -555,14 +669,19 @@ impl FunctionLowerer<'_, '_, '_> {
         let mut input_values = Vec::new();
         let mut input_types = Vec::new();
         for input in inputs {
-            if let Some(value) = self.value(*input)? {
-                input_values.push(value);
-                input_types.push(self.value_type_clif(*input)?.ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Gamma input has no runtime type".into())
-                })?);
-            }
+            let lowered = self.value(*input)?;
+            input_types.extend(self.runtime_component_types(*input)?);
+            input_values.extend(self.flatten(lowered));
         }
-        let (result_slots, result_types) = self.runtime_slots(results)?;
+        let mut result_components = Vec::with_capacity(results.len());
+        for result in results {
+            result_components.push(self.runtime_component_types(*result)?);
+        }
+        let result_types = result_components
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
         let then_block = self.builder.create_block();
         let else_block = self.builder.create_block();
         for ty in &input_types {
@@ -593,15 +712,13 @@ impl FunctionLowerer<'_, '_, '_> {
             let mut branch_params = Vec::with_capacity(branch.params.len());
             let mut next = 0usize;
             for param in &branch.params {
-                if self.value_type_clif(*param)?.is_some() {
-                    let value = *block_params.get(next).ok_or_else(|| {
-                        CodegenError::UnsupportedOp("Gamma branch parameter arity mismatch".into())
-                    })?;
-                    next += 1;
-                    branch_params.push(Some(value));
-                } else {
-                    branch_params.push(None);
-                }
+                let components = self.runtime_component_types(*param)?;
+                let end = next + components.len();
+                let slice = block_params.get(next..end).ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Gamma branch parameter arity mismatch".into())
+                })?;
+                branch_params.push(self.lowered_from_components(*param, slice)?);
+                next = end;
             }
             if next != block_params.len() {
                 return Err(CodegenError::UnsupportedOp(
@@ -611,7 +728,7 @@ impl FunctionLowerer<'_, '_, '_> {
             let outcome = self.lower_region(*branch_id, block, &branch_params)?;
             if !outcome.terminated {
                 all_terminated = false;
-                let values = self.runtime_values(&outcome.values);
+                let values = self.flatten_values(&outcome.values);
                 if values.len() != result_types.len() {
                     return Err(CodegenError::UnsupportedOp(
                         "Gamma branch result arity mismatch".into(),
@@ -623,13 +740,15 @@ impl FunctionLowerer<'_, '_, '_> {
 
         self.builder.switch_to_block(merge_block);
         let merge_params = self.builder.block_params(merge_block).to_vec();
-        let mut values = vec![None; results.len()];
+        let mut values = Vec::with_capacity(results.len());
         let mut next = 0usize;
-        for (slot, value) in result_slots.iter().zip(&mut values) {
-            if slot.is_some() {
-                *value = merge_params.get(next).copied();
-                next += 1;
-            }
+        for (result, components) in results.iter().zip(&result_components) {
+            let end = next + components.len();
+            let slice = merge_params.get(next..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("Gamma result parameter arity mismatch".into())
+            })?;
+            values.push(self.lowered_from_components(*result, slice)?);
+            next = end;
         }
         if next != merge_params.len() {
             return Err(CodegenError::UnsupportedOp(
@@ -655,16 +774,21 @@ impl FunctionLowerer<'_, '_, '_> {
             .get(body)
             .ok_or_else(|| CodegenError::UnsupportedOp("unknown Theta body".into()))?
             .clone();
-        let (result_slots, result_types) = self.runtime_slots(results)?;
+        let mut result_components = Vec::with_capacity(results.len());
+        for result in results {
+            result_components.push(self.runtime_component_types(*result)?);
+        }
+        let result_types = result_components
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
         let mut init_values = Vec::new();
         let mut init_types = Vec::new();
         for arg in init_args {
-            if let Some(value) = self.value(*arg)? {
-                init_values.push(value);
-                init_types.push(self.value_type_clif(*arg)?.ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Theta initial value has no runtime type".into())
-                })?);
-            }
+            let lowered = self.value(*arg)?;
+            init_types.extend(self.runtime_component_types(*arg)?);
+            init_values.extend(self.flatten(lowered));
         }
         let header = self.builder.create_block();
         let exit = self.builder.create_block();
@@ -680,15 +804,13 @@ impl FunctionLowerer<'_, '_, '_> {
         let mut body_params = Vec::with_capacity(body_region.params.len());
         let mut next = 0usize;
         for param in &body_region.params {
-            if self.value_type_clif(*param)?.is_some() {
-                let value = *header_params.get(next).ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Theta body parameter arity mismatch".into())
-                })?;
-                next += 1;
-                body_params.push(Some(value));
-            } else {
-                body_params.push(None);
-            }
+            let components = self.runtime_component_types(*param)?;
+            let end = next + components.len();
+            let slice = header_params.get(next..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("Theta body parameter arity mismatch".into())
+            })?;
+            body_params.push(self.lowered_from_components(*param, slice)?);
+            next = end;
         }
         if next != header_params.len() {
             return Err(CodegenError::UnsupportedOp(
@@ -698,24 +820,22 @@ impl FunctionLowerer<'_, '_, '_> {
         let outcome = self.lower_region(body, header, &body_params)?;
         if outcome.terminated {
             return Ok(NodeOutcome {
-                values: vec![None; results.len()],
+                values: vec![LoweredVal::Void; results.len()],
                 terminated: true,
             });
         }
-        let condition = outcome
-            .values
-            .get(continue_cond_idx)
-            .copied()
-            .flatten()
-            .ok_or_else(|| {
-                CodegenError::UnsupportedOp("Theta continue condition is not runtime bool".into())
-            })?;
+        let condition = match outcome.values.get(continue_cond_idx) {
+            Some(LoweredVal::Scalar(value)) => *value,
+            _ => {
+                return Err(CodegenError::UnsupportedOp(
+                    "Theta continue condition is not runtime bool".into(),
+                ));
+            }
+        };
         let mut next_values = Vec::new();
         for (index, value) in outcome.values.iter().enumerate() {
-            if index != continue_cond_idx
-                && let Some(value) = value
-            {
-                next_values.push(*value);
+            if index != continue_cond_idx {
+                next_values.extend(self.flatten(*value));
             }
         }
         if next_values.len() != result_types.len() || next_values.len() != init_values.len() {
@@ -728,13 +848,15 @@ impl FunctionLowerer<'_, '_, '_> {
             .brif(condition, header, &next_values, exit, &next_values);
         self.builder.switch_to_block(exit);
         let exit_params = self.builder.block_params(exit).to_vec();
-        let mut values = vec![None; results.len()];
+        let mut values = Vec::with_capacity(results.len());
         let mut next = 0usize;
-        for (slot, value) in result_slots.iter().zip(&mut values) {
-            if slot.is_some() {
-                *value = exit_params.get(next).copied();
-                next += 1;
-            }
+        for (result, components) in results.iter().zip(&result_components) {
+            let end = next + components.len();
+            let slice = exit_params.get(next..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("Theta result parameter arity mismatch".into())
+            })?;
+            values.push(self.lowered_from_components(*result, slice)?);
+            next = end;
         }
         if next != exit_params.len() {
             return Err(CodegenError::UnsupportedOp(
@@ -758,20 +880,21 @@ impl FunctionLowerer<'_, '_, '_> {
         })?;
         let mut call_args = Vec::new();
         for arg in args {
-            if let Some(value) = self.value(*arg)? {
-                call_args.push(value);
-            }
+            let lowered = self.value(*arg)?;
+            call_args.extend(self.abi_flatten(*arg, lowered)?);
         }
         let call = self.builder.ins().call(func_ref, &call_args);
         let call_results = self.builder.inst_results(call).to_vec();
-        let (result_slots, _) = self.runtime_slots(results)?;
-        let mut values = vec![None; results.len()];
+        let mut values = Vec::with_capacity(results.len());
         let mut next = 0usize;
-        for (slot, value) in result_slots.iter().zip(&mut values) {
-            if slot.is_some() {
-                *value = call_results.get(next).copied();
-                next += 1;
-            }
+        for result in results {
+            let components = self.abi_component_types(*result)?;
+            let end = next + components.len();
+            let slice = call_results
+                .get(next..end)
+                .ok_or_else(|| CodegenError::UnsupportedOp("call result arity mismatch".into()))?;
+            values.push(self.abi_unpack(*result, slice)?);
+            next = end;
         }
         if next != call_results.len() {
             return Err(CodegenError::UnsupportedOp(
@@ -811,7 +934,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 align_shift,
             ));
         let address = self.builder.ins().stack_addr(self.pointer_type, slot, 0);
-        Ok(single(Some(address)))
+        Ok(single_scalar(address))
     }
 
     fn lower_field_ptr(
@@ -827,7 +950,7 @@ impl FunctionLowerer<'_, '_, '_> {
             .ins()
             .iconst(self.pointer_type, i64::from(byte_offset));
         let address = self.builder.ins().iadd(base, offset);
-        Ok(single(Some(address)))
+        Ok(single_scalar(address))
     }
 
     fn lower_load(
@@ -851,7 +974,7 @@ impl FunctionLowerer<'_, '_, '_> {
             .ins()
             .load(load_ty, MemFlags::trusted(), pointer, 0);
         Ok(NodeOutcome {
-            values: vec![Some(value), None],
+            values: vec![LoweredVal::Scalar(value), LoweredVal::Void],
             terminated: false,
         })
     }
@@ -870,7 +993,7 @@ impl FunctionLowerer<'_, '_, '_> {
             .ins()
             .store(MemFlags::trusted(), stored, pointer, 0);
         Ok(NodeOutcome {
-            values: vec![None; results.len()],
+            values: vec![LoweredVal::Void; results.len()],
             terminated: false,
         })
     }
@@ -892,20 +1015,203 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok((runtime, ty.clone(), clif))
     }
 
-    fn runtime_slots(
-        &self,
-        values: &[KirValId],
-    ) -> Result<(Vec<Option<Type>>, Vec<Type>), CodegenError> {
-        let mut slots = Vec::with_capacity(values.len());
-        let mut runtime = Vec::new();
-        for value in values {
-            let slot = self.value_type_clif(*value)?;
-            if let Some(ty) = slot {
-                runtime.push(ty);
+    fn runtime_component_types(&self, value: KirValId) -> Result<Vec<Type>, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        match self.omega.types.get(ty) {
+            Some(KirType::Result { ok, err }) => {
+                let mut components = vec![types::I8];
+                if let Some(ok_ty) = self.clif_type_id(*ok)? {
+                    components.push(ok_ty);
+                }
+                let err_ty = self.clif_type_id(*err)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+                })?;
+                components.push(err_ty);
+                Ok(components)
             }
-            slots.push(slot);
+            _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
-        Ok((slots, runtime))
+    }
+
+    fn abi_component_types(&self, value: KirValId) -> Result<Vec<Type>, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        match self.omega.types.get(ty) {
+            Some(KirType::Result { ok, err }) => {
+                let err_ty = self.clif_type_id(*err)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+                })?;
+                if err_ty.bytes() > 8 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "Result error payload must fit the ABI tag register".into(),
+                    ));
+                }
+                let mut components = vec![types::I64];
+                if let Some(ok_ty) = self.clif_type_id(*ok)? {
+                    components.push(ok_ty);
+                }
+                Ok(components)
+            }
+            _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
+        }
+    }
+
+    fn abi_flatten(
+        &mut self,
+        value: KirValId,
+        lowered: LoweredVal,
+    ) -> Result<Vec<Value>, CodegenError> {
+        match lowered {
+            LoweredVal::Result {
+                is_ok,
+                ok_val,
+                err_val,
+            } => {
+                let ty = self
+                    .omega
+                    .value_type(value)
+                    .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+                let Some(KirType::Result { err, .. }) = self.omega.types.get(ty).cloned() else {
+                    return Err(CodegenError::UnsupportedOp(
+                        "Result value has a non-result type".into(),
+                    ));
+                };
+                let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+                })?;
+                let tag = self.pack_result_tag(is_ok, err_val, err_ty);
+                let mut values = vec![tag];
+                if let Some(ok_val) = ok_val {
+                    values.push(ok_val);
+                }
+                Ok(values)
+            }
+            other => Ok(self.flatten(other)),
+        }
+    }
+
+    fn abi_unpack(
+        &mut self,
+        value: KirValId,
+        components: &[Value],
+    ) -> Result<LoweredVal, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        match self.omega.types.get(ty).cloned() {
+            Some(KirType::Result { ok, err }) => {
+                let has_ok = self.clif_type_id(ok)?.is_some();
+                let expected = 1 + usize::from(has_ok);
+                if components.len() != expected {
+                    return Err(CodegenError::UnsupportedOp(
+                        "result ABI component arity mismatch".into(),
+                    ));
+                }
+                let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+                })?;
+                let (is_ok, err_val) = self.unpack_result_tag(components[0], err_ty);
+                Ok(LoweredVal::Result {
+                    is_ok,
+                    ok_val: has_ok.then(|| components[1]),
+                    err_val,
+                })
+            }
+            _ => self.lowered_from_components(value, components),
+        }
+    }
+
+    fn pack_result_tag(&mut self, is_ok: Value, err_val: Value, err_ty: Type) -> Value {
+        let err64 = if err_ty == types::I64 {
+            err_val
+        } else {
+            self.builder.ins().uextend(types::I64, err_val)
+        };
+        let is_ok64 = self.builder.ins().uextend(types::I64, is_ok);
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let bit = self.builder.ins().band(is_ok64, one);
+        let shifted = self.builder.ins().ishl_imm(err64, 1);
+        self.builder.ins().bor(shifted, bit)
+    }
+
+    fn unpack_result_tag(&mut self, tag: Value, err_ty: Type) -> (Value, Value) {
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let bit = self.builder.ins().band(tag, one);
+        let is_ok = self.builder.ins().ireduce(types::I8, bit);
+        let err64 = self.builder.ins().ushr_imm(tag, 1);
+        let err = if err_ty == types::I64 {
+            err64
+        } else {
+            self.builder.ins().ireduce(err_ty, err64)
+        };
+        (is_ok, err)
+    }
+
+    fn lowered_from_components(
+        &self,
+        value: KirValId,
+        components: &[Value],
+    ) -> Result<LoweredVal, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(value)
+            .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        match self.omega.types.get(ty) {
+            Some(KirType::Result { ok, .. }) => {
+                let has_ok = self.clif_type_id(*ok)?.is_some();
+                let expected = 2 + usize::from(has_ok);
+                if components.len() != expected {
+                    return Err(CodegenError::UnsupportedOp(
+                        "result component arity mismatch".into(),
+                    ));
+                }
+                let ok_val = if has_ok { Some(components[1]) } else { None };
+                Ok(LoweredVal::Result {
+                    is_ok: components[0],
+                    ok_val,
+                    err_val: components[expected - 1],
+                })
+            }
+            _ => match components {
+                [] => Ok(LoweredVal::Void),
+                [value] => Ok(LoweredVal::Scalar(*value)),
+                _ => Err(CodegenError::UnsupportedOp(
+                    "unexpected runtime component count".into(),
+                )),
+            },
+        }
+    }
+
+    fn flatten(&self, value: LoweredVal) -> Vec<Value> {
+        match value {
+            LoweredVal::Scalar(value) => vec![value],
+            LoweredVal::Void => Vec::new(),
+            LoweredVal::Result {
+                is_ok,
+                ok_val,
+                err_val,
+            } => {
+                let mut values = vec![is_ok];
+                if let Some(ok_val) = ok_val {
+                    values.push(ok_val);
+                }
+                values.push(err_val);
+                values
+            }
+        }
+    }
+
+    fn flatten_values(&self, values: &[LoweredVal]) -> Vec<Value> {
+        values
+            .iter()
+            .flat_map(|value| self.flatten(*value))
+            .collect()
     }
 
     fn value_type_clif(&self, value: KirValId) -> Result<Option<Type>, CodegenError> {
@@ -921,12 +1227,18 @@ impl FunctionLowerer<'_, '_, '_> {
     }
 
     fn eval_operand(&self, value: KirValId) -> Result<Value, CodegenError> {
-        self.value(value)?.ok_or_else(|| {
-            CodegenError::UnsupportedOp("state value used as a runtime operand".into())
-        })
+        match self.value(value)? {
+            LoweredVal::Scalar(value) => Ok(value),
+            LoweredVal::Void => Err(CodegenError::UnsupportedOp(
+                "state value used as a runtime operand".into(),
+            )),
+            LoweredVal::Result { .. } => Err(CodegenError::UnsupportedOp(
+                "result value used as a scalar operand".into(),
+            )),
+        }
     }
 
-    fn value(&self, value: KirValId) -> Result<Option<Value>, CodegenError> {
+    fn value(&self, value: KirValId) -> Result<LoweredVal, CodegenError> {
         if let Some(value) = self.values.get(&value).copied() {
             return Ok(value);
         }
@@ -935,12 +1247,87 @@ impl FunctionLowerer<'_, '_, '_> {
                 "KIR value {value:?} has no type"
             )));
         };
-        if self.clif_type_id(type_id)?.is_none() {
-            Ok(None)
+        if matches!(
+            self.omega.types.get(type_id),
+            Some(KirType::Void | KirType::State(_))
+        ) {
+            Ok(LoweredVal::Void)
         } else {
             Err(CodegenError::UnsupportedOp(format!(
                 "KIR value {value:?} used before its definition"
             )))
+        }
+    }
+
+    fn lower_result_ok(
+        &mut self,
+        ok_val: Option<KirValId>,
+        result_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let Some(KirType::Result { ok, err }) = self.omega.types.get(result_ty).cloned() else {
+            return Err(CodegenError::UnsupportedOp(
+                "ResultOk result type is not a result".into(),
+            ));
+        };
+        let _ = ok;
+        let is_ok = self.builder.ins().iconst(types::I8, 1);
+        let ok_value = match ok_val {
+            Some(value) => Some(self.eval_operand(value)?),
+            None => None,
+        };
+        let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
+            CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+        })?;
+        let err_val = self.builder.ins().iconst(err_ty, 0);
+        Ok(single_lowered(LoweredVal::Result {
+            is_ok,
+            ok_val: ok_value,
+            err_val,
+        }))
+    }
+
+    fn lower_result_err(
+        &mut self,
+        err_val: KirValId,
+        result_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let Some(KirType::Result { ok, .. }) = self.omega.types.get(result_ty).cloned() else {
+            return Err(CodegenError::UnsupportedOp(
+                "ResultErr result type is not a result".into(),
+            ));
+        };
+        let is_ok = self.builder.ins().iconst(types::I8, 0);
+        let ok_value = match self.clif_type_id(ok)? {
+            Some(ok_ty) => Some(self.builder.ins().iconst(ok_ty, 0)),
+            None => None,
+        };
+        let err_runtime = self.eval_operand(err_val)?;
+        Ok(single_lowered(LoweredVal::Result {
+            is_ok,
+            ok_val: ok_value,
+            err_val: err_runtime,
+        }))
+    }
+
+    fn scalar_or_void(
+        &self,
+        result: KirValId,
+        value: Option<Value>,
+    ) -> Result<LoweredVal, CodegenError> {
+        let ty = self
+            .omega
+            .value_type(result)
+            .ok_or_else(|| CodegenError::UnsupportedOp("result has no KIR type".into()))?;
+        if self.clif_type_id(ty)?.is_none() {
+            Ok(LoweredVal::Void)
+        } else {
+            value.map(LoweredVal::Scalar).ok_or_else(|| {
+                CodegenError::UnsupportedOp("missing runtime payload for result".into())
+            })
         }
     }
 
@@ -951,10 +1338,6 @@ impl FunctionLowerer<'_, '_, '_> {
             ));
         }
         Ok(results[0])
-    }
-
-    fn runtime_values(&self, values: &[Option<Value>]) -> Vec<Value> {
-        values.iter().filter_map(|value| *value).collect()
     }
 
     fn bits_for_type(&self, ty: &KirType) -> u16 {
@@ -969,7 +1352,11 @@ impl FunctionLowerer<'_, '_, '_> {
     }
 }
 
-fn single(value: Option<Value>) -> NodeOutcome {
+fn single_scalar(value: Value) -> NodeOutcome {
+    single_lowered(LoweredVal::Scalar(value))
+}
+
+fn single_lowered(value: LoweredVal) -> NodeOutcome {
     NodeOutcome {
         values: vec![value],
         terminated: false,
