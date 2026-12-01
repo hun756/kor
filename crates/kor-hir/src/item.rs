@@ -46,7 +46,10 @@ pub struct TypeRefSummary {
     pub name: String,
     pub pointer: bool,
     pub optional: bool,
-    pub array: bool,
+    /// `Some(mutable)` for a slice `T[]` / `T ro[]`.
+    pub slice: Option<bool>,
+    /// `Some(len)` for a fixed-size array `T[N]`.
+    pub array_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

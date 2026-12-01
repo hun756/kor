@@ -193,14 +193,17 @@ fn receiver_text(mode: &Option<ReceiverMode>, interner: &Interner) -> String {
 
 fn type_summary_text(ty: &TypeRefSummary) -> String {
     let mut text = ty.name.clone();
+    if let Some(len) = ty.array_len {
+        text.push_str(&format!("[{len}]"));
+    }
+    if let Some(mutable) = ty.slice {
+        text.push_str(if mutable { "[]" } else { " ro[]" });
+    }
     if ty.pointer {
         text.push('*');
     }
     if ty.optional {
         text.push('?');
-    }
-    if ty.array {
-        text.push_str("[]");
     }
     text
 }

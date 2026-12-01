@@ -694,6 +694,71 @@ impl HirLowerer<'_> {
                         stmts: Vec::new(),
                     }),
             }
+        } else if let Some(for_expr) = expression.for_expr() {
+            let binding = for_expr
+                .binding()
+                .map(|token| self.interner.intern(token.text()))
+                .unwrap_or_else(|| self.interner.intern("<missing>"));
+            let iterable = for_expr
+                .iterable()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            HirExprKind::For {
+                binding,
+                iterable,
+                body: for_expr
+                    .body()
+                    .map(|block| self.lower_block(&block))
+                    .unwrap_or(HirBlock {
+                        span,
+                        stmts: Vec::new(),
+                    }),
+                span,
+            }
+        } else if let Some(array_lit) = expression.array_lit_expr() {
+            if let Some(count) = array_lit
+                .repeat_count()
+                .and_then(|token| token.text().parse::<u64>().ok())
+            {
+                HirExprKind::ArrayRepeat {
+                    value: array_lit
+                        .repeat_value()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span)),
+                    count,
+                }
+            } else {
+                HirExprKind::ArrayLit(
+                    array_lit
+                        .exprs()
+                        .map(|expression| self.lower_expr(&expression))
+                        .collect(),
+                )
+            }
+        } else if let Some(index_expr) = expression.index_expr() {
+            HirExprKind::Index {
+                base: index_expr
+                    .base()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                index: index_expr
+                    .index()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+            }
+        } else if let Some(range) = expression.range_expr() {
+            let inclusive = range.op().map(|token| token.kind()) == Some(SyntaxKind::DotDotEq);
+            HirExprKind::Range {
+                start: range
+                    .start()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                end: range
+                    .end()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                inclusive,
+            }
         } else if let Some(block) = expression.block() {
             HirExprKind::Block(self.lower_block(&block))
         } else if let Some(deref) = expression.postfix_deref_expr() {
@@ -896,7 +961,8 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             name: "i32".into(),
             pointer: false,
             optional: false,
-            array: false,
+            slice: None,
+            array_len: None,
         };
     };
     TypeRefSummary {
@@ -904,9 +970,21 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .qual_ident()
             .map(|path| path.syntax().text().to_string())
             .unwrap_or_else(|| "i32".into()),
-        pointer: ty.stars().next().is_some(),
-        optional: ty.questions().next().is_some(),
-        array: ty.l_brackets().next().is_some(),
+        pointer: ty
+            .type_suffixs()
+            .any(|suffix| suffix.ptr_suffix().is_some()),
+        optional: ty
+            .type_suffixs()
+            .any(|suffix| suffix.opt_suffix().is_some()),
+        slice: ty
+            .type_suffixs()
+            .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.ro().is_none())),
+        array_len: ty.type_suffixs().find_map(|suffix| {
+            suffix
+                .array_suffix()
+                .and_then(|array| array.len())
+                .and_then(|token| token.text().parse::<u64>().ok())
+        }),
     }
 }
 

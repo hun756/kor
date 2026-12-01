@@ -54,6 +54,26 @@ pub enum HirExprKind {
     Loop {
         body: HirBlock,
     },
+    ArrayLit(Vec<HirExprId>),
+    ArrayRepeat {
+        value: HirExprId,
+        count: u64,
+    },
+    Index {
+        base: HirExprId,
+        index: HirExprId,
+    },
+    Range {
+        start: HirExprId,
+        end: HirExprId,
+        inclusive: bool,
+    },
+    For {
+        binding: SymId,
+        iterable: HirExprId,
+        body: HirBlock,
+        span: TextSpan,
+    },
     Coalesce {
         lhs: HirExprId,
         rhs: HirExprId,
