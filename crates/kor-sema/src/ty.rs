@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{Arena, SymId, TextSpan};
-use kor_hir::{HirExprId, HirFuncId, ParamMode, ProfileSet, Visibility};
+use kor_hir::{HirExprId, HirFuncId, ParamMode, ProfileSet, ReceiverMode, Visibility};
 
 use crate::layout::{TypeId, TypeInfo};
 
@@ -113,6 +113,8 @@ pub struct TypedFunction {
     pub func: HirFuncId,
     pub name: SymId,
     pub visibility: Visibility,
+    pub owner_type: Option<SymId>,
+    pub receiver_mode: Option<ReceiverMode>,
     pub signature: FunctionSignature,
 }
 
@@ -160,4 +162,5 @@ pub(crate) struct FunctionInfo {
     pub(crate) error_effects: Vec<EnumId>,
     pub(crate) error_symbols: BTreeSet<SymId>,
     pub(crate) profiles: ProfileSet,
+    pub(crate) receiver_mode: Option<ReceiverMode>,
 }

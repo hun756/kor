@@ -69,6 +69,15 @@ impl Checker<'_> {
                 }
                 match value {
                     Some(value) => {
+                        if let Some(path) = self.place_path(*value)
+                            && self.this_projection_violation(&path)
+                        {
+                            self.error(
+                                DiagCode::FieldProjectionViolation,
+                                stmt.span,
+                                "`this` must not be returned as a whole value inside an inout(...) method",
+                            );
+                        }
                         let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
                         self.require_type(actual, self.return_ty.clone(), *value);
                         if let Some(path) = self.place_path(*value)

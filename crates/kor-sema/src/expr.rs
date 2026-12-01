@@ -72,6 +72,25 @@ impl Checker<'_> {
                 self.check_binary(*op, *lhs, *rhs, expr.span, locals)
             }
             HirExprKind::Call { callee, args } => self.check_call(*callee, args, expr.span, locals),
+            HirExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.check_method_call(*receiver, *method, args, expr.span, locals),
+            HirExprKind::This => {
+                let this_symbol = self.interner.intern("this");
+                match locals.get(&this_symbol) {
+                    Some(local) => local.ty.clone(),
+                    None => {
+                        self.error(
+                            DiagCode::UndefinedSymbol,
+                            expr.span,
+                            "`this` is only available inside methods",
+                        );
+                        Ty::Error
+                    }
+                }
+            }
             HirExprKind::Move(inner) => {
                 let ty = self.check_expr(*inner, None, locals);
                 self.move_root(*inner, expr.span, locals);
@@ -198,10 +217,7 @@ impl Checker<'_> {
                 self.check_block(body, None, &mut body_locals);
                 Ty::Void
             }
-            HirExprKind::Block(block) => {
-                let mut block_locals = locals.clone();
-                self.check_block(block, expected, &mut block_locals)
-            }
+            HirExprKind::Block(block) => self.check_block(block, expected, locals),
             HirExprKind::Missing => Ty::Error,
         };
         if let Some(slot) = self.typed_exprs.get_mut(expr_id.into_usize()) {
@@ -293,6 +309,16 @@ impl Checker<'_> {
         let base_ty = self.check_expr(base, None, locals);
         if base_ty == Ty::Error {
             return Ty::Error;
+        }
+        if let Some(mut path) = self.place_path(base) {
+            path.fields.push(field);
+            if self.this_projection_violation(&path) {
+                self.error(
+                    DiagCode::FieldProjectionViolation,
+                    span,
+                    "field is outside the declared inout(...) projection",
+                );
+            }
         }
         let Some(info) = self.type_info(&base_ty).cloned() else {
             self.error(
@@ -418,6 +444,17 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        if self.this_projection_violation(&path) {
+            self.error(
+                DiagCode::FieldProjectionViolation,
+                self.hir
+                    .exprs
+                    .get(lhs)
+                    .map(|expr| expr.span)
+                    .unwrap_or(TextSpan::new(0, 0)),
+                "assignment target is outside the declared inout(...) projection",
+            );
+        }
         let Some(local) = locals.get(&path.root) else {
             self.error(
                 DiagCode::UndefinedSymbol,

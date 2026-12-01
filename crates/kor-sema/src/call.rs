@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode};
+use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode};
 
 use crate::Checker;
-use crate::ownership::LocalInfo;
-use crate::ty::Ty;
+use crate::ownership::{LocalInfo, OwnershipState};
+use crate::ty::{FunctionInfo, Ty};
 
 impl Checker<'_> {
     pub(crate) fn check_call(
@@ -58,6 +58,190 @@ impl Checker<'_> {
                 "gpu profile forbids direct recursion",
             );
         }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    pub(crate) fn check_method_call(
+        &mut self,
+        receiver: HirExprId,
+        method: SymId,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let hir = self.hir;
+        let receiver_expr = hir.exprs.get(receiver);
+        let explicit_move =
+            receiver_expr.is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+        let target = match receiver_expr.map(|expr| &expr.kind) {
+            Some(HirExprKind::Move(inner)) => *inner,
+            _ => receiver,
+        };
+        if !explicit_move
+            && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
+            && self.type_ids.contains_key(name)
+            && !locals.contains_key(name)
+        {
+            return self.check_static_method_call(*name, method, args, span, locals);
+        }
+
+        let receiver_ty = self.check_expr(target, None, locals);
+        let Some(owner) = self.type_info(&receiver_ty).map(|info| info.name) else {
+            if receiver_ty != Ty::Error {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "method call requires an aggregate receiver",
+                );
+            }
+            return Ty::Error;
+        };
+        let Some(info) = self.methods.get(&(owner, method)).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "undefined method `{}` on type `{}`",
+                    self.resolve(method),
+                    self.resolve(owner)
+                ),
+            );
+            return Ty::Error;
+        };
+        let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
+        let receiver_path = self.place_path(target);
+
+        if let Some(path) = &receiver_path {
+            if path.fields.is_empty() {
+                if let Some(local) = locals.get(&path.root) {
+                    if matches!(local.state, OwnershipState::Moved(_)) {
+                        self.error(
+                            DiagCode::ImplicitCopyOfMoveOnly,
+                            span,
+                            format!(
+                                "`{}` was moved and cannot be used as a receiver",
+                                self.resolve(path.root)
+                            ),
+                        );
+                    }
+                    if matches!(mode, ReceiverMode::Inout | ReceiverMode::InoutFields(_))
+                        && !local.mutable
+                    {
+                        self.error(
+                            DiagCode::AssignToImmutable,
+                            span,
+                            "method requires a mutable receiver",
+                        );
+                    }
+                }
+                if self.this_projection_violation(path) {
+                    self.error(
+                        DiagCode::FieldProjectionViolation,
+                        span,
+                        "`this` must not be used as a whole value inside an inout(...) method",
+                    );
+                }
+            } else if self.this_projection_violation(path) {
+                self.error(
+                    DiagCode::FieldProjectionViolation,
+                    span,
+                    "field is outside the declared inout(...) projection",
+                );
+            }
+        }
+
+        if mode == ReceiverMode::Move {
+            if !explicit_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "move method requires an explicit move receiver",
+                );
+            }
+            self.move_root(target, span, locals);
+        }
+
+        if let Some(path) = &receiver_path {
+            let mut arg_paths = Vec::new();
+            for arg in args {
+                if let Some(arg_path) = self.place_path(*arg) {
+                    arg_paths.push(arg_path);
+                }
+            }
+            let conflict = match &mode {
+                ReceiverMode::Inout => arg_paths
+                    .iter()
+                    .any(|arg_path| Self::paths_overlap(path, arg_path)),
+                ReceiverMode::InoutFields(allowed) => arg_paths.iter().any(|arg_path| {
+                    arg_path.root == path.root
+                        && arg_path
+                            .fields
+                            .first()
+                            .is_some_and(|field| allowed.contains(field))
+                }),
+                _ => false,
+            };
+            if conflict {
+                self.error(
+                    DiagCode::ExclusivityViolation,
+                    span,
+                    "overlapping inout receiver and argument paths",
+                );
+            }
+        }
+
+        if info.receiver_mode == Some(ReceiverMode::Static) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "static method cannot be called through a value receiver",
+            );
+            return Ty::Error;
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    fn check_static_method_call(
+        &mut self,
+        type_name: SymId,
+        method: SymId,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(info) = self.methods.get(&(type_name, method)).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "undefined method `{}` on type `{}`",
+                    self.resolve(method),
+                    self.resolve(type_name)
+                ),
+            );
+            return Ty::Error;
+        };
+        if info.receiver_mode != Some(ReceiverMode::Static) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "non-static method cannot be called through the type name",
+            );
+            return Ty::Error;
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    fn check_signature(
+        &mut self,
+        info: &FunctionInfo,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) {
         if !info.error_effects.is_empty() {
             self.observed_errors
                 .extend(info.error_effects.iter().copied());
@@ -116,6 +300,17 @@ impl Checker<'_> {
                 .copied()
                 .unwrap_or(ParamMode::In);
             if let Some(path) = self.place_path(*arg) {
+                if self.this_projection_violation(&path) {
+                    self.error(
+                        DiagCode::FieldProjectionViolation,
+                        self.hir
+                            .exprs
+                            .get(*arg)
+                            .map(|expr| expr.span)
+                            .unwrap_or(span),
+                        "`this` or a projected field is passed outside the inout(...) list",
+                    );
+                }
                 if matches!(mode, ParamMode::Inout | ParamMode::Out)
                     && let Some(local) = locals.get(&path.root)
                     && !local.mutable
@@ -171,6 +366,5 @@ impl Checker<'_> {
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
             self.require_type(actual, expected.clone(), *arg);
         }
-        info.ret
     }
 }

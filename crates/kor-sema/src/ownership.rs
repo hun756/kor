@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, TypeDeclKind};
+use kor_hir::{HirExprId, HirExprKind, ReceiverMode, TypeDeclKind};
 
 use crate::Checker;
 use crate::layout::{TypeId, TypeInfo};
@@ -50,6 +50,10 @@ impl Checker<'_> {
                 root: *name,
                 fields: Vec::new(),
             }),
+            HirExprKind::This => Some(PlacePath {
+                root: self.interner.intern("this"),
+                fields: Vec::new(),
+            }),
             HirExprKind::FieldAccess { base, field } => {
                 let mut path = self.place_path(*base)?;
                 path.fields.push(*field);
@@ -85,6 +89,20 @@ impl Checker<'_> {
         }
         let common = left.fields.len().min(right.fields.len());
         left.fields[..common] == right.fields[..common]
+    }
+
+    pub(crate) fn this_projection_violation(&self, path: &PlacePath) -> bool {
+        let Some(ReceiverMode::InoutFields(allowed)) = &self.current_receiver else {
+            return false;
+        };
+        let this_symbol = self.interner.intern("this");
+        if path.root != this_symbol {
+            return false;
+        }
+        match path.fields.first() {
+            None => true,
+            Some(field) => !allowed.contains(field),
+        }
     }
 
     pub(crate) fn merge_linear_branches(

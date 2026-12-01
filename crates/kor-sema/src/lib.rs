@@ -25,7 +25,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{Arena, FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
-use kor_hir::{HirFuncId, HirModule, ItemTree, PROFILE_GPU, ParamMode, ProfileSet, TypeRefSummary};
+use kor_hir::{
+    FuncSigItem, HirFuncId, HirModule, ItemTree, PROFILE_GPU, ParamMode, ProfileSet, ReceiverMode,
+    TypeRefSummary,
+};
 use layout::{TypeId, TypeInfo, build_type_table};
 use ownership::{LocalInfo, OwnershipState};
 use table::{build_enum_table, ty_from_summary_with};
@@ -47,45 +50,25 @@ pub fn check_module(
     }
     let mut functions = BTreeMap::new();
     for function in &item_tree.functions {
-        let error_symbols = function
-            .effects
-            .allowed
-            .iter()
-            .filter(|symbol| enum_ids.contains_key(symbol))
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let error_effects = error_symbols
-            .iter()
-            .filter_map(|symbol| enum_ids.get(symbol).copied())
-            .collect::<Vec<_>>();
         functions.insert(
             function.name,
-            FunctionInfo {
-                params: function
-                    .params
-                    .iter()
-                    .map(|param| {
-                        ty_from_summary_with(Some(&param.ty), &type_ids, &enum_ids, interner)
-                    })
-                    .collect(),
-                param_modes: function.params.iter().map(|param| param.mode).collect(),
-                ret: function
-                    .ret_ty
-                    .as_ref()
-                    .map(|ty| ty_from_summary_with(Some(ty), &type_ids, &enum_ids, interner))
-                    .unwrap_or(Ty::Void),
-                allowed: function.effects.allowed.clone(),
-                forbidden: function.effects.forbidden.clone(),
-                error_effects,
-                error_symbols,
-                profiles: function.profiles,
-            },
+            function_info(function, &type_ids, &enum_ids, interner),
         );
+    }
+    let mut methods = BTreeMap::new();
+    for item in &item_tree.types {
+        for method in &item.methods {
+            methods.insert(
+                (item.name, method.name),
+                function_info(method, &type_ids, &enum_ids, interner),
+            );
+        }
     }
     let mut checker = Checker {
         hir,
         interner,
         functions,
+        methods,
         types,
         type_ids,
         enums,
@@ -94,6 +77,7 @@ pub fn check_module(
         diagnostics: enum_diagnostics,
         current: BTreeMap::new(),
         current_func: None,
+        current_receiver: None,
         allowed: BTreeSet::new(),
         forbidden: BTreeSet::new(),
         error_effects: BTreeSet::new(),
@@ -133,6 +117,7 @@ struct Checker<'a> {
     hir: &'a HirModule,
     interner: &'a Interner,
     functions: BTreeMap<SymId, FunctionInfo>,
+    methods: BTreeMap<(SymId, SymId), FunctionInfo>,
     types: Arena<TypeInfo>,
     type_ids: BTreeMap<SymId, TypeId>,
     enums: Arena<EnumInfo>,
@@ -141,6 +126,7 @@ struct Checker<'a> {
     diagnostics: DiagnosticBag,
     current: BTreeMap<SymId, LocalInfo>,
     current_func: Option<SymId>,
+    current_receiver: Option<ReceiverMode>,
     allowed: BTreeSet<SymId>,
     forbidden: BTreeSet<SymId>,
     error_effects: BTreeSet<EnumId>,
@@ -156,11 +142,16 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn check_function(&mut self, func_id: HirFuncId, function: &kor_hir::HirFunc) {
-        let Some(info) = self.functions.get(&function.name).cloned() else {
+        let info = match function.owner_type {
+            Some(owner) => self.methods.get(&(owner, function.name)).cloned(),
+            None => self.functions.get(&function.name).cloned(),
+        };
+        let Some(info) = info else {
             return;
         };
         self.current.clear();
         self.current_func = Some(function.name);
+        self.current_receiver = function.receiver_mode.clone();
         self.allowed = info.allowed.clone();
         self.forbidden = info.forbidden.clone();
         self.error_effects = info.error_effects.iter().copied().collect();
@@ -196,6 +187,44 @@ impl Checker<'_> {
                 },
             );
         }
+        if let (Some(owner), Some(mode)) = (function.owner_type, &function.receiver_mode)
+            && *mode != ReceiverMode::Static
+            && let Some(type_id) = self.type_ids.get(&owner).copied()
+        {
+            let this_symbol = self.interner.intern("this");
+            self.current.insert(
+                this_symbol,
+                LocalInfo {
+                    ty: Ty::Aggregate(type_id),
+                    mutable: !matches!(mode, ReceiverMode::In),
+                    state: OwnershipState::Live,
+                },
+            );
+            if let ReceiverMode::InoutFields(fields) = mode {
+                let known = self
+                    .types
+                    .get(type_id)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .map(|(name, _)| *name)
+                            .collect::<BTreeSet<_>>()
+                    })
+                    .unwrap_or_default();
+                for field in fields {
+                    if !known.contains(field) {
+                        self.error(
+                            DiagCode::UndefinedSymbol,
+                            function.span,
+                            format!(
+                                "unknown field `{}` in inout projection",
+                                self.resolve(*field)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         let mut locals = std::mem::take(&mut self.current);
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
         for (name, local) in &locals {
@@ -211,6 +240,8 @@ impl Checker<'_> {
             func: func_id,
             name: function.name,
             visibility: function.visibility,
+            owner_type: function.owner_type,
+            receiver_mode: function.receiver_mode.clone(),
             signature: FunctionSignature {
                 params: info.params,
                 param_modes: info.param_modes,
@@ -303,5 +334,43 @@ impl Checker<'_> {
     pub(crate) fn error(&mut self, code: DiagCode, span: TextSpan, message: impl Into<String>) {
         self.diagnostics
             .error(code, self.file, span.start, span.end, message);
+    }
+}
+
+fn function_info(
+    function: &FuncSigItem,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    interner: &Interner,
+) -> FunctionInfo {
+    let error_symbols = function
+        .effects
+        .allowed
+        .iter()
+        .filter(|symbol| enum_ids.contains_key(symbol))
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let error_effects = error_symbols
+        .iter()
+        .filter_map(|symbol| enum_ids.get(symbol).copied())
+        .collect::<Vec<_>>();
+    FunctionInfo {
+        params: function
+            .params
+            .iter()
+            .map(|param| ty_from_summary_with(Some(&param.ty), type_ids, enum_ids, interner))
+            .collect(),
+        param_modes: function.params.iter().map(|param| param.mode).collect(),
+        ret: function
+            .ret_ty
+            .as_ref()
+            .map(|ty| ty_from_summary_with(Some(ty), type_ids, enum_ids, interner))
+            .unwrap_or(Ty::Void),
+        allowed: function.effects.allowed.clone(),
+        forbidden: function.effects.forbidden.clone(),
+        error_effects,
+        error_symbols,
+        profiles: function.profiles,
+        receiver_mode: function.receiver_mode.clone(),
     }
 }
