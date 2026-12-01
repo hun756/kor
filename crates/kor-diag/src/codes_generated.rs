@@ -81,6 +81,12 @@ pub enum DiagCode {
     ProfileConstructForbidden,
     /// E0304 (RFC-0002): Control-flow branches consume a linear (q = 1) resource asymmetrically.
     AsymmetricLinearBranch,
+    /// E0405 (RFC-0006): 'guard ... else' block must diverge with type 'never' (return or throw).
+    GuardElseMustDiverge,
+    /// E0422 (RFC-0006): 'try' applied to an expression that cannot fail with a Layer-1 error effect.
+    RedundantTry,
+    /// E0430 (RFC-0006): Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.
+    ControlFlowEscapesDefer,
 }
 
 #[rustfmt::skip]
@@ -124,6 +130,9 @@ impl DiagCode {
             Self::NonBoolCondition => "E0402",
             Self::ProfileConstructForbidden => "E0502",
             Self::AsymmetricLinearBranch => "E0304",
+            Self::GuardElseMustDiverge => "E0405",
+            Self::RedundantTry => "E0422",
+            Self::ControlFlowEscapesDefer => "E0430",
         }
     }
 
@@ -166,6 +175,9 @@ impl DiagCode {
             Self::NonBoolCondition => "RFC-0006",
             Self::ProfileConstructForbidden => "RFC-0000",
             Self::AsymmetricLinearBranch => "RFC-0002",
+            Self::GuardElseMustDiverge => "RFC-0006",
+            Self::RedundantTry => "RFC-0006",
+            Self::ControlFlowEscapesDefer => "RFC-0006",
         }
     }
 
@@ -208,6 +220,9 @@ impl DiagCode {
             Self::NonBoolCondition => "Condition of 'if' or 'while' must have type 'bool'.",
             Self::ProfileConstructForbidden => "Active profile forbids this language construct (e.g. recursion in .gpu).",
             Self::AsymmetricLinearBranch => "Control-flow branches consume a linear (q = 1) resource asymmetrically.",
+            Self::GuardElseMustDiverge => "'guard ... else' block must diverge with type 'never' (return or throw).",
+            Self::RedundantTry => "'try' applied to an expression that cannot fail with a Layer-1 error effect.",
+            Self::ControlFlowEscapesDefer => "Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.",
         }
     }
 
@@ -250,11 +265,14 @@ impl DiagCode {
             Self::NonBoolCondition => Severity::Error,
             Self::ProfileConstructForbidden => Severity::Error,
             Self::AsymmetricLinearBranch => Severity::Error,
+            Self::GuardElseMustDiverge => Severity::Error,
+            Self::RedundantTry => Severity::Error,
+            Self::ControlFlowEscapesDefer => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -296,6 +314,9 @@ impl DiagCode {
             "E0402" => Some(Self::NonBoolCondition),
             "E0502" => Some(Self::ProfileConstructForbidden),
             "E0304" => Some(Self::AsymmetricLinearBranch),
+            "E0405" => Some(Self::GuardElseMustDiverge),
+            "E0422" => Some(Self::RedundantTry),
+            "E0430" => Some(Self::ControlFlowEscapesDefer),
             _ => None,
         }
     }
