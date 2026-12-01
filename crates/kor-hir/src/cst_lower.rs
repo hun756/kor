@@ -453,20 +453,45 @@ impl HirLowerer<'_> {
                     .map(|expression| self.lower_expr(&expression)),
             }
         } else if let Some(guard) = stmt.guard_stmt() {
-            HirStmtKind::Guard {
-                cond: guard
-                    .cond()
-                    .map(|expression| self.lower_expr(&expression))
-                    .unwrap_or_else(|| self.lower_missing(span)),
-                else_block: guard
-                    .else_block()
-                    .map(|block| self.lower_block(&block))
-                    .unwrap_or(HirBlock {
-                        span,
-                        stmts: Vec::new(),
-                    }),
-                span,
+            if let Some(binding) = guard.if_const_binding() {
+                HirStmtKind::GuardConst {
+                    name: binding
+                        .name()
+                        .map(|token| self.interner.intern(token.text()))
+                        .unwrap_or_else(|| self.interner.intern("<missing>")),
+                    value: binding
+                        .value()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span)),
+                    else_block: guard
+                        .else_block()
+                        .map(|block| self.lower_block(&block))
+                        .unwrap_or(HirBlock {
+                            span,
+                            stmts: Vec::new(),
+                        }),
+                    span,
+                }
+            } else {
+                HirStmtKind::Guard {
+                    cond: guard
+                        .cond()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span)),
+                    else_block: guard
+                        .else_block()
+                        .map(|block| self.lower_block(&block))
+                        .unwrap_or(HirBlock {
+                            span,
+                            stmts: Vec::new(),
+                        }),
+                    span,
+                }
             }
+        } else if stmt.break_stmt().is_some() {
+            HirStmtKind::Break { span }
+        } else if stmt.continue_stmt().is_some() {
+            HirStmtKind::Continue { span }
         } else if let Some(defer) = stmt.defer_stmt() {
             let kind = match defer.kind().map(|token| token.kind()) {
                 Some(SyntaxKind::Errdefer) => DeferKind::Errdefer,
@@ -525,10 +550,17 @@ impl HirLowerer<'_> {
                 .right()
                 .map(|expression| self.lower_expr(&expression))
                 .unwrap_or_else(|| self.lower_missing(span));
-            HirExprKind::Binary {
-                op: binary_op(binary.op().map(|token| token.kind())),
-                lhs: left,
-                rhs: right,
+            if binary.op().map(|token| token.kind()) == Some(SyntaxKind::QuestionQuestion) {
+                HirExprKind::Coalesce {
+                    lhs: left,
+                    rhs: right,
+                }
+            } else {
+                HirExprKind::Binary {
+                    op: binary_op(binary.op().map(|token| token.kind())),
+                    lhs: left,
+                    rhs: right,
+                }
             }
         } else if let Some(call) = expression.call_expr() {
             let args = call
@@ -637,38 +669,7 @@ impl HirLowerer<'_> {
                 .unwrap_or_else(|| self.interner.intern("<missing>"));
             HirExprKind::FieldAccess { base, field: name }
         } else if let Some(if_expr) = expression.if_expr() {
-            let cond = if_expr
-                .cond()
-                .map(|expression| self.lower_expr(&expression))
-                .unwrap_or_else(|| self.lower_missing(span));
-            let then_block = if_expr
-                .then_branch()
-                .map(|block| self.lower_block(&block))
-                .unwrap_or(HirBlock {
-                    span,
-                    stmts: Vec::new(),
-                });
-            let else_branch = if_expr.else_branch().map(|branch| {
-                if let Some(nested) = branch.if_expr() {
-                    let id = self.lower_if(&nested);
-                    HirElse::If(id)
-                } else {
-                    HirElse::Block(
-                        branch
-                            .block()
-                            .map(|block| self.lower_block(&block))
-                            .unwrap_or(HirBlock {
-                                span,
-                                stmts: Vec::new(),
-                            }),
-                    )
-                }
-            });
-            HirExprKind::If {
-                cond,
-                then_block,
-                else_branch,
-            }
+            self.lower_if_kind(&if_expr)
         } else if let Some(while_expr) = expression.while_expr() {
             HirExprKind::While {
                 cond: while_expr
@@ -676,6 +677,16 @@ impl HirLowerer<'_> {
                     .map(|expression| self.lower_expr(&expression))
                     .unwrap_or_else(|| self.lower_missing(span)),
                 body: while_expr
+                    .body()
+                    .map(|block| self.lower_block(&block))
+                    .unwrap_or(HirBlock {
+                        span,
+                        stmts: Vec::new(),
+                    }),
+            }
+        } else if let Some(loop_expr) = expression.loop_expr() {
+            HirExprKind::Loop {
+                body: loop_expr
                     .body()
                     .map(|block| self.lower_block(&block))
                     .unwrap_or(HirBlock {
@@ -704,17 +715,13 @@ impl HirLowerer<'_> {
             span,
             kind: HirExprKind::Missing,
         });
-        let kind = self.lower_expr_kind_from_if(if_expr);
+        let kind = self.lower_if_kind(if_expr);
         self.module.exprs[id].kind = kind;
         id
     }
 
-    fn lower_expr_kind_from_if(&mut self, if_expr: &ast::IfExpr) -> HirExprKind {
+    fn lower_if_kind(&mut self, if_expr: &ast::IfExpr) -> HirExprKind {
         let span = span_of(if_expr.syntax());
-        let cond = if_expr
-            .cond()
-            .map(|expression| self.lower_expr(&expression))
-            .unwrap_or_else(|| self.lower_missing(span));
         let then_block = if_expr
             .then_branch()
             .map(|block| self.lower_block(&block))
@@ -737,10 +744,28 @@ impl HirLowerer<'_> {
                 )
             }
         });
-        HirExprKind::If {
-            cond,
-            then_block,
-            else_branch,
+        if let Some(binding) = if_expr.if_const_binding() {
+            HirExprKind::IfConst {
+                name: binding
+                    .name()
+                    .map(|token| self.interner.intern(token.text()))
+                    .unwrap_or_else(|| self.interner.intern("<missing>")),
+                value: binding
+                    .value()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                then_block,
+                else_branch,
+            }
+        } else {
+            HirExprKind::If {
+                cond: if_expr
+                    .cond()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+                then_block,
+                else_branch,
+            }
         }
     }
 
@@ -970,6 +995,10 @@ fn binary_op(kind: Option<SyntaxKind>) -> BinaryOp {
         Some(SyntaxKind::PlusPipe) => BinaryOp::AddSat,
         Some(SyntaxKind::MinusPipe) => BinaryOp::SubSat,
         Some(SyntaxKind::StarPipe) => BinaryOp::MulSat,
+        Some(SyntaxKind::PlusQuestion) => BinaryOp::AddChecked,
+        Some(SyntaxKind::MinusQuestion) => BinaryOp::SubChecked,
+        Some(SyntaxKind::StarQuestion) => BinaryOp::MulChecked,
+        Some(SyntaxKind::SlashQuestion) => BinaryOp::DivChecked,
         Some(SyntaxKind::EqEq) => BinaryOp::Eq,
         Some(SyntaxKind::BangEq) => BinaryOp::Ne,
         Some(SyntaxKind::Lt) => BinaryOp::Lt,

@@ -45,6 +45,19 @@ pub enum HirExprKind {
         scrutinee: HirExprId,
         arms: Vec<HirSwitchArm>,
     },
+    IfConst {
+        name: SymId,
+        value: HirExprId,
+        then_block: HirBlock,
+        else_branch: Option<HirElse>,
+    },
+    Loop {
+        body: HirBlock,
+    },
+    Coalesce {
+        lhs: HirExprId,
+        rhs: HirExprId,
+    },
     Deref(HirExprId),
     Move(HirExprId),
     Inout(HirExprId),
@@ -94,6 +107,10 @@ pub enum BinaryOp {
     AddSat,
     SubSat,
     MulSat,
+    AddChecked,
+    SubChecked,
+    MulChecked,
+    DivChecked,
     Eq,
     Ne,
     Lt,
@@ -158,6 +175,18 @@ pub enum HirStmtKind {
     Guard {
         cond: HirExprId,
         else_block: HirBlock,
+        span: TextSpan,
+    },
+    GuardConst {
+        name: SymId,
+        value: HirExprId,
+        else_block: HirBlock,
+        span: TextSpan,
+    },
+    Break {
+        span: TextSpan,
+    },
+    Continue {
         span: TextSpan,
     },
     Defer {
