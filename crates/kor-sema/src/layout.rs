@@ -270,6 +270,10 @@ pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) 
             .get(*id)
             .map(|info| ty_size_align(&info.backing, types, enums))
             .unwrap_or((1, 1)),
+        Ty::Option(inner) => {
+            let (size, align) = ty_size_align(inner, types, enums);
+            (size.saturating_add(1), align)
+        }
         Ty::Void | Ty::Never | Ty::Error => (0, 1),
     }
 }

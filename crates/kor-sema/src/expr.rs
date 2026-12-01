@@ -21,6 +21,7 @@ impl Checker<'_> {
         let Some(expr) = hir.exprs.get(expr_id) else {
             return Ty::Error;
         };
+        let expected_ctx = expected.clone();
         let ty = match &expr.kind {
             HirExprKind::IntLit(value) => {
                 let ty = expected.filter(|ty| ty.is_integer()).unwrap_or(Ty::I32);
@@ -33,7 +34,18 @@ impl Checker<'_> {
             }
             HirExprKind::BoolLit(_) => Ty::Bool,
             HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
-            HirExprKind::StringLit(_) | HirExprKind::Null => Ty::Error,
+            HirExprKind::StringLit(_) => Ty::Error,
+            HirExprKind::Null => match &expected_ctx {
+                Some(Ty::Option(_)) => expected_ctx.clone().unwrap_or(Ty::Error),
+                _ => {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        expr.span,
+                        "null requires an optional type",
+                    );
+                    Ty::Error
+                }
+            },
             HirExprKind::LocalRef(name) => match locals.get(name) {
                 Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
                     self.error(
@@ -217,11 +229,102 @@ impl Checker<'_> {
                     );
                 }
                 let mut body_locals = locals.clone();
+                self.loop_depth += 1;
                 self.check_block(body, None, &mut body_locals);
+                self.loop_depth -= 1;
                 Ty::Void
+            }
+            HirExprKind::Loop { body } => {
+                let mut body_locals = locals.clone();
+                self.loop_depth += 1;
+                self.check_block(body, None, &mut body_locals);
+                self.loop_depth -= 1;
+                Ty::Void
+            }
+            HirExprKind::IfConst {
+                name,
+                value,
+                then_block,
+                else_branch,
+            } => {
+                let value_ty = self.check_expr(*value, None, locals);
+                if let Some(inner) = value_ty.option_inner().cloned() {
+                    let mut then_locals = locals.clone();
+                    then_locals.insert(
+                        *name,
+                        LocalInfo {
+                            ty: inner.clone(),
+                            mutable: false,
+                            state: OwnershipState::Live,
+                        },
+                    );
+                    let then_ty =
+                        self.check_block(then_block, expected_ctx.clone(), &mut then_locals);
+                    let (else_ty, else_locals) = match else_branch {
+                        Some(kor_hir::HirElse::Block(block)) => {
+                            let mut else_locals = locals.clone();
+                            let else_ty =
+                                self.check_block(block, expected_ctx.clone(), &mut else_locals);
+                            (else_ty, else_locals)
+                        }
+                        Some(kor_hir::HirElse::If(if_expr)) => {
+                            let mut else_locals = locals.clone();
+                            let else_ty =
+                                self.check_expr(*if_expr, expected_ctx.clone(), &mut else_locals);
+                            (else_ty, else_locals)
+                        }
+                        None => (Ty::Void, locals.clone()),
+                    };
+                    self.merge_linear_branches(locals, &then_locals, &else_locals, expr.span);
+                    self.unify_branches(then_ty, else_ty, expr.span)
+                } else {
+                    self.error(
+                        DiagCode::ExpectedOptionalType,
+                        expr.span,
+                        "'if const' requires an optional value",
+                    );
+                    Ty::Error
+                }
+            }
+            HirExprKind::Coalesce { lhs, rhs } => {
+                let lhs_ty = self.check_expr(*lhs, None, locals);
+                if let Some(inner) = lhs_ty.option_inner().cloned() {
+                    let rhs_ty = self.check_expr(*rhs, Some(inner.clone()), locals);
+                    if rhs_ty == Ty::Never || rhs_ty == inner {
+                        inner
+                    } else if rhs_ty == Ty::Option(Box::new(inner.clone())) {
+                        Ty::Option(Box::new(inner))
+                    } else {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            expr.span,
+                            "'??' operands have incompatible types",
+                        );
+                        Ty::Error
+                    }
+                } else {
+                    let _ = self.check_expr(*rhs, None, locals);
+                    self.error(
+                        DiagCode::ExpectedOptionalType,
+                        expr.span,
+                        "left side of '??' must be optional",
+                    );
+                    Ty::Error
+                }
             }
             HirExprKind::Block(block) => self.check_block(block, expected, locals),
             HirExprKind::Missing => Ty::Error,
+        };
+        let ty = if matches!(ty, Ty::Error | Ty::Never) {
+            ty
+        } else if let Some(Ty::Option(expected_inner)) = &expected_ctx {
+            if **expected_inner == ty {
+                Ty::Option(expected_inner.clone())
+            } else {
+                ty
+            }
+        } else {
+            ty
         };
         if let Some(slot) = self.typed_exprs.get_mut(expr_id.into_usize()) {
             *slot = ty.clone();
@@ -369,6 +472,47 @@ impl Checker<'_> {
             self.require_type(rhs_ty, lhs_ty, rhs);
             return Ty::Void;
         }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            let lhs_null = self.is_null_expr(lhs);
+            let rhs_null = self.is_null_expr(rhs);
+            if lhs_null != rhs_null {
+                let other = if lhs_null { rhs } else { lhs };
+                let null_expr = if lhs_null { lhs } else { rhs };
+                let other_ty = self.check_expr(other, None, locals);
+                let _ = self.check_expr(null_expr, Some(other_ty), locals);
+                return Ty::Bool;
+            }
+        }
+        if matches!(
+            op,
+            BinaryOp::AddChecked
+                | BinaryOp::SubChecked
+                | BinaryOp::MulChecked
+                | BinaryOp::DivChecked
+        ) {
+            let lhs_ty = self.check_expr(lhs, None, locals);
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
+                return Ty::Error;
+            }
+            if !lhs_ty.is_integer() || !rhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "checked arithmetic requires integer operands",
+                );
+                return Ty::Error;
+            }
+            if lhs_ty != rhs_ty {
+                self.error(
+                    DiagCode::ImplicitNumericConversion,
+                    span,
+                    "checked arithmetic operands must share one integer type",
+                );
+                return Ty::Error;
+            }
+            return Ty::Option(Box::new(lhs_ty));
+        }
         let lhs_ty = self.check_expr(lhs, None, locals);
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
         match op {
@@ -389,6 +533,14 @@ impl Checker<'_> {
             | BinaryOp::Le
             | BinaryOp::Gt
             | BinaryOp::Ge => {
+                if matches!(lhs_ty, Ty::Option(_)) || matches!(rhs_ty, Ty::Option(_)) {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "optionals can only be compared with null",
+                    );
+                    return Ty::Error;
+                }
                 self.require_type(rhs_ty, lhs_ty, rhs);
                 Ty::Bool
             }
@@ -428,6 +580,13 @@ impl Checker<'_> {
             BinaryOp::Other => Ty::Error,
             _ => Ty::Error,
         }
+    }
+
+    fn is_null_expr(&self, expr: HirExprId) -> bool {
+        matches!(
+            self.hir.exprs.get(expr).map(|node| &node.kind),
+            Some(HirExprKind::Null)
+        )
     }
 
     fn check_assignment_target(

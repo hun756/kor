@@ -87,6 +87,7 @@ pub fn check_module(
         defer_depth: 0,
         try_depth: 0,
         catch_depth: 0,
+        loop_depth: 0,
         observed_errors: BTreeSet::new(),
         file,
         typed_functions: Vec::new(),
@@ -136,6 +137,7 @@ struct Checker<'a> {
     defer_depth: usize,
     try_depth: usize,
     catch_depth: usize,
+    loop_depth: usize,
     observed_errors: BTreeSet<EnumId>,
     file: FileId,
     typed_functions: Vec<TypedFunction>,
@@ -161,6 +163,7 @@ impl Checker<'_> {
         self.defer_depth = 0;
         self.try_depth = 0;
         self.catch_depth = 0;
+        self.loop_depth = 0;
         self.observed_errors.clear();
 
         if self.allowed.intersection(&self.forbidden).next().is_some() {
@@ -264,6 +267,16 @@ impl Checker<'_> {
         if else_ty == Ty::Never {
             return then_ty;
         }
+        if let Ty::Option(inner) = &then_ty
+            && **inner == else_ty
+        {
+            return then_ty;
+        }
+        if let Ty::Option(inner) = &else_ty
+            && **inner == then_ty
+        {
+            return else_ty;
+        }
         if then_ty == else_ty {
             then_ty
         } else if then_ty.is_numeric() && else_ty.is_numeric() {
@@ -289,6 +302,11 @@ impl Checker<'_> {
             || expected == Ty::Error
             || actual == Ty::Never
             || expected == Ty::Never
+        {
+            return;
+        }
+        if let Ty::Option(inner) = &expected
+            && **inner == actual
         {
             return;
         }

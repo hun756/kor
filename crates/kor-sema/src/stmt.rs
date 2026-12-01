@@ -123,6 +123,58 @@ impl Checker<'_> {
                 }
                 Ty::Void
             }
+            HirStmtKind::GuardConst {
+                name,
+                value,
+                else_block,
+                span: guard_span,
+            } => {
+                let value_ty = self.check_expr(*value, None, locals);
+                let inner = value_ty.option_inner().cloned();
+                if inner.is_none() {
+                    self.error(
+                        DiagCode::ExpectedOptionalType,
+                        *guard_span,
+                        "'guard const' requires an optional value",
+                    );
+                }
+                let mut else_locals = locals.clone();
+                let else_ty = self.check_block(else_block, None, &mut else_locals);
+                if else_ty != Ty::Never {
+                    self.error(
+                        DiagCode::GuardElseMustDiverge,
+                        *guard_span,
+                        "guard else block must diverge with return or throw",
+                    );
+                }
+                if let Some(inner) = inner {
+                    locals.insert(
+                        *name,
+                        LocalInfo {
+                            ty: inner,
+                            mutable: false,
+                            state: OwnershipState::Live,
+                        },
+                    );
+                }
+                Ty::Void
+            }
+            HirStmtKind::Break { span } | HirStmtKind::Continue { span } => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        DiagCode::ControlFlowEscapesDefer,
+                        *span,
+                        "break and continue are forbidden inside defer/errdefer/okdefer",
+                    );
+                } else if self.loop_depth == 0 {
+                    self.error(
+                        DiagCode::BreakOrContinueOutsideLoop,
+                        *span,
+                        "break and continue are only allowed inside a loop",
+                    );
+                }
+                Ty::Never
+            }
             HirStmtKind::Defer { body, .. } => {
                 let mut defer_locals = locals.clone();
                 self.defer_depth += 1;

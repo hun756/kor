@@ -60,16 +60,21 @@ pub(crate) fn ty_from_summary_with(
     let Some(summary) = summary else {
         return Ty::Error;
     };
-    if summary.pointer {
-        return Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name, type_ids, enum_ids, interner)),
-            mutable: true,
-        };
-    }
-    if summary.optional || summary.array {
+    if summary.array {
         return Ty::Error;
     }
-    ty_from_name(&summary.name, type_ids, enum_ids, interner)
+    let mut ty = if summary.pointer {
+        Ty::Ptr {
+            inner: Box::new(ty_from_name(&summary.name, type_ids, enum_ids, interner)),
+            mutable: true,
+        }
+    } else {
+        ty_from_name(&summary.name, type_ids, enum_ids, interner)
+    };
+    if summary.optional {
+        ty = Ty::Option(Box::new(ty));
+    }
+    ty
 }
 
 fn ty_from_name(

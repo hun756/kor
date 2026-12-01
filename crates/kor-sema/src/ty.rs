@@ -35,6 +35,7 @@ pub enum Ty {
     F32,
     F64,
     Ptr { inner: Box<Ty>, mutable: bool },
+    Option(Box<Ty>),
     Aggregate(TypeId),
     Enum(EnumId),
     Never,
@@ -73,6 +74,14 @@ impl Ty {
         self.is_integer() || self.is_float()
     }
 
+    pub fn option_inner(&self) -> Option<&Ty> {
+        if let Self::Option(inner) = self {
+            Some(inner)
+        } else {
+            None
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Void => "void",
@@ -90,6 +99,7 @@ impl Ty {
             Self::F32 => "f32",
             Self::F64 => "f64",
             Self::Ptr { .. } => "ptr",
+            Self::Option(_) => "optional",
             Self::Aggregate(_) => "aggregate",
             Self::Enum(_) => "enum",
             Self::Never => "never",
