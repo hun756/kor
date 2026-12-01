@@ -298,6 +298,17 @@ fn elem_stride_of(ty: &Ty) -> u32 {
     }
 }
 
+fn float_ty_of(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::F32 | Ty::F64 => Some(ty.clone()),
+        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => match **backing {
+            Ty::F32 | Ty::F64 => Some((**backing).clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn lower_array_lit(
     lowerer: &mut Lowerer<'_>,
     elems: &[HirExprId],
@@ -1034,6 +1045,25 @@ fn lower_binary(
     }
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
+    if float_ty_of(&lowerer.typed.expr_ty(lhs)).is_some() {
+        let float_op = match op {
+            BinaryOp::Add => Some(KirOp::FAdd(lhs_value, rhs_value)),
+            BinaryOp::Sub => Some(KirOp::FSub(lhs_value, rhs_value)),
+            BinaryOp::Mul => Some(KirOp::FMul(lhs_value, rhs_value)),
+            BinaryOp::Div => Some(KirOp::FDiv(lhs_value, rhs_value)),
+            BinaryOp::Eq => Some(KirOp::FCmpEq(lhs_value, rhs_value)),
+            BinaryOp::Ne => Some(KirOp::FCmpNe(lhs_value, rhs_value)),
+            BinaryOp::Lt => Some(KirOp::FCmpLt(lhs_value, rhs_value)),
+            BinaryOp::Le => Some(KirOp::FCmpLe(lhs_value, rhs_value)),
+            BinaryOp::Gt => Some(KirOp::FCmpGt(lhs_value, rhs_value)),
+            BinaryOp::Ge => Some(KirOp::FCmpGe(lhs_value, rhs_value)),
+            _ => None,
+        };
+        if let Some(float_op) = float_op {
+            let ty = lowerer.typed.expr_ty(expr);
+            return emit_binary_value(lowerer, float_op, &ty);
+        }
+    }
     let op = match op {
         BinaryOp::Add => KirOp::AddExact(lhs_value, rhs_value),
         BinaryOp::Sub => KirOp::SubExact(lhs_value, rhs_value),
