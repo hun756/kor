@@ -3,14 +3,18 @@
 
 //! Semantic analysis for KOR-0 expressions, effects, and profiles.
 
+pub mod layout;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use kor_base::{FileId, Interner, SymId, TextSpan};
+use kor_base::{Arena, FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{
     BinaryOp, HirBlock, HirExprId, HirExprKind, HirFuncId, HirModule, HirStmt, HirStmtKind,
-    ItemTree, PROFILE_GPU, ParamMode, ProfileSet, TypeRefSummary, UnaryOp, Visibility,
+    ItemTree, PROFILE_GPU, ParamMode, ProfileSet, TypeDeclKind, TypeRefSummary, UnaryOp,
+    Visibility,
 };
+use layout::{TypeId, TypeInfo, build_type_table};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
@@ -29,6 +33,7 @@ pub enum Ty {
     F32,
     F64,
     Ptr { inner: Box<Ty>, mutable: bool },
+    Aggregate(TypeId),
     Error,
 }
 
@@ -81,6 +86,7 @@ impl Ty {
             Self::F32 => "f32",
             Self::F64 => "f64",
             Self::Ptr { .. } => "ptr",
+            Self::Aggregate(_) => "aggregate",
             Self::Error => "<error>",
         }
     }
@@ -89,6 +95,7 @@ impl Ty {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSignature {
     pub params: Vec<Ty>,
+    pub param_modes: Vec<ParamMode>,
     pub ret: Ty,
     pub allowed_effects: BTreeSet<SymId>,
     pub forbidden_effects: BTreeSet<SymId>,
@@ -102,12 +109,25 @@ pub struct TypedFunction {
     pub signature: FunctionSignature,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedModule {
     pub module_path: Option<Vec<SymId>>,
     pub profiles: ProfileSet,
     pub functions: Vec<TypedFunction>,
     pub expr_types: Vec<Ty>,
+    pub types: Arena<TypeInfo>,
+}
+
+impl Default for TypedModule {
+    fn default() -> Self {
+        Self {
+            module_path: None,
+            profiles: ProfileSet::default(),
+            functions: Vec::new(),
+            expr_types: Vec::new(),
+            types: Arena::new(),
+        }
+    }
 }
 
 impl TypedModule {
@@ -122,16 +142,30 @@ impl TypedModule {
 #[derive(Debug, Clone)]
 struct FunctionInfo {
     params: Vec<Ty>,
+    param_modes: Vec<ParamMode>,
     ret: Ty,
     allowed: BTreeSet<SymId>,
     forbidden: BTreeSet<SymId>,
     profiles: ProfileSet,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnershipState {
+    Live,
+    Moved(TextSpan),
+}
+
 #[derive(Debug, Clone)]
 struct LocalInfo {
     ty: Ty,
     mutable: bool,
+    state: OwnershipState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlacePath {
+    root: SymId,
+    fields: Vec<SymId>,
 }
 
 pub fn check_module(
@@ -140,6 +174,7 @@ pub fn check_module(
     file: FileId,
     interner: &Interner,
 ) -> (TypedModule, DiagnosticBag) {
+    let (types, type_ids, type_diagnostics) = build_type_table(hir, interner, file);
     let mut functions = BTreeMap::new();
     for function in &item_tree.functions {
         functions.insert(
@@ -148,12 +183,13 @@ pub fn check_module(
                 params: function
                     .params
                     .iter()
-                    .map(|param| ty_from_summary(Some(&param.ty)))
+                    .map(|param| ty_from_summary_with(Some(&param.ty), &type_ids, interner))
                     .collect(),
+                param_modes: function.params.iter().map(|param| param.mode).collect(),
                 ret: function
                     .ret_ty
                     .as_ref()
-                    .map(|ty| ty_from_summary(Some(ty)))
+                    .map(|ty| ty_from_summary_with(Some(ty), &type_ids, interner))
                     .unwrap_or(Ty::Void),
                 allowed: function.effects.allowed.clone(),
                 forbidden: function.effects.forbidden.clone(),
@@ -165,8 +201,10 @@ pub fn check_module(
         hir,
         interner,
         functions,
+        types,
+        type_ids,
         typed_exprs: vec![Ty::Error; hir.exprs.len()],
-        diagnostics: DiagnosticBag::default(),
+        diagnostics: type_diagnostics,
         current: BTreeMap::new(),
         current_func: None,
         allowed: BTreeSet::new(),
@@ -191,6 +229,7 @@ pub fn check_module(
             profiles: item_tree.profiles,
             functions: checker.typed_functions,
             expr_types: checker.typed_exprs,
+            types: checker.types,
         },
         checker.diagnostics,
     )
@@ -200,6 +239,8 @@ struct Checker<'a> {
     hir: &'a HirModule,
     interner: &'a Interner,
     functions: BTreeMap<SymId, FunctionInfo>,
+    types: Arena<TypeInfo>,
+    type_ids: BTreeMap<SymId, TypeId>,
     typed_exprs: Vec<Ty>,
     diagnostics: DiagnosticBag,
     current: BTreeMap<SymId, LocalInfo>,
@@ -245,18 +286,29 @@ impl Checker<'_> {
                 LocalInfo {
                     ty: ty.clone(),
                     mutable: param.mode == ParamMode::Inout,
+                    state: OwnershipState::Live,
                 },
             );
         }
         let mut locals = self.current.clone();
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
         self.current = locals;
+        for (name, local) in self.current.clone() {
+            if self.is_linear_ty(&local.ty) && local.state == OwnershipState::Live {
+                self.error(
+                    DiagCode::UnconsumedLinearResource,
+                    function.span,
+                    format!("linear value `{}` is not consumed", self.resolve(name)),
+                );
+            }
+        }
         self.typed_functions.push(TypedFunction {
             func: func_id,
             name: function.name,
             visibility: function.visibility,
             signature: FunctionSignature {
                 params: info.params,
+                param_modes: info.param_modes,
                 ret: info.ret,
                 allowed_effects: info.allowed,
                 forbidden_effects: info.forbidden,
@@ -293,7 +345,9 @@ impl Checker<'_> {
                 ty,
                 init,
             } => {
-                let declared = ty.as_ref().map(|summary| ty_from_summary(Some(summary)));
+                let declared = ty
+                    .as_ref()
+                    .map(|summary| self.ty_from_summary(Some(summary)));
                 let init_ty = self.check_expr(*init, declared.clone(), locals);
                 if let Some(declared) = declared.clone() {
                     self.require_type(init_ty.clone(), declared, *init);
@@ -304,6 +358,7 @@ impl Checker<'_> {
                     LocalInfo {
                         ty: binding_ty,
                         mutable: *is_mut,
+                        state: OwnershipState::Live,
                     },
                 );
                 Ty::Void
@@ -313,6 +368,13 @@ impl Checker<'_> {
                     Some(value) => {
                         let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
                         self.require_type(actual, self.return_ty.clone(), *value);
+                        if let Some(path) = self.place_path(*value)
+                            && path.fields.is_empty()
+                            && let Some(local) = locals.get_mut(&path.root)
+                            && self.is_move_only_ty(&local.ty)
+                        {
+                            local.state = OwnershipState::Moved(stmt.span);
+                        }
                     }
                     None if self.return_ty != Ty::Void => {
                         self.error(
@@ -352,6 +414,14 @@ impl Checker<'_> {
             HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
             HirExprKind::StringLit(_) | HirExprKind::Null => Ty::Error,
             HirExprKind::LocalRef(name) => match locals.get(&name) {
+                Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
+                    self.error(
+                        DiagCode::ImplicitCopyOfMoveOnly,
+                        expr.span,
+                        format!("`{}` was moved and cannot be used", self.resolve(name)),
+                    );
+                    Ty::Error
+                }
                 Some(local) => local.ty.clone(),
                 None => {
                     self.error(
@@ -381,6 +451,18 @@ impl Checker<'_> {
                 self.check_binary(op, lhs, rhs, expr.span, locals)
             }
             HirExprKind::Call { callee, args } => self.check_call(callee, &args, expr.span, locals),
+            HirExprKind::Move(inner) => {
+                let ty = self.check_expr(inner, None, locals);
+                self.move_root(inner, expr.span, locals);
+                ty
+            }
+            HirExprKind::Inout(inner) => self.check_expr(inner, None, locals),
+            HirExprKind::StructLit { type_name, fields } => {
+                self.check_struct_lit(type_name, &fields, expr.span, locals)
+            }
+            HirExprKind::FieldAccess { base, field } => {
+                self.check_field_access(base, field, expr.span, locals)
+            }
             HirExprKind::Deref(base) => {
                 let base_ty = self.check_expr(base, None, locals);
                 match base_ty {
@@ -411,19 +493,21 @@ impl Checker<'_> {
                 }
                 let mut then_locals = locals.clone();
                 let then_ty = self.check_block(&then_block, expected.clone(), &mut then_locals);
-                match else_branch {
+                let (else_ty, else_locals) = match else_branch {
                     Some(kor_hir::HirElse::Block(block)) => {
                         let mut else_locals = locals.clone();
                         let else_ty = self.check_block(&block, expected.clone(), &mut else_locals);
-                        self.unify_branches(then_ty, else_ty, expr.span)
+                        (else_ty, else_locals)
                     }
                     Some(kor_hir::HirElse::If(if_expr)) => {
                         let mut else_locals = locals.clone();
                         let else_ty = self.check_expr(if_expr, expected.clone(), &mut else_locals);
-                        self.unify_branches(then_ty, else_ty, expr.span)
+                        (else_ty, else_locals)
                     }
-                    None => Ty::Void,
-                }
+                    None => (Ty::Void, locals.clone()),
+                };
+                self.merge_linear_branches(locals, &then_locals, &else_locals, expr.span);
+                self.unify_branches(then_ty, else_ty, expr.span)
             }
             HirExprKind::While { cond, body } => {
                 let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
@@ -448,6 +532,184 @@ impl Checker<'_> {
             *slot = ty.clone();
         }
         ty
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        type_name: SymId,
+        fields: &[(SymId, HirExprId)],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(type_id) = self.type_ids.get(&type_name).copied() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("undefined type `{}`", self.resolve(type_name)),
+            );
+            return Ty::Error;
+        };
+        let Some(info) = self.types.get(type_id).cloned() else {
+            return Ty::Error;
+        };
+        let mut seen = BTreeSet::new();
+        for (name, value) in fields {
+            if !seen.insert(*name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("duplicate field `{}`", self.resolve(*name)),
+                );
+                continue;
+            }
+            let Some((_, field_ty)) = info
+                .fields
+                .iter()
+                .find(|(field_name, _)| field_name == name)
+            else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!("unknown field `{}`", self.resolve(*name)),
+                );
+                continue;
+            };
+            let actual = self.check_expr(*value, Some(field_ty.clone()), locals);
+            self.require_type(actual, field_ty.clone(), *value);
+        }
+        for (field_name, _) in &info.fields {
+            if !seen.contains(field_name) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    format!("missing field `{}`", self.resolve(*field_name)),
+                );
+            }
+        }
+        Ty::Aggregate(type_id)
+    }
+
+    fn check_field_access(
+        &mut self,
+        base: HirExprId,
+        field: SymId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let base_ty = self.check_expr(base, None, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        let Some(info) = self.type_info(&base_ty).cloned() else {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "field access requires an aggregate value",
+            );
+            return Ty::Error;
+        };
+        match info
+            .fields
+            .iter()
+            .find(|(field_name, _)| field_name == &field)
+        {
+            Some((_, ty)) => ty.clone(),
+            None => {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!("unknown field `{}`", self.resolve(field)),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn move_root(
+        &mut self,
+        expr: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) {
+        if let Some(path) = self.place_path(expr)
+            && let Some(local) = locals.get_mut(&path.root)
+        {
+            local.state = OwnershipState::Moved(span);
+        }
+    }
+
+    fn place_path(&self, expr: HirExprId) -> Option<PlacePath> {
+        let expr = self.hir.exprs.get(expr)?;
+        match &expr.kind {
+            HirExprKind::LocalRef(name) => Some(PlacePath {
+                root: *name,
+                fields: Vec::new(),
+            }),
+            HirExprKind::FieldAccess { base, field } => {
+                let mut path = self.place_path(*base)?;
+                path.fields.push(*field);
+                Some(path)
+            }
+            HirExprKind::Move(inner) | HirExprKind::Inout(inner) | HirExprKind::Deref(inner) => {
+                self.place_path(*inner)
+            }
+            _ => None,
+        }
+    }
+
+    fn path_type(&self, path: &PlacePath, locals: &BTreeMap<SymId, LocalInfo>) -> Option<Ty> {
+        let mut ty = locals.get(&path.root)?.ty.clone();
+        for field in &path.fields {
+            let info = self.type_info(&ty)?;
+            ty = info
+                .fields
+                .iter()
+                .find(|(name, _)| name == field)
+                .map(|(_, ty)| ty.clone())?;
+        }
+        Some(ty)
+    }
+
+    fn paths_overlap(left: &PlacePath, right: &PlacePath) -> bool {
+        if left.root != right.root {
+            return false;
+        }
+        let common = left.fields.len().min(right.fields.len());
+        left.fields[..common] == right.fields[..common]
+    }
+
+    fn merge_linear_branches(
+        &mut self,
+        parent: &mut BTreeMap<SymId, LocalInfo>,
+        then_locals: &BTreeMap<SymId, LocalInfo>,
+        else_locals: &BTreeMap<SymId, LocalInfo>,
+        span: TextSpan,
+    ) {
+        for (name, local) in parent.iter_mut() {
+            if !self.is_linear_ty(&local.ty) {
+                continue;
+            }
+            let then_state = then_locals.get(name).map(|local| local.state);
+            let else_state = else_locals.get(name).map(|local| local.state);
+            match (then_state, else_state) {
+                (Some(OwnershipState::Moved(_)), Some(OwnershipState::Moved(_))) => {
+                    local.state = OwnershipState::Moved(span);
+                }
+                (Some(OwnershipState::Moved(_)), Some(OwnershipState::Live))
+                | (Some(OwnershipState::Live), Some(OwnershipState::Moved(_))) => {
+                    self.error(
+                        DiagCode::AsymmetricLinearBranch,
+                        span,
+                        format!(
+                            "linear value `{}` is consumed in only one branch",
+                            self.resolve(*name)
+                        ),
+                    );
+                    local.state = OwnershipState::Moved(span);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn check_binary(
@@ -537,33 +799,44 @@ impl Checker<'_> {
         lhs: HirExprId,
         locals: &BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
-        let Some(expr) = self.hir.exprs.get(lhs).cloned() else {
-            return Ty::Error;
-        };
-        let HirExprKind::LocalRef(name) = expr.kind else {
+        let Some(path) = self.place_path(lhs) else {
             self.error(
                 DiagCode::TypeMismatch,
-                expr.span,
-                "assignment target must be a local binding",
+                self.hir
+                    .exprs
+                    .get(lhs)
+                    .map(|expr| expr.span)
+                    .unwrap_or(TextSpan::new(0, 0)),
+                "assignment target must be a place",
             );
             return Ty::Error;
         };
-        let Some(local) = locals.get(&name) else {
+        let Some(local) = locals.get(&path.root) else {
             self.error(
                 DiagCode::UndefinedSymbol,
-                expr.span,
-                format!("undefined symbol `{}`", self.resolve(name)),
+                self.hir
+                    .exprs
+                    .get(lhs)
+                    .map(|expr| expr.span)
+                    .unwrap_or(TextSpan::new(0, 0)),
+                format!("undefined symbol `{}`", self.resolve(path.root)),
             );
             return Ty::Error;
         };
         if !local.mutable {
+            let span = self
+                .hir
+                .exprs
+                .get(lhs)
+                .map(|expr| expr.span)
+                .unwrap_or(TextSpan::new(0, 0));
             self.error(
                 DiagCode::AssignToImmutable,
-                expr.span,
+                span,
                 "cannot assign to an immutable binding or input parameter",
             );
         }
-        local.ty.clone()
+        self.path_type(&path, locals).unwrap_or(Ty::Error)
     }
 
     fn check_call(
@@ -573,6 +846,31 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        if self.resolve(callee) == "consume" {
+            if args.len() != 1 {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "consume expects exactly one move argument",
+                );
+                return Ty::Void;
+            }
+            let arg = args[0];
+            let is_move = self
+                .hir
+                .exprs
+                .get(arg)
+                .is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+            if !is_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "consume requires an explicit move",
+                );
+            }
+            let _ = self.check_expr(arg, None, locals);
+            return Ty::Void;
+        }
         let Some(info) = self.functions.get(&callee).cloned() else {
             self.error(
                 DiagCode::UndefinedSymbol,
@@ -609,7 +907,67 @@ impl Checker<'_> {
                 "call argument count does not match the callee",
             );
         }
-        for (arg, expected) in args.iter().zip(&info.params) {
+
+        let mut arg_paths = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let mode = info
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            if let Some(path) = self.place_path(*arg) {
+                if matches!(mode, ParamMode::Inout | ParamMode::Out)
+                    && let Some(local) = locals.get(&path.root)
+                    && !local.mutable
+                {
+                    self.error(
+                        DiagCode::AssignToImmutable,
+                        self.hir
+                            .exprs
+                            .get(*arg)
+                            .map(|expr| expr.span)
+                            .unwrap_or(span),
+                        "cannot pass an immutable place by inout/out",
+                    );
+                }
+                arg_paths.push((path, mode));
+            }
+        }
+        for left in 0..arg_paths.len() {
+            for right in (left + 1)..arg_paths.len() {
+                let (left_path, left_mode) = &arg_paths[left];
+                let (right_path, right_mode) = &arg_paths[right];
+                if (matches!(left_mode, ParamMode::Inout | ParamMode::Out)
+                    || matches!(right_mode, ParamMode::Inout | ParamMode::Out))
+                    && Self::paths_overlap(left_path, right_path)
+                {
+                    self.error(
+                        DiagCode::ExclusivityViolation,
+                        span,
+                        "overlapping inout/out arguments",
+                    );
+                }
+            }
+        }
+
+        for (index, (arg, expected)) in args.iter().zip(&info.params).enumerate() {
+            let mode = info
+                .param_modes
+                .get(index)
+                .copied()
+                .unwrap_or(ParamMode::In);
+            let is_move = self
+                .hir
+                .exprs
+                .get(*arg)
+                .is_some_and(|expr| matches!(expr.kind, HirExprKind::Move(_)));
+            if mode == ParamMode::Move && self.is_move_only_ty(expected) && !is_move {
+                self.error(
+                    DiagCode::ImplicitCopyOfMoveOnly,
+                    span,
+                    "move-only argument requires an explicit move",
+                );
+            }
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
             self.require_type(actual, expected.clone(), *arg);
         }
@@ -668,6 +1026,48 @@ impl Checker<'_> {
         }
     }
 
+    fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
+        ty_from_summary_with(summary, &self.type_ids, self.interner)
+    }
+
+    fn type_info(&self, ty: &Ty) -> Option<&TypeInfo> {
+        match ty {
+            Ty::Aggregate(id) => self.types.get(*id),
+            _ => None,
+        }
+    }
+
+    fn is_move_only_ty(&self, ty: &Ty) -> bool {
+        let mut visited = BTreeSet::new();
+        self.type_flag(ty, false, &mut visited)
+    }
+
+    fn is_linear_ty(&self, ty: &Ty) -> bool {
+        let mut visited = BTreeSet::new();
+        self.type_flag(ty, true, &mut visited)
+    }
+
+    fn type_flag(&self, ty: &Ty, linear: bool, visited: &mut BTreeSet<TypeId>) -> bool {
+        let Ty::Aggregate(id) = ty else {
+            return false;
+        };
+        if !visited.insert(*id) {
+            return false;
+        }
+        let Some(info) = self.types.get(*id) else {
+            return false;
+        };
+        if linear && info.kind == TypeDeclKind::LinearClass {
+            return true;
+        }
+        if !linear && info.kind != TypeDeclKind::Struct {
+            return true;
+        }
+        info.fields
+            .iter()
+            .any(|(_, field)| self.type_flag(field, linear, visited))
+    }
+
     fn effects_contain(&self, name: &str) -> bool {
         self.allowed
             .iter()
@@ -685,40 +1085,36 @@ impl Checker<'_> {
     }
 }
 
-fn ty_from_summary(summary: Option<&TypeRefSummary>) -> Ty {
+fn ty_from_summary_with(
+    summary: Option<&TypeRefSummary>,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    interner: &Interner,
+) -> Ty {
     let Some(summary) = summary else {
         return Ty::Error;
     };
     if summary.pointer {
         return Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name)),
+            inner: Box::new(ty_from_name(&summary.name, type_ids, interner)),
             mutable: true,
         };
     }
     if summary.optional || summary.array {
         return Ty::Error;
     }
-    ty_from_name(&summary.name)
+    ty_from_name(&summary.name, type_ids, interner)
 }
 
-fn ty_from_name(name: &str) -> Ty {
-    match name.trim() {
-        "void" => Ty::Void,
-        "bool" => Ty::Bool,
-        "i8" => Ty::I8,
-        "i16" => Ty::I16,
-        "i32" => Ty::I32,
-        "i64" => Ty::I64,
-        "u8" => Ty::U8,
-        "u16" => Ty::U16,
-        "u32" => Ty::U32,
-        "u64" => Ty::U64,
-        "isize" => Ty::Isize,
-        "usize" => Ty::Usize,
-        "f32" => Ty::F32,
-        "f64" => Ty::F64,
-        _ => Ty::Error,
+fn ty_from_name(name: &str, type_ids: &BTreeMap<SymId, TypeId>, interner: &Interner) -> Ty {
+    if let Some(primitive) = layout::primitive_type(name) {
+        return primitive;
     }
+    let symbol = interner.intern(name.trim());
+    type_ids
+        .get(&symbol)
+        .copied()
+        .map(Ty::Aggregate)
+        .unwrap_or(Ty::Error)
 }
 
 #[cfg(test)]
@@ -759,6 +1155,20 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code == DiagCode::TypeMismatch)
         );
+    }
+
+    #[test]
+    fn accepts_struct_field_and_disjoint_inout_access() {
+        let source = "@profile(.native)\nmodule geom.point\n\nexport struct Point {\n    export x: i32\n    export y: i32\n}\n\nexport func swapI32(inout a: i32, inout b: i32) {\n    const tmp = a\n    a = b\n    b = tmp\n}\n\nexport func translate(inout p: Point, dx: i32, dy: i32) {\n    p.x += dx\n    p.y += dy\n}\n\nexport func main(): i32 {\n    let p = Point { x: 10, y: 30 }\n    swapI32(inout p.x, inout p.y)\n    translate(inout p, 2, 10)\n    return p.x + p.y\n}\n";
+        let (_, diagnostics) = check(source);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    }
+
+    #[test]
+    fn accepts_linear_move_and_consume() {
+        let source = "@profile(.native)\nmodule tx.linear_demo\n\nexport linear class DbTx {\n    export id: i32\n}\n\nexport func commitTx(move tx: DbTx): i32 {\n    const res = tx.id + 100\n    consume(move tx)\n    return res\n}\n\nexport func main(): i32 {\n    const tx = DbTx { id: 42 }\n    return commitTx(move tx)\n}\n";
+        let (_, diagnostics) = check(source);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
     }
 
     #[test]
