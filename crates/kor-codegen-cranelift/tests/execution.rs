@@ -143,6 +143,115 @@ fn call_module() -> Omega {
     builder.finish()
 }
 
+fn array_slice_module() -> Omega {
+    let mut builder = KirBuilder::new("array_slice");
+    let i64_ty = builder.ty(KirType::I64);
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let array_ty = builder.ty(KirType::Array {
+        elem: i64_ty,
+        len: 4,
+        stride: 8,
+        align: 8,
+    });
+    let array_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: array_ty,
+        mutable: true,
+    });
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: i64_ty,
+        mutable: false,
+    });
+    let slice_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: false,
+    });
+    let elem_mut_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i64_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: array_ty }, vec![array_ptr_ty])
+        .unwrap()[0];
+    let mut mem = memory;
+    for index in 0..4 {
+        let idx = builder.emit_const_int(usize_ty, index).unwrap();
+        let ptr = builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: slot,
+                    index: idx,
+                    elem_stride: 8,
+                },
+                vec![elem_mut_ty],
+            )
+            .unwrap()[0];
+        mem = builder
+            .emit_op(KirOp::MemStore { mem, ptr, value: x }, vec![state_ty])
+            .unwrap()[0];
+    }
+    let len = builder.emit_const_int(usize_ty, 4).unwrap();
+    let slice = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: slot,
+                len,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    let data = builder
+        .emit_op(KirOp::SlicePtr(slice), vec![slice_ptr_ty])
+        .unwrap()[0];
+    let length = builder
+        .emit_op(KirOp::SliceLen(slice), vec![usize_ty])
+        .unwrap()[0];
+    let mut sum = builder.emit_const_int(i64_ty, 0).unwrap();
+    for index in 0..4 {
+        let idx = builder.emit_const_int(usize_ty, index).unwrap();
+        builder
+            .emit_op(
+                KirOp::BoundsCheck {
+                    index: idx,
+                    len: length,
+                },
+                Vec::new(),
+            )
+            .unwrap();
+        let ptr = builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: data,
+                    index: idx,
+                    elem_stride: 8,
+                },
+                vec![slice_ptr_ty],
+            )
+            .unwrap()[0];
+        let loaded = builder
+            .emit_op(KirOp::MemLoad { mem, ptr }, vec![i64_ty, state_ty])
+            .unwrap();
+        mem = loaded[1];
+        sum = builder
+            .emit_op(KirOp::AddWrap(sum, loaded[0]), vec![i64_ty])
+            .unwrap()[0];
+    }
+    builder.emit_op(KirOp::Consume(mem), Vec::new()).unwrap();
+    builder.finish_region(root, vec![sum]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i64_ty, state_ty], vec![i64_ty]);
+    finish_lambda(builder, "array_slice_sum", sig, root)
+}
+
+#[test]
+fn jit_array_and_slice_sum() {
+    let module = compile_jit(&array_slice_module()).unwrap();
+    assert_eq!(module.call_i64("array_slice_sum", 3).unwrap(), 12);
+}
+
 fn memory_module() -> Omega {
     let mut builder = KirBuilder::new("memory");
     let i64_ty = builder.ty(KirType::I64);
