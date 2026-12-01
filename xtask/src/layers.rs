@@ -163,8 +163,12 @@ pub(crate) fn run() -> Result<(), String> {
                         "kor-codegen-cranelift/src/jit.rs must explicitly allow unsafe".into(),
                     );
                 }
-                for module in ["src/lib.rs", "src/lower.rs", "src/object.rs"] {
-                    let path = directory.join(module);
+                let mut modules = Vec::new();
+                collect_rust_sources(&directory.join("src"), &mut modules)?;
+                for path in modules {
+                    if path.file_name().is_some_and(|name| name == "jit.rs") {
+                        continue;
+                    }
                     let contents = fs::read_to_string(&path)
                         .map_err(|error| format!("missing {}: {error}", path.display()))?;
                     if contains_unsafe_block(&contents) {
@@ -188,6 +192,23 @@ pub(crate) fn run() -> Result<(), String> {
     let mut names = graph.keys().cloned().collect::<Vec<_>>();
     names.sort();
     println!("layer DAG verified for {} crates", names.len());
+    Ok(())
+}
+
+fn collect_rust_sources(directory: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, out)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+    out.sort();
     Ok(())
 }
 
