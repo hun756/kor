@@ -1,0 +1,221 @@
+//! Semantic-to-KIR type mapping helpers.
+
+use kor_base::{Arena, Interner};
+use kor_kir::{KirBuilder, KirType, KirTypeId};
+use kor_sema::Ty;
+use kor_sema::layout::TypeInfo;
+
+use super::{LowerError, Lowerer};
+
+pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, LowerError> {
+    if let Ty::Aggregate(id) = ty {
+        let struct_ty = kir_struct_type(lowerer, *id)?;
+        let ptr = KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        };
+        return Ok(lowerer.builder.ty(ptr));
+    }
+    if let Ty::Enum(id) = ty {
+        let backing = lowerer
+            .typed
+            .enums
+            .get(*id)
+            .map(|info| info.backing.clone())
+            .unwrap_or(Ty::U8);
+        return Ok(kir_scalar_type_of(&mut lowerer.builder, &backing));
+    }
+    if let Ty::Ptr { inner, mutable } = ty {
+        let pointee = kir_value_type_of(
+            &mut lowerer.builder,
+            inner,
+            &lowerer.typed.types,
+            lowerer.interner,
+        );
+        return Ok(lowerer.builder.ty(KirType::Ptr {
+            pointee,
+            mutable: *mutable,
+        }));
+    }
+    Ok(kir_scalar_type_of(&mut lowerer.builder, ty))
+}
+
+pub(super) fn type_info<'a>(lowerer: &'a Lowerer<'_>, ty: &Ty) -> Option<&'a TypeInfo> {
+    if let Ty::Aggregate(id) = ty {
+        lowerer.typed.types.get(*id)
+    } else {
+        None
+    }
+}
+
+pub(super) fn kir_struct_type(
+    lowerer: &mut Lowerer<'_>,
+    id: kor_sema::layout::TypeId,
+) -> Result<KirTypeId, LowerError> {
+    Ok(kir_struct_type_of(
+        &mut lowerer.builder,
+        id,
+        &lowerer.typed.types,
+        lowerer.interner,
+    ))
+}
+
+pub(super) fn kir_field_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, LowerError> {
+    Ok(kir_field_type_of(
+        &mut lowerer.builder,
+        ty,
+        &lowerer.typed.types,
+        lowerer.interner,
+    ))
+}
+
+pub(super) fn resolve(lowerer: &Lowerer<'_>, symbol: kor_base::SymId) -> String {
+    lowerer.interner.resolve(symbol, str::to_string)
+}
+
+pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
+    if summary.pointer {
+        return Ty::Ptr {
+            inner: Box::new(ty_from_name(&summary.name)),
+            mutable: true,
+        };
+    }
+    if summary.optional || summary.array {
+        return Ty::Error;
+    }
+    ty_from_name(&summary.name)
+}
+
+fn ty_from_name(name: &str) -> Ty {
+    match name.trim() {
+        "void" => Ty::Void,
+        "bool" => Ty::Bool,
+        "i8" => Ty::I8,
+        "i16" => Ty::I16,
+        "i32" => Ty::I32,
+        "i64" => Ty::I64,
+        "u8" => Ty::U8,
+        "u16" => Ty::U16,
+        "u32" => Ty::U32,
+        "u64" => Ty::U64,
+        "isize" => Ty::Isize,
+        "usize" => Ty::Usize,
+        "f32" => Ty::F32,
+        "f64" => Ty::F64,
+        _ => Ty::Error,
+    }
+}
+
+pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
+    let ty = match ty {
+        Ty::Void => KirType::Void,
+        Ty::Bool => KirType::Bool,
+        Ty::I8 => KirType::I8,
+        Ty::I16 => KirType::I16,
+        Ty::I32 => KirType::I32,
+        Ty::I64 => KirType::I64,
+        Ty::U8 => KirType::U8,
+        Ty::U16 => KirType::U16,
+        Ty::U32 => KirType::U32,
+        Ty::U64 => KirType::U64,
+        Ty::Isize => KirType::Isize,
+        Ty::Usize => KirType::Usize,
+        Ty::F32 => KirType::F32,
+        Ty::F64 => KirType::F64,
+        Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
+        Ty::Never => KirType::Void,
+    };
+    builder.ty(ty)
+}
+
+pub(super) fn kir_value_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    if let Ty::Aggregate(id) = ty {
+        let struct_ty = kir_struct_type_of(builder, *id, types, interner);
+        return builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        });
+    }
+    if let Ty::Ptr { inner, mutable } = ty {
+        let pointee = kir_value_type_of(builder, inner, types, interner);
+        return builder.ty(KirType::Ptr {
+            pointee,
+            mutable: *mutable,
+        });
+    }
+    kir_scalar_type_of(builder, ty)
+}
+
+pub(super) fn kir_param_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    mode: kor_hir::ParamMode,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    let value = kir_value_type_of(builder, ty, types, interner);
+    if matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out)
+        && !matches!(ty, Ty::Aggregate(_) | Ty::Ptr { .. })
+    {
+        builder.ty(KirType::Ptr {
+            pointee: value,
+            mutable: true,
+        })
+    } else {
+        value
+    }
+}
+
+fn kir_field_type_of(
+    builder: &mut KirBuilder,
+    ty: &Ty,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    if let Ty::Aggregate(id) = ty {
+        kir_struct_type_of(builder, *id, types, interner)
+    } else if let Ty::Ptr { inner, mutable } = ty {
+        let pointee = kir_value_type_of(builder, inner, types, interner);
+        builder.ty(KirType::Ptr {
+            pointee,
+            mutable: *mutable,
+        })
+    } else {
+        kir_scalar_type_of(builder, ty)
+    }
+}
+
+fn kir_struct_type_of(
+    builder: &mut KirBuilder,
+    id: kor_sema::layout::TypeId,
+    types: &Arena<TypeInfo>,
+    interner: &Interner,
+) -> KirTypeId {
+    let Some(info) = types.get(id) else {
+        return builder.ty_i32();
+    };
+    let fields = info
+        .fields
+        .iter()
+        .map(|(_, ty)| kir_field_type_of(builder, ty, types, interner))
+        .collect::<Vec<_>>();
+    let name = interner.resolve(info.name, str::to_string);
+    builder.ty(KirType::Struct {
+        name,
+        fields,
+        size: info.layout.size,
+        align: info.layout.align,
+        offsets: info.layout.field_offsets.clone(),
+    })
+}
+
+pub(super) fn build_error(error: kor_kir::BuildError) -> LowerError {
+    LowerError {
+        message: format!("KIR builder error: {error:?}"),
+    }
+}
