@@ -9,7 +9,7 @@ use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
 use kor_kir::{KbcError, decode_kbc, emit_kbc, emit_text, verify_module};
 
-const USAGE: &str = "usage: kor <check|ir|run> ...";
+const USAGE: &str = "usage: kor <check|ir|run|build> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
         println!("  ir emit <file.kr> [--out <file.kbc>]");
         println!("  ir verify <file.kbc>");
         println!("  run <file.kr>");
+        println!("  build <file.kr> --emit-obj <path>");
         return ExitCode::SUCCESS;
     }
 
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         "check" => run_check(&arguments[1..]),
         "ir" => run_ir(&arguments[1..]),
         "run" => run_source(&arguments[1..]),
+        "build" => run_build(&arguments[1..]),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
@@ -50,6 +52,48 @@ fn run_check(arguments: &[String]) -> ExitCode {
         Ok(_) => ExitCode::SUCCESS,
         Err(code) => code,
     }
+}
+
+fn run_build(arguments: &[String]) -> ExitCode {
+    let Some(path) = source_path(arguments) else {
+        eprintln!("usage: kor build <file.kr> --emit-obj <path>");
+        return ExitCode::from(2);
+    };
+    let output = arguments
+        .iter()
+        .position(|argument| argument == "--emit-obj")
+        .and_then(|index| arguments.get(index + 1));
+    let Some(output) = output else {
+        eprintln!("usage: kor build <file.kr> --emit-obj <path>");
+        return ExitCode::from(2);
+    };
+    let mut frontend = match frontend(&path, false) {
+        Ok(frontend) => frontend,
+        Err(code) => return code,
+    };
+    let omega = match frontend.lower() {
+        Ok(omega) => omega,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(errors) = verify_module(&omega, u64::MAX) {
+        return render_kir_errors(&errors, &frontend.view);
+    }
+    let bytes = match kor_codegen_cranelift::emit_object(&omega) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("kor: {error:?}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::fs::write(output, &bytes) {
+        eprintln!("kor: cannot write {output}: {error}");
+        return ExitCode::from(1);
+    }
+    println!("OK: wrote object ({} bytes)", bytes.len());
+    ExitCode::SUCCESS
 }
 
 fn run_source(arguments: &[String]) -> ExitCode {
@@ -118,17 +162,27 @@ fn frontend(path: &str, json: bool) -> Result<Frontend, ExitCode> {
         Ok(source) => source,
         Err(()) => return Err(ExitCode::from(2)),
     };
+    let _ = source;
+    let loaded = match kor_cli::workspace::load(path) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let text_for_view = loaded.source.clone();
+    let view = SourceFileView::new(FileId(0), path, text_for_view.clone());
+    if loaded.diagnostics.has_errors() {
+        return Err(render_diagnostics(&loaded.diagnostics, &view, json));
+    }
     let mut db = QueryDb::new();
-    db.set_file_text(FileId(0), path.to_string(), source);
-    let text_for_view = db.file_text(FileId(0)).unwrap_or("").to_string();
+    db.set_file_text(FileId(0), path.to_string(), loaded.source);
     let (typed, diagnostics) = db.check_file(FileId(0));
     if diagnostics.has_errors() {
-        let view = SourceFileView::new(FileId(0), path, text_for_view);
         let code = render_diagnostics(diagnostics, &view, json);
         return Err(code);
     }
     let typed = typed.clone();
-    let view = SourceFileView::new(FileId(0), path, text_for_view);
     Ok(Frontend {
         db,
         file: FileId(0),
