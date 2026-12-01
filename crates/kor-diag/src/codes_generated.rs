@@ -39,6 +39,12 @@ pub enum DiagCode {
     ArrayLengthMismatch,
     /// E0212 (RFC-0003): Cannot index a value that is neither an array nor a slice.
     NotIndexable,
+    /// E0560 (RFC-0010): Imported module path could not be resolved in the workspace.
+    ModuleNotFound,
+    /// E0561 (RFC-0010): Referenced or imported symbol is private and not accessible outside its defining module.
+    SymbolNotExported,
+    /// E0562 (RFC-0010): Cyclic module import dependency detected.
+    CyclicModuleImport,
     /// E0302 (RFC-0002): Move-only (q = 1) value used after move without explicit clone.
     ImplicitCopyOfMoveOnly,
     /// E0303 (RFC-0002): Linear resource (q = 1) dropped without being consumed.
@@ -123,6 +129,9 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "E0210",
             Self::ArrayLengthMismatch => "E0211",
             Self::NotIndexable => "E0212",
+            Self::ModuleNotFound => "E0560",
+            Self::SymbolNotExported => "E0561",
+            Self::CyclicModuleImport => "E0562",
             Self::ImplicitCopyOfMoveOnly => "E0302",
             Self::UnconsumedLinearResource => "E0303",
             Self::ExclusivityViolation => "E0310",
@@ -175,6 +184,9 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "RFC-0003",
             Self::ArrayLengthMismatch => "RFC-0003",
             Self::NotIndexable => "RFC-0003",
+            Self::ModuleNotFound => "RFC-0010",
+            Self::SymbolNotExported => "RFC-0010",
+            Self::CyclicModuleImport => "RFC-0010",
             Self::ImplicitCopyOfMoveOnly => "RFC-0002",
             Self::UnconsumedLinearResource => "RFC-0002",
             Self::ExclusivityViolation => "RFC-0002",
@@ -227,6 +239,9 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "Constant array index is out of bounds for fixed-size array 'T[N]'.",
             Self::ArrayLengthMismatch => "Array literal element count does not match expected array length or cannot be inferred.",
             Self::NotIndexable => "Cannot index a value that is neither an array nor a slice.",
+            Self::ModuleNotFound => "Imported module path could not be resolved in the workspace.",
+            Self::SymbolNotExported => "Referenced or imported symbol is private and not accessible outside its defining module.",
+            Self::CyclicModuleImport => "Cyclic module import dependency detected.",
             Self::ImplicitCopyOfMoveOnly => "Move-only (q = 1) value used after move without explicit clone.",
             Self::UnconsumedLinearResource => "Linear resource (q = 1) dropped without being consumed.",
             Self::ExclusivityViolation => "Overlapping inout and in/inout access to the same memory path.",
@@ -279,6 +294,9 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => Severity::Error,
             Self::ArrayLengthMismatch => Severity::Error,
             Self::NotIndexable => Severity::Error,
+            Self::ModuleNotFound => Severity::Error,
+            Self::SymbolNotExported => Severity::Error,
+            Self::CyclicModuleImport => Severity::Error,
             Self::ImplicitCopyOfMoveOnly => Severity::Error,
             Self::UnconsumedLinearResource => Severity::Error,
             Self::ExclusivityViolation => Severity::Error,
@@ -314,7 +332,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -335,6 +353,9 @@ impl DiagCode {
             "E0210" => Some(Self::ArrayIndexOutOfBounds),
             "E0211" => Some(Self::ArrayLengthMismatch),
             "E0212" => Some(Self::NotIndexable),
+            "E0560" => Some(Self::ModuleNotFound),
+            "E0561" => Some(Self::SymbolNotExported),
+            "E0562" => Some(Self::CyclicModuleImport),
             "E0302" => Some(Self::ImplicitCopyOfMoveOnly),
             "E0303" => Some(Self::UnconsumedLinearResource),
             "E0310" => Some(Self::ExclusivityViolation),
