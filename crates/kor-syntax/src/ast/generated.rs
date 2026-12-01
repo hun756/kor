@@ -127,37 +127,43 @@ pub enum SyntaxKind {
     FuncDecl = 113,
     StructDecl = 114,
     ClassDecl = 115,
-    LetStmt = 116,
-    ConstStmt = 117,
-    ExprStmt = 118,
-    Visibility = 119,
-    FieldDecl = 120,
-    TypeRef = 121,
-    StructLitExpr = 122,
-    FieldInit = 123,
-    ParamList = 124,
-    ReturnType = 125,
-    EffectClause = 126,
-    Block = 127,
-    ArrowBody = 128,
-    Param = 129,
-    EffectAtom = 130,
-    Stmt = 131,
-    ReturnStmt = 132,
-    Literal = 133,
-    IdentRef = 134,
-    DotVariant = 135,
-    ParenExpr = 136,
-    PrefixExpr = 137,
-    BinaryExpr = 138,
-    CallExpr = 139,
-    FieldExpr = 140,
-    PostfixDerefExpr = 141,
-    IfExpr = 142,
-    WhileExpr = 143,
-    ArgList = 144,
-    ElseBranch = 145,
-    Eof = 146,
+    EnumDecl = 116,
+    LetStmt = 117,
+    ConstStmt = 118,
+    ExprStmt = 119,
+    Visibility = 120,
+    FieldDecl = 121,
+    TypeRef = 122,
+    EnumVariant = 123,
+    StructLitExpr = 124,
+    FieldInit = 125,
+    ParamList = 126,
+    ReturnType = 127,
+    EffectClause = 128,
+    Block = 129,
+    ArrowBody = 130,
+    Param = 131,
+    EffectAtom = 132,
+    Stmt = 133,
+    ReturnStmt = 134,
+    GuardStmt = 135,
+    DeferStmt = 136,
+    Literal = 137,
+    IdentRef = 138,
+    DotVariant = 139,
+    ParenExpr = 140,
+    PrefixExpr = 141,
+    BinaryExpr = 142,
+    CallExpr = 143,
+    FieldExpr = 144,
+    PostfixDerefExpr = 145,
+    IfExpr = 146,
+    WhileExpr = 147,
+    ThrowExpr = 148,
+    CatchExpr = 149,
+    ArgList = 150,
+    ElseBranch = 151,
+    Eof = 152,
 }
 
 #[rustfmt::skip]
@@ -293,37 +299,43 @@ impl rowan::Language for KorLanguage {
             113 => SyntaxKind::FuncDecl,
             114 => SyntaxKind::StructDecl,
             115 => SyntaxKind::ClassDecl,
-            116 => SyntaxKind::LetStmt,
-            117 => SyntaxKind::ConstStmt,
-            118 => SyntaxKind::ExprStmt,
-            119 => SyntaxKind::Visibility,
-            120 => SyntaxKind::FieldDecl,
-            121 => SyntaxKind::TypeRef,
-            122 => SyntaxKind::StructLitExpr,
-            123 => SyntaxKind::FieldInit,
-            124 => SyntaxKind::ParamList,
-            125 => SyntaxKind::ReturnType,
-            126 => SyntaxKind::EffectClause,
-            127 => SyntaxKind::Block,
-            128 => SyntaxKind::ArrowBody,
-            129 => SyntaxKind::Param,
-            130 => SyntaxKind::EffectAtom,
-            131 => SyntaxKind::Stmt,
-            132 => SyntaxKind::ReturnStmt,
-            133 => SyntaxKind::Literal,
-            134 => SyntaxKind::IdentRef,
-            135 => SyntaxKind::DotVariant,
-            136 => SyntaxKind::ParenExpr,
-            137 => SyntaxKind::PrefixExpr,
-            138 => SyntaxKind::BinaryExpr,
-            139 => SyntaxKind::CallExpr,
-            140 => SyntaxKind::FieldExpr,
-            141 => SyntaxKind::PostfixDerefExpr,
-            142 => SyntaxKind::IfExpr,
-            143 => SyntaxKind::WhileExpr,
-            144 => SyntaxKind::ArgList,
-            145 => SyntaxKind::ElseBranch,
-            146 => SyntaxKind::Eof,
+            116 => SyntaxKind::EnumDecl,
+            117 => SyntaxKind::LetStmt,
+            118 => SyntaxKind::ConstStmt,
+            119 => SyntaxKind::ExprStmt,
+            120 => SyntaxKind::Visibility,
+            121 => SyntaxKind::FieldDecl,
+            122 => SyntaxKind::TypeRef,
+            123 => SyntaxKind::EnumVariant,
+            124 => SyntaxKind::StructLitExpr,
+            125 => SyntaxKind::FieldInit,
+            126 => SyntaxKind::ParamList,
+            127 => SyntaxKind::ReturnType,
+            128 => SyntaxKind::EffectClause,
+            129 => SyntaxKind::Block,
+            130 => SyntaxKind::ArrowBody,
+            131 => SyntaxKind::Param,
+            132 => SyntaxKind::EffectAtom,
+            133 => SyntaxKind::Stmt,
+            134 => SyntaxKind::ReturnStmt,
+            135 => SyntaxKind::GuardStmt,
+            136 => SyntaxKind::DeferStmt,
+            137 => SyntaxKind::Literal,
+            138 => SyntaxKind::IdentRef,
+            139 => SyntaxKind::DotVariant,
+            140 => SyntaxKind::ParenExpr,
+            141 => SyntaxKind::PrefixExpr,
+            142 => SyntaxKind::BinaryExpr,
+            143 => SyntaxKind::CallExpr,
+            144 => SyntaxKind::FieldExpr,
+            145 => SyntaxKind::PostfixDerefExpr,
+            146 => SyntaxKind::IfExpr,
+            147 => SyntaxKind::WhileExpr,
+            148 => SyntaxKind::ThrowExpr,
+            149 => SyntaxKind::CatchExpr,
+            150 => SyntaxKind::ArgList,
+            151 => SyntaxKind::ElseBranch,
+            152 => SyntaxKind::Eof,
             _ => SyntaxKind::Error,
         }
     }
@@ -620,7 +632,7 @@ impl rowan::ast::AstNode for Item {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::FuncDecl | SyntaxKind::StructDecl | SyntaxKind::ClassDecl | SyntaxKind::LetStmt | SyntaxKind::ConstStmt | SyntaxKind::ExprStmt)
+        matches!(kind, SyntaxKind::FuncDecl | SyntaxKind::StructDecl | SyntaxKind::ClassDecl | SyntaxKind::EnumDecl | SyntaxKind::LetStmt | SyntaxKind::ConstStmt | SyntaxKind::ExprStmt)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -641,6 +653,8 @@ impl Item {
     pub fn struct_decl(&self) -> Option<StructDecl> { StructDecl::cast(self.syntax.clone()) }
 
     pub fn class_decl(&self) -> Option<ClassDecl> { ClassDecl::cast(self.syntax.clone()) }
+
+    pub fn enum_decl(&self) -> Option<EnumDecl> { EnumDecl::cast(self.syntax.clone()) }
 
     pub fn let_stmt(&self) -> Option<LetStmt> { LetStmt::cast(self.syntax.clone()) }
 
@@ -906,7 +920,7 @@ impl rowan::ast::AstNode for Expr {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::Literal | SyntaxKind::IdentRef | SyntaxKind::DotVariant | SyntaxKind::ParenExpr | SyntaxKind::PrefixExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr | SyntaxKind::FieldExpr | SyntaxKind::PostfixDerefExpr | SyntaxKind::IfExpr | SyntaxKind::WhileExpr | SyntaxKind::StructLitExpr | SyntaxKind::Block)
+        matches!(kind, SyntaxKind::Literal | SyntaxKind::IdentRef | SyntaxKind::DotVariant | SyntaxKind::ParenExpr | SyntaxKind::PrefixExpr | SyntaxKind::BinaryExpr | SyntaxKind::CallExpr | SyntaxKind::FieldExpr | SyntaxKind::PostfixDerefExpr | SyntaxKind::IfExpr | SyntaxKind::WhileExpr | SyntaxKind::StructLitExpr | SyntaxKind::ThrowExpr | SyntaxKind::CatchExpr | SyntaxKind::Block)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -945,6 +959,10 @@ impl Expr {
     pub fn while_expr(&self) -> Option<WhileExpr> { WhileExpr::cast(self.syntax.clone()) }
 
     pub fn struct_lit_expr(&self) -> Option<StructLitExpr> { StructLitExpr::cast(self.syntax.clone()) }
+
+    pub fn throw_expr(&self) -> Option<ThrowExpr> { ThrowExpr::cast(self.syntax.clone()) }
+
+    pub fn catch_expr(&self) -> Option<CatchExpr> { CatchExpr::cast(self.syntax.clone()) }
 
     pub fn block(&self) -> Option<Block> { Block::cast(self.syntax.clone()) }
 
@@ -1163,6 +1181,77 @@ impl ClassDecl {
 
     pub fn field_decls(&self) -> impl Iterator<Item = FieldDecl> + '_ {
         self.syntax.children().filter_map(FieldDecl::cast)
+    }
+
+    pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RBrace))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EnumDecl {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for EnumDecl {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for EnumDecl {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::EnumDecl)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl EnumDecl {
+    pub fn attrs(&self) -> impl Iterator<Item = Attr> + '_ {
+        self.syntax.children().filter_map(Attr::cast)
+    }
+
+    pub fn visibility(&self) -> Option<Visibility> {
+        self.syntax.children().find_map(Visibility::cast)
+    }
+
+    pub fn enum_(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Enum))
+    }
+
+    pub fn name(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Ident))
+    }
+
+    pub fn colon(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Colon))
+    }
+
+    pub fn backing(&self) -> Option<TypeRef> {
+        self.syntax.children().find_map(TypeRef::cast)
+    }
+
+    pub fn l_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::LBrace))
+    }
+
+    pub fn enum_variants(&self) -> impl Iterator<Item = EnumVariant> + '_ {
+        self.syntax.children().filter_map(EnumVariant::cast)
     }
 
     pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
@@ -1501,6 +1590,49 @@ impl TypeRef {
 
     pub fn r_brackets(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::RBracket))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EnumVariant {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for EnumVariant {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for EnumVariant {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::EnumVariant)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl EnumVariant {
+    pub fn name(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Ident))
+    }
+
+    pub fn comma(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Comma))
     }
 
 }
@@ -1965,7 +2097,7 @@ impl rowan::ast::AstNode for Stmt {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::LetStmt | SyntaxKind::ConstStmt | SyntaxKind::ReturnStmt | SyntaxKind::ExprStmt)
+        matches!(kind, SyntaxKind::LetStmt | SyntaxKind::ConstStmt | SyntaxKind::ReturnStmt | SyntaxKind::GuardStmt | SyntaxKind::DeferStmt | SyntaxKind::ExprStmt)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -1986,6 +2118,10 @@ impl Stmt {
     pub fn const_stmt(&self) -> Option<ConstStmt> { ConstStmt::cast(self.syntax.clone()) }
 
     pub fn return_stmt(&self) -> Option<ReturnStmt> { ReturnStmt::cast(self.syntax.clone()) }
+
+    pub fn guard_stmt(&self) -> Option<GuardStmt> { GuardStmt::cast(self.syntax.clone()) }
+
+    pub fn defer_stmt(&self) -> Option<DeferStmt> { DeferStmt::cast(self.syntax.clone()) }
 
     pub fn expr_stmt(&self) -> Option<ExprStmt> { ExprStmt::cast(self.syntax.clone()) }
 
@@ -2029,6 +2165,108 @@ impl ReturnStmt {
     }
 
     pub fn value(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
+    pub fn semicolon(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Semicolon))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GuardStmt {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for GuardStmt {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for GuardStmt {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::GuardStmt)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl GuardStmt {
+    pub fn guard(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Guard))
+    }
+
+    pub fn cond(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
+    pub fn else_(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Else))
+    }
+
+    pub fn else_block(&self) -> Option<Block> {
+        self.syntax.children().find_map(Block::cast)
+    }
+
+    pub fn semicolon(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Semicolon))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeferStmt {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for DeferStmt {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for DeferStmt {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::DeferStmt)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl DeferStmt {
+    pub fn kind(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer))
+    }
+
+    pub fn body(&self) -> Option<Expr> {
         self.syntax.children().find_map(Expr::cast)
     }
 
@@ -2551,6 +2789,96 @@ impl WhileExpr {
 
     pub fn body(&self) -> Option<Block> {
         self.syntax.children().find_map(Block::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThrowExpr {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for ThrowExpr {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for ThrowExpr {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::ThrowExpr)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl ThrowExpr {
+    pub fn throw(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Throw))
+    }
+
+    pub fn value(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CatchExpr {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for CatchExpr {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for CatchExpr {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::CatchExpr)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl CatchExpr {
+    pub fn expr(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
+    }
+
+    pub fn catch(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Catch))
+    }
+
+    pub fn fallback(&self) -> Option<Expr> {
+        self.syntax.children().filter_map(Expr::cast).nth(1)
     }
 
 }
