@@ -113,6 +113,26 @@ impl Checker<'_> {
         }
         if !explicit_move
             && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
+            && self.module_aliases.contains(name)
+        {
+            let Some(function) = self.module_functions.get(&(*name, method)).cloned() else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!(
+                        "module `{}` has no exported function `{}`",
+                        self.resolve(*name),
+                        self.resolve(method)
+                    ),
+                );
+                return Ty::Error;
+            };
+            let info = self.imported_check_info(&function);
+            self.check_signature(&info, args, span, locals);
+            return info.ret;
+        }
+        if !explicit_move
+            && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
             && self.type_ids.contains_key(name)
             && !locals.contains_key(name)
         {

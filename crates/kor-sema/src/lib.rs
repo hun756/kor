@@ -13,6 +13,7 @@ pub mod layout;
 
 mod call;
 mod expr;
+mod imports;
 mod ownership;
 mod stmt;
 mod switch;
@@ -36,13 +37,33 @@ use ownership::{LocalInfo, OwnershipState};
 use table::{build_enum_table, ty_from_summary_with};
 use ty::FunctionInfo;
 
-pub use ty::{EnumId, EnumInfo, FunctionSignature, Ty, TypedFunction, TypedModule};
+pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
+pub use ty::{
+    EnumId, EnumInfo, FunctionSignature, ImportedFunction, QualifiedSymbol, Ty, TypedFunction,
+    TypedModule,
+};
 
 pub fn check_module(
     hir: &HirModule,
     item_tree: &ItemTree,
     file: FileId,
     interner: &Interner,
+) -> (TypedModule, DiagnosticBag) {
+    check_module_with_imports(
+        hir,
+        item_tree,
+        file,
+        interner,
+        &ImportedModuleEnv::default(),
+    )
+}
+
+pub fn check_module_with_imports(
+    hir: &HirModule,
+    item_tree: &ItemTree,
+    file: FileId,
+    interner: &Interner,
+    imports: &ImportedModuleEnv,
 ) -> (TypedModule, DiagnosticBag) {
     let (enums, enum_ids, mut enum_diagnostics) = build_enum_table(hir, interner, file);
     let (types, type_ids, type_diagnostics) =
@@ -78,7 +99,15 @@ pub fn check_module(
         observed_errors: BTreeSet::new(),
         file,
         typed_functions: Vec::new(),
+        imported_functions: BTreeMap::new(),
+        imported_methods: BTreeMap::new(),
+        module_functions: BTreeMap::new(),
+        module_aliases: BTreeSet::new(),
+        external_types: BTreeSet::new(),
+        external_private_fields: BTreeSet::new(),
+        external_private_methods: BTreeSet::new(),
     };
+    checker.merge_imports(imports);
     for function in &item_tree.functions {
         let info = function_info(
             function,
@@ -120,6 +149,10 @@ pub fn check_module(
             enums: checker.enums,
             enum_ids: checker.enum_ids,
             units: checker.units,
+            imported_functions: checker.imported_functions,
+            imported_methods: checker.imported_methods,
+            module_functions: checker.module_functions,
+            module_aliases: checker.module_aliases,
         },
         checker.diagnostics,
     )
@@ -152,6 +185,13 @@ struct Checker<'a> {
     observed_errors: BTreeSet<EnumId>,
     file: FileId,
     typed_functions: Vec<TypedFunction>,
+    imported_functions: BTreeMap<SymId, ImportedFunction>,
+    imported_methods: BTreeMap<(SymId, SymId), ImportedFunction>,
+    module_functions: BTreeMap<(SymId, SymId), ImportedFunction>,
+    module_aliases: BTreeSet<SymId>,
+    external_types: BTreeSet<TypeId>,
+    external_private_fields: BTreeSet<(SymId, SymId)>,
+    external_private_methods: BTreeSet<(SymId, SymId)>,
 }
 
 impl Checker<'_> {

@@ -159,6 +159,25 @@ pub struct FunctionSignature {
     pub error_effects: Vec<EnumId>,
 }
 
+/// A symbol identified by its defining module and declared name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedSymbol {
+    pub module: String,
+    pub name: SymId,
+}
+
+/// Remapped signature of a function imported from another module.
+///
+/// Type ids and enum ids refer to the importing module's arenas, and
+/// `symbol`/`owner` identify the defining module for Q5 planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFunction {
+    pub symbol: QualifiedSymbol,
+    pub owner: Option<SymId>,
+    pub signature: FunctionSignature,
+    pub receiver_mode: Option<ReceiverMode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedFunction {
     pub func: HirFuncId,
@@ -179,6 +198,10 @@ pub struct TypedModule {
     pub enums: Arena<EnumInfo>,
     pub enum_ids: BTreeMap<SymId, EnumId>,
     pub units: BTreeMap<String, Ty>,
+    pub imported_functions: BTreeMap<SymId, ImportedFunction>,
+    pub imported_methods: BTreeMap<(SymId, SymId), ImportedFunction>,
+    pub module_functions: BTreeMap<(SymId, SymId), ImportedFunction>,
+    pub module_aliases: BTreeSet<SymId>,
 }
 
 impl Default for TypedModule {
@@ -192,6 +215,10 @@ impl Default for TypedModule {
             enums: Arena::new(),
             enum_ids: BTreeMap::new(),
             units: BTreeMap::new(),
+            imported_functions: BTreeMap::new(),
+            imported_methods: BTreeMap::new(),
+            module_functions: BTreeMap::new(),
+            module_aliases: BTreeSet::new(),
         }
     }
 }
