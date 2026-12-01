@@ -108,7 +108,11 @@ impl Parser<'_> {
             SyntaxKind::At => self.attributed_item(),
             SyntaxKind::Module => self.module_decl(),
             SyntaxKind::Import => self.import_decl(),
-            SyntaxKind::Struct | SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
+            SyntaxKind::Struct
+            | SyntaxKind::Class
+            | SyntaxKind::Linear
+            | SyntaxKind::Pinned
+            | SyntaxKind::Enum => {
                 self.type_decl();
             }
             SyntaxKind::Func
@@ -124,6 +128,7 @@ impl Parser<'_> {
                             | SyntaxKind::Class
                             | SyntaxKind::Linear
                             | SyntaxKind::Pinned
+                            | SyntaxKind::Enum
                     )
                 }) {
                     self.type_decl();
@@ -148,7 +153,11 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::ModuleDecl.into());
                 self.builder.finish_node();
             }
-            SyntaxKind::Struct | SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
+            SyntaxKind::Struct
+            | SyntaxKind::Class
+            | SyntaxKind::Linear
+            | SyntaxKind::Pinned
+            | SyntaxKind::Enum => {
                 let kind = self.type_decl_kind();
                 self.parse_type_contents();
                 self.builder.start_node_at(checkpoint, kind.into());
@@ -162,6 +171,7 @@ impl Parser<'_> {
                             | SyntaxKind::Class
                             | SyntaxKind::Linear
                             | SyntaxKind::Pinned
+                            | SyntaxKind::Enum
                     )
                 }) =>
             {
@@ -215,6 +225,7 @@ impl Parser<'_> {
             };
             match token.kind {
                 SyntaxKind::Struct => return SyntaxKind::StructDecl,
+                SyntaxKind::Enum => return SyntaxKind::EnumDecl,
                 SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
                     return SyntaxKind::ClassDecl;
                 }
@@ -241,6 +252,17 @@ impl Parser<'_> {
             self.bump();
             self.consume_trivia();
         }
+        if self.peek() == SyntaxKind::Enum {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Colon {
+                self.bump();
+                self.parse_type_ref();
+            }
+            self.parse_enum_block();
+            return;
+        }
         if self.peek() == SyntaxKind::Struct {
             self.bump();
         } else {
@@ -248,6 +270,28 @@ impl Parser<'_> {
         }
         self.expect(SyntaxKind::Ident);
         self.parse_field_block();
+    }
+
+    fn parse_enum_block(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_enum_variant();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+    }
+
+    fn parse_enum_variant(&mut self) {
+        self.builder.start_node(SyntaxKind::EnumVariant.into());
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Comma {
+            self.bump();
+        }
+        self.builder.finish_node();
     }
 
     fn parse_field_block(&mut self) {
@@ -585,9 +629,32 @@ impl Parser<'_> {
             SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
             SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
             SyntaxKind::Return => self.return_statement(),
+            SyntaxKind::Guard => self.guard_statement(),
+            SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer => {
+                self.defer_statement()
+            }
             SyntaxKind::RBrace | SyntaxKind::Eof => {}
             _ => self.expression_statement(),
         }
+    }
+
+    fn guard_statement(&mut self) {
+        self.builder.start_node(SyntaxKind::GuardStmt.into());
+        self.expect(SyntaxKind::Guard);
+        self.expression(0, false);
+        self.expect(SyntaxKind::Else);
+        self.consume_trivia();
+        self.parse_block();
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn defer_statement(&mut self) {
+        self.builder.start_node(SyntaxKind::DeferStmt.into());
+        self.bump();
+        self.expression(0, true);
+        self.finish_statement();
+        self.builder.finish_node();
     }
 
     fn expression(&mut self, minimum_binding_power: u8, allow_struct_lit: bool) {
@@ -628,8 +695,12 @@ impl Parser<'_> {
             {
                 break;
             }
-            self.builder
-                .start_node_at(checkpoint, SyntaxKind::BinaryExpr.into());
+            let node = if kind == SyntaxKind::Catch {
+                SyntaxKind::CatchExpr
+            } else {
+                SyntaxKind::BinaryExpr
+            };
+            self.builder.start_node_at(checkpoint, node.into());
             self.bump();
             self.expression(right_binding_power, allow_struct_lit);
             self.builder.finish_node();
@@ -652,6 +723,12 @@ impl Parser<'_> {
                 self.expression(85, true);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Throw => {
+                self.builder.start_node(SyntaxKind::ThrowExpr.into());
+                self.bump();
+                self.expression(15, true);
                 self.builder.finish_node();
             }
             SyntaxKind::IntNumber
@@ -878,6 +955,7 @@ fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
         SyntaxKind::PipePipe => Some((30, 31)),
         SyntaxKind::Pipe => Some((28, 29)),
         SyntaxKind::QuestionQuestion => Some((25, 24)),
+        SyntaxKind::Catch => Some((22, 23)),
         SyntaxKind::Eq
         | SyntaxKind::PlusEq
         | SyntaxKind::MinusEq
@@ -907,6 +985,7 @@ fn continues_after_newline(kind: SyntaxKind, newline_before: bool) -> bool {
             | SyntaxKind::PlusQuestion
             | SyntaxKind::EqEq
             | SyntaxKind::BangEq
+            | SyntaxKind::Catch
     )
 }
 
@@ -930,6 +1009,7 @@ fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::Try
             | SyntaxKind::Move
             | SyntaxKind::Inout
+            | SyntaxKind::Throw
             | SyntaxKind::If
             | SyntaxKind::While
     )
@@ -1187,5 +1267,95 @@ mod tests {
         )
         .unwrap();
         assert_eq!(function.effect_clause().unwrap().effect_atoms().count(), 2);
+    }
+
+    #[test]
+    fn parses_enum_declarations_with_backing_and_variants_losslessly() {
+        let source = "export enum MathErr: u8 {\n  DivZero,\n  Negative\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        let enum_decl = ast::EnumDecl::cast(
+            root.descendants()
+                .find(|node| node.kind() == SyntaxKind::EnumDecl)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enum_decl.name().unwrap().text(), "MathErr");
+        assert_eq!(
+            enum_decl
+                .backing()
+                .unwrap()
+                .syntax()
+                .text()
+                .to_string()
+                .trim(),
+            "u8"
+        );
+        let variants: Vec<_> = enum_decl
+            .enum_variants()
+            .map(|variant| variant.name().unwrap().text().to_string())
+            .collect();
+        assert_eq!(variants, ["DivZero", "Negative"]);
+    }
+
+    #[test]
+    fn guard_and_defer_statements_are_lossless() {
+        let source = "func f(v: i32): i32 ! StepErr {\n  defer { v = v + 1 }\n  errdefer { v = 0 }\n  okdefer { v = 2 }\n  guard v != 0 else { throw StepErr.Boom }\n  return v\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        assert_eq!(
+            root.descendants()
+                .filter(|node| node.kind() == SyntaxKind::GuardStmt)
+                .count(),
+            1
+        );
+        assert_eq!(
+            root.descendants()
+                .filter(|node| node.kind() == SyntaxKind::DeferStmt)
+                .count(),
+            3
+        );
+        assert!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::ThrowExpr)
+        );
+    }
+
+    #[test]
+    fn throw_and_catch_bind_correctly() {
+        let source = "func f(): i32 {\n  const q = try safeDiv(1, 2)\n  const a = safeDiv(1, 2) catch -1\n  const b = safeDiv(1, 0) catch { return -1 }\n  const c = safeDiv(1, 0) catch throw OtherErr.Wrap\n  return q + a + b + c\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        assert_eq!(
+            root.descendants()
+                .filter(|node| node.kind() == SyntaxKind::CatchExpr)
+                .count(),
+            3
+        );
+        assert_eq!(
+            root.descendants()
+                .filter(|node| node.kind() == SyntaxKind::ThrowExpr)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn catch_on_a_new_line_continues_the_expression() {
+        let source = "func f(): i32 {\n  const v = safeDiv(1, 0)\n    catch 0\n  return v\n}\n";
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+        assert_eq!(root.to_string(), source);
+        assert!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::CatchExpr)
+        );
     }
 }
