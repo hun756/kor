@@ -45,6 +45,34 @@ impl Parser<'_> {
                 self.builder.start_node_at(checkpoint, kind.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Unit => {
+                self.parse_unit_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::UnitDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Affine => {
+                self.parse_affine_unit_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::AffineUnitDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1) == Some(SyntaxKind::Unit) =>
+            {
+                self.parse_unit_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::UnitDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1) == Some(SyntaxKind::Affine) =>
+            {
+                self.parse_affine_unit_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::AffineUnitDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Func
             | SyntaxKind::Export
             | SyntaxKind::Internal
@@ -100,6 +128,82 @@ impl Parser<'_> {
                 _ => return SyntaxKind::ClassDecl,
             }
         }
+    }
+
+    fn parse_unit_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Unit);
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            self.parse_type_ref();
+        } else if self.peek() == SyntaxKind::Eq {
+            self.bump();
+            self.parse_unit_expr();
+        }
+        self.finish_statement();
+    }
+
+    fn parse_affine_unit_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Affine);
+        self.expect(SyntaxKind::Unit);
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Delta);
+        self.parse_qual_ident();
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.finish_statement();
+    }
+
+    fn parse_unit_expr(&mut self) {
+        self.builder.start_node(SyntaxKind::UnitExpr.into());
+        self.parse_unit_factor();
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::Star | SyntaxKind::Slash) {
+                self.bump();
+                self.parse_unit_factor();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_unit_factor(&mut self) {
+        self.builder.start_node(SyntaxKind::UnitFactor.into());
+        self.parse_qual_ident();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Caret {
+            self.bump();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Minus {
+                self.bump();
+                self.consume_trivia();
+            }
+            self.expect(SyntaxKind::IntNumber);
+        }
+        self.builder.finish_node();
     }
 
     fn parse_type_contents(&mut self) {

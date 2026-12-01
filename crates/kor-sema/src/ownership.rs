@@ -199,6 +199,9 @@ impl Checker<'_> {
         match ty {
             Ty::Array { elem, .. } => return self.type_flag(elem, linear, visited),
             Ty::Option(inner) => return self.type_flag(inner, linear, visited),
+            Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
+                return self.type_flag(backing, linear, visited);
+            }
             _ => {}
         }
         let Ty::Aggregate(id) = ty else {

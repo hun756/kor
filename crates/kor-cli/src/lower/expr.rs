@@ -208,6 +208,11 @@ pub(super) fn lower_expr(
         }
         HirExprKind::FieldAccess { base, field } => {
             let base_ty = lowerer.typed.expr_ty(base);
+            if matches!(base_ty, Ty::Unit { .. } | Ty::AffineUnit { .. })
+                && resolve(lowerer, field) == "value"
+            {
+                return lower_expr(lowerer, base);
+            }
             if resolve(lowerer, field) == "len" {
                 match &base_ty {
                     Ty::Array { len, .. } => {
@@ -295,6 +300,17 @@ fn elem_stride_of(ty: &Ty) -> u32 {
         Ty::I32 | Ty::U32 | Ty::F32 => 4,
         Ty::Option(inner) => elem_stride_of(inner).saturating_add(1),
         _ => 8,
+    }
+}
+
+fn float_ty_of(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::F32 | Ty::F64 => Some(ty.clone()),
+        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => match **backing {
+            Ty::F32 | Ty::F64 => Some((**backing).clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1034,6 +1050,25 @@ fn lower_binary(
     }
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
+    if float_ty_of(&lowerer.typed.expr_ty(lhs)).is_some() {
+        let float_op = match op {
+            BinaryOp::Add => Some(KirOp::FAdd(lhs_value, rhs_value)),
+            BinaryOp::Sub => Some(KirOp::FSub(lhs_value, rhs_value)),
+            BinaryOp::Mul => Some(KirOp::FMul(lhs_value, rhs_value)),
+            BinaryOp::Div => Some(KirOp::FDiv(lhs_value, rhs_value)),
+            BinaryOp::Eq => Some(KirOp::FCmpEq(lhs_value, rhs_value)),
+            BinaryOp::Ne => Some(KirOp::FCmpNe(lhs_value, rhs_value)),
+            BinaryOp::Lt => Some(KirOp::FCmpLt(lhs_value, rhs_value)),
+            BinaryOp::Le => Some(KirOp::FCmpLe(lhs_value, rhs_value)),
+            BinaryOp::Gt => Some(KirOp::FCmpGt(lhs_value, rhs_value)),
+            BinaryOp::Ge => Some(KirOp::FCmpGe(lhs_value, rhs_value)),
+            _ => None,
+        };
+        if let Some(float_op) = float_op {
+            let ty = lowerer.typed.expr_ty(expr);
+            return emit_binary_value(lowerer, float_op, &ty);
+        }
+    }
     let op = match op {
         BinaryOp::Add => KirOp::AddExact(lhs_value, rhs_value),
         BinaryOp::Sub => KirOp::SubExact(lhs_value, rhs_value),
@@ -1086,7 +1121,14 @@ fn lower_call(
     callee: SymId,
     args: &[HirExprId],
 ) -> Result<KirValId, LowerError> {
-    if resolve(lowerer, callee) == "consume" {
+    let callee_name = resolve(lowerer, callee);
+    if lowerer.typed.units.contains_key(&callee_name) {
+        let Some(arg) = args.first() else {
+            return Err(LowerError::new("unit constructor requires an argument"));
+        };
+        return lower_expr(lowerer, *arg);
+    }
+    if callee_name == "consume" {
         if let Some(arg) = args.first() {
             let _ = lower_expr(lowerer, *arg)?;
         }
@@ -1118,6 +1160,36 @@ fn lower_method_call(
         Some(HirExprKind::Move(inner)) => *inner,
         _ => receiver,
     };
+    if resolve(lowerer, method) == "truncToI32" {
+        let value = lower_expr(lowerer, target)?;
+        let i32_ty = lowerer.builder.ty_i32();
+        return Ok(lowerer
+            .builder
+            .emit_op(KirOp::FloatToI32Sat(value), vec![i32_ty])
+            .map_err(build_error)?[0]);
+    }
+    let module_alias = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
+        Some(HirExprKind::LocalRef(name)) if lowerer.typed.module_aliases.contains(name) => {
+            Some(*name)
+        }
+        _ => None,
+    };
+    if let Some(alias) = module_alias {
+        let plan = lowerer
+            .plans
+            .get(&(Some(alias), method))
+            .cloned()
+            .ok_or_else(|| LowerError::new("module function target has no KIR lambda"))?;
+        let sret_slot = reserve_sret(lowerer, &plan)?;
+        let mut values = Vec::with_capacity(args.len() + 2);
+        if let Some(slot) = sret_slot {
+            values.push(slot);
+        }
+        push_call_args(lowerer, &plan, args, &mut values)?;
+        values.push(state_value(lowerer)?);
+        let results = emit_call(lowerer, &plan, values)?;
+        return call_result(&plan, sret_slot, &results);
+    }
     let receiver_ty = lowerer.typed.expr_ty(target);
     let owner = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
         Some(HirExprKind::LocalRef(name))

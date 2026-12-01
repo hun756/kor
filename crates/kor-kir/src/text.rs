@@ -296,6 +296,20 @@ fn write_op(output: &mut String, node: &KirNode) {
         ),
         KirOp::SlicePtr(value) => write!(output, "slice.ptr @v{}", value.raw_u32()),
         KirOp::SliceLen(value) => write!(output, "slice.len @v{}", value.raw_u32()),
+        KirOp::FAdd(a, b) => write_binary(output, "fadd", *a, *b),
+        KirOp::FSub(a, b) => write_binary(output, "fsub", *a, *b),
+        KirOp::FMul(a, b) => write_binary(output, "fmul", *a, *b),
+        KirOp::FDiv(a, b) => write_binary(output, "fdiv", *a, *b),
+        KirOp::FNeg(value) => write!(output, "fneg @v{}", value.raw_u32()),
+        KirOp::FCmpEq(a, b) => write_binary(output, "fcmp.eq", *a, *b),
+        KirOp::FCmpNe(a, b) => write_binary(output, "fcmp.ne", *a, *b),
+        KirOp::FCmpLt(a, b) => write_binary(output, "fcmp.lt", *a, *b),
+        KirOp::FCmpLe(a, b) => write_binary(output, "fcmp.le", *a, *b),
+        KirOp::FCmpGt(a, b) => write_binary(output, "fcmp.gt", *a, *b),
+        KirOp::FCmpGe(a, b) => write_binary(output, "fcmp.ge", *a, *b),
+        KirOp::FloatToI32Sat(value) => {
+            write!(output, "float.to_i32_sat @v{}", value.raw_u32())
+        }
         KirOp::ResultOk { ok_val, result_ty } => match ok_val {
             Some(value) => write!(
                 output,

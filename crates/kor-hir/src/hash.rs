@@ -7,9 +7,10 @@ use kor_base::{ContentHash, Interner, SymId};
 
 use crate::item::{
     EnumDeclSummary, ExportFuncSummary, FuncSigItem, ImportItemSummary, ProfileSet, ReceiverMode,
-    TypeDeclSummary, TypeRefSummary,
+    TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn item_tree_hash(
     interner: &Interner,
     module_path: Option<&[SymId]>,
@@ -17,6 +18,7 @@ pub(crate) fn item_tree_hash(
     imports: &[ImportItemSummary],
     types: &[TypeDeclSummary],
     enums: &[EnumDeclSummary],
+    units: &[UnitDeclSummary],
     functions: &[FuncSigItem],
 ) -> ContentHash {
     let mut canonical = String::new();
@@ -31,6 +33,9 @@ pub(crate) fn item_tree_hash(
     for item in enums {
         write_enum_sig(&mut canonical, item, interner);
     }
+    for unit in units {
+        write_unit_sig(&mut canonical, unit, interner);
+    }
     for function in functions {
         write_func_sig(&mut canonical, function, interner);
     }
@@ -44,6 +49,7 @@ pub(crate) fn interface_hash(
     functions: &[ExportFuncSummary],
     types: &[TypeDeclSummary],
     enums: &[EnumDeclSummary],
+    units: &[UnitDeclSummary],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -85,7 +91,35 @@ pub(crate) fn interface_hash(
         write_enum_sig(&mut canonical, item, interner);
         let _ = writeln!(canonical, "export-enum {name}");
     }
+    let mut sorted_units = BTreeMap::new();
+    for unit in units {
+        sorted_units.insert(interner.resolve(unit.name, str::to_string), unit);
+    }
+    for (name, unit) in sorted_units {
+        write_unit_sig(&mut canonical, unit, interner);
+        let _ = writeln!(canonical, "export-unit {name}");
+    }
     ContentHash::of_bytes(canonical.as_bytes())
+}
+
+fn write_unit_sig(output: &mut String, unit: &UnitDeclSummary, interner: &Interner) {
+    let name = interner.resolve(unit.name, str::to_string);
+    if unit.affine {
+        let _ = writeln!(
+            output,
+            "affine-unit {name} delta={} : {:?}",
+            unit.delta_unit.clone().unwrap_or_default(),
+            unit.backing.as_ref().map(type_summary_text)
+        );
+        return;
+    }
+    if let Some(backing) = &unit.backing {
+        let _ = writeln!(output, "unit {name} : {}", type_summary_text(backing));
+    } else if let Some(expr) = &unit.expr {
+        let _ = writeln!(output, "unit {name} = {:?}", expr.factors);
+    } else {
+        let _ = writeln!(output, "unit {name}");
+    }
 }
 
 fn write_path(output: &mut String, path: Option<&[SymId]>, interner: &Interner) {

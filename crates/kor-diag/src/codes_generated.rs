@@ -39,6 +39,10 @@ pub enum DiagCode {
     ArrayLengthMismatch,
     /// E0212 (RFC-0003): Cannot index a value that is neither an array nor a slice.
     NotIndexable,
+    /// E0220 (RFC-0001): Incompatible physical unit dimensions for arithmetic or comparison.
+    IncompatibleUnitDimensions,
+    /// E0225 (RFC-0001): Invalid operation on an affine unit (cannot add two affine points, multiply by a scalar, or apply a mismatched delta).
+    InvalidAffineUnitOp,
     /// E0560 (RFC-0010): Imported module path could not be resolved in the workspace.
     ModuleNotFound,
     /// E0561 (RFC-0010): Referenced or imported symbol is private and not accessible outside its defining module.
@@ -129,6 +133,8 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "E0210",
             Self::ArrayLengthMismatch => "E0211",
             Self::NotIndexable => "E0212",
+            Self::IncompatibleUnitDimensions => "E0220",
+            Self::InvalidAffineUnitOp => "E0225",
             Self::ModuleNotFound => "E0560",
             Self::SymbolNotExported => "E0561",
             Self::CyclicModuleImport => "E0562",
@@ -184,6 +190,8 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "RFC-0003",
             Self::ArrayLengthMismatch => "RFC-0003",
             Self::NotIndexable => "RFC-0003",
+            Self::IncompatibleUnitDimensions => "RFC-0001",
+            Self::InvalidAffineUnitOp => "RFC-0001",
             Self::ModuleNotFound => "RFC-0010",
             Self::SymbolNotExported => "RFC-0010",
             Self::CyclicModuleImport => "RFC-0010",
@@ -239,6 +247,8 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => "Constant array index is out of bounds for fixed-size array 'T[N]'.",
             Self::ArrayLengthMismatch => "Array literal element count does not match expected array length or cannot be inferred.",
             Self::NotIndexable => "Cannot index a value that is neither an array nor a slice.",
+            Self::IncompatibleUnitDimensions => "Incompatible physical unit dimensions for arithmetic or comparison.",
+            Self::InvalidAffineUnitOp => "Invalid operation on an affine unit (cannot add two affine points, multiply by a scalar, or apply a mismatched delta).",
             Self::ModuleNotFound => "Imported module path could not be resolved in the workspace.",
             Self::SymbolNotExported => "Referenced or imported symbol is private and not accessible outside its defining module.",
             Self::CyclicModuleImport => "Cyclic module import dependency detected.",
@@ -294,6 +304,8 @@ impl DiagCode {
             Self::ArrayIndexOutOfBounds => Severity::Error,
             Self::ArrayLengthMismatch => Severity::Error,
             Self::NotIndexable => Severity::Error,
+            Self::IncompatibleUnitDimensions => Severity::Error,
+            Self::InvalidAffineUnitOp => Severity::Error,
             Self::ModuleNotFound => Severity::Error,
             Self::SymbolNotExported => Severity::Error,
             Self::CyclicModuleImport => Severity::Error,
@@ -332,7 +344,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -353,6 +365,8 @@ impl DiagCode {
             "E0210" => Some(Self::ArrayIndexOutOfBounds),
             "E0211" => Some(Self::ArrayLengthMismatch),
             "E0212" => Some(Self::NotIndexable),
+            "E0220" => Some(Self::IncompatibleUnitDimensions),
+            "E0225" => Some(Self::InvalidAffineUnitOp),
             "E0560" => Some(Self::ModuleNotFound),
             "E0561" => Some(Self::SymbolNotExported),
             "E0562" => Some(Self::CyclicModuleImport),

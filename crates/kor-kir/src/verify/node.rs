@@ -776,6 +776,112 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::FAdd(a, b) | KirOp::FSub(a, b) | KirOp::FMul(a, b) | KirOp::FDiv(a, b) => {
+            let Some(lhs) = omega.value_type(a) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown float operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let rhs_matches = omega
+                .value_type(b)
+                .is_some_and(|ty| same_type(omega, ty, lhs));
+            if !is_float(omega, lhs)
+                || !rhs_matches
+                || !result_matches(omega, results, &[lhs], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "float arithmetic requires matching f32/f64 operands",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::FNeg(value) => {
+            let Some(ty) = omega.value_type(value) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown float operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !is_float(omega, ty)
+                || !result_matches(omega, results, &[ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "float negation requires an f32/f64 value",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::FCmpEq(a, b)
+        | KirOp::FCmpNe(a, b)
+        | KirOp::FCmpLt(a, b)
+        | KirOp::FCmpLe(a, b)
+        | KirOp::FCmpGt(a, b)
+        | KirOp::FCmpGe(a, b) => {
+            let Some(lhs) = omega.value_type(a) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown float comparison operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let rhs_matches = omega
+                .value_type(b)
+                .is_some_and(|ty| same_type(omega, ty, lhs));
+            if !is_float(omega, lhs)
+                || !rhs_matches
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| matches!(ty, KirType::Bool),
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "float comparison requires matching operands and bool result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::FloatToI32Sat(value) => {
+            let is_float_input = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::F32 | KirType::F64));
+            if !is_float_input
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| matches!(ty, KirType::I32),
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "FloatToI32Sat requires a float input and i32 result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::Trap { .. } => {
             if !results.is_empty() {
                 errors.push(node_error(

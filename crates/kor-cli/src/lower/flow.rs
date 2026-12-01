@@ -8,7 +8,7 @@ use kor_sema::Ty;
 use super::control::{begin_branch, capture_slots, emit_gamma_flow, restore_branch};
 use super::expr::lower_expr;
 use super::memory::{alloc_slot, state_value, store, void};
-use super::types::{build_error, ty_from_summary};
+use super::types::build_error;
 use super::{DeferHook, FallibleInfo, LowerError, Lowerer};
 
 pub(super) fn lower_scope(
@@ -28,7 +28,7 @@ pub(super) fn lower_scope(
         HirStmtKind::Binding { name, init, ty, .. } => {
             let binding_ty = ty
                 .as_ref()
-                .map(ty_from_summary)
+                .map(|summary| super::types::binding_ty_from_summary(summary, &lowerer.typed.units))
                 .unwrap_or_else(|| lowerer.typed.expr_ty(init));
             match lowerer.hir.exprs.get(init).map(|expr| expr.kind.clone()) {
                 Some(HirExprKind::Try(inner)) => lower_try_flow(

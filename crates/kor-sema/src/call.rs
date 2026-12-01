@@ -43,6 +43,24 @@ impl Checker<'_> {
             let _ = self.check_expr(arg, None, locals);
             return Ty::Void;
         }
+        let unit_name = self.resolve(callee);
+        if let Some(unit_ty) = self.units.get(&unit_name).cloned() {
+            if args.len() != 1 {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "unit constructor expects exactly one scalar argument",
+                );
+                return Ty::Error;
+            }
+            let backing = match &unit_ty {
+                Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => (**backing).clone(),
+                _ => return Ty::Error,
+            };
+            let actual = self.check_expr(args[0], Some(backing.clone()), locals);
+            self.require_type(actual, backing, args[0]);
+            return unit_ty;
+        }
         let Some(info) = self.functions.get(&callee).cloned() else {
             self.error(
                 DiagCode::UndefinedSymbol,
@@ -78,6 +96,41 @@ impl Checker<'_> {
             Some(HirExprKind::Move(inner)) => *inner,
             _ => receiver,
         };
+        if self.resolve(method) == "truncToI32" {
+            let receiver_ty = self.check_expr(target, None, locals);
+            if receiver_ty == Ty::Error {
+                return Ty::Error;
+            }
+            if !matches!(receiver_ty, Ty::F32 | Ty::F64) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "truncToI32 requires an f32 or f64 receiver",
+                );
+                return Ty::Error;
+            }
+            return Ty::I32;
+        }
+        if !explicit_move
+            && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
+            && self.module_aliases.contains(name)
+        {
+            let Some(function) = self.module_functions.get(&(*name, method)).cloned() else {
+                self.error(
+                    DiagCode::UndefinedSymbol,
+                    span,
+                    format!(
+                        "module `{}` has no exported function `{}`",
+                        self.resolve(*name),
+                        self.resolve(method)
+                    ),
+                );
+                return Ty::Error;
+            };
+            let info = self.imported_check_info(&function);
+            self.check_signature(&info, args, span, locals);
+            return info.ret;
+        }
         if !explicit_move
             && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
             && self.type_ids.contains_key(name)
@@ -109,6 +162,17 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        if self.external_private_methods.contains(&(owner, method)) {
+            self.error(
+                DiagCode::SymbolNotExported,
+                span,
+                format!(
+                    "private method `{}` is not accessible outside its module",
+                    self.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        }
         let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
         let receiver_path = self.place_path(target);
 
@@ -226,6 +290,17 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        if self.external_private_methods.contains(&(type_name, method)) {
+            self.error(
+                DiagCode::SymbolNotExported,
+                span,
+                format!(
+                    "private method `{}` is not accessible outside its module",
+                    self.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        }
         if info.receiver_mode != Some(ReceiverMode::Static) {
             self.error(
                 DiagCode::TypeMismatch,

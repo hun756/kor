@@ -278,7 +278,7 @@ summary = "BiDi controls are forbidden."
     fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 50);
+        assert_eq!(registry.diag.len(), 52);
         assert!(
             registry
                 .diag
@@ -428,6 +428,7 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("=>", "FatArrow"),
     ("::", "ColonColon"),
     ("..", "DotDot"),
+    ("^", "Caret"),
     ("+", "Plus"),
     ("-", "Minus"),
     ("*", "Star"),

@@ -162,6 +162,18 @@ pub enum KirOp {
     },
     SlicePtr(KirValId),
     SliceLen(KirValId),
+    FAdd(KirValId, KirValId),
+    FSub(KirValId, KirValId),
+    FMul(KirValId, KirValId),
+    FDiv(KirValId, KirValId),
+    FNeg(KirValId),
+    FCmpEq(KirValId, KirValId),
+    FCmpNe(KirValId, KirValId),
+    FCmpLt(KirValId, KirValId),
+    FCmpLe(KirValId, KirValId),
+    FCmpGt(KirValId, KirValId),
+    FCmpGe(KirValId, KirValId),
+    FloatToI32Sat(KirValId),
     Trap {
         code: u16,
     },
@@ -222,6 +234,17 @@ impl KirOp {
             Self::BoundsCheck { index, len } => vec![*index, *len],
             Self::SliceMake { ptr, len, .. } => vec![*ptr, *len],
             Self::SlicePtr(value) | Self::SliceLen(value) => vec![*value],
+            Self::FAdd(a, b)
+            | Self::FSub(a, b)
+            | Self::FMul(a, b)
+            | Self::FDiv(a, b)
+            | Self::FCmpEq(a, b)
+            | Self::FCmpNe(a, b)
+            | Self::FCmpLt(a, b)
+            | Self::FCmpLe(a, b)
+            | Self::FCmpGt(a, b)
+            | Self::FCmpGe(a, b) => vec![*a, *b],
+            Self::FNeg(value) | Self::FloatToI32Sat(value) => vec![*value],
         }
     }
 }

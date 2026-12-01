@@ -13,7 +13,10 @@ use kor_base::{ContentHash, FileId, Interner};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, ItemTree, KriInterface, kri_from_item_tree, lower_cst_to_hir};
 use kor_parser::parse;
-use kor_sema::{TypedModule, check_module};
+use kor_sema::{
+    ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector, TypedModule, check_module,
+    check_module_with_imports,
+};
 use kor_syntax::{AstNode, KorNode, ast};
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -37,6 +40,7 @@ struct FileEntry {
     typed: Option<TypedModule>,
     diagnostics: Option<DiagnosticBag>,
     workspace_key: Option<BTreeMap<String, ContentHash>>,
+    import_key: Option<ContentHash>,
 }
 
 impl FileEntry {
@@ -53,6 +57,7 @@ impl FileEntry {
             typed: None,
             diagnostics: None,
             workspace_key: None,
+            import_key: None,
         }
     }
 }
@@ -61,6 +66,13 @@ impl FileEntry {
 pub struct WorkspaceCheckResult {
     pub diagnostics: DiagnosticBag,
     pub order: Vec<FileId>,
+}
+
+#[derive(Debug, Clone)]
+struct ImportDetail {
+    path: String,
+    module_alias: Option<String>,
+    items: Vec<(String, Option<String>)>,
 }
 
 #[derive(Debug)]
@@ -140,6 +152,7 @@ impl QueryDb {
         entry.typed = None;
         entry.diagnostics = None;
         entry.workspace_key = None;
+        entry.import_key = None;
     }
 
     pub fn register_file(&mut self, file: FileId, path: String, text: String) {
@@ -184,6 +197,7 @@ impl QueryDb {
             }
         }
         let mut imports = BTreeMap::<FileId, Vec<String>>::new();
+        let mut details = BTreeMap::<FileId, Vec<ImportDetail>>::new();
         let mut diagnostics = DiagnosticBag::default();
         for file in &files {
             let source = self.file_text(*file).unwrap_or("").to_string();
@@ -193,11 +207,13 @@ impl QueryDb {
                 continue;
             };
             let mut targets = Vec::new();
+            let mut file_details = Vec::new();
             for import in source_file.import_decls() {
                 let Some(path) = import.path() else {
                     continue;
                 };
                 let path = path.syntax().text().to_string().trim().to_string();
+                let module_alias = import.alias().map(|token| token.text().to_string());
                 let Some(&target) = module_paths.get(&path) else {
                     diagnostics.error(
                         DiagCode::ModuleNotFound,
@@ -208,6 +224,7 @@ impl QueryDb {
                     );
                     continue;
                 };
+                let mut items = Vec::new();
                 if let Some(list) = import.import_list() {
                     let kri = self.kri_interface(target).clone();
                     let item_tree = self.item_tree(target).clone();
@@ -216,20 +233,24 @@ impl QueryDb {
                             continue;
                         };
                         let name_text = name.text().to_string();
+                        let alias = item.alias().map(|token| token.text().to_string());
+                        items.push((name_text.clone(), alias));
                         let symbol = self.interner.intern(&name_text);
                         let exported = kri
                             .exported_functions
                             .iter()
                             .any(|function| function.name == symbol)
                             || kri.exported_types.iter().any(|ty| ty.name == symbol)
-                            || kri.exported_enums.iter().any(|item| item.name == symbol);
+                            || kri.exported_enums.iter().any(|item| item.name == symbol)
+                            || kri.exported_units.iter().any(|unit| unit.name == symbol);
                         if !exported {
                             let declared = item_tree
                                 .functions
                                 .iter()
                                 .any(|function| function.name == symbol)
                                 || item_tree.types.iter().any(|ty| ty.name == symbol)
-                                || item_tree.enums.iter().any(|item| item.name == symbol);
+                                || item_tree.enums.iter().any(|item| item.name == symbol)
+                                || item_tree.units.iter().any(|unit| unit.name == symbol);
                             let code = if declared {
                                 DiagCode::SymbolNotExported
                             } else {
@@ -245,9 +266,15 @@ impl QueryDb {
                         }
                     }
                 }
+                file_details.push(ImportDetail {
+                    path: path.clone(),
+                    module_alias,
+                    items,
+                });
                 targets.push(path);
             }
             imports.insert(*file, targets);
+            details.insert(*file, file_details);
         }
 
         let mut order = Vec::new();
@@ -297,8 +324,9 @@ impl QueryDb {
                 .files
                 .get(file)
                 .is_some_and(|entry| entry.typed.is_some());
+            let env = self.import_env(details.get(file), &module_paths);
             let diagnosed = {
-                let (_, file_diagnostics) = self.check_file(*file);
+                let (_, file_diagnostics) = self.check_file_with_imports(*file, &env);
                 file_diagnostics.items().to_vec()
             };
             for diagnostic in diagnosed {
@@ -311,6 +339,54 @@ impl QueryDb {
         }
         diagnostics.sort_deterministic();
         WorkspaceCheckResult { diagnostics, order }
+    }
+
+    fn import_env(
+        &self,
+        details: Option<&Vec<ImportDetail>>,
+        module_paths: &BTreeMap<String, FileId>,
+    ) -> ImportedModuleEnv {
+        let mut env = ImportedModuleEnv::default();
+        for detail in details.into_iter().flatten() {
+            let Some(&target_file) = module_paths.get(&detail.path) else {
+                continue;
+            };
+            let Some(entry) = self.files.get(&target_file) else {
+                continue;
+            };
+            let (Some(typed), Some(item_tree)) = (entry.typed.clone(), entry.item_tree.clone())
+            else {
+                continue;
+            };
+            let mut selectors = Vec::new();
+            for (name, alias) in &detail.items {
+                let symbol = self.interner.intern(name);
+                let Some(kind) = import_kind(&item_tree, symbol) else {
+                    continue;
+                };
+                if !import_exported(&item_tree, symbol, kind) {
+                    continue;
+                }
+                let alias = self.interner.intern(alias.as_deref().unwrap_or(name));
+                selectors.push(ImportedSelector {
+                    kind,
+                    name: symbol,
+                    alias,
+                });
+            }
+            let module_alias = detail
+                .module_alias
+                .as_deref()
+                .map(|alias| self.interner.intern(alias));
+            env.modules.push(ImportedModule {
+                path: detail.path.clone(),
+                typed,
+                item_tree,
+                selectors,
+                module_alias,
+            });
+        }
+        env
     }
 
     fn module_path_of(&self, file: FileId) -> String {
@@ -519,6 +595,58 @@ impl QueryDb {
         }
     }
 
+    /// Q4 for a module that imports symbols from already checked modules.
+    pub fn check_file_with_imports(
+        &mut self,
+        file: FileId,
+        imports: &ImportedModuleEnv,
+    ) -> (&TypedModule, &DiagnosticBag) {
+        if imports.is_empty() {
+            return self.check_file(file);
+        }
+        let _ = self.item_tree(file);
+        let _ = self.kri_interface(file);
+        let key = imports_fingerprint(imports);
+        let stale = self
+            .files
+            .get(&file)
+            .is_some_and(|entry| entry.typed.is_none() || entry.import_key != Some(key));
+        if stale {
+            let (hir, item) = match self.files.get(&file) {
+                Some(entry) => match (entry.hir.clone(), entry.item_tree.clone()) {
+                    (Some(hir), Some(item)) => (hir, item),
+                    _ => return (&self.fallback_typed, &self.fallback_diagnostics),
+                },
+                None => return (&self.fallback_typed, &self.fallback_diagnostics),
+            };
+            let (typed, mut diagnostics) =
+                check_module_with_imports(&hir, &item, file, &self.interner, imports);
+            if let Some(entry) = self.files.get(&file) {
+                for diagnostic in entry.parse_diagnostics.items() {
+                    diagnostics.push(diagnostic.clone());
+                }
+            }
+            diagnostics.sort_deterministic();
+            if let Some(entry) = self.files.get_mut(&file) {
+                entry.typed = Some(typed);
+                entry.diagnostics = Some(diagnostics);
+                entry.import_key = Some(key);
+                self.stats.q4_runs = self.stats.q4_runs.saturating_add(1);
+            }
+        }
+        let entry = self.files.get(&file);
+        match entry {
+            Some(entry) => (
+                entry.typed.as_ref().unwrap_or(&self.fallback_typed),
+                entry
+                    .diagnostics
+                    .as_ref()
+                    .unwrap_or(&self.fallback_diagnostics),
+            ),
+            None => (&self.fallback_typed, &self.fallback_diagnostics),
+        }
+    }
+
     fn ensure_file(&mut self, file: FileId) {
         self.files
             .entry(file)
@@ -567,8 +695,72 @@ fn empty_item_tree() -> ItemTree {
         imports: Vec::new(),
         types: Vec::new(),
         enums: Vec::new(),
+        units: Vec::new(),
         functions: Vec::new(),
         hash: ContentHash::of_bytes(b""),
+    }
+}
+
+fn imports_fingerprint(imports: &ImportedModuleEnv) -> ContentHash {
+    let mut text = String::new();
+    for module in &imports.modules {
+        text.push_str(&module.path);
+        text.push('|');
+        text.push_str(&format!("{:?}", module.item_tree.hash));
+        if let Some(alias) = module.module_alias {
+            text.push_str(&format!("|a:{alias:?}"));
+        }
+        for selector in &module.selectors {
+            text.push_str(&format!(
+                "|{:?}:{:?}:{:?}",
+                selector.kind, selector.name, selector.alias
+            ));
+        }
+        text.push(';');
+    }
+    ContentHash::of_bytes(text.as_bytes())
+}
+
+fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
+    if item
+        .functions
+        .iter()
+        .any(|function| function.name == name && function.owner_type.is_none())
+    {
+        return Some(ImportedKind::Function);
+    }
+    if item.types.iter().any(|ty| ty.name == name) {
+        return Some(ImportedKind::Type);
+    }
+    if item.enums.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::Enum);
+    }
+    if item.units.iter().any(|unit| unit.name == name) {
+        return Some(ImportedKind::Unit);
+    }
+    None
+}
+
+fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -> bool {
+    use kor_hir::Visibility;
+    match kind {
+        ImportedKind::Function => item.functions.iter().any(|function| {
+            function.name == name
+                && function.owner_type.is_none()
+                && function.visibility == Visibility::Export
+        }),
+        ImportedKind::Type => item
+            .types
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Enum => item
+            .enums
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Unit => item
+            .units
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
     }
 }
 

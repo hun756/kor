@@ -129,20 +129,53 @@ pub fn lower_to_kir(
     hir: &kor_hir::HirModule,
     interner: &Interner,
 ) -> Result<Omega, LowerError> {
+    lower_workspace_to_kir(
+        &[WorkspaceModule {
+            name: String::new(),
+            typed,
+            hir,
+            is_entry: true,
+        }],
+        interner,
+    )
+}
+
+/// One already checked module participating in a workspace Q5 lowering.
+#[derive(Debug)]
+pub struct WorkspaceModule<'a> {
+    pub name: String,
+    pub typed: &'a TypedModule,
+    pub hir: &'a kor_hir::HirModule,
+    pub is_entry: bool,
+}
+
+pub fn lower_workspace_to_kir(
+    modules: &[WorkspaceModule<'_>],
+    interner: &Interner,
+) -> Result<Omega, LowerError> {
     let mut builder = KirBuilder::new("program");
-    builder.set_profile_mask(typed.profiles.0);
+    let mut profile_mask = 0u32;
+    for module in modules {
+        profile_mask |= module.typed.profiles.0;
+    }
+    builder.set_profile_mask(profile_mask);
     let state_ty = builder.ty_state_mem();
     let void_ty = builder.ty_void();
-    let plans = plan::reserve_plans(&mut builder, typed, interner, state_ty);
+    let Some(first) = modules.first() else {
+        return Ok(builder.finish());
+    };
 
+    // Plans of already lowered modules, keyed by module path, so importing
+    // modules can call their lambdas without re-lowering their bodies.
+    let mut module_plans: BTreeMap<String, BTreeMap<PlanKey, FuncPlan>> = BTreeMap::new();
     let mut lowerer = Lowerer {
         builder,
-        typed,
-        hir,
+        typed: first.typed,
+        hir: first.hir,
         interner,
         state_ty,
         void_ty,
-        plans,
+        plans: BTreeMap::new(),
         env: BTreeMap::new(),
         defers: Vec::new(),
         loop_stack: Vec::new(),
@@ -155,11 +188,47 @@ pub fn lower_to_kir(
         state: None,
         void_value: None,
     };
-    for function in &typed.functions {
-        let Some(hir_func) = hir.functions.get(function.func).cloned() else {
-            return Err(LowerError::new("typed function has no HIR body"));
+    for module in modules {
+        lowerer.typed = module.typed;
+        lowerer.hir = module.hir;
+        let prefix = if module.is_entry {
+            String::new()
+        } else {
+            format!("{}__", module.name.replace('.', "_"))
         };
-        lowerer.lower_function(function, &hir_func)?;
+        let mut plans = plan::reserve_plans(
+            &mut lowerer.builder,
+            module.typed,
+            interner,
+            state_ty,
+            &prefix,
+        );
+        plans.extend(seed_import_plans(
+            &mut lowerer.builder,
+            module.typed,
+            interner,
+            state_ty,
+            &module_plans,
+        ));
+        lowerer.plans = plans;
+        lowerer.env.clear();
+        lowerer.defers.clear();
+        lowerer.loop_stack.clear();
+        lowerer.fallible = None;
+        lowerer.early_return = None;
+        lowerer.function_result_ty = void_ty;
+        lowerer.function_ret = Ty::Void;
+        lowerer.function_sret = None;
+        lowerer.this_mutable = false;
+        lowerer.state = None;
+        lowerer.void_value = None;
+        for function in &module.typed.functions {
+            let Some(hir_func) = module.hir.functions.get(function.func).cloned() else {
+                return Err(LowerError::new("typed function has no HIR body"));
+            };
+            lowerer.lower_function(function, &hir_func)?;
+        }
+        module_plans.insert(module.name.clone(), lowerer.plans.clone());
     }
     let omega = lowerer.builder.finish();
     verify_module(&omega, u64::MAX).map_err(|errors| {
@@ -174,6 +243,74 @@ pub fn lower_to_kir(
         ))
     })?;
     Ok(omega)
+}
+
+fn seed_import_plans(
+    builder: &mut KirBuilder,
+    typed: &TypedModule,
+    interner: &Interner,
+    state_ty: KirTypeId,
+    module_plans: &BTreeMap<String, BTreeMap<PlanKey, FuncPlan>>,
+) -> BTreeMap<PlanKey, FuncPlan> {
+    let mut plans = BTreeMap::new();
+    for (alias, function) in &typed.imported_functions {
+        let Some(target) = module_plans
+            .get(&function.symbol.module)
+            .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
+        else {
+            continue;
+        };
+        let plan = plan::plan_for_import(
+            builder,
+            typed,
+            interner,
+            state_ty,
+            &function.signature,
+            None,
+            function.receiver_mode.clone(),
+            target.lambda,
+        );
+        plans.insert((None, *alias), plan);
+    }
+    for ((owner, method), function) in &typed.imported_methods {
+        let Some(target) = module_plans
+            .get(&function.symbol.module)
+            .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
+        else {
+            continue;
+        };
+        let plan = plan::plan_for_import(
+            builder,
+            typed,
+            interner,
+            state_ty,
+            &function.signature,
+            Some(*owner),
+            function.receiver_mode.clone(),
+            target.lambda,
+        );
+        plans.insert((Some(*owner), *method), plan);
+    }
+    for ((alias, method), function) in &typed.module_functions {
+        let Some(target) = module_plans
+            .get(&function.symbol.module)
+            .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
+        else {
+            continue;
+        };
+        let plan = plan::plan_for_import(
+            builder,
+            typed,
+            interner,
+            state_ty,
+            &function.signature,
+            None,
+            function.receiver_mode.clone(),
+            target.lambda,
+        );
+        plans.insert((Some(*alias), *method), plan);
+    }
+    plans
 }
 
 struct Lowerer<'a> {
@@ -335,7 +472,10 @@ impl Lowerer<'_> {
                     init,
                 } => {
                     let init_ty = self.typed.expr_ty(init);
-                    let binding_ty = ty.as_ref().map(types::ty_from_summary).unwrap_or(init_ty);
+                    let binding_ty = ty
+                        .as_ref()
+                        .map(|summary| types::binding_ty_from_summary(summary, &self.typed.units))
+                        .unwrap_or(init_ty);
                     let value = expr::lower_expr(self, init)?;
                     let slot = if matches!(binding_ty, Ty::Aggregate(_) | Ty::Array { .. }) {
                         let ptr_ty = match &binding_ty {

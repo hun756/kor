@@ -108,6 +108,22 @@ pub struct EnumDeclSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitExprSummary {
+    pub factors: Vec<(String, i8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitDeclSummary {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub affine: bool,
+    pub backing: Option<TypeRefSummary>,
+    pub expr: Option<UnitExprSummary>,
+    pub delta_unit: Option<String>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportItemSummary {
     pub path: String,
     pub alias: Option<String>,
@@ -134,6 +150,7 @@ pub struct ItemTree {
     pub imports: Vec<ImportItemSummary>,
     pub types: Vec<TypeDeclSummary>,
     pub enums: Vec<EnumDeclSummary>,
+    pub units: Vec<UnitDeclSummary>,
     pub functions: Vec<FuncSigItem>,
     pub hash: ContentHash,
 }
@@ -154,6 +171,7 @@ pub struct KriInterface {
     pub exported_functions: Vec<ExportFuncSummary>,
     pub exported_types: Vec<TypeDeclSummary>,
     pub exported_enums: Vec<EnumDeclSummary>,
+    pub exported_units: Vec<UnitDeclSummary>,
     pub transitive_effects: BTreeSet<SymId>,
     pub kri_hash: ContentHash,
 }

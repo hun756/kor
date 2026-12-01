@@ -285,6 +285,9 @@ pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) 
             )
         }
         Ty::Slice { .. } => (16, 8),
+        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
+            ty_size_align(backing, types, enums)
+        }
         Ty::Void | Ty::Never | Ty::Error => (0, 1),
     }
 }

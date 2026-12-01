@@ -3,7 +3,6 @@
 use std::process::ExitCode;
 
 use kor_base::FileId;
-use kor_cli::lower_to_kir;
 use kor_codegen_cranelift::compile_jit;
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
@@ -79,7 +78,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, &frontend.views);
     }
     let bytes = match kor_codegen_cranelift::emit_object(&omega) {
         Ok(bytes) => bytes,
@@ -113,7 +112,7 @@ fn run_source(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, &frontend.views);
     }
     let jit = match compile_jit(&omega) {
         Ok(jit) => jit,
@@ -133,23 +132,32 @@ fn run_source(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct ModuleArtifact {
+    name: String,
+    entry: bool,
+    typed: kor_sema::TypedModule,
+    hir: kor_hir::HirModule,
+}
+
 struct Frontend {
     db: QueryDb,
-    file: FileId,
-    typed: kor_sema::TypedModule,
-    view: SourceFileView,
+    modules: Vec<ModuleArtifact>,
+    views: Vec<SourceFileView>,
 }
 
 impl Frontend {
     fn lower(&mut self) -> Result<kor_kir::Omega, kor_cli::LowerError> {
-        let hir = self
-            .db
-            .hir(self.file)
-            .cloned()
-            .ok_or_else(|| kor_cli::LowerError {
-                message: "failed to produce HIR".into(),
-            })?;
-        lower_to_kir(&self.typed, &hir, self.db.interner())
+        let modules = self
+            .modules
+            .iter()
+            .map(|module| kor_cli::lower::WorkspaceModule {
+                name: module.name.clone(),
+                typed: &module.typed,
+                hir: &module.hir,
+                is_entry: module.entry,
+            })
+            .collect::<Vec<_>>();
+        kor_cli::lower_workspace_to_kir(&modules, self.db.interner())
     }
 }
 
@@ -158,68 +166,216 @@ fn frontend(path: &str, json: bool) -> Result<Frontend, ExitCode> {
         eprintln!("kor: source files must use the .kr extension: {path}");
         return Err(ExitCode::from(2));
     }
-    let source = match read_source(path) {
-        Ok(source) => source,
-        Err(()) => return Err(ExitCode::from(2)),
-    };
-    let _ = source;
-    let loaded = match kor_cli::workspace::load(path) {
+    let loaded = match kor_cli::workspace::discover(path) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("kor: {message}");
             return Err(ExitCode::from(2));
         }
     };
-    let text_for_view = loaded.source.clone();
-    let view = SourceFileView::new(FileId(0), path, text_for_view.clone());
+    let views = loaded
+        .modules
+        .iter()
+        .map(|module| {
+            SourceFileView::new(
+                module.file,
+                module.path.display().to_string(),
+                module.source.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
     if loaded.diagnostics.has_errors() {
-        return Err(render_diagnostics(&loaded.diagnostics, &view, json));
+        return Err(render_diagnostics(&loaded.diagnostics, &views, json));
     }
     let mut db = QueryDb::new();
-    db.set_file_text(FileId(0), path.to_string(), loaded.source);
-    let (typed, diagnostics) = db.check_file(FileId(0));
-    if diagnostics.has_errors() {
-        let code = render_diagnostics(diagnostics, &view, json);
-        return Err(code);
+    for module in &loaded.modules {
+        db.set_file_text(
+            module.file,
+            module.path.display().to_string(),
+            module.source.clone(),
+        );
     }
-    let typed = typed.clone();
+    if !loaded.multi_module {
+        let module = &loaded.modules[0];
+        let (typed, diagnostics) = db.check_file(module.file);
+        if diagnostics.has_errors() {
+            let code = render_diagnostics(diagnostics, &views, json);
+            return Err(code);
+        }
+        let typed = typed.clone();
+        let Some(hir) = db.hir(module.file).cloned() else {
+            eprintln!("kor: failed to produce HIR");
+            return Err(ExitCode::from(1));
+        };
+        return Ok(Frontend {
+            db,
+            modules: vec![ModuleArtifact {
+                name: module.name.clone(),
+                entry: true,
+                typed,
+                hir,
+            }],
+            views,
+        });
+    }
+    let mut checked =
+        std::collections::BTreeMap::<String, (kor_sema::TypedModule, kor_hir::ItemTree)>::new();
+    let mut items = std::collections::BTreeMap::<String, kor_hir::ItemTree>::new();
+    for module in &loaded.modules {
+        items.insert(module.name.clone(), db.item_tree(module.file).clone());
+    }
+    let mut diagnostics = DiagnosticBag::default();
+    for module in &loaded.modules {
+        for import in &module.imports {
+            let Some(target_item) = items.get(&import.path) else {
+                continue;
+            };
+            for (name, _) in &import.items {
+                let symbol = db.interner().intern(name);
+                match import_kind(target_item, symbol) {
+                    None => diagnostics.error(
+                        DiagCode::UndefinedSymbol,
+                        module.file,
+                        0,
+                        1,
+                        format!("`{name}` is not declared by module `{}`", import.path),
+                    ),
+                    Some(kind) if !import_exported(target_item, symbol, kind) => {
+                        diagnostics.error(
+                            DiagCode::SymbolNotExported,
+                            module.file,
+                            0,
+                            1,
+                            format!("`{name}` is not exported by module `{}`", import.path),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    if diagnostics.has_errors() {
+        return Err(render_diagnostics(&diagnostics, &views, json));
+    }
+    let mut artifacts = Vec::new();
+    for module in &loaded.modules {
+        let imports = build_imports(&mut db, module, &checked);
+        let (typed, file_diagnostics) = db.check_file_with_imports(module.file, &imports);
+        for diagnostic in file_diagnostics.items() {
+            diagnostics.push(diagnostic.clone());
+        }
+        let typed = typed.clone();
+        let item = db.item_tree(module.file).clone();
+        let Some(hir) = db.hir(module.file).cloned() else {
+            eprintln!("kor: failed to produce HIR");
+            return Err(ExitCode::from(1));
+        };
+        checked.insert(module.name.clone(), (typed.clone(), item));
+        artifacts.push(ModuleArtifact {
+            name: module.name.clone(),
+            entry: module.is_entry,
+            typed,
+            hir,
+        });
+    }
+    diagnostics.sort_deterministic();
+    if diagnostics.has_errors() {
+        return Err(render_diagnostics(&diagnostics, &views, json));
+    }
     Ok(Frontend {
         db,
-        file: FileId(0),
-        typed,
-        view,
+        modules: artifacts,
+        views,
     })
 }
 
-fn read_source(path: &str) -> Result<String, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("kor: cannot read {path}: {error}");
-            return Err(());
+fn build_imports(
+    db: &mut QueryDb,
+    module: &kor_cli::workspace::DiscoveredModule,
+    checked: &std::collections::BTreeMap<String, (kor_sema::TypedModule, kor_hir::ItemTree)>,
+) -> kor_sema::ImportedModuleEnv {
+    let mut imports = kor_sema::ImportedModuleEnv::default();
+    for import in &module.imports {
+        let Some((target_typed, target_item)) = checked.get(&import.path).cloned() else {
+            continue;
+        };
+        let mut selectors = Vec::new();
+        for (name, alias) in &import.items {
+            let symbol = db.interner().intern(name);
+            let Some(kind) = import_kind(&target_item, symbol) else {
+                continue;
+            };
+            if !import_exported(&target_item, symbol, kind) {
+                continue;
+            }
+            let alias = alias.as_deref().unwrap_or(name);
+            let alias = db.interner().intern(alias);
+            selectors.push(kor_sema::ImportedSelector {
+                kind,
+                name: symbol,
+                alias,
+            });
         }
-    };
-    match String::from_utf8(bytes) {
-        Ok(source) => Ok(source),
-        Err(error) => {
-            let start = u32::try_from(error.utf8_error().valid_up_to()).unwrap_or(u32::MAX);
-            let end = u32::try_from(
-                error.utf8_error().valid_up_to() + error.utf8_error().error_len().unwrap_or(1),
-            )
-            .unwrap_or(u32::MAX);
-            let lossy = String::from_utf8_lossy(error.as_bytes()).into_owned();
-            let view = SourceFileView::new(FileId(0), path, lossy);
-            let mut diagnostics = DiagnosticBag::default();
-            diagnostics.error(
-                DiagCode::InvalidUtf8Source,
-                FileId(0),
-                start,
-                end,
-                "source is not valid UTF-8",
-            );
-            let _ = render_diagnostics(&diagnostics, &view, false);
-            Err(())
-        }
+        let module_alias = import
+            .module_alias
+            .as_deref()
+            .map(|alias| db.interner().intern(alias));
+        imports.modules.push(kor_sema::ImportedModule {
+            path: import.path.clone(),
+            typed: target_typed,
+            item_tree: target_item,
+            selectors,
+            module_alias,
+        });
+    }
+    imports
+}
+
+fn import_kind(item: &kor_hir::ItemTree, name: kor_base::SymId) -> Option<kor_sema::ImportedKind> {
+    if item
+        .functions
+        .iter()
+        .any(|function| function.name == name && function.owner_type.is_none())
+    {
+        return Some(kor_sema::ImportedKind::Function);
+    }
+    if item.types.iter().any(|ty| ty.name == name) {
+        return Some(kor_sema::ImportedKind::Type);
+    }
+    if item.enums.iter().any(|decl| decl.name == name) {
+        return Some(kor_sema::ImportedKind::Enum);
+    }
+    if item.units.iter().any(|unit| unit.name == name) {
+        return Some(kor_sema::ImportedKind::Unit);
+    }
+    None
+}
+
+fn import_exported(
+    item: &kor_hir::ItemTree,
+    name: kor_base::SymId,
+    kind: kor_sema::ImportedKind,
+) -> bool {
+    use kor_hir::Visibility;
+    use kor_sema::ImportedKind;
+    match kind {
+        ImportedKind::Function => item.functions.iter().any(|function| {
+            function.name == name
+                && function.owner_type.is_none()
+                && function.visibility == Visibility::Export
+        }),
+        ImportedKind::Type => item
+            .types
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Enum => item
+            .enums
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Unit => item
+            .units
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
     }
 }
 
@@ -275,7 +431,7 @@ fn run_ir_emit(arguments: &[String]) -> ExitCode {
         }
     };
     if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.view);
+        return render_kir_errors(&errors, &frontend.views);
     }
     print!("{}", emit_text(&omega));
     if let Some(output) = output {
@@ -321,7 +477,7 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
         Ok(summary) => summary,
         Err(errors) => {
             let file = SourceFileView::new(FileId(0), &path, "");
-            return render_kir_errors(&errors, &file);
+            return render_kir_errors(&errors, std::slice::from_ref(&file));
         }
     };
     let hash = summary.content_hash.to_string();
@@ -333,8 +489,8 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn render_kir_errors(errors: &[kor_kir::KirVerifyError], file: &SourceFileView) -> ExitCode {
-    let renderer = DiagRenderer::new(std::slice::from_ref(file));
+fn render_kir_errors(errors: &[kor_kir::KirVerifyError], views: &[SourceFileView]) -> ExitCode {
+    let renderer = DiagRenderer::new(views);
     for error in errors {
         let diagnostic = Diagnostic::error(error.code, error.message.clone());
         eprint!("{}", renderer.render_terminal(&diagnostic));
@@ -365,8 +521,12 @@ fn render_kbc_error(error: &KbcError, path: &str) {
     );
 }
 
-fn render_diagnostics(diagnostics: &DiagnosticBag, file: &SourceFileView, json: bool) -> ExitCode {
-    let renderer = DiagRenderer::new(std::slice::from_ref(file));
+fn render_diagnostics(
+    diagnostics: &DiagnosticBag,
+    views: &[SourceFileView],
+    json: bool,
+) -> ExitCode {
+    let renderer = DiagRenderer::new(views);
     if json {
         for diagnostic in diagnostics.items() {
             match renderer.render_json_line(diagnostic) {

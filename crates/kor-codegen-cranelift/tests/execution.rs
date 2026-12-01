@@ -252,6 +252,70 @@ fn jit_array_and_slice_sum() {
     assert_eq!(module.call_i64("array_slice_sum", 3).unwrap(), 12);
 }
 
+fn float_module() -> Omega {
+    let mut builder = KirBuilder::new("float");
+    let f64_ty = builder.ty(KirType::F64);
+    let i32_ty = builder.ty_i32();
+
+    let root = builder.begin_region(vec![]).unwrap();
+    let twelve = builder.emit_const_float(f64_ty, 12.5f64.to_bits()).unwrap();
+    let three = builder.emit_const_float(f64_ty, 3.0f64.to_bits()).unwrap();
+    let four_half = builder.emit_const_float(f64_ty, 4.5f64.to_bits()).unwrap();
+    let two = builder.emit_const_float(f64_ty, 2.0f64.to_bits()).unwrap();
+    let product = builder
+        .emit_op(KirOp::FMul(twelve, three), vec![f64_ty])
+        .unwrap()[0];
+    let sum = builder
+        .emit_op(KirOp::FAdd(product, four_half), vec![f64_ty])
+        .unwrap()[0];
+    let halved = builder
+        .emit_op(KirOp::FDiv(sum, two), vec![f64_ty])
+        .unwrap()[0];
+    builder.finish_region(root, vec![halved]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![f64_ty]);
+    let draft = builder.begin_lambda("entropy", sig, CallingConv::Kor);
+    builder.finish_lambda(draft, root);
+
+    let trunc_root = builder.begin_region(vec![]).unwrap();
+    let pi = builder.emit_const_float(f64_ty, 3.75f64.to_bits()).unwrap();
+    let neg = builder.emit_op(KirOp::FNeg(pi), vec![f64_ty]).unwrap()[0];
+    let truncated = builder
+        .emit_op(KirOp::FloatToI32Sat(neg), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(trunc_root, vec![truncated]).unwrap();
+    let trunc_sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda("truncate", trunc_sig, CallingConv::Kor);
+    builder.finish_lambda(draft, trunc_root);
+
+    let f32_ty = builder.ty(KirType::F32);
+    let f32_root = builder.begin_region(vec![]).unwrap();
+    let nine = builder
+        .emit_const_float(f32_ty, u64::from(9.75f32.to_bits()))
+        .unwrap();
+    let three_f32 = builder
+        .emit_const_float(f32_ty, u64::from(3.0f32.to_bits()))
+        .unwrap();
+    let product32 = builder
+        .emit_op(KirOp::FMul(nine, three_f32), vec![f32_ty])
+        .unwrap()[0];
+    let truncated32 = builder
+        .emit_op(KirOp::FloatToI32Sat(product32), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(f32_root, vec![truncated32]).unwrap();
+    let f32_sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda("f32path", f32_sig, CallingConv::Kor);
+    builder.finish_lambda(draft, f32_root);
+    builder.finish()
+}
+
+#[test]
+fn jit_float_arithmetic_and_saturating_trunc() {
+    let module = compile_jit(&float_module()).unwrap();
+    assert_eq!(module.call_f64_0("entropy").unwrap(), 21.0);
+    assert_eq!(module.call_i32_0("truncate").unwrap(), -3);
+    assert_eq!(module.call_i32_0("f32path").unwrap(), 29);
+}
+
 fn memory_module() -> Omega {
     let mut builder = KirBuilder::new("memory");
     let i64_ty = builder.ty(KirType::I64);

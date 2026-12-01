@@ -1,5 +1,6 @@
 //! Scalar arithmetic, comparisons, and Result construction.
 
+use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Type, Value, condcodes::IntCC, types};
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
@@ -191,6 +192,29 @@ impl FunctionLowerer<'_, '_, '_> {
                         "SliceLen operand is not a slice".into(),
                     )),
                 }
+            }
+            KirOp::FloatToI32Sat(value) => {
+                let _ = self.single_result(results)?;
+                let value = self.eval_operand(*value)?;
+                let converted = self.builder.ins().fcvt_to_sint_sat(types::I32, value);
+                Ok(single_scalar(converted))
+            }
+            KirOp::FAdd(a, b) => self.lower_float_binary(*a, *b, "fadd", results),
+            KirOp::FSub(a, b) => self.lower_float_binary(*a, *b, "fsub", results),
+            KirOp::FMul(a, b) => self.lower_float_binary(*a, *b, "fmul", results),
+            KirOp::FDiv(a, b) => self.lower_float_binary(*a, *b, "fdiv", results),
+            KirOp::FNeg(value) => {
+                let _ = self.single_result(results)?;
+                let value = self.eval_operand(*value)?;
+                Ok(single_scalar(self.builder.ins().fneg(value)))
+            }
+            KirOp::FCmpEq(a, b) => self.lower_float_cmp(*a, *b, FloatCC::Equal, results),
+            KirOp::FCmpNe(a, b) => self.lower_float_cmp(*a, *b, FloatCC::NotEqual, results),
+            KirOp::FCmpLt(a, b) => self.lower_float_cmp(*a, *b, FloatCC::LessThan, results),
+            KirOp::FCmpLe(a, b) => self.lower_float_cmp(*a, *b, FloatCC::LessThanOrEqual, results),
+            KirOp::FCmpGt(a, b) => self.lower_float_cmp(*a, *b, FloatCC::GreaterThan, results),
+            KirOp::FCmpGe(a, b) => {
+                self.lower_float_cmp(*a, *b, FloatCC::GreaterThanOrEqual, results)
             }
             KirOp::Trap { code } => {
                 let trap_code = u8::try_from(*code)
@@ -661,6 +685,38 @@ impl FunctionLowerer<'_, '_, '_> {
             ok_val: ok_value,
             err_val: err_runtime,
         }))
+    }
+    fn lower_float_binary(
+        &mut self,
+        lhs: KirValId,
+        rhs: KirValId,
+        mnemonic: &str,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let lhs = self.eval_operand(lhs)?;
+        let rhs = self.eval_operand(rhs)?;
+        let value = match mnemonic {
+            "fadd" => self.builder.ins().fadd(lhs, rhs),
+            "fsub" => self.builder.ins().fsub(lhs, rhs),
+            "fmul" => self.builder.ins().fmul(lhs, rhs),
+            _ => self.builder.ins().fdiv(lhs, rhs),
+        };
+        Ok(single_scalar(value))
+    }
+
+    fn lower_float_cmp(
+        &mut self,
+        lhs: KirValId,
+        rhs: KirValId,
+        condition: FloatCC,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let lhs = self.eval_operand(lhs)?;
+        let rhs = self.eval_operand(rhs)?;
+        let value = self.builder.ins().fcmp(condition, lhs, rhs);
+        Ok(single_scalar(value))
     }
 }
 

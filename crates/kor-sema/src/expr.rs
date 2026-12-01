@@ -68,6 +68,15 @@ impl Checker<'_> {
             HirExprKind::Unary { op, operand } => {
                 let operand_ty = self.check_expr(*operand, None, locals);
                 match op {
+                    UnaryOp::Neg if matches!(operand_ty, Ty::Unit { .. }) => operand_ty,
+                    UnaryOp::Neg if matches!(operand_ty, Ty::AffineUnit { .. }) => {
+                        self.error(
+                            DiagCode::InvalidAffineUnitOp,
+                            expr.span,
+                            "affine units cannot be negated",
+                        );
+                        Ty::Error
+                    }
                     UnaryOp::Neg if operand_ty.is_numeric() => operand_ty,
                     UnaryOp::Not if operand_ty == Ty::Bool => Ty::Bool,
                     _ => {
@@ -442,6 +451,14 @@ impl Checker<'_> {
         if matches!(base_ty, Ty::Array { .. } | Ty::Slice { .. }) && self.resolve(field) == "len" {
             return Ty::Usize;
         }
+        if self.resolve(field) == "value" {
+            match &base_ty {
+                Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
+                    return (**backing).clone();
+                }
+                _ => {}
+            }
+        }
         if let Some(mut path) = self.place_path(base) {
             path.segments
                 .push(crate::ownership::PlaceSegment::Field(field));
@@ -461,12 +478,26 @@ impl Checker<'_> {
             );
             return Ty::Error;
         };
+        let external = matches!(&base_ty, Ty::Aggregate(id) if self.external_types.contains(id));
         match info
             .fields
             .iter()
             .find(|(field_name, _)| field_name == &field)
         {
-            Some((_, ty)) => ty.clone(),
+            Some((_, ty)) => {
+                if external && self.external_private_fields.contains(&(info.name, field)) {
+                    self.error(
+                        DiagCode::SymbolNotExported,
+                        span,
+                        format!(
+                            "private field `{}` is not accessible outside its module",
+                            self.resolve(field)
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                ty.clone()
+            }
             None => {
                 self.error(
                     DiagCode::UndefinedSymbol,
@@ -546,6 +577,9 @@ impl Checker<'_> {
             }
             return Ty::Option(Box::new(lhs_ty));
         }
+        if let Some(ty) = self.check_unit_binary(op, lhs, rhs, span, locals) {
+            return ty;
+        }
         let lhs_ty = self.check_expr(lhs, None, locals);
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
         match op {
@@ -612,6 +646,189 @@ impl Checker<'_> {
             }
             BinaryOp::Other => Ty::Error,
             _ => Ty::Error,
+        }
+    }
+
+    fn check_unit_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: HirExprId,
+        rhs: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let lhs_ty = self.check_expr(lhs, None, locals);
+        let rhs_ty = if matches!(lhs_ty, Ty::Unit { .. } | Ty::AffineUnit { .. }) {
+            self.check_expr(rhs, None, locals)
+        } else {
+            let rhs_ty = self.check_expr(rhs, None, locals);
+            if !matches!(rhs_ty, Ty::Unit { .. } | Ty::AffineUnit { .. }) {
+                return None;
+            }
+            rhs_ty
+        };
+        let lhs_parts = unit_parts(&lhs_ty);
+        let rhs_parts = unit_parts(&rhs_ty);
+        match op {
+            BinaryOp::Add => match (lhs_parts, rhs_parts) {
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Unit(r)))
+                    if l.backing == r.backing && l.dims == r.dims =>
+                {
+                    Some(lhs_ty)
+                }
+                (Some(UnitParts::Affine(l)), Some(UnitParts::Unit(r)))
+                    if l.backing == r.backing && l.delta == r.dims =>
+                {
+                    Some(lhs_ty)
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Affine(r)))
+                    if l.backing == r.backing && l.dims == r.delta =>
+                {
+                    Some(rhs_ty)
+                }
+                (Some(UnitParts::Affine(_)), Some(UnitParts::Affine(_))) => {
+                    self.error(
+                        DiagCode::InvalidAffineUnitOp,
+                        span,
+                        "cannot add two affine points",
+                    );
+                    Some(Ty::Error)
+                }
+                _ => {
+                    self.error(
+                        DiagCode::IncompatibleUnitDimensions,
+                        span,
+                        "incompatible unit dimensions for addition",
+                    );
+                    Some(Ty::Error)
+                }
+            },
+            BinaryOp::Sub => match (lhs_parts, rhs_parts) {
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Unit(r)))
+                    if l.backing == r.backing && l.dims == r.dims =>
+                {
+                    Some(lhs_ty)
+                }
+                (Some(UnitParts::Affine(l)), Some(UnitParts::Affine(r)))
+                    if l.backing == r.backing && l.name == r.name && l.delta == r.delta =>
+                {
+                    Some(Ty::Unit {
+                        backing: Box::new(l.backing),
+                        dims: l.delta,
+                    })
+                }
+                (Some(UnitParts::Affine(l)), Some(UnitParts::Unit(r)))
+                    if l.backing == r.backing && l.delta == r.dims =>
+                {
+                    Some(lhs_ty)
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Affine(r)))
+                    if l.backing == r.backing && l.dims == r.delta =>
+                {
+                    Some(rhs_ty)
+                }
+                _ => {
+                    self.error(
+                        DiagCode::IncompatibleUnitDimensions,
+                        span,
+                        "incompatible unit dimensions for subtraction",
+                    );
+                    Some(Ty::Error)
+                }
+            },
+            BinaryOp::Mul => match (lhs_parts, rhs_parts) {
+                (Some(UnitParts::Affine(_)), _) | (_, Some(UnitParts::Affine(_))) => {
+                    self.error(
+                        DiagCode::InvalidAffineUnitOp,
+                        span,
+                        "affine units cannot be multiplied",
+                    );
+                    Some(Ty::Error)
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Unit(r))) if l.backing == r.backing => {
+                    let dims = crate::ty::combine_dims(&l.dims, &r.dims, 1);
+                    if dims.is_empty() {
+                        Some(l.backing)
+                    } else {
+                        Some(Ty::Unit {
+                            backing: Box::new(l.backing),
+                            dims,
+                        })
+                    }
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Scalar(r))) if l.backing == r => {
+                    Some(lhs_ty)
+                }
+                (Some(UnitParts::Scalar(l)), Some(UnitParts::Unit(r))) if l == r.backing => {
+                    Some(rhs_ty)
+                }
+                _ => {
+                    self.error(
+                        DiagCode::IncompatibleUnitDimensions,
+                        span,
+                        "incompatible unit dimensions for multiplication",
+                    );
+                    Some(Ty::Error)
+                }
+            },
+            BinaryOp::Div => match (lhs_parts, rhs_parts) {
+                (Some(UnitParts::Affine(_)), _) | (_, Some(UnitParts::Affine(_))) => {
+                    self.error(
+                        DiagCode::InvalidAffineUnitOp,
+                        span,
+                        "affine units cannot be divided",
+                    );
+                    Some(Ty::Error)
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Unit(r))) if l.backing == r.backing => {
+                    let dims = crate::ty::combine_dims(&l.dims, &r.dims, -1);
+                    if dims.is_empty() {
+                        Some(l.backing)
+                    } else {
+                        Some(Ty::Unit {
+                            backing: Box::new(l.backing),
+                            dims,
+                        })
+                    }
+                }
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Scalar(r))) if l.backing == r => {
+                    Some(lhs_ty)
+                }
+                _ => {
+                    self.error(
+                        DiagCode::IncompatibleUnitDimensions,
+                        span,
+                        "incompatible unit dimensions for division",
+                    );
+                    Some(Ty::Error)
+                }
+            },
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => match (lhs_parts, rhs_parts) {
+                (Some(UnitParts::Unit(l)), Some(UnitParts::Unit(r)))
+                    if l.backing == r.backing && l.dims == r.dims =>
+                {
+                    Some(Ty::Bool)
+                }
+                (Some(UnitParts::Affine(l)), Some(UnitParts::Affine(r)))
+                    if l.backing == r.backing && l.name == r.name =>
+                {
+                    Some(Ty::Bool)
+                }
+                _ => {
+                    self.error(
+                        DiagCode::IncompatibleUnitDimensions,
+                        span,
+                        "incompatible unit dimensions for comparison",
+                    );
+                    Some(Ty::Error)
+                }
+            },
+            _ => None,
         }
     }
 
@@ -926,5 +1143,42 @@ impl Checker<'_> {
             }
         }
         false
+    }
+}
+
+enum UnitParts {
+    Unit(UnitDim),
+    Affine(AffineDim),
+    Scalar(Ty),
+}
+
+struct UnitDim {
+    backing: Ty,
+    dims: std::collections::BTreeMap<String, i8>,
+}
+
+struct AffineDim {
+    name: String,
+    delta: std::collections::BTreeMap<String, i8>,
+    backing: Ty,
+}
+
+fn unit_parts(ty: &Ty) -> Option<UnitParts> {
+    match ty {
+        Ty::F32 | Ty::F64 => Some(UnitParts::Scalar(ty.clone())),
+        Ty::Unit { backing, dims } => Some(UnitParts::Unit(UnitDim {
+            backing: (**backing).clone(),
+            dims: dims.clone(),
+        })),
+        Ty::AffineUnit {
+            name,
+            delta,
+            backing,
+        } => Some(UnitParts::Affine(AffineDim {
+            name: name.clone(),
+            delta: delta.clone(),
+            backing: (**backing).clone(),
+        })),
+        _ => None,
     }
 }

@@ -91,6 +91,15 @@ impl JitCompiledModule {
         Ok(function(a))
     }
 
+    /// Calls a zero-argument to one-`f64` lambda.
+    pub fn call_f64_0(&self, name: &str) -> Result<f64, CodegenError> {
+        let pointer = self.get_fn_ptr(name)?;
+        // SAFETY: the caller selected a lambda whose KIR signature is
+        // () -> F64, and Cranelift finalized that exact function.
+        let function: extern "C" fn() -> f64 = unsafe { std::mem::transmute(pointer) };
+        Ok(function())
+    }
+
     /// Calls a one-`i64` to one-`i64` lambda.
     pub fn call_i64(&self, name: &str, a: i64) -> Result<i64, CodegenError> {
         let pointer = self.get_fn_ptr(name)?;

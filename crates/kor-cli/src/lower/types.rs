@@ -57,7 +57,10 @@ pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, 
             mutable: *mutable,
         }));
     }
-    if matches!(ty, Ty::Array { .. } | Ty::Slice { .. }) {
+    if matches!(
+        ty,
+        Ty::Array { .. } | Ty::Slice { .. } | Ty::Unit { .. } | Ty::AffineUnit { .. }
+    ) {
         return Ok(kir_value_type_of(
             &mut lowerer.builder,
             ty,
@@ -128,6 +131,21 @@ pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
     ty
 }
 
+pub(super) fn binding_ty_from_summary(
+    summary: &kor_hir::TypeRefSummary,
+    units: &std::collections::BTreeMap<String, Ty>,
+) -> Ty {
+    if summary.array_len.is_none()
+        && summary.slice.is_none()
+        && !summary.pointer
+        && !summary.optional
+        && let Some(unit) = units.get(summary.name.trim())
+    {
+        return unit.clone();
+    }
+    ty_from_summary(summary)
+}
+
 fn ty_from_name(name: &str) -> Ty {
     match name.trim() {
         "void" => Ty::Void,
@@ -166,6 +184,9 @@ pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId
         Ty::F64 => KirType::F64,
         Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
         Ty::Array { .. } | Ty::Slice { .. } => KirType::I32,
+        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
+            return kir_scalar_type_of(builder, backing);
+        }
         Ty::Option(inner) => KirType::Option(kir_scalar_type_of(builder, inner)),
         Ty::Never => KirType::Void,
     };
@@ -212,6 +233,9 @@ pub(super) fn kir_value_type_of(
             elem: elem_ty,
             mutable: *mutable,
         });
+    }
+    if let Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } = ty {
+        return kir_value_type_of(builder, backing, types, interner);
     }
     kir_scalar_type_of(builder, ty)
 }
