@@ -33,6 +33,91 @@ fn kbc_round_trips() {
 }
 
 #[test]
+fn kbc_round_trips_array_and_slice_operations() {
+    let mut builder = KirBuilder::new("arrays");
+    let i32_ty = builder.ty_i32();
+    let usize_ty = builder.ty(KirType::Usize);
+    let array_ty = builder.ty(KirType::Array {
+        elem: i32_ty,
+        len: 4,
+        stride: 4,
+        align: 4,
+    });
+    let array_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: array_ty,
+        mutable: true,
+    });
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: i32_ty,
+        mutable: false,
+    });
+    let slice_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+    let elem_mut_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: array_ty }, vec![array_ptr_ty])
+        .unwrap()[0];
+    let index = builder.emit_const_int(usize_ty, 0).unwrap();
+    builder
+        .emit_op(KirOp::BoundsCheck { index, len: index }, Vec::new())
+        .unwrap();
+    builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: slot,
+                index,
+                elem_stride: 4,
+            },
+            vec![elem_mut_ty],
+        )
+        .unwrap();
+    let len = builder.emit_const_int(usize_ty, 4).unwrap();
+    let slice = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: slot,
+                len,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    builder
+        .emit_op(KirOp::SlicePtr(slice), vec![slice_ptr_ty])
+        .unwrap();
+    builder
+        .emit_op(KirOp::SliceLen(slice), vec![usize_ty])
+        .unwrap();
+    builder.finish_region(region, Vec::new()).unwrap();
+    let sig = builder.ty_fn_sig(Vec::new(), Vec::new());
+    let lambda = builder.begin_lambda("arrays", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let omega = builder.finish();
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert!(
+        decoded
+            .omega
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty, KirType::Array { .. }))
+    );
+    assert!(
+        decoded
+            .omega
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty, KirType::Slice { .. }))
+    );
+}
+
+#[test]
 fn kbc_round_trips_result_operations() {
     let mut builder = KirBuilder::new("result");
     let i32_ty = builder.ty_i32();
