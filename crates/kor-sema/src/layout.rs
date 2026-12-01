@@ -6,7 +6,7 @@ use kor_base::{Arena, FileId, Interner, SymId};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, HirTypeDecl, TypeDeclKind, TypeRefSummary};
 
-use crate::Ty;
+use crate::{EnumId, EnumInfo, Ty};
 
 pub type TypeId = kor_base::Idx<TypeInfo>;
 
@@ -33,6 +33,8 @@ enum VisitState {
 
 pub fn build_type_table(
     hir: &HirModule,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
     interner: &Interner,
     file: FileId,
 ) -> (Arena<TypeInfo>, BTreeMap<SymId, TypeId>, DiagnosticBag) {
@@ -65,6 +67,8 @@ pub fn build_type_table(
             &decls,
             &ids,
             &mut types,
+            enums,
+            enum_ids,
             &mut states,
             interner,
             file,
@@ -80,6 +84,8 @@ fn visit_type(
     decls: &BTreeMap<SymId, HirTypeDecl>,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
@@ -116,6 +122,8 @@ fn visit_type(
             decls,
             ids,
             types,
+            enums,
+            enum_ids,
             states,
             interner,
             file,
@@ -123,7 +131,7 @@ fn visit_type(
         );
         fields.push((field.name, ty));
     }
-    let layout = layout_fields(&fields, types);
+    let layout = layout_fields(&fields, types, enums);
     if let Some(id) = ids.get(&name).copied() {
         let slot = &mut types[id];
         slot.fields = fields;
@@ -142,6 +150,8 @@ fn resolve_field_type(
     decls: &BTreeMap<SymId, HirTypeDecl>,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
@@ -154,6 +164,8 @@ fn resolve_field_type(
                 decls,
                 ids,
                 types,
+                enums,
+                enum_ids,
                 states,
                 interner,
                 file,
@@ -170,6 +182,8 @@ fn resolve_field_type(
         decls,
         ids,
         types,
+        enums,
+        enum_ids,
         states,
         interner,
         file,
@@ -183,6 +197,8 @@ fn resolve_named_type(
     decls: &BTreeMap<SymId, HirTypeDecl>,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
@@ -198,6 +214,8 @@ fn resolve_named_type(
             decls,
             ids,
             types,
+            enums,
+            enum_ids,
             states,
             interner,
             file,
@@ -209,15 +227,22 @@ fn resolve_named_type(
             .map(Ty::Aggregate)
             .unwrap_or(Ty::Error);
     }
+    if let Some(enum_id) = enum_ids.get(&symbol).copied() {
+        return Ty::Enum(enum_id);
+    }
     Ty::Error
 }
 
-fn layout_fields(fields: &[(SymId, Ty)], types: &Arena<TypeInfo>) -> TypeLayout {
+fn layout_fields(
+    fields: &[(SymId, Ty)],
+    types: &Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+) -> TypeLayout {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut offset = 0u32;
     let mut max_align = 1u32;
     for (_, ty) in fields {
-        let (size, align) = ty_size_align(ty, types);
+        let (size, align) = ty_size_align(ty, types, enums);
         offset = align_up(offset, align);
         offsets.push(offset);
         offset = offset.saturating_add(size);
@@ -231,7 +256,7 @@ fn layout_fields(fields: &[(SymId, Ty)], types: &Arena<TypeInfo>) -> TypeLayout 
     }
 }
 
-pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>) -> (u32, u32) {
+pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) -> (u32, u32) {
     match ty {
         Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
         Ty::I16 | Ty::U16 => (2, 2),
@@ -241,7 +266,11 @@ pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>) -> (u32, u32) {
             .get(*id)
             .map(|info| (info.layout.size, info.layout.align))
             .unwrap_or((0, 1)),
-        Ty::Void | Ty::Error => (0, 1),
+        Ty::Enum(id) => enums
+            .get(*id)
+            .map(|info| ty_size_align(&info.backing, types, enums))
+            .unwrap_or((1, 1)),
+        Ty::Void | Ty::Never | Ty::Error => (0, 1),
     }
 }
 

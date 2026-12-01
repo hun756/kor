@@ -16,6 +16,17 @@ use kor_hir::{
 };
 use layout::{TypeId, TypeInfo, build_type_table};
 
+pub type EnumId = kor_base::Idx<EnumInfo>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumInfo {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub backing: Ty,
+    pub variants: Vec<SymId>,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Void,
@@ -34,6 +45,8 @@ pub enum Ty {
     F64,
     Ptr { inner: Box<Ty>, mutable: bool },
     Aggregate(TypeId),
+    Enum(EnumId),
+    Never,
     Error,
 }
 
@@ -87,6 +100,8 @@ impl Ty {
             Self::F64 => "f64",
             Self::Ptr { .. } => "ptr",
             Self::Aggregate(_) => "aggregate",
+            Self::Enum(_) => "enum",
+            Self::Never => "never",
             Self::Error => "<error>",
         }
     }
@@ -99,6 +114,7 @@ pub struct FunctionSignature {
     pub ret: Ty,
     pub allowed_effects: BTreeSet<SymId>,
     pub forbidden_effects: BTreeSet<SymId>,
+    pub error_effects: Vec<EnumId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +132,8 @@ pub struct TypedModule {
     pub functions: Vec<TypedFunction>,
     pub expr_types: Vec<Ty>,
     pub types: Arena<TypeInfo>,
+    pub enums: Arena<EnumInfo>,
+    pub enum_ids: BTreeMap<SymId, EnumId>,
 }
 
 impl Default for TypedModule {
@@ -126,6 +144,8 @@ impl Default for TypedModule {
             functions: Vec::new(),
             expr_types: Vec::new(),
             types: Arena::new(),
+            enums: Arena::new(),
+            enum_ids: BTreeMap::new(),
         }
     }
 }
@@ -146,6 +166,8 @@ struct FunctionInfo {
     ret: Ty,
     allowed: BTreeSet<SymId>,
     forbidden: BTreeSet<SymId>,
+    error_effects: Vec<EnumId>,
+    error_symbols: BTreeSet<SymId>,
     profiles: ProfileSet,
 }
 
@@ -174,25 +196,45 @@ pub fn check_module(
     file: FileId,
     interner: &Interner,
 ) -> (TypedModule, DiagnosticBag) {
-    let (types, type_ids, type_diagnostics) = build_type_table(hir, interner, file);
+    let (enums, enum_ids, mut enum_diagnostics) = build_enum_table(hir, interner, file);
+    let (types, type_ids, type_diagnostics) =
+        build_type_table(hir, &enums, &enum_ids, interner, file);
+    for diagnostic in type_diagnostics.items() {
+        enum_diagnostics.push(diagnostic.clone());
+    }
     let mut functions = BTreeMap::new();
     for function in &item_tree.functions {
+        let error_symbols = function
+            .effects
+            .allowed
+            .iter()
+            .filter(|symbol| enum_ids.contains_key(symbol))
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let error_effects = error_symbols
+            .iter()
+            .filter_map(|symbol| enum_ids.get(symbol).copied())
+            .collect::<Vec<_>>();
         functions.insert(
             function.name,
             FunctionInfo {
                 params: function
                     .params
                     .iter()
-                    .map(|param| ty_from_summary_with(Some(&param.ty), &type_ids, interner))
+                    .map(|param| {
+                        ty_from_summary_with(Some(&param.ty), &type_ids, &enum_ids, interner)
+                    })
                     .collect(),
                 param_modes: function.params.iter().map(|param| param.mode).collect(),
                 ret: function
                     .ret_ty
                     .as_ref()
-                    .map(|ty| ty_from_summary_with(Some(ty), &type_ids, interner))
+                    .map(|ty| ty_from_summary_with(Some(ty), &type_ids, &enum_ids, interner))
                     .unwrap_or(Ty::Void),
                 allowed: function.effects.allowed.clone(),
                 forbidden: function.effects.forbidden.clone(),
+                error_effects,
+                error_symbols,
                 profiles: function.profiles,
             },
         );
@@ -203,14 +245,21 @@ pub fn check_module(
         functions,
         types,
         type_ids,
+        enums,
+        enum_ids,
         typed_exprs: vec![Ty::Error; hir.exprs.len()],
-        diagnostics: type_diagnostics,
+        diagnostics: enum_diagnostics,
         current: BTreeMap::new(),
         current_func: None,
         allowed: BTreeSet::new(),
         forbidden: BTreeSet::new(),
+        error_effects: BTreeSet::new(),
         profiles: ProfileSet::default(),
         return_ty: Ty::Void,
+        defer_depth: 0,
+        try_depth: 0,
+        catch_depth: 0,
+        observed_errors: BTreeSet::new(),
         file,
         typed_functions: Vec::new(),
     };
@@ -230,9 +279,53 @@ pub fn check_module(
             functions: checker.typed_functions,
             expr_types: checker.typed_exprs,
             types: checker.types,
+            enums: checker.enums,
+            enum_ids: checker.enum_ids,
         },
         checker.diagnostics,
     )
+}
+
+fn build_enum_table(
+    hir: &HirModule,
+    interner: &Interner,
+    file: FileId,
+) -> (Arena<EnumInfo>, BTreeMap<SymId, EnumId>, DiagnosticBag) {
+    let mut enums = Arena::new();
+    let mut ids = BTreeMap::new();
+    let mut diagnostics = DiagnosticBag::default();
+    for (_, decl) in hir.enums.iter() {
+        let backing = decl
+            .backing_ty
+            .as_ref()
+            .and_then(|summary| match summary.name.trim() {
+                "u8" => Some(Ty::U8),
+                "u16" => Some(Ty::U16),
+                "u32" => Some(Ty::U32),
+                "i32" => Some(Ty::I32),
+                other => {
+                    diagnostics.error(
+                        DiagCode::TypeMismatch,
+                        file,
+                        decl.span.start,
+                        decl.span.end,
+                        format!("unsupported enum backing type `{other}`"),
+                    );
+                    None
+                }
+            })
+            .unwrap_or(Ty::U8);
+        let _ = interner;
+        let id = enums.alloc(EnumInfo {
+            name: decl.name,
+            visibility: decl.visibility,
+            backing,
+            variants: decl.variants.clone(),
+            span: decl.span,
+        });
+        ids.insert(decl.name, id);
+    }
+    (enums, ids, diagnostics)
 }
 
 struct Checker<'a> {
@@ -241,14 +334,21 @@ struct Checker<'a> {
     functions: BTreeMap<SymId, FunctionInfo>,
     types: Arena<TypeInfo>,
     type_ids: BTreeMap<SymId, TypeId>,
+    enums: Arena<EnumInfo>,
+    enum_ids: BTreeMap<SymId, EnumId>,
     typed_exprs: Vec<Ty>,
     diagnostics: DiagnosticBag,
     current: BTreeMap<SymId, LocalInfo>,
     current_func: Option<SymId>,
     allowed: BTreeSet<SymId>,
     forbidden: BTreeSet<SymId>,
+    error_effects: BTreeSet<EnumId>,
     profiles: ProfileSet,
     return_ty: Ty,
+    defer_depth: usize,
+    try_depth: usize,
+    catch_depth: usize,
+    observed_errors: BTreeSet<EnumId>,
     file: FileId,
     typed_functions: Vec<TypedFunction>,
 }
@@ -262,8 +362,13 @@ impl Checker<'_> {
         self.current_func = Some(function.name);
         self.allowed = info.allowed.clone();
         self.forbidden = info.forbidden.clone();
+        self.error_effects = info.error_effects.iter().copied().collect();
         self.profiles = info.profiles;
         self.return_ty = info.ret.clone();
+        self.defer_depth = 0;
+        self.try_depth = 0;
+        self.catch_depth = 0;
+        self.observed_errors.clear();
 
         if self.allowed.intersection(&self.forbidden).next().is_some() {
             self.error(
@@ -312,6 +417,7 @@ impl Checker<'_> {
                 ret: info.ret,
                 allowed_effects: info.allowed,
                 forbidden_effects: info.forbidden,
+                error_effects: info.error_effects,
             },
         });
     }
@@ -364,6 +470,13 @@ impl Checker<'_> {
                 Ty::Void
             }
             HirStmtKind::Return { value } => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        DiagCode::ControlFlowEscapesDefer,
+                        stmt.span,
+                        "return is forbidden inside defer/errdefer/okdefer",
+                    );
+                }
                 match value {
                     Some(value) => {
                         let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
@@ -385,6 +498,37 @@ impl Checker<'_> {
                     }
                     None => {}
                 }
+                Ty::Never
+            }
+            HirStmtKind::Guard {
+                cond,
+                else_block,
+                span: guard_span,
+            } => {
+                let cond_ty = self.check_expr(*cond, Some(Ty::Bool), locals);
+                if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                    self.error(
+                        DiagCode::NonBoolCondition,
+                        *guard_span,
+                        "guard condition must be bool",
+                    );
+                }
+                let mut else_locals = locals.clone();
+                let else_ty = self.check_block(else_block, None, &mut else_locals);
+                if else_ty != Ty::Never {
+                    self.error(
+                        DiagCode::GuardElseMustDiverge,
+                        *guard_span,
+                        "guard else block must diverge with return or throw",
+                    );
+                }
+                Ty::Void
+            }
+            HirStmtKind::Defer { body, .. } => {
+                let mut defer_locals = locals.clone();
+                self.defer_depth += 1;
+                let _ = self.check_expr(*body, None, &mut defer_locals);
+                self.defer_depth -= 1;
                 Ty::Void
             }
             HirStmtKind::Expr { expr } => self.check_expr(*expr, expected, locals),
@@ -457,6 +601,61 @@ impl Checker<'_> {
                 ty
             }
             HirExprKind::Inout(inner) => self.check_expr(inner, None, locals),
+            HirExprKind::Try(inner) => {
+                let saved = std::mem::take(&mut self.observed_errors);
+                self.try_depth += 1;
+                let ty = self.check_expr(inner, None, locals);
+                self.try_depth -= 1;
+                let observed = std::mem::replace(&mut self.observed_errors, saved);
+                if observed.is_empty() && ty != Ty::Error {
+                    self.error(
+                        DiagCode::RedundantTry,
+                        expr.span,
+                        "try applied to an expression that cannot fail",
+                    );
+                }
+                ty
+            }
+            HirExprKind::Throw(value) => {
+                if self.defer_depth > 0 {
+                    self.error(
+                        DiagCode::ControlFlowEscapesDefer,
+                        expr.span,
+                        "throw is forbidden inside defer/errdefer/okdefer",
+                    );
+                }
+                let err_ty = self.check_expr(value, None, locals);
+                match err_ty {
+                    Ty::Enum(id) => {
+                        if !self.error_effects.contains(&id) {
+                            self.error(
+                                DiagCode::UnhandledEffect,
+                                expr.span,
+                                "thrown error effect is not declared by the caller",
+                            );
+                        }
+                    }
+                    Ty::Error => {}
+                    _ => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            expr.span,
+                            "throw requires an enum error value",
+                        );
+                    }
+                }
+                Ty::Never
+            }
+            HirExprKind::Catch {
+                expr: inner,
+                fallback,
+            } => {
+                self.catch_depth += 1;
+                let ty = self.check_expr(inner, expected.clone(), locals);
+                self.catch_depth -= 1;
+                let fallback_ty = self.check_expr(fallback, Some(ty.clone()), locals);
+                self.unify_branches(ty, fallback_ty, expr.span)
+            }
             HirExprKind::StructLit { type_name, fields } => {
                 self.check_struct_lit(type_name, &fields, expr.span, locals)
             }
@@ -596,6 +795,24 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        if let Some(base_expr) = self.hir.exprs.get(base)
+            && let HirExprKind::LocalRef(name) = base_expr.kind
+            && let Some(enum_id) = self.enum_ids.get(&name).copied()
+        {
+            let has_variant = self
+                .enums
+                .get(enum_id)
+                .is_some_and(|info| info.variants.contains(&field));
+            if has_variant {
+                return Ty::Enum(enum_id);
+            }
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("unknown variant `{}`", self.resolve(field)),
+            );
+            return Ty::Error;
+        }
         let base_ty = self.check_expr(base, None, locals);
         if base_ty == Ty::Error {
             return Ty::Error;
@@ -886,7 +1103,35 @@ impl Checker<'_> {
                 "gpu profile forbids direct recursion",
             );
         }
-        if info.allowed.difference(&self.allowed).next().is_some() {
+        if !info.error_effects.is_empty() {
+            self.observed_errors
+                .extend(info.error_effects.iter().copied());
+            if self.catch_depth == 0 {
+                if self.try_depth > 0 {
+                    for effect in &info.error_effects {
+                        if !self.error_effects.contains(effect) {
+                            self.error(
+                                DiagCode::UnhandledEffect,
+                                span,
+                                "callee error effect must be declared by the caller",
+                            );
+                        }
+                    }
+                } else {
+                    self.error(
+                        DiagCode::UnhandledErrorCall,
+                        span,
+                        "error-returning call must be wrapped in try or catch",
+                    );
+                }
+            }
+        }
+        let non_error_allowed = info
+            .allowed
+            .difference(&info.error_symbols)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if non_error_allowed.difference(&self.allowed).next().is_some() {
             self.error(
                 DiagCode::UnhandledEffect,
                 span,
@@ -978,6 +1223,12 @@ impl Checker<'_> {
         if then_ty == Ty::Error || else_ty == Ty::Error {
             return Ty::Error;
         }
+        if then_ty == Ty::Never {
+            return else_ty;
+        }
+        if else_ty == Ty::Never {
+            return then_ty;
+        }
         if then_ty == else_ty {
             then_ty
         } else if then_ty.is_numeric() && else_ty.is_numeric() {
@@ -998,7 +1249,12 @@ impl Checker<'_> {
     }
 
     fn require_type(&mut self, actual: Ty, expected: Ty, expr: HirExprId) {
-        if actual == expected || actual == Ty::Error || expected == Ty::Error {
+        if actual == expected
+            || actual == Ty::Error
+            || expected == Ty::Error
+            || actual == Ty::Never
+            || expected == Ty::Never
+        {
             return;
         }
         let span = self
@@ -1027,7 +1283,7 @@ impl Checker<'_> {
     }
 
     fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
-        ty_from_summary_with(summary, &self.type_ids, self.interner)
+        ty_from_summary_with(summary, &self.type_ids, &self.enum_ids, self.interner)
     }
 
     fn type_info(&self, ty: &Ty) -> Option<&TypeInfo> {
@@ -1088,6 +1344,7 @@ impl Checker<'_> {
 fn ty_from_summary_with(
     summary: Option<&TypeRefSummary>,
     type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
     interner: &Interner,
 ) -> Ty {
     let Some(summary) = summary else {
@@ -1095,17 +1352,22 @@ fn ty_from_summary_with(
     };
     if summary.pointer {
         return Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name, type_ids, interner)),
+            inner: Box::new(ty_from_name(&summary.name, type_ids, enum_ids, interner)),
             mutable: true,
         };
     }
     if summary.optional || summary.array {
         return Ty::Error;
     }
-    ty_from_name(&summary.name, type_ids, interner)
+    ty_from_name(&summary.name, type_ids, enum_ids, interner)
 }
 
-fn ty_from_name(name: &str, type_ids: &BTreeMap<SymId, TypeId>, interner: &Interner) -> Ty {
+fn ty_from_name(
+    name: &str,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    interner: &Interner,
+) -> Ty {
     if let Some(primitive) = layout::primitive_type(name) {
         return primitive;
     }
@@ -1114,6 +1376,7 @@ fn ty_from_name(name: &str, type_ids: &BTreeMap<SymId, TypeId>, interner: &Inter
         .get(&symbol)
         .copied()
         .map(Ty::Aggregate)
+        .or_else(|| enum_ids.get(&symbol).copied().map(Ty::Enum))
         .unwrap_or(Ty::Error)
 }
 
@@ -1200,5 +1463,72 @@ mod tests {
         );
         assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
         assert_eq!(module.functions.len(), 1);
+    }
+
+    #[test]
+    fn accepts_error_guard_and_catch() {
+        let source = "export enum MathErr: u8 {\n    DivZero,\n    Negative\n}\n\nexport func safeDiv(a: i32, b: i32): i32 ! MathErr {\n    guard b != 0 else { throw MathErr.DivZero }\n    guard a >= 0 else { throw MathErr.Negative }\n    return a / b\n}\n\nexport func chainDiv(a: i32, b: i32): i32 ! MathErr {\n    const q = try safeDiv(a, b)\n    return q + 10\n}\n\nexport func main(): i32 {\n    const okVal = chainDiv(60, 2) catch -1\n    const errVal = chainDiv(60, 0) catch 2\n    return okVal + errVal\n}\n";
+        let (_, diagnostics) = check(source);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    }
+
+    #[test]
+    fn rejects_guard_without_diverge() {
+        let (_, diagnostics) =
+            check("export func f(x: i32): i32 { guard x > 0 else { const y = 1 }\n return x }\n");
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::GuardElseMustDiverge)
+        );
+    }
+
+    #[test]
+    fn rejects_unhandled_error_call() {
+        let source = "export enum E: u8 { Bad }\nexport func g(): i32 ! E { throw E.Bad }\nexport func f(): i32 { return g() }\n";
+        let (_, diagnostics) = check(source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::UnhandledErrorCall)
+        );
+    }
+
+    #[test]
+    fn rejects_redundant_try() {
+        let source = "export func pureAdd(a: i32, b: i32): i32 { return a + b }\nexport func f(): i32 { return try pureAdd(1, 2) }\n";
+        let (_, diagnostics) = check(source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::RedundantTry)
+        );
+    }
+
+    #[test]
+    fn rejects_defer_return() {
+        let (_, diagnostics) = check("export func f(): i32 { defer { return 1 }\n return 0 }\n");
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::ControlFlowEscapesDefer)
+        );
+    }
+
+    #[test]
+    fn rejects_throw_with_undeclared_error() {
+        let source =
+            "export enum MathErr: u8 { DivZero }\nexport func f(): i32 { throw MathErr.DivZero }\n";
+        let (_, diagnostics) = check(source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::UnhandledEffect)
+        );
     }
 }
