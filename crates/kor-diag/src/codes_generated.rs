@@ -87,6 +87,10 @@ pub enum DiagCode {
     AsymmetricLinearBranch,
     /// E0405 (RFC-0006): 'guard ... else' block must diverge with type 'never' (return or throw).
     GuardElseMustDiverge,
+    /// E0406 (RFC-0006): 'break' or 'continue' is only allowed inside a 'while' or 'loop' body.
+    BreakOrContinueOutsideLoop,
+    /// E0408 (RFC-0006): Expected an optional type ('T?') for '??', 'if const', or 'guard const'.
+    ExpectedOptionalType,
     /// E0422 (RFC-0006): 'try' applied to an expression that cannot fail with a Layer-1 error effect.
     RedundantTry,
     /// E0430 (RFC-0006): Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.
@@ -137,6 +141,8 @@ impl DiagCode {
             Self::ProfileConstructForbidden => "E0502",
             Self::AsymmetricLinearBranch => "E0304",
             Self::GuardElseMustDiverge => "E0405",
+            Self::BreakOrContinueOutsideLoop => "E0406",
+            Self::ExpectedOptionalType => "E0408",
             Self::RedundantTry => "E0422",
             Self::ControlFlowEscapesDefer => "E0430",
         }
@@ -184,6 +190,8 @@ impl DiagCode {
             Self::ProfileConstructForbidden => "RFC-0000",
             Self::AsymmetricLinearBranch => "RFC-0002",
             Self::GuardElseMustDiverge => "RFC-0006",
+            Self::BreakOrContinueOutsideLoop => "RFC-0006",
+            Self::ExpectedOptionalType => "RFC-0006",
             Self::RedundantTry => "RFC-0006",
             Self::ControlFlowEscapesDefer => "RFC-0006",
         }
@@ -231,6 +239,8 @@ impl DiagCode {
             Self::ProfileConstructForbidden => "Active profile forbids this language construct (e.g. recursion in .gpu).",
             Self::AsymmetricLinearBranch => "Control-flow branches consume a linear (q = 1) resource asymmetrically.",
             Self::GuardElseMustDiverge => "'guard ... else' block must diverge with type 'never' (return or throw).",
+            Self::BreakOrContinueOutsideLoop => "'break' or 'continue' is only allowed inside a 'while' or 'loop' body.",
+            Self::ExpectedOptionalType => "Expected an optional type ('T?') for '??', 'if const', or 'guard const'.",
             Self::RedundantTry => "'try' applied to an expression that cannot fail with a Layer-1 error effect.",
             Self::ControlFlowEscapesDefer => "Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.",
         }
@@ -278,13 +288,15 @@ impl DiagCode {
             Self::ProfileConstructForbidden => Severity::Error,
             Self::AsymmetricLinearBranch => Severity::Error,
             Self::GuardElseMustDiverge => Severity::Error,
+            Self::BreakOrContinueOutsideLoop => Severity::Error,
+            Self::ExpectedOptionalType => Severity::Error,
             Self::RedundantTry => Severity::Error,
             Self::ControlFlowEscapesDefer => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -329,6 +341,8 @@ impl DiagCode {
             "E0502" => Some(Self::ProfileConstructForbidden),
             "E0304" => Some(Self::AsymmetricLinearBranch),
             "E0405" => Some(Self::GuardElseMustDiverge),
+            "E0406" => Some(Self::BreakOrContinueOutsideLoop),
+            "E0408" => Some(Self::ExpectedOptionalType),
             "E0422" => Some(Self::RedundantTry),
             "E0430" => Some(Self::ControlFlowEscapesDefer),
             _ => None,
