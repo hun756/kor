@@ -316,3 +316,90 @@ fn emits_and_verifies_kbc_with_arrays() {
     assert!(verify.status.success(), "{verify:?}");
     assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
 }
+
+fn temp_obj(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("kor-e2e-{}-{label}.obj", std::process::id()))
+}
+
+fn is_host_object(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x7f, b'E', b'L', b'F'])
+        || bytes.starts_with(&[0x64, 0x86])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+}
+
+#[test]
+fn runs_loop_defer_early_return_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("loop_defer_early_return.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 32432"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_multi_module_app_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("multi_module_app/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 115"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_multi_module_app() {
+    let path = temp_kbc("multi");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("multi_module_app/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn builds_multi_module_object_file() {
+    let path = temp_obj("multi");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("multi_module_app/main.kr"))
+        .arg("--emit-obj")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("OK: wrote object"));
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!bytes.is_empty());
+    assert!(
+        is_host_object(&bytes),
+        "unexpected object header: {bytes:?}"
+    );
+}
