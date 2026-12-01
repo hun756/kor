@@ -9,8 +9,8 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn temp_kbc() -> PathBuf {
-    std::env::temp_dir().join(format!("kor-e2e-{}.kbc", std::process::id()))
+fn temp_kbc(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("kor-e2e-{}-{label}.kbc", std::process::id()))
 }
 
 #[test]
@@ -28,12 +28,65 @@ fn runs_factorial_while_on_the_host() {
 }
 
 #[test]
+fn runs_struct_and_inout_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("struct_and_inout.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 52"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_linear_resource_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("linear_resource_ok.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 142"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn emits_and_verifies_kbc_from_source() {
-    let path = temp_kbc();
+    let path = temp_kbc("factorial");
     let output = Command::new(env!("CARGO_BIN_EXE_kor"))
         .arg("ir")
         .arg("emit")
         .arg(fixture("factorial_while.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_structs() {
+    let path = temp_kbc("structs");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("struct_and_inout.kr"))
         .arg("--out")
         .arg(&path)
         .output()
