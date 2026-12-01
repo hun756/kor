@@ -81,7 +81,7 @@ impl Checker<'_> {
                         let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
                         self.require_type(actual, self.return_ty.clone(), *value);
                         if let Some(path) = self.place_path(*value)
-                            && path.fields.is_empty()
+                            && path.segments.is_empty()
                             && let Some(local) = locals.get_mut(&path.root)
                             && self.is_move_only_ty(&local.ty)
                         {

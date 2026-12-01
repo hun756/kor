@@ -310,6 +310,25 @@ impl Checker<'_> {
         {
             return;
         }
+        if let Ty::Slice {
+            elem,
+            mutable: expected_mutable,
+        } = &expected
+        {
+            let coerces = match &actual {
+                Ty::Array {
+                    elem: actual_elem, ..
+                } => actual_elem == elem,
+                Ty::Slice {
+                    elem: actual_elem,
+                    mutable: actual_mutable,
+                } => actual_elem == elem && (*actual_mutable || !expected_mutable),
+                _ => false,
+            };
+            if coerces {
+                return;
+            }
+        }
         let span = self
             .hir
             .exprs

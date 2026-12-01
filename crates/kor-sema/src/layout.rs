@@ -157,27 +157,7 @@ fn resolve_field_type(
     file: FileId,
     diagnostics: &mut DiagnosticBag,
 ) -> Ty {
-    if summary.pointer {
-        return Ty::Ptr {
-            inner: Box::new(resolve_named_type(
-                &summary.name,
-                decls,
-                ids,
-                types,
-                enums,
-                enum_ids,
-                states,
-                interner,
-                file,
-                diagnostics,
-            )),
-            mutable: true,
-        };
-    }
-    if summary.optional || summary.array {
-        return Ty::Error;
-    }
-    resolve_named_type(
+    let base = resolve_named_type(
         &summary.name,
         decls,
         ids,
@@ -188,7 +168,30 @@ fn resolve_field_type(
         interner,
         file,
         diagnostics,
-    )
+    );
+    let mut ty = if let Some(len) = summary.array_len {
+        Ty::Array {
+            elem: Box::new(base),
+            len,
+        }
+    } else if let Some(mutable) = summary.slice {
+        Ty::Slice {
+            elem: Box::new(base),
+            mutable,
+        }
+    } else {
+        base
+    };
+    if summary.pointer {
+        ty = Ty::Ptr {
+            inner: Box::new(ty),
+            mutable: true,
+        };
+    }
+    if summary.optional {
+        return Ty::Error;
+    }
+    ty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,6 +277,14 @@ pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) 
             let (size, align) = ty_size_align(inner, types, enums);
             (size.saturating_add(1), align)
         }
+        Ty::Array { elem, len } => {
+            let (size, align) = ty_size_align(elem, types, enums);
+            (
+                size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
+                align,
+            )
+        }
+        Ty::Slice { .. } => (16, 8),
         Ty::Void | Ty::Never | Ty::Error => (0, 1),
     }
 }

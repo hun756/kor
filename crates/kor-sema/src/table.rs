@@ -60,17 +60,26 @@ pub(crate) fn ty_from_summary_with(
     let Some(summary) = summary else {
         return Ty::Error;
     };
-    if summary.array {
-        return Ty::Error;
-    }
-    let mut ty = if summary.pointer {
-        Ty::Ptr {
-            inner: Box::new(ty_from_name(&summary.name, type_ids, enum_ids, interner)),
-            mutable: true,
+    let base = ty_from_name(&summary.name, type_ids, enum_ids, interner);
+    let mut ty = if let Some(len) = summary.array_len {
+        Ty::Array {
+            elem: Box::new(base),
+            len,
+        }
+    } else if let Some(mutable) = summary.slice {
+        Ty::Slice {
+            elem: Box::new(base),
+            mutable,
         }
     } else {
-        ty_from_name(&summary.name, type_ids, enum_ids, interner)
+        base
     };
+    if summary.pointer {
+        ty = Ty::Ptr {
+            inner: Box::new(ty),
+            mutable: true,
+        };
+    }
     if summary.optional {
         ty = Ty::Option(Box::new(ty));
     }

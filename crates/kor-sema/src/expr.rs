@@ -241,6 +241,29 @@ impl Checker<'_> {
                 self.loop_depth -= 1;
                 Ty::Void
             }
+            HirExprKind::ArrayLit(elems) => {
+                self.check_array_lit(elems, &expected_ctx, expr.span, locals)
+            }
+            HirExprKind::ArrayRepeat { value, count } => {
+                self.check_array_repeat(*value, *count, &expected_ctx, expr.span, locals)
+            }
+            HirExprKind::Index { base, index } => {
+                self.check_index(*base, *index, expr.span, locals)
+            }
+            HirExprKind::Range { .. } => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    expr.span,
+                    "range expressions are only allowed as `for` iterables",
+                );
+                Ty::Error
+            }
+            HirExprKind::For {
+                binding,
+                iterable,
+                body,
+                ..
+            } => self.check_for(*binding, *iterable, body, expr.span, locals),
             HirExprKind::IfConst {
                 name,
                 value,
@@ -416,8 +439,12 @@ impl Checker<'_> {
         if base_ty == Ty::Error {
             return Ty::Error;
         }
+        if matches!(base_ty, Ty::Array { .. } | Ty::Slice { .. }) && self.resolve(field) == "len" {
+            return Ty::Usize;
+        }
         if let Some(mut path) = self.place_path(base) {
-            path.fields.push(field);
+            path.segments
+                .push(crate::ownership::PlaceSegment::Field(field));
             if self.this_projection_violation(&path) {
                 self.error(
                     DiagCode::FieldProjectionViolation,
@@ -467,6 +494,12 @@ impl Checker<'_> {
                 | BinaryOp::MulAssign
                 | BinaryOp::DivAssign
         ) {
+            if matches!(
+                self.hir.exprs.get(lhs).map(|expr| &expr.kind),
+                Some(HirExprKind::Index { .. })
+            ) {
+                let _ = self.check_expr(lhs, None, locals);
+            }
             let lhs_ty = self.check_assignment_target(lhs, locals);
             let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
             self.require_type(rhs_ty, lhs_ty, rhs);
@@ -642,6 +675,256 @@ impl Checker<'_> {
                 "cannot assign to an immutable binding or input parameter",
             );
         }
+        if self.path_is_read_only(&path, locals) {
+            let span = self
+                .hir
+                .exprs
+                .get(lhs)
+                .map(|expr| expr.span)
+                .unwrap_or(TextSpan::new(0, 0));
+            self.error(
+                DiagCode::AssignToImmutable,
+                span,
+                "cannot write through a read-only slice or to `.len`",
+            );
+        }
         self.path_type(&path, locals).unwrap_or(Ty::Error)
+    }
+
+    fn check_array_lit(
+        &mut self,
+        elems: &[HirExprId],
+        expected: &Option<Ty>,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let expected_array = match expected {
+            Some(Ty::Array { elem, len }) => Some(((**elem).clone(), *len)),
+            _ => None,
+        };
+        let Some((elem_ty, len)) = expected_array else {
+            if expected.is_some() {
+                self.error(
+                    DiagCode::ArrayLengthMismatch,
+                    span,
+                    "array literal requires an array type annotation",
+                );
+                return Ty::Error;
+            }
+            if elems.is_empty() {
+                self.error(
+                    DiagCode::ArrayLengthMismatch,
+                    span,
+                    "cannot infer the length of an empty array literal",
+                );
+                return Ty::Error;
+            }
+            let elem_ty = self.check_expr(elems[0], None, locals);
+            for element in &elems[1..] {
+                let actual = self.check_expr(*element, Some(elem_ty.clone()), locals);
+                self.require_type(actual, elem_ty.clone(), *element);
+            }
+            return Ty::Array {
+                elem: Box::new(elem_ty),
+                len: elems.len() as u64,
+            };
+        };
+        if elems.len() as u64 != len {
+            self.error(
+                DiagCode::ArrayLengthMismatch,
+                span,
+                format!("expected {len} elements, found {}", elems.len()),
+            );
+        }
+        for element in elems {
+            let actual = self.check_expr(*element, Some(elem_ty.clone()), locals);
+            self.require_type(actual, elem_ty.clone(), *element);
+        }
+        Ty::Array {
+            elem: Box::new(elem_ty),
+            len,
+        }
+    }
+
+    fn check_array_repeat(
+        &mut self,
+        value: HirExprId,
+        count: u64,
+        expected: &Option<Ty>,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let value_ty = self.check_expr(value, None, locals);
+        if count == 0 {
+            self.error(
+                DiagCode::ArrayLengthMismatch,
+                span,
+                "array repeat count must be greater than zero",
+            );
+            return Ty::Error;
+        }
+        if count > 1 && self.is_move_only_ty(&value_ty) {
+            self.error(
+                DiagCode::ImplicitCopyOfMoveOnly,
+                span,
+                "array repeat would copy a move-only value",
+            );
+            return Ty::Error;
+        }
+        if let Some(Ty::Array { elem, len }) = expected {
+            if *len != count {
+                self.error(
+                    DiagCode::ArrayLengthMismatch,
+                    span,
+                    format!("expected {len} elements, found {count}"),
+                );
+            }
+            self.require_type(value_ty.clone(), (**elem).clone(), value);
+        }
+        Ty::Array {
+            elem: Box::new(value_ty),
+            len: count,
+        }
+    }
+
+    fn check_index(
+        &mut self,
+        base: HirExprId,
+        index: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let base_ty = self.check_expr(base, None, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        let index_ty = self.check_expr(index, Some(Ty::Usize), locals);
+        self.require_type(index_ty, Ty::Usize, index);
+        match base_ty {
+            Ty::Array { elem, len } => {
+                if let Some(constant) = self.const_index(index)
+                    && (constant < 0 || u64::try_from(constant).map_or(true, |index| index >= len))
+                {
+                    self.error(
+                        DiagCode::ArrayIndexOutOfBounds,
+                        span,
+                        "constant array index is out of bounds",
+                    );
+                }
+                *elem
+            }
+            Ty::Slice { elem, .. } => *elem,
+            _ => {
+                self.error(
+                    DiagCode::NotIndexable,
+                    span,
+                    "cannot index a value that is not an array or slice",
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn const_index(&self, index: HirExprId) -> Option<i128> {
+        match self.hir.exprs.get(index).map(|expr| &expr.kind) {
+            Some(HirExprKind::IntLit(value)) => Some(*value),
+            Some(HirExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            }) => match self.hir.exprs.get(*operand).map(|expr| &expr.kind) {
+                Some(HirExprKind::IntLit(value)) => Some(-*value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn check_for(
+        &mut self,
+        binding: SymId,
+        iterable: HirExprId,
+        body: &kor_hir::HirBlock,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let range = self.hir.exprs.get(iterable).map(|expr| expr.kind.clone());
+        let Some(HirExprKind::Range { start, end, .. }) = range else {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "`for` iterable must be an integer range",
+            );
+            return Ty::Error;
+        };
+        let end_ty = self.check_expr(end, None, locals);
+        let start_expected = end_ty.is_integer().then(|| end_ty.clone());
+        let start_ty = self.check_expr(start, start_expected, locals);
+        let loop_ty = if start_ty == Ty::Error || end_ty == Ty::Error {
+            Ty::Error
+        } else if start_ty == end_ty && start_ty.is_integer() {
+            start_ty
+        } else {
+            self.error(
+                DiagCode::ImplicitNumericConversion,
+                span,
+                "`for` range bounds must share one integer type",
+            );
+            Ty::Error
+        };
+        let mut body_locals = locals.clone();
+        body_locals.insert(
+            binding,
+            LocalInfo {
+                ty: loop_ty,
+                mutable: false,
+                state: OwnershipState::Live,
+            },
+        );
+        self.loop_depth += 1;
+        self.check_block(body, None, &mut body_locals);
+        self.loop_depth -= 1;
+        Ty::Void
+    }
+
+    fn path_is_read_only(
+        &self,
+        path: &crate::ownership::PlacePath,
+        locals: &BTreeMap<SymId, LocalInfo>,
+    ) -> bool {
+        use crate::ownership::PlaceSegment;
+        let Some(local) = locals.get(&path.root) else {
+            return false;
+        };
+        let mut ty = local.ty.clone();
+        for segment in &path.segments {
+            match segment {
+                PlaceSegment::Field(field) => {
+                    if matches!(ty, Ty::Array { .. } | Ty::Slice { .. })
+                        && self.resolve(*field) == "len"
+                    {
+                        return true;
+                    }
+                    let Some(info) = self.type_info(&ty) else {
+                        return false;
+                    };
+                    let Some((_, next)) = info.fields.iter().find(|(name, _)| name == field) else {
+                        return false;
+                    };
+                    ty = next.clone();
+                }
+                PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex => match ty {
+                    Ty::Slice {
+                        elem,
+                        mutable: false,
+                    } => {
+                        let _ = elem;
+                        return true;
+                    }
+                    Ty::Array { elem, .. } | Ty::Slice { elem, .. } => ty = *elem,
+                    _ => return false,
+                },
+            }
+        }
+        false
     }
 }

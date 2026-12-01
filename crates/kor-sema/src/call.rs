@@ -7,7 +7,7 @@ use kor_diag::DiagCode;
 use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode};
 
 use crate::Checker;
-use crate::ownership::{LocalInfo, OwnershipState};
+use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
 use crate::ty::{FunctionInfo, Ty};
 
 impl Checker<'_> {
@@ -113,7 +113,7 @@ impl Checker<'_> {
         let receiver_path = self.place_path(target);
 
         if let Some(path) = &receiver_path {
-            if path.fields.is_empty() {
+            if path.segments.is_empty() {
                 if let Some(local) = locals.get(&path.root) {
                     if matches!(local.state, OwnershipState::Moved(_)) {
                         self.error(
@@ -176,9 +176,12 @@ impl Checker<'_> {
                 ReceiverMode::InoutFields(allowed) => arg_paths.iter().any(|arg_path| {
                     arg_path.root == path.root
                         && arg_path
-                            .fields
+                            .segments
                             .first()
-                            .is_some_and(|field| allowed.contains(field))
+                            .is_some_and(|segment| match segment {
+                                PlaceSegment::Field(field) => allowed.contains(field),
+                                PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex => false,
+                            })
                 }),
                 _ => false,
             };

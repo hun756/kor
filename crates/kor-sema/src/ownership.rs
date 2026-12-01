@@ -23,10 +23,17 @@ pub(crate) struct LocalInfo {
     pub(crate) state: OwnershipState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaceSegment {
+    Field(SymId),
+    ConstIndex(u64),
+    DynIndex,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlacePath {
     pub(crate) root: SymId,
-    pub(crate) fields: Vec<SymId>,
+    pub(crate) segments: Vec<PlaceSegment>,
 }
 
 impl Checker<'_> {
@@ -48,15 +55,20 @@ impl Checker<'_> {
         match &expr.kind {
             HirExprKind::LocalRef(name) => Some(PlacePath {
                 root: *name,
-                fields: Vec::new(),
+                segments: Vec::new(),
             }),
             HirExprKind::This => Some(PlacePath {
                 root: self.interner.intern("this"),
-                fields: Vec::new(),
+                segments: Vec::new(),
             }),
             HirExprKind::FieldAccess { base, field } => {
                 let mut path = self.place_path(*base)?;
-                path.fields.push(*field);
+                path.segments.push(PlaceSegment::Field(*field));
+                Some(path)
+            }
+            HirExprKind::Index { base, index } => {
+                let mut path = self.place_path(*base)?;
+                path.segments.push(self.index_segment(*index));
                 Some(path)
             }
             HirExprKind::Move(inner) | HirExprKind::Inout(inner) | HirExprKind::Deref(inner) => {
@@ -66,19 +78,36 @@ impl Checker<'_> {
         }
     }
 
+    pub(crate) fn index_segment(&self, index: HirExprId) -> PlaceSegment {
+        match self.hir.exprs.get(index).map(|expr| &expr.kind) {
+            Some(HirExprKind::IntLit(value)) if *value >= 0 => {
+                PlaceSegment::ConstIndex(u64::try_from(*value).unwrap_or(u64::MAX))
+            }
+            _ => PlaceSegment::DynIndex,
+        }
+    }
+
     pub(crate) fn path_type(
         &self,
         path: &PlacePath,
         locals: &BTreeMap<SymId, LocalInfo>,
     ) -> Option<Ty> {
         let mut ty = locals.get(&path.root)?.ty.clone();
-        for field in &path.fields {
-            let info = self.type_info(&ty)?;
-            ty = info
-                .fields
-                .iter()
-                .find(|(name, _)| name == field)
-                .map(|(_, ty)| ty.clone())?;
+        for segment in &path.segments {
+            match segment {
+                PlaceSegment::Field(field) => {
+                    let info = self.type_info(&ty)?;
+                    ty = info
+                        .fields
+                        .iter()
+                        .find(|(name, _)| name == field)
+                        .map(|(_, ty)| ty.clone())?;
+                }
+                PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex => match ty {
+                    Ty::Array { elem, .. } | Ty::Slice { elem, .. } => ty = *elem,
+                    _ => return None,
+                },
+            }
         }
         Some(ty)
     }
@@ -87,8 +116,17 @@ impl Checker<'_> {
         if left.root != right.root {
             return false;
         }
-        let common = left.fields.len().min(right.fields.len());
-        left.fields[..common] == right.fields[..common]
+        let common = left.segments.len().min(right.segments.len());
+        for index in 0..common {
+            match (&left.segments[index], &right.segments[index]) {
+                (PlaceSegment::Field(a), PlaceSegment::Field(b)) if a != b => return false,
+                (PlaceSegment::ConstIndex(a), PlaceSegment::ConstIndex(b)) if a != b => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     pub(crate) fn this_projection_violation(&self, path: &PlacePath) -> bool {
@@ -99,9 +137,10 @@ impl Checker<'_> {
         if path.root != this_symbol {
             return false;
         }
-        match path.fields.first() {
+        match path.segments.first() {
             None => true,
-            Some(field) => !allowed.contains(field),
+            Some(PlaceSegment::Field(field)) => !allowed.contains(field),
+            Some(PlaceSegment::ConstIndex(_) | PlaceSegment::DynIndex) => true,
         }
     }
 
@@ -157,6 +196,11 @@ impl Checker<'_> {
     }
 
     fn type_flag(&self, ty: &Ty, linear: bool, visited: &mut BTreeSet<TypeId>) -> bool {
+        match ty {
+            Ty::Array { elem, .. } => return self.type_flag(elem, linear, visited),
+            Ty::Option(inner) => return self.type_flag(inner, linear, visited),
+            _ => {}
+        }
         let Ty::Aggregate(id) = ty else {
             return false;
         };
