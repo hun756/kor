@@ -208,6 +208,11 @@ pub(super) fn lower_expr(
         }
         HirExprKind::FieldAccess { base, field } => {
             let base_ty = lowerer.typed.expr_ty(base);
+            if matches!(base_ty, Ty::Unit { .. } | Ty::AffineUnit { .. })
+                && resolve(lowerer, field) == "value"
+            {
+                return lower_expr(lowerer, base);
+            }
             if resolve(lowerer, field) == "len" {
                 match &base_ty {
                     Ty::Array { len, .. } => {
@@ -1116,7 +1121,14 @@ fn lower_call(
     callee: SymId,
     args: &[HirExprId],
 ) -> Result<KirValId, LowerError> {
-    if resolve(lowerer, callee) == "consume" {
+    let callee_name = resolve(lowerer, callee);
+    if lowerer.typed.units.contains_key(&callee_name) {
+        let Some(arg) = args.first() else {
+            return Err(LowerError::new("unit constructor requires an argument"));
+        };
+        return lower_expr(lowerer, *arg);
+    }
+    if callee_name == "consume" {
         if let Some(arg) = args.first() {
             let _ = lower_expr(lowerer, *arg)?;
         }
