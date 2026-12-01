@@ -39,8 +39,12 @@ pub enum DiagCode {
     UnconsumedLinearResource,
     /// E0310 (RFC-0002): Overlapping inout and in/inout access to the same memory path.
     ExclusivityViolation,
+    /// E0330 (RFC-0005): 'inout(...)' field-projected method accessed or mutated a field outside its declared projection list.
+    FieldProjectionViolation,
     /// E0410 (RFC-0006): Switch expression does not cover all possible patterns.
     NonExhaustiveSwitch,
+    /// E0411 (RFC-0006): Switch arm is unreachable because previous arms already cover this pattern.
+    UnreachableSwitchArm,
     /// E0420 (RFC-0006): Error-producing call must be marked with 'try' or handled with 'catch'.
     UnhandledErrorCall,
     /// E0501 (RFC-0000): Effect is forbidden by active profile or profile intersection.
@@ -109,7 +113,9 @@ impl DiagCode {
             Self::ImplicitCopyOfMoveOnly => "E0302",
             Self::UnconsumedLinearResource => "E0303",
             Self::ExclusivityViolation => "E0310",
+            Self::FieldProjectionViolation => "E0330",
             Self::NonExhaustiveSwitch => "E0410",
+            Self::UnreachableSwitchArm => "E0411",
             Self::UnhandledErrorCall => "E0420",
             Self::ProfileEffectForbidden => "E0501",
             Self::ArchitecturalLayerViolation => "E0570",
@@ -154,7 +160,9 @@ impl DiagCode {
             Self::ImplicitCopyOfMoveOnly => "RFC-0002",
             Self::UnconsumedLinearResource => "RFC-0002",
             Self::ExclusivityViolation => "RFC-0002",
+            Self::FieldProjectionViolation => "RFC-0005",
             Self::NonExhaustiveSwitch => "RFC-0006",
+            Self::UnreachableSwitchArm => "RFC-0006",
             Self::UnhandledErrorCall => "RFC-0006",
             Self::ProfileEffectForbidden => "RFC-0000",
             Self::ArchitecturalLayerViolation => "RFC-0010",
@@ -199,7 +207,9 @@ impl DiagCode {
             Self::ImplicitCopyOfMoveOnly => "Move-only (q = 1) value used after move without explicit clone.",
             Self::UnconsumedLinearResource => "Linear resource (q = 1) dropped without being consumed.",
             Self::ExclusivityViolation => "Overlapping inout and in/inout access to the same memory path.",
+            Self::FieldProjectionViolation => "'inout(...)' field-projected method accessed or mutated a field outside its declared projection list.",
             Self::NonExhaustiveSwitch => "Switch expression does not cover all possible patterns.",
+            Self::UnreachableSwitchArm => "Switch arm is unreachable because previous arms already cover this pattern.",
             Self::UnhandledErrorCall => "Error-producing call must be marked with 'try' or handled with 'catch'.",
             Self::ProfileEffectForbidden => "Effect is forbidden by active profile or profile intersection.",
             Self::ArchitecturalLayerViolation => "Import violates workspace layer boundaries.",
@@ -244,7 +254,9 @@ impl DiagCode {
             Self::ImplicitCopyOfMoveOnly => Severity::Error,
             Self::UnconsumedLinearResource => Severity::Error,
             Self::ExclusivityViolation => Severity::Error,
+            Self::FieldProjectionViolation => Severity::Error,
             Self::NonExhaustiveSwitch => Severity::Error,
+            Self::UnreachableSwitchArm => Severity::Error,
             Self::UnhandledErrorCall => Severity::Error,
             Self::ProfileEffectForbidden => Severity::Error,
             Self::ArchitecturalLayerViolation => Severity::Error,
@@ -272,7 +284,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::NonExhaustiveSwitch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -293,7 +305,9 @@ impl DiagCode {
             "E0302" => Some(Self::ImplicitCopyOfMoveOnly),
             "E0303" => Some(Self::UnconsumedLinearResource),
             "E0310" => Some(Self::ExclusivityViolation),
+            "E0330" => Some(Self::FieldProjectionViolation),
             "E0410" => Some(Self::NonExhaustiveSwitch),
+            "E0411" => Some(Self::UnreachableSwitchArm),
             "E0420" => Some(Self::UnhandledErrorCall),
             "E0501" => Some(Self::ProfileEffectForbidden),
             "E0570" => Some(Self::ArchitecturalLayerViolation),
