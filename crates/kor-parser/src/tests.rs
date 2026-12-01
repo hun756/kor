@@ -96,6 +96,45 @@ fn parses_move_method_call_and_switch_losslessly() {
 }
 
 #[test]
+fn parses_optional_const_bindings_and_loops_losslessly() {
+    let source = "func main(): i32 {\n  let maybe: i32? = null\n  guard const v = maybe else { return 0 }\n  if const w = maybe {\n    w\n  }\n  loop {\n    break\n  }\n  return v + 1\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let block = function.body().unwrap();
+    let guard = block
+        .stmts()
+        .find_map(|statement| statement.guard_stmt())
+        .unwrap();
+    assert!(guard.if_const_binding().is_some());
+    let if_statement = block
+        .stmts()
+        .filter_map(|statement| statement.expr_stmt())
+        .filter_map(|statement| statement.expr())
+        .find_map(|expression| expression.if_expr())
+        .unwrap();
+    assert!(if_statement.if_const_binding().is_some());
+    let loop_expression = block
+        .stmts()
+        .filter_map(|statement| statement.expr_stmt())
+        .filter_map(|statement| statement.expr())
+        .find_map(|expression| expression.loop_expr())
+        .unwrap();
+    let loop_body = loop_expression.body().unwrap();
+    assert!(
+        loop_body
+            .stmts()
+            .any(|statement| statement.break_stmt().is_some())
+    );
+}
+
+#[test]
 fn asi_never_emits_missing_tokens() {
     let source = "let x = 1\nlet y = 2\n";
     let mut diagnostics = DiagnosticBag::default();

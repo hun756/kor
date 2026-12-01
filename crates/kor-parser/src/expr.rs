@@ -142,6 +142,9 @@ impl Parser<'_> {
             SyntaxKind::While => {
                 self.parse_while();
             }
+            SyntaxKind::Loop => {
+                self.parse_loop();
+            }
             _ => {
                 if self.peek() == SyntaxKind::ErrorToken {
                     self.bump();
@@ -168,7 +171,12 @@ impl Parser<'_> {
     fn parse_if(&mut self) {
         self.builder.start_node(SyntaxKind::IfExpr.into());
         self.expect(SyntaxKind::If);
-        self.expression(0, false);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Const {
+            self.parse_if_const_binding();
+        } else {
+            self.expression(0, false);
+        }
         self.consume_trivia();
         self.parse_block();
         self.consume_trivia();
@@ -192,6 +200,23 @@ impl Parser<'_> {
         self.expression(0, false);
         self.consume_trivia();
         self.parse_block();
+        self.builder.finish_node();
+    }
+
+    fn parse_loop(&mut self) {
+        self.builder.start_node(SyntaxKind::LoopExpr.into());
+        self.expect(SyntaxKind::Loop);
+        self.consume_trivia();
+        self.parse_block();
+        self.builder.finish_node();
+    }
+
+    fn parse_if_const_binding(&mut self) {
+        self.builder.start_node(SyntaxKind::IfConstBinding.into());
+        self.expect(SyntaxKind::Const);
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Eq);
+        self.expression(0, false);
         self.builder.finish_node();
     }
 
@@ -441,6 +466,7 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::Throw
             | SyntaxKind::If
             | SyntaxKind::While
+            | SyntaxKind::Loop
             | SyntaxKind::This
             | SyntaxKind::Switch
     )

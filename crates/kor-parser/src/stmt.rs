@@ -65,6 +65,8 @@ impl Parser<'_> {
             SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer => {
                 self.defer_statement()
             }
+            SyntaxKind::Break => self.boundary_statement(SyntaxKind::BreakStmt),
+            SyntaxKind::Continue => self.boundary_statement(SyntaxKind::ContinueStmt),
             SyntaxKind::RBrace | SyntaxKind::Eof => {}
             _ => self.expression_statement(),
         }
@@ -73,10 +75,27 @@ impl Parser<'_> {
     fn guard_statement(&mut self) {
         self.builder.start_node(SyntaxKind::GuardStmt.into());
         self.expect(SyntaxKind::Guard);
-        self.expression(0, false);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Const {
+            self.builder.start_node(SyntaxKind::IfConstBinding.into());
+            self.expect(SyntaxKind::Const);
+            self.expect(SyntaxKind::Ident);
+            self.expect(SyntaxKind::Eq);
+            self.expression(0, false);
+            self.builder.finish_node();
+        } else {
+            self.expression(0, false);
+        }
         self.expect(SyntaxKind::Else);
         self.consume_trivia();
         self.parse_block();
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn boundary_statement(&mut self, node: SyntaxKind) {
+        self.builder.start_node(node.into());
+        self.bump();
         self.finish_statement();
         self.builder.finish_node();
     }
