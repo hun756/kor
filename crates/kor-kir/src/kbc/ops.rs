@@ -45,6 +45,14 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::ResultIsOk(_) => 32,
         KirOp::ResultUnwrapOk(_) => 33,
         KirOp::ResultUnwrapErr(_) => 34,
+        KirOp::OptionSome { .. } => 35,
+        KirOp::OptionNone { .. } => 36,
+        KirOp::OptionIsSome(_) => 37,
+        KirOp::OptionUnwrap(_) => 38,
+        KirOp::AddChecked(..) => 39,
+        KirOp::SubChecked(..) => 40,
+        KirOp::MulChecked(..) => 41,
+        KirOp::DivChecked(..) => 42,
     };
     write_u8(output, tag);
     match op {
@@ -135,6 +143,21 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::ResultIsOk(value) | KirOp::ResultUnwrapOk(value) | KirOp::ResultUnwrapErr(value) => {
             write_u32(output, value.raw_u32());
         }
+        KirOp::OptionSome { val, opt_ty } => {
+            write_u32(output, val.raw_u32());
+            write_u32(output, opt_ty.raw_u32());
+        }
+        KirOp::OptionNone { opt_ty } => write_u32(output, opt_ty.raw_u32()),
+        KirOp::OptionIsSome(value) | KirOp::OptionUnwrap(value) => {
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::AddChecked(a, b)
+        | KirOp::SubChecked(a, b)
+        | KirOp::MulChecked(a, b)
+        | KirOp::DivChecked(a, b) => {
+            write_u32(output, a.raw_u32());
+            write_u32(output, b.raw_u32());
+        }
         KirOp::Trap { code } => write_u16(output, *code),
     }
 }
@@ -223,6 +246,19 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         32 => KirOp::ResultIsOk(read_idx(reader)?),
         33 => KirOp::ResultUnwrapOk(read_idx(reader)?),
         34 => KirOp::ResultUnwrapErr(read_idx(reader)?),
+        35 => KirOp::OptionSome {
+            val: read_idx(reader)?,
+            opt_ty: read_idx(reader)?,
+        },
+        36 => KirOp::OptionNone {
+            opt_ty: read_idx(reader)?,
+        },
+        37 => KirOp::OptionIsSome(read_idx(reader)?),
+        38 => KirOp::OptionUnwrap(read_idx(reader)?),
+        39 => KirOp::AddChecked(read_idx(reader)?, read_idx(reader)?),
+        40 => KirOp::SubChecked(read_idx(reader)?, read_idx(reader)?),
+        41 => KirOp::MulChecked(read_idx(reader)?, read_idx(reader)?),
+        42 => KirOp::DivChecked(read_idx(reader)?, read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }

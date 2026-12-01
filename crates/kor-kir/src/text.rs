@@ -92,6 +92,7 @@ fn type_text(ty: &KirType) -> String {
             pointee.raw_u32(),
             if *mutable { "mut" } else { "imm" }
         ),
+        KirType::Option(inner) => format!("option<@t{}>", inner.raw_u32()),
         KirType::Struct {
             name,
             fields,
@@ -173,6 +174,10 @@ fn write_op(output: &mut String, node: &KirNode) {
         KirOp::AddSat(a, b) => write_binary(output, "add.sat", *a, *b),
         KirOp::SubSat(a, b) => write_binary(output, "sub.sat", *a, *b),
         KirOp::MulSat(a, b) => write_binary(output, "mul.sat", *a, *b),
+        KirOp::AddChecked(a, b) => write_binary(output, "add.checked", *a, *b),
+        KirOp::SubChecked(a, b) => write_binary(output, "sub.checked", *a, *b),
+        KirOp::MulChecked(a, b) => write_binary(output, "mul.checked", *a, *b),
+        KirOp::DivChecked(a, b) => write_binary(output, "div.checked", *a, *b),
         KirOp::CmpEq(a, b) => write_binary(output, "cmp.eq", *a, *b),
         KirOp::CmpNe(a, b) => write_binary(output, "cmp.ne", *a, *b),
         KirOp::CmpSlt(a, b) => write_binary(output, "cmp.slt", *a, *b),
@@ -239,6 +244,17 @@ fn write_op(output: &mut String, node: &KirNode) {
         KirOp::OpaqueBarrier(value) => {
             write!(output, "opaque.barrier @v{}", value.raw_u32())
         }
+        KirOp::OptionSome { val, opt_ty } => write!(
+            output,
+            "option.some @v{} : @t{}",
+            val.raw_u32(),
+            opt_ty.raw_u32()
+        ),
+        KirOp::OptionNone { opt_ty } => {
+            write!(output, "option.none : @t{}", opt_ty.raw_u32())
+        }
+        KirOp::OptionIsSome(value) => write!(output, "option.is_some @v{}", value.raw_u32()),
+        KirOp::OptionUnwrap(value) => write!(output, "option.unwrap @v{}", value.raw_u32()),
         KirOp::ResultOk { ok_val, result_ty } => match ok_val {
             Some(value) => write!(
                 output,

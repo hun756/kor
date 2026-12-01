@@ -78,6 +78,10 @@ pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
                 write_u32(output, *offset);
             }
         }
+        KirType::Option(inner) => {
+            write_u8(output, 20);
+            write_u32(output, inner.raw_u32());
+        }
     }
 }
 
@@ -136,6 +140,7 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
                 offsets,
             }
         }
+        20 => KirType::Option(read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }

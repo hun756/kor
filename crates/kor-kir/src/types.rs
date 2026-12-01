@@ -32,6 +32,7 @@ pub enum KirType {
         pointee: KirTypeId,
         mutable: bool,
     },
+    Option(KirTypeId),
     Struct {
         name: String,
         fields: Vec<KirTypeId>,

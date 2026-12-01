@@ -133,6 +133,19 @@ pub enum KirOp {
     ResultIsOk(KirValId),
     ResultUnwrapOk(KirValId),
     ResultUnwrapErr(KirValId),
+    OptionSome {
+        val: KirValId,
+        opt_ty: KirTypeId,
+    },
+    OptionNone {
+        opt_ty: KirTypeId,
+    },
+    OptionIsSome(KirValId),
+    OptionUnwrap(KirValId),
+    AddChecked(KirValId, KirValId),
+    SubChecked(KirValId, KirValId),
+    MulChecked(KirValId, KirValId),
+    DivChecked(KirValId, KirValId),
     Trap {
         code: u16,
     },
@@ -180,6 +193,13 @@ impl KirOp {
             Self::ResultIsOk(value)
             | Self::ResultUnwrapOk(value)
             | Self::ResultUnwrapErr(value) => vec![*value],
+            Self::OptionSome { val, .. } => vec![*val],
+            Self::OptionNone { .. } => Vec::new(),
+            Self::OptionIsSome(value) | Self::OptionUnwrap(value) => vec![*value],
+            Self::AddChecked(a, b)
+            | Self::SubChecked(a, b)
+            | Self::MulChecked(a, b)
+            | Self::DivChecked(a, b) => vec![*a, *b],
         }
     }
 }

@@ -85,7 +85,10 @@ pub(super) fn check_linear_consumption(
         if is_linear(omega, ty) && uses.get(&value).copied().unwrap_or(0) != 1 {
             errors.push(region_error(
                 DiagCode::KirLinearEdgeViolation,
-                "linear value must be consumed exactly once",
+                format!(
+                    "linear value must be consumed exactly once: value={value:?} region={region_id:?} uses={}",
+                    uses.get(&value).copied().unwrap_or(0)
+                ),
                 region_id,
             ));
         }

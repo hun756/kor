@@ -286,7 +286,29 @@ pub(super) fn check_node(
                 ));
                 return;
             };
-            compare_value_types(omega, &args, params, region, Some(node_id), errors);
+            if args.len() != params.len() {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "call argument arity does not match the signature",
+                    region,
+                    node_id,
+                ));
+            } else {
+                for (arg, param) in args.iter().zip(params) {
+                    let accepted = omega.value_type(*arg).is_some_and(|actual| {
+                        same_type(omega, actual, *param)
+                            || read_only_pointer_coercion(omega, actual, *param)
+                    });
+                    if !accepted {
+                        errors.push(node_error(
+                            DiagCode::KirPortTypeMismatch,
+                            "call argument type does not match the signature (ptr.ro coercion is one-way)",
+                            region,
+                            node_id,
+                        ));
+                    }
+                }
+            }
             if !same_type_signature(omega, &result_types(omega, results), signature_results) {
                 errors.push(node_error(
                     DiagCode::KirPortTypeMismatch,
@@ -631,6 +653,129 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::OptionSome { val, opt_ty } => {
+            let Some(KirType::Option(inner)) = omega.types.get(opt_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionSome type is not an option",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let payload_matches = omega
+                .value_type(val)
+                .is_some_and(|ty| same_type(omega, ty, *inner));
+            if !payload_matches
+                || !result_matches(omega, results, &[opt_ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionSome payload or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::OptionNone { opt_ty } => {
+            if !matches!(omega.types.get(opt_ty), Some(KirType::Option(_)))
+                || !result_matches(omega, results, &[opt_ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionNone type or result mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::OptionIsSome(value) => {
+            let is_option = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::Option(_)));
+            if !is_option
+                || !result_matches_kind(
+                    omega,
+                    results,
+                    |ty| matches!(ty, KirType::Bool),
+                    region,
+                    node_id,
+                    errors,
+                )
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionIsSome operand or result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::OptionUnwrap(value) => {
+            let inner = omega
+                .value_type(value)
+                .and_then(|ty| omega.types.get(ty))
+                .and_then(|ty| match ty {
+                    KirType::Option(inner) => Some(*inner),
+                    _ => None,
+                });
+            let Some(inner) = inner else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionUnwrap operand is not an option",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !result_matches(omega, results, &[inner], region, node_id, errors) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "OptionUnwrap result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::AddChecked(a, b)
+        | KirOp::SubChecked(a, b)
+        | KirOp::MulChecked(a, b)
+        | KirOp::DivChecked(a, b) => {
+            let Some(lhs_ty) = omega.value_type(a) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown checked arithmetic operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let rhs_matches = omega
+                .value_type(b)
+                .is_some_and(|ty| same_type(omega, ty, lhs_ty));
+            let Some(KirType::Option(inner)) = results
+                .first()
+                .and_then(|result| omega.value_type(*result))
+                .and_then(|ty| omega.types.get(ty))
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "checked arithmetic result is not an option",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !is_integer(omega, lhs_ty) || !rhs_matches || !same_type(omega, *inner, lhs_ty) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "checked arithmetic requires equal integer operands and Option<T> result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::Trap { .. } => {
             if !results.is_empty() {
                 errors.push(node_error(
@@ -642,6 +787,26 @@ pub(super) fn check_node(
             }
         }
     }
+}
+
+fn read_only_pointer_coercion(
+    omega: &Omega,
+    actual: crate::types::KirTypeId,
+    expected: crate::types::KirTypeId,
+) -> bool {
+    matches!(
+        (omega.types.get(actual), omega.types.get(expected)),
+        (
+            Some(KirType::Ptr {
+                pointee: actual_pointee,
+                mutable: true,
+            }),
+            Some(KirType::Ptr {
+                pointee: expected_pointee,
+                mutable: false,
+            }),
+        ) if actual_pointee == expected_pointee
+    )
 }
 
 fn check_same_binary_types(
