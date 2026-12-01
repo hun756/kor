@@ -1,17 +1,18 @@
 //! Lossless CST-to-HIR lowering plus `.kri` interface construction.
 
-use kor_base::{FileId, Interner, TextSpan};
+use kor_base::{FileId, Interner, SymId, TextSpan};
 use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 
 use crate::hash::{interface_hash, item_tree_hash};
 use crate::hir::{
     BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirExpr, HirExprId, HirExprKind,
-    HirFieldDecl, HirFunc, HirModule, HirStmt, HirStmtId, HirStmtKind, HirTypeDecl, UnaryOp,
+    HirFieldDecl, HirFunc, HirFuncId, HirModule, HirStmt, HirStmtId, HirStmtKind, HirSwitchArm,
+    HirSwitchPattern, HirTypeDecl, UnaryOp,
 };
 use crate::item::{
     EnumDeclSummary, ExportFuncSummary, FieldDeclSummary, FuncSigItem, ImportItemSummary, ItemTree,
     KriInterface, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode,
-    ParamSig, ProfileSet, TypeDeclKind, TypeDeclSummary, TypeRefSummary, Visibility,
+    ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary, TypeRefSummary, Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -58,7 +59,7 @@ pub fn lower_cst_to_hir(
     let mut functions = Vec::new();
     for item in root.items() {
         if let Some(struct_decl) = item.struct_decl() {
-            let summary = lowerer.lower_struct_decl(&struct_decl);
+            let summary = lowerer.lower_struct_decl(&struct_decl, module_profiles);
             types.push(summary);
         } else if let Some(class_decl) = item.class_decl() {
             let kind = if class_decl.linears().next().is_some() {
@@ -66,13 +67,13 @@ pub fn lower_cst_to_hir(
             } else {
                 TypeDeclKind::Class
             };
-            let summary = lowerer.lower_class_decl(kind, &class_decl);
+            let summary = lowerer.lower_class_decl(kind, &class_decl, module_profiles);
             types.push(summary);
         } else if let Some(enum_decl) = item.enum_decl() {
             let summary = lowerer.lower_enum_decl(&enum_decl);
             enums.push(summary);
         } else if let Some(func) = item.func_decl() {
-            let (summary, hir_func) = lowerer.lower_func(&func, module_profiles);
+            let (summary, hir_func) = lowerer.lower_func(&func, module_profiles, None, None);
             functions.push(summary);
             lowerer.module.functions.alloc(hir_func);
         }
@@ -122,7 +123,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .types
         .iter()
         .filter(|item| item.visibility == Visibility::Export)
-        .cloned()
+        .map(|item| {
+            let mut summary = item.clone();
+            summary
+                .methods
+                .retain(|method| method.visibility == Visibility::Export);
+            summary
+        })
         .collect::<Vec<_>>();
     exported_types.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let mut exported_enums = item_tree
@@ -156,7 +163,11 @@ struct HirLowerer<'a> {
 }
 
 impl HirLowerer<'_> {
-    fn lower_struct_decl(&mut self, decl: &ast::StructDecl) -> TypeDeclSummary {
+    fn lower_struct_decl(
+        &mut self,
+        decl: &ast::StructDecl,
+        module_profiles: ProfileSet,
+    ) -> TypeDeclSummary {
         let span = span_of(decl.syntax());
         let name = decl
             .name()
@@ -167,11 +178,13 @@ impl HirLowerer<'_> {
             .field_decls()
             .map(|field| self.lower_field_decl(&field))
             .collect::<Vec<_>>();
+        let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
         let summary = TypeDeclSummary {
             name,
             kind: TypeDeclKind::Struct,
             visibility,
             fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
             span,
         };
         self.module.types.alloc(HirTypeDecl {
@@ -179,12 +192,18 @@ impl HirLowerer<'_> {
             kind: TypeDeclKind::Struct,
             visibility,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
+            methods: methods.into_iter().map(|(_, id)| id).collect(),
             span,
         });
         summary
     }
 
-    fn lower_class_decl(&mut self, kind: TypeDeclKind, decl: &ast::ClassDecl) -> TypeDeclSummary {
+    fn lower_class_decl(
+        &mut self,
+        kind: TypeDeclKind,
+        decl: &ast::ClassDecl,
+        module_profiles: ProfileSet,
+    ) -> TypeDeclSummary {
         let span = span_of(decl.syntax());
         let name = decl
             .name()
@@ -195,11 +214,13 @@ impl HirLowerer<'_> {
             .field_decls()
             .map(|field| self.lower_field_decl(&field))
             .collect::<Vec<_>>();
+        let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
         let summary = TypeDeclSummary {
             name,
             kind,
             visibility,
             fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
             span,
         };
         self.module.types.alloc(HirTypeDecl {
@@ -207,9 +228,47 @@ impl HirLowerer<'_> {
             kind,
             visibility,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
+            methods: methods.into_iter().map(|(_, id)| id).collect(),
             span,
         });
         summary
+    }
+
+    fn lower_methods(
+        &mut self,
+        decls: impl Iterator<Item = ast::FuncDecl>,
+        owner: SymId,
+        module_profiles: ProfileSet,
+    ) -> Vec<(FuncSigItem, HirFuncId)> {
+        decls
+            .map(|func| {
+                let receiver_mode = self.receiver_mode_of(&func);
+                let (summary, hir) =
+                    self.lower_func(&func, module_profiles, Some(owner), Some(receiver_mode));
+                let id = self.module.functions.alloc(hir);
+                (summary, id)
+            })
+            .collect()
+    }
+
+    fn receiver_mode_of(&self, func: &ast::FuncDecl) -> ReceiverMode {
+        if let Some(projection) = func.field_projs().next() {
+            let fields = projection
+                .idents()
+                .map(|token| self.interner.intern(token.text()))
+                .collect();
+            return ReceiverMode::InoutFields(fields);
+        }
+        if func.move_s().next().is_some() {
+            return ReceiverMode::Move;
+        }
+        if func.static_s().next().is_some() {
+            return ReceiverMode::Static;
+        }
+        if func.inouts().next().is_some() {
+            return ReceiverMode::Inout;
+        }
+        ReceiverMode::In
     }
 
     fn lower_enum_decl(&mut self, decl: &ast::EnumDecl) -> EnumDeclSummary {
@@ -266,6 +325,8 @@ impl HirLowerer<'_> {
         &mut self,
         func: &ast::FuncDecl,
         module_profiles: ProfileSet,
+        owner_type: Option<SymId>,
+        receiver_mode: Option<ReceiverMode>,
     ) -> (FuncSigItem, HirFunc) {
         let span = span_of(func.syntax());
         let name = func
@@ -328,6 +389,8 @@ impl HirLowerer<'_> {
             effects: effects.clone(),
             is_raw,
             profiles,
+            owner_type,
+            receiver_mode: receiver_mode.clone(),
             span,
         };
         let hir = HirFunc {
@@ -338,6 +401,8 @@ impl HirLowerer<'_> {
             is_raw,
             visibility,
             profiles,
+            owner_type,
+            receiver_mode,
             body,
             span,
         };
@@ -439,6 +504,18 @@ impl HirLowerer<'_> {
                     .map(|token| self.interner.intern(token.text()))
                     .unwrap_or_else(|| self.interner.intern("<missing>")),
             )
+        } else if expression.this_expr().is_some() {
+            HirExprKind::This
+        } else if let Some(switch) = expression.switch_expr() {
+            let scrutinee = switch
+                .scrutinee()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            let arms = switch
+                .switch_arms()
+                .map(|arm| self.lower_switch_arm(&arm))
+                .collect::<Vec<_>>();
+            HirExprKind::Switch { scrutinee, arms }
         } else if let Some(binary) = expression.binary_expr() {
             let left = binary
                 .left()
@@ -454,11 +531,6 @@ impl HirLowerer<'_> {
                 rhs: right,
             }
         } else if let Some(call) = expression.call_expr() {
-            let callee = call
-                .callee()
-                .and_then(|callee| callee.ident_ref())
-                .and_then(|identifier| identifier.ident())
-                .map(|token| self.interner.intern(token.text()));
             let args = call
                 .arg_list()
                 .map(|list| {
@@ -467,9 +539,30 @@ impl HirLowerer<'_> {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            match callee {
-                Some(callee) => HirExprKind::Call { callee, args },
-                None => HirExprKind::Missing,
+            let callee = call.callee();
+            let simple = callee
+                .as_ref()
+                .and_then(|callee| callee.ident_ref())
+                .and_then(|identifier| identifier.ident())
+                .map(|token| self.interner.intern(token.text()));
+            if let Some(callee) = simple {
+                HirExprKind::Call { callee, args }
+            } else if let Some(field) = callee.as_ref().and_then(|callee| callee.field_expr()) {
+                let receiver = field
+                    .base()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span));
+                let method = field
+                    .name()
+                    .map(|token| self.interner.intern(token.text()))
+                    .unwrap_or_else(|| self.interner.intern("<missing>"));
+                HirExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                }
+            } else {
+                HirExprKind::Missing
             }
         } else if let Some(struct_lit) = expression.struct_lit_expr() {
             let type_name = struct_lit
@@ -649,6 +742,75 @@ impl HirLowerer<'_> {
             then_block,
             else_branch,
         }
+    }
+
+    fn lower_switch_arm(&mut self, arm: &ast::SwitchArm) -> HirSwitchArm {
+        let span = span_of(arm.syntax());
+        let pattern = arm
+            .pattern()
+            .map(|pattern| self.lower_switch_pattern(&pattern))
+            .unwrap_or(HirSwitchPattern::Wildcard);
+        let body = arm
+            .syntax()
+            .children()
+            .filter_map(ast::Expr::cast)
+            .last()
+            .map(|expression| self.lower_expr(&expression))
+            .unwrap_or_else(|| self.lower_missing(span));
+        HirSwitchArm {
+            pattern,
+            body,
+            span,
+        }
+    }
+
+    fn lower_switch_pattern(&mut self, pattern: &ast::SwitchPattern) -> HirSwitchPattern {
+        if let Some(variant) = pattern.dot_variant()
+            && let Some(name) = variant.name()
+        {
+            return HirSwitchPattern::DotVariant(self.interner.intern(name.text()));
+        }
+        if let Some(qual) = pattern.qual_ident() {
+            let text = qual.syntax().text().to_string();
+            let parts = text
+                .split('.')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>();
+            return match parts.as_slice() {
+                ["_"] => HirSwitchPattern::Wildcard,
+                [name] => HirSwitchPattern::DotVariant(self.interner.intern(name)),
+                [enum_name, variant] => HirSwitchPattern::EnumVariant {
+                    enum_name: self.interner.intern(enum_name),
+                    variant: self.interner.intern(variant),
+                },
+                _ => HirSwitchPattern::Wildcard,
+            };
+        }
+        if let Some(literal) = pattern.literal() {
+            if literal.true_().is_some() {
+                return HirSwitchPattern::BoolLit(true);
+            }
+            if literal.false_().is_some() {
+                return HirSwitchPattern::BoolLit(false);
+            }
+            if let Some(token) = literal.int_number() {
+                return HirSwitchPattern::IntLit(parse_int(token.text()).unwrap_or(0));
+            }
+        }
+        if let Some(prefix) = pattern.prefix_expr()
+            && let Some(literal) = prefix.operand().and_then(|operand| operand.literal())
+            && let Some(token) = literal.int_number()
+        {
+            let magnitude = parse_int(token.text()).unwrap_or(0);
+            let signed = if prefix.op().map(|token| token.kind()) == Some(SyntaxKind::Minus) {
+                -magnitude
+            } else {
+                magnitude
+            };
+            return HirSwitchPattern::IntLit(signed);
+        }
+        HirSwitchPattern::Wildcard
     }
 
     fn lower_literal(&mut self, literal: &ast::Literal, span: TextSpan) -> HirExprKind {

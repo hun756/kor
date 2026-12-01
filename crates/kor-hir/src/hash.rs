@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use kor_base::{ContentHash, Interner, SymId};
 
 use crate::item::{
-    EnumDeclSummary, ExportFuncSummary, FuncSigItem, ImportItemSummary, ProfileSet,
+    EnumDeclSummary, ExportFuncSummary, FuncSigItem, ImportItemSummary, ProfileSet, ReceiverMode,
     TypeDeclSummary, TypeRefSummary,
 };
 
@@ -118,6 +118,9 @@ fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Intern
             type_summary_text(&field.ty)
         );
     }
+    for method in &item.methods {
+        write_func_sig(output, method, interner);
+    }
     let _ = writeln!(output, " }}");
 }
 
@@ -156,7 +159,7 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
     }
     let _ = writeln!(
         output,
-        ") -> {} raw={} profiles={:x} effects={} - {}",
+        ") -> {} raw={} profiles={:x} recv={} effects={} - {}",
         function
             .ret_ty
             .as_ref()
@@ -164,9 +167,28 @@ fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Intern
             .unwrap_or_else(|| "void".into()),
         function.is_raw,
         function.profiles.0,
+        receiver_text(&function.receiver_mode, interner),
         sym_set_text(interner, &function.effects.allowed),
         sym_set_text(interner, &function.effects.forbidden)
     );
+}
+
+fn receiver_text(mode: &Option<ReceiverMode>, interner: &Interner) -> String {
+    match mode {
+        None => "free".into(),
+        Some(ReceiverMode::Static) => "static".into(),
+        Some(ReceiverMode::In) => "in".into(),
+        Some(ReceiverMode::Inout) => "inout".into(),
+        Some(ReceiverMode::InoutFields(fields)) => {
+            let mut names = fields
+                .iter()
+                .map(|field| interner.resolve(*field, str::to_string))
+                .collect::<Vec<_>>();
+            names.sort();
+            format!("inout({})", names.join(","))
+        }
+        Some(ReceiverMode::Move) => "move".into(),
+    }
 }
 
 fn type_summary_text(ty: &TypeRefSummary) -> String {
