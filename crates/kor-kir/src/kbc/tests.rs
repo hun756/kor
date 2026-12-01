@@ -129,3 +129,81 @@ fn kbc_rejects_bad_magic() {
         Err(KbcError::MalformedHeader(_))
     ));
 }
+
+#[test]
+fn kbc_round_trips_option_and_checked_arithmetic() {
+    use crate::ir::KirOp;
+    use crate::text::emit_text;
+    use crate::types::KirType;
+
+    let mut builder = KirBuilder::new("option");
+    let i32_ty = builder.ty_i32();
+    let option_ty = builder.ty(KirType::Option(i32_ty));
+    let bool_ty = builder.ty_bool();
+    let region = builder.begin_region(vec![]).unwrap();
+    let value = builder
+        .emit_op(
+            KirOp::ConstInt {
+                ty: i32_ty,
+                value: 42,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    let none = builder
+        .emit_op(KirOp::OptionNone { opt_ty: option_ty }, vec![option_ty])
+        .unwrap()[0];
+    let some = builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: value,
+                opt_ty: option_ty,
+            },
+            vec![option_ty],
+        )
+        .unwrap()[0];
+    let _ = none;
+    let is_some = builder
+        .emit_op(KirOp::OptionIsSome(some), vec![bool_ty])
+        .unwrap()[0];
+    let inner = builder
+        .emit_op(KirOp::OptionUnwrap(some), vec![i32_ty])
+        .unwrap()[0];
+    let add = builder
+        .emit_op(KirOp::AddChecked(value, value), vec![option_ty])
+        .unwrap()[0];
+    let sub = builder
+        .emit_op(KirOp::SubChecked(value, value), vec![option_ty])
+        .unwrap()[0];
+    let mul = builder
+        .emit_op(KirOp::MulChecked(value, value), vec![option_ty])
+        .unwrap()[0];
+    let div = builder
+        .emit_op(KirOp::DivChecked(value, value), vec![option_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(region, vec![is_some, inner, add, sub, mul, div])
+        .unwrap();
+    let sig = builder.ty_fn_sig(
+        vec![],
+        vec![bool_ty, i32_ty, option_ty, option_ty, option_ty, option_ty],
+    );
+    let lambda = builder.begin_lambda("opt", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let omega = builder.finish();
+
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert_eq!(decoded.omega.nodes.len(), omega.nodes.len());
+    assert!(
+        decoded
+            .omega
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty, KirType::Option(_)))
+    );
+    let text = emit_text(&decoded.omega);
+    assert_eq!(text, emit_text(&omega));
+    assert!(text.contains("option.some"));
+    assert!(text.contains("div.checked"));
+}

@@ -74,6 +74,63 @@ fn rejects_mismatched_operand_types_with_k0110() {
     );
 }
 
+fn pointer_call_module(pass_mutable: bool) -> Omega {
+    let mut builder = KirBuilder::new("ptr-ro");
+    let i32_ty = builder.ty_i32();
+    let mutable_ptr = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let read_only_ptr = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+    let callee_ptr = if pass_mutable {
+        read_only_ptr
+    } else {
+        mutable_ptr
+    };
+    let callee_param = builder.alloc_value(callee_ptr);
+    let callee_region = builder.begin_region(vec![callee_param]).unwrap();
+    builder.finish_region(callee_region, vec![]).unwrap();
+    let callee_sig = builder.ty_fn_sig(vec![callee_ptr], vec![]);
+    let callee = builder.begin_lambda("ro", callee_sig, CallingConv::Kor);
+    let callee_id = builder.finish_lambda(callee, callee_region);
+
+    let pointer_ty = if pass_mutable {
+        mutable_ptr
+    } else {
+        read_only_ptr
+    };
+    let argument = builder.alloc_value(pointer_ty);
+    let region = builder.begin_region(vec![argument]).unwrap();
+    builder
+        .emit_call(callee_id, vec![argument], vec![])
+        .unwrap();
+    builder.finish_region(region, vec![]).unwrap();
+    let sig = builder.ty_fn_sig(vec![pointer_ty], vec![]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_mutable_to_read_only_pointer_coercion() {
+    let omega = pointer_call_module(true);
+    assert!(verify_module(&omega, u64::MAX).is_ok());
+}
+
+#[test]
+fn rejects_read_only_to_mutable_pointer_coercion() {
+    let omega = pointer_call_module(false);
+    let errors = verify_module(&omega, u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+    );
+}
+
 #[test]
 fn rejects_linear_leak_with_k0120() {
     let mut builder = KirBuilder::new("leak");
