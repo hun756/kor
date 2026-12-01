@@ -118,6 +118,10 @@ enum LoweredVal {
         is_some: Value,
         val: Value,
     },
+    Slice {
+        ptr: Value,
+        len: Value,
+    },
     Result {
         is_ok: Value,
         ok_val: Option<Value>,
@@ -278,6 +282,9 @@ impl FunctionLowerer<'_, '_, '_> {
             )),
             LoweredVal::Option { .. } => Err(CodegenError::UnsupportedOp(
                 "option value used as a scalar operand".into(),
+            )),
+            LoweredVal::Slice { .. } => Err(CodegenError::UnsupportedOp(
+                "slice value used as a scalar operand".into(),
             )),
         }
     }

@@ -34,6 +34,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 })?;
                 Ok(vec![types::I8, inner_ty])
             }
+            Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
     }
@@ -70,6 +71,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 }
                 Ok(vec![types::I64])
             }
+            Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
     }
@@ -119,6 +121,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 })?;
                 Ok(vec![self.pack_option_tag(is_some, val, inner_ty)])
             }
+            LoweredVal::Slice { ptr, len } => Ok(vec![ptr, len]),
             other => Ok(self.flatten(other)),
         }
     }
@@ -222,6 +225,17 @@ impl FunctionLowerer<'_, '_, '_> {
                 let (is_some, val) = self.unpack_option_tag(components[0], inner_ty);
                 Ok(LoweredVal::Option { is_some, val })
             }
+            Some(KirType::Slice { .. }) => {
+                if components.len() != 2 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "slice ABI component arity mismatch".into(),
+                    ));
+                }
+                Ok(LoweredVal::Slice {
+                    ptr: components[0],
+                    len: components[1],
+                })
+            }
             _ => self.lowered_from_components(value, components),
         }
     }
@@ -288,6 +302,17 @@ impl FunctionLowerer<'_, '_, '_> {
                     val: components[1],
                 })
             }
+            Some(KirType::Slice { .. }) => {
+                if components.len() != 2 {
+                    return Err(CodegenError::UnsupportedOp(
+                        "slice component arity mismatch".into(),
+                    ));
+                }
+                Ok(LoweredVal::Slice {
+                    ptr: components[0],
+                    len: components[1],
+                })
+            }
             _ => match components {
                 [] => Ok(LoweredVal::Void),
                 [value] => Ok(LoweredVal::Scalar(*value)),
@@ -303,6 +328,7 @@ impl FunctionLowerer<'_, '_, '_> {
             LoweredVal::Scalar(value) => vec![value],
             LoweredVal::Void => Vec::new(),
             LoweredVal::Option { is_some, val } => vec![is_some, val],
+            LoweredVal::Slice { ptr, len } => vec![ptr, len],
             LoweredVal::Result {
                 is_ok,
                 ok_val,

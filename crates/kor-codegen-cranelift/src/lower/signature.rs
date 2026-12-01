@@ -48,6 +48,10 @@ fn push_signature_types(
             let _ = inner;
             out.push(AbiParam::new(types::I64));
         }
+        Some(KirType::Slice { .. }) => {
+            out.push(AbiParam::new(pointer_type));
+            out.push(AbiParam::new(pointer_type));
+        }
         _ => {
             if let Some(clif) = clif_type(omega, ty, pointer_type)? {
                 out.push(AbiParam::new(clif));
@@ -79,6 +83,12 @@ pub(super) fn clif_type(
         KirType::Linear(inner) => clif_type(omega, *inner, pointer_type),
         KirType::Struct { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate values must be accessed through FieldPtr".into(),
+        )),
+        KirType::Array { .. } => Err(CodegenError::UnsupportedOp(
+            "array values must be accessed through ElemPtr".into(),
+        )),
+        KirType::Slice { .. } => Err(CodegenError::UnsupportedOp(
+            "slice values are expanded into pointer and length components".into(),
         )),
         KirType::Option(_) => Err(CodegenError::UnsupportedOp(
             "option values are expanded into flag and payload components".into(),

@@ -141,6 +141,57 @@ impl FunctionLowerer<'_, '_, '_> {
                     )),
                 }
             }
+            KirOp::ElemPtr {
+                base_ptr,
+                index,
+                elem_stride,
+            } => {
+                let _ = self.single_result(results)?;
+                let base = self.eval_operand(*base_ptr)?;
+                let index = self.eval_operand(*index)?;
+                let offset = self.builder.ins().imul_imm(index, i64::from(*elem_stride));
+                let ptr = self.builder.ins().iadd(base, offset);
+                Ok(single_scalar(ptr))
+            }
+            KirOp::BoundsCheck { index, len } => {
+                let index = self.eval_operand(*index)?;
+                let len = self.eval_operand(*len)?;
+                let out_of_bounds =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+                self.builder
+                    .ins()
+                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                Ok(NodeOutcome {
+                    values: vec![LoweredVal::Void; results.len()],
+                    terminated: false,
+                })
+            }
+            KirOp::SliceMake { ptr, len, .. } => {
+                let _ = self.single_result(results)?;
+                let ptr = self.eval_operand(*ptr)?;
+                let len = self.eval_operand(*len)?;
+                Ok(single_lowered(LoweredVal::Slice { ptr, len }))
+            }
+            KirOp::SlicePtr(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Slice { ptr, .. } => Ok(single_scalar(ptr)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "SlicePtr operand is not a slice".into(),
+                    )),
+                }
+            }
+            KirOp::SliceLen(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Slice { len, .. } => Ok(single_scalar(len)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "SliceLen operand is not a slice".into(),
+                    )),
+                }
+            }
             KirOp::Trap { code } => {
                 let trap_code = u8::try_from(*code)
                     .ok()

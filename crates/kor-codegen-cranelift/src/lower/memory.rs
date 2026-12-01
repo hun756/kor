@@ -16,6 +16,15 @@ impl FunctionLowerer<'_, '_, '_> {
         let _ = self.single_result(results)?;
         let (size, align) = match self.omega.types.get(elem_ty) {
             Some(KirType::Struct { size, align, .. }) => (*size, *align),
+            Some(KirType::Array {
+                len, stride, align, ..
+            }) => {
+                let size = u32::try_from(*len)
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(*stride)
+                    .max(1);
+                (size, *align)
+            }
             _ => {
                 let elem = self.clif_type_id(elem_ty)?.ok_or_else(|| {
                     CodegenError::UnsupportedOp("StackSlot element is not a runtime type".into())
