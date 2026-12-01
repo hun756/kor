@@ -15,6 +15,7 @@ pub(super) fn reserve_plans(
     typed: &TypedModule,
     interner: &Interner,
     state_ty: KirTypeId,
+    prefix: &str,
 ) -> BTreeMap<PlanKey, FuncPlan> {
     let mut plans = BTreeMap::new();
     for function in &typed.functions {
@@ -27,7 +28,7 @@ pub(super) fn reserve_plans(
             function.owner_type,
             function.receiver_mode.clone(),
         );
-        let name = lambda_name(interner, function.owner_type, function.name);
+        let name = lambda_name(interner, prefix, function.owner_type, function.name);
         let lambda = builder.reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
         plans.insert(
             (function.owner_type, function.name),
@@ -35,6 +36,30 @@ pub(super) fn reserve_plans(
         );
     }
     plans
+}
+
+/// Reuses a lambda reserved by another module with this module's type arena.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_for_import(
+    builder: &mut KirBuilder,
+    typed: &TypedModule,
+    interner: &Interner,
+    state_ty: KirTypeId,
+    signature: &FunctionSignature,
+    owner: Option<SymId>,
+    receiver_mode: Option<ReceiverMode>,
+    lambda: KirLambdaId,
+) -> FuncPlan {
+    let shape = plan_shape(
+        builder,
+        typed,
+        interner,
+        state_ty,
+        signature,
+        owner,
+        receiver_mode,
+    );
+    shape.into_plan(signature, lambda)
 }
 
 struct PlanShape {
@@ -62,14 +87,14 @@ impl PlanShape {
     }
 }
 
-fn lambda_name(interner: &Interner, owner: Option<SymId>, name: SymId) -> String {
+fn lambda_name(interner: &Interner, prefix: &str, owner: Option<SymId>, name: SymId) -> String {
     match owner {
         Some(owner) => format!(
-            "{}__{}",
+            "{prefix}{}__{}",
             interner.resolve(owner, str::to_string),
             interner.resolve(name, str::to_string)
         ),
-        None => interner.resolve(name, str::to_string).to_string(),
+        None => format!("{prefix}{}", interner.resolve(name, str::to_string)),
     }
 }
 

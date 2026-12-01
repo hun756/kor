@@ -5,4 +5,4 @@
 pub mod lower;
 pub mod workspace;
 
-pub use lower::{LowerError, lower_to_kir};
+pub use lower::{LowerError, WorkspaceModule, lower_to_kir, lower_workspace_to_kir};
