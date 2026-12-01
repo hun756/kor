@@ -67,6 +67,29 @@ pub struct EffectRowSummary {
     pub forbidden: BTreeSet<SymId>,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    Struct,
+    Class,
+    LinearClass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDeclSummary {
+    pub visibility: Visibility,
+    pub name: SymId,
+    pub ty: TypeRefSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDeclSummary {
+    pub name: SymId,
+    pub kind: TypeDeclKind,
+    pub visibility: Visibility,
+    pub fields: Vec<FieldDeclSummary>,
+    pub span: TextSpan,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportItemSummary {
     pub path: String,
@@ -90,6 +113,7 @@ pub struct ItemTree {
     pub module_path: Option<Vec<SymId>>,
     pub profiles: ProfileSet,
     pub imports: Vec<ImportItemSummary>,
+    pub types: Vec<TypeDeclSummary>,
     pub functions: Vec<FuncSigItem>,
     pub hash: ContentHash,
 }
@@ -108,6 +132,7 @@ pub struct KriInterface {
     pub module_path: Option<Vec<SymId>>,
     pub profiles: ProfileSet,
     pub exported_functions: Vec<ExportFuncSummary>,
+    pub exported_types: Vec<TypeDeclSummary>,
     pub kri_hash: ContentHash,
 }
 
@@ -143,6 +168,16 @@ pub enum HirExprKind {
         args: Vec<HirExprId>,
     },
     Deref(HirExprId),
+    Move(HirExprId),
+    Inout(HirExprId),
+    StructLit {
+        type_name: SymId,
+        fields: Vec<(SymId, HirExprId)>,
+    },
+    FieldAccess {
+        base: HirExprId,
+        field: SymId,
+    },
     If {
         cond: HirExprId,
         then_block: HirBlock,
@@ -238,11 +273,28 @@ pub struct HirFunc {
     pub span: TextSpan,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirTypeDecl {
+    pub name: SymId,
+    pub kind: TypeDeclKind,
+    pub visibility: Visibility,
+    pub fields: Vec<HirFieldDecl>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirFieldDecl {
+    pub name: SymId,
+    pub ty: TypeRefSummary,
+    pub visibility: Visibility,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirModule {
     pub exprs: Arena<HirExpr>,
     pub stmts: Arena<HirStmt>,
     pub functions: Arena<HirFunc>,
+    pub types: Arena<HirTypeDecl>,
 }
 
 impl Default for HirModule {
@@ -251,6 +303,7 @@ impl Default for HirModule {
             exprs: Arena::new(),
             stmts: Arena::new(),
             functions: Arena::new(),
+            types: Arena::new(),
         }
     }
 }
@@ -294,14 +347,25 @@ pub fn lower_cst_to_hir(
         })
         .collect::<Vec<_>>();
 
+    let mut types = Vec::new();
     let mut functions = Vec::new();
     for item in root.items() {
-        let Some(func) = item.func_decl() else {
-            continue;
-        };
-        let (summary, hir_func) = lowerer.lower_func(&func, module_profiles);
-        functions.push(summary);
-        lowerer.module.functions.alloc(hir_func);
+        if let Some(struct_decl) = item.struct_decl() {
+            let summary = lowerer.lower_struct_decl(&struct_decl);
+            types.push(summary);
+        } else if let Some(class_decl) = item.class_decl() {
+            let kind = if class_decl.linears().next().is_some() {
+                TypeDeclKind::LinearClass
+            } else {
+                TypeDeclKind::Class
+            };
+            let summary = lowerer.lower_class_decl(kind, &class_decl);
+            types.push(summary);
+        } else if let Some(func) = item.func_decl() {
+            let (summary, hir_func) = lowerer.lower_func(&func, module_profiles);
+            functions.push(summary);
+            lowerer.module.functions.alloc(hir_func);
+        }
     }
 
     let item_hash = item_tree_hash(
@@ -309,12 +373,14 @@ pub fn lower_cst_to_hir(
         module_path.as_deref(),
         module_profiles,
         &imports,
+        &types,
         &functions,
     );
     let item_tree = ItemTree {
         module_path,
         profiles: module_profiles,
         imports,
+        types,
         functions,
         hash: item_hash,
     };
@@ -340,16 +406,25 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         })
         .collect::<Vec<_>>();
     exported.sort_by_key(|function| interner.resolve(function.name, str::to_string));
+    let mut exported_types = item_tree
+        .types
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_types.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let kri_hash = interface_hash(
         interner,
         item_tree.module_path.as_deref(),
         item_tree.profiles,
         &exported,
+        &exported_types,
     );
     KriInterface {
         module_path: item_tree.module_path.clone(),
         profiles: item_tree.profiles,
         exported_functions: exported,
+        exported_types,
         kri_hash,
     }
 }
@@ -360,6 +435,83 @@ struct HirLowerer<'a> {
 }
 
 impl HirLowerer<'_> {
+    fn lower_struct_decl(&mut self, decl: &ast::StructDecl) -> TypeDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let fields = decl
+            .field_decls()
+            .map(|field| self.lower_field_decl(&field))
+            .collect::<Vec<_>>();
+        let summary = TypeDeclSummary {
+            name,
+            kind: TypeDeclKind::Struct,
+            visibility,
+            fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            span,
+        };
+        self.module.types.alloc(HirTypeDecl {
+            name,
+            kind: TypeDeclKind::Struct,
+            visibility,
+            fields: fields.into_iter().map(|(_, field)| field).collect(),
+            span,
+        });
+        summary
+    }
+
+    fn lower_class_decl(&mut self, kind: TypeDeclKind, decl: &ast::ClassDecl) -> TypeDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let fields = decl
+            .field_decls()
+            .map(|field| self.lower_field_decl(&field))
+            .collect::<Vec<_>>();
+        let summary = TypeDeclSummary {
+            name,
+            kind,
+            visibility,
+            fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            span,
+        };
+        self.module.types.alloc(HirTypeDecl {
+            name,
+            kind,
+            visibility,
+            fields: fields.into_iter().map(|(_, field)| field).collect(),
+            span,
+        });
+        summary
+    }
+
+    fn lower_field_decl(&mut self, field: &ast::FieldDecl) -> (FieldDeclSummary, HirFieldDecl) {
+        let visibility = visibility_of(field.visibility());
+        let name = field
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let ty = type_ref_summary(field.ty().as_ref());
+        (
+            FieldDeclSummary {
+                visibility,
+                name,
+                ty: ty.clone(),
+            },
+            HirFieldDecl {
+                name,
+                ty,
+                visibility,
+            },
+        )
+    }
+
     fn lower_func(
         &mut self,
         func: &ast::FuncDecl,
@@ -540,25 +692,60 @@ impl HirLowerer<'_> {
                 Some(callee) => HirExprKind::Call { callee, args },
                 None => HirExprKind::Missing,
             }
+        } else if let Some(struct_lit) = expression.struct_lit_expr() {
+            let type_name = struct_lit
+                .path()
+                .map(|path| {
+                    self.interner
+                        .intern(path.syntax().text().to_string().trim())
+                })
+                .unwrap_or_else(|| self.interner.intern("<missing>"));
+            let fields = struct_lit
+                .field_inits()
+                .filter_map(|field| {
+                    let name = self.interner.intern(field.name()?.text());
+                    let value = field
+                        .value()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span));
+                    Some((name, value))
+                })
+                .collect();
+            HirExprKind::StructLit { type_name, fields }
         } else if let Some(paren) = expression.paren_expr() {
             return paren
                 .expr()
                 .map(|expression| self.lower_expr(&expression))
                 .unwrap_or_else(|| self.lower_missing(span));
         } else if let Some(prefix) = expression.prefix_expr() {
-            let op = match prefix.op().map(|token| token.kind()) {
-                Some(SyntaxKind::Minus) => Some(UnaryOp::Neg),
-                Some(SyntaxKind::Bang) => Some(UnaryOp::Not),
-                _ => None,
-            };
+            let op = prefix.op().map(|token| token.kind());
             let operand = prefix
                 .operand()
                 .map(|expression| self.lower_expr(&expression))
                 .unwrap_or_else(|| self.lower_missing(span));
             match op {
-                Some(op) => HirExprKind::Unary { op, operand },
-                None => HirExprKind::Missing,
+                Some(SyntaxKind::Minus) => HirExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand,
+                },
+                Some(SyntaxKind::Bang) => HirExprKind::Unary {
+                    op: UnaryOp::Not,
+                    operand,
+                },
+                Some(SyntaxKind::Move) => HirExprKind::Move(operand),
+                Some(SyntaxKind::Inout) => HirExprKind::Inout(operand),
+                _ => HirExprKind::Missing,
             }
+        } else if let Some(field) = expression.field_expr() {
+            let base = field
+                .base()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            let name = field
+                .name()
+                .map(|token| self.interner.intern(token.text()))
+                .unwrap_or_else(|| self.interner.intern("<missing>"));
+            HirExprKind::FieldAccess { base, field: name }
         } else if let Some(if_expr) = expression.if_expr() {
             let cond = if_expr
                 .cond()
@@ -864,6 +1051,7 @@ fn item_tree_hash(
     module_path: Option<&[SymId]>,
     profiles: ProfileSet,
     imports: &[ImportItemSummary],
+    types: &[TypeDeclSummary],
     functions: &[FuncSigItem],
 ) -> ContentHash {
     let mut canonical = String::new();
@@ -871,6 +1059,9 @@ fn item_tree_hash(
     let _ = writeln!(canonical, "profiles={:x}", profiles.0);
     for import in imports {
         let _ = writeln!(canonical, "import={} as {:?}", import.path, import.alias);
+    }
+    for item in types {
+        write_type_sig(&mut canonical, item, interner);
     }
     for function in functions {
         write_func_sig(&mut canonical, function, interner);
@@ -883,6 +1074,7 @@ fn interface_hash(
     module_path: Option<&[SymId]>,
     profiles: ProfileSet,
     functions: &[ExportFuncSummary],
+    types: &[TypeDeclSummary],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -908,6 +1100,14 @@ fn interface_hash(
             sym_set_text(interner, &function.effects.forbidden)
         );
     }
+    let mut sorted_types = BTreeMap::new();
+    for item in types {
+        sorted_types.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_types {
+        write_type_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-type {name}");
+    }
     ContentHash::of_bytes(canonical.as_bytes())
 }
 
@@ -922,6 +1122,26 @@ fn write_path(output: &mut String, path: Option<&[SymId]>, interner: &Interner) 
         }
         output.push('\n');
     }
+}
+
+fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Interner) {
+    let _ = write!(
+        output,
+        "type {:?} {:?} {} {{",
+        item.kind,
+        item.visibility,
+        interner.resolve(item.name, str::to_string)
+    );
+    for field in &item.fields {
+        let _ = write!(
+            output,
+            " {:?} {}:{},",
+            field.visibility,
+            interner.resolve(field.name, str::to_string),
+            type_summary_text(&field.ty)
+        );
+    }
+    let _ = writeln!(output, " }}");
 }
 
 fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Interner) {

@@ -286,6 +286,7 @@ fn empty_item_tree() -> ItemTree {
         module_path: None,
         profiles: kor_hir::ProfileSet::default(),
         imports: Vec::new(),
+        types: Vec::new(),
         functions: Vec::new(),
         hash: ContentHash::of_bytes(b""),
     }
