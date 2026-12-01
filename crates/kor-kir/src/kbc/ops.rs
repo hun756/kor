@@ -58,6 +58,18 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::SliceMake { .. } => 45,
         KirOp::SlicePtr(_) => 46,
         KirOp::SliceLen(_) => 47,
+        KirOp::FAdd(..) => 48,
+        KirOp::FSub(..) => 49,
+        KirOp::FMul(..) => 50,
+        KirOp::FDiv(..) => 51,
+        KirOp::FNeg(_) => 52,
+        KirOp::FCmpEq(..) => 53,
+        KirOp::FCmpNe(..) => 54,
+        KirOp::FCmpLt(..) => 55,
+        KirOp::FCmpLe(..) => 56,
+        KirOp::FCmpGt(..) => 57,
+        KirOp::FCmpGe(..) => 58,
+        KirOp::FloatToI32Sat(_) => 59,
     };
     write_u8(output, tag);
     match op {
@@ -184,6 +196,22 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::SlicePtr(value) | KirOp::SliceLen(value) => {
             write_u32(output, value.raw_u32());
         }
+        KirOp::FAdd(a, b)
+        | KirOp::FSub(a, b)
+        | KirOp::FMul(a, b)
+        | KirOp::FDiv(a, b)
+        | KirOp::FCmpEq(a, b)
+        | KirOp::FCmpNe(a, b)
+        | KirOp::FCmpLt(a, b)
+        | KirOp::FCmpLe(a, b)
+        | KirOp::FCmpGt(a, b)
+        | KirOp::FCmpGe(a, b) => {
+            write_u32(output, a.raw_u32());
+            write_u32(output, b.raw_u32());
+        }
+        KirOp::FNeg(value) | KirOp::FloatToI32Sat(value) => {
+            write_u32(output, value.raw_u32());
+        }
         KirOp::Trap { code } => write_u16(output, *code),
     }
 }
@@ -301,6 +329,18 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         },
         46 => KirOp::SlicePtr(read_idx(reader)?),
         47 => KirOp::SliceLen(read_idx(reader)?),
+        48 => KirOp::FAdd(read_idx(reader)?, read_idx(reader)?),
+        49 => KirOp::FSub(read_idx(reader)?, read_idx(reader)?),
+        50 => KirOp::FMul(read_idx(reader)?, read_idx(reader)?),
+        51 => KirOp::FDiv(read_idx(reader)?, read_idx(reader)?),
+        52 => KirOp::FNeg(read_idx(reader)?),
+        53 => KirOp::FCmpEq(read_idx(reader)?, read_idx(reader)?),
+        54 => KirOp::FCmpNe(read_idx(reader)?, read_idx(reader)?),
+        55 => KirOp::FCmpLt(read_idx(reader)?, read_idx(reader)?),
+        56 => KirOp::FCmpLe(read_idx(reader)?, read_idx(reader)?),
+        57 => KirOp::FCmpGt(read_idx(reader)?, read_idx(reader)?),
+        58 => KirOp::FCmpGe(read_idx(reader)?, read_idx(reader)?),
+        59 => KirOp::FloatToI32Sat(read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }
