@@ -15,6 +15,7 @@ mod call;
 mod expr;
 mod ownership;
 mod stmt;
+mod switch;
 mod table;
 mod ty;
 

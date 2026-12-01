@@ -91,6 +91,9 @@ impl Checker<'_> {
                     }
                 }
             }
+            HirExprKind::Switch { scrutinee, arms } => {
+                self.check_switch(*scrutinee, arms, expr.span, locals)
+            }
             HirExprKind::Move(inner) => {
                 let ty = self.check_expr(*inner, None, locals);
                 self.move_root(*inner, expr.span, locals);
