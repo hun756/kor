@@ -151,6 +151,64 @@ fn rejects_linear_leak_with_k0120() {
 }
 
 #[test]
+fn rejects_variant_field_offset_mismatch_with_k0110() {
+    use crate::types::KirUnionVariant;
+
+    let mut builder = KirBuilder::new("union-offset");
+    let u8_ty = builder.ty(crate::types::KirType::U8);
+    let i32_ty = builder.ty_i32();
+    let union_ty = builder.ty(crate::types::KirType::TaggedUnion {
+        name: "Shape".into(),
+        tag_ty: u8_ty,
+        variants: vec![
+            KirUnionVariant {
+                fields: Vec::new(),
+                field_offsets: Vec::new(),
+            },
+            KirUnionVariant {
+                fields: vec![i32_ty],
+                field_offsets: vec![4],
+            },
+        ],
+        size: 8,
+        align: 4,
+    });
+    let union_ptr_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: union_ty,
+        mutable: true,
+    });
+    let field_ptr_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![union_ptr_ty])
+        .unwrap()[0];
+    builder
+        .emit_op(
+            KirOp::VariantFieldPtr {
+                base_ptr: slot,
+                variant_index: 1,
+                field_index: 0,
+                byte_offset: 9,
+            },
+            vec![field_ptr_ty],
+        )
+        .unwrap();
+    builder.finish_region(region, Vec::new()).unwrap();
+    let sig = builder.ty_fn_sig(Vec::new(), Vec::new());
+    let lambda = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let errors = verify_module(&builder.finish(), u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+    );
+}
+
+#[test]
 fn accepts_consumed_linear_value() {
     let mut builder = KirBuilder::new("consume");
     let i32_ty = builder.ty_i32();
