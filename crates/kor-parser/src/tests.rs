@@ -792,3 +792,77 @@ fn comparison_operators_survive_const_generic_scan() {
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
     assert_eq!(root.to_string(), source);
 }
+
+#[test]
+fn read_only_pointer_and_byte_literals_parse_losslessly() {
+    let source = "func take(p: u8 ro*): u8 {\n    return b'A'\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let param = function.param_list().unwrap().params().next().unwrap();
+    let suffix = param.ty().unwrap().type_suffixs().next().unwrap();
+    let ptr = suffix.ptr_suffix().unwrap();
+    assert_eq!(ptr.ro().unwrap().text(), "ro");
+    assert!(function.body().unwrap().stmts().any(|stmt| {
+        stmt.syntax()
+            .descendants()
+            .filter_map(ast::Literal::cast)
+            .any(|literal| {
+                literal
+                    .byte_lit()
+                    .is_some_and(|token| token.text() == "b'A'")
+            })
+    }));
+}
+
+#[test]
+fn nested_generic_shift_close_parses_losslessly() {
+    let source = "func f(x: Pair<List<i32>>): i32 {\n    return x << 2\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let param_ty = function
+        .param_list()
+        .unwrap()
+        .params()
+        .next()
+        .unwrap()
+        .ty()
+        .unwrap();
+    let outer = param_ty.type_arg_list().unwrap();
+    assert_eq!(outer.generic_args().count(), 1);
+    let inner = outer.generic_args().next().unwrap().type_ref().unwrap();
+    assert_eq!(inner.type_arg_list().unwrap().generic_args().count(), 1);
+    let body = function.body().unwrap();
+    assert!(body.stmts().any(|stmt| {
+        stmt.syntax()
+            .descendants()
+            .filter_map(ast::BinaryExpr::cast)
+            .any(|binary| {
+                binary
+                    .op()
+                    .is_some_and(|token| token.kind() == SyntaxKind::Shl)
+            })
+    }));
+}
+
+#[test]
+fn bitwise_precedence_binds_tighter_than_comparison() {
+    let source = "let x = a & 0xFF == 0;";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let statement = source_file.items().next().unwrap().let_stmt().unwrap();
+    let comparison = statement.value().unwrap().binary_expr().unwrap();
+    assert_eq!(comparison.op().unwrap().kind(), SyntaxKind::EqEq);
+    let bitwise = comparison.left().unwrap().binary_expr().unwrap();
+    assert_eq!(bitwise.op().unwrap().kind(), SyntaxKind::Amp);
+}

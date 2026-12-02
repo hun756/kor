@@ -500,6 +500,7 @@ impl Parser<'_> {
                 }
             }
         }
+        self.split_shift_close();
         self.expect(SyntaxKind::Gt);
         self.builder.finish_node();
     }
@@ -914,6 +915,15 @@ impl Parser<'_> {
                     self.bump();
                     self.expect(SyntaxKind::LBracket);
                     self.expect(SyntaxKind::RBracket);
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::Star) =>
+                {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.expect(SyntaxKind::Star);
                     self.builder.finish_node();
                 }
                 SyntaxKind::LBracket => {

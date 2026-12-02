@@ -15,7 +15,7 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use kor_base::FileId;
+use kor_base::{FileId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_lexer::{Token, lex};
 use kor_syntax::{GreenNodeBuilder, KorNode, SyntaxKind};
@@ -98,6 +98,30 @@ impl Parser<'_> {
             self.error_here(DiagCode::UnexpectedToken, format!("expected `{kind:?}`"));
             self.builder.token(SyntaxKind::Missing.into(), "");
         }
+    }
+
+    fn split_shift_close(&mut self) {
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::Shr {
+            return;
+        }
+        let token = self.tokens[self.position];
+        let text = token.text;
+        self.tokens[self.position] = Token {
+            kind: SyntaxKind::Gt,
+            span: TextSpan::new(token.span.start, token.span.start + 1),
+            text: &text[..1],
+            newline_before: token.newline_before,
+        };
+        self.tokens.insert(
+            self.position + 1,
+            Token {
+                kind: SyntaxKind::Gt,
+                span: TextSpan::new(token.span.start + 1, token.span.end),
+                text: &text[1..],
+                newline_before: false,
+            },
+        );
     }
 
     fn parse_comma_separated(&mut self, terminator: SyntaxKind, expressions: bool) {
