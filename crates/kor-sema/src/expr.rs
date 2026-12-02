@@ -392,6 +392,23 @@ impl Checker<'_> {
             } else {
                 ty
             }
+        } else if let Some(expected) = &expected_ctx {
+            if let (
+                Ty::Slice {
+                    elem: actual_elem,
+                    mutable: true,
+                },
+                Ty::Slice {
+                    elem: expected_elem,
+                    mutable: false,
+                },
+            ) = (&ty, expected)
+                && actual_elem == expected_elem
+            {
+                expected.clone()
+            } else {
+                ty
+            }
         } else {
             ty
         };
