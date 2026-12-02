@@ -8,6 +8,8 @@ use kor_hir::{HirExprId, HirFuncId, ParamMode, ProfileSet, ReceiverMode, Visibil
 use crate::layout::{TypeId, TypeInfo};
 
 pub type EnumId = kor_base::Idx<EnumInfo>;
+pub type InterfaceKey = SymId;
+pub type ModulePath = Vec<SymId>;
 
 pub(crate) fn normalize_dims(dims: &mut BTreeMap<String, i8>) {
     dims.retain(|_, exponent| *exponent != 0);
@@ -26,6 +28,54 @@ pub(crate) fn combine_dims(
     result
 }
 
+/// Replaces `TypeParam` occurrences with the supplied concrete arguments.
+pub fn substitute_ty(ty: &Ty, args: &[Ty]) -> Ty {
+    match ty {
+        Ty::TypeParam { index, .. } => args
+            .get(*index as usize)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Ty::GenericApp { base, args: inner } => Ty::GenericApp {
+            base: *base,
+            args: inner.iter().map(|arg| substitute_ty(arg, args)).collect(),
+        },
+        Ty::Ptr { inner, mutable } => Ty::Ptr {
+            inner: Box::new(substitute_ty(inner, args)),
+            mutable: *mutable,
+        },
+        Ty::Option(inner) => Ty::Option(Box::new(substitute_ty(inner, args))),
+        Ty::Array { elem, len } => Ty::Array {
+            elem: Box::new(substitute_ty(elem, args)),
+            len: *len,
+        },
+        Ty::Slice { elem, mutable } => Ty::Slice {
+            elem: Box::new(substitute_ty(elem, args)),
+            mutable: *mutable,
+        },
+        Ty::Unit { backing, dims } => Ty::Unit {
+            backing: Box::new(substitute_ty(backing, args)),
+            dims: dims.clone(),
+        },
+        Ty::AffineUnit {
+            name,
+            delta,
+            backing,
+        } => Ty::AffineUnit {
+            name: name.clone(),
+            delta: delta.clone(),
+            backing: Box::new(substitute_ty(backing, args)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+pub fn substitute_fields(fields: &[(SymId, Ty)], args: &[Ty]) -> Vec<(SymId, Ty)> {
+    fields
+        .iter()
+        .map(|(name, ty)| (*name, substitute_ty(ty, args)))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumInfo {
     pub name: SymId,
@@ -33,6 +83,28 @@ pub struct EnumInfo {
     pub backing: Ty,
     pub variants: Vec<SymId>,
     pub span: TextSpan,
+    /// Defining module for imported enums; `None` for locally declared ones.
+    pub origin_module: Option<ModulePath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceMethodInfo {
+    pub name: SymId,
+    pub receiver_mode: Option<ReceiverMode>,
+    pub signature: FunctionSignature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceInfo {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub methods: Vec<InterfaceMethodInfo>,
+}
+
+impl InterfaceInfo {
+    pub fn method(&self, name: SymId) -> Option<&InterfaceMethodInfo> {
+        self.methods.iter().find(|method| method.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +144,15 @@ pub enum Ty {
         name: String,
         delta: BTreeMap<String, i8>,
         backing: Box<Ty>,
+    },
+    TypeParam {
+        index: u32,
+        name: SymId,
+        bounds: Vec<InterfaceKey>,
+    },
+    GenericApp {
+        base: TypeId,
+        args: Vec<Ty>,
     },
     Aggregate(TypeId),
     Enum(EnumId),
@@ -141,6 +222,8 @@ impl Ty {
             Self::Slice { .. } => "slice",
             Self::Unit { .. } => "unit",
             Self::AffineUnit { .. } => "affine unit",
+            Self::TypeParam { .. } => "type parameter",
+            Self::GenericApp { .. } => "generic type",
             Self::Aggregate(_) => "aggregate",
             Self::Enum(_) => "enum",
             Self::Never => "never",
@@ -174,6 +257,7 @@ pub struct QualifiedSymbol {
 pub struct ImportedFunction {
     pub symbol: QualifiedSymbol,
     pub owner: Option<SymId>,
+    pub generic_params: Vec<SymId>,
     pub signature: FunctionSignature,
     pub receiver_mode: Option<ReceiverMode>,
 }
@@ -184,6 +268,7 @@ pub struct TypedFunction {
     pub name: SymId,
     pub visibility: Visibility,
     pub owner_type: Option<SymId>,
+    pub generic_params: Vec<SymId>,
     pub receiver_mode: Option<ReceiverMode>,
     pub signature: FunctionSignature,
 }
@@ -202,6 +287,9 @@ pub struct TypedModule {
     pub imported_methods: BTreeMap<(SymId, SymId), ImportedFunction>,
     pub module_functions: BTreeMap<(SymId, SymId), ImportedFunction>,
     pub module_aliases: BTreeSet<SymId>,
+    pub interfaces: BTreeMap<SymId, InterfaceInfo>,
+    pub instantiated_calls: BTreeMap<HirExprId, Vec<Ty>>,
+    pub instantiated_types: BTreeMap<HirExprId, Vec<Ty>>,
 }
 
 impl Default for TypedModule {
@@ -219,6 +307,9 @@ impl Default for TypedModule {
             imported_methods: BTreeMap::new(),
             module_functions: BTreeMap::new(),
             module_aliases: BTreeSet::new(),
+            interfaces: BTreeMap::new(),
+            instantiated_calls: BTreeMap::new(),
+            instantiated_types: BTreeMap::new(),
         }
     }
 }
@@ -243,4 +334,26 @@ pub(crate) struct FunctionInfo {
     pub(crate) error_symbols: BTreeSet<SymId>,
     pub(crate) profiles: ProfileSet,
     pub(crate) receiver_mode: Option<ReceiverMode>,
+    pub(crate) generic_params: BTreeMap<SymId, Ty>,
+}
+
+impl FunctionInfo {
+    pub(crate) fn substituted(&self, args: &[Ty]) -> FunctionInfo {
+        FunctionInfo {
+            params: self
+                .params
+                .iter()
+                .map(|ty| substitute_ty(ty, args))
+                .collect(),
+            param_modes: self.param_modes.clone(),
+            ret: substitute_ty(&self.ret, args),
+            allowed: self.allowed.clone(),
+            forbidden: self.forbidden.clone(),
+            error_effects: self.error_effects.clone(),
+            error_symbols: self.error_symbols.clone(),
+            profiles: self.profiles,
+            receiver_mode: self.receiver_mode.clone(),
+            generic_params: BTreeMap::new(),
+        }
+    }
 }

@@ -44,6 +44,7 @@ pub enum ParamMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRefSummary {
     pub name: String,
+    pub type_args: Vec<TypeRefSummary>,
     pub pointer: bool,
     pub optional: bool,
     /// `Some(mutable)` for a slice `T[]` / `T ro[]`.
@@ -89,10 +90,26 @@ pub struct FieldDeclSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParamSummary {
+    pub name: SymId,
+    pub bounds: Vec<SymId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDeclSummary {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub methods: Vec<FuncSigItem>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDeclSummary {
     pub name: SymId,
     pub kind: TypeDeclKind,
     pub visibility: Visibility,
+    pub generic_params: Vec<GenericParamSummary>,
+    pub conforms_to: Vec<SymId>,
     pub fields: Vec<FieldDeclSummary>,
     pub methods: Vec<FuncSigItem>,
     pub span: TextSpan,
@@ -133,6 +150,7 @@ pub struct ImportItemSummary {
 pub struct FuncSigItem {
     pub name: SymId,
     pub visibility: Visibility,
+    pub generic_params: Vec<GenericParamSummary>,
     pub params: Vec<ParamSig>,
     pub ret_ty: Option<TypeRefSummary>,
     pub effects: EffectRowSummary,
@@ -149,6 +167,7 @@ pub struct ItemTree {
     pub profiles: ProfileSet,
     pub imports: Vec<ImportItemSummary>,
     pub types: Vec<TypeDeclSummary>,
+    pub interfaces: Vec<InterfaceDeclSummary>,
     pub enums: Vec<EnumDeclSummary>,
     pub units: Vec<UnitDeclSummary>,
     pub functions: Vec<FuncSigItem>,
@@ -170,6 +189,7 @@ pub struct KriInterface {
     pub profiles: ProfileSet,
     pub exported_functions: Vec<ExportFuncSummary>,
     pub exported_types: Vec<TypeDeclSummary>,
+    pub exported_interfaces: Vec<InterfaceDeclSummary>,
     pub exported_enums: Vec<EnumDeclSummary>,
     pub exported_units: Vec<UnitDeclSummary>,
     pub transitive_effects: BTreeSet<SymId>,

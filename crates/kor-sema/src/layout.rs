@@ -6,6 +6,7 @@ use kor_base::{Arena, FileId, Interner, SymId};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{HirModule, HirTypeDecl, TypeDeclKind, TypeRefSummary};
 
+use crate::ty::substitute_fields;
 use crate::{EnumId, EnumInfo, Ty};
 
 pub type TypeId = kor_base::Idx<TypeInfo>;
@@ -21,8 +22,11 @@ pub struct TypeLayout {
 pub struct TypeInfo {
     pub name: SymId,
     pub kind: TypeDeclKind,
+    pub generic_params: Vec<(SymId, Vec<SymId>)>,
     pub fields: Vec<(SymId, Ty)>,
     pub layout: TypeLayout,
+    /// Defining module for imported types; `None` for locally declared ones.
+    pub origin_module: Option<crate::ty::ModulePath>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -49,7 +53,16 @@ pub fn build_type_table(
         let id = types.alloc(TypeInfo {
             name: decl.name,
             kind: decl.kind,
+            generic_params: decl
+                .generic_params
+                .iter()
+                .map(|param| {
+                    let bounds = param.bounds.iter().flatten().copied().collect::<Vec<_>>();
+                    (param.name, bounds)
+                })
+                .collect(),
             fields: Vec::new(),
+            origin_module: None,
             layout: TypeLayout {
                 size: 0,
                 align: 1,
@@ -115,6 +128,18 @@ fn visit_type(
         states.insert(name, VisitState::Done);
         return Ty::Error;
     };
+    let generic = decl
+        .generic_params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            let bounds = param.bounds.iter().flatten().copied().collect::<Vec<_>>();
+            (
+                param.name,
+                (u32::try_from(index).unwrap_or(u32::MAX), bounds),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut fields = Vec::with_capacity(decl.fields.len());
     for field in &decl.fields {
         let ty = resolve_field_type(
@@ -128,6 +153,7 @@ fn visit_type(
             interner,
             file,
             diagnostics,
+            &generic,
         );
         fields.push((field.name, ty));
     }
@@ -156,6 +182,7 @@ fn resolve_field_type(
     interner: &Interner,
     file: FileId,
     diagnostics: &mut DiagnosticBag,
+    generic: &BTreeMap<SymId, (u32, Vec<SymId>)>,
 ) -> Ty {
     let base = resolve_named_type(
         &summary.name,
@@ -168,7 +195,35 @@ fn resolve_field_type(
         interner,
         file,
         diagnostics,
+        generic,
     );
+    if !summary.type_args.is_empty()
+        && let Ty::Aggregate(base_id) = base
+    {
+        let args = summary
+            .type_args
+            .iter()
+            .map(|arg| {
+                resolve_field_type(
+                    arg,
+                    decls,
+                    ids,
+                    types,
+                    enums,
+                    enum_ids,
+                    states,
+                    interner,
+                    file,
+                    diagnostics,
+                    generic,
+                )
+            })
+            .collect::<Vec<_>>();
+        return Ty::GenericApp {
+            base: base_id,
+            args,
+        };
+    }
     let mut ty = if let Some(len) = summary.array_len {
         Ty::Array {
             elem: Box::new(base),
@@ -206,11 +261,19 @@ fn resolve_named_type(
     interner: &Interner,
     file: FileId,
     diagnostics: &mut DiagnosticBag,
+    generic: &BTreeMap<SymId, (u32, Vec<SymId>)>,
 ) -> Ty {
     if let Some(primitive) = primitive_type(name) {
         return primitive;
     }
     let symbol = interner.intern(name.trim());
+    if let Some((index, bounds)) = generic.get(&symbol) {
+        return Ty::TypeParam {
+            index: *index,
+            name: symbol,
+            bounds: bounds.clone(),
+        };
+    }
     if decls.contains_key(&symbol) {
         visit_type(
             symbol,
@@ -260,6 +323,19 @@ fn layout_fields(
 }
 
 pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) -> (u32, u32) {
+    ty_size_align_depth(ty, types, enums, 0)
+}
+
+fn ty_size_align_depth(
+    ty: &Ty,
+    types: &Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+    depth: u32,
+) -> (u32, u32) {
+    if depth > 32 {
+        return (0, 1);
+    }
+    let inner = |ty: &Ty| ty_size_align_depth(ty, types, enums, depth + 1);
     match ty {
         Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
         Ty::I16 | Ty::U16 => (2, 2),
@@ -271,23 +347,37 @@ pub fn ty_size_align(ty: &Ty, types: &Arena<TypeInfo>, enums: &Arena<EnumInfo>) 
             .unwrap_or((0, 1)),
         Ty::Enum(id) => enums
             .get(*id)
-            .map(|info| ty_size_align(&info.backing, types, enums))
+            .map(|info| inner(&info.backing))
             .unwrap_or((1, 1)),
-        Ty::Option(inner) => {
-            let (size, align) = ty_size_align(inner, types, enums);
+        Ty::Option(inner_ty) => {
+            let (size, align) = inner(inner_ty);
             (size.saturating_add(1), align)
         }
         Ty::Array { elem, len } => {
-            let (size, align) = ty_size_align(elem, types, enums);
+            let (size, align) = inner(elem);
             (
                 size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
                 align,
             )
         }
         Ty::Slice { .. } => (16, 8),
-        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
-            ty_size_align(backing, types, enums)
-        }
+        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => inner(backing),
+        Ty::TypeParam { .. } => (0, 1),
+        Ty::GenericApp { base, args } => types
+            .get(*base)
+            .map(|info| {
+                let fields = substitute_fields(&info.fields, args);
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                for (_, field_ty) in &fields {
+                    let (size, align) = inner(field_ty);
+                    offset = align_up(offset, align);
+                    offset = offset.saturating_add(size);
+                    max_align = max_align.max(align);
+                }
+                (align_up(offset, max_align), max_align)
+            })
+            .unwrap_or((0, 1)),
         Ty::Void | Ty::Never | Ty::Error => (0, 1),
     }
 }

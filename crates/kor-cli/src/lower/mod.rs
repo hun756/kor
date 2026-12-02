@@ -10,6 +10,7 @@ mod control;
 mod expr;
 mod flow;
 mod memory;
+mod mono;
 mod plan;
 mod types;
 
@@ -159,6 +160,7 @@ pub fn lower_workspace_to_kir(
         profile_mask |= module.typed.profiles.0;
     }
     builder.set_profile_mask(profile_mask);
+    let _global_types = mono::GlobalTypeArena::build(modules, interner);
     let state_ty = builder.ty_state_mem();
     let void_ty = builder.ty_void();
     let Some(first) = modules.first() else {

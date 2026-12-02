@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode};
+use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode, TypeRefSummary};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
@@ -14,7 +14,9 @@ impl Checker<'_> {
     pub(crate) fn check_call(
         &mut self,
         callee: SymId,
+        type_args: &[TypeRefSummary],
         args: &[HirExprId],
+        expr_id: HirExprId,
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
@@ -76,6 +78,24 @@ impl Checker<'_> {
                 "gpu profile forbids direct recursion",
             );
         }
+        if !info.generic_params.is_empty() {
+            let concrete = self.resolve_generic_args(&info, type_args, args, span, locals);
+            let bounds = info
+                .generic_params
+                .values()
+                .filter_map(|param| match param {
+                    Ty::TypeParam { bounds, .. } => Some(bounds.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for (ty, bound) in concrete.iter().zip(bounds.iter()) {
+                self.check_bounds(ty, bound, span);
+            }
+            self.instantiated_calls.insert(expr_id, concrete.clone());
+            let substituted = info.substituted(&concrete);
+            self.check_signature(&substituted, args, span, locals);
+            return substituted.ret;
+        }
         self.check_signature(&info, args, span, locals);
         info.ret
     }
@@ -84,6 +104,7 @@ impl Checker<'_> {
         &mut self,
         receiver: HirExprId,
         method: SymId,
+        type_args: &[TypeRefSummary],
         args: &[HirExprId],
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
@@ -110,6 +131,22 @@ impl Checker<'_> {
                 return Ty::Error;
             }
             return Ty::I32;
+        }
+        let static_inst = match receiver_expr.map(|expr| &expr.kind) {
+            Some(HirExprKind::TypeInst { base, type_args }) => {
+                match self.hir.exprs.get(*base).map(|expr| &expr.kind) {
+                    Some(HirExprKind::LocalRef(name)) if self.type_ids.contains_key(name) => {
+                        Some((*name, type_args.clone()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if !explicit_move && let Some((name, inst_args)) = static_inst {
+            return self.check_static_method_generic(
+                name, &inst_args, method, args, receiver, span, locals,
+            );
         }
         if !explicit_move
             && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
@@ -140,6 +177,49 @@ impl Checker<'_> {
         }
 
         let receiver_ty = self.check_expr(target, None, locals);
+        if let Ty::TypeParam { bounds, .. } = &receiver_ty {
+            let bounds = bounds.clone();
+            for bound in &bounds {
+                if let Some(interface) = self.interfaces.get(bound).cloned()
+                    && let Some(required) = interface.method(method).cloned()
+                {
+                    let info = FunctionInfo {
+                        params: required.signature.params.clone(),
+                        param_modes: required.signature.param_modes.clone(),
+                        ret: required.signature.ret.clone(),
+                        allowed: required.signature.allowed_effects.clone(),
+                        forbidden: required.signature.forbidden_effects.clone(),
+                        error_effects: required.signature.error_effects.clone(),
+                        error_symbols: BTreeSet::new(),
+                        profiles: kor_hir::ProfileSet::default(),
+                        receiver_mode: required.receiver_mode.clone(),
+                        generic_params: BTreeMap::new(),
+                    };
+                    self.check_signature(&info, args, span, locals);
+                    return info.ret;
+                }
+            }
+            self.error(
+                DiagCode::UnsatisfiedGenericBound,
+                span,
+                format!(
+                    "method `{}` is not declared by any bound of this type parameter",
+                    self.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        }
+        if let Ty::GenericApp {
+            base,
+            args: concrete,
+        } = &receiver_ty
+            && let Some(owner) = self.types.get(*base).map(|info| info.name)
+            && let Some(info) = self.methods.get(&(owner, method)).cloned()
+        {
+            let substituted = info.substituted(concrete);
+            self.check_signature(&substituted, args, span, locals);
+            return substituted.ret;
+        }
         let Some(owner) = self.type_info(&receiver_ty).map(|info| info.name) else {
             if receiver_ty != Ty::Error {
                 self.error(
@@ -268,6 +348,56 @@ impl Checker<'_> {
         }
         self.check_signature(&info, args, span, locals);
         info.ret
+    }
+
+    fn check_static_method_generic(
+        &mut self,
+        type_name: SymId,
+        type_args: &[TypeRefSummary],
+        method: SymId,
+        args: &[HirExprId],
+        receiver: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(type_id) = self.type_ids.get(&type_name).copied() else {
+            return Ty::Error;
+        };
+        let Some(info) = self.types.get(type_id).cloned() else {
+            return Ty::Error;
+        };
+        if type_args.len() != info.generic_params.len() {
+            self.error(
+                DiagCode::GenericArityMismatch,
+                span,
+                format!(
+                    "type `{}` expects {} generic argument(s), found {}",
+                    self.resolve(type_name),
+                    info.generic_params.len(),
+                    type_args.len()
+                ),
+            );
+            return Ty::Error;
+        }
+        let concrete = type_args
+            .iter()
+            .map(|summary| self.ty_from_summary(Some(summary)))
+            .collect::<Vec<_>>();
+        for ((_, bounds), ty) in info.generic_params.iter().zip(&concrete) {
+            self.check_bounds(ty, bounds, span);
+        }
+        self.instantiated_types.insert(receiver, concrete.clone());
+        let Some(method_info) = self.methods.get(&(type_name, method)).cloned() else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!("undefined method `{}`", self.resolve(method)),
+            );
+            return Ty::Error;
+        };
+        let substituted = method_info.substituted(&concrete);
+        self.check_signature(&substituted, args, span, locals);
+        substituted.ret
     }
 
     fn check_static_method_call(

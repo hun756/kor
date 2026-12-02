@@ -183,6 +183,7 @@ pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId
         Ty::F32 => KirType::F32,
         Ty::F64 => KirType::F64,
         Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
+        Ty::GenericApp { .. } | Ty::TypeParam { .. } => KirType::I32,
         Ty::Array { .. } | Ty::Slice { .. } => KirType::I32,
         Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
             return kir_scalar_type_of(builder, backing);

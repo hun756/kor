@@ -153,6 +153,7 @@ impl Checker<'_> {
                         name: function.name,
                     },
                     owner: Some(selector.name),
+                    generic_params: function.generic_params.clone(),
                     signature,
                     receiver_mode: function.receiver_mode.clone(),
                 },
@@ -185,6 +186,7 @@ impl Checker<'_> {
                     name: selector.name,
                 },
                 owner: None,
+                generic_params: function.generic_params.clone(),
                 signature,
                 receiver_mode: function.receiver_mode.clone(),
             },
@@ -214,6 +216,7 @@ impl Checker<'_> {
                         name: decl.name,
                     },
                     owner: None,
+                    generic_params: function.generic_params.clone(),
                     signature,
                     receiver_mode: function.receiver_mode.clone(),
                 },
@@ -239,6 +242,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
+            generic_params: BTreeMap::new(),
         }
     }
 
@@ -270,6 +274,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: module.typed.profiles,
             receiver_mode,
+            generic_params: BTreeMap::new(),
         }
     }
 
@@ -345,14 +350,22 @@ impl Checker<'_> {
             return self.types.alloc(TypeInfo {
                 name: alias.unwrap_or_else(|| self.interner.intern("<error>")),
                 kind: TypeDeclKind::Struct,
+                generic_params: Vec::new(),
                 fields: Vec::new(),
+                origin_module: Some(module.typed.module_path.clone().unwrap_or_default()),
                 layout: TypeLayout::default(),
             });
         };
         let local = self.types.alloc(TypeInfo {
             name: alias.unwrap_or(info.name),
             kind: info.kind,
+            generic_params: info.generic_params.clone(),
             fields: Vec::new(),
+            origin_module: Some(
+                info.origin_module
+                    .clone()
+                    .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default()),
+            ),
             layout: info.layout.clone(),
         });
         remap.types.insert(target, local);
@@ -382,6 +395,7 @@ impl Checker<'_> {
                 backing: Ty::U8,
                 variants: Vec::new(),
                 span: kor_base::TextSpan::new(0, 0),
+                origin_module: Some(module.typed.module_path.clone().unwrap_or_default()),
             });
         };
         let local = self.enums.alloc(EnumInfo {
@@ -390,6 +404,11 @@ impl Checker<'_> {
             backing: Ty::U8,
             variants: info.variants.clone(),
             span: info.span,
+            origin_module: Some(
+                info.origin_module
+                    .clone()
+                    .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default()),
+            ),
         });
         remap.enums.insert(target, local);
         let backing = self.import_ty(remap, module, &info.backing);
