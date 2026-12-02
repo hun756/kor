@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 
 use kor_base::{Arena, FileId, Interner, SymId};
 use kor_diag::{DiagCode, DiagnosticBag};
-use kor_hir::{HirModule, HirTypeDecl, TypeDeclKind, TypeRefSummary};
+use kor_hir::{
+    ArrayLenSummary, HirExprKind, HirGenericArg, HirGenericParamKind, HirModule, HirTypeDecl,
+    TypeDeclKind, TypeRefSummary,
+};
 
-use crate::ty::substitute_fields;
-use crate::{EnumId, EnumInfo, Ty};
+use crate::ty::{ArrayLen, ConstVal, GenericArgVal, GenericParamInfo, Ty, substitute_fields};
+use crate::{EnumId, EnumInfo};
 
 pub type TypeId = kor_base::Idx<TypeInfo>;
 
@@ -22,11 +25,18 @@ pub struct TypeLayout {
 pub struct TypeInfo {
     pub name: SymId,
     pub kind: TypeDeclKind,
-    pub generic_params: Vec<(SymId, Vec<SymId>)>,
+    pub generic_params: Vec<GenericParamInfo>,
     pub fields: Vec<(SymId, Ty)>,
     pub layout: TypeLayout,
     /// Defining module for imported types; `None` for locally declared ones.
     pub origin_module: Option<crate::ty::ModulePath>,
+}
+
+/// How a generic parameter name binds while resolving a type reference.
+#[derive(Clone)]
+pub(crate) enum GenericBinding {
+    Type(Ty),
+    Const { index: u32, ty: Ty },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -39,6 +49,7 @@ pub fn build_type_table(
     hir: &HirModule,
     enums: &Arena<EnumInfo>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
     file: FileId,
 ) -> (Arena<TypeInfo>, BTreeMap<SymId, TypeId>, DiagnosticBag) {
@@ -56,9 +67,15 @@ pub fn build_type_table(
             generic_params: decl
                 .generic_params
                 .iter()
-                .map(|param| {
-                    let bounds = param.bounds.iter().flatten().copied().collect::<Vec<_>>();
-                    (param.name, bounds)
+                .map(|param| match &param.kind {
+                    HirGenericParamKind::Type { bounds } => GenericParamInfo::Type {
+                        name: param.name,
+                        bounds: bounds.iter().flatten().copied().collect(),
+                    },
+                    HirGenericParamKind::MetaConst { ty } => GenericParamInfo::MetaConst {
+                        name: param.name,
+                        ty: primitive_of_summary(ty),
+                    },
                 })
                 .collect(),
             fields: Vec::new(),
@@ -78,10 +95,12 @@ pub fn build_type_table(
         visit_type(
             decl.name,
             &decls,
+            hir,
             &ids,
             &mut types,
             enums,
             enum_ids,
+            meta,
             &mut states,
             interner,
             file,
@@ -95,10 +114,12 @@ pub fn build_type_table(
 fn visit_type(
     name: SymId,
     decls: &BTreeMap<SymId, HirTypeDecl>,
+    hir: &HirModule,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
     enums: &Arena<EnumInfo>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
@@ -128,27 +149,18 @@ fn visit_type(
         states.insert(name, VisitState::Done);
         return Ty::Error;
     };
-    let generic = decl
-        .generic_params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| {
-            let bounds = param.bounds.iter().flatten().copied().collect::<Vec<_>>();
-            (
-                param.name,
-                (u32::try_from(index).unwrap_or(u32::MAX), bounds),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+    let generic = generic_bindings(&decl.generic_params, meta);
     let mut fields = Vec::with_capacity(decl.fields.len());
     for field in &decl.fields {
         let ty = resolve_field_type(
             &field.ty,
             decls,
+            hir,
             ids,
             types,
             enums,
             enum_ids,
+            meta,
             states,
             interner,
             file,
@@ -170,27 +182,62 @@ fn visit_type(
         .unwrap_or(Ty::Error)
 }
 
+pub(crate) fn generic_bindings(
+    params: &[kor_hir::HirGenericParam],
+    meta: &BTreeMap<SymId, ConstVal>,
+) -> BTreeMap<SymId, GenericBinding> {
+    let _ = meta;
+    let mut generic = BTreeMap::new();
+    for (index, param) in params.iter().enumerate() {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        let binding = match &param.kind {
+            HirGenericParamKind::Type { bounds } => {
+                let bounds = bounds.iter().flatten().copied().collect::<Vec<_>>();
+                GenericBinding::Type(Ty::TypeParam {
+                    index,
+                    name: param.name,
+                    bounds,
+                })
+            }
+            HirGenericParamKind::MetaConst { ty } => GenericBinding::Const {
+                index,
+                ty: primitive_of_summary(ty),
+            },
+        };
+        generic.insert(param.name, binding);
+    }
+    generic
+}
+
+fn primitive_of_summary(summary: &TypeRefSummary) -> Ty {
+    primitive_type(&summary.name).unwrap_or(Ty::Error)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_field_type(
     summary: &TypeRefSummary,
     decls: &BTreeMap<SymId, HirTypeDecl>,
+    hir: &HirModule,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
     enums: &Arena<EnumInfo>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
     diagnostics: &mut DiagnosticBag,
-    generic: &BTreeMap<SymId, (u32, Vec<SymId>)>,
+    generic: &BTreeMap<SymId, GenericBinding>,
 ) -> Ty {
     let base = resolve_named_type(
         &summary.name,
         decls,
+        hir,
         ids,
         types,
         enums,
         enum_ids,
+        meta,
         states,
         interner,
         file,
@@ -204,13 +251,15 @@ fn resolve_field_type(
             .type_args
             .iter()
             .map(|arg| {
-                resolve_field_type(
+                resolve_generic_arg(
                     arg,
                     decls,
+                    hir,
                     ids,
                     types,
                     enums,
                     enum_ids,
+                    meta,
                     states,
                     interner,
                     file,
@@ -224,7 +273,8 @@ fn resolve_field_type(
             args,
         };
     }
-    let mut ty = if let Some(len) = summary.array_len {
+    let mut ty = if let Some(len) = &summary.array_len {
+        let len = resolve_array_len(len, hir, generic, meta);
         Ty::Array {
             elem: Box::new(base),
             len,
@@ -250,38 +300,87 @@ fn resolve_field_type(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_named_type(
-    name: &str,
+fn resolve_generic_arg(
+    arg: &HirGenericArg,
     decls: &BTreeMap<SymId, HirTypeDecl>,
+    hir: &HirModule,
     ids: &BTreeMap<SymId, TypeId>,
     types: &mut Arena<TypeInfo>,
     enums: &Arena<EnumInfo>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     states: &mut BTreeMap<SymId, VisitState>,
     interner: &Interner,
     file: FileId,
     diagnostics: &mut DiagnosticBag,
-    generic: &BTreeMap<SymId, (u32, Vec<SymId>)>,
+    generic: &BTreeMap<SymId, GenericBinding>,
+) -> GenericArgVal {
+    match arg {
+        HirGenericArg::Int(value) => GenericArgVal::Const(ConstVal::Int(*value)),
+        HirGenericArg::Bool(value) => GenericArgVal::Const(ConstVal::Bool(*value)),
+        HirGenericArg::Type(inner) => {
+            let symbol = interner.intern(inner.name.trim());
+            if let Some(GenericBinding::Const { index, .. }) = generic.get(&symbol) {
+                return GenericArgVal::Const(ConstVal::Param(*index));
+            }
+            if let Some(value) = meta.get(&symbol) {
+                return GenericArgVal::Const(value.clone());
+            }
+            GenericArgVal::Ty(resolve_field_type(
+                inner,
+                decls,
+                hir,
+                ids,
+                types,
+                enums,
+                enum_ids,
+                meta,
+                states,
+                interner,
+                file,
+                diagnostics,
+                generic,
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_named_type(
+    name: &str,
+    decls: &BTreeMap<SymId, HirTypeDecl>,
+    hir: &HirModule,
+    ids: &BTreeMap<SymId, TypeId>,
+    types: &mut Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
+    states: &mut BTreeMap<SymId, VisitState>,
+    interner: &Interner,
+    file: FileId,
+    diagnostics: &mut DiagnosticBag,
+    generic: &BTreeMap<SymId, GenericBinding>,
 ) -> Ty {
     if let Some(primitive) = primitive_type(name) {
         return primitive;
     }
     let symbol = interner.intern(name.trim());
-    if let Some((index, bounds)) = generic.get(&symbol) {
-        return Ty::TypeParam {
-            index: *index,
-            name: symbol,
-            bounds: bounds.clone(),
+    if let Some(binding) = generic.get(&symbol) {
+        return match binding {
+            GenericBinding::Type(ty) => ty.clone(),
+            GenericBinding::Const { .. } => Ty::Error,
         };
     }
     if decls.contains_key(&symbol) {
         visit_type(
             symbol,
             decls,
+            hir,
             ids,
             types,
             enums,
             enum_ids,
+            meta,
             states,
             interner,
             file,
@@ -299,15 +398,84 @@ fn resolve_named_type(
     Ty::Error
 }
 
-fn layout_fields(
+fn resolve_array_len(
+    len: &ArrayLenSummary,
+    hir: &HirModule,
+    generic: &BTreeMap<SymId, GenericBinding>,
+    meta: &BTreeMap<SymId, ConstVal>,
+) -> ArrayLen {
+    match len {
+        ArrayLenSummary::Literal(value) => ArrayLen::Concrete(*value),
+        ArrayLenSummary::Expr { expr, .. } => {
+            eval_len_expr(hir, *expr, generic, meta).unwrap_or(ArrayLen::Concrete(0))
+        }
+    }
+}
+
+fn eval_len_expr(
+    hir: &HirModule,
+    expr: kor_hir::HirExprId,
+    generic: &BTreeMap<SymId, GenericBinding>,
+    meta: &BTreeMap<SymId, ConstVal>,
+) -> Option<ArrayLen> {
+    let node = hir.exprs.get(expr)?;
+    match &node.kind {
+        HirExprKind::IntLit(value) => u64::try_from(*value).ok().map(ArrayLen::Concrete),
+        HirExprKind::LocalRef(name) => {
+            if let Some(GenericBinding::Const { index, .. }) = generic.get(name) {
+                return Some(ArrayLen::Param(*index));
+            }
+            match meta.get(name)? {
+                ConstVal::Int(value) => u64::try_from(*value).ok().map(ArrayLen::Concrete),
+                ConstVal::Bool(_) | ConstVal::Param(_) => None,
+            }
+        }
+        HirExprKind::Unary {
+            op: kor_hir::UnaryOp::Neg,
+            operand,
+        } => match eval_len_expr(hir, *operand, generic, meta)? {
+            ArrayLen::Concrete(value) => Some(ArrayLen::Concrete(0u64.saturating_sub(value))),
+            ArrayLen::Param(_) => None,
+        },
+        HirExprKind::Binary { op, lhs, rhs } => {
+            let lhs = eval_len_expr(hir, *lhs, generic, meta)?;
+            let rhs = eval_len_expr(hir, *rhs, generic, meta)?;
+            let (ArrayLen::Concrete(a), ArrayLen::Concrete(b)) = (lhs, rhs) else {
+                return None;
+            };
+            use kor_hir::BinaryOp;
+            let value = match op {
+                BinaryOp::Add => a.checked_add(b)?,
+                BinaryOp::Sub => a.checked_sub(b)?,
+                BinaryOp::Mul => a.checked_mul(b)?,
+                BinaryOp::Div => a.checked_div(b)?,
+                BinaryOp::Rem => a.checked_rem(b)?,
+                _ => return None,
+            };
+            Some(ArrayLen::Concrete(value))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn layout_fields(
     fields: &[(SymId, Ty)],
+    types: &Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+) -> TypeLayout {
+    let tys = fields.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
+    layout_ty_list(&tys, types, enums)
+}
+
+pub(crate) fn layout_ty_list(
+    fields: &[Ty],
     types: &Arena<TypeInfo>,
     enums: &Arena<EnumInfo>,
 ) -> TypeLayout {
     let mut offsets = Vec::with_capacity(fields.len());
     let mut offset = 0u32;
     let mut max_align = 1u32;
-    for (_, ty) in fields {
+    for ty in fields {
         let (size, align) = ty_size_align(ty, types, enums);
         offset = align_up(offset, align);
         offsets.push(offset);
@@ -347,18 +515,22 @@ fn ty_size_align_depth(
             .unwrap_or((0, 1)),
         Ty::Enum(id) => enums
             .get(*id)
-            .map(|info| inner(&info.backing))
+            .map(|info| (info.size, info.align))
             .unwrap_or((1, 1)),
         Ty::Option(inner_ty) => {
             let (size, align) = inner(inner_ty);
-            (size.saturating_add(1), align)
+            (
+                align_up(align_up(1, align).saturating_add(size), align),
+                align,
+            )
         }
         Ty::Array { elem, len } => {
             let (size, align) = inner(elem);
-            (
-                size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
-                align,
-            )
+            let count = match len {
+                ArrayLen::Concrete(value) => u32::try_from(*value).unwrap_or(u32::MAX),
+                ArrayLen::Param(_) => 0,
+            };
+            (size.saturating_mul(count), align)
         }
         Ty::Slice { .. } => (16, 8),
         Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => inner(backing),
@@ -382,7 +554,7 @@ fn ty_size_align_depth(
     }
 }
 
-fn align_up(value: u32, align: u32) -> u32 {
+pub(crate) fn align_up(value: u32, align: u32) -> u32 {
     let align = align.max(1);
     value.saturating_add(align - 1) / align * align
 }

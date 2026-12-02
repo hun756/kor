@@ -28,16 +28,76 @@ pub(crate) fn combine_dims(
     result
 }
 
+/// Compile-time value produced by the meta-const evaluator.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstVal {
+    Int(i128),
+    Bool(bool),
+    /// Const generic parameter index (e.g. `N`).
+    Param(u32),
+}
+
+impl ConstVal {
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::Param(_) | Self::Bool(_) => None,
+        }
+    }
+}
+
+/// One resolved generic argument: a type or a compile-time constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericArgVal {
+    Ty(Ty),
+    Const(ConstVal),
+}
+
+impl GenericArgVal {
+    pub fn ty(&self) -> Option<&Ty> {
+        match self {
+            Self::Ty(ty) => Some(ty),
+            Self::Const(_) => None,
+        }
+    }
+}
+
+/// Length of a fixed-size array; const generic parameters substitute later.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ArrayLen {
+    Concrete(u64),
+    Param(u32),
+}
+
+/// One declared generic parameter of a type or function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericParamInfo {
+    Type { name: SymId, bounds: Vec<SymId> },
+    MetaConst { name: SymId, ty: Ty },
+}
+
+impl GenericParamInfo {
+    pub fn name(&self) -> SymId {
+        match self {
+            Self::Type { name, .. } | Self::MetaConst { name, .. } => *name,
+        }
+    }
+}
+
 /// Replaces `TypeParam` occurrences with the supplied concrete arguments.
-pub fn substitute_ty(ty: &Ty, args: &[Ty]) -> Ty {
+pub fn substitute_ty(ty: &Ty, args: &[GenericArgVal]) -> Ty {
     match ty {
         Ty::TypeParam { index, .. } => args
             .get(*index as usize)
+            .and_then(GenericArgVal::ty)
             .cloned()
             .unwrap_or_else(|| ty.clone()),
         Ty::GenericApp { base, args: inner } => Ty::GenericApp {
             base: *base,
-            args: inner.iter().map(|arg| substitute_ty(arg, args)).collect(),
+            args: inner
+                .iter()
+                .map(|arg| substitute_generic_arg(arg, args))
+                .collect(),
         },
         Ty::Ptr { inner, mutable } => Ty::Ptr {
             inner: Box::new(substitute_ty(inner, args)),
@@ -46,7 +106,16 @@ pub fn substitute_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Option(inner) => Ty::Option(Box::new(substitute_ty(inner, args))),
         Ty::Array { elem, len } => Ty::Array {
             elem: Box::new(substitute_ty(elem, args)),
-            len: *len,
+            len: match len {
+                ArrayLen::Param(index) => match args.get(*index as usize) {
+                    Some(GenericArgVal::Const(ConstVal::Int(value))) => {
+                        u64::try_from(*value).map_or(*len, ArrayLen::Concrete)
+                    }
+                    Some(GenericArgVal::Const(ConstVal::Param(param))) => ArrayLen::Param(*param),
+                    _ => *len,
+                },
+                ArrayLen::Concrete(_) => *len,
+            },
         },
         Ty::Slice { elem, mutable } => Ty::Slice {
             elem: Box::new(substitute_ty(elem, args)),
@@ -69,7 +138,19 @@ pub fn substitute_ty(ty: &Ty, args: &[Ty]) -> Ty {
     }
 }
 
-pub fn substitute_fields(fields: &[(SymId, Ty)], args: &[Ty]) -> Vec<(SymId, Ty)> {
+fn substitute_generic_arg(arg: &GenericArgVal, args: &[GenericArgVal]) -> GenericArgVal {
+    match arg {
+        GenericArgVal::Ty(ty) => GenericArgVal::Ty(substitute_ty(ty, args)),
+        GenericArgVal::Const(ConstVal::Param(index)) => args
+            .get(*index as usize)
+            .filter(|arg| matches!(arg, GenericArgVal::Const(_)))
+            .cloned()
+            .unwrap_or_else(|| arg.clone()),
+        GenericArgVal::Const(_) => arg.clone(),
+    }
+}
+
+pub fn substitute_fields(fields: &[(SymId, Ty)], args: &[GenericArgVal]) -> Vec<(SymId, Ty)> {
     fields
         .iter()
         .map(|(name, ty)| (*name, substitute_ty(ty, args)))
@@ -77,14 +158,43 @@ pub fn substitute_fields(fields: &[(SymId, Ty)], args: &[Ty]) -> Vec<(SymId, Ty)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariantInfo {
+    pub name: SymId,
+    pub fields: Vec<Ty>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumInfo {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing: Ty,
-    pub variants: Vec<SymId>,
+    pub variants: Vec<EnumVariantInfo>,
     pub span: TextSpan,
+    /// Tagged-union payload offset; `None` for scalar enums.
+    pub payload_offset: Option<u32>,
+    /// Absolute-per-variant field offsets; empty for scalar enums.
+    pub variant_offsets: Vec<Vec<u32>>,
+    pub size: u32,
+    pub align: u32,
     /// Defining module for imported enums; `None` for locally declared ones.
     pub origin_module: Option<ModulePath>,
+}
+
+impl EnumInfo {
+    pub fn is_tagged_union(&self) -> bool {
+        self.variants
+            .iter()
+            .any(|variant| !variant.fields.is_empty())
+    }
+
+    pub fn variant(&self, name: SymId) -> Option<(u32, &EnumVariantInfo)> {
+        self.variants
+            .iter()
+            .enumerate()
+            .find(|(_, variant)| variant.name == name)
+            .map(|(index, variant)| (u32::try_from(index).unwrap_or(u32::MAX), variant))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +240,7 @@ pub enum Ty {
     Option(Box<Ty>),
     Array {
         elem: Box<Ty>,
-        len: u64,
+        len: ArrayLen,
     },
     Slice {
         elem: Box<Ty>,
@@ -152,7 +262,7 @@ pub enum Ty {
     },
     GenericApp {
         base: TypeId,
-        args: Vec<Ty>,
+        args: Vec<GenericArgVal>,
     },
     Aggregate(TypeId),
     Enum(EnumId),
@@ -257,7 +367,7 @@ pub struct QualifiedSymbol {
 pub struct ImportedFunction {
     pub symbol: QualifiedSymbol,
     pub owner: Option<SymId>,
-    pub generic_params: Vec<(SymId, Vec<SymId>)>,
+    pub generic_params: Vec<GenericParamInfo>,
     pub signature: FunctionSignature,
     pub receiver_mode: Option<ReceiverMode>,
 }
@@ -268,9 +378,17 @@ pub struct TypedFunction {
     pub name: SymId,
     pub visibility: Visibility,
     pub owner_type: Option<SymId>,
-    pub generic_params: Vec<(SymId, Vec<SymId>)>,
+    pub generic_params: Vec<GenericParamInfo>,
     pub receiver_mode: Option<ReceiverMode>,
     pub signature: FunctionSignature,
+}
+
+/// A module-level `meta const` with its resolved value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaConstValue {
+    pub ty: Ty,
+    pub value: ConstVal,
+    pub visibility: Visibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,8 +406,12 @@ pub struct TypedModule {
     pub module_functions: BTreeMap<(SymId, SymId), ImportedFunction>,
     pub module_aliases: BTreeSet<SymId>,
     pub interfaces: BTreeMap<SymId, InterfaceInfo>,
-    pub instantiated_calls: BTreeMap<HirExprId, Vec<Ty>>,
-    pub instantiated_types: BTreeMap<HirExprId, Vec<Ty>>,
+    pub meta_consts: BTreeMap<SymId, MetaConstValue>,
+    pub meta_refs: BTreeMap<HirExprId, ConstVal>,
+    pub const_param_refs: BTreeMap<HirExprId, u32>,
+    pub variant_calls: BTreeMap<HirExprId, (EnumId, u32)>,
+    pub instantiated_calls: BTreeMap<HirExprId, Vec<GenericArgVal>>,
+    pub instantiated_types: BTreeMap<HirExprId, Vec<GenericArgVal>>,
 }
 
 impl Default for TypedModule {
@@ -308,6 +430,10 @@ impl Default for TypedModule {
             module_functions: BTreeMap::new(),
             module_aliases: BTreeSet::new(),
             interfaces: BTreeMap::new(),
+            meta_consts: BTreeMap::new(),
+            meta_refs: BTreeMap::new(),
+            const_param_refs: BTreeMap::new(),
+            variant_calls: BTreeMap::new(),
             instantiated_calls: BTreeMap::new(),
             instantiated_types: BTreeMap::new(),
         }
@@ -334,11 +460,11 @@ pub(crate) struct FunctionInfo {
     pub(crate) error_symbols: BTreeSet<SymId>,
     pub(crate) profiles: ProfileSet,
     pub(crate) receiver_mode: Option<ReceiverMode>,
-    pub(crate) generic_params: BTreeMap<SymId, Ty>,
+    pub(crate) generic_params: Vec<GenericParamInfo>,
 }
 
 impl FunctionInfo {
-    pub(crate) fn substituted(&self, args: &[Ty]) -> FunctionInfo {
+    pub(crate) fn substituted(&self, args: &[GenericArgVal]) -> FunctionInfo {
         FunctionInfo {
             params: self
                 .params
@@ -353,7 +479,7 @@ impl FunctionInfo {
             error_symbols: self.error_symbols.clone(),
             profiles: self.profiles,
             receiver_mode: self.receiver_mode.clone(),
-            generic_params: BTreeMap::new(),
+            generic_params: Vec::new(),
         }
     }
 }
