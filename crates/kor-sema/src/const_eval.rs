@@ -42,6 +42,7 @@ pub(crate) fn eval_const_expr(
                     .ok_or(DiagCode::MetaConstEvalError),
                 (UnaryOp::Not, ConstVal::Bool(value)) => Ok(ConstVal::Bool(!value)),
                 (UnaryOp::Not, ConstVal::Int(value)) => Ok(ConstVal::Int(!value)),
+                (UnaryOp::BitNot, ConstVal::Int(value)) => Ok(ConstVal::Int(!value)),
                 _ => Err(DiagCode::NonConstantMetaExpr),
             }
         }
@@ -70,6 +71,20 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
                 BinaryOp::Le => return Ok(Bool(a <= b)),
                 BinaryOp::Gt => return Ok(Bool(a > b)),
                 BinaryOp::Ge => return Ok(Bool(a >= b)),
+                BinaryOp::BitAnd => Some(a & b),
+                BinaryOp::BitOr => Some(a | b),
+                BinaryOp::BitXor => Some(a ^ b),
+                BinaryOp::Shl | BinaryOp::Shr => {
+                    let amount = u32::try_from(b)
+                        .ok()
+                        .filter(|amount| *amount < 64)
+                        .ok_or(DiagCode::UncheckedShiftAmount)?;
+                    if op == BinaryOp::Shl {
+                        a.checked_shl(amount)
+                    } else {
+                        a.checked_shr(amount)
+                    }
+                }
                 _ => return Err(DiagCode::NonConstantMetaExpr),
             };
             value.map(ConstVal::Int).ok_or(DiagCode::MetaConstEvalError)
