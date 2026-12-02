@@ -111,6 +111,15 @@ pub enum KirOp {
         field_index: u32,
         byte_offset: u32,
     },
+    TagPtr {
+        base_ptr: KirValId,
+    },
+    VariantFieldPtr {
+        base_ptr: KirValId,
+        variant_index: u32,
+        field_index: u32,
+        byte_offset: u32,
+    },
     MemLoad {
         mem: KirValId,
         ptr: KirValId,
@@ -213,6 +222,8 @@ impl KirOp {
             Self::Theta { init_args, .. } => init_args.clone(),
             Self::Call { args, .. } => args.clone(),
             Self::FieldPtr { base_ptr, .. } => vec![*base_ptr],
+            Self::TagPtr { base_ptr } => vec![*base_ptr],
+            Self::VariantFieldPtr { base_ptr, .. } => vec![*base_ptr],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
             Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],

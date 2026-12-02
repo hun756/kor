@@ -125,6 +125,36 @@ fn type_text(ty: &KirType) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        KirType::TaggedUnion {
+            name,
+            tag_ty,
+            variants,
+            size,
+            align,
+        } => {
+            let variants = variants
+                .iter()
+                .enumerate()
+                .map(|(index, variant)| {
+                    format!(
+                        "v{index}: {{ fields=[{}] offsets=[{}] }}",
+                        type_list(&variant.fields),
+                        variant
+                            .field_offsets
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "taggedunion {name} {{ tag=@t{} variants=[{}] size={size} align={align} }}",
+                tag_ty.raw_u32(),
+                variants
+            )
+        }
         KirType::Linear(inner) => format!("linear<@t{}>", inner.raw_u32()),
         KirType::State(kind) => match kind {
             StateKind::Mem => "state.mem".into(),
@@ -242,6 +272,17 @@ fn write_op(output: &mut String, node: &KirNode) {
         } => write!(
             output,
             "field.ptr @v{} index={field_index} offset={byte_offset}",
+            base_ptr.raw_u32()
+        ),
+        KirOp::TagPtr { base_ptr } => write!(output, "tag.ptr @v{}", base_ptr.raw_u32()),
+        KirOp::VariantFieldPtr {
+            base_ptr,
+            variant_index,
+            field_index,
+            byte_offset,
+        } => write!(
+            output,
+            "variant.field.ptr @v{} variant={variant_index} field={field_index} offset={byte_offset}",
             base_ptr.raw_u32()
         ),
         KirOp::MemLoad { mem, ptr } => {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::builder::KirBuilder;
 use crate::ir::CallingConv;
+use crate::types::KirUnionVariant;
 
 fn demo_omega() -> Omega {
     let mut builder = KirBuilder::new("demo");
@@ -115,6 +116,119 @@ fn kbc_round_trips_array_and_slice_operations() {
             .iter()
             .any(|(_, ty)| matches!(ty, KirType::Slice { .. }))
     );
+}
+
+#[test]
+fn kbc_round_trips_tagged_union_operations() {
+    let mut builder = KirBuilder::new("tagged");
+    let u8_ty = builder.ty(KirType::U8);
+    let i32_ty = builder.ty_i32();
+    let state_ty = builder.ty_state_mem();
+    let union_ty = builder.ty(KirType::TaggedUnion {
+        name: "Shape".into(),
+        tag_ty: u8_ty,
+        variants: vec![
+            KirUnionVariant {
+                fields: Vec::new(),
+                field_offsets: Vec::new(),
+            },
+            KirUnionVariant {
+                fields: vec![i32_ty],
+                field_offsets: vec![4],
+            },
+            KirUnionVariant {
+                fields: vec![i32_ty, i32_ty],
+                field_offsets: vec![4, 8],
+            },
+        ],
+        size: 12,
+        align: 4,
+    });
+    let union_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: union_ty,
+        mutable: true,
+    });
+    let tag_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: true,
+    });
+    let field_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let memory = builder.alloc_value(state_ty);
+    let region = builder.begin_region(vec![memory]).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![union_ptr_ty])
+        .unwrap()[0];
+    let tag = builder.emit_const_int(u8_ty, 2).unwrap();
+    let tag_ptr = builder
+        .emit_op(KirOp::TagPtr { base_ptr: slot }, vec![tag_ptr_ty])
+        .unwrap()[0];
+    let mem = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr: tag_ptr,
+                value: tag,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let field_ptr = builder
+        .emit_op(
+            KirOp::VariantFieldPtr {
+                base_ptr: slot,
+                variant_index: 2,
+                field_index: 1,
+                byte_offset: 8,
+            },
+            vec![field_ptr_ty],
+        )
+        .unwrap()[0];
+    let seven = builder.emit_const_int(i32_ty, 7).unwrap();
+    let mem = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem,
+                ptr: field_ptr,
+                value: seven,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem,
+                ptr: field_ptr,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(region, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![state_ty], vec![i32_ty]);
+    let lambda = builder.begin_lambda("tagged", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let omega = builder.finish();
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert!(
+        decoded
+            .omega
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty, KirType::TaggedUnion { .. }))
+    );
+    assert!(decoded.omega.nodes.iter().any(|(_, node)| {
+        matches!(
+            node.op,
+            KirOp::TagPtr { .. } | KirOp::VariantFieldPtr { .. }
+        )
+    }));
 }
 
 #[test]

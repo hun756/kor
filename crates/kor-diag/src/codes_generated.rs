@@ -49,6 +49,10 @@ pub enum DiagCode {
     InterfaceMethodMissing,
     /// E0252 (RFC-0002): Wrong number of generic type arguments supplied.
     GenericArityMismatch,
+    /// E0260 (RFC-0008): Expression in 'meta const', const generic argument, or array length is not a compile-time constant.
+    NonConstantMetaExpr,
+    /// E0261 (RFC-0008): Compile-time evaluation of 'meta const' expression failed (overflow, division by zero, or invalid length).
+    MetaConstEvalError,
     /// E0560 (RFC-0010): Imported module path could not be resolved in the workspace.
     ModuleNotFound,
     /// E0561 (RFC-0010): Referenced or imported symbol is private and not accessible outside its defining module.
@@ -67,6 +71,8 @@ pub enum DiagCode {
     NonExhaustiveSwitch,
     /// E0411 (RFC-0006): Switch arm is unreachable because previous arms already cover this pattern.
     UnreachableSwitchArm,
+    /// E0412 (RFC-0006): Switch variant pattern binding count does not match the enum variant's payload arity.
+    PatternArityMismatch,
     /// E0420 (RFC-0006): Error-producing call must be marked with 'try' or handled with 'catch'.
     UnhandledErrorCall,
     /// E0501 (RFC-0000): Effect is forbidden by active profile or profile intersection.
@@ -144,6 +150,8 @@ impl DiagCode {
             Self::UnsatisfiedGenericBound => "E0250",
             Self::InterfaceMethodMissing => "E0251",
             Self::GenericArityMismatch => "E0252",
+            Self::NonConstantMetaExpr => "E0260",
+            Self::MetaConstEvalError => "E0261",
             Self::ModuleNotFound => "E0560",
             Self::SymbolNotExported => "E0561",
             Self::CyclicModuleImport => "E0562",
@@ -153,6 +161,7 @@ impl DiagCode {
             Self::FieldProjectionViolation => "E0330",
             Self::NonExhaustiveSwitch => "E0410",
             Self::UnreachableSwitchArm => "E0411",
+            Self::PatternArityMismatch => "E0412",
             Self::UnhandledErrorCall => "E0420",
             Self::ProfileEffectForbidden => "E0501",
             Self::ArchitecturalLayerViolation => "E0570",
@@ -204,6 +213,8 @@ impl DiagCode {
             Self::UnsatisfiedGenericBound => "RFC-0002",
             Self::InterfaceMethodMissing => "RFC-0004",
             Self::GenericArityMismatch => "RFC-0002",
+            Self::NonConstantMetaExpr => "RFC-0008",
+            Self::MetaConstEvalError => "RFC-0008",
             Self::ModuleNotFound => "RFC-0010",
             Self::SymbolNotExported => "RFC-0010",
             Self::CyclicModuleImport => "RFC-0010",
@@ -213,6 +224,7 @@ impl DiagCode {
             Self::FieldProjectionViolation => "RFC-0005",
             Self::NonExhaustiveSwitch => "RFC-0006",
             Self::UnreachableSwitchArm => "RFC-0006",
+            Self::PatternArityMismatch => "RFC-0006",
             Self::UnhandledErrorCall => "RFC-0006",
             Self::ProfileEffectForbidden => "RFC-0000",
             Self::ArchitecturalLayerViolation => "RFC-0010",
@@ -264,6 +276,8 @@ impl DiagCode {
             Self::UnsatisfiedGenericBound => "Generic type parameter does not satisfy required interface bound or uses undeclared method.",
             Self::InterfaceMethodMissing => "Type declares conformance to an interface but is missing a required method or its signature mismatches.",
             Self::GenericArityMismatch => "Wrong number of generic type arguments supplied.",
+            Self::NonConstantMetaExpr => "Expression in 'meta const', const generic argument, or array length is not a compile-time constant.",
+            Self::MetaConstEvalError => "Compile-time evaluation of 'meta const' expression failed (overflow, division by zero, or invalid length).",
             Self::ModuleNotFound => "Imported module path could not be resolved in the workspace.",
             Self::SymbolNotExported => "Referenced or imported symbol is private and not accessible outside its defining module.",
             Self::CyclicModuleImport => "Cyclic module import dependency detected.",
@@ -273,6 +287,7 @@ impl DiagCode {
             Self::FieldProjectionViolation => "'inout(...)' field-projected method accessed or mutated a field outside its declared projection list.",
             Self::NonExhaustiveSwitch => "Switch expression does not cover all possible patterns.",
             Self::UnreachableSwitchArm => "Switch arm is unreachable because previous arms already cover this pattern.",
+            Self::PatternArityMismatch => "Switch variant pattern binding count does not match the enum variant's payload arity.",
             Self::UnhandledErrorCall => "Error-producing call must be marked with 'try' or handled with 'catch'.",
             Self::ProfileEffectForbidden => "Effect is forbidden by active profile or profile intersection.",
             Self::ArchitecturalLayerViolation => "Import violates workspace layer boundaries.",
@@ -324,6 +339,8 @@ impl DiagCode {
             Self::UnsatisfiedGenericBound => Severity::Error,
             Self::InterfaceMethodMissing => Severity::Error,
             Self::GenericArityMismatch => Severity::Error,
+            Self::NonConstantMetaExpr => Severity::Error,
+            Self::MetaConstEvalError => Severity::Error,
             Self::ModuleNotFound => Severity::Error,
             Self::SymbolNotExported => Severity::Error,
             Self::CyclicModuleImport => Severity::Error,
@@ -333,6 +350,7 @@ impl DiagCode {
             Self::FieldProjectionViolation => Severity::Error,
             Self::NonExhaustiveSwitch => Severity::Error,
             Self::UnreachableSwitchArm => Severity::Error,
+            Self::PatternArityMismatch => Severity::Error,
             Self::UnhandledErrorCall => Severity::Error,
             Self::ProfileEffectForbidden => Severity::Error,
             Self::ArchitecturalLayerViolation => Severity::Error,
@@ -362,7 +380,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -388,6 +406,8 @@ impl DiagCode {
             "E0250" => Some(Self::UnsatisfiedGenericBound),
             "E0251" => Some(Self::InterfaceMethodMissing),
             "E0252" => Some(Self::GenericArityMismatch),
+            "E0260" => Some(Self::NonConstantMetaExpr),
+            "E0261" => Some(Self::MetaConstEvalError),
             "E0560" => Some(Self::ModuleNotFound),
             "E0561" => Some(Self::SymbolNotExported),
             "E0562" => Some(Self::CyclicModuleImport),
@@ -397,6 +417,7 @@ impl DiagCode {
             "E0330" => Some(Self::FieldProjectionViolation),
             "E0410" => Some(Self::NonExhaustiveSwitch),
             "E0411" => Some(Self::UnreachableSwitchArm),
+            "E0412" => Some(Self::PatternArityMismatch),
             "E0420" => Some(Self::UnhandledErrorCall),
             "E0501" => Some(Self::ProfileEffectForbidden),
             "E0570" => Some(Self::ArchitecturalLayerViolation),

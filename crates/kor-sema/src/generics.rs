@@ -94,15 +94,15 @@ impl Checker<'_> {
             .all(|method| self.methods.contains_key(&(owner, method.name)))
     }
 
-    /// Infers or resolves concrete type arguments for a generic call.
+    /// Infers or resolves concrete type/const arguments for a generic call.
     pub(crate) fn resolve_generic_args(
         &mut self,
         info: &crate::ty::FunctionInfo,
-        explicit: &[kor_hir::TypeRefSummary],
+        explicit: &[kor_hir::HirGenericArg],
         args: &[kor_hir::HirExprId],
         span: TextSpan,
         locals: &mut BTreeMap<SymId, crate::ownership::LocalInfo>,
-    ) -> Vec<Ty> {
+    ) -> Vec<crate::ty::GenericArgVal> {
         let count = info.generic_params.len();
         if !explicit.is_empty() {
             if explicit.len() != count {
@@ -114,12 +114,13 @@ impl Checker<'_> {
                         explicit.len()
                     ),
                 );
-                return vec![Ty::Error; count];
+                return vec![crate::ty::GenericArgVal::Ty(Ty::Error); count];
             }
-            return explicit
-                .iter()
-                .map(|summary| self.ty_from_summary(Some(summary)))
-                .collect();
+            let mut concrete = Vec::with_capacity(count);
+            for (param, arg) in info.generic_params.iter().zip(explicit) {
+                concrete.push(self.resolve_explicit_arg(param, arg, span));
+            }
+            return concrete;
         }
         let mut resolved = BTreeMap::<u32, Ty>::new();
         for (index, arg) in args.iter().enumerate() {
@@ -137,26 +138,102 @@ impl Checker<'_> {
                 );
             }
         }
-        let mut concrete = vec![Ty::Error; count];
-        for (name, param) in &info.generic_params {
-            let Ty::TypeParam { index, .. } = param else {
-                continue;
-            };
-            let Some(slot) = concrete.get_mut(*index as usize) else {
-                continue;
-            };
-            match resolved.get(index).cloned() {
-                Some(ty) => *slot = ty,
-                None => {
+        let mut concrete = vec![crate::ty::GenericArgVal::Ty(Ty::Error); count];
+        for (position, param) in info.generic_params.iter().enumerate() {
+            match param {
+                crate::ty::GenericParamInfo::Type { name, .. } => {
+                    match resolved.get(&(u32::try_from(position).unwrap_or(u32::MAX))) {
+                        Some(ty) => concrete[position] = crate::ty::GenericArgVal::Ty(ty.clone()),
+                        None => self.error(
+                            DiagCode::TypeMismatch,
+                            span,
+                            format!("cannot infer generic parameter `{}`", self.resolve(*name)),
+                        ),
+                    }
+                }
+                crate::ty::GenericParamInfo::MetaConst { name, .. } => {
                     self.error(
                         DiagCode::TypeMismatch,
                         span,
-                        format!("cannot infer generic parameter `{}`", self.resolve(*name)),
+                        format!(
+                            "cannot infer const generic parameter `{}`",
+                            self.resolve(*name)
+                        ),
                     );
                 }
             }
         }
         concrete
+    }
+
+    pub(crate) fn resolve_explicit_arg(
+        &mut self,
+        param: &crate::ty::GenericParamInfo,
+        arg: &kor_hir::HirGenericArg,
+        span: TextSpan,
+    ) -> crate::ty::GenericArgVal {
+        match param {
+            crate::ty::GenericParamInfo::Type { .. } => match arg {
+                kor_hir::HirGenericArg::Type(summary) => {
+                    crate::ty::GenericArgVal::Ty(self.ty_from_summary(Some(summary)))
+                }
+                kor_hir::HirGenericArg::Int(_) | kor_hir::HirGenericArg::Bool(_) => {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "expected a type argument, found a constant",
+                    );
+                    crate::ty::GenericArgVal::Ty(Ty::Error)
+                }
+            },
+            crate::ty::GenericParamInfo::MetaConst { ty, name } => {
+                match self.const_arg_value(arg) {
+                    Some(value) => {
+                        let matches = match (&value, ty) {
+                            (crate::ty::ConstVal::Int(_), declared) => declared.is_integer(),
+                            (crate::ty::ConstVal::Bool(_), declared) => *declared == Ty::Bool,
+                            (crate::ty::ConstVal::Param(_), declared) => declared.is_integer(),
+                        };
+                        if !matches {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                span,
+                                format!(
+                                    "const argument for `{}` has the wrong type",
+                                    self.resolve(*name)
+                                ),
+                            );
+                        }
+                        crate::ty::GenericArgVal::Const(value)
+                    }
+                    None => {
+                        self.error(
+                            DiagCode::NonConstantMetaExpr,
+                            span,
+                            format!(
+                                "generic argument for `{}` must be a compile-time constant",
+                                self.resolve(*name)
+                            ),
+                        );
+                        crate::ty::GenericArgVal::Const(crate::ty::ConstVal::Int(0))
+                    }
+                }
+            }
+        }
+    }
+
+    fn const_arg_value(&self, arg: &kor_hir::HirGenericArg) -> Option<crate::ty::ConstVal> {
+        match arg {
+            kor_hir::HirGenericArg::Int(value) => Some(crate::ty::ConstVal::Int(*value)),
+            kor_hir::HirGenericArg::Bool(value) => Some(crate::ty::ConstVal::Bool(*value)),
+            kor_hir::HirGenericArg::Type(summary) => {
+                let symbol = self.interner.intern(summary.name.trim());
+                if let Some(index) = self.const_params.get(&symbol) {
+                    return Some(crate::ty::ConstVal::Param(*index));
+                }
+                self.meta_values.get(&symbol).cloned()
+            }
+        }
     }
 
     fn unify_generic(
@@ -185,7 +262,13 @@ impl Checker<'_> {
                 },
             ) if base == actual_base => {
                 for (param_arg, actual_arg) in param_args.iter().zip(actual_args) {
-                    self.unify_generic(param_arg, actual_arg, resolved, conflict);
+                    if let (
+                        crate::ty::GenericArgVal::Ty(param_ty),
+                        crate::ty::GenericArgVal::Ty(actual_ty),
+                    ) = (param_arg, actual_arg)
+                    {
+                        self.unify_generic(param_ty, actual_ty, resolved, conflict);
+                    }
                 }
             }
             (Ty::Ptr { inner, .. }, Ty::Ptr { inner: other, .. })

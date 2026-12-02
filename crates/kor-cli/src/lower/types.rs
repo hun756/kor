@@ -5,7 +5,7 @@ use kor_kir::{KirBuilder, KirType, KirTypeId};
 use kor_sema::Ty;
 
 use super::LowerError;
-use super::mono::{GlobalTypeArena, MonoRuntime, MonoTy, mangle_mono_ty};
+use super::mono::{GlobalTypeArena, MonoArrayLen, MonoRuntime, MonoTy, mangle_mono_ty};
 
 pub(super) fn resolve(interner: &Interner, symbol: SymId) -> String {
     interner.resolve(symbol, str::to_string)
@@ -24,7 +24,7 @@ pub(super) fn mono_of(arena: &GlobalTypeArena, module_idx: usize, ty: &Ty) -> Mo
 pub(super) fn mono_substituted(
     arena: &GlobalTypeArena,
     module_idx: usize,
-    subst: &[MonoTy],
+    subst: &[super::mono::MonoArg],
     ty: &Ty,
 ) -> MonoTy {
     super::mono::substitute_mono_ty(&arena.mono_of(module_idx, ty), subst)
@@ -32,7 +32,11 @@ pub(super) fn mono_substituted(
 
 pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
     let base = ty_from_name(&summary.name);
-    let mut ty = if let Some(len) = summary.array_len {
+    let mut ty = if let Some(len) = &summary.array_len {
+        let len = match len {
+            kor_hir::ArrayLenSummary::Literal(value) => kor_sema::ArrayLen::Concrete(*value),
+            kor_hir::ArrayLenSummary::Expr { .. } => kor_sema::ArrayLen::Concrete(0),
+        };
         Ty::Array {
             elem: Box::new(base),
             len,
@@ -96,6 +100,27 @@ pub(super) fn monoty_is_aggregate(ty: &MonoTy) -> bool {
     matches!(ty, MonoTy::Aggregate(_) | MonoTy::GenericApp { .. })
 }
 
+/// Tagged-union metadata for an enum value type.
+pub(super) fn tagged_enum_info<'a>(
+    arena: &'a GlobalTypeArena,
+    ty: &MonoTy,
+) -> Option<&'a super::mono::GlobalEnumInfo> {
+    let MonoTy::Enum(id) = ty else {
+        return None;
+    };
+    arena.enum_info(*id).filter(|info| info.is_tagged_union)
+}
+
+/// Aggregate-like values are passed and copied by pointer.
+pub(super) fn monoty_is_aggregate_like(arena: &GlobalTypeArena, ty: &MonoTy) -> bool {
+    monoty_is_aggregate(ty) || tagged_enum_info(arena, ty).is_some()
+}
+
+/// Values represented as pointers to inline storage (aggregates and arrays).
+pub(super) fn monoty_is_place_value(arena: &GlobalTypeArena, ty: &MonoTy) -> bool {
+    monoty_is_aggregate_like(arena, ty) || matches!(ty, MonoTy::Array { .. })
+}
+
 pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> KirTypeId {
     let ty = match ty {
         MonoTy::Void | MonoTy::Never => KirType::Void,
@@ -148,9 +173,13 @@ pub(super) fn kir_type_from_mono(
     if let MonoTy::Array { elem, len } = ty {
         let elem_ty = kir_type_from_mono(builder, arena, mono, elem)?;
         let (stride, align) = mono_size_align(arena, elem);
+        let len = match len {
+            MonoArrayLen::Concrete(value) => *value,
+            MonoArrayLen::Param(_) => 0,
+        };
         return Ok(builder.ty(KirType::Array {
             elem: elem_ty,
-            len: *len,
+            len,
             stride,
             align,
         }));
@@ -163,11 +192,17 @@ pub(super) fn kir_type_from_mono(
         }));
     }
     if let MonoTy::Enum(id) = ty {
-        let backing = arena
-            .enum_info(*id)
-            .map(|info| info.backing_ty.clone())
-            .unwrap_or(MonoTy::U8);
-        return Ok(kir_scalar_from_mono(builder, &backing));
+        let Some(info) = arena.enum_info(*id) else {
+            return Ok(kir_scalar_from_mono(builder, &MonoTy::U8));
+        };
+        if info.is_tagged_union {
+            let union_ty = kir_union_from_mono(builder, arena, mono, ty)?;
+            return Ok(builder.ty(KirType::Ptr {
+                pointee: union_ty,
+                mutable: true,
+            }));
+        }
+        return Ok(kir_scalar_from_mono(builder, &info.backing_ty));
     }
     Ok(kir_scalar_from_mono(builder, ty))
 }
@@ -185,6 +220,16 @@ pub(super) fn kir_param_from_mono(
         let struct_ty = kir_struct_from_mono(builder, arena, mono, ty)?;
         return Ok(builder.ty(KirType::Ptr {
             pointee: struct_ty,
+            mutable,
+        }));
+    }
+    if let MonoTy::Enum(id) = ty
+        && let Some(info) = arena.enum_info(*id)
+        && info.is_tagged_union
+    {
+        let union_ty = kir_union_from_mono(builder, arena, mono, ty)?;
+        return Ok(builder.ty(KirType::Ptr {
+            pointee: union_ty,
             mutable,
         }));
     }
@@ -207,6 +252,26 @@ pub(super) fn kir_field_from_mono(
 ) -> Result<KirTypeId, LowerError> {
     if monoty_is_aggregate(ty) {
         return kir_struct_from_mono(builder, arena, mono, ty);
+    }
+    if let MonoTy::Enum(id) = ty
+        && let Some(info) = arena.enum_info(*id)
+        && info.is_tagged_union
+    {
+        return kir_union_from_mono(builder, arena, mono, ty);
+    }
+    if let MonoTy::Array { elem, len } = ty {
+        let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
+        let (stride, align) = mono_size_align(arena, elem);
+        let len = match len {
+            MonoArrayLen::Concrete(value) => *value,
+            MonoArrayLen::Param(_) => 0,
+        };
+        return Ok(builder.ty(KirType::Array {
+            elem: elem_ty,
+            len,
+            stride,
+            align,
+        }));
     }
     if let MonoTy::Ptr { inner, mutable } = ty {
         let pointee = kir_type_from_mono(builder, arena, mono, inner)?;
@@ -248,6 +313,61 @@ pub(super) fn kir_struct_from_mono(
     Ok(id)
 }
 
+/// Builds (and caches) the inline `KirType::TaggedUnion` for an enum type.
+pub(super) fn kir_union_from_mono(
+    builder: &mut KirBuilder,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
+    let key = mangle_mono_ty(ty, arena);
+    if let Some(cached) = mono.kir_unions.get(&key).copied() {
+        return Ok(cached);
+    }
+    let MonoTy::Enum(id) = ty else {
+        return Err(LowerError::new("tagged union type is not an enum"));
+    };
+    let info = arena
+        .enum_info(*id)
+        .cloned()
+        .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
+    let tag_ty = kir_scalar_from_mono(builder, &info.backing_ty);
+    let mut variants = Vec::with_capacity(info.variants.len());
+    for (index, (_, fields)) in info.variants.iter().enumerate() {
+        let mut field_tys = Vec::with_capacity(fields.len());
+        for field in fields {
+            field_tys.push(kir_field_from_mono(builder, arena, mono, field)?);
+        }
+        variants.push(kor_kir::KirUnionVariant {
+            fields: field_tys,
+            field_offsets: info.variant_offsets.get(index).cloned().unwrap_or_default(),
+        });
+    }
+    let id = builder.ty(KirType::TaggedUnion {
+        name: key.clone(),
+        tag_ty,
+        variants,
+        size: info.size,
+        align: info.align,
+    });
+    mono.kir_unions.insert(key, id);
+    Ok(id)
+}
+
+/// Inline KIR type for an aggregate-like value (struct or tagged union).
+pub(super) fn kir_inline_aggregate_from_mono(
+    builder: &mut KirBuilder,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
+    if tagged_enum_info(arena, ty).is_some() {
+        kir_union_from_mono(builder, arena, mono, ty)
+    } else {
+        kir_struct_from_mono(builder, arena, mono, ty)
+    }
+}
+
 /// Byte stride and alignment of a mono type.
 pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32) {
     match ty {
@@ -265,10 +385,11 @@ pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32
         }
         MonoTy::Array { elem, len } => {
             let (size, align) = mono_size_align(arena, elem);
-            (
-                size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
-                align,
-            )
+            let count = match len {
+                MonoArrayLen::Concrete(value) => u32::try_from(*value).unwrap_or(u32::MAX),
+                MonoArrayLen::Param(_) => 0,
+            };
+            (size.saturating_mul(count), align)
         }
         MonoTy::Slice { .. } => (16, 8),
         MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } => arena
@@ -277,7 +398,13 @@ pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32
             .unwrap_or((0, 1)),
         MonoTy::Enum(id) => arena
             .enum_info(*id)
-            .map(|info| mono_size_align(arena, &info.backing_ty))
+            .map(|info| {
+                if info.is_tagged_union {
+                    (info.size, info.align)
+                } else {
+                    mono_size_align(arena, &info.backing_ty)
+                }
+            })
             .unwrap_or((1, 1)),
         MonoTy::TypeParam(_) | MonoTy::Void | MonoTy::Never => (0, 1),
     }

@@ -1,10 +1,10 @@
-//! Exhaustive switch checking: patterns, coverage, and linear symmetry.
+//! Exhaustive switch checking: patterns, bindings, coverage, and linear symmetry.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirSwitchArm, HirSwitchPattern};
+use kor_hir::{HirExprId, HirExprKind, HirSwitchArm, HirSwitchPattern};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState};
@@ -17,6 +17,11 @@ enum SwitchKey {
     Int(i128),
 }
 
+struct ArmPlan {
+    locals: BTreeMap<SymId, LocalInfo>,
+    bindings: Vec<(SymId, Ty)>,
+}
+
 impl Checker<'_> {
     pub(crate) fn check_switch(
         &mut self,
@@ -25,6 +30,10 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let explicit_move = matches!(
+            self.hir.exprs.get(scrutinee).map(|expr| &expr.kind),
+            Some(HirExprKind::Move(_))
+        );
         let scrutinee_ty = self.check_expr(scrutinee, None, locals);
         if scrutinee_ty == Ty::Error {
             for arm in arms {
@@ -35,6 +44,7 @@ impl Checker<'_> {
 
         let mut covered = BTreeSet::new();
         let mut wildcard_at = None;
+        let mut plans = Vec::with_capacity(arms.len());
         for (index, arm) in arms.iter().enumerate() {
             if wildcard_at.is_some() {
                 self.error(
@@ -43,27 +53,49 @@ impl Checker<'_> {
                     "switch arm is unreachable after a wildcard arm",
                 );
             }
+            let mut arm_locals = locals.clone();
+            let mut bindings = Vec::new();
             match &arm.pattern {
                 HirSwitchPattern::Wildcard => {
                     if wildcard_at.is_none() {
                         wildcard_at = Some(index);
                     }
                 }
-                HirSwitchPattern::DotVariant(name) => {
-                    self.check_variant_pattern(&scrutinee_ty, *name, arm.span, &mut covered);
+                HirSwitchPattern::DotVariant {
+                    variant,
+                    bindings: pattern_bindings,
+                } => {
+                    bindings = self.check_variant_pattern(
+                        &scrutinee_ty,
+                        None,
+                        *variant,
+                        pattern_bindings.as_deref(),
+                        arm.span,
+                        explicit_move,
+                        &mut covered,
+                        &mut arm_locals,
+                    );
                 }
-                HirSwitchPattern::EnumVariant { enum_name, variant } => match &scrutinee_ty {
+                HirSwitchPattern::EnumVariant {
+                    enum_name,
+                    variant,
+                    bindings: pattern_bindings,
+                } => match &scrutinee_ty {
                     Ty::Enum(id) => {
                         let matches_enum = self
                             .enums
                             .get(*id)
                             .is_some_and(|info| info.name == *enum_name);
                         if matches_enum {
-                            self.check_variant_pattern(
+                            bindings = self.check_variant_pattern(
                                 &scrutinee_ty,
+                                Some(*enum_name),
                                 *variant,
+                                pattern_bindings.as_deref(),
                                 arm.span,
+                                explicit_move,
                                 &mut covered,
+                                &mut arm_locals,
                             );
                         } else {
                             self.error(
@@ -114,6 +146,10 @@ impl Checker<'_> {
                     }
                 }
             }
+            plans.push(ArmPlan {
+                locals: arm_locals,
+                bindings,
+            });
         }
 
         match &scrutinee_ty {
@@ -126,8 +162,8 @@ impl Checker<'_> {
                         .unwrap_or_default();
                     let missing = variants
                         .iter()
-                        .filter(|variant| !covered.contains(&SwitchKey::Variant(**variant)))
-                        .map(|variant| self.resolve(*variant))
+                        .filter(|variant| !covered.contains(&SwitchKey::Variant(variant.name)))
+                        .map(|variant| self.resolve(variant.name))
                         .collect::<Vec<_>>();
                     if !missing.is_empty() {
                         self.error(
@@ -172,9 +208,25 @@ impl Checker<'_> {
         let mut common: Option<Ty> = None;
         let mut first_states: Option<BTreeMap<SymId, LocalInfo>> = None;
         let mut symmetry_reported = BTreeSet::new();
-        for arm in arms {
-            let mut arm_locals = locals.clone();
+        for (arm, plan) in arms.iter().zip(plans) {
+            let mut arm_locals = plan.locals;
             let arm_ty = self.check_expr(arm.body, None, &mut arm_locals);
+            for (name, ty) in &plan.bindings {
+                let live = matches!(
+                    arm_locals.get(name).map(|local| local.state),
+                    Some(OwnershipState::Live)
+                );
+                if live && self.is_linear_ty(ty) {
+                    self.error(
+                        DiagCode::UnconsumedLinearResource,
+                        arm.span,
+                        format!(
+                            "linear payload `{}` is not consumed in this switch arm",
+                            self.resolve(*name)
+                        ),
+                    );
+                }
+            }
             common = Some(match common {
                 None => arm_ty.clone(),
                 Some(previous) => self.unify_branches(previous, arm_ty.clone(), arm.span),
@@ -233,41 +285,112 @@ impl Checker<'_> {
         common.unwrap_or(Ty::Void)
     }
 
+    /// Validates one variant pattern and binds its payload fields.
+    #[allow(clippy::too_many_arguments)]
     fn check_variant_pattern(
         &mut self,
         scrutinee_ty: &Ty,
+        enum_name: Option<SymId>,
         variant: SymId,
+        pattern_bindings: Option<&[Option<SymId>]>,
         span: TextSpan,
+        explicit_move: bool,
         covered: &mut BTreeSet<SwitchKey>,
-    ) {
-        match scrutinee_ty {
-            Ty::Enum(id) => {
-                let known = self
-                    .enums
-                    .get(*id)
-                    .is_some_and(|info| info.variants.contains(&variant));
-                if !known {
-                    self.error(
-                        DiagCode::UndefinedSymbol,
-                        span,
-                        format!("unknown enum variant `{}`", self.resolve(variant)),
+        arm_locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Vec<(SymId, Ty)> {
+        let Ty::Enum(id) = scrutinee_ty else {
+            if *scrutinee_ty != Ty::Error {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "variant pattern requires an enum scrutinee",
+                );
+            }
+            return Vec::new();
+        };
+        let Some(info) = self.enums.get(*id).cloned() else {
+            return Vec::new();
+        };
+        let Some((_, variant_info)) = info
+            .variant(variant)
+            .map(|(index, variant)| (index, variant.clone()))
+        else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    enum_name.map_or_else(|| self.resolve(info.name), |name| self.resolve(name)),
+                    self.resolve(variant)
+                ),
+            );
+            return Vec::new();
+        };
+        if !covered.insert(SwitchKey::Variant(variant)) {
+            self.error(
+                DiagCode::UnreachableSwitchArm,
+                span,
+                "switch arm repeats an already covered variant",
+            );
+        }
+        let arity = variant_info.fields.len();
+        let binding_count = pattern_bindings.map(<[Option<SymId>]>::len);
+        let arity_ok = match binding_count {
+            Some(count) => count == arity,
+            None => arity == 0,
+        };
+        if !arity_ok {
+            self.error(
+                DiagCode::PatternArityMismatch,
+                span,
+                format!(
+                    "variant `{}` expects {} binding(s), found {}",
+                    self.resolve(variant),
+                    arity,
+                    binding_count.unwrap_or(0)
+                ),
+            );
+        }
+        let mut bound = Vec::new();
+        for (index, field_ty) in variant_info.fields.iter().enumerate() {
+            let binding = pattern_bindings
+                .and_then(|bindings| bindings.get(index))
+                .copied()
+                .flatten();
+            match binding {
+                Some(name) => {
+                    if !explicit_move && self.is_move_only_ty(field_ty) {
+                        self.error(
+                            DiagCode::ImplicitCopyOfMoveOnly,
+                            span,
+                            "switching without `move` would copy a move-only payload",
+                        );
+                    }
+                    arm_locals.insert(
+                        name,
+                        LocalInfo {
+                            ty: field_ty.clone(),
+                            mutable: false,
+                            state: OwnershipState::Live,
+                        },
                     );
-                    return;
+                    bound.push((name, field_ty.clone()));
                 }
-                if !covered.insert(SwitchKey::Variant(variant)) {
-                    self.error(
-                        DiagCode::UnreachableSwitchArm,
-                        span,
-                        "switch arm repeats an already covered variant",
-                    );
+                None => {
+                    if self.is_linear_ty(field_ty) {
+                        self.error(
+                            DiagCode::UnconsumedLinearResource,
+                            span,
+                            format!(
+                                "linear payload field {} of `{}` is discarded",
+                                index,
+                                self.resolve(variant)
+                            ),
+                        );
+                    }
                 }
             }
-            Ty::Error => {}
-            _ => self.error(
-                DiagCode::TypeMismatch,
-                span,
-                "variant pattern requires an enum scrutinee",
-            ),
         }
+        bound
     }
 }

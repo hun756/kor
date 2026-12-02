@@ -1,6 +1,6 @@
 //! KBC2 type encoding and decoding.
 
-use crate::types::{KirType, KirTypeId, StateKind};
+use crate::types::{KirType, KirTypeId, KirUnionVariant, StateKind};
 
 use super::KbcError;
 use super::codec::{Reader, read_idx, write_string, write_u8, write_u32, write_u64};
@@ -99,6 +99,30 @@ pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
             write_u32(output, elem.raw_u32());
             write_u8(output, u8::from(*mutable));
         }
+        KirType::TaggedUnion {
+            name,
+            tag_ty,
+            variants,
+            size,
+            align,
+        } => {
+            write_u8(output, 23);
+            write_string(output, name);
+            write_u32(output, tag_ty.raw_u32());
+            write_u32(output, variants.len() as u32);
+            for variant in variants {
+                write_u32(output, variant.fields.len() as u32);
+                for field in &variant.fields {
+                    write_u32(output, field.raw_u32());
+                }
+                write_u32(output, variant.field_offsets.len() as u32);
+                for offset in &variant.field_offsets {
+                    write_u32(output, *offset);
+                }
+            }
+            write_u32(output, *size);
+            write_u32(output, *align);
+        }
     }
 }
 
@@ -168,6 +192,33 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
             elem: read_idx(reader)?,
             mutable: reader.u8()? != 0,
         },
+        23 => {
+            let name = reader.string()?;
+            let tag_ty = read_idx(reader)?;
+            let count = reader.u32()? as usize;
+            let mut variants = Vec::with_capacity(count);
+            for _ in 0..count {
+                let fields = read_type_ids(reader)?;
+                let offset_count = reader.u32()? as usize;
+                let mut field_offsets = Vec::with_capacity(offset_count);
+                for _ in 0..offset_count {
+                    field_offsets.push(reader.u32()?);
+                }
+                variants.push(KirUnionVariant {
+                    fields,
+                    field_offsets,
+                });
+            }
+            let size = reader.u32()?;
+            let align = reader.u32()?;
+            KirType::TaggedUnion {
+                name,
+                tag_ty,
+                variants,
+                size,
+                align,
+            }
+        }
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }

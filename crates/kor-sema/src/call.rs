@@ -4,17 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, PROFILE_GPU, ParamMode, ReceiverMode, TypeRefSummary};
+use kor_hir::{HirExprId, HirExprKind, HirGenericArg, PROFILE_GPU, ParamMode, ReceiverMode};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
-use crate::ty::{FunctionInfo, Ty};
+use crate::ty::{FunctionInfo, GenericArgVal, GenericParamInfo, Ty};
 
 impl Checker<'_> {
     pub(crate) fn check_call(
         &mut self,
         callee: SymId,
-        type_args: &[TypeRefSummary],
+        type_args: &[HirGenericArg],
         args: &[HirExprId],
         expr_id: HirExprId,
         span: TextSpan,
@@ -82,14 +82,16 @@ impl Checker<'_> {
             let concrete = self.resolve_generic_args(&info, type_args, args, span, locals);
             let bounds = info
                 .generic_params
-                .values()
+                .iter()
                 .filter_map(|param| match param {
-                    Ty::TypeParam { bounds, .. } => Some(bounds.clone()),
-                    _ => None,
+                    GenericParamInfo::Type { bounds, .. } => Some(bounds.clone()),
+                    GenericParamInfo::MetaConst { .. } => None,
                 })
                 .collect::<Vec<_>>();
-            for (ty, bound) in concrete.iter().zip(bounds.iter()) {
-                self.check_bounds(ty, bound, span);
+            for (arg, bound) in concrete.iter().zip(bounds.iter()) {
+                if let GenericArgVal::Ty(ty) = arg {
+                    self.check_bounds(ty, bound, span);
+                }
             }
             self.instantiated_calls.insert(expr_id, concrete.clone());
             let substituted = info.substituted(&concrete);
@@ -100,12 +102,14 @@ impl Checker<'_> {
         info.ret
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_method_call(
         &mut self,
         receiver: HirExprId,
         method: SymId,
-        _type_args: &[TypeRefSummary],
+        _type_args: &[HirGenericArg],
         args: &[HirExprId],
+        expr_id: HirExprId,
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
@@ -131,6 +135,13 @@ impl Checker<'_> {
                 return Ty::Error;
             }
             return Ty::I32;
+        }
+        if !explicit_move
+            && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
+            && self.enum_ids.contains_key(name)
+            && !locals.contains_key(name)
+        {
+            return self.check_variant_construct(*name, method, args, expr_id, span, locals);
         }
         let static_inst = match receiver_expr.map(|expr| &expr.kind) {
             Some(HirExprKind::TypeInst { base, type_args }) => {
@@ -193,7 +204,7 @@ impl Checker<'_> {
                         error_symbols: BTreeSet::new(),
                         profiles: kor_hir::ProfileSet::default(),
                         receiver_mode: required.receiver_mode.clone(),
-                        generic_params: BTreeMap::new(),
+                        generic_params: Vec::new(),
                     };
                     self.check_signature(&info, args, span, locals);
                     return info.ret;
@@ -351,10 +362,61 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn check_variant_construct(
+        &mut self,
+        enum_name: SymId,
+        variant: SymId,
+        args: &[HirExprId],
+        expr_id: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Some(enum_id) = self.enum_ids.get(&enum_name).copied() else {
+            return Ty::Error;
+        };
+        let Some(info) = self.enums.get(enum_id).cloned() else {
+            return Ty::Error;
+        };
+        let Some((index, variant_info)) = info
+            .variant(variant)
+            .map(|(index, variant)| (index, variant.clone()))
+        else {
+            self.error(
+                DiagCode::UndefinedSymbol,
+                span,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    self.resolve(enum_name),
+                    self.resolve(variant)
+                ),
+            );
+            return Ty::Error;
+        };
+        if variant_info.fields.len() != args.len() {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                format!(
+                    "variant `{}` expects {} field(s), found {}",
+                    self.resolve(variant),
+                    variant_info.fields.len(),
+                    args.len()
+                ),
+            );
+        }
+        for (arg, field_ty) in args.iter().zip(&variant_info.fields) {
+            let actual = self.check_expr(*arg, Some(field_ty.clone()), locals);
+            self.require_type(actual, field_ty.clone(), *arg);
+        }
+        self.variant_calls.insert(expr_id, (enum_id, index));
+        Ty::Enum(enum_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_static_method_generic(
         &mut self,
         type_name: SymId,
-        type_args: &[TypeRefSummary],
+        type_args: &[HirGenericArg],
         method: SymId,
         args: &[HirExprId],
         receiver: HirExprId,
@@ -380,12 +442,14 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        let concrete = type_args
-            .iter()
-            .map(|summary| self.ty_from_summary(Some(summary)))
-            .collect::<Vec<_>>();
-        for ((_, bounds), ty) in info.generic_params.iter().zip(&concrete) {
-            self.check_bounds(ty, bounds, span);
+        let mut concrete = Vec::with_capacity(type_args.len());
+        for (param, arg) in info.generic_params.iter().zip(type_args) {
+            let value = self.resolve_explicit_arg(param, arg, span);
+            if let (GenericParamInfo::Type { bounds, .. }, GenericArgVal::Ty(ty)) = (param, &value)
+            {
+                self.check_bounds(ty, bounds, span);
+            }
+            concrete.push(value);
         }
         self.instantiated_types.insert(receiver, concrete.clone());
         let Some(method_info) = self.methods.get(&(type_name, method)).cloned() else {

@@ -13,6 +13,12 @@ pub enum StateKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KirUnionVariant {
+    pub fields: Vec<KirTypeId>,
+    pub field_offsets: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KirType {
     Void,
     Bool,
@@ -49,6 +55,13 @@ pub enum KirType {
         size: u32,
         align: u32,
         offsets: Vec<u32>,
+    },
+    TaggedUnion {
+        name: String,
+        tag_ty: KirTypeId,
+        variants: Vec<KirUnionVariant>,
+        size: u32,
+        align: u32,
     },
     Linear(KirTypeId),
     State(StateKind),

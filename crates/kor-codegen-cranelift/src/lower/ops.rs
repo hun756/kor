@@ -92,6 +92,12 @@ impl FunctionLowerer<'_, '_, '_> {
                 byte_offset,
                 ..
             } => self.lower_field_ptr(*base_ptr, *byte_offset, results),
+            KirOp::TagPtr { base_ptr } => self.lower_tag_ptr(*base_ptr, results),
+            KirOp::VariantFieldPtr {
+                base_ptr,
+                byte_offset,
+                ..
+            } => self.lower_variant_field_ptr(*base_ptr, *byte_offset, results),
             KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
             KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
             KirOp::Consume(value) => {

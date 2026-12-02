@@ -13,7 +13,8 @@ use kor_hir::{ItemTree, ProfileSet, ReceiverMode, TypeDeclKind, Visibility};
 
 use crate::layout::{TypeId, TypeInfo, TypeLayout};
 use crate::ty::{
-    EnumId, EnumInfo, FunctionSignature, ImportedFunction, QualifiedSymbol, Ty, TypedModule,
+    EnumId, EnumInfo, EnumVariantInfo, FunctionSignature, GenericArgVal, GenericParamInfo,
+    ImportedFunction, MetaConstValue, QualifiedSymbol, Ty, TypedModule,
 };
 use crate::{Checker, FunctionInfo};
 
@@ -24,6 +25,7 @@ pub enum ImportedKind {
     Enum,
     Unit,
     Interface,
+    MetaConst,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +76,7 @@ impl Checker<'_> {
                     ImportedKind::Enum => self.merge_enum(module, selector, &mut remap),
                     ImportedKind::Type => self.merge_type(module, selector, &mut remap),
                     ImportedKind::Interface => self.merge_interface(module, selector),
+                    ImportedKind::MetaConst => self.merge_meta(module, selector),
                     ImportedKind::Function => self.merge_function(module, selector, &mut remap),
                 }
             }
@@ -174,6 +177,21 @@ impl Checker<'_> {
         }
     }
 
+    fn merge_meta(&mut self, module: &ImportedModule, selector: &ImportedSelector) {
+        if let Some(value) = module.typed.meta_consts.get(&selector.name).cloned() {
+            self.meta_values.insert(selector.alias, value.value.clone());
+            self.meta_types.insert(selector.alias, value.ty.clone());
+            self.meta_consts.insert(
+                selector.alias,
+                MetaConstValue {
+                    ty: value.ty,
+                    value: value.value,
+                    visibility: Visibility::Internal,
+                },
+            );
+        }
+    }
+
     fn merge_function(
         &mut self,
         module: &ImportedModule,
@@ -260,7 +278,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
-            generic_params: generic_params_map(&function.generic_params),
+            generic_params: function.generic_params.clone(),
         }
     }
 
@@ -269,7 +287,7 @@ impl Checker<'_> {
         module: &ImportedModule,
         signature: &FunctionSignature,
         receiver_mode: Option<ReceiverMode>,
-        generic_params: &[(SymId, Vec<SymId>)],
+        generic_params: &[GenericParamInfo],
     ) -> FunctionInfo {
         let enum_names = module
             .typed
@@ -293,7 +311,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: module.typed.profiles,
             receiver_mode,
-            generic_params: generic_params_map(generic_params),
+            generic_params: generic_params.to_vec(),
         }
     }
 
@@ -354,7 +372,12 @@ impl Checker<'_> {
                 base: self.import_type(remap, module, *base, None),
                 args: args
                     .iter()
-                    .map(|arg| self.import_ty(remap, module, arg))
+                    .map(|arg| match arg {
+                        GenericArgVal::Ty(inner) => {
+                            GenericArgVal::Ty(self.import_ty(remap, module, inner))
+                        }
+                        GenericArgVal::Const(value) => GenericArgVal::Const(value.clone()),
+                    })
                     .collect(),
             },
             Ty::Enum(id) => Ty::Enum(self.import_enum(remap, module, *id, None)),
@@ -421,15 +444,36 @@ impl Checker<'_> {
                 backing: Ty::U8,
                 variants: Vec::new(),
                 span: kor_base::TextSpan::new(0, 0),
+                payload_offset: None,
+                variant_offsets: Vec::new(),
+                size: 1,
+                align: 1,
                 origin_module: Some(module.typed.module_path.clone().unwrap_or_default()),
             });
         };
+        let variants = info
+            .variants
+            .iter()
+            .map(|variant| EnumVariantInfo {
+                name: variant.name,
+                fields: variant
+                    .fields
+                    .iter()
+                    .map(|ty| self.import_ty(remap, module, ty))
+                    .collect(),
+                span: variant.span,
+            })
+            .collect();
         let local = self.enums.alloc(EnumInfo {
             name: alias.unwrap_or(info.name),
             visibility: info.visibility,
             backing: Ty::U8,
-            variants: info.variants.clone(),
+            variants,
             span: info.span,
+            payload_offset: info.payload_offset,
+            variant_offsets: info.variant_offsets.clone(),
+            size: info.size,
+            align: info.align,
             origin_module: Some(
                 info.origin_module
                     .clone()
@@ -449,23 +493,7 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::Enum => 1,
         ImportedKind::Type => 2,
         ImportedKind::Interface => 3,
-        ImportedKind::Function => 4,
+        ImportedKind::MetaConst => 4,
+        ImportedKind::Function => 5,
     }
-}
-
-fn generic_params_map(params: &[(SymId, Vec<SymId>)]) -> BTreeMap<SymId, Ty> {
-    params
-        .iter()
-        .enumerate()
-        .map(|(index, (name, bounds))| {
-            (
-                *name,
-                Ty::TypeParam {
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    name: *name,
-                    bounds: bounds.clone(),
-                },
-            )
-        })
-        .collect()
 }

@@ -22,6 +22,20 @@ pub(super) struct GlobalTypeId(pub usize);
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct GlobalEnumId(pub usize);
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum MonoArrayLen {
+    Concrete(u64),
+    Param(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MonoArg {
+    Ty(MonoTy),
+    ConstInt(i128),
+    /// Unresolved const generic parameter inside a generic body.
+    Param(u32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MonoTy {
     Void,
@@ -45,7 +59,7 @@ pub(super) enum MonoTy {
     Option(Box<MonoTy>),
     Array {
         elem: Box<MonoTy>,
-        len: u64,
+        len: MonoArrayLen,
     },
     Slice {
         elem: Box<MonoTy>,
@@ -54,7 +68,7 @@ pub(super) enum MonoTy {
     Aggregate(GlobalTypeId),
     GenericApp {
         base: GlobalTypeId,
-        args: Vec<MonoTy>,
+        args: Vec<MonoArg>,
     },
     Enum(GlobalEnumId),
     TypeParam(u32),
@@ -81,7 +95,11 @@ pub(super) struct GlobalTypeInfo {
 pub(super) struct GlobalEnumInfo {
     pub name_text: String,
     pub backing_ty: MonoTy,
-    pub variants: Vec<SymId>,
+    pub variants: Vec<(SymId, Vec<MonoTy>)>,
+    pub is_tagged_union: bool,
+    pub variant_offsets: Vec<Vec<u32>>,
+    pub size: u32,
+    pub align: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,7 +171,15 @@ impl GlobalTypeArena {
                 arena.enums.push(GlobalEnumInfo {
                     name_text,
                     backing_ty: MonoTy::U8,
-                    variants: info.variants.clone(),
+                    variants: info
+                        .variants
+                        .iter()
+                        .map(|variant| (variant.name, Vec::new()))
+                        .collect(),
+                    is_tagged_union: false,
+                    variant_offsets: Vec::new(),
+                    size: 1,
+                    align: 1,
                 });
                 debug_assert_eq!(id.into_usize(), locals.len());
                 locals.push(Some(global));
@@ -239,7 +265,24 @@ impl GlobalTypeArena {
                 continue;
             };
             self.enums[global.0].backing_ty = self.mono_of(module_idx, &info.backing);
-            self.enums[global.0].variants = info.variants.clone();
+            self.enums[global.0].variants = info
+                .variants
+                .iter()
+                .map(|variant| {
+                    (
+                        variant.name,
+                        variant
+                            .fields
+                            .iter()
+                            .map(|ty| self.mono_of(module_idx, ty))
+                            .collect(),
+                    )
+                })
+                .collect();
+            self.enums[global.0].is_tagged_union = info.is_tagged_union();
+            self.enums[global.0].variant_offsets = info.variant_offsets.clone();
+            self.enums[global.0].size = info.size;
+            self.enums[global.0].align = info.align;
         }
     }
 
@@ -266,7 +309,10 @@ impl GlobalTypeArena {
             Ty::Option(inner) => MonoTy::Option(Box::new(self.mono_of(module_idx, inner))),
             Ty::Array { elem, len } => MonoTy::Array {
                 elem: Box::new(self.mono_of(module_idx, elem)),
-                len: *len,
+                len: match len {
+                    kor_sema::ArrayLen::Concrete(value) => MonoArrayLen::Concrete(*value),
+                    kor_sema::ArrayLen::Param(index) => MonoArrayLen::Param(*index),
+                },
             },
             Ty::Slice { elem, mutable } => MonoTy::Slice {
                 elem: Box::new(self.mono_of(module_idx, elem)),
@@ -293,7 +339,20 @@ impl GlobalTypeArena {
                 let base_mono = self.mono_of(module_idx, &Ty::Aggregate(*base));
                 let args = args
                     .iter()
-                    .map(|arg| self.mono_of(module_idx, arg))
+                    .map(|arg| match arg {
+                        kor_sema::GenericArgVal::Ty(ty) => {
+                            MonoArg::Ty(self.mono_of(module_idx, ty))
+                        }
+                        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Int(value)) => {
+                            MonoArg::ConstInt(*value)
+                        }
+                        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Param(index)) => {
+                            MonoArg::Param(*index)
+                        }
+                        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Bool(_)) => {
+                            MonoArg::ConstInt(0)
+                        }
+                    })
                     .collect();
                 match base_mono {
                     MonoTy::Aggregate(base) => MonoTy::GenericApp { base, args },
@@ -399,7 +458,7 @@ impl GlobalTypeArena {
     fn layout_fields(
         &self,
         fields: &[(SymId, MonoTy)],
-        subst: &[MonoTy],
+        subst: &[MonoArg],
         depth: u32,
     ) -> Result<GlobalLayout, LowerError> {
         let mut offsets = Vec::with_capacity(fields.len());
@@ -423,7 +482,7 @@ impl GlobalTypeArena {
     fn size_align(
         &self,
         ty: &MonoTy,
-        subst: &[MonoTy],
+        subst: &[MonoArg],
         depth: u32,
     ) -> Result<(u32, u32), LowerError> {
         let ty = substitute_mono_ty(ty, subst);
@@ -449,10 +508,11 @@ impl GlobalTypeArena {
             }
             MonoTy::Array { elem, len } => {
                 let (size, align) = self.size_align(elem, &[], depth + 1)?;
-                (
-                    size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
-                    align,
-                )
+                let count = match len {
+                    MonoArrayLen::Concrete(value) => u32::try_from(*value).unwrap_or(u32::MAX),
+                    MonoArrayLen::Param(_) => 0,
+                };
+                (size.saturating_mul(count), align)
             }
             MonoTy::Slice { .. } => (16, 8),
             MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } => {
@@ -464,7 +524,11 @@ impl GlobalTypeArena {
                     .enums
                     .get(id.0)
                     .ok_or_else(|| LowerError::new("unknown global enum"))?;
-                self.size_align(&info.backing_ty, &[], depth + 1)?
+                if info.is_tagged_union {
+                    (info.size, info.align)
+                } else {
+                    self.size_align(&info.backing_ty, &[], depth + 1)?
+                }
             }
             MonoTy::TypeParam(_) | MonoTy::Void | MonoTy::Never => (0, 1),
         };
@@ -472,17 +536,17 @@ impl GlobalTypeArena {
     }
 }
 
-pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoTy]) -> MonoTy {
+pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoArg]) -> MonoTy {
     match ty {
-        MonoTy::TypeParam(index) => args
-            .get(*index as usize)
-            .cloned()
-            .unwrap_or_else(|| ty.clone()),
+        MonoTy::TypeParam(index) => match args.get(*index as usize) {
+            Some(MonoArg::Ty(ty)) => ty.clone(),
+            _ => ty.clone(),
+        },
         MonoTy::GenericApp { base, args: inner } => MonoTy::GenericApp {
             base: *base,
             args: inner
                 .iter()
-                .map(|arg| substitute_mono_ty(arg, args))
+                .map(|arg| substitute_mono_arg(arg, args))
                 .collect(),
         },
         MonoTy::Ptr { inner, mutable } => MonoTy::Ptr {
@@ -492,13 +556,33 @@ pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoTy]) -> MonoTy {
         MonoTy::Option(inner) => MonoTy::Option(Box::new(substitute_mono_ty(inner, args))),
         MonoTy::Array { elem, len } => MonoTy::Array {
             elem: Box::new(substitute_mono_ty(elem, args)),
-            len: *len,
+            len: match len {
+                MonoArrayLen::Param(index) => match args.get(*index as usize) {
+                    Some(MonoArg::ConstInt(value)) => match u64::try_from(*value) {
+                        Ok(value) => MonoArrayLen::Concrete(value),
+                        Err(_) => *len,
+                    },
+                    _ => *len,
+                },
+                MonoArrayLen::Concrete(_) => *len,
+            },
         },
         MonoTy::Slice { elem, mutable } => MonoTy::Slice {
             elem: Box::new(substitute_mono_ty(elem, args)),
             mutable: *mutable,
         },
         _ => ty.clone(),
+    }
+}
+
+fn substitute_mono_arg(arg: &MonoArg, args: &[MonoArg]) -> MonoArg {
+    match arg {
+        MonoArg::Ty(ty) => MonoArg::Ty(substitute_mono_ty(ty, args)),
+        MonoArg::ConstInt(value) => MonoArg::ConstInt(*value),
+        MonoArg::Param(index) => args
+            .get(*index as usize)
+            .cloned()
+            .unwrap_or_else(|| arg.clone()),
     }
 }
 
@@ -520,7 +604,13 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
         MonoTy::F64 => "f64".into(),
         MonoTy::Ptr { inner, .. } => format!("ptr_{}", mangle_mono_ty(inner, arena)),
         MonoTy::Option(inner) => format!("opt_{}", mangle_mono_ty(inner, arena)),
-        MonoTy::Array { elem, len } => format!("arr_{len}_{}", mangle_mono_ty(elem, arena)),
+        MonoTy::Array { elem, len } => {
+            let len = match len {
+                MonoArrayLen::Concrete(value) => value.to_string(),
+                MonoArrayLen::Param(index) => format!("P{index}"),
+            };
+            format!("arr_{len}_{}", mangle_mono_ty(elem, arena))
+        }
         MonoTy::Slice { elem, .. } => format!("slice_{}", mangle_mono_ty(elem, arena)),
         MonoTy::Aggregate(id) => arena
             .type_info(*id)
@@ -534,7 +624,7 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
             format!(
                 "{base_name}__{}",
                 args.iter()
-                    .map(|arg| mangle_mono_ty(arg, arena))
+                    .map(|arg| mangle_mono_arg(arg, arena))
                     .collect::<Vec<_>>()
                     .join("_")
             )
@@ -548,11 +638,19 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
     }
 }
 
+pub(super) fn mangle_mono_arg(arg: &MonoArg, arena: &GlobalTypeArena) -> String {
+    match arg {
+        MonoArg::Ty(ty) => mangle_mono_ty(ty, arena),
+        MonoArg::ConstInt(value) => value.to_string(),
+        MonoArg::Param(index) => format!("P{index}"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonoCallKey {
     pub module_idx: usize,
     pub func_id: HirFuncId,
-    pub subst: Vec<MonoTy>,
+    pub subst: Vec<MonoArg>,
 }
 
 #[derive(Debug, Default)]
@@ -581,6 +679,7 @@ pub(super) struct MonoLambdaPlan {
 #[derive(Debug, Default)]
 pub(super) struct MonoRuntime {
     pub kir_structs: BTreeMap<String, KirTypeId>,
+    pub kir_unions: BTreeMap<String, KirTypeId>,
     /// Concrete method plans so generic bodies can resolve method calls on
     /// materialized types workspace-wide.
     pub concrete_method_lambdas: BTreeMap<(GlobalTypeId, SymId), MonoLambdaPlan>,

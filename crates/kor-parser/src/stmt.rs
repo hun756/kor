@@ -60,6 +60,7 @@ impl Parser<'_> {
         match self.peek() {
             SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
             SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            SyntaxKind::Meta => self.meta_const_decl(),
             SyntaxKind::Return => self.return_statement(),
             SyntaxKind::Guard => self.guard_statement(),
             SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer => {

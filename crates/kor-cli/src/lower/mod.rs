@@ -403,7 +403,7 @@ struct Lowerer<'a> {
     mono: &'a mut mono::MonoRuntime,
     modules: &'a [WorkspaceModule<'a>],
     module_idx: usize,
-    subst: Vec<MonoTy>,
+    subst: Vec<mono::MonoArg>,
     state_ty: KirTypeId,
     void_ty: KirTypeId,
     plans: BTreeMap<PlanKey, FuncPlan>,
@@ -528,7 +528,7 @@ impl Lowerer<'_> {
                 .get(index)
                 .copied()
                 .unwrap_or(ParamMode::In);
-            let aggregate = types::monoty_is_aggregate(&ty);
+            let aggregate = types::monoty_is_aggregate_like(self.arena, &ty);
             let slot = if matches!(ty, MonoTy::Slice { .. }) {
                 let slot = alloc_slot(self, &ty)?;
                 store_slot(self, &slot, root_values[param_base + index])?;
@@ -590,7 +590,7 @@ impl Lowerer<'_> {
                         })
                         .unwrap_or(init_ty);
                     let value = expr::lower_expr(self, init)?;
-                    let slot = if types::monoty_is_aggregate(&binding_ty)
+                    let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
                         || matches!(binding_ty, MonoTy::Array { .. })
                     {
                         let ptr_ty = match &binding_ty {
@@ -649,6 +649,9 @@ impl Lowerer<'_> {
                 }
                 HirStmtKind::Defer { kind, body, .. } => {
                     self.defers.push(DeferHook { kind, body });
+                    last = void(self)?;
+                }
+                HirStmtKind::MetaConst { .. } => {
                     last = void(self)?;
                 }
                 HirStmtKind::Break { .. } => {

@@ -7,19 +7,20 @@ use kor_hir::{ItemTree, TypeRefSummary};
 
 use crate::layout::TypeId;
 use crate::table::ty_from_summary_with;
-use crate::ty::{EnumId, Ty, normalize_dims};
+use crate::ty::{ConstVal, EnumId, Ty, normalize_dims};
 
 pub(crate) fn build_unit_table(
     item_tree: &ItemTree,
     type_ids: &BTreeMap<SymId, TypeId>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
 ) -> BTreeMap<String, Ty> {
     let mut units = BTreeMap::new();
     for decl in &item_tree.units {
         let name = interner.resolve(decl.name, str::to_string);
         if decl.affine {
-            let backing = backing_ty(decl.backing.as_ref(), type_ids, enum_ids, interner);
+            let backing = backing_ty(decl.backing.as_ref(), type_ids, enum_ids, meta, interner);
             let delta = decl
                 .delta_unit
                 .as_ref()
@@ -72,7 +73,7 @@ pub(crate) fn build_unit_table(
                 );
             }
         } else {
-            let backing = backing_ty(decl.backing.as_ref(), type_ids, enum_ids, interner);
+            let backing = backing_ty(decl.backing.as_ref(), type_ids, enum_ids, meta, interner);
             units.insert(
                 name.clone(),
                 Ty::Unit {
@@ -89,9 +90,17 @@ fn backing_ty(
     summary: Option<&TypeRefSummary>,
     type_ids: &BTreeMap<SymId, TypeId>,
     enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
 ) -> Ty {
-    let ty = ty_from_summary_with(summary, type_ids, enum_ids, interner, &BTreeMap::new());
+    let ty = ty_from_summary_with(
+        summary,
+        type_ids,
+        enum_ids,
+        interner,
+        &BTreeMap::new(),
+        meta,
+    );
     if matches!(ty, Ty::F32 | Ty::F64) {
         ty
     } else {

@@ -84,6 +84,9 @@ pub(super) fn clif_type(
         KirType::Struct { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate values must be accessed through FieldPtr".into(),
         )),
+        KirType::TaggedUnion { .. } => Err(CodegenError::UnsupportedOp(
+            "tagged union values must be accessed through VariantFieldPtr".into(),
+        )),
         KirType::Array { .. } => Err(CodegenError::UnsupportedOp(
             "array values must be accessed through ElemPtr".into(),
         )),

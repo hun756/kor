@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{BinaryOp, HirExprId, HirExprKind, TypeRefSummary, UnaryOp};
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, UnaryOp};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState};
@@ -46,25 +46,40 @@ impl Checker<'_> {
                     Ty::Error
                 }
             },
-            HirExprKind::LocalRef(name) => match locals.get(name) {
-                Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
-                    self.error(
-                        DiagCode::ImplicitCopyOfMoveOnly,
-                        expr.span,
-                        format!("`{}` was moved and cannot be used", self.resolve(*name)),
-                    );
-                    Ty::Error
+            HirExprKind::LocalRef(name) => {
+                if let Some(ty) = self.meta_types.get(name).cloned() {
+                    if let Some(value) = self.meta_values.get(name).cloned() {
+                        self.meta_refs.insert(expr_id, value);
+                    }
+                    ty
+                } else if let Some(index) = self.const_params.get(name).copied() {
+                    self.const_param_refs.insert(expr_id, index);
+                    match self.current_generics.get(name) {
+                        Some(crate::layout::GenericBinding::Const { ty, .. }) => ty.clone(),
+                        _ => Ty::Usize,
+                    }
+                } else {
+                    match locals.get(name) {
+                        Some(local) if matches!(local.state, OwnershipState::Moved(_)) => {
+                            self.error(
+                                DiagCode::ImplicitCopyOfMoveOnly,
+                                expr.span,
+                                format!("`{}` was moved and cannot be used", self.resolve(*name)),
+                            );
+                            Ty::Error
+                        }
+                        Some(local) => local.ty.clone(),
+                        None => {
+                            self.error(
+                                DiagCode::UndefinedSymbol,
+                                expr.span,
+                                format!("undefined symbol `{}`", self.resolve(*name)),
+                            );
+                            Ty::Error
+                        }
+                    }
                 }
-                Some(local) => local.ty.clone(),
-                None => {
-                    self.error(
-                        DiagCode::UndefinedSymbol,
-                        expr.span,
-                        format!("undefined symbol `{}`", self.resolve(*name)),
-                    );
-                    Ty::Error
-                }
-            },
+            }
             HirExprKind::Unary { op, operand } => {
                 let operand_ty = self.check_expr(*operand, None, locals);
                 match op {
@@ -102,7 +117,9 @@ impl Checker<'_> {
                 method,
                 type_args,
                 args,
-            } => self.check_method_call(*receiver, *method, type_args, args, expr.span, locals),
+            } => self.check_method_call(
+                *receiver, *method, type_args, args, expr_id, expr.span, locals,
+            ),
             HirExprKind::This => {
                 let this_symbol = self.interner.intern("this");
                 match locals.get(&this_symbol) {
@@ -375,7 +392,7 @@ impl Checker<'_> {
     fn check_struct_lit(
         &mut self,
         type_name: SymId,
-        type_args: &[TypeRefSummary],
+        type_args: &[kor_hir::HirGenericArg],
         fields: &[(SymId, HirExprId)],
         expr_id: HirExprId,
         span: TextSpan,
@@ -418,12 +435,17 @@ impl Checker<'_> {
                 );
                 return Ty::Error;
             }
-            let args = type_args
-                .iter()
-                .map(|summary| self.ty_from_summary(Some(summary)))
-                .collect::<Vec<_>>();
-            for ((_, bounds), ty) in info.generic_params.iter().zip(&args) {
-                self.check_bounds(ty, bounds, span);
+            let mut args = Vec::with_capacity(type_args.len());
+            for (param, arg) in info.generic_params.iter().zip(type_args) {
+                let value = self.resolve_explicit_arg(param, arg, span);
+                if let (
+                    crate::ty::GenericParamInfo::Type { bounds, .. },
+                    crate::ty::GenericArgVal::Ty(ty),
+                ) = (param, &value)
+                {
+                    self.check_bounds(ty, bounds, span);
+                }
+                args.push(value);
             }
             self.instantiated_types.insert(expr_id, args.clone());
             Some(args)
@@ -488,7 +510,7 @@ impl Checker<'_> {
             let has_variant = self
                 .enums
                 .get(enum_id)
-                .is_some_and(|info| info.variants.contains(&field));
+                .is_some_and(|info| info.variants.iter().any(|variant| variant.name == field));
             if has_variant {
                 return Ty::Enum(enum_id);
             }
@@ -1023,14 +1045,16 @@ impl Checker<'_> {
             }
             return Ty::Array {
                 elem: Box::new(elem_ty),
-                len: elems.len() as u64,
+                len: crate::ty::ArrayLen::Concrete(elems.len() as u64),
             };
         };
-        if elems.len() as u64 != len {
+        if let crate::ty::ArrayLen::Concrete(concrete) = len
+            && elems.len() as u64 != concrete
+        {
             self.error(
                 DiagCode::ArrayLengthMismatch,
                 span,
-                format!("expected {len} elements, found {}", elems.len()),
+                format!("expected {concrete} elements, found {}", elems.len()),
             );
         }
         for element in elems {
@@ -1046,13 +1070,61 @@ impl Checker<'_> {
     fn check_array_repeat(
         &mut self,
         value: HirExprId,
-        count: u64,
+        count: HirExprId,
         expected: &Option<Ty>,
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let value_ty = self.check_expr(value, None, locals);
-        if count == 0 {
+        let count_len = match crate::const_eval::eval_const_expr(
+            self.hir,
+            count,
+            &crate::const_eval::ConstEnv {
+                meta: &self.meta_values,
+                consts: &self.const_params,
+            },
+        ) {
+            Ok(crate::ty::ConstVal::Int(value)) => {
+                if value < 0 {
+                    self.error(
+                        DiagCode::MetaConstEvalError,
+                        span,
+                        "array repeat count must not be negative",
+                    );
+                    return Ty::Error;
+                }
+                match u64::try_from(value) {
+                    Ok(value) => Some(crate::ty::ArrayLen::Concrete(value)),
+                    Err(_) => {
+                        self.error(
+                            DiagCode::MetaConstEvalError,
+                            span,
+                            "array repeat count is out of range",
+                        );
+                        return Ty::Error;
+                    }
+                }
+            }
+            Ok(crate::ty::ConstVal::Param(index)) => Some(crate::ty::ArrayLen::Param(index)),
+            Ok(crate::ty::ConstVal::Bool(_)) => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "array repeat count must be an integer",
+                );
+                return Ty::Error;
+            }
+            Err(code) => {
+                self.error(
+                    code,
+                    span,
+                    "array repeat count must be a compile-time constant",
+                );
+                return Ty::Error;
+            }
+        };
+        let count_len = count_len.unwrap_or(crate::ty::ArrayLen::Concrete(0));
+        if matches!(count_len, crate::ty::ArrayLen::Concrete(0)) {
             self.error(
                 DiagCode::ArrayLengthMismatch,
                 span,
@@ -1060,7 +1132,10 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        if count > 1 && self.is_move_only_ty(&value_ty) {
+        if let crate::ty::ArrayLen::Concrete(count) = count_len
+            && count > 1
+            && self.is_move_only_ty(&value_ty)
+        {
             self.error(
                 DiagCode::ImplicitCopyOfMoveOnly,
                 span,
@@ -1069,18 +1144,23 @@ impl Checker<'_> {
             return Ty::Error;
         }
         if let Some(Ty::Array { elem, len }) = expected {
-            if *len != count {
+            if let (
+                crate::ty::ArrayLen::Concrete(expected_len),
+                crate::ty::ArrayLen::Concrete(count),
+            ) = (*len, count_len)
+                && expected_len != count
+            {
                 self.error(
                     DiagCode::ArrayLengthMismatch,
                     span,
-                    format!("expected {len} elements, found {count}"),
+                    format!("expected {expected_len} elements, found {count}"),
                 );
             }
             self.require_type(value_ty.clone(), (**elem).clone(), value);
         }
         Ty::Array {
             elem: Box::new(value_ty),
-            len: count,
+            len: count_len,
         }
     }
 
@@ -1099,8 +1179,10 @@ impl Checker<'_> {
         self.require_type(index_ty, Ty::Usize, index);
         match base_ty {
             Ty::Array { elem, len } => {
-                if let Some(constant) = self.const_index(index)
-                    && (constant < 0 || u64::try_from(constant).map_or(true, |index| index >= len))
+                if let (Some(constant), crate::ty::ArrayLen::Concrete(concrete)) =
+                    (self.const_index(index), len)
+                    && (constant < 0
+                        || u64::try_from(constant).map_or(true, |index| index >= concrete))
                 {
                     self.error(
                         DiagCode::ArrayIndexOutOfBounds,

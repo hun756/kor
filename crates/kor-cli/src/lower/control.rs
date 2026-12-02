@@ -308,6 +308,23 @@ pub(super) fn lower_while(
     Ok(())
 }
 
+fn mono_is_integer(ty: &MonoTy) -> bool {
+    matches!(
+        ty,
+        MonoTy::I8
+            | MonoTy::I16
+            | MonoTy::I32
+            | MonoTy::I64
+            | MonoTy::U8
+            | MonoTy::U16
+            | MonoTy::U32
+            | MonoTy::U64
+            | MonoTy::Isize
+            | MonoTy::Usize
+            | MonoTy::TypeParam(_)
+    )
+}
+
 pub(super) fn lower_for(
     lowerer: &mut Lowerer<'_>,
     binding: SymId,
@@ -327,8 +344,26 @@ pub(super) fn lower_for(
     else {
         return Err(LowerError::new("`for` iterable is not a range"));
     };
-    let loop_ty = lowerer.expr_ty(start);
-    let start_value = lower_expr(lowerer, start)?;
+    let start_literal = match lowerer.hir.exprs.get(start).map(|expr| expr.kind.clone()) {
+        Some(kor_hir::HirExprKind::IntLit(value)) => Some(value),
+        _ => None,
+    };
+    let end_ty = lowerer.expr_ty(end);
+    let loop_ty = if start_literal.is_some() && mono_is_integer(&end_ty) {
+        end_ty
+    } else {
+        lowerer.expr_ty(start)
+    };
+    let start_value = match start_literal {
+        Some(value) if loop_ty != lowerer.expr_ty(start) => {
+            let ty_id = super::expr::mono_kir(lowerer, &loop_ty)?;
+            lowerer
+                .builder
+                .emit_const_int(ty_id, value)
+                .map_err(build_error)?
+        }
+        _ => lower_expr(lowerer, start)?,
+    };
     let end_value = lower_expr(lowerer, end)?;
     let cur_slot = alloc_slot(lowerer, &loop_ty)?;
     store(lowerer, cur_slot.ptr, start_value)?;
