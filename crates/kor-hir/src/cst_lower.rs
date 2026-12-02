@@ -1073,7 +1073,8 @@ impl HirLowerer<'_> {
                 .any(|suffix| suffix.opt_suffix().is_some()),
             slice: ty
                 .type_suffixs()
-                .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.mut_().is_some())),
+                .any(|suffix| suffix.slice_suffix().is_some())
+                .then_some(false),
             array_len,
         }
     }
@@ -1612,8 +1613,6 @@ fn param_mode(param: &ast::Param) -> ParamMode {
         ParamMode::Inout
     } else if param.move_().is_some() {
         ParamMode::Move
-    } else if param.out().is_some() {
-        ParamMode::Out
     } else {
         ParamMode::In
     }
@@ -1664,7 +1663,8 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .any(|suffix| suffix.opt_suffix().is_some()),
         slice: ty
             .type_suffixs()
-            .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.mut_().is_some())),
+            .any(|suffix| suffix.slice_suffix().is_some())
+            .then_some(false),
         array_len: ty
             .type_suffixs()
             .find_map(|suffix| suffix.array_suffix())

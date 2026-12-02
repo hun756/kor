@@ -40,7 +40,6 @@ pub enum ParamMode {
     In,
     Inout,
     Move,
-    Out,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
