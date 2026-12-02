@@ -56,6 +56,7 @@ pub(super) fn lower_expr(
             | HirExprKind::MethodCall { .. }
             | HirExprKind::Move(_)
             | HirExprKind::Inout(_)
+            | HirExprKind::RawBlock(_)
             | HirExprKind::Block(_)
             | HirExprKind::If { .. } => {}
             HirExprKind::Binary {
@@ -246,6 +247,20 @@ pub(super) fn lower_expr(
             {
                 return lower_expr(lowerer, base);
             }
+            if resolve(lowerer.interner, field) == "ptr"
+                && let MonoTy::Slice { elem, .. } = &base_ty
+            {
+                let slice = lower_expr(lowerer, base)?;
+                let elem_kir = mono_kir(lowerer, elem)?;
+                let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                    pointee: elem_kir,
+                    mutable: false,
+                });
+                return Ok(lowerer
+                    .builder
+                    .emit_op(KirOp::SlicePtr(slice), vec![ptr_ty])
+                    .map_err(build_error)?[0]);
+            }
             if resolve(lowerer.interner, field) == "len" {
                 match &base_ty {
                     MonoTy::Array { len, .. } => {
@@ -320,22 +335,61 @@ pub(super) fn lower_expr(
             lower_while(lowerer, cond, &body)?;
             void(lowerer)
         }
-        HirExprKind::Block(block) => {
+        HirExprKind::RawBlock(block) | HirExprKind::Block(block) => {
             let (value, _) = lowerer.lower_block(&block)?;
             Ok(value)
         }
         HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => Err(
             LowerError::new("try/throw/catch must be lowered in flow position"),
         ),
-        HirExprKind::StringLit(_) => {
-            Err(LowerError::new("string values are not lowered by Tier-1"))
-        }
+        HirExprKind::StringLit { text, bytes } => lower_string_lit(lowerer, text, &bytes),
         HirExprKind::Missing => void(lowerer),
     }
 }
 
 pub(super) fn mono_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
     kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
+}
+
+fn lower_string_lit(
+    lowerer: &mut Lowerer<'_>,
+    text: SymId,
+    bytes: &[u8],
+) -> Result<KirValId, LowerError> {
+    let delta = if let Some(delta) = lowerer.rodata.get(&text).copied() {
+        delta
+    } else {
+        let name = format!("__kor_rodata_{}", lowerer.rodata_counter);
+        lowerer.rodata_counter += 1;
+        let delta = lowerer.builder.add_delta(name, bytes.to_vec());
+        lowerer.rodata.insert(text, delta);
+        delta
+    };
+    let u8_ty = lowerer.builder.ty_u8();
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let ptr = lowerer
+        .builder
+        .emit_op(KirOp::GlobalDataAddr { delta }, vec![ptr_ty])
+        .map_err(build_error)?[0];
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let len = lowerer
+        .builder
+        .emit_const_int(usize_ty, bytes.len() as i128)
+        .map_err(build_error)?;
+    let slice_ty = lowerer.builder.ty(KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    lowerer
+        .builder
+        .emit_op(KirOp::SliceMake { ptr, len, slice_ty }, vec![slice_ty])
+        .map_err(build_error)?
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("string slice produced no value"))
 }
 
 fn elem_stride_of(ty: &MonoTy) -> u32 {
@@ -534,6 +588,20 @@ fn lower_binary_as(
 }
 
 fn call_returns_optional(lowerer: &Lowerer<'_>, callee: SymId) -> bool {
+    let name = resolve(lowerer.interner, callee);
+    if matches!(
+        name.as_str(),
+        "sizeOf"
+            | "alignOf"
+            | "ptrNull"
+            | "ptrIsNull"
+            | "ptrCast"
+            | "ptrAdd"
+            | "ptrRead"
+            | "ptrWrite"
+    ) {
+        return false;
+    }
     lowerer
         .plans
         .get(&(None, callee))
@@ -1529,6 +1597,18 @@ fn lower_call(
         }
         return void(lowerer);
     }
+    if let Some(value) = lower_intrinsic_call(lowerer, expr, &callee_name, args)? {
+        return Ok(value);
+    }
+    let extern_func = lowerer
+        .typed
+        .externs
+        .iter()
+        .find(|item| item.name == callee)
+        .cloned();
+    if let Some(extern_func) = extern_func {
+        return lower_extern_call(lowerer, &extern_func, args);
+    }
     if let Some(inst_args) = lowerer.typed.instantiated_calls.get(&expr).cloned()
         && !inst_args.is_empty()
     {
@@ -1564,6 +1644,20 @@ fn lower_method_call(
         return Ok(lowerer
             .builder
             .emit_op(KirOp::FloatToI32Sat(value), vec![i32_ty])
+            .map_err(build_error)?[0]);
+    }
+    if let Some(dst) = match resolve(lowerer.interner, method).as_str() {
+        "toI32" => Some(KirType::I32),
+        "toUsize" => Some(KirType::Usize),
+        "toU8" => Some(KirType::U8),
+        "toI64" => Some(KirType::I64),
+        _ => None,
+    } {
+        let value = lower_expr(lowerer, target)?;
+        let dst_ty = lowerer.builder.ty(dst);
+        return Ok(lowerer
+            .builder
+            .emit_op(KirOp::IntCast { val: value, dst_ty }, vec![dst_ty])
             .map_err(build_error)?[0]);
     }
     let module_alias = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
@@ -1606,6 +1700,244 @@ fn lower_method_call(
         None
     };
     emit_plan_call(lowerer, &plan, args, receiver_ptr)
+}
+
+fn lower_intrinsic_call(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    name: &str,
+    args: &[HirExprId],
+) -> Result<Option<KirValId>, LowerError> {
+    match name {
+        "sizeOf" | "alignOf" => {
+            let mono = intrinsic_type_mono(lowerer, expr)?;
+            let layout = lowerer.arena.layout_of(&mono)?;
+            let value = if name == "sizeOf" {
+                layout.size
+            } else {
+                layout.align
+            };
+            let usize_ty = lowerer.builder.ty(KirType::Usize);
+            let value = lowerer
+                .builder
+                .emit_const_int(usize_ty, i128::from(value))
+                .map_err(build_error)?;
+            Ok(Some(value))
+        }
+        "ptrNull" => {
+            let mono = intrinsic_type_mono(lowerer, expr)?;
+            let pointee =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+            let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee,
+                mutable: true,
+            });
+            let value = lowerer
+                .builder
+                .emit_op(KirOp::PtrNull { ptr_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0];
+            Ok(Some(value))
+        }
+        "ptrIsNull" => {
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("ptrIsNull expects one argument"));
+            };
+            let pointer = lower_expr(lowerer, *arg)?;
+            let bool_ty = lowerer.builder.ty_bool();
+            let value = lowerer
+                .builder
+                .emit_op(KirOp::PtrIsNull(pointer), vec![bool_ty])
+                .map_err(build_error)?[0];
+            Ok(Some(value))
+        }
+        "ptrCast" => {
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("ptrCast expects one argument"));
+            };
+            let pointer = lower_expr(lowerer, *arg)?;
+            let mono = intrinsic_type_mono(lowerer, expr)?;
+            let pointee =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+            let dst_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee,
+                mutable: true,
+            });
+            let value = lowerer
+                .builder
+                .emit_op(
+                    KirOp::PtrCast {
+                        ptr: pointer,
+                        dst_ptr_ty,
+                    },
+                    vec![dst_ptr_ty],
+                )
+                .map_err(build_error)?[0];
+            Ok(Some(value))
+        }
+        "ptrAdd" => {
+            let Some(pointer_expr) = args.first() else {
+                return Err(LowerError::new("ptrAdd expects a pointer and an index"));
+            };
+            let Some(index_expr) = args.get(1) else {
+                return Err(LowerError::new("ptrAdd expects a pointer and an index"));
+            };
+            let element = match lowerer.expr_ty(*pointer_expr) {
+                MonoTy::Ptr { inner, .. } => (*inner).clone(),
+                _ => return Err(LowerError::new("ptrAdd pointer type is not a pointer")),
+            };
+            let pointer = lower_expr(lowerer, *pointer_expr)?;
+            let index = lower_expr(lowerer, *index_expr)?;
+            let stride = super::types::mono_size_align(lowerer.arena, &element)
+                .0
+                .max(1);
+            let elem_kir =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &element)?;
+            let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: elem_kir,
+                mutable: true,
+            });
+            let value = lowerer
+                .builder
+                .emit_op(
+                    KirOp::ElemPtr {
+                        base_ptr: pointer,
+                        index,
+                        elem_stride: stride,
+                    },
+                    vec![ptr_ty],
+                )
+                .map_err(build_error)?[0];
+            Ok(Some(value))
+        }
+        "ptrRead" => {
+            let Some(pointer_expr) = args.first() else {
+                return Err(LowerError::new("ptrRead expects one argument"));
+            };
+            let value_ty = match lowerer.expr_ty(*pointer_expr) {
+                MonoTy::Ptr { inner, .. } => *inner,
+                _ => return Err(LowerError::new("ptrRead operand is not a pointer")),
+            };
+            let pointer = lower_expr(lowerer, *pointer_expr)?;
+            if super::types::monoty_is_aggregate_like(lowerer.arena, &value_ty) {
+                let inline_ty = super::types::kir_inline_aggregate_from_mono(
+                    &mut lowerer.builder,
+                    lowerer.arena,
+                    lowerer.mono,
+                    &value_ty,
+                )?;
+                let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                    pointee: inline_ty,
+                    mutable: true,
+                });
+                let dest = lowerer
+                    .builder
+                    .emit_op(KirOp::StackSlot { elem_ty: inline_ty }, vec![dest_ptr_ty])
+                    .map_err(build_error)?[0];
+                super::memory::copy_aggregate(lowerer, dest, pointer, &value_ty, true, true)?;
+                Ok(Some(dest))
+            } else {
+                let value = super::memory::load(lowerer, pointer, value_ty)?;
+                Ok(Some(value))
+            }
+        }
+        "ptrWrite" => {
+            let Some(pointer_expr) = args.first() else {
+                return Err(LowerError::new("ptrWrite expects a pointer and a value"));
+            };
+            let Some(value_expr) = args.get(1) else {
+                return Err(LowerError::new("ptrWrite expects a pointer and a value"));
+            };
+            let pointer = lower_expr(lowerer, *pointer_expr)?;
+            let value_ty = lowerer.expr_ty(*value_expr);
+            let value = lower_expr(lowerer, *value_expr)?;
+            if super::types::monoty_is_aggregate_like(lowerer.arena, &value_ty) {
+                let src_mutable = place_mutability(lowerer, *value_expr);
+                super::memory::copy_aggregate(
+                    lowerer,
+                    pointer,
+                    value,
+                    &value_ty,
+                    true,
+                    src_mutable,
+                )?;
+            } else {
+                store(lowerer, pointer, value)?;
+            }
+            Ok(Some(void(lowerer)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn intrinsic_type_mono(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<MonoTy, LowerError> {
+    let Some(arg) = lowerer
+        .typed
+        .instantiated_calls
+        .get(&expr)
+        .and_then(|args| args.first())
+        .cloned()
+    else {
+        return Err(LowerError::new("intrinsic type argument is missing"));
+    };
+    match mono_arg_of(lowerer, &arg) {
+        MonoArg::Ty(ty) => Ok(super::mono::substitute_mono_ty(&ty, &lowerer.subst)),
+        _ => Err(LowerError::new("intrinsic type argument is not a type")),
+    }
+}
+
+fn lower_extern_call(
+    lowerer: &mut Lowerer<'_>,
+    extern_func: &kor_sema::TypedExtern,
+    args: &[HirExprId],
+) -> Result<KirValId, LowerError> {
+    let extern_id = if let Some(id) = lowerer.extern_kir.get(&extern_func.symbol).copied() {
+        id
+    } else {
+        let mut params = Vec::with_capacity(extern_func.signature.params.len() + 1);
+        for param in &extern_func.signature.params {
+            let mono = lowerer.mono_plain_ty(param);
+            params.push(kir_type_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &mono,
+            )?);
+        }
+        params.push(lowerer.state_ty);
+        let ret = lowerer.mono_plain_ty(&extern_func.signature.ret);
+        let ret_ty = kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &ret)?;
+        let results = vec![ret_ty, lowerer.state_ty];
+        let sig = lowerer.builder.ty_fn_sig(params, results);
+        let id = lowerer.builder.declare_extern(
+            extern_func.symbol.clone(),
+            sig,
+            kor_kir::CallingConv::C,
+        );
+        lowerer.extern_kir.insert(extern_func.symbol.clone(), id);
+        id
+    };
+    let ret = lowerer.mono_plain_ty(&extern_func.signature.ret);
+    let ret_ty = kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &ret)?;
+    let mut values = Vec::with_capacity(args.len() + 1);
+    for arg in args {
+        values.push(lower_expr(lowerer, *arg)?);
+    }
+    values.push(state_value(lowerer)?);
+    let results = lowerer
+        .builder
+        .emit_op(
+            KirOp::ExternCall {
+                callee: extern_id,
+                args: values,
+            },
+            vec![ret_ty, lowerer.state_ty],
+        )
+        .map_err(build_error)?;
+    lowerer.state = results.get(1).copied();
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("extern call produced no value"))
 }
 
 fn emit_plan_call(
