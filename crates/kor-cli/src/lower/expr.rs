@@ -29,7 +29,7 @@ pub(super) fn lower_expr(
     let ty = lowerer.typed.expr_ty(expr);
     if let Ty::Option(inner) = &ty {
         match &node.kind {
-            HirExprKind::Call { callee, args } if !call_returns_optional(lowerer, *callee) => {
+            HirExprKind::Call { callee, args, .. } if !call_returns_optional(lowerer, *callee) => {
                 let value = lower_call(lowerer, *callee, args)?;
                 return wrap_optional_value(lowerer, value, inner);
             }
@@ -37,6 +37,7 @@ pub(super) fn lower_expr(
                 receiver,
                 method,
                 args,
+                ..
             } if !method_returns_optional(lowerer, *receiver, *method) => {
                 let value = lower_method_call(lowerer, *receiver, *method, args)?;
                 return wrap_optional_value(lowerer, value, inner);
@@ -138,11 +139,12 @@ pub(super) fn lower_expr(
             }
         }
         HirExprKind::Binary { op, lhs, rhs } => lower_binary(lowerer, op, lhs, rhs, expr),
-        HirExprKind::Call { callee, args } => lower_call(lowerer, callee, &args),
+        HirExprKind::Call { callee, args, .. } => lower_call(lowerer, callee, &args),
         HirExprKind::MethodCall {
             receiver,
             method,
             args,
+            ..
         } => lower_method_call(lowerer, receiver, method, &args),
         HirExprKind::This => {
             let this_symbol = lowerer.interner.intern("this");
@@ -201,11 +203,12 @@ pub(super) fn lower_expr(
                 .copied()
                 .ok_or_else(|| LowerError::new("null produced no option value"))
         }
+        HirExprKind::TypeInst { base, .. } => lower_expr(lowerer, base),
         HirExprKind::Move(inner) => lower_expr(lowerer, inner),
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
-        HirExprKind::StructLit { type_name, fields } => {
-            lower_struct_lit(lowerer, type_name, &fields)
-        }
+        HirExprKind::StructLit {
+            type_name, fields, ..
+        } => lower_struct_lit(lowerer, type_name, &fields),
         HirExprKind::FieldAccess { base, field } => {
             let base_ty = lowerer.typed.expr_ty(base);
             if matches!(base_ty, Ty::Unit { .. } | Ty::AffineUnit { .. })
@@ -791,7 +794,10 @@ pub(super) fn lower_struct_into_sret(
     let Some(node) = lowerer.hir.exprs.get(expr) else {
         return Err(LowerError::new("struct literal is missing"));
     };
-    let HirExprKind::StructLit { type_name, fields } = &node.kind else {
+    let HirExprKind::StructLit {
+        type_name, fields, ..
+    } = &node.kind
+    else {
         return Err(LowerError::new("sret return expects a struct literal"));
     };
     let Some(info) = lowerer
