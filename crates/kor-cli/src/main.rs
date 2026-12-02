@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod link;
+
 use std::process::ExitCode;
 
 use kor_base::FileId;
@@ -24,6 +26,7 @@ fn main() -> ExitCode {
         println!("  ir verify <file.kbc>");
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
+        println!("  build <file.kr> -o <exe>");
         return ExitCode::SUCCESS;
     }
 
@@ -55,17 +58,21 @@ fn run_check(arguments: &[String]) -> ExitCode {
 
 fn run_build(arguments: &[String]) -> ExitCode {
     let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor build <file.kr> --emit-obj <path>");
+        eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>]");
         return ExitCode::from(2);
     };
-    let output = arguments
+    let object_output = arguments
         .iter()
         .position(|argument| argument == "--emit-obj")
         .and_then(|index| arguments.get(index + 1));
-    let Some(output) = output else {
-        eprintln!("usage: kor build <file.kr> --emit-obj <path>");
+    let executable_output = arguments
+        .iter()
+        .position(|argument| argument == "-o" || argument == "--out")
+        .and_then(|index| arguments.get(index + 1));
+    if object_output.is_none() && executable_output.is_none() {
+        eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>]");
         return ExitCode::from(2);
-    };
+    }
     let mut frontend = match frontend(&path, false) {
         Ok(frontend) => frontend,
         Err(code) => return code,
@@ -80,19 +87,44 @@ fn run_build(arguments: &[String]) -> ExitCode {
     if let Err(errors) = verify_module(&omega, u64::MAX) {
         return render_kir_errors(&errors, &frontend.views);
     }
-    let bytes = match kor_codegen_cranelift::emit_object(&omega) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("kor: {error:?}");
+    if let Some(output) = object_output {
+        let bytes = match kor_codegen_cranelift::emit_object(&omega) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("kor: {error:?}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(error) = std::fs::write(output, &bytes) {
+            eprintln!("kor: cannot write {output}: {error}");
             return ExitCode::from(1);
         }
+        println!("OK: wrote object ({} bytes)", bytes.len());
+        return ExitCode::SUCCESS;
+    }
+    let Some(output) = executable_output else {
+        return ExitCode::from(2);
     };
-    if let Err(error) = std::fs::write(output, &bytes) {
-        eprintln!("kor: cannot write {output}: {error}");
+    let mut omega = omega;
+    let entry_ids = omega
+        .lambdas
+        .iter()
+        .filter(|(_, lambda)| lambda.name == "main")
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for id in entry_ids {
+        omega.lambdas[id].name = "kor_entry_main".into();
+    }
+    if let Err(error) = link::build_executable(&omega, std::path::Path::new(output)) {
+        eprintln!("kor: {error}");
         return ExitCode::from(1);
     }
-    println!("OK: wrote object ({} bytes)", bytes.len());
+    println!("OK: built executable {output}");
     ExitCode::SUCCESS
+}
+
+pub(crate) fn link_error(error: kor_codegen_cranelift::CodegenError) -> String {
+    format!("{error:?}")
 }
 
 fn run_source(arguments: &[String]) -> ExitCode {
@@ -332,6 +364,9 @@ fn build_imports(
 }
 
 fn import_kind(item: &kor_hir::ItemTree, name: kor_base::SymId) -> Option<kor_sema::ImportedKind> {
+    if item.extern_funcs.iter().any(|decl| decl.name == name) {
+        return Some(kor_sema::ImportedKind::Extern);
+    }
     if item
         .functions
         .iter()
@@ -370,6 +405,10 @@ fn import_exported(
                 && function.owner_type.is_none()
                 && function.visibility == Visibility::Export
         }),
+        ImportedKind::Extern => item
+            .extern_funcs
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Type => item
             .types
             .iter()
@@ -400,7 +439,7 @@ fn source_path(arguments: &[String]) -> Option<String> {
             skip_next = false;
             continue;
         }
-        if argument == "--out" {
+        if argument == "--out" || argument == "-o" || argument == "--emit-obj" {
             skip_next = true;
             continue;
         }
