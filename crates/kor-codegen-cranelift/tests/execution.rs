@@ -617,6 +617,141 @@ fn jit_checked_arithmetic_and_option() {
     assert_eq!(mul.call_i32_i32("checked_probe", 6, 7).unwrap(), 42);
 }
 
+fn tagged_union_module() -> Omega {
+    let mut builder = KirBuilder::new("tagged_union");
+    let i64_ty = builder.ty(KirType::I64);
+    let u8_ty = builder.ty(KirType::U8);
+    let state_ty = builder.ty_state_mem();
+    let union_ty = builder.ty(KirType::TaggedUnion {
+        name: "Shape".into(),
+        tag_ty: u8_ty,
+        variants: vec![
+            kor_kir::KirUnionVariant {
+                fields: Vec::new(),
+                field_offsets: Vec::new(),
+            },
+            kor_kir::KirUnionVariant {
+                fields: vec![i64_ty],
+                field_offsets: vec![8],
+            },
+            kor_kir::KirUnionVariant {
+                fields: vec![i64_ty, i64_ty],
+                field_offsets: vec![8, 16],
+            },
+        ],
+        size: 24,
+        align: 8,
+    });
+    let union_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: union_ty,
+        mutable: true,
+    });
+    let tag_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: true,
+    });
+    let field_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i64_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![union_ptr_ty])
+        .unwrap()[0];
+    let tag = builder.emit_const_int(u8_ty, 2).unwrap();
+    let tag_ptr = builder
+        .emit_op(KirOp::TagPtr { base_ptr: slot }, vec![tag_ptr_ty])
+        .unwrap()[0];
+    let mut mem = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr: tag_ptr,
+                value: tag,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let first = builder
+        .emit_op(
+            KirOp::VariantFieldPtr {
+                base_ptr: slot,
+                variant_index: 2,
+                field_index: 0,
+                byte_offset: 8,
+            },
+            vec![field_ptr_ty],
+        )
+        .unwrap()[0];
+    mem = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem,
+                ptr: first,
+                value: x,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let one = builder.emit_const_int(i64_ty, 1).unwrap();
+    let second_value = builder
+        .emit_op(KirOp::AddWrap(x, one), vec![i64_ty])
+        .unwrap()[0];
+    let second = builder
+        .emit_op(
+            KirOp::VariantFieldPtr {
+                base_ptr: slot,
+                variant_index: 2,
+                field_index: 1,
+                byte_offset: 16,
+            },
+            vec![field_ptr_ty],
+        )
+        .unwrap()[0];
+    mem = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem,
+                ptr: second,
+                value: second_value,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded_first = builder
+        .emit_op(KirOp::MemLoad { mem, ptr: first }, vec![i64_ty, state_ty])
+        .unwrap();
+    let loaded_second = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: loaded_first[1],
+                ptr: second,
+            },
+            vec![i64_ty, state_ty],
+        )
+        .unwrap();
+    let sum = builder
+        .emit_op(
+            KirOp::AddWrap(loaded_first[0], loaded_second[0]),
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder
+        .emit_op(KirOp::Consume(loaded_second[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![sum]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i64_ty, state_ty], vec![i64_ty]);
+    finish_lambda(builder, "tagged_union_sum", sig, root)
+}
+
+#[test]
+fn jit_tagged_union_layout_and_fields() {
+    let module = compile_jit(&tagged_union_module()).unwrap();
+    assert_eq!(module.call_i64("tagged_union_sum", 5).unwrap(), 11);
+}
+
 #[test]
 fn object_emission_produces_valid_host_binary() {
     let object = emit_object(&binary_module("object_add", BinaryKind::Exact)).unwrap();
