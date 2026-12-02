@@ -8,16 +8,16 @@ use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 use crate::hash::{interface_hash, item_tree_hash};
 use crate::hir::{
     BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirEnumVariant, HirExpr, HirExprId,
-    HirExprKind, HirFieldDecl, HirFunc, HirFuncId, HirGenericParam, HirGenericParamKind,
-    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirModule, HirStmt, HirStmtId,
-    HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl, UnaryOp,
+    HirExprKind, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId, HirGenericParam,
+    HirGenericParamKind, HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirModule,
+    HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl, UnaryOp,
 };
 use crate::item::{
-    ArrayLenSummary, EnumDeclSummary, EnumVariantSummary, ExportFuncSummary, FieldDeclSummary,
-    FuncSigItem, GenericParamSummary, HirGenericArg, ImportItemSummary, InterfaceDeclSummary,
-    ItemTree, KriInterface, MetaConstSummary, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE,
-    PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary,
-    TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
+    ArrayLenSummary, EnumDeclSummary, EnumVariantSummary, ExportFuncSummary, ExternFuncItem,
+    FieldDeclSummary, FuncSigItem, GenericParamSummary, HirGenericArg, ImportItemSummary,
+    InterfaceDeclSummary, ItemTree, KriInterface, MetaConstSummary, PROFILE_FREESTANDING,
+    PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode,
+    TypeDeclKind, TypeDeclSummary, TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -65,6 +65,7 @@ pub fn lower_cst_to_hir(
     let mut meta_consts = Vec::new();
     let mut units = Vec::new();
     let mut functions = Vec::new();
+    let mut extern_funcs = Vec::new();
     for item in root.items() {
         if let Some(struct_decl) = item.struct_decl() {
             let summary = lowerer.lower_struct_decl(&struct_decl, module_profiles);
@@ -92,6 +93,8 @@ pub fn lower_cst_to_hir(
             let (summary, hir_func) = lowerer.lower_func(&func, module_profiles, None, None);
             functions.push(summary);
             lowerer.module.functions.alloc(hir_func);
+        } else if let Some(extern_decl) = item.extern_func_decl() {
+            extern_funcs.push(lowerer.lower_extern(&extern_decl));
         }
     }
 
@@ -106,6 +109,7 @@ pub fn lower_cst_to_hir(
         &meta_consts,
         &units,
         &functions,
+        &extern_funcs,
     );
     let item_tree = ItemTree {
         module_path,
@@ -117,6 +121,7 @@ pub fn lower_cst_to_hir(
         meta_consts,
         units,
         functions,
+        extern_funcs,
         hash: item_hash,
     };
     let interface = kri_from_item_tree(&item_tree, interner);
@@ -182,6 +187,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .cloned()
         .collect::<Vec<_>>();
     exported_units.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_extern_funcs = item_tree
+        .extern_funcs
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_extern_funcs.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let kri_hash = interface_hash(
         interner,
         item_tree.module_path.as_deref(),
@@ -192,10 +204,14 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported_enums,
         &exported_meta_consts,
         &exported_units,
+        &exported_extern_funcs,
     );
     let mut transitive_effects = BTreeSet::new();
     for function in &exported {
         transitive_effects.extend(function.effects.allowed.iter().copied());
+    }
+    for extern_func in &exported_extern_funcs {
+        transitive_effects.extend(extern_func.effects.allowed.iter().copied());
     }
     KriInterface {
         module_path: item_tree.module_path.clone(),
@@ -206,6 +222,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         exported_enums,
         exported_meta_consts,
         exported_units,
+        exported_extern_funcs,
         transitive_effects,
         kri_hash,
     }
@@ -686,6 +703,50 @@ impl HirLowerer<'_> {
                 visibility,
             },
         )
+    }
+
+    fn lower_extern(&mut self, decl: &ast::ExternFuncDecl) -> ExternFuncItem {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let abi = decl
+            .abi()
+            .map(|token| token.text().trim_matches('"').to_string())
+            .unwrap_or_default();
+        let params = decl
+            .param_list()
+            .map(|list| self.params_of(list))
+            .unwrap_or_default();
+        let ret_ty = decl
+            .return_type()
+            .and_then(|return_type| return_type.ty())
+            .map(|ty| self.type_ref(Some(&ty)));
+        let effects = decl
+            .effect_clause()
+            .map(|clause| effect_row(&clause, self.interner))
+            .unwrap_or_default();
+        let abi_symbol = self.interner.intern(&abi);
+        self.module.extern_funcs.alloc(HirExternFuncDecl {
+            name,
+            visibility,
+            abi: abi_symbol,
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effects.clone(),
+            span,
+        });
+        ExternFuncItem {
+            name,
+            visibility,
+            abi,
+            params,
+            ret_ty,
+            effects,
+            span,
+        }
     }
 
     fn lower_func(
@@ -1238,6 +1299,13 @@ impl HirLowerer<'_> {
                     .unwrap_or_else(|| self.lower_missing(span)),
                 inclusive,
             }
+        } else if let Some(raw) = expression.raw_block_expr() {
+            HirExprKind::RawBlock(raw.body().map(|block| self.lower_block(&block)).unwrap_or(
+                HirBlock {
+                    span,
+                    stmts: Vec::new(),
+                },
+            ))
         } else if let Some(block) = expression.block() {
             HirExprKind::Block(self.lower_block(&block))
         } else if let Some(deref) = expression.postfix_deref_expr() {
@@ -1449,7 +1517,13 @@ impl HirLowerer<'_> {
         } else if literal.false_().is_some() {
             HirExprKind::BoolLit(false)
         } else if let Some(token) = literal.string() {
-            HirExprKind::StringLit(self.interner.intern(token.text()))
+            let text = token.text();
+            let bytes = crate::hir::decode_string_literal(text)
+                .unwrap_or_else(|_| text.trim_matches('"').as_bytes().to_vec());
+            HirExprKind::StringLit {
+                text: self.interner.intern(text),
+                bytes,
+            }
         } else if literal.null().is_some() || literal.undefined().is_some() {
             HirExprKind::Null
         } else {

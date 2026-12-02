@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 use kor_base::{ContentHash, Interner, SymId};
 
 use crate::item::{
-    ArrayLenSummary, EnumDeclSummary, ExportFuncSummary, FuncSigItem, GenericParamSummary,
-    HirGenericArg, ImportItemSummary, InterfaceDeclSummary, MetaConstSummary, ProfileSet,
-    ReceiverMode, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
+    ArrayLenSummary, EnumDeclSummary, ExportFuncSummary, ExternFuncItem, FuncSigItem,
+    GenericParamSummary, HirGenericArg, ImportItemSummary, InterfaceDeclSummary, MetaConstSummary,
+    ProfileSet, ReceiverMode, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -23,6 +23,7 @@ pub(crate) fn item_tree_hash(
     meta_consts: &[MetaConstSummary],
     units: &[UnitDeclSummary],
     functions: &[FuncSigItem],
+    extern_funcs: &[ExternFuncItem],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -48,6 +49,9 @@ pub(crate) fn item_tree_hash(
     for function in functions {
         write_func_sig(&mut canonical, function, interner);
     }
+    for extern_func in extern_funcs {
+        write_extern_sig(&mut canonical, extern_func, interner);
+    }
     ContentHash::of_bytes(canonical.as_bytes())
 }
 
@@ -62,6 +66,7 @@ pub(crate) fn interface_hash(
     enums: &[EnumDeclSummary],
     meta_consts: &[MetaConstSummary],
     units: &[UnitDeclSummary],
+    extern_funcs: &[ExternFuncItem],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -126,6 +131,14 @@ pub(crate) fn interface_hash(
     for (name, unit) in sorted_units {
         write_unit_sig(&mut canonical, unit, interner);
         let _ = writeln!(canonical, "export-unit {name}");
+    }
+    let mut sorted_externs = BTreeMap::new();
+    for item in extern_funcs {
+        sorted_externs.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_externs {
+        write_extern_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-extern {name}");
     }
     ContentHash::of_bytes(canonical.as_bytes())
 }
@@ -284,6 +297,35 @@ fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Intern
         output.push(',');
     }
     let _ = writeln!(output, " }}");
+}
+
+fn write_extern_sig(output: &mut String, item: &ExternFuncItem, interner: &Interner) {
+    let _ = write!(
+        output,
+        "{:?} raw-extern {} abi={} (",
+        item.visibility,
+        interner.resolve(item.name, str::to_string),
+        item.abi
+    );
+    for param in &item.params {
+        let _ = write!(
+            output,
+            "{:?} {}:{},",
+            param.mode,
+            interner.resolve(param.name, str::to_string),
+            type_summary_text(&param.ty)
+        );
+    }
+    let _ = writeln!(
+        output,
+        ") -> {} effects={} - {}",
+        item.ret_ty
+            .as_ref()
+            .map(type_summary_text)
+            .unwrap_or_else(|| "void".into()),
+        sym_set_text(interner, &item.effects.allowed),
+        sym_set_text(interner, &item.effects.forbidden)
+    );
 }
 
 fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Interner) {

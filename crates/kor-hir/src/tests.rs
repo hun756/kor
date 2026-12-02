@@ -56,6 +56,19 @@ fn export_enum_changes_kri() {
 }
 
 #[test]
+fn private_class_fields_lower_with_names() {
+    let (item_tree, _, _) =
+        lower("export class Box {\n  private ptr: u8*\n  private count: usize\n}\n");
+    let names = item_tree.types[0]
+        .fields
+        .iter()
+        .map(|field| field.name)
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+}
+
+#[test]
 fn switch_payload_bindings_lower_to_hir() {
     let (_, _, module) = lower(
         "enum Shape: u8 { Empty, Circle(i32) }\nfunc area(s: Shape): i32 {\n  return switch s {\n    .Empty => 0\n    .Circle(r) => r\n  }\n}\n",

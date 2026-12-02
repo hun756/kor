@@ -699,6 +699,7 @@ fn empty_item_tree() -> ItemTree {
         meta_consts: Vec::new(),
         units: Vec::new(),
         functions: Vec::new(),
+        extern_funcs: Vec::new(),
         hash: ContentHash::of_bytes(b""),
     }
 }
@@ -724,6 +725,9 @@ fn imports_fingerprint(imports: &ImportedModuleEnv) -> ContentHash {
 }
 
 fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
+    if item.extern_funcs.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::Extern);
+    }
     if item
         .functions
         .iter()
@@ -757,6 +761,10 @@ fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -
                 && function.owner_type.is_none()
                 && function.visibility == Visibility::Export
         }),
+        ImportedKind::Extern => item
+            .extern_funcs
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Type => item
             .types
             .iter()
