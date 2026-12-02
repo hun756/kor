@@ -60,6 +60,14 @@ impl Parser<'_> {
                 self.builder.finish_node();
             }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1) == Some(SyntaxKind::Type) =>
+            {
+                self.parse_type_alias_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
                 if self.peek_significant(1) == Some(SyntaxKind::Raw)
                     && self.peek_significant(2) == Some(SyntaxKind::Extern) =>
             {
@@ -104,6 +112,12 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::AffineUnitDecl.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Type => {
+                self.parse_type_alias_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Func
             | SyntaxKind::Export
             | SyntaxKind::Internal
@@ -124,6 +138,33 @@ impl Parser<'_> {
                 self.builder.finish_node();
             }
         }
+    }
+
+    pub(super) fn type_alias_decl(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_attributes();
+        self.parse_type_alias_contents();
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+        self.builder.finish_node();
+    }
+
+    fn parse_type_alias_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        self.consume_trivia();
+        self.expect(SyntaxKind::Type);
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Eq);
+        self.parse_type_ref();
+        self.finish_statement();
     }
 
     pub(super) fn extern_decl(&mut self) {
@@ -909,6 +950,20 @@ impl Parser<'_> {
                 }
                 SyntaxKind::Ident
                     if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
+                {
+                    self.error_here(
+                        DiagCode::UnexpectedToken,
+                        "read-only slice suffix `ro[]` is retired; write `T[]`",
+                    );
+                    self.builder.start_node(SyntaxKind::SliceSuffix.into());
+                    self.bump();
+                    self.expect(SyntaxKind::LBracket);
+                    self.expect(SyntaxKind::RBracket);
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "mut"
                         && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
                 {
                     self.builder.start_node(SyntaxKind::SliceSuffix.into());

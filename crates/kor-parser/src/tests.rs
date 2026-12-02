@@ -136,7 +136,7 @@ fn parses_optional_const_bindings_and_loops_losslessly() {
 
 #[test]
 fn parses_arrays_slices_index_and_for_losslessly() {
-    let source = "func f(s: i32 ro[], m: i32[]) {\n  let a: i32[4] = [0; 4]\n  let b: i32[3] = [1, 2, 3]\n  const x = a[0]\n  a[1] = x\n  for i in 0..=3 {\n    a[i] += 1\n  }\n  for j in 0..a.len {\n    if j == 1 { continue }\n  }\n}\n";
+    let source = "func f(s: i32[], m: i32 mut[]) {\n  let a: i32[4] = [0; 4]\n  let b: i32[3] = [1, 2, 3]\n  const x = a[0]\n  a[1] = x\n  for i in 0..=3 {\n    a[i] += 1\n  }\n  for j in 0..a.len {\n    if j == 1 { continue }\n  }\n}\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -865,4 +865,117 @@ fn bitwise_precedence_binds_tighter_than_comparison() {
     assert_eq!(comparison.op().unwrap().kind(), SyntaxKind::EqEq);
     let bitwise = comparison.left().unwrap().binary_expr().unwrap();
     assert_eq!(bitwise.op().unwrap().kind(), SyntaxKind::Amp);
+}
+
+#[test]
+fn type_alias_and_default_slice_parse_losslessly() {
+    let source = "export type Str = u8[]\n\nfunc f(a: i32[], inout b: i32[], c: u8 mut[], args: Str[], p: u8 ro*) {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let alias = source_file
+        .items()
+        .next()
+        .unwrap()
+        .type_alias_decl()
+        .unwrap();
+    assert_eq!(alias.name().unwrap().text(), "Str");
+    assert!(
+        alias
+            .target()
+            .unwrap()
+            .type_suffixs()
+            .next()
+            .unwrap()
+            .slice_suffix()
+            .unwrap()
+            .mut_()
+            .is_none()
+    );
+    let function = source_file.items().nth(1).unwrap().func_decl().unwrap();
+    let param_list = function.param_list().unwrap();
+    let mut params = param_list.params();
+    let default_slice = params.next().unwrap();
+    assert!(
+        default_slice
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .next()
+            .unwrap()
+            .slice_suffix()
+            .unwrap()
+            .mut_()
+            .is_none()
+    );
+    let _inout_slice = params.next().unwrap();
+    let mutable_slice = params.next().unwrap();
+    assert_eq!(
+        mutable_slice
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .next()
+            .unwrap()
+            .slice_suffix()
+            .unwrap()
+            .mut_()
+            .unwrap()
+            .text(),
+        "mut"
+    );
+    let args_slice = params.next().unwrap();
+    assert_eq!(
+        args_slice.ty().unwrap().syntax().text().to_string().trim(),
+        "Str[]"
+    );
+    let pointer = params.next().unwrap();
+    assert_eq!(
+        pointer
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .next()
+            .unwrap()
+            .ptr_suffix()
+            .unwrap()
+            .ro()
+            .unwrap()
+            .text(),
+        "ro"
+    );
+}
+
+#[test]
+fn chained_slice_suffixes_parse_losslessly() {
+    let source = "func f(grid: u8[][]): u8 {\n    return grid[0][0]\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let param_ty = function
+        .param_list()
+        .unwrap()
+        .params()
+        .next()
+        .unwrap()
+        .ty()
+        .unwrap();
+    let slices = param_ty
+        .type_suffixs()
+        .filter(|suffix| suffix.slice_suffix().is_some())
+        .count();
+    assert_eq!(slices, 2);
+}
+
+#[test]
+fn legacy_ro_slice_suffix_is_rejected() {
+    let source = "func bad(s: i32 ro[]) {}";
+    let mut diagnostics = DiagnosticBag::default();
+    let _ = parse(source, FileId(0), &mut diagnostics);
+    assert!(diagnostics.has_errors());
 }
