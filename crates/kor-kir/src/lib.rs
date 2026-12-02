@@ -22,7 +22,7 @@ pub use ir::{
 };
 pub use kbc::{DecodedKbc, KbcError, KbcHeader, decode_kbc, emit_kbc};
 pub use text::emit_text;
-pub use types::{KirType, KirTypeId, StateKind};
+pub use types::{KirType, KirTypeId, KirUnionVariant, StateKind};
 pub use verify::{KirVerifyError, ProofCertSummary, verify_module};
 
 #[cfg(test)]
