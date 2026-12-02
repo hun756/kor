@@ -70,6 +70,8 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::FCmpGt(..) => 57,
         KirOp::FCmpGe(..) => 58,
         KirOp::FloatToI32Sat(_) => 59,
+        KirOp::TagPtr { .. } => 60,
+        KirOp::VariantFieldPtr { .. } => 61,
     };
     write_u8(output, tag);
     match op {
@@ -134,6 +136,18 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             byte_offset,
         } => {
             write_u32(output, base_ptr.raw_u32());
+            write_u32(output, *field_index);
+            write_u32(output, *byte_offset);
+        }
+        KirOp::TagPtr { base_ptr } => write_u32(output, base_ptr.raw_u32()),
+        KirOp::VariantFieldPtr {
+            base_ptr,
+            variant_index,
+            field_index,
+            byte_offset,
+        } => {
+            write_u32(output, base_ptr.raw_u32());
+            write_u32(output, *variant_index);
             write_u32(output, *field_index);
             write_u32(output, *byte_offset);
         }
@@ -341,6 +355,15 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         57 => KirOp::FCmpGt(read_idx(reader)?, read_idx(reader)?),
         58 => KirOp::FCmpGe(read_idx(reader)?, read_idx(reader)?),
         59 => KirOp::FloatToI32Sat(read_idx(reader)?),
+        60 => KirOp::TagPtr {
+            base_ptr: read_idx(reader)?,
+        },
+        61 => KirOp::VariantFieldPtr {
+            base_ptr: read_idx(reader)?,
+            variant_index: reader.u32()?,
+            field_index: reader.u32()?,
+            byte_offset: reader.u32()?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }

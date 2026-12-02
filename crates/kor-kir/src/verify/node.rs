@@ -412,6 +412,135 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::TagPtr { base_ptr } => {
+            let Some(base_ty) = omega.value_type(base_ptr) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown TagPtr base",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::Ptr { pointee, mutable }) = omega.types.get(base_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "TagPtr base must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::TaggedUnion { tag_ty, .. }) = omega.types.get(*pointee) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "TagPtr base must point to a tagged union",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let expected = KirType::Ptr {
+                pointee: *tag_ty,
+                mutable: *mutable,
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| ty == &expected,
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "TagPtr result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::VariantFieldPtr {
+            base_ptr,
+            variant_index,
+            field_index,
+            byte_offset,
+        } => {
+            let Some(base_ty) = omega.value_type(base_ptr) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown VariantFieldPtr base",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::Ptr { pointee, mutable }) = omega.types.get(base_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr base must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::TaggedUnion { variants, .. }) = omega.types.get(*pointee) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr base must point to a tagged union",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let variant_pos = usize::try_from(variant_index).unwrap_or(usize::MAX);
+            let Some(variant) = variants.get(variant_pos) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr variant index is out of bounds",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let field_pos = usize::try_from(field_index).unwrap_or(usize::MAX);
+            let Some(field_ty) = variant.fields.get(field_pos) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr field index is out of bounds",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if variant.field_offsets.get(field_pos) != Some(&byte_offset) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr byte offset does not match the layout",
+                    region,
+                    node_id,
+                ));
+            }
+            let expected = KirType::Ptr {
+                pointee: *field_ty,
+                mutable: *mutable,
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| ty == &expected,
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "VariantFieldPtr result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::MemLoad { mem, ptr } => {
             let Some(mem_ty) = omega.value_type(mem) else {
                 errors.push(node_error(

@@ -52,6 +52,14 @@ impl KirBuilder {
         self.omega.rec_groups.push(group);
     }
 
+    pub fn value_type(&self, value: KirValId) -> Option<KirTypeId> {
+        self.omega.value_type(value)
+    }
+
+    pub fn type_at(&self, ty: KirTypeId) -> Option<&KirType> {
+        self.omega.types.get(ty)
+    }
+
     pub fn ty_void(&mut self) -> KirTypeId {
         self.intern_type(KirType::Void)
     }
