@@ -65,6 +65,15 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::AddSat(a, b)
             | KirOp::SubSat(a, b)
             | KirOp::MulSat(a, b) => self.lower_arithmetic(op, *a, *b, results),
+            KirOp::BitAnd(a, b) | KirOp::BitOr(a, b) | KirOp::BitXor(a, b) => {
+                self.lower_bitwise(op, *a, *b, results)
+            }
+            KirOp::BitNot(value) => {
+                let _ = self.single_result(results)?;
+                let value = self.eval_operand(*value)?;
+                Ok(single_scalar(self.builder.ins().bnot(value)))
+            }
+            KirOp::ShlExact(a, b) | KirOp::ShrExact(a, b) => self.lower_shift(op, *a, *b, results),
             KirOp::AddChecked(a, b) | KirOp::SubChecked(a, b) | KirOp::MulChecked(a, b) => {
                 self.lower_checked(op, *a, *b, results)
             }
@@ -644,6 +653,68 @@ impl FunctionLowerer<'_, '_, '_> {
             }
         };
         let value = self.builder.ins().icmp(cc, lhs, rhs);
+        let _ = self.single_result(results)?;
+        Ok(single_scalar(value))
+    }
+
+    fn lower_bitwise(
+        &mut self,
+        op: &KirOp,
+        a: KirValId,
+        b: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let (lhs, _ty, _clif) = self.operand_type(a)?;
+        let rhs = self.eval_operand(b)?;
+        let value = match op {
+            KirOp::BitAnd(..) => self.builder.ins().band(lhs, rhs),
+            KirOp::BitOr(..) => self.builder.ins().bor(lhs, rhs),
+            KirOp::BitXor(..) => self.builder.ins().bxor(lhs, rhs),
+            _ => {
+                return Err(CodegenError::UnsupportedOp(
+                    "non-bitwise operation passed to bitwise lowering".into(),
+                ));
+            }
+        };
+        let _ = self.single_result(results)?;
+        Ok(single_scalar(value))
+    }
+
+    fn lower_shift(
+        &mut self,
+        op: &KirOp,
+        a: KirValId,
+        b: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let (lhs, ty, clif) = self.operand_type(a)?;
+        let rhs = self.eval_operand(b)?;
+        let rhs_clif = self.builder.func.dfg.value_type(rhs);
+        let rhs = if rhs_clif.bits() < clif.bits() {
+            self.builder.ins().uextend(clif, rhs)
+        } else if rhs_clif.bits() > clif.bits() {
+            self.builder.ins().ireduce(clif, rhs)
+        } else {
+            rhs
+        };
+        let width = i64::from(clif.bits());
+        let out_of_range =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, width);
+        self.builder
+            .ins()
+            .trapnz(out_of_range, TrapCode::INTEGER_OVERFLOW);
+        let value = match op {
+            KirOp::ShlExact(..) => self.builder.ins().ishl(lhs, rhs),
+            KirOp::ShrExact(..) if is_signed(&ty) => self.builder.ins().sshr(lhs, rhs),
+            KirOp::ShrExact(..) => self.builder.ins().ushr(lhs, rhs),
+            _ => {
+                return Err(CodegenError::UnsupportedOp(
+                    "non-shift operation passed to shift lowering".into(),
+                ));
+            }
+        };
         let _ = self.single_result(results)?;
         Ok(single_scalar(value))
     }
