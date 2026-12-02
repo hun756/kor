@@ -73,6 +73,8 @@ pub(crate) fn fill_enum_table(
                     units,
                     meta,
                     &generics,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
                 );
                 if ty == Ty::Enum(id) {
                     diagnostics.error(
@@ -151,6 +153,33 @@ pub(crate) fn ty_from_summary_with(
         units,
         meta,
         &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ty_from_summary_aliased(
+    summary: Option<&TypeRefSummary>,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    interner: &Interner,
+    units: &BTreeMap<String, Ty>,
+    meta: &BTreeMap<SymId, ConstVal>,
+    generics: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
+    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
+) -> Ty {
+    ty_from_summary_generics(
+        summary,
+        type_ids,
+        enum_ids,
+        interner,
+        units,
+        meta,
+        generics,
+        aliases,
+        module_aliases,
     )
 }
 
@@ -163,6 +192,8 @@ pub(crate) fn ty_from_summary_generics(
     units: &BTreeMap<String, Ty>,
     meta: &BTreeMap<SymId, ConstVal>,
     generics: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
+    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
 ) -> Ty {
     let Some(summary) = summary else {
         return Ty::Error;
@@ -190,14 +221,27 @@ pub(crate) fn ty_from_summary_generics(
             return ty;
         }
     }
-    let base = ty_from_name(&summary.name, type_ids, enum_ids, interner);
+    let base = alias_target(&summary.name, aliases, module_aliases, interner)
+        .unwrap_or_else(|| ty_from_name(&summary.name, type_ids, enum_ids, interner));
     if !summary.type_args.is_empty()
         && let Ty::Aggregate(base_id) = base
     {
         let args = summary
             .type_args
             .iter()
-            .map(|arg| generic_arg_value(arg, type_ids, enum_ids, interner, units, meta, generics))
+            .map(|arg| {
+                generic_arg_value(
+                    arg,
+                    type_ids,
+                    enum_ids,
+                    interner,
+                    units,
+                    meta,
+                    generics,
+                    aliases,
+                    module_aliases,
+                )
+            })
             .collect::<Vec<_>>();
         return Ty::GenericApp {
             base: base_id,
@@ -238,6 +282,8 @@ fn generic_arg_value(
     units: &BTreeMap<String, Ty>,
     meta: &BTreeMap<SymId, ConstVal>,
     generics: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
+    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
 ) -> GenericArgVal {
     match arg {
         HirGenericArg::Int(value) => GenericArgVal::Const(ConstVal::Int(*value)),
@@ -258,8 +304,28 @@ fn generic_arg_value(
                 units,
                 meta,
                 generics,
+                aliases,
+                module_aliases,
             ))
         }
+    }
+}
+
+fn alias_target(
+    name: &str,
+    aliases: &BTreeMap<SymId, Ty>,
+    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
+    interner: &Interner,
+) -> Option<Ty> {
+    let trimmed = name.trim();
+    if let Some((module, member)) = trimmed.split_once('.') {
+        let key = (
+            interner.intern(module.trim()),
+            interner.intern(member.trim()),
+        );
+        module_aliases.get(&key).cloned()
+    } else {
+        aliases.get(&interner.intern(trimmed)).cloned()
     }
 }
 

@@ -30,20 +30,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{Arena, FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
+use kor_hir::Visibility;
 use kor_hir::{
     FuncSigItem, GenericParamSummary, HirExprId, HirFuncId, HirModule, ItemTree, PROFILE_GPU,
     ParamMode, ProfileSet, ReceiverMode, TypeRefSummary,
 };
 use layout::{GenericBinding, TypeId, TypeInfo, build_type_table};
 use ownership::{LocalInfo, OwnershipState};
-use table::{build_enum_ids, fill_enum_table, ty_from_summary_generics, ty_from_summary_with};
+use table::{build_enum_ids, fill_enum_table, ty_from_summary_aliased, ty_from_summary_generics};
 use ty::{FunctionInfo, MetaConstValue};
 
 pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
 pub use ty::{
     ArrayLen, ConstVal, EnumId, EnumInfo, EnumVariantInfo, FunctionSignature, GenericArgVal,
     GenericParamInfo, ImportedFunction, InterfaceInfo, InterfaceKey, InterfaceMethodInfo,
-    QualifiedSymbol, Ty, TypedExtern, TypedFunction, TypedModule, substitute_fields, substitute_ty,
+    QualifiedSymbol, Ty, TypedExtern, TypedFunction, TypedModule, TypedTypeAlias,
+    substitute_fields, substitute_ty,
 };
 
 pub fn check_module(
@@ -77,15 +79,30 @@ pub fn check_module_with_imports(
     }
     let meta_values =
         const_eval::collect_meta_consts(hir, &imported_meta, file, &mut diagnostics, interner);
+    let type_aliases = collect_type_aliases(hir, interner, file, &mut diagnostics);
     let (mut enums, enum_ids) = build_enum_ids(hir);
-    let (types, type_ids, type_diagnostics) =
-        build_type_table(hir, &enums, &enum_ids, &meta_values, interner, file);
+    let (types, type_ids, type_diagnostics) = build_type_table(
+        hir,
+        &enums,
+        &enum_ids,
+        &meta_values,
+        interner,
+        file,
+        &type_aliases,
+    );
     for diagnostic in type_diagnostics.items() {
         diagnostics.push(diagnostic.clone());
     }
     let units = units::build_unit_table(item_tree, &type_ids, &enum_ids, &meta_values, interner);
-    let interfaces =
-        build_interface_table(hir, &type_ids, &enum_ids, interner, &units, &meta_values);
+    let interfaces = build_interface_table(
+        hir,
+        &type_ids,
+        &enum_ids,
+        interner,
+        &units,
+        &meta_values,
+        &type_aliases,
+    );
     fill_enum_table(
         hir,
         &mut enums,
@@ -168,6 +185,8 @@ pub fn check_module_with_imports(
         external_private_methods: BTreeSet::new(),
         in_raw_context: false,
         externs: BTreeMap::new(),
+        type_aliases,
+        module_type_aliases: BTreeMap::new(),
     };
     checker.merge_imports(imports);
     for function in &item_tree.functions {
@@ -179,6 +198,8 @@ pub fn check_module_with_imports(
             interner,
             &checker.units,
             &checker.meta_values,
+            &checker.type_aliases,
+            &checker.module_type_aliases,
         );
         checker.functions.insert(function.name, info);
     }
@@ -196,6 +217,8 @@ pub fn check_module_with_imports(
                 interner,
                 &checker.units,
                 &checker.meta_values,
+                &checker.type_aliases,
+                &checker.module_type_aliases,
             );
             checker.methods.insert((item.name, method.name), info);
         }
@@ -232,6 +255,25 @@ pub fn check_module_with_imports(
             instantiated_calls: checker.instantiated_calls,
             instantiated_types: checker.instantiated_types,
             externs: checker.externs.into_values().collect(),
+            type_aliases: checker
+                .type_aliases
+                .iter()
+                .map(|(name, ty)| {
+                    let local = item_tree
+                        .type_aliases
+                        .iter()
+                        .find(|alias| alias.name == *name);
+                    TypedTypeAlias {
+                        name: *name,
+                        target: ty.clone(),
+                        exported: local
+                            .map(|alias| alias.visibility == Visibility::Export)
+                            .unwrap_or(true),
+                        span: local.map(|alias| alias.span).unwrap_or(TextSpan::new(0, 0)),
+                    }
+                })
+                .collect(),
+            module_type_aliases: checker.module_type_aliases,
         },
         checker.diagnostics,
     )
@@ -304,6 +346,8 @@ struct Checker<'a> {
     external_private_methods: BTreeSet<(SymId, SymId)>,
     in_raw_context: bool,
     externs: BTreeMap<SymId, TypedExtern>,
+    type_aliases: BTreeMap<SymId, Ty>,
+    module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
 }
 
 impl Checker<'_> {
@@ -450,11 +494,16 @@ impl Checker<'_> {
         }
 
         for (param, ty) in function.params.iter().zip(&info.params) {
+            let writable = param.mode == ParamMode::Inout
+                || matches!(
+                    ty,
+                    Ty::Slice { mutable: true, .. } | Ty::Ptr { mutable: true, .. }
+                );
             self.current.insert(
                 param.name,
                 LocalInfo {
                     ty: ty.clone(),
-                    mutable: param.mode == ParamMode::Inout,
+                    mutable: writable,
                     state: OwnershipState::Live,
                 },
             );
@@ -639,7 +688,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
-        ty_from_summary_generics(
+        ty_from_summary_aliased(
             summary,
             &self.type_ids,
             &self.enum_ids,
@@ -647,6 +696,8 @@ impl Checker<'_> {
             &self.units,
             &self.meta_values,
             &self.current_generics,
+            &self.type_aliases,
+            &self.module_type_aliases,
         )
     }
 
@@ -667,6 +718,83 @@ impl Checker<'_> {
     }
 }
 
+fn collect_type_aliases(
+    hir: &HirModule,
+    interner: &Interner,
+    file: FileId,
+    diagnostics: &mut DiagnosticBag,
+) -> BTreeMap<SymId, Ty> {
+    let known = hir
+        .type_aliases
+        .iter()
+        .map(|(_, decl)| decl.name)
+        .collect::<BTreeSet<_>>();
+    let mut resolved = BTreeMap::new();
+    loop {
+        let pending = hir
+            .type_aliases
+            .iter()
+            .filter(|(_, decl)| !resolved.contains_key(&decl.name))
+            .map(|(_, decl)| decl)
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        for decl in &pending {
+            if !alias_deps_resolved(&decl.target, &known, &resolved, interner) {
+                continue;
+            }
+            let ty = ty_from_summary_aliased(
+                Some(&decl.target),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                interner,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &resolved,
+                &BTreeMap::new(),
+            );
+            resolved.insert(decl.name, ty);
+            progress = true;
+        }
+        if !progress {
+            for decl in pending {
+                diagnostics.error(
+                    DiagCode::CyclicDefinition,
+                    file,
+                    decl.span.start,
+                    decl.span.end,
+                    "cyclic type alias",
+                );
+                resolved.insert(decl.name, Ty::Error);
+            }
+            break;
+        }
+    }
+    resolved
+}
+
+fn alias_deps_resolved(
+    summary: &TypeRefSummary,
+    known: &BTreeSet<SymId>,
+    resolved: &BTreeMap<SymId, Ty>,
+    interner: &Interner,
+) -> bool {
+    let symbol = interner.intern(summary.name.trim());
+    if known.contains(&symbol) && !resolved.contains_key(&symbol) {
+        return false;
+    }
+    summary.type_args.iter().all(|arg| match arg {
+        kor_hir::HirGenericArg::Type(inner) => {
+            alias_deps_resolved(inner, known, resolved, interner)
+        }
+        _ => true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn function_info(
     function: &FuncSigItem,
     owner_generics: &[GenericParamSummary],
@@ -675,6 +803,8 @@ fn function_info(
     interner: &Interner,
     units: &BTreeMap<String, Ty>,
     meta: &BTreeMap<SymId, ConstVal>,
+    aliases: &BTreeMap<SymId, Ty>,
+    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
 ) -> FunctionInfo {
     let mut generic_params = Vec::new();
     let mut bindings = BTreeMap::new();
@@ -720,24 +850,34 @@ fn function_info(
         .iter()
         .filter_map(|symbol| enum_ids.get(symbol).copied())
         .collect::<Vec<_>>();
+    let mut params = function
+        .params
+        .iter()
+        .map(|param| {
+            ty_from_summary_generics(
+                Some(&param.ty),
+                type_ids,
+                enum_ids,
+                interner,
+                units,
+                meta,
+                &bindings,
+                aliases,
+                module_aliases,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (ty, param) in params.iter_mut().zip(&function.params) {
+        if param.mode == ParamMode::Inout
+            && let Ty::Slice { mutable, .. } = ty
+        {
+            *mutable = true;
+        }
+    }
     FunctionInfo {
         is_raw: function.is_raw,
         is_extern: false,
-        params: function
-            .params
-            .iter()
-            .map(|param| {
-                ty_from_summary_generics(
-                    Some(&param.ty),
-                    type_ids,
-                    enum_ids,
-                    interner,
-                    units,
-                    meta,
-                    &bindings,
-                )
-            })
-            .collect(),
+        params,
         param_modes: function.params.iter().map(|param| param.mode).collect(),
         ret: function
             .ret_ty
@@ -751,6 +891,8 @@ fn function_info(
                     units,
                     meta,
                     &bindings,
+                    aliases,
+                    module_aliases,
                 )
             })
             .unwrap_or(Ty::Void),
@@ -771,6 +913,7 @@ fn build_interface_table(
     interner: &Interner,
     units: &BTreeMap<String, Ty>,
     meta: &BTreeMap<SymId, ConstVal>,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> BTreeMap<SymId, InterfaceInfo> {
     let mut interfaces = BTreeMap::new();
     for (_, decl) in hir.interfaces.iter() {
@@ -785,13 +928,16 @@ fn build_interface_table(
                         .params
                         .iter()
                         .map(|param| {
-                            ty_from_summary_with(
+                            ty_from_summary_aliased(
                                 Some(&param.ty),
                                 type_ids,
                                 enum_ids,
                                 interner,
                                 units,
                                 meta,
+                                &BTreeMap::new(),
+                                aliases,
+                                &BTreeMap::new(),
                             )
                         })
                         .collect(),
@@ -800,13 +946,16 @@ fn build_interface_table(
                         .ret_ty
                         .as_ref()
                         .map(|ty| {
-                            ty_from_summary_with(
+                            ty_from_summary_aliased(
                                 Some(ty),
                                 type_ids,
                                 enum_ids,
                                 interner,
                                 units,
                                 meta,
+                                &BTreeMap::new(),
+                                aliases,
+                                &BTreeMap::new(),
                             )
                         })
                         .unwrap_or(Ty::Void),

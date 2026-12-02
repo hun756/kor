@@ -404,6 +404,14 @@ pub struct MetaConstValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedTypeAlias {
+    pub name: SymId,
+    pub target: Ty,
+    pub exported: bool,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypedModule {
     pub module_path: Option<Vec<SymId>>,
     pub profiles: ProfileSet,
@@ -425,6 +433,8 @@ pub struct TypedModule {
     pub instantiated_calls: BTreeMap<HirExprId, Vec<GenericArgVal>>,
     pub instantiated_types: BTreeMap<HirExprId, Vec<GenericArgVal>>,
     pub externs: Vec<TypedExtern>,
+    pub type_aliases: Vec<TypedTypeAlias>,
+    pub module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
 }
 
 impl Default for TypedModule {
@@ -450,6 +460,8 @@ impl Default for TypedModule {
             instantiated_calls: BTreeMap::new(),
             instantiated_types: BTreeMap::new(),
             externs: Vec::new(),
+            type_aliases: Vec::new(),
+            module_type_aliases: BTreeMap::new(),
         }
     }
 }

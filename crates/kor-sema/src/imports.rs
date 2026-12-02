@@ -27,6 +27,7 @@ pub enum ImportedKind {
     Interface,
     MetaConst,
     Extern,
+    TypeAlias,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +81,7 @@ impl Checker<'_> {
                     ImportedKind::MetaConst => self.merge_meta(module, selector),
                     ImportedKind::Function => self.merge_function(module, selector, &mut remap),
                     ImportedKind::Extern => self.merge_extern(module, selector, &mut remap),
+                    ImportedKind::TypeAlias => self.merge_type_alias(module, selector, &mut remap),
                 }
             }
             if let Some(alias) = module.module_alias {
@@ -177,6 +179,24 @@ impl Checker<'_> {
         }
     }
 
+    fn merge_type_alias(
+        &mut self,
+        module: &ImportedModule,
+        selector: &ImportedSelector,
+        remap: &mut Remap,
+    ) {
+        let Some(alias) = module
+            .typed
+            .type_aliases
+            .iter()
+            .find(|alias| alias.name == selector.name && alias.exported)
+        else {
+            return;
+        };
+        let target = self.import_ty(remap, module, &alias.target);
+        self.type_aliases.insert(selector.alias, target);
+    }
+
     fn merge_interface(&mut self, module: &ImportedModule, selector: &ImportedSelector) {
         if let Some(info) = module.typed.interfaces.get(&selector.name).cloned() {
             self.interfaces.insert(selector.alias, info);
@@ -271,6 +291,13 @@ impl Checker<'_> {
 
     fn merge_module_alias(&mut self, module: &ImportedModule, alias: SymId, remap: &mut Remap) {
         self.module_aliases.insert(alias);
+        for alias_item in &module.typed.type_aliases {
+            if alias_item.exported {
+                let target = self.import_ty(remap, module, &alias_item.target);
+                self.module_type_aliases
+                    .insert((alias, alias_item.name), target);
+            }
+        }
         for decl in &module.item_tree.functions {
             if decl.visibility != Visibility::Export || decl.owner_type.is_some() {
                 continue;
@@ -556,5 +583,6 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::MetaConst => 4,
         ImportedKind::Function => 5,
         ImportedKind::Extern => 6,
+        ImportedKind::TypeAlias => 7,
     }
 }
