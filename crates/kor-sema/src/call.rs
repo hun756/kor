@@ -20,6 +20,10 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        if let Some(ty) = self.check_intrinsic_call(callee, type_args, args, expr_id, span, locals)
+        {
+            return ty;
+        }
         if self.resolve(callee) == "consume" {
             if args.len() != 1 {
                 self.error(
@@ -78,6 +82,13 @@ impl Checker<'_> {
                 "gpu profile forbids direct recursion",
             );
         }
+        if (info.is_extern || info.is_raw) && !self.in_raw_context {
+            self.error(
+                DiagCode::RawOperationRequiresRawContext,
+                span,
+                format!("calling `{}` requires a raw context", self.resolve(callee)),
+            );
+        }
         if !info.generic_params.is_empty() {
             let concrete = self.resolve_generic_args(&info, type_args, args, span, locals);
             let bounds = info
@@ -100,6 +111,178 @@ impl Checker<'_> {
         }
         self.check_signature(&info, args, span, locals);
         info.ret
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_intrinsic_call(
+        &mut self,
+        callee: SymId,
+        type_args: &[HirGenericArg],
+        args: &[HirExprId],
+        expr_id: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let name = self.resolve(callee);
+        match name.as_str() {
+            "sizeOf" | "alignOf" => {
+                let Some(inner) = self.intrinsic_type_arg(type_args, span) else {
+                    return Some(Ty::Error);
+                };
+                self.instantiated_calls
+                    .insert(expr_id, vec![GenericArgVal::Ty(inner)]);
+                Some(Ty::Usize)
+            }
+            "ptrNull" => {
+                self.require_raw_context(span, &name);
+                let Some(inner) = self.intrinsic_type_arg(type_args, span) else {
+                    return Some(Ty::Error);
+                };
+                self.instantiated_calls
+                    .insert(expr_id, vec![GenericArgVal::Ty(inner.clone())]);
+                Some(Ty::Ptr {
+                    inner: Box::new(inner),
+                    mutable: true,
+                })
+            }
+            "ptrIsNull" => {
+                self.require_raw_context(span, &name);
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
+                    return Some(Ty::Error);
+                };
+                let _ = pointer;
+                Some(Ty::Bool)
+            }
+            "ptrCast" => {
+                self.require_raw_context(span, &name);
+                let Some(target) = self.intrinsic_type_arg(type_args, span) else {
+                    return Some(Ty::Error);
+                };
+                if self.single_pointer_arg(args, span, &name, locals).is_none() {
+                    return Some(Ty::Error);
+                }
+                self.instantiated_calls
+                    .insert(expr_id, vec![GenericArgVal::Ty(target.clone())]);
+                Some(Ty::Ptr {
+                    inner: Box::new(target),
+                    mutable: true,
+                })
+            }
+            "ptrAdd" => {
+                self.require_raw_context(span, &name);
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
+                    return Some(Ty::Error);
+                };
+                let Ty::Ptr { inner, mutable } = pointer else {
+                    return Some(Ty::Error);
+                };
+                let Some(index) = args.get(1) else {
+                    self.error(DiagCode::TypeMismatch, span, "ptrAdd expects two arguments");
+                    return Some(Ty::Error);
+                };
+                let actual = self.check_expr(*index, Some(Ty::Usize), locals);
+                self.require_type(actual, Ty::Usize, *index);
+                Some(Ty::Ptr { inner, mutable })
+            }
+            "ptrRead" => {
+                self.require_raw_context(span, &name);
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
+                    return Some(Ty::Error);
+                };
+                let Ty::Ptr { inner, .. } = pointer else {
+                    return Some(Ty::Error);
+                };
+                Some(*inner)
+            }
+            "ptrWrite" => {
+                self.require_raw_context(span, &name);
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
+                    return Some(Ty::Error);
+                };
+                let Ty::Ptr { inner, mutable } = pointer else {
+                    return Some(Ty::Error);
+                };
+                if !mutable {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "ptrWrite requires a mutable pointer",
+                    );
+                    return Some(Ty::Error);
+                }
+                let Some(value) = args.get(1) else {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "ptrWrite expects two arguments",
+                    );
+                    return Some(Ty::Error);
+                };
+                let actual = self.check_expr(*value, Some((*inner).clone()), locals);
+                self.require_type(actual, *inner, *value);
+                Some(Ty::Void)
+            }
+            _ => None,
+        }
+    }
+
+    fn intrinsic_type_arg(&mut self, type_args: &[HirGenericArg], span: TextSpan) -> Option<Ty> {
+        if type_args.len() != 1 {
+            self.error(
+                DiagCode::GenericArityMismatch,
+                span,
+                "intrinsic expects exactly one type argument",
+            );
+            return None;
+        }
+        match &type_args[0] {
+            HirGenericArg::Type(summary) => Some(self.ty_from_summary(Some(summary))),
+            HirGenericArg::Int(_) | HirGenericArg::Bool(_) => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "intrinsic expects a type argument",
+                );
+                None
+            }
+        }
+    }
+
+    fn single_pointer_arg(
+        &mut self,
+        args: &[HirExprId],
+        span: TextSpan,
+        intrinsic: &str,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let Some(arg) = args.first() else {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                format!("{intrinsic} expects a pointer argument"),
+            );
+            return None;
+        };
+        let ty = self.check_expr(*arg, None, locals);
+        if !matches!(ty, Ty::Ptr { .. } | Ty::Error) {
+            self.error(
+                DiagCode::InvalidPointerOp,
+                span,
+                format!("{intrinsic} requires a raw pointer operand"),
+            );
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn require_raw_context(&mut self, span: TextSpan, operation: &str) {
+        if !self.in_raw_context {
+            self.error(
+                DiagCode::RawOperationRequiresRawContext,
+                span,
+                format!("`{operation}` requires a raw context"),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -135,6 +318,27 @@ impl Checker<'_> {
                 return Ty::Error;
             }
             return Ty::I32;
+        }
+        if let Some(target_ty) = match self.resolve(method).as_str() {
+            "toI32" => Some(Ty::I32),
+            "toUsize" => Some(Ty::Usize),
+            "toU8" => Some(Ty::U8),
+            "toI64" => Some(Ty::I64),
+            _ => None,
+        } {
+            let receiver_ty = self.check_expr(target, None, locals);
+            if receiver_ty == Ty::Error {
+                return Ty::Error;
+            }
+            if !receiver_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "integer conversion requires an integer receiver",
+                );
+                return Ty::Error;
+            }
+            return target_ty;
         }
         if !explicit_move
             && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
@@ -195,6 +399,8 @@ impl Checker<'_> {
                     && let Some(required) = interface.method(method).cloned()
                 {
                     let info = FunctionInfo {
+                        is_raw: false,
+                        is_extern: false,
                         params: required.signature.params.clone(),
                         param_modes: required.signature.param_modes.clone(),
                         ret: required.signature.ret.clone(),
@@ -227,7 +433,28 @@ impl Checker<'_> {
             && let Some(owner) = self.types.get(*base).map(|info| info.name)
             && let Some(info) = self.methods.get(&(owner, method)).cloned()
         {
+            if self.external_private_methods.contains(&(owner, method)) {
+                self.error(
+                    DiagCode::SymbolNotExported,
+                    span,
+                    format!(
+                        "private method `{}` is not accessible outside its module",
+                        self.resolve(method)
+                    ),
+                );
+                return Ty::Error;
+            }
             let substituted = info.substituted(concrete);
+            let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
+            self.check_receiver_mode(mode, target, explicit_move, args, span, locals);
+            if info.receiver_mode == Some(ReceiverMode::Static) {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "static method cannot be called through a value receiver",
+                );
+                return Ty::Error;
+            }
             self.check_signature(&substituted, args, span, locals);
             return substituted.ret;
         }
@@ -265,6 +492,29 @@ impl Checker<'_> {
             return Ty::Error;
         }
         let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
+        self.check_receiver_mode(mode, target, explicit_move, args, span, locals);
+
+        if info.receiver_mode == Some(ReceiverMode::Static) {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "static method cannot be called through a value receiver",
+            );
+            return Ty::Error;
+        }
+        self.check_signature(&info, args, span, locals);
+        info.ret
+    }
+
+    fn check_receiver_mode(
+        &mut self,
+        mode: ReceiverMode,
+        target: HirExprId,
+        explicit_move: bool,
+        args: &[HirExprId],
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) {
         let receiver_path = self.place_path(target);
 
         if let Some(path) = &receiver_path {
@@ -348,17 +598,6 @@ impl Checker<'_> {
                 );
             }
         }
-
-        if info.receiver_mode == Some(ReceiverMode::Static) {
-            self.error(
-                DiagCode::TypeMismatch,
-                span,
-                "static method cannot be called through a value receiver",
-            );
-            return Ty::Error;
-        }
-        self.check_signature(&info, args, span, locals);
-        info.ret
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -637,7 +876,25 @@ impl Checker<'_> {
                 );
             }
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
-            self.require_type(actual, expected.clone(), *arg);
+            if !(info.is_extern && extern_pointer_compatible(&actual, expected)) {
+                self.require_type(actual, expected.clone(), *arg);
+            }
         }
     }
+}
+
+fn extern_pointer_compatible(actual: &Ty, expected: &Ty) -> bool {
+    matches!(
+        (actual, expected),
+        (
+            Ty::Ptr {
+                inner: actual_inner,
+                mutable: false,
+            },
+            Ty::Ptr {
+                inner: expected_inner,
+                mutable: true,
+            },
+        ) if actual_inner == expected_inner
+    )
 }

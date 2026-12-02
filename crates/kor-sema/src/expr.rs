@@ -34,7 +34,10 @@ impl Checker<'_> {
             }
             HirExprKind::BoolLit(_) => Ty::Bool,
             HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
-            HirExprKind::StringLit(_) => Ty::Error,
+            HirExprKind::StringLit { .. } => Ty::Slice {
+                elem: Box::new(Ty::U8),
+                mutable: false,
+            },
             HirExprKind::Null => match &expected_ctx {
                 Some(Ty::Option(_)) => expected_ctx.clone().unwrap_or(Ty::Error),
                 _ => {
@@ -368,6 +371,13 @@ impl Checker<'_> {
                     Ty::Error
                 }
             }
+            HirExprKind::RawBlock(block) => {
+                let saved = self.in_raw_context;
+                self.in_raw_context = true;
+                let value = self.check_block(block, expected, locals);
+                self.in_raw_context = saved;
+                value
+            }
             HirExprKind::Block(block) => self.check_block(block, expected, locals),
             HirExprKind::TypeInst { base, type_args: _ } => self.check_expr(*base, None, locals),
             HirExprKind::Missing => Ty::Error,
@@ -552,6 +562,22 @@ impl Checker<'_> {
         }
         if matches!(base_ty, Ty::Array { .. } | Ty::Slice { .. }) && self.resolve(field) == "len" {
             return Ty::Usize;
+        }
+        if self.resolve(field) == "ptr"
+            && let Ty::Slice { elem, .. } = &base_ty
+        {
+            if !self.in_raw_context {
+                self.error(
+                    DiagCode::RawOperationRequiresRawContext,
+                    span,
+                    "slice `.ptr` is only available inside a raw context",
+                );
+                return Ty::Error;
+            }
+            return Ty::Ptr {
+                inner: elem.clone(),
+                mutable: false,
+            };
         }
         if self.resolve(field) == "value" {
             match &base_ty {
