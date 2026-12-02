@@ -98,6 +98,15 @@ impl FunctionLowerer<'_, '_, '_> {
                 byte_offset,
                 ..
             } => self.lower_variant_field_ptr(*base_ptr, *byte_offset, results),
+            KirOp::ExternCall { callee, args } => self.lower_extern_call(*callee, args, results),
+            KirOp::GlobalDataAddr { delta } => self.lower_global_data(*delta, results),
+            KirOp::PtrNull { ptr_ty } => self.lower_ptr_null(*ptr_ty, results),
+            KirOp::PtrIsNull(value) => self.lower_ptr_is_null(*value, results),
+            KirOp::PtrCast { ptr, .. } => {
+                let _ = self.single_result(results)?;
+                Ok(single_lowered(self.value(*ptr)?))
+            }
+            KirOp::IntCast { val, dst_ty } => self.lower_int_cast(*val, *dst_ty, results),
             KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
             KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
             KirOp::Consume(value) => {
@@ -722,6 +731,98 @@ impl FunctionLowerer<'_, '_, '_> {
         let lhs = self.eval_operand(lhs)?;
         let rhs = self.eval_operand(rhs)?;
         let value = self.builder.ins().fcmp(condition, lhs, rhs);
+        Ok(single_scalar(value))
+    }
+
+    fn lower_extern_call(
+        &mut self,
+        callee: kor_kir::KirExternId,
+        args: &[KirValId],
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let extern_func = self
+            .omega
+            .externs
+            .get(callee)
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown extern callee".into()))?;
+        let Some(KirType::FnSig {
+            params,
+            results: sig_results,
+        }) = self.omega.types.get(extern_func.sig)
+        else {
+            return Err(CodegenError::UnsupportedOp(
+                "extern callee has no signature".into(),
+            ));
+        };
+        let func_ref = *self
+            .extern_refs
+            .get(&callee)
+            .ok_or_else(|| CodegenError::UnsupportedOp("missing extern func ref".into()))?;
+        let mut call_args = Vec::new();
+        let mut state_arg = None;
+        for (arg, param) in args.iter().zip(params.iter()) {
+            if matches!(self.omega.types.get(*param), Some(KirType::State(_))) {
+                state_arg = Some(self.value(*arg)?);
+            } else {
+                call_args.push(self.eval_operand(*arg)?);
+            }
+        }
+        let call = self.builder.ins().call(func_ref, &call_args);
+        let returned = self.builder.inst_results(call).to_vec();
+        let mut returned = returned.into_iter();
+        let mut values = Vec::with_capacity(sig_results.len());
+        for result in sig_results {
+            match self.omega.types.get(*result) {
+                Some(KirType::State(_)) => values.push(state_arg.unwrap_or(LoweredVal::Void)),
+                Some(KirType::Void) => values.push(LoweredVal::Void),
+                _ => {
+                    let value = returned.next().ok_or_else(|| {
+                        CodegenError::UnsupportedOp("extern call returned too few values".into())
+                    })?;
+                    values.push(LoweredVal::Scalar(value));
+                }
+            }
+        }
+        if values.len() != results.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "extern call result arity mismatch".into(),
+            ));
+        }
+        Ok(NodeOutcome {
+            values,
+            terminated: false,
+        })
+    }
+
+    fn lower_int_cast(
+        &mut self,
+        val: KirValId,
+        dst_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let src_ty = self
+            .omega
+            .value_type(val)
+            .and_then(|ty| self.omega.types.get(ty))
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown int cast operand".into()))?;
+        let source_is_signed = is_signed(src_ty);
+        let src = self.eval_operand(val)?;
+        let dst = self.clif_type_id(dst_ty)?.ok_or_else(|| {
+            CodegenError::UnsupportedOp("int cast target is not a runtime type".into())
+        })?;
+        let src_clif = self.builder.func.dfg.value_type(src);
+        let value = if src_clif.bits() < dst.bits() {
+            if source_is_signed {
+                self.builder.ins().sextend(dst, src)
+            } else {
+                self.builder.ins().uextend(dst, src)
+            }
+        } else if src_clif.bits() > dst.bits() {
+            self.builder.ins().ireduce(dst, src)
+        } else {
+            src
+        };
         Ok(single_scalar(value))
     }
 }

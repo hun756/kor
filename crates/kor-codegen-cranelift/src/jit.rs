@@ -26,7 +26,19 @@ impl fmt::Debug for JitCompiledModule {
 
 pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, CodegenError> {
     let isa = host_isa()?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    builder.symbol("kor_rt_alloc", kor_rt_alloc as *const () as *const u8);
+    builder.symbol("kor_rt_realloc", kor_rt_realloc as *const () as *const u8);
+    builder.symbol("kor_rt_free", kor_rt_free as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_write_stdout",
+        kor_rt_write_stdout as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_print_i32",
+        kor_rt_print_i32 as *const () as *const u8,
+    );
+    let mut module = JITModule::new(builder);
     let func_ids = declare_lambdas(&mut module, omega)?;
     let lowered = lower_module(&mut module, omega, &func_ids)?;
     for function in lowered {
@@ -44,6 +56,67 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         .finalize_definitions()
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     Ok(JitCompiledModule { module })
+}
+
+fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
+    let align = align.max(1).next_power_of_two();
+    std::alloc::Layout::from_size_align(bytes.max(1), align).ok()
+}
+
+unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
+    let Some(layout) = allocation_layout(bytes, align) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `layout` has a non-zero size and a power-of-two alignment.
+    unsafe { std::alloc::alloc(layout) }
+}
+
+unsafe extern "C" fn kor_rt_realloc(
+    ptr: *mut u8,
+    old_bytes: usize,
+    new_bytes: usize,
+    align: usize,
+) -> *mut u8 {
+    if ptr.is_null() || old_bytes == 0 {
+        // SAFETY: the caller is forwarding a valid allocation request.
+        return unsafe { kor_rt_alloc(new_bytes, align) };
+    }
+    if new_bytes == 0 {
+        // SAFETY: the pointer and size describe the live allocation.
+        unsafe { kor_rt_free(ptr, old_bytes, align) };
+        return std::ptr::null_mut();
+    }
+    let Some(layout) = allocation_layout(old_bytes, align) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `ptr` was allocated with the same layout and is still live.
+    unsafe { std::alloc::realloc(ptr, layout, new_bytes) }
+}
+
+unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
+    if ptr.is_null() || bytes == 0 {
+        return;
+    }
+    let Some(layout) = allocation_layout(bytes, align) else {
+        return;
+    };
+    // SAFETY: `ptr` was allocated with `layout` and is not used afterwards.
+    unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stdout = std::io::stdout().lock();
+    let _ = std::io::Write::write_all(&mut stdout, bytes);
+    let _ = std::io::Write::flush(&mut stdout);
+}
+
+unsafe extern "C" fn kor_rt_print_i32(value: i32) {
+    println!("{value}");
 }
 
 impl JitCompiledModule {
@@ -97,6 +170,15 @@ impl JitCompiledModule {
         // SAFETY: the caller selected a lambda whose KIR signature is
         // () -> F64, and Cranelift finalized that exact function.
         let function: extern "C" fn() -> f64 = unsafe { std::mem::transmute(pointer) };
+        Ok(function())
+    }
+
+    /// Calls a zero-argument to one-`i64` lambda.
+    pub fn call_i64_0(&self, name: &str) -> Result<i64, CodegenError> {
+        let pointer = self.get_fn_ptr(name)?;
+        // SAFETY: the caller selected a lambda whose KIR signature is
+        // () -> I64, and Cranelift finalized that exact function.
+        let function: extern "C" fn() -> i64 = unsafe { std::mem::transmute(pointer) };
         Ok(function())
     }
 

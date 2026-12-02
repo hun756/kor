@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::{Block, FuncRef, Function, InstBuilder, Type, UserFuncName, Value};
+use cranelift_codegen::ir::{
+    Block, FuncRef, Function, GlobalValue, InstBuilder, Type, UserFuncName, Value,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use kor_kir::{
-    KirLambda, KirLambdaId, KirNodeId, KirRegionId, KirType, KirTypeId, KirValId, Omega,
+    KirDeltaId, KirExternId, KirLambda, KirLambdaId, KirNodeId, KirRegionId, KirType, KirTypeId,
+    KirValId, Omega,
 };
 
 use crate::CodegenError;
@@ -17,7 +20,7 @@ mod memory;
 mod ops;
 mod signature;
 
-use signature::build_signature;
+use signature::{build_signature, build_signature_of};
 
 pub(crate) struct LoweredFunction {
     pub lambda: KirLambdaId,
@@ -54,6 +57,26 @@ pub(crate) fn lower_module<M: Module>(
     let call_conv = module.isa().default_call_conv();
     let pointer_type = module.target_config().pointer_type();
     let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
+    let mut extern_ids = Vec::with_capacity(omega.externs.len());
+    for (_, extern_func) in omega.externs.iter() {
+        let signature = build_signature_of(omega, extern_func.sig, call_conv, pointer_type)?;
+        let id = module
+            .declare_function(&extern_func.name, Linkage::Import, &signature)
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+        extern_ids.push(id);
+    }
+    let mut data_ids = Vec::with_capacity(omega.deltas.len());
+    for (_, delta) in omega.deltas.iter() {
+        let id = module
+            .declare_data(&delta.name, Linkage::Local, false, false)
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+        let mut description = DataDescription::new();
+        description.define(delta.bytes.clone().into_boxed_slice());
+        module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+        data_ids.push(id);
+    }
     let mut clif_types = HashMap::new();
     for (ty_id, _) in omega.types.iter() {
         if let Ok(Some(clif)) = signature::clif_type(omega, ty_id, pointer_type) {
@@ -74,6 +97,24 @@ pub(crate) fn lower_module<M: Module>(
             let func_ref = module.declare_func_in_func(callee_func, &mut function);
             func_refs.insert(callee_id, func_ref);
         }
+        let mut extern_refs = HashMap::new();
+        for (extern_id, _) in omega.externs.iter() {
+            let Some(extern_func) = extern_ids.get(extern_id.into_usize()) else {
+                return Err(CodegenError::CraneliftError(
+                    "missing extern function id".into(),
+                ));
+            };
+            let func_ref = module.declare_func_in_func(*extern_func, &mut function);
+            extern_refs.insert(extern_id, func_ref);
+        }
+        let mut data_refs = HashMap::new();
+        for (delta_id, _) in omega.deltas.iter() {
+            let Some(data_id) = data_ids.get(delta_id.into_usize()) else {
+                return Err(CodegenError::CraneliftError("missing delta data id".into()));
+            };
+            let global = module.declare_data_in_func(*data_id, &mut function);
+            data_refs.insert(delta_id, global);
+        }
 
         let mut builder_context = FunctionBuilderContext::new();
         {
@@ -83,6 +124,8 @@ pub(crate) fn lower_module<M: Module>(
                 builder: &mut builder,
                 values: HashMap::new(),
                 func_refs,
+                extern_refs,
+                data_refs,
                 pointer_type,
                 pointer_bits,
                 clif_types: &clif_types,
@@ -105,6 +148,8 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     builder: &'builder mut FunctionBuilder<'func>,
     values: HashMap<KirValId, LoweredVal>,
     func_refs: HashMap<KirLambdaId, FuncRef>,
+    extern_refs: HashMap<KirExternId, FuncRef>,
+    data_refs: HashMap<KirDeltaId, GlobalValue>,
     pointer_type: Type,
     pointer_bits: u16,
     clif_types: &'omega HashMap<KirTypeId, Type>,
