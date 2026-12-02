@@ -121,6 +121,7 @@ pub(super) fn lower_scope(
             lowerer.defers.push(DeferHook { kind, body });
             lower_scope(lowerer, stmts, start + 1, base)
         }
+        HirStmtKind::MetaConst { .. } => lower_scope(lowerer, stmts, start + 1, base),
         HirStmtKind::Expr { expr } => {
             match lowerer.hir.exprs.get(expr).map(|expr| expr.kind.clone()) {
                 Some(HirExprKind::Try(inner)) => {
@@ -186,7 +187,9 @@ fn bind_value(
     ty: MonoTy,
     value: KirValId,
 ) -> Result<(), LowerError> {
-    let slot = if super::types::monoty_is_aggregate(&ty) || matches!(ty, MonoTy::Array { .. }) {
+    let slot = if super::types::monoty_is_aggregate_like(lowerer.arena, &ty)
+        || matches!(ty, MonoTy::Array { .. })
+    {
         let ptr_ty = match &ty {
             MonoTy::Array { .. } => {
                 let array_ty = super::types::kir_type_from_mono(

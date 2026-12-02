@@ -3,7 +3,10 @@
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
 use super::mono::MonoTy;
-use super::types::{build_error, kir_field_from_mono, kir_type_from_mono, monoty_is_aggregate};
+use super::types::{
+    build_error, kir_field_from_mono, kir_type_from_mono, monoty_is_aggregate_like,
+    tagged_enum_info,
+};
 use super::{LocalSlot, LowerError, Lowerer, OptionSlot, SliceSlot};
 
 pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<LocalSlot, LowerError> {
@@ -311,6 +314,12 @@ pub(super) fn copy_aggregate(
     src_mutable: bool,
 ) -> Result<(), LowerError> {
     let arena = lowerer.arena;
+    if matches!(ty, MonoTy::Array { .. }) {
+        return copy_array(lowerer, dest, src, ty, dest_mutable, src_mutable);
+    }
+    if let Some(info) = tagged_enum_info(arena, ty).cloned() {
+        return copy_tagged_union(lowerer, dest, src, &info, dest_mutable, src_mutable);
+    }
     let Some(fields) = arena.concrete_fields(ty) else {
         return Err(LowerError::new("aggregate copy requires an aggregate type"));
     };
@@ -354,7 +363,16 @@ pub(super) fn copy_aggregate(
             .first()
             .copied()
             .ok_or_else(|| LowerError::new("source field address produced no pointer"))?;
-        if monoty_is_aggregate(field_ty) {
+        if matches!(field_ty, MonoTy::Array { .. }) {
+            copy_array(
+                lowerer,
+                dest_field,
+                src_field,
+                field_ty,
+                dest_mutable,
+                src_mutable,
+            )?;
+        } else if monoty_is_aggregate_like(arena, field_ty) {
             copy_aggregate(
                 lowerer,
                 dest_field,
@@ -366,6 +384,182 @@ pub(super) fn copy_aggregate(
         } else {
             let value = load(lowerer, src_field, field_ty.clone())?;
             store(lowerer, dest_field, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_array(
+    lowerer: &mut Lowerer<'_>,
+    dest: KirValId,
+    src: KirValId,
+    ty: &MonoTy,
+    dest_mutable: bool,
+    src_mutable: bool,
+) -> Result<(), LowerError> {
+    let MonoTy::Array { elem, len } = ty else {
+        return Err(LowerError::new("array copy requires an array type"));
+    };
+    let elem = (**elem).clone();
+    let count = match len {
+        super::mono::MonoArrayLen::Concrete(value) => *value,
+        super::mono::MonoArrayLen::Param(_) => 0,
+    };
+    let elem_kir = kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem)?;
+    let (stride, _) = super::types::mono_size_align(lowerer.arena, &elem);
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_kir,
+        mutable: dest_mutable,
+    });
+    let src_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_kir,
+        mutable: src_mutable,
+    });
+    for index in 0..count {
+        let index_value = lowerer
+            .builder
+            .emit_const_int(usize_ty, i128::from(index))
+            .map_err(build_error)?;
+        let dest_elem = lowerer
+            .builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: dest,
+                    index: index_value,
+                    elem_stride: stride,
+                },
+                vec![dest_ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        let src_elem = lowerer
+            .builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: src,
+                    index: index_value,
+                    elem_stride: stride,
+                },
+                vec![src_ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        if matches!(elem, MonoTy::Array { .. }) {
+            copy_array(
+                lowerer,
+                dest_elem,
+                src_elem,
+                &elem,
+                dest_mutable,
+                src_mutable,
+            )?;
+        } else if monoty_is_aggregate_like(lowerer.arena, &elem) {
+            copy_aggregate(
+                lowerer,
+                dest_elem,
+                src_elem,
+                &elem,
+                dest_mutable,
+                src_mutable,
+            )?;
+        } else {
+            let value = load(lowerer, src_elem, elem.clone())?;
+            store(lowerer, dest_elem, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the tag and every variant payload unconditionally. Inactive payload
+/// bytes are copied as well; a tag-driven Gamma copy is the intended refinement
+/// for wide unions or payloads that overlap distinct representations.
+#[allow(clippy::too_many_arguments)]
+fn copy_tagged_union(
+    lowerer: &mut Lowerer<'_>,
+    dest: KirValId,
+    src: KirValId,
+    info: &super::mono::GlobalEnumInfo,
+    dest_mutable: bool,
+    src_mutable: bool,
+) -> Result<(), LowerError> {
+    let tag_elem = kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &info.backing_ty,
+    )?;
+    let dest_tag_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: tag_elem,
+        mutable: dest_mutable,
+    });
+    let src_tag_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: tag_elem,
+        mutable: src_mutable,
+    });
+    let dest_tag = lowerer
+        .builder
+        .emit_op(KirOp::TagPtr { base_ptr: dest }, vec![dest_tag_ty])
+        .map_err(build_error)?[0];
+    let src_tag = lowerer
+        .builder
+        .emit_op(KirOp::TagPtr { base_ptr: src }, vec![src_tag_ty])
+        .map_err(build_error)?[0];
+    let tag = load(lowerer, src_tag, info.backing_ty.clone())?;
+    store(lowerer, dest_tag, tag)?;
+    for (variant_index, (_, fields)) in info.variants.iter().enumerate() {
+        let Some(offsets) = info.variant_offsets.get(variant_index) else {
+            continue;
+        };
+        for (field_index, field_ty) in fields.iter().enumerate() {
+            let Some(offset) = offsets.get(field_index).copied() else {
+                continue;
+            };
+            let field_elem =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, field_ty)?;
+            let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: field_elem,
+                mutable: dest_mutable,
+            });
+            let src_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: field_elem,
+                mutable: src_mutable,
+            });
+            let dest_field = lowerer
+                .builder
+                .emit_op(
+                    KirOp::VariantFieldPtr {
+                        base_ptr: dest,
+                        variant_index: u32::try_from(variant_index).unwrap_or(u32::MAX),
+                        field_index: u32::try_from(field_index).unwrap_or(u32::MAX),
+                        byte_offset: offset,
+                    },
+                    vec![dest_ptr_ty],
+                )
+                .map_err(build_error)?[0];
+            let src_field = lowerer
+                .builder
+                .emit_op(
+                    KirOp::VariantFieldPtr {
+                        base_ptr: src,
+                        variant_index: u32::try_from(variant_index).unwrap_or(u32::MAX),
+                        field_index: u32::try_from(field_index).unwrap_or(u32::MAX),
+                        byte_offset: offset,
+                    },
+                    vec![src_ptr_ty],
+                )
+                .map_err(build_error)?[0];
+            if monoty_is_aggregate_like(lowerer.arena, field_ty) {
+                copy_aggregate(
+                    lowerer,
+                    dest_field,
+                    src_field,
+                    field_ty,
+                    dest_mutable,
+                    src_mutable,
+                )?;
+            } else {
+                let value = load(lowerer, src_field, field_ty.clone())?;
+                store(lowerer, dest_field, value)?;
+            }
         }
     }
     Ok(())

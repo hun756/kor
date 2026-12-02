@@ -13,10 +13,10 @@ use super::control::{
 use super::memory::{
     alloc_kir_slot, alloc_slot, load, load_slot, state_value, store, store_slot, void,
 };
-use super::mono::{MonoCallKey, MonoTy};
+use super::mono::{MonoArg, MonoCallKey, MonoTy};
 use super::types::{
     build_error, kir_field_from_mono, kir_scalar_from_mono, kir_struct_from_mono,
-    kir_type_from_mono, monoty_is_aggregate, resolve,
+    kir_type_from_mono, kir_union_from_mono, monoty_is_aggregate_like, resolve, tagged_enum_info,
 };
 use super::{FuncPlan, LowerError, Lowerer};
 
@@ -40,7 +40,7 @@ pub(super) fn lower_expr(
                 args,
                 ..
             } if !method_returns_optional(lowerer, *receiver, *method) => {
-                let value = lower_method_call(lowerer, *receiver, *method, args)?;
+                let value = lower_method_call(lowerer, expr, *receiver, *method, args)?;
                 return wrap_optional_value(lowerer, value, inner);
             }
             _ => {}
@@ -95,6 +95,28 @@ pub(super) fn lower_expr(
                 .ok_or_else(|| LowerError::new("float literal produced no value"))
         }
         HirExprKind::LocalRef(name) => {
+            if !lowerer.env.contains_key(&name) {
+                let meta_value = lowerer.typed.meta_refs.get(&expr).cloned();
+                if let Some(value) = meta_value {
+                    return lower_const_value(lowerer, &ty, value);
+                }
+                if let Some(index) = lowerer.typed.const_param_refs.get(&expr).copied() {
+                    let value = match lowerer.subst.get(index as usize) {
+                        Some(super::mono::MonoArg::ConstInt(value)) => Some(*value),
+                        _ => None,
+                    };
+                    let Some(value) = value else {
+                        return Err(LowerError::new(
+                            "const generic parameter is not resolved at runtime",
+                        ));
+                    };
+                    let ty_id = mono_kir(lowerer, &ty)?;
+                    return lowerer
+                        .builder
+                        .emit_const_int(ty_id, value)
+                        .map_err(build_error);
+                }
+            }
             let slot = lowerer.env.get(&name).cloned().ok_or_else(|| {
                 LowerError::new(format!(
                     "unbound local `{}`",
@@ -149,7 +171,7 @@ pub(super) fn lower_expr(
             method,
             args,
             ..
-        } => lower_method_call(lowerer, receiver, method, &args),
+        } => lower_method_call(lowerer, expr, receiver, method, &args),
         HirExprKind::This => {
             let this_symbol = lowerer.interner.intern("this");
             let slot = lowerer
@@ -185,6 +207,7 @@ pub(super) fn lower_expr(
         )),
         HirExprKind::ArrayLit(elems) => lower_array_lit(lowerer, &elems, expr),
         HirExprKind::ArrayRepeat { value, count } => {
+            let count = lower_repeat_count(lowerer, count)?;
             lower_array_repeat(lowerer, value, count, expr)
         }
         HirExprKind::Index { base, index } => {
@@ -229,7 +252,7 @@ pub(super) fn lower_expr(
                         let usize_ty = lowerer.builder.ty(KirType::Usize);
                         return lowerer
                             .builder
-                            .emit_const_int(usize_ty, i128::from(*len))
+                            .emit_const_int(usize_ty, i128::from(mono_len_value(len)))
                             .map_err(build_error);
                     }
                     MonoTy::Slice { .. } => {
@@ -250,9 +273,16 @@ pub(super) fn lower_expr(
                 let Some(info) = lowerer.typed.enums.get(enum_id).cloned() else {
                     return Err(LowerError::new("enum declaration is missing"));
                 };
-                let Some(index) = info.variants.iter().position(|variant| *variant == field) else {
+                let Some(index) = info
+                    .variants
+                    .iter()
+                    .position(|variant| variant.name == field)
+                else {
                     return Err(LowerError::new("unknown enum variant"));
                 };
+                if info.is_tagged_union() {
+                    return lower_tagged_variant(lowerer, enum_id, index, &[]);
+                }
                 let backing = lowerer.mono_plain_ty(&info.backing);
                 let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &backing);
                 return lowerer
@@ -304,7 +334,7 @@ pub(super) fn lower_expr(
     }
 }
 
-fn mono_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
+pub(super) fn mono_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
     kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
 }
 
@@ -413,17 +443,12 @@ fn lower_index_ptr(
 ) -> Result<(KirValId, MonoTy), LowerError> {
     let base_ty = lowerer.expr_ty(base);
     let usize_ty = lowerer.builder.ty(KirType::Usize);
-    let pointer_mutable = match &base_ty {
-        MonoTy::Array { .. } => true,
-        MonoTy::Slice { mutable, .. } => *mutable,
-        _ => true,
-    };
     let (base_ptr, len_value, elem_ty) = match base_ty {
         MonoTy::Array { elem, len } => {
             let value = lower_expr(lowerer, base)?;
             let len_value = lowerer
                 .builder
-                .emit_const_int(usize_ty, i128::from(len))
+                .emit_const_int(usize_ty, i128::from(mono_len_value(&len)))
                 .map_err(build_error)?;
             (value, len_value, *elem)
         }
@@ -445,6 +470,14 @@ fn lower_index_ptr(
             (base_ptr, len_value, *elem)
         }
         _ => return Err(LowerError::new("indexed value is not an array or slice")),
+    };
+    let pointer_mutable = match lowerer
+        .builder
+        .value_type(base_ptr)
+        .and_then(|id| lowerer.builder.type_at(id))
+    {
+        Some(KirType::Ptr { mutable, .. }) => *mutable,
+        _ => true,
     };
     let index_value = lower_expr(lowerer, index)?;
     lowerer
@@ -775,9 +808,9 @@ fn struct_lit_mono_ty(
         .typed
         .instantiated_types
         .get(&expr)
-        .map(|tys| {
-            tys.iter()
-                .map(|ty| lowerer.mono_ty_of(ty))
+        .map(|args| {
+            args.iter()
+                .map(|arg| mono_arg_of(lowerer, arg))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -805,6 +838,114 @@ fn lower_struct_lit(
         .copied()
         .ok_or_else(|| LowerError::new("struct allocation produced no pointer"))?;
     fill_struct_fields(lowerer, base, &mono, fields)?;
+    Ok(base)
+}
+
+fn lower_const_value(
+    lowerer: &mut Lowerer<'_>,
+    ty: &MonoTy,
+    value: kor_sema::ConstVal,
+) -> Result<KirValId, LowerError> {
+    match value {
+        kor_sema::ConstVal::Int(value) => {
+            let ty_id = mono_kir(lowerer, ty)?;
+            lowerer
+                .builder
+                .emit_const_int(ty_id, value)
+                .map_err(build_error)
+        }
+        kor_sema::ConstVal::Bool(value) => {
+            lowerer.builder.emit_const_bool(value).map_err(build_error)
+        }
+        kor_sema::ConstVal::Param(_) => Err(LowerError::new(
+            "const generic parameter is not resolved at runtime",
+        )),
+    }
+}
+
+fn lower_tagged_variant(
+    lowerer: &mut Lowerer<'_>,
+    enum_id: kor_sema::EnumId,
+    variant_index: usize,
+    args: &[HirExprId],
+) -> Result<KirValId, LowerError> {
+    let info = lowerer
+        .typed
+        .enums
+        .get(enum_id)
+        .cloned()
+        .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
+    let global = lowerer
+        .arena
+        .mono_enum(lowerer.module_idx, enum_id.into_usize())
+        .ok_or_else(|| LowerError::new("enum has no global identity"))?;
+    let mono = MonoTy::Enum(global);
+    let union_ty = kir_union_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: union_ty,
+        mutable: true,
+    });
+    let base = lowerer
+        .builder
+        .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![ptr_ty])
+        .map_err(build_error)?[0];
+    let backing = lowerer.mono_plain_ty(&info.backing);
+    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &backing);
+    let tag = lowerer
+        .builder
+        .emit_const_int(tag_ty, variant_index as i128)
+        .map_err(build_error)?;
+    let tag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: tag_ty,
+        mutable: true,
+    });
+    let tag_ptr = lowerer
+        .builder
+        .emit_op(KirOp::TagPtr { base_ptr: base }, vec![tag_ptr_ty])
+        .map_err(build_error)?[0];
+    store(lowerer, tag_ptr, tag)?;
+    let Some(variant) = info.variants.get(variant_index) else {
+        return Err(LowerError::new("unknown enum variant"));
+    };
+    let offsets = info
+        .variant_offsets
+        .get(variant_index)
+        .cloned()
+        .unwrap_or_default();
+    for (field_index, arg) in args.iter().enumerate() {
+        let Some(field_ty) = variant.fields.get(field_index) else {
+            return Err(LowerError::new("variant payload arity mismatch"));
+        };
+        let Some(offset) = offsets.get(field_index).copied() else {
+            return Err(LowerError::new("variant field offset is missing"));
+        };
+        let field_ty = lowerer.mono_plain_ty(field_ty);
+        let field_elem =
+            kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &field_ty)?;
+        let field_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: true,
+        });
+        let field_ptr = lowerer
+            .builder
+            .emit_op(
+                KirOp::VariantFieldPtr {
+                    base_ptr: base,
+                    variant_index: u32::try_from(variant_index).unwrap_or(u32::MAX),
+                    field_index: u32::try_from(field_index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![field_ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        let value = lower_expr(lowerer, *arg)?;
+        if monoty_is_aggregate_like(lowerer.arena, &field_ty) {
+            let src_mutable = place_mutability(lowerer, *arg);
+            super::memory::copy_aggregate(lowerer, field_ptr, value, &field_ty, true, src_mutable)?;
+        } else {
+            store(lowerer, field_ptr, value)?;
+        }
+    }
     Ok(base)
 }
 
@@ -869,7 +1010,7 @@ fn fill_struct_fields(
             .first()
             .copied()
             .ok_or_else(|| LowerError::new("field address produced no pointer"))?;
-        if monoty_is_aggregate(field_ty) {
+        if super::types::monoty_is_place_value(lowerer.arena, field_ty) {
             let src_mutable = place_mutability(lowerer, value_id);
             super::memory::copy_aggregate(lowerer, pointer, value, field_ty, true, src_mutable)?;
         } else {
@@ -885,7 +1026,7 @@ fn lower_field_access(
     field: SymId,
 ) -> Result<KirValId, LowerError> {
     let (pointer, field_ty) = lower_field_ptr(lowerer, base, field)?;
-    if monoty_is_aggregate(&field_ty) {
+    if super::types::monoty_is_place_value(lowerer.arena, &field_ty) {
         Ok(pointer)
     } else {
         load(lowerer, pointer, field_ty)
@@ -1185,16 +1326,53 @@ fn plain_type_receiver(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<Sym
     }
 }
 
-fn static_generic_args(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<Vec<MonoTy>> {
-    let tys = lowerer.typed.instantiated_types.get(&receiver)?;
-    if tys.is_empty() {
+fn mono_len_value(len: &super::mono::MonoArrayLen) -> u64 {
+    match len {
+        super::mono::MonoArrayLen::Concrete(value) => *value,
+        super::mono::MonoArrayLen::Param(_) => 0,
+    }
+}
+
+fn mono_arg_of(lowerer: &Lowerer<'_>, arg: &kor_sema::GenericArgVal) -> MonoArg {
+    match arg {
+        kor_sema::GenericArgVal::Ty(ty) => MonoArg::Ty(lowerer.mono_ty_of(ty)),
+        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Int(value)) => MonoArg::ConstInt(*value),
+        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Param(index)) => MonoArg::Param(*index),
+        kor_sema::GenericArgVal::Const(kor_sema::ConstVal::Bool(_)) => MonoArg::ConstInt(0),
+    }
+}
+
+fn lower_repeat_count(lowerer: &Lowerer<'_>, count: HirExprId) -> Result<u64, LowerError> {
+    if let Some(value) = lowerer.typed.meta_refs.get(&count) {
+        return match value {
+            kor_sema::ConstVal::Int(value) => u64::try_from(*value)
+                .map_err(|_| LowerError::new("array repeat count is out of range")),
+            kor_sema::ConstVal::Bool(_) | kor_sema::ConstVal::Param(_) => {
+                Err(LowerError::new("array repeat count is not an integer"))
+            }
+        };
+    }
+    if let Some(index) = lowerer.typed.const_param_refs.get(&count).copied() {
+        return match lowerer.subst.get(index as usize) {
+            Some(MonoArg::ConstInt(value)) => u64::try_from(*value)
+                .map_err(|_| LowerError::new("array repeat count is out of range")),
+            _ => Err(LowerError::new(
+                "array repeat count did not resolve to a constant",
+            )),
+        };
+    }
+    match lowerer.hir.exprs.get(count).map(|expr| &expr.kind) {
+        Some(HirExprKind::IntLit(value)) if *value >= 0 => Ok(*value as u64),
+        _ => Err(LowerError::new("array repeat count is not a constant")),
+    }
+}
+
+fn static_generic_args(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<Vec<MonoArg>> {
+    let args = lowerer.typed.instantiated_types.get(&receiver)?;
+    if args.is_empty() {
         return None;
     }
-    Some(
-        tys.iter()
-            .map(|ty| lowerer.mono_ty_of(ty))
-            .collect::<Vec<_>>(),
-    )
+    Some(args.iter().map(|arg| mono_arg_of(lowerer, arg)).collect())
 }
 
 fn concrete_method_plan(
@@ -1241,7 +1419,7 @@ fn generic_static_plan(
     lowerer: &mut Lowerer<'_>,
     type_name: SymId,
     method: SymId,
-    subst: Vec<MonoTy>,
+    subst: Vec<MonoArg>,
 ) -> Result<FuncPlan, LowerError> {
     let target = if let Some(function) = lowerer
         .typed
@@ -1288,7 +1466,7 @@ fn generic_static_plan(
 fn generic_free_plan(
     lowerer: &mut Lowerer<'_>,
     callee: SymId,
-    subst: Vec<MonoTy>,
+    subst: Vec<MonoArg>,
 ) -> Result<FuncPlan, LowerError> {
     if let Some(function) = lowerer
         .typed
@@ -1351,12 +1529,12 @@ fn lower_call(
         }
         return void(lowerer);
     }
-    if let Some(tys) = lowerer.typed.instantiated_calls.get(&expr).cloned()
-        && !tys.is_empty()
+    if let Some(inst_args) = lowerer.typed.instantiated_calls.get(&expr).cloned()
+        && !inst_args.is_empty()
     {
-        let subst = tys
+        let subst = inst_args
             .iter()
-            .map(|ty| lowerer.mono_ty_of(ty))
+            .map(|arg| mono_arg_of(lowerer, arg))
             .collect::<Vec<_>>();
         let plan = generic_free_plan(lowerer, callee, subst)?;
         return emit_plan_call(lowerer, &plan, args, None);
@@ -1371,10 +1549,14 @@ fn lower_call(
 
 fn lower_method_call(
     lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
     receiver: HirExprId,
     method: SymId,
     args: &[HirExprId],
 ) -> Result<KirValId, LowerError> {
+    if let Some((enum_id, variant_index)) = lowerer.typed.variant_calls.get(&expr).copied() {
+        return lower_tagged_variant(lowerer, enum_id, variant_index as usize, args);
+    }
     let target = strip_move(lowerer, receiver);
     if resolve(lowerer.interner, method) == "truncToI32" {
         let value = lower_expr(lowerer, target)?;
@@ -1479,7 +1661,7 @@ fn push_call_args(
                     let ptr = lower_expr(lowerer, inner)?;
                     let len = lowerer
                         .builder
-                        .emit_const_int(usize_ty, i128::from(*len))
+                        .emit_const_int(usize_ty, i128::from(mono_len_value(len)))
                         .map_err(build_error)?;
                     (ptr, len)
                 }
@@ -1638,22 +1820,58 @@ fn lower_switch_from(
         .get(index)
         .ok_or_else(|| LowerError::new("switch arm index is out of bounds"))?;
     if index + 1 == arms.len() {
+        if let Some(info) = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned()
+            && let HirSwitchPattern::DotVariant { variant, bindings }
+            | HirSwitchPattern::EnumVariant {
+                variant, bindings, ..
+            } = &arm.pattern
+            && let Some(bindings) = bindings
+            && let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
+        {
+            bind_variant_fields(lowerer, scrutinee_value, &info, variant_index, bindings)?;
+        }
         return lower_arm_value(lowerer, arm.body, as_return);
     }
     if matches!(&arm.pattern, HirSwitchPattern::Wildcard) {
         return lower_arm_value(lowerer, arm.body, as_return);
     }
-    let pattern = pattern_condition(lowerer, &arm.pattern, scrutinee_ty)?;
-    let bool_ty = lowerer.builder.ty_bool();
-    let condition = lowerer
-        .builder
-        .emit_op(KirOp::CmpEq(scrutinee_value, pattern), vec![bool_ty])
-        .map_err(build_error)?[0];
+    let tagged = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned();
+    let mut tagged_arm: Option<(usize, Option<Vec<Option<SymId>>>)> = None;
+    let condition = if let Some(info) = &tagged {
+        match &arm.pattern {
+            HirSwitchPattern::DotVariant { variant, bindings }
+            | HirSwitchPattern::EnumVariant {
+                variant, bindings, ..
+            } => {
+                let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
+                else {
+                    return Err(LowerError::new("unknown enum variant in switch pattern"));
+                };
+                tagged_arm = Some((variant_index, bindings.clone()));
+                tagged_condition(lowerer, scrutinee_value, info, variant_index)?
+            }
+            _ => {
+                return Err(LowerError::new(
+                    "tagged union switch requires variant patterns",
+                ));
+            }
+        }
+    } else {
+        let pattern = pattern_condition(lowerer, &arm.pattern, scrutinee_ty)?;
+        let bool_ty = lowerer.builder.ty_bool();
+        lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(scrutinee_value, pattern), vec![bool_ty])
+            .map_err(build_error)?[0]
+    };
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    if let (Some(info), Some((variant_index, Some(bindings)))) = (&tagged, &tagged_arm) {
+        bind_variant_fields(lowerer, scrutinee_value, info, *variant_index, bindings)?;
+    }
     let then_value = lower_arm_value(lowerer, arm.body, as_return)?;
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -1689,6 +1907,106 @@ fn lower_switch_from(
         vec![then_region, else_region],
         value_ty,
     )
+}
+
+fn tagged_condition(
+    lowerer: &mut Lowerer<'_>,
+    base: KirValId,
+    info: &super::mono::GlobalEnumInfo,
+    variant_index: usize,
+) -> Result<KirValId, LowerError> {
+    let mutable = match lowerer
+        .builder
+        .value_type(base)
+        .and_then(|id| lowerer.builder.type_at(id))
+    {
+        Some(KirType::Ptr { mutable, .. }) => *mutable,
+        _ => true,
+    };
+    let tag_ty = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
+    let tag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: tag_ty,
+        mutable,
+    });
+    let tag_ptr = lowerer
+        .builder
+        .emit_op(KirOp::TagPtr { base_ptr: base }, vec![tag_ptr_ty])
+        .map_err(build_error)?[0];
+    let tag = load(lowerer, tag_ptr, info.backing_ty.clone())?;
+    let pattern = lowerer
+        .builder
+        .emit_const_int(tag_ty, variant_index as i128)
+        .map_err(build_error)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    Ok(lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(tag, pattern), vec![bool_ty])
+        .map_err(build_error)?[0])
+}
+
+fn bind_variant_fields(
+    lowerer: &mut Lowerer<'_>,
+    base: KirValId,
+    info: &super::mono::GlobalEnumInfo,
+    variant_index: usize,
+    bindings: &[Option<SymId>],
+) -> Result<(), LowerError> {
+    let Some((_, fields)) = info.variants.get(variant_index) else {
+        return Err(LowerError::new("unknown enum variant"));
+    };
+    let offsets = info
+        .variant_offsets
+        .get(variant_index)
+        .cloned()
+        .unwrap_or_default();
+    for (field_index, binding) in bindings.iter().enumerate() {
+        let Some(name) = binding else {
+            continue;
+        };
+        let Some(field_ty) = fields.get(field_index) else {
+            return Err(LowerError::new("variant payload arity mismatch"));
+        };
+        let Some(offset) = offsets.get(field_index).copied() else {
+            return Err(LowerError::new("variant field offset is missing"));
+        };
+        let field_ty = field_ty.clone();
+        let field_elem =
+            kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &field_ty)?;
+        let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: false,
+        });
+        let pointer = lowerer
+            .builder
+            .emit_op(
+                KirOp::VariantFieldPtr {
+                    base_ptr: base,
+                    variant_index: u32::try_from(variant_index).unwrap_or(u32::MAX),
+                    field_index: u32::try_from(field_index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        let slot = if monoty_is_aggregate_like(lowerer.arena, &field_ty) {
+            super::LocalSlot {
+                ptr: pointer,
+                ty: field_ty,
+                ptr_ty,
+                aggregate: true,
+                mutable: false,
+                option: None,
+                slice: None,
+            }
+        } else {
+            let value = load(lowerer, pointer, field_ty.clone())?;
+            let slot = alloc_slot(lowerer, &field_ty)?;
+            store_slot(lowerer, &slot, value)?;
+            slot
+        };
+        lowerer.env.insert(*name, slot);
+    }
+    Ok(())
 }
 
 fn lower_arm_value(
@@ -1729,7 +2047,8 @@ fn pattern_condition(
                 .emit_const_int(ty_id, *value)
                 .map_err(build_error)
         }
-        HirSwitchPattern::DotVariant(variant) | HirSwitchPattern::EnumVariant { variant, .. } => {
+        HirSwitchPattern::DotVariant { variant, .. }
+        | HirSwitchPattern::EnumVariant { variant, .. } => {
             let MonoTy::Enum(enum_id) = scrutinee_ty else {
                 return Err(LowerError::new("enum pattern requires an enum scrutinee"));
             };
@@ -1738,7 +2057,7 @@ fn pattern_condition(
                 .enum_info(*enum_id)
                 .cloned()
                 .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
-            let Some(index) = info.variants.iter().position(|item| item == variant) else {
+            let Some(index) = info.variants.iter().position(|item| item.0 == *variant) else {
                 return Err(LowerError::new("unknown enum variant in switch pattern"));
             };
             let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
