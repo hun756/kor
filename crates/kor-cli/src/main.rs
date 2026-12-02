@@ -152,14 +152,20 @@ fn run_source(arguments: &[String]) -> ExitCode {
     if let Err(errors) = verify_module(&omega, u64::MAX) {
         return render_kir_errors(&errors, &frontend.views);
     }
-    let jit = match compile_jit_with_args(&omega, program_args) {
+    let entry_takes_args = link::takes_slice_args(&omega, "main");
+    let jit = match compile_jit_with_args(&omega, program_args.clone()) {
         Ok(jit) => jit,
         Err(error) => {
             eprintln!("kor: {error}");
             return ExitCode::from(1);
         }
     };
-    let result = match jit.call_i32_0("main") {
+    let result = if entry_takes_args {
+        jit.call_main_with_args(&program_args)
+    } else {
+        jit.call_i32_0("main")
+    };
+    let result = match result {
         Ok(result) => result,
         Err(error) => {
             eprintln!("kor: {error}");
@@ -389,6 +395,9 @@ fn import_kind(item: &kor_hir::ItemTree, name: kor_base::SymId) -> Option<kor_se
     if item.types.iter().any(|ty| ty.name == name) {
         return Some(kor_sema::ImportedKind::Type);
     }
+    if item.type_aliases.iter().any(|alias| alias.name == name) {
+        return Some(kor_sema::ImportedKind::TypeAlias);
+    }
     if item.enums.iter().any(|decl| decl.name == name) {
         return Some(kor_sema::ImportedKind::Enum);
     }
@@ -433,6 +442,10 @@ fn import_exported(
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Unit => item
             .units
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::TypeAlias => item
+            .type_aliases
             .iter()
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
     }
