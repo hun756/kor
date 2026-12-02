@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use kor_base::SymId;
 use kor_hir::{BinaryOp, HirExprId, HirExprKind, HirSwitchArm, HirSwitchPattern, UnaryOp};
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
-use kor_sema::Ty;
 
 use super::control::{
     begin_branch, capture_slots, emit_gamma_typed, lower_for, lower_if, lower_loop, lower_while,
@@ -14,8 +13,10 @@ use super::control::{
 use super::memory::{
     alloc_kir_slot, alloc_slot, load, load_slot, state_value, store, store_slot, void,
 };
+use super::mono::{MonoCallKey, MonoTy};
 use super::types::{
-    build_error, kir_field_type, kir_scalar_type_of, kir_struct_type, kir_type, resolve, type_info,
+    build_error, kir_field_from_mono, kir_scalar_from_mono, kir_struct_from_mono,
+    kir_type_from_mono, monoty_is_aggregate, resolve,
 };
 use super::{FuncPlan, LowerError, Lowerer};
 
@@ -26,11 +27,11 @@ pub(super) fn lower_expr(
     let Some(node) = lowerer.hir.exprs.get(expr).cloned() else {
         return Err(LowerError::new("HIR expression is missing"));
     };
-    let ty = lowerer.typed.expr_ty(expr);
-    if let Ty::Option(inner) = &ty {
+    let ty = lowerer.expr_ty(expr);
+    if let MonoTy::Option(inner) = &ty {
         match &node.kind {
             HirExprKind::Call { callee, args, .. } if !call_returns_optional(lowerer, *callee) => {
-                let value = lower_call(lowerer, *callee, args)?;
+                let value = lower_call(lowerer, expr, *callee, args)?;
                 return wrap_optional_value(lowerer, value, inner);
             }
             HirExprKind::MethodCall {
@@ -45,7 +46,7 @@ pub(super) fn lower_expr(
             _ => {}
         }
     }
-    if let Ty::Option(inner) = &ty {
+    if let MonoTy::Option(inner) = &ty {
         match &node.kind {
             HirExprKind::Null
             | HirExprKind::Coalesce { .. }
@@ -70,7 +71,7 @@ pub(super) fn lower_expr(
     }
     match node.kind {
         HirExprKind::IntLit(value) => {
-            let ty_id = kir_type(lowerer, &ty)?;
+            let ty_id = mono_kir(lowerer, &ty)?;
             lowerer
                 .builder
                 .emit_const_int(ty_id, value)
@@ -78,8 +79,8 @@ pub(super) fn lower_expr(
         }
         HirExprKind::BoolLit(value) => lowerer.builder.emit_const_bool(value).map_err(build_error),
         HirExprKind::FloatLit(value) => {
-            let ty_id = kir_type(lowerer, &ty)?;
-            let bits = if ty == Ty::F32 {
+            let ty_id = mono_kir(lowerer, &ty)?;
+            let bits = if matches!(ty, MonoTy::F32) {
                 u64::from((value as f32).to_bits())
             } else {
                 value.to_bits()
@@ -95,7 +96,10 @@ pub(super) fn lower_expr(
         }
         HirExprKind::LocalRef(name) => {
             let slot = lowerer.env.get(&name).cloned().ok_or_else(|| {
-                LowerError::new(format!("unbound local `{}`", resolve(lowerer, name)))
+                LowerError::new(format!(
+                    "unbound local `{}`",
+                    resolve(lowerer.interner, name)
+                ))
             })?;
             if slot.aggregate {
                 Ok(slot.ptr)
@@ -107,7 +111,7 @@ pub(super) fn lower_expr(
             let operand = lower_expr(lowerer, operand)?;
             match op {
                 UnaryOp::Neg => {
-                    let ty_id = kir_type(lowerer, &ty)?;
+                    let ty_id = mono_kir(lowerer, &ty)?;
                     let zero = lowerer
                         .builder
                         .emit_const_int(ty_id, 0)
@@ -139,7 +143,7 @@ pub(super) fn lower_expr(
             }
         }
         HirExprKind::Binary { op, lhs, rhs } => lower_binary(lowerer, op, lhs, rhs, expr),
-        HirExprKind::Call { callee, args, .. } => lower_call(lowerer, callee, &args),
+        HirExprKind::Call { callee, args, .. } => lower_call(lowerer, expr, callee, &args),
         HirExprKind::MethodCall {
             receiver,
             method,
@@ -184,16 +188,16 @@ pub(super) fn lower_expr(
             lower_array_repeat(lowerer, value, count, expr)
         }
         HirExprKind::Index { base, index } => {
-            let base_ty = lowerer.typed.expr_ty(base);
+            let base_ty = lowerer.expr_ty(base);
             let elem_ty = match base_ty {
-                Ty::Array { elem, .. } | Ty::Slice { elem, .. } => *elem,
+                MonoTy::Array { elem, .. } | MonoTy::Slice { elem, .. } => *elem,
                 _ => return Err(LowerError::new("indexed value is not an array or slice")),
             };
             let (ptr, _) = lower_index_ptr(lowerer, base, index)?;
             load(lowerer, ptr, elem_ty)
         }
         HirExprKind::Null => {
-            let opt_ty = kir_type(lowerer, &ty)?;
+            let opt_ty = mono_kir(lowerer, &ty)?;
             let results = lowerer
                 .builder
                 .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
@@ -208,24 +212,27 @@ pub(super) fn lower_expr(
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
         HirExprKind::StructLit {
             type_name, fields, ..
-        } => lower_struct_lit(lowerer, type_name, &fields),
+        } => lower_struct_lit(lowerer, expr, type_name, &fields),
         HirExprKind::FieldAccess { base, field } => {
-            let base_ty = lowerer.typed.expr_ty(base);
-            if matches!(base_ty, Ty::Unit { .. } | Ty::AffineUnit { .. })
-                && resolve(lowerer, field) == "value"
+            let base_ty = lowerer.expr_ty(base);
+            let local_ty = lowerer.typed.expr_ty(base);
+            if matches!(
+                local_ty,
+                kor_sema::Ty::Unit { .. } | kor_sema::Ty::AffineUnit { .. }
+            ) && resolve(lowerer.interner, field) == "value"
             {
                 return lower_expr(lowerer, base);
             }
-            if resolve(lowerer, field) == "len" {
+            if resolve(lowerer.interner, field) == "len" {
                 match &base_ty {
-                    Ty::Array { len, .. } => {
+                    MonoTy::Array { len, .. } => {
                         let usize_ty = lowerer.builder.ty(KirType::Usize);
                         return lowerer
                             .builder
                             .emit_const_int(usize_ty, i128::from(*len))
                             .map_err(build_error);
                     }
-                    Ty::Slice { .. } => {
+                    MonoTy::Slice { .. } => {
                         let slice = lower_expr(lowerer, base)?;
                         let usize_ty = lowerer.builder.ty(KirType::Usize);
                         return Ok(lowerer
@@ -246,7 +253,8 @@ pub(super) fn lower_expr(
                 let Some(index) = info.variants.iter().position(|variant| *variant == field) else {
                     return Err(LowerError::new("unknown enum variant"));
                 };
-                let ty_id = kir_scalar_type_of(&mut lowerer.builder, &info.backing);
+                let backing = lowerer.mono_plain_ty(&info.backing);
+                let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &backing);
                 return lowerer
                     .builder
                     .emit_const_int(ty_id, index as i128)
@@ -256,7 +264,7 @@ pub(super) fn lower_expr(
         }
         HirExprKind::Deref(base) => {
             let pointer = lower_expr(lowerer, base)?;
-            let result_ty = kir_type(lowerer, &ty)?;
+            let result_ty = mono_kir(lowerer, &ty)?;
             let results = lowerer
                 .builder
                 .emit_op(
@@ -296,23 +304,23 @@ pub(super) fn lower_expr(
     }
 }
 
-fn elem_stride_of(ty: &Ty) -> u32 {
+fn mono_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
+    kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
+}
+
+fn elem_stride_of(ty: &MonoTy) -> u32 {
     match ty {
-        Ty::Bool | Ty::I8 | Ty::U8 => 1,
-        Ty::I16 | Ty::U16 => 2,
-        Ty::I32 | Ty::U32 | Ty::F32 => 4,
-        Ty::Option(inner) => elem_stride_of(inner).saturating_add(1),
+        MonoTy::Bool | MonoTy::I8 | MonoTy::U8 => 1,
+        MonoTy::I16 | MonoTy::U16 => 2,
+        MonoTy::I32 | MonoTy::U32 | MonoTy::F32 => 4,
+        MonoTy::Option(inner) => elem_stride_of(inner).saturating_add(1),
         _ => 8,
     }
 }
 
-fn float_ty_of(ty: &Ty) -> Option<Ty> {
+fn float_ty_of(ty: &MonoTy) -> Option<MonoTy> {
     match ty {
-        Ty::F32 | Ty::F64 => Some(ty.clone()),
-        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => match **backing {
-            Ty::F32 | Ty::F64 => Some((**backing).clone()),
-            _ => None,
-        },
+        MonoTy::F32 | MonoTy::F64 => Some(ty.clone()),
         _ => None,
     }
 }
@@ -322,12 +330,12 @@ fn lower_array_lit(
     elems: &[HirExprId],
     expr: HirExprId,
 ) -> Result<KirValId, LowerError> {
-    let array_ty = lowerer.typed.expr_ty(expr);
+    let array_ty = lowerer.expr_ty(expr);
     let (elem_ty, _len) = match array_ty {
-        Ty::Array { elem, len } => (*elem, len),
+        MonoTy::Array { elem, len } => (*elem, len),
         _ => return Err(LowerError::new("array literal has no array type")),
     };
-    let array_kir = kir_type(lowerer, &lowerer.typed.expr_ty(expr))?;
+    let array_kir = mono_kir(lowerer, &lowerer.expr_ty(expr))?;
     let slot_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: array_kir,
         mutable: true,
@@ -347,12 +355,12 @@ fn lower_array_repeat(
     count: u64,
     expr: HirExprId,
 ) -> Result<KirValId, LowerError> {
-    let array_ty = lowerer.typed.expr_ty(expr);
+    let array_ty = lowerer.expr_ty(expr);
     let elem_ty = match array_ty {
-        Ty::Array { elem, .. } => *elem,
+        MonoTy::Array { elem, .. } => *elem,
         _ => return Err(LowerError::new("array repeat has no array type")),
     };
-    let array_kir = kir_type(lowerer, &lowerer.typed.expr_ty(expr))?;
+    let array_kir = mono_kir(lowerer, &lowerer.expr_ty(expr))?;
     let slot_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: array_kir,
         mutable: true,
@@ -367,15 +375,10 @@ fn lower_array_repeat(
 fn write_array_elements(
     lowerer: &mut Lowerer<'_>,
     base: KirValId,
-    elem_ty: &Ty,
+    elem_ty: &MonoTy,
     values: impl Iterator<Item = KirValId>,
 ) -> Result<(), LowerError> {
-    let elem_kir = super::types::kir_value_type_of(
-        &mut lowerer.builder,
-        elem_ty,
-        &lowerer.typed.types,
-        lowerer.interner,
-    );
+    let elem_kir = mono_kir(lowerer, elem_ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_kir,
         mutable: true,
@@ -407,16 +410,16 @@ fn lower_index_ptr(
     lowerer: &mut Lowerer<'_>,
     base: HirExprId,
     index: HirExprId,
-) -> Result<(KirValId, Ty), LowerError> {
-    let base_ty = lowerer.typed.expr_ty(base);
+) -> Result<(KirValId, MonoTy), LowerError> {
+    let base_ty = lowerer.expr_ty(base);
     let usize_ty = lowerer.builder.ty(KirType::Usize);
     let pointer_mutable = match &base_ty {
-        Ty::Array { .. } => true,
-        Ty::Slice { mutable, .. } => *mutable,
+        MonoTy::Array { .. } => true,
+        MonoTy::Slice { mutable, .. } => *mutable,
         _ => true,
     };
     let (base_ptr, len_value, elem_ty) = match base_ty {
-        Ty::Array { elem, len } => {
+        MonoTy::Array { elem, len } => {
             let value = lower_expr(lowerer, base)?;
             let len_value = lowerer
                 .builder
@@ -424,14 +427,9 @@ fn lower_index_ptr(
                 .map_err(build_error)?;
             (value, len_value, *elem)
         }
-        Ty::Slice { elem, mutable } => {
+        MonoTy::Slice { elem, mutable } => {
             let value = lower_expr(lowerer, base)?;
-            let elem_kir = super::types::kir_value_type_of(
-                &mut lowerer.builder,
-                &elem,
-                &lowerer.typed.types,
-                lowerer.interner,
-            );
+            let elem_kir = mono_kir(lowerer, &elem)?;
             let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                 pointee: elem_kir,
                 mutable,
@@ -459,12 +457,7 @@ fn lower_index_ptr(
             vec![],
         )
         .map_err(build_error)?;
-    let elem_kir = super::types::kir_value_type_of(
-        &mut lowerer.builder,
-        &elem_ty,
-        &lowerer.typed.types,
-        lowerer.interner,
-    );
+    let elem_kir = mono_kir(lowerer, &elem_ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_kir,
         mutable: pointer_mutable,
@@ -488,7 +481,7 @@ fn lower_binary_as(
     op: BinaryOp,
     lhs: HirExprId,
     rhs: HirExprId,
-    ty: &Ty,
+    ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
@@ -511,29 +504,33 @@ fn call_returns_optional(lowerer: &Lowerer<'_>, callee: SymId) -> bool {
     lowerer
         .plans
         .get(&(None, callee))
-        .is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, Ty::Option(_)))
+        .is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, MonoTy::Option(_)))
 }
 
 fn method_returns_optional(lowerer: &Lowerer<'_>, receiver: HirExprId, method: SymId) -> bool {
-    let owner = match lowerer.typed.expr_ty(receiver) {
-        Ty::Aggregate(type_id) => lowerer.typed.types.get(type_id).map(|info| info.name),
+    let target = strip_move(lowerer, receiver);
+    let receiver_ty = lowerer.expr_ty(target);
+    let plan = match &receiver_ty {
+        MonoTy::Aggregate(gid) => lowerer
+            .mono
+            .concrete_method_lambdas
+            .get(&(*gid, method))
+            .map(|entry| entry.plan.clone())
+            .or_else(|| {
+                let owner = lowerer.arena.type_info(*gid)?.name;
+                lowerer.plans.get(&(Some(owner), method)).cloned()
+            }),
         _ => None,
     };
-    let Some(owner) = owner else {
-        return true;
-    };
-    lowerer
-        .plans
-        .get(&(Some(owner), method))
-        .is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, Ty::Option(_)))
+    plan.is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, MonoTy::Option(_)))
 }
 
 fn wrap_optional_value(
     lowerer: &mut Lowerer<'_>,
     value: KirValId,
-    inner: &Ty,
+    inner: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let opt_ty = kir_type(lowerer, &Ty::Option(Box::new(inner.clone())))?;
+    let opt_ty = mono_kir(lowerer, &MonoTy::Option(Box::new(inner.clone())))?;
     Ok(lowerer
         .builder
         .emit_op(KirOp::OptionSome { val: value, opt_ty }, vec![opt_ty])
@@ -543,11 +540,11 @@ fn wrap_optional_value(
 fn lower_lifted_scalar(
     lowerer: &mut Lowerer<'_>,
     node: &kor_hir::HirExpr,
-    inner: &Ty,
+    inner: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     let value = match &node.kind {
         HirExprKind::IntLit(value) => {
-            let ty_id = kir_type(lowerer, inner)?;
+            let ty_id = mono_kir(lowerer, inner)?;
             lowerer
                 .builder
                 .emit_const_int(ty_id, *value)
@@ -558,8 +555,8 @@ fn lower_lifted_scalar(
             .emit_const_bool(*value)
             .map_err(build_error)?,
         HirExprKind::FloatLit(value) => {
-            let ty_id = kir_type(lowerer, inner)?;
-            let bits = if *inner == Ty::F32 {
+            let ty_id = mono_kir(lowerer, inner)?;
+            let bits = if matches!(inner, MonoTy::F32) {
                 u64::from((*value as f32).to_bits())
             } else {
                 value.to_bits()
@@ -593,7 +590,7 @@ fn lower_lifted_scalar(
             ));
         }
     };
-    let opt_ty = kir_type(lowerer, &Ty::Option(Box::new(inner.clone())))?;
+    let opt_ty = mono_kir(lowerer, &MonoTy::Option(Box::new(inner.clone())))?;
     let results = lowerer
         .builder
         .emit_op(KirOp::OptionSome { val: value, opt_ty }, vec![opt_ty])
@@ -608,7 +605,7 @@ fn lower_coalesce(
     lowerer: &mut Lowerer<'_>,
     lhs: HirExprId,
     rhs: HirExprId,
-    ty: &Ty,
+    ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     let lhs_value = lower_expr(lowerer, lhs)?;
     let bool_ty = lowerer.builder.ty_bool();
@@ -621,16 +618,14 @@ fn lower_coalesce(
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let then_value = if matches!(ty, Ty::Option(_)) {
+    let then_value = if matches!(ty, MonoTy::Option(_)) {
         lhs_value
     } else {
-        let inner = lowerer
-            .typed
-            .expr_ty(lhs)
-            .option_inner()
-            .cloned()
-            .unwrap_or(Ty::Error);
-        let inner_ty = kir_type(lowerer, &inner)?;
+        let inner = match lowerer.expr_ty(lhs) {
+            MonoTy::Option(inner) => *inner,
+            _ => MonoTy::Never,
+        };
+        let inner_ty = mono_kir(lowerer, &inner)?;
         lowerer
             .builder
             .emit_op(KirOp::OptionUnwrap(lhs_value), vec![inner_ty])
@@ -654,7 +649,7 @@ fn lower_coalesce(
         .finish_region(else_region, vec![else_value, else_state])
         .map_err(build_error)?;
 
-    let value_ty = kir_type(lowerer, ty)?;
+    let value_ty = mono_kir(lowerer, ty)?;
     emit_gamma_typed(
         lowerer,
         condition,
@@ -671,7 +666,7 @@ fn lower_if_const(
     value: HirExprId,
     then_block: &kor_hir::HirBlock,
     else_branch: Option<&kor_hir::HirElse>,
-    expr_ty: &Ty,
+    expr_ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     let opt_value = lower_expr(lowerer, value)?;
     let bool_ty = lowerer.builder.ty_bool();
@@ -679,18 +674,16 @@ fn lower_if_const(
         .builder
         .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
         .map_err(build_error)?[0];
-    let inner = lowerer
-        .typed
-        .expr_ty(value)
-        .option_inner()
-        .cloned()
-        .unwrap_or(Ty::Error);
+    let inner = match lowerer.expr_ty(value) {
+        MonoTy::Option(inner) => *inner,
+        _ => MonoTy::Never,
+    };
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let inner_ty = kir_type(lowerer, &inner)?;
+    let inner_ty = mono_kir(lowerer, &inner)?;
     let payload = lowerer
         .builder
         .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
@@ -724,7 +717,7 @@ fn lower_if_const(
         .finish_region(else_region, vec![else_value, else_state])
         .map_err(build_error)?;
 
-    let value_ty = kir_type(lowerer, expr_ty)?;
+    let value_ty = mono_kir(lowerer, expr_ty)?;
     emit_gamma_typed(
         lowerer,
         condition,
@@ -755,21 +748,50 @@ fn option_local_slot(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<super::Lo
     }
 }
 
-fn lower_struct_lit(
-    lowerer: &mut Lowerer<'_>,
+fn struct_lit_mono_ty(
+    lowerer: &Lowerer<'_>,
+    expr: HirExprId,
     type_name: SymId,
-    fields: &[(SymId, HirExprId)],
-) -> Result<KirValId, LowerError> {
-    let Some((type_id, info)) = lowerer
+) -> Result<MonoTy, LowerError> {
+    let Some((slot, _)) = lowerer
         .typed
         .types
         .iter()
         .find(|(_, info)| info.name == type_name)
-        .map(|(id, info)| (id, info.clone()))
     else {
         return Err(LowerError::new("struct literal has no aggregate layout"));
     };
-    let struct_ty = kir_struct_type(lowerer, type_id)?;
+    let global = lowerer
+        .arena
+        .local_type_global(lowerer.module_idx, slot.into_usize())
+        .ok_or_else(|| LowerError::new("struct literal type has no global id"))?;
+    let generic_count = lowerer
+        .arena
+        .generic_param_count(lowerer.module_idx, slot.into_usize());
+    if generic_count == 0 {
+        return Ok(MonoTy::Aggregate(global));
+    }
+    let args = lowerer
+        .typed
+        .instantiated_types
+        .get(&expr)
+        .map(|tys| {
+            tys.iter()
+                .map(|ty| lowerer.mono_ty_of(ty))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(MonoTy::GenericApp { base: global, args })
+}
+
+fn lower_struct_lit(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    type_name: SymId,
+    fields: &[(SymId, HirExprId)],
+) -> Result<KirValId, LowerError> {
+    let mono = struct_lit_mono_ty(lowerer, expr, type_name)?;
+    let struct_ty = kir_struct_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: struct_ty,
         mutable: true,
@@ -782,7 +804,7 @@ fn lower_struct_lit(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("struct allocation produced no pointer"))?;
-    fill_struct_fields(lowerer, base, &info, fields)?;
+    fill_struct_fields(lowerer, base, &mono, fields)?;
     Ok(base)
 }
 
@@ -800,36 +822,34 @@ pub(super) fn lower_struct_into_sret(
     else {
         return Err(LowerError::new("sret return expects a struct literal"));
     };
-    let Some(info) = lowerer
-        .typed
-        .types
-        .iter()
-        .find(|(_, info)| info.name == *type_name)
-        .map(|(_, info)| info.clone())
-    else {
-        return Err(LowerError::new("struct literal has no aggregate layout"));
-    };
+    let type_name = *type_name;
     let fields = fields.clone();
-    fill_struct_fields(lowerer, base, &info, &fields)
+    let mono = struct_lit_mono_ty(lowerer, expr, type_name)?;
+    fill_struct_fields(lowerer, base, &mono, &fields)
 }
 
 fn fill_struct_fields(
     lowerer: &mut Lowerer<'_>,
     base: KirValId,
-    info: &kor_sema::layout::TypeInfo,
+    mono: &MonoTy,
     fields: &[(SymId, HirExprId)],
 ) -> Result<(), LowerError> {
     let mut by_name = BTreeMap::new();
     for (name, value) in fields {
         by_name.insert(*name, *value);
     }
-    for (index, (field_name, field_ty)) in info.fields.iter().enumerate() {
+    let arena = lowerer.arena;
+    let Some(field_defs) = arena.concrete_fields(mono) else {
+        return Err(LowerError::new("struct literal has no aggregate layout"));
+    };
+    let layout = arena.layout_of(mono)?;
+    for (index, (field_name, field_ty)) in field_defs.iter().enumerate() {
         let Some(value_id) = by_name.get(field_name).copied() else {
             return Err(LowerError::new("struct literal is missing a field"));
         };
         let value = lower_expr(lowerer, value_id)?;
-        let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
-        let field_elem = kir_field_type(lowerer, field_ty)?;
+        let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
+        let field_elem = kir_field_from_mono(&mut lowerer.builder, arena, lowerer.mono, field_ty)?;
         let field_ptr_ty = lowerer.builder.ty(KirType::Ptr {
             pointee: field_elem,
             mutable: true,
@@ -849,7 +869,12 @@ fn fill_struct_fields(
             .first()
             .copied()
             .ok_or_else(|| LowerError::new("field address produced no pointer"))?;
-        store(lowerer, pointer, value)?;
+        if monoty_is_aggregate(field_ty) {
+            let src_mutable = place_mutability(lowerer, value_id);
+            super::memory::copy_aggregate(lowerer, pointer, value, field_ty, true, src_mutable)?;
+        } else {
+            store(lowerer, pointer, value)?;
+        }
     }
     Ok(())
 }
@@ -860,14 +885,14 @@ fn lower_field_access(
     field: SymId,
 ) -> Result<KirValId, LowerError> {
     let (pointer, field_ty) = lower_field_ptr(lowerer, base, field)?;
-    if matches!(field_ty, Ty::Aggregate(_)) {
+    if monoty_is_aggregate(&field_ty) {
         Ok(pointer)
     } else {
         load(lowerer, pointer, field_ty)
     }
 }
 
-fn place_expr_type(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<Ty> {
+fn place_expr_type(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<MonoTy> {
     let node = lowerer.hir.exprs.get(expr)?;
     match &node.kind {
         HirExprKind::LocalRef(name) => lowerer.env.get(name).map(|slot| slot.ty.clone()),
@@ -877,8 +902,8 @@ fn place_expr_type(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<Ty> {
         }
         HirExprKind::FieldAccess { base, field } => {
             let base_ty = place_expr_type(lowerer, *base)?;
-            let info = type_info(lowerer, &base_ty)?;
-            info.fields
+            let fields = lowerer.arena.concrete_fields(&base_ty)?;
+            fields
                 .iter()
                 .find(|(name, _)| name == field)
                 .map(|(_, ty)| ty.clone())
@@ -892,24 +917,26 @@ fn lower_field_ptr(
     lowerer: &mut Lowerer<'_>,
     base: HirExprId,
     field: SymId,
-) -> Result<(KirValId, Ty), LowerError> {
-    let base_ty = place_expr_type(lowerer, base).unwrap_or_else(|| lowerer.typed.expr_ty(base));
-    let Some(info) = type_info(lowerer, &base_ty).cloned() else {
+) -> Result<(KirValId, MonoTy), LowerError> {
+    let base_ty = place_expr_type(lowerer, base).unwrap_or_else(|| lowerer.expr_ty(base));
+    let arena = lowerer.arena;
+    let Some(field_defs) = arena.concrete_fields(&base_ty) else {
         return Err(LowerError::new(format!(
             "field access base is not an aggregate: {base_ty:?}"
         )));
     };
-    let Some((index, (_, field_ty))) = info
-        .fields
+    let layout = arena.layout_of(&base_ty)?;
+    let Some((index, (_, field_ty))) = field_defs
         .iter()
         .enumerate()
         .find(|(_, (name, _))| name == &field)
     else {
         return Err(LowerError::new("unknown aggregate field"));
     };
-    let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
+    let field_ty = field_ty.clone();
+    let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
     let base_ptr = lower_expr(lowerer, base)?;
-    let field_elem = kir_field_type(lowerer, field_ty)?;
+    let field_elem = kir_field_from_mono(&mut lowerer.builder, arena, lowerer.mono, &field_ty)?;
     let mutable = place_mutability(lowerer, base);
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: field_elem,
@@ -930,9 +957,8 @@ fn lower_field_ptr(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("field access produced no pointer"))?;
-    Ok((pointer, field_ty.clone()))
+    Ok((pointer, field_ty))
 }
-
 fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
     match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
         Some(HirExprKind::This) => lowerer.this_mutable,
@@ -954,7 +980,7 @@ fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
 fn lower_place_ptr(
     lowerer: &mut Lowerer<'_>,
     expr: HirExprId,
-) -> Result<(KirValId, Ty), LowerError> {
+) -> Result<(KirValId, MonoTy), LowerError> {
     let Some(node) = lowerer.hir.exprs.get(expr).cloned() else {
         return Err(LowerError::new("place expression is missing"));
     };
@@ -1056,7 +1082,7 @@ fn lower_binary(
     }
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
-    if float_ty_of(&lowerer.typed.expr_ty(lhs)).is_some() {
+    if float_ty_of(&lowerer.expr_ty(lhs)).is_some() {
         let float_op = match op {
             BinaryOp::Add => Some(KirOp::FAdd(lhs_value, rhs_value)),
             BinaryOp::Sub => Some(KirOp::FSub(lhs_value, rhs_value)),
@@ -1071,7 +1097,7 @@ fn lower_binary(
             _ => None,
         };
         if let Some(float_op) = float_op {
-            let ty = lowerer.typed.expr_ty(expr);
+            let ty = lowerer.expr_ty(expr);
             return emit_binary_value(lowerer, float_op, &ty);
         }
     }
@@ -1102,16 +1128,16 @@ fn lower_binary(
         }
         _ => return Err(LowerError::new("assignment reached arithmetic lowering")),
     };
-    let ty = lowerer.typed.expr_ty(expr);
+    let ty = lowerer.expr_ty(expr);
     emit_binary_value(lowerer, op, &ty)
 }
 
 fn emit_binary_value(
     lowerer: &mut Lowerer<'_>,
     op: KirOp,
-    ty: &Ty,
+    ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let ty_id = kir_type(lowerer, ty)?;
+    let ty_id = mono_kir(lowerer, ty)?;
     let results = lowerer
         .builder
         .emit_op(op, vec![ty_id])
@@ -1122,12 +1148,197 @@ fn emit_binary_value(
         .ok_or_else(|| LowerError::new("binary operation produced no value"))
 }
 
+fn strip_move(lowerer: &Lowerer<'_>, receiver: HirExprId) -> HirExprId {
+    match lowerer.hir.exprs.get(receiver).map(|expr| &expr.kind) {
+        Some(HirExprKind::Move(inner)) => *inner,
+        _ => receiver,
+    }
+}
+
+fn static_type_name(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<(SymId, HirExprId)> {
+    let node = lowerer.hir.exprs.get(receiver)?;
+    let HirExprKind::TypeInst { base, .. } = &node.kind else {
+        return None;
+    };
+    match lowerer.hir.exprs.get(*base).map(|expr| &expr.kind) {
+        Some(HirExprKind::LocalRef(name)) if !lowerer.env.contains_key(name) => {
+            Some((*name, receiver))
+        }
+        _ => None,
+    }
+}
+
+fn plain_type_receiver(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<SymId> {
+    match lowerer.hir.exprs.get(receiver).map(|expr| &expr.kind) {
+        Some(HirExprKind::LocalRef(name))
+            if !lowerer.env.contains_key(name)
+                && !lowerer.typed.enum_ids.contains_key(name)
+                && lowerer
+                    .typed
+                    .types
+                    .iter()
+                    .any(|(_, info)| info.name == *name) =>
+        {
+            Some(*name)
+        }
+        _ => None,
+    }
+}
+
+fn static_generic_args(lowerer: &Lowerer<'_>, receiver: HirExprId) -> Option<Vec<MonoTy>> {
+    let tys = lowerer.typed.instantiated_types.get(&receiver)?;
+    if tys.is_empty() {
+        return None;
+    }
+    Some(
+        tys.iter()
+            .map(|ty| lowerer.mono_ty_of(ty))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn concrete_method_plan(
+    lowerer: &Lowerer<'_>,
+    gid: super::mono::GlobalTypeId,
+    method: SymId,
+) -> Option<FuncPlan> {
+    if let Some(entry) = lowerer.mono.concrete_method_lambdas.get(&(gid, method)) {
+        return Some(entry.plan.clone());
+    }
+    let owner = lowerer.arena.type_info(gid)?.name;
+    lowerer.plans.get(&(Some(owner), method)).cloned()
+}
+
+/// Resolves the plan for a value-receiver method call.
+pub(super) fn resolve_value_method_plan(
+    lowerer: &mut Lowerer<'_>,
+    receiver: HirExprId,
+    method: SymId,
+) -> Result<Option<FuncPlan>, LowerError> {
+    let target = strip_move(lowerer, receiver);
+    let receiver_mono = lowerer.expr_ty(target);
+    match &receiver_mono {
+        MonoTy::Aggregate(gid) => Ok(concrete_method_plan(lowerer, *gid, method)),
+        MonoTy::GenericApp { base, args } => {
+            let Some(info) = lowerer.arena.type_info(*base) else {
+                return Ok(None);
+            };
+            let Some(method_info) = info.methods.get(&method) else {
+                return Ok(None);
+            };
+            let key = MonoCallKey {
+                module_idx: method_info.owner_module_idx,
+                func_id: method_info.func_id,
+                subst: args.clone(),
+            };
+            Ok(Some(lowerer.ensure_mono_lambda(&key)?.plan))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn generic_static_plan(
+    lowerer: &mut Lowerer<'_>,
+    type_name: SymId,
+    method: SymId,
+    subst: Vec<MonoTy>,
+) -> Result<FuncPlan, LowerError> {
+    let target = if let Some(function) = lowerer
+        .typed
+        .functions
+        .iter()
+        .find(|function| function.owner_type == Some(type_name) && function.name == method)
+    {
+        MonoCallKey {
+            module_idx: lowerer.module_idx,
+            func_id: function.func,
+            subst,
+        }
+    } else {
+        let imported = lowerer
+            .typed
+            .imported_methods
+            .get(&(type_name, method))
+            .ok_or_else(|| LowerError::new("generic static method is not imported"))?;
+        let module_idx = lowerer
+            .arena
+            .module_idx(&imported.symbol.module)
+            .ok_or_else(|| LowerError::new("generic static method module is unknown"))?;
+        let target_name = imported.symbol.name;
+        let owner = imported.owner;
+        let function =
+            lowerer
+                .modules
+                .get(module_idx)
+                .and_then(|module| {
+                    module.typed.functions.iter().find(|function| {
+                        function.name == target_name && function.owner_type == owner
+                    })
+                })
+                .ok_or_else(|| LowerError::new("generic static method has no typed body"))?;
+        MonoCallKey {
+            module_idx,
+            func_id: function.func,
+            subst,
+        }
+    };
+    Ok(lowerer.ensure_mono_lambda(&target)?.plan)
+}
+
+fn generic_free_plan(
+    lowerer: &mut Lowerer<'_>,
+    callee: SymId,
+    subst: Vec<MonoTy>,
+) -> Result<FuncPlan, LowerError> {
+    if let Some(function) = lowerer
+        .typed
+        .functions
+        .iter()
+        .find(|function| function.owner_type.is_none() && function.name == callee)
+    {
+        let key = MonoCallKey {
+            module_idx: lowerer.module_idx,
+            func_id: function.func,
+            subst,
+        };
+        return Ok(lowerer.ensure_mono_lambda(&key)?.plan);
+    }
+    let imported = lowerer
+        .typed
+        .imported_functions
+        .get(&callee)
+        .ok_or_else(|| LowerError::new("generic call target is unknown"))?;
+    let module_idx = lowerer
+        .arena
+        .module_idx(&imported.symbol.module)
+        .ok_or_else(|| LowerError::new("generic call target module is unknown"))?;
+    let target_name = imported.symbol.name;
+    let function = lowerer
+        .modules
+        .get(module_idx)
+        .and_then(|module| {
+            module
+                .typed
+                .functions
+                .iter()
+                .find(|function| function.owner_type.is_none() && function.name == target_name)
+        })
+        .ok_or_else(|| LowerError::new("generic call target has no typed body"))?;
+    let key = MonoCallKey {
+        module_idx,
+        func_id: function.func,
+        subst,
+    };
+    Ok(lowerer.ensure_mono_lambda(&key)?.plan)
+}
+
 fn lower_call(
     lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
     callee: SymId,
     args: &[HirExprId],
 ) -> Result<KirValId, LowerError> {
-    let callee_name = resolve(lowerer, callee);
+    let callee_name = resolve(lowerer.interner, callee);
     if lowerer.typed.units.contains_key(&callee_name) {
         let Some(arg) = args.first() else {
             return Err(LowerError::new("unit constructor requires an argument"));
@@ -1140,20 +1351,22 @@ fn lower_call(
         }
         return void(lowerer);
     }
+    if let Some(tys) = lowerer.typed.instantiated_calls.get(&expr).cloned()
+        && !tys.is_empty()
+    {
+        let subst = tys
+            .iter()
+            .map(|ty| lowerer.mono_ty_of(ty))
+            .collect::<Vec<_>>();
+        let plan = generic_free_plan(lowerer, callee, subst)?;
+        return emit_plan_call(lowerer, &plan, args, None);
+    }
     let plan = lowerer
         .plans
         .get(&(None, callee))
         .cloned()
         .ok_or_else(|| LowerError::new("call target has no KIR lambda"))?;
-    let sret_slot = reserve_sret(lowerer, &plan)?;
-    let mut values = Vec::with_capacity(args.len() + 2);
-    if let Some(slot) = sret_slot {
-        values.push(slot);
-    }
-    push_call_args(lowerer, &plan, args, &mut values)?;
-    values.push(state_value(lowerer)?);
-    let results = emit_call(lowerer, &plan, values)?;
-    call_result(&plan, sret_slot, &results)
+    emit_plan_call(lowerer, &plan, args, None)
 }
 
 fn lower_method_call(
@@ -1162,11 +1375,8 @@ fn lower_method_call(
     method: SymId,
     args: &[HirExprId],
 ) -> Result<KirValId, LowerError> {
-    let target = match lowerer.hir.exprs.get(receiver).map(|expr| &expr.kind) {
-        Some(HirExprKind::Move(inner)) => *inner,
-        _ => receiver,
-    };
-    if resolve(lowerer, method) == "truncToI32" {
+    let target = strip_move(lowerer, receiver);
+    if resolve(lowerer.interner, method) == "truncToI32" {
         let value = lower_expr(lowerer, target)?;
         let i32_ty = lowerer.builder.ty_i32();
         return Ok(lowerer
@@ -1186,52 +1396,54 @@ fn lower_method_call(
             .get(&(Some(alias), method))
             .cloned()
             .ok_or_else(|| LowerError::new("module function target has no KIR lambda"))?;
-        let sret_slot = reserve_sret(lowerer, &plan)?;
-        let mut values = Vec::with_capacity(args.len() + 2);
-        if let Some(slot) = sret_slot {
-            values.push(slot);
-        }
-        push_call_args(lowerer, &plan, args, &mut values)?;
-        values.push(state_value(lowerer)?);
-        let results = emit_call(lowerer, &plan, values)?;
-        return call_result(&plan, sret_slot, &results);
+        return emit_plan_call(lowerer, &plan, args, None);
     }
-    let receiver_ty = lowerer.typed.expr_ty(target);
-    let owner = match lowerer.hir.exprs.get(target).map(|expr| &expr.kind) {
-        Some(HirExprKind::LocalRef(name))
-            if !lowerer.env.contains_key(name) && !lowerer.typed.enum_ids.contains_key(name) =>
-        {
-            lowerer
-                .typed
-                .types
-                .iter()
-                .find(|(_, info)| info.name == *name)
-                .map(|(_, info)| info.name)
+    if let Some((type_name, receiver_expr)) = static_type_name(lowerer, receiver) {
+        if let Some(subst) = static_generic_args(lowerer, receiver_expr) {
+            let plan = generic_static_plan(lowerer, type_name, method, subst)?;
+            return emit_plan_call(lowerer, &plan, args, None);
         }
-        _ => None,
+        let plan = lowerer
+            .plans
+            .get(&(Some(type_name), method))
+            .cloned()
+            .ok_or_else(|| LowerError::new("static method target has no KIR lambda"))?;
+        return emit_plan_call(lowerer, &plan, args, None);
     }
-    .or_else(|| type_info(lowerer, &receiver_ty).map(|info| info.name));
-    let Some(owner) = owner else {
-        return Err(LowerError::new("method receiver is not an aggregate"));
-    };
-    let plan = lowerer
-        .plans
-        .get(&(Some(owner), method))
-        .cloned()
+    if let Some(type_name) = plain_type_receiver(lowerer, target)
+        && let Some(plan) = lowerer.plans.get(&(Some(type_name), method)).cloned()
+    {
+        return emit_plan_call(lowerer, &plan, args, None);
+    }
+    let plan = resolve_value_method_plan(lowerer, target, method)?
         .ok_or_else(|| LowerError::new("method target has no KIR lambda"))?;
-    let sret_slot = reserve_sret(lowerer, &plan)?;
+    let receiver_ptr = if plan.receiver.is_some() {
+        let (pointer, _) = lower_place_ptr(lowerer, target)?;
+        Some(pointer)
+    } else {
+        None
+    };
+    emit_plan_call(lowerer, &plan, args, receiver_ptr)
+}
+
+fn emit_plan_call(
+    lowerer: &mut Lowerer<'_>,
+    plan: &FuncPlan,
+    args: &[HirExprId],
+    receiver_ptr: Option<KirValId>,
+) -> Result<KirValId, LowerError> {
+    let sret_slot = reserve_sret(lowerer, plan)?;
     let mut values = Vec::with_capacity(args.len() + 3);
     if let Some(slot) = sret_slot {
         values.push(slot);
     }
-    if plan.receiver.is_some() {
-        let (pointer, _) = lower_place_ptr(lowerer, target)?;
+    if let Some(pointer) = receiver_ptr {
         values.push(pointer);
     }
-    push_call_args(lowerer, &plan, args, &mut values)?;
+    push_call_args(lowerer, plan, args, &mut values)?;
     values.push(state_value(lowerer)?);
-    let results = emit_call(lowerer, &plan, values)?;
-    call_result(&plan, sret_slot, &results)
+    let results = emit_call(lowerer, plan, values)?;
+    call_result(plan, sret_slot, &results)
 }
 
 fn reserve_sret(
@@ -1252,28 +1464,18 @@ fn push_call_args(
 ) -> Result<(), LowerError> {
     for (index, arg) in args.iter().enumerate() {
         if let Some(slice_ty) = plan.params.get(index).cloned()
-            && let Ty::Slice { elem, .. } = &slice_ty
+            && let MonoTy::Slice { elem, .. } = &slice_ty
         {
             let inner = match lowerer.hir.exprs.get(*arg).map(|expr| &expr.kind) {
                 Some(HirExprKind::Inout(inner)) | Some(HirExprKind::Move(inner)) => *inner,
                 _ => *arg,
             };
-            let actual_ty = lowerer.typed.expr_ty(inner);
-            let elem_kir = super::types::kir_value_type_of(
-                &mut lowerer.builder,
-                elem,
-                &lowerer.typed.types,
-                lowerer.interner,
-            );
+            let actual_ty = lowerer.expr_ty(inner);
+            let elem_kir = mono_kir(lowerer, elem)?;
             let usize_ty = lowerer.builder.ty(KirType::Usize);
-            let slice_kir = super::types::kir_value_type_of(
-                &mut lowerer.builder,
-                &slice_ty,
-                &lowerer.typed.types,
-                lowerer.interner,
-            );
+            let slice_kir = mono_kir(lowerer, &slice_ty)?;
             let (ptr, len) = match &actual_ty {
-                Ty::Array { len, .. } => {
+                MonoTy::Array { len, .. } => {
                     let ptr = lower_expr(lowerer, inner)?;
                     let len = lowerer
                         .builder
@@ -1281,7 +1483,7 @@ fn push_call_args(
                         .map_err(build_error)?;
                     (ptr, len)
                 }
-                Ty::Slice {
+                MonoTy::Slice {
                     mutable: actual_mutable,
                     ..
                 } => {
@@ -1348,7 +1550,7 @@ fn emit_call(
     let ret_ty = match plan.fallible {
         Some(info) => info.result_ty,
         None if plan.sret.is_some() => lowerer.void_ty,
-        None => kir_type(lowerer, &plan.ret)?,
+        None => mono_kir(lowerer, &plan.ret)?,
     };
     let results = lowerer
         .builder
@@ -1384,9 +1586,9 @@ fn lower_switch(
     lowerer: &mut Lowerer<'_>,
     scrutinee: HirExprId,
     arms: &[HirSwitchArm],
-    expr_ty: &Ty,
+    expr_ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let value_ty = kir_type(lowerer, expr_ty)?;
+    let value_ty = mono_kir(lowerer, expr_ty)?;
     lower_switch_chain(lowerer, scrutinee, arms, value_ty, false)
 }
 
@@ -1410,7 +1612,7 @@ fn lower_switch_chain(
         return void(lowerer);
     }
     let scrutinee_value = lower_expr(lowerer, scrutinee)?;
-    let scrutinee_ty = lowerer.typed.expr_ty(scrutinee);
+    let scrutinee_ty = lowerer.expr_ty(scrutinee);
     lower_switch_from(
         lowerer,
         scrutinee_value,
@@ -1426,7 +1628,7 @@ fn lower_switch_chain(
 fn lower_switch_from(
     lowerer: &mut Lowerer<'_>,
     scrutinee_value: KirValId,
-    scrutinee_ty: &Ty,
+    scrutinee_ty: &MonoTy,
     arms: &[HirSwitchArm],
     index: usize,
     value_ty: KirTypeId,
@@ -1502,7 +1704,7 @@ fn lower_arm_value(
 }
 
 fn lower_arm_return(lowerer: &mut Lowerer<'_>, body: HirExprId) -> Result<KirValId, LowerError> {
-    if lowerer.typed.expr_ty(body) == Ty::Never {
+    if lowerer.expr_ty(body) == MonoTy::Never {
         super::flow::lower_throw_expr(lowerer, body)
     } else {
         let value = lower_expr(lowerer, body)?;
@@ -1513,7 +1715,7 @@ fn lower_arm_return(lowerer: &mut Lowerer<'_>, body: HirExprId) -> Result<KirVal
 fn pattern_condition(
     lowerer: &mut Lowerer<'_>,
     pattern: &HirSwitchPattern,
-    scrutinee_ty: &Ty,
+    scrutinee_ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     match pattern {
         HirSwitchPattern::Wildcard => lowerer.builder.emit_const_bool(true).map_err(build_error),
@@ -1521,26 +1723,25 @@ fn pattern_condition(
             lowerer.builder.emit_const_bool(*value).map_err(build_error)
         }
         HirSwitchPattern::IntLit(value) => {
-            let ty_id = kir_scalar_type_of(&mut lowerer.builder, scrutinee_ty);
+            let ty_id = kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty);
             lowerer
                 .builder
                 .emit_const_int(ty_id, *value)
                 .map_err(build_error)
         }
         HirSwitchPattern::DotVariant(variant) | HirSwitchPattern::EnumVariant { variant, .. } => {
-            let Ty::Enum(enum_id) = scrutinee_ty else {
+            let MonoTy::Enum(enum_id) = scrutinee_ty else {
                 return Err(LowerError::new("enum pattern requires an enum scrutinee"));
             };
             let info = lowerer
-                .typed
-                .enums
-                .get(*enum_id)
+                .arena
+                .enum_info(*enum_id)
                 .cloned()
                 .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
             let Some(index) = info.variants.iter().position(|item| item == variant) else {
                 return Err(LowerError::new("unknown enum variant in switch pattern"));
             };
-            let ty_id = kir_scalar_type_of(&mut lowerer.builder, &info.backing);
+            let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
             lowerer
                 .builder
                 .emit_const_int(ty_id, index as i128)

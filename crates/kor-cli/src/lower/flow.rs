@@ -3,11 +3,11 @@
 use kor_base::SymId;
 use kor_hir::{DeferKind, HirBlock, HirExprId, HirExprKind, HirStmtKind};
 use kor_kir::{KirOp, KirValId};
-use kor_sema::Ty;
 
 use super::control::{begin_branch, capture_slots, emit_gamma_flow, restore_branch};
 use super::expr::lower_expr;
 use super::memory::{alloc_slot, state_value, store, void};
+use super::mono::MonoTy;
 use super::types::build_error;
 use super::{DeferHook, FallibleInfo, LowerError, Lowerer};
 
@@ -28,8 +28,12 @@ pub(super) fn lower_scope(
         HirStmtKind::Binding { name, init, ty, .. } => {
             let binding_ty = ty
                 .as_ref()
-                .map(|summary| super::types::binding_ty_from_summary(summary, &lowerer.typed.units))
-                .unwrap_or_else(|| lowerer.typed.expr_ty(init));
+                .map(|summary| {
+                    let local =
+                        super::types::binding_ty_from_summary(summary, &lowerer.typed.units);
+                    lowerer.mono_ty_of(&local)
+                })
+                .unwrap_or_else(|| lowerer.expr_ty(init));
             match lowerer.hir.exprs.get(init).map(|expr| expr.kind.clone()) {
                 Some(HirExprKind::Try(inner)) => lower_try_flow(
                     lowerer,
@@ -74,7 +78,7 @@ pub(super) fn lower_scope(
                         if lowerer.fallible.is_some()
                             && arms
                                 .iter()
-                                .any(|arm| lowerer.typed.expr_ty(arm.body) == Ty::Never) =>
+                                .any(|arm| lowerer.expr_ty(arm.body) == MonoTy::Never) =>
                     {
                         super::expr::lower_switch_return(lowerer, scrutinee, &arms)
                     }
@@ -164,7 +168,7 @@ pub(super) fn finish_return_value(
     if let Some(sret) = lowerer.function_sret {
         if value != sret {
             let ret = lowerer.function_ret.clone();
-            super::memory::copy_aggregate(lowerer, sret, value, &ret)?;
+            super::memory::copy_aggregate(lowerer, sret, value, &ret, true, true)?;
         }
         if lowerer.fallible.is_some() {
             finish_ok(lowerer, Some(sret))
@@ -179,19 +183,29 @@ pub(super) fn finish_return_value(
 fn bind_value(
     lowerer: &mut Lowerer<'_>,
     name: SymId,
-    ty: Ty,
+    ty: MonoTy,
     value: KirValId,
 ) -> Result<(), LowerError> {
-    let slot = if matches!(ty, Ty::Aggregate(_) | Ty::Array { .. }) {
+    let slot = if super::types::monoty_is_aggregate(&ty) || matches!(ty, MonoTy::Array { .. }) {
         let ptr_ty = match &ty {
-            Ty::Array { .. } => {
-                let array_ty = super::types::kir_type(lowerer, &ty)?;
+            MonoTy::Array { .. } => {
+                let array_ty = super::types::kir_type_from_mono(
+                    &mut lowerer.builder,
+                    lowerer.arena,
+                    lowerer.mono,
+                    &ty,
+                )?;
                 lowerer.builder.ty(kor_kir::KirType::Ptr {
                     pointee: array_ty,
                     mutable: true,
                 })
             }
-            _ => super::types::kir_type(lowerer, &ty)?,
+            _ => super::types::kir_type_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &ty,
+            )?,
         };
         super::LocalSlot {
             ptr: value,
@@ -347,7 +361,7 @@ pub(super) fn lower_continue(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError
     store(lowerer, context.continue_slot.ptr, flag)
 }
 
-fn result_info(lowerer: &Lowerer<'_>, expr: HirExprId) -> Result<FallibleInfo, LowerError> {
+fn result_info(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<FallibleInfo, LowerError> {
     match lowerer.hir.exprs.get(expr).map(|node| node.kind.clone()) {
         Some(HirExprKind::Call { callee, .. }) => lowerer
             .plans
@@ -356,14 +370,9 @@ fn result_info(lowerer: &Lowerer<'_>, expr: HirExprId) -> Result<FallibleInfo, L
             .ok_or_else(|| LowerError::new("call does not produce a result value")),
         Some(HirExprKind::MethodCall {
             receiver, method, ..
-        }) => {
-            let receiver_ty = lowerer.typed.expr_ty(receiver);
-            let owner = super::types::type_info(lowerer, &receiver_ty).map(|info| info.name);
-            owner
-                .and_then(|owner| lowerer.plans.get(&(Some(owner), method)))
-                .and_then(|plan| plan.fallible)
-                .ok_or_else(|| LowerError::new("method call does not produce a result value"))
-        }
+        }) => super::expr::resolve_value_method_plan(lowerer, receiver, method)?
+            .and_then(|plan| plan.fallible)
+            .ok_or_else(|| LowerError::new("method call does not produce a result value")),
         Some(HirExprKind::Try(inner)) => result_info(lowerer, inner),
         _ => Err(LowerError::new(
             "expression does not produce a result value",
@@ -383,19 +392,22 @@ pub(super) fn lower_guard_const_in_block(
         .builder
         .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
         .map_err(build_error)?[0];
-    let inner = lowerer
-        .typed
-        .expr_ty(value)
-        .option_inner()
-        .cloned()
-        .unwrap_or(Ty::Error);
+    let inner = match lowerer.expr_ty(value) {
+        MonoTy::Option(inner) => *inner,
+        _ => MonoTy::Never,
+    };
     let slot = alloc_slot(lowerer, &inner)?;
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let inner_ty = super::types::kir_type(lowerer, &inner)?;
+    let inner_ty = super::types::kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &inner,
+    )?;
     let payload = lowerer
         .builder
         .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
@@ -448,19 +460,22 @@ fn lower_guard_const_flow(
         .builder
         .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
         .map_err(build_error)?[0];
-    let inner = lowerer
-        .typed
-        .expr_ty(value)
-        .option_inner()
-        .cloned()
-        .unwrap_or(Ty::Error);
+    let inner = match lowerer.expr_ty(value) {
+        MonoTy::Option(inner) => *inner,
+        _ => MonoTy::Never,
+    };
     let slot = alloc_slot(lowerer, &inner)?;
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let inner_ty = super::types::kir_type(lowerer, &inner)?;
+    let inner_ty = super::types::kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &inner,
+    )?;
     let payload = lowerer
         .builder
         .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
@@ -543,7 +558,7 @@ fn lower_guard(
 
 fn lower_try_flow(
     lowerer: &mut Lowerer<'_>,
-    binding: Option<(SymId, Ty)>,
+    binding: Option<(SymId, MonoTy)>,
     inner: HirExprId,
     stmts: &[kor_hir::HirStmtId],
     next: usize,
@@ -603,7 +618,7 @@ fn lower_try_flow(
 
 fn lower_catch_flow(
     lowerer: &mut Lowerer<'_>,
-    binding: Option<(SymId, Ty)>,
+    binding: Option<(SymId, MonoTy)>,
     inner: HirExprId,
     fallback: HirExprId,
     stmts: &[kor_hir::HirStmtId],
@@ -639,7 +654,7 @@ fn lower_catch_flow(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let else_value = if lowerer.typed.expr_ty(fallback) == Ty::Never {
+    let else_value = if lowerer.expr_ty(fallback) == MonoTy::Never {
         lower_diverging_fallback(lowerer, fallback)?
     } else {
         let fallback_value = lower_expr(lowerer, fallback)?;
@@ -748,7 +763,7 @@ fn lower_catch_return(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let else_result = if lowerer.typed.expr_ty(fallback) == Ty::Never {
+    let else_result = if lowerer.expr_ty(fallback) == MonoTy::Never {
         lower_diverging_fallback(lowerer, fallback)?
     } else {
         let fallback_value = lower_expr(lowerer, fallback)?;

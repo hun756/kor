@@ -1,107 +1,33 @@
-//! Semantic-to-KIR type mapping helpers.
+//! Semantic-to-KIR type mapping helpers over the global [`MonoTy`] view.
 
-use kor_base::{Arena, Interner};
+use kor_base::{Interner, SymId};
 use kor_kir::{KirBuilder, KirType, KirTypeId};
-use kor_sema::layout::TypeInfo;
-use kor_sema::{EnumInfo, Ty};
+use kor_sema::Ty;
 
-use super::{LowerError, Lowerer};
+use super::LowerError;
+use super::mono::{GlobalTypeArena, MonoRuntime, MonoTy, mangle_mono_ty};
 
-pub(super) fn erase_enum(ty: &Ty, enums: &Arena<EnumInfo>) -> Ty {
-    if let Ty::Enum(id) = ty {
-        enums
-            .get(*id)
-            .map(|info| info.backing.clone())
-            .unwrap_or(Ty::U8)
-    } else {
-        ty.clone()
-    }
+pub(super) fn resolve(interner: &Interner, symbol: SymId) -> String {
+    interner.resolve(symbol, str::to_string)
 }
 
-pub(super) fn kir_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, LowerError> {
-    if let Ty::Aggregate(id) = ty {
-        let struct_ty = kir_struct_type(lowerer, *id)?;
-        let ptr = KirType::Ptr {
-            pointee: struct_ty,
-            mutable: true,
-        };
-        return Ok(lowerer.builder.ty(ptr));
-    }
-    if let Ty::Option(inner) = ty {
-        let inner = kir_value_type_of(
-            &mut lowerer.builder,
-            inner,
-            &lowerer.typed.types,
-            lowerer.interner,
-        );
-        return Ok(lowerer.builder.ty(KirType::Option(inner)));
-    }
-    if let Ty::Enum(id) = ty {
-        let backing = lowerer
-            .typed
-            .enums
-            .get(*id)
-            .map(|info| info.backing.clone())
-            .unwrap_or(Ty::U8);
-        return Ok(kir_scalar_type_of(&mut lowerer.builder, &backing));
-    }
-    if let Ty::Ptr { inner, mutable } = ty {
-        let pointee = kir_value_type_of(
-            &mut lowerer.builder,
-            inner,
-            &lowerer.typed.types,
-            lowerer.interner,
-        );
-        return Ok(lowerer.builder.ty(KirType::Ptr {
-            pointee,
-            mutable: *mutable,
-        }));
-    }
-    if matches!(
-        ty,
-        Ty::Array { .. } | Ty::Slice { .. } | Ty::Unit { .. } | Ty::AffineUnit { .. }
-    ) {
-        return Ok(kir_value_type_of(
-            &mut lowerer.builder,
-            ty,
-            &lowerer.typed.types,
-            lowerer.interner,
-        ));
-    }
-    Ok(kir_scalar_type_of(&mut lowerer.builder, ty))
+pub(super) fn build_error(error: kor_kir::BuildError) -> LowerError {
+    LowerError::new(format!("{error:?}"))
 }
 
-pub(super) fn type_info<'a>(lowerer: &'a Lowerer<'_>, ty: &Ty) -> Option<&'a TypeInfo> {
-    if let Ty::Aggregate(id) = ty {
-        lowerer.typed.types.get(*id)
-    } else {
-        None
-    }
+/// Maps a local semantic type onto the global monomorphization view.
+pub(super) fn mono_of(arena: &GlobalTypeArena, module_idx: usize, ty: &Ty) -> MonoTy {
+    arena.mono_of(module_idx, ty)
 }
 
-pub(super) fn kir_struct_type(
-    lowerer: &mut Lowerer<'_>,
-    id: kor_sema::layout::TypeId,
-) -> Result<KirTypeId, LowerError> {
-    Ok(kir_struct_type_of(
-        &mut lowerer.builder,
-        id,
-        &lowerer.typed.types,
-        lowerer.interner,
-    ))
-}
-
-pub(super) fn kir_field_type(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<KirTypeId, LowerError> {
-    Ok(kir_field_type_of(
-        &mut lowerer.builder,
-        ty,
-        &lowerer.typed.types,
-        lowerer.interner,
-    ))
-}
-
-pub(super) fn resolve(lowerer: &Lowerer<'_>, symbol: kor_base::SymId) -> String {
-    lowerer.interner.resolve(symbol, str::to_string)
+/// Global view of `ty` with the active generic substitution applied.
+pub(super) fn mono_substituted(
+    arena: &GlobalTypeArena,
+    module_idx: usize,
+    subst: &[MonoTy],
+    ty: &Ty,
+) -> MonoTy {
+    super::mono::substitute_mono_ty(&arena.mono_of(module_idx, ty), subst)
 }
 
 pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
@@ -166,167 +92,198 @@ fn ty_from_name(name: &str) -> Ty {
     }
 }
 
-pub(super) fn kir_scalar_type_of(builder: &mut KirBuilder, ty: &Ty) -> KirTypeId {
+pub(super) fn monoty_is_aggregate(ty: &MonoTy) -> bool {
+    matches!(ty, MonoTy::Aggregate(_) | MonoTy::GenericApp { .. })
+}
+
+pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> KirTypeId {
     let ty = match ty {
-        Ty::Void => KirType::Void,
-        Ty::Bool => KirType::Bool,
-        Ty::I8 => KirType::I8,
-        Ty::I16 => KirType::I16,
-        Ty::I32 => KirType::I32,
-        Ty::I64 => KirType::I64,
-        Ty::U8 => KirType::U8,
-        Ty::U16 => KirType::U16,
-        Ty::U32 => KirType::U32,
-        Ty::U64 => KirType::U64,
-        Ty::Isize => KirType::Isize,
-        Ty::Usize => KirType::Usize,
-        Ty::F32 => KirType::F32,
-        Ty::F64 => KirType::F64,
-        Ty::Ptr { .. } | Ty::Aggregate(_) | Ty::Enum(_) | Ty::Error => KirType::I32,
-        Ty::GenericApp { .. } | Ty::TypeParam { .. } => KirType::I32,
-        Ty::Array { .. } | Ty::Slice { .. } => KirType::I32,
-        Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
-            return kir_scalar_type_of(builder, backing);
-        }
-        Ty::Option(inner) => KirType::Option(kir_scalar_type_of(builder, inner)),
-        Ty::Never => KirType::Void,
+        MonoTy::Void | MonoTy::Never => KirType::Void,
+        MonoTy::Bool => KirType::Bool,
+        MonoTy::I8 => KirType::I8,
+        MonoTy::I16 => KirType::I16,
+        MonoTy::I32 | MonoTy::TypeParam(_) => KirType::I32,
+        MonoTy::I64 => KirType::I64,
+        MonoTy::U8 => KirType::U8,
+        MonoTy::U16 => KirType::U16,
+        MonoTy::U32 => KirType::U32,
+        MonoTy::U64 => KirType::U64,
+        MonoTy::Isize => KirType::Isize,
+        MonoTy::Usize => KirType::Usize,
+        MonoTy::F32 => KirType::F32,
+        MonoTy::F64 => KirType::F64,
+        MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::I32,
+        MonoTy::GenericApp { .. } => KirType::I32,
+        MonoTy::Array { .. } | MonoTy::Slice { .. } => KirType::I32,
+        MonoTy::Option(inner) => KirType::Option(kir_scalar_from_mono(builder, inner)),
     };
     builder.ty(ty)
 }
 
-pub(super) fn kir_value_type_of(
+/// Value representation of a type (aggregates become pointers).
+pub(super) fn kir_type_from_mono(
     builder: &mut KirBuilder,
-    ty: &Ty,
-    types: &Arena<TypeInfo>,
-    interner: &Interner,
-) -> KirTypeId {
-    if let Ty::Aggregate(id) = ty {
-        let struct_ty = kir_struct_type_of(builder, *id, types, interner);
-        return builder.ty(KirType::Ptr {
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
+    if monoty_is_aggregate(ty) {
+        let struct_ty = kir_struct_from_mono(builder, arena, mono, ty)?;
+        return Ok(builder.ty(KirType::Ptr {
             pointee: struct_ty,
             mutable: true,
-        });
+        }));
     }
-    if let Ty::Option(inner) = ty {
-        let inner = kir_value_type_of(builder, inner, types, interner);
-        return builder.ty(KirType::Option(inner));
+    if let MonoTy::Option(inner) = ty {
+        let inner = kir_type_from_mono(builder, arena, mono, inner)?;
+        return Ok(builder.ty(KirType::Option(inner)));
     }
-    if let Ty::Ptr { inner, mutable } = ty {
-        let pointee = kir_value_type_of(builder, inner, types, interner);
-        return builder.ty(KirType::Ptr {
+    if let MonoTy::Ptr { inner, mutable } = ty {
+        let pointee = kir_type_from_mono(builder, arena, mono, inner)?;
+        return Ok(builder.ty(KirType::Ptr {
             pointee,
             mutable: *mutable,
-        });
+        }));
     }
-    if let Ty::Array { elem, len } = ty {
-        let elem_ty = kir_value_type_of(builder, elem, types, interner);
-        let (stride, align) = elem_size_align(elem);
-        return builder.ty(KirType::Array {
+    if let MonoTy::Array { elem, len } = ty {
+        let elem_ty = kir_type_from_mono(builder, arena, mono, elem)?;
+        let (stride, align) = mono_size_align(arena, elem);
+        return Ok(builder.ty(KirType::Array {
             elem: elem_ty,
             len: *len,
             stride,
             align,
-        });
+        }));
     }
-    if let Ty::Slice { elem, mutable } = ty {
-        let elem_ty = kir_value_type_of(builder, elem, types, interner);
-        return builder.ty(KirType::Slice {
+    if let MonoTy::Slice { elem, mutable } = ty {
+        let elem_ty = kir_type_from_mono(builder, arena, mono, elem)?;
+        return Ok(builder.ty(KirType::Slice {
             elem: elem_ty,
             mutable: *mutable,
-        });
+        }));
     }
-    if let Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } = ty {
-        return kir_value_type_of(builder, backing, types, interner);
+    if let MonoTy::Enum(id) = ty {
+        let backing = arena
+            .enum_info(*id)
+            .map(|info| info.backing_ty.clone())
+            .unwrap_or(MonoTy::U8);
+        return Ok(kir_scalar_from_mono(builder, &backing));
     }
-    kir_scalar_type_of(builder, ty)
+    Ok(kir_scalar_from_mono(builder, ty))
 }
 
-fn elem_size_align(ty: &Ty) -> (u32, u32) {
-    match ty {
-        Ty::Bool | Ty::I8 | Ty::U8 => (1, 1),
-        Ty::I16 | Ty::U16 => (2, 2),
-        Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
-        Ty::Option(inner) => {
-            let (size, align) = elem_size_align(inner);
-            (size.saturating_add(1), align)
-        }
-        _ => (8, 8),
-    }
-}
-
-pub(super) fn kir_param_type_of(
+/// Parameter representation; `in` aggregates pass by read-only pointer.
+pub(super) fn kir_param_from_mono(
     builder: &mut KirBuilder,
-    ty: &Ty,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
     mode: kor_hir::ParamMode,
-    types: &Arena<TypeInfo>,
-    interner: &Interner,
-) -> KirTypeId {
-    if let Ty::Aggregate(id) = ty {
-        let struct_ty = kir_struct_type_of(builder, *id, types, interner);
-        let mutable = matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out);
-        return builder.ty(KirType::Ptr {
+) -> Result<KirTypeId, LowerError> {
+    let mutable = matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out);
+    if monoty_is_aggregate(ty) {
+        let struct_ty = kir_struct_from_mono(builder, arena, mono, ty)?;
+        return Ok(builder.ty(KirType::Ptr {
             pointee: struct_ty,
             mutable,
-        });
+        }));
     }
-    let value = kir_value_type_of(builder, ty, types, interner);
-    if matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out)
-        && !matches!(ty, Ty::Ptr { .. } | Ty::Slice { .. })
-    {
-        builder.ty(KirType::Ptr {
+    let value = kir_type_from_mono(builder, arena, mono, ty)?;
+    if mutable && !matches!(ty, MonoTy::Ptr { .. } | MonoTy::Slice { .. }) {
+        return Ok(builder.ty(KirType::Ptr {
             pointee: value,
             mutable: true,
-        })
-    } else {
-        value
+        }));
     }
+    Ok(value)
 }
 
-fn kir_field_type_of(
+/// Field representation; aggregates are stored inline.
+pub(super) fn kir_field_from_mono(
     builder: &mut KirBuilder,
-    ty: &Ty,
-    types: &Arena<TypeInfo>,
-    interner: &Interner,
-) -> KirTypeId {
-    if let Ty::Aggregate(id) = ty {
-        kir_struct_type_of(builder, *id, types, interner)
-    } else if let Ty::Ptr { inner, mutable } = ty {
-        let pointee = kir_value_type_of(builder, inner, types, interner);
-        builder.ty(KirType::Ptr {
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
+    if monoty_is_aggregate(ty) {
+        return kir_struct_from_mono(builder, arena, mono, ty);
+    }
+    if let MonoTy::Ptr { inner, mutable } = ty {
+        let pointee = kir_type_from_mono(builder, arena, mono, inner)?;
+        return Ok(builder.ty(KirType::Ptr {
             pointee,
             mutable: *mutable,
-        })
-    } else {
-        kir_scalar_type_of(builder, ty)
+        }));
     }
+    Ok(kir_scalar_from_mono(builder, ty))
 }
 
-pub(super) fn kir_struct_type_of(
+/// Builds (and caches) the `KirType::Struct` for a mono aggregate type.
+pub(super) fn kir_struct_from_mono(
     builder: &mut KirBuilder,
-    id: kor_sema::layout::TypeId,
-    types: &Arena<TypeInfo>,
-    interner: &Interner,
-) -> KirTypeId {
-    let Some(info) = types.get(id) else {
-        return builder.ty_i32();
-    };
-    let fields = info
-        .fields
-        .iter()
-        .map(|(_, ty)| kir_field_type_of(builder, ty, types, interner))
-        .collect::<Vec<_>>();
-    let name = interner.resolve(info.name, str::to_string);
-    builder.ty(KirType::Struct {
-        name,
-        fields,
-        size: info.layout.size,
-        align: info.layout.align,
-        offsets: info.layout.field_offsets.clone(),
-    })
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    ty: &MonoTy,
+) -> Result<KirTypeId, LowerError> {
+    let key = mangle_mono_ty(ty, arena);
+    if let Some(cached) = mono.kir_structs.get(&key).copied() {
+        return Ok(cached);
+    }
+    let layout = arena.layout_of(ty)?;
+    let fields = arena
+        .concrete_fields(ty)
+        .ok_or_else(|| LowerError::new("aggregate type has no field layout"))?;
+    let mut field_tys = Vec::with_capacity(fields.len());
+    for (_, field) in &fields {
+        field_tys.push(kir_field_from_mono(builder, arena, mono, field)?);
+    }
+    let id = builder.ty(KirType::Struct {
+        name: key.clone(),
+        fields: field_tys,
+        size: layout.size,
+        align: layout.align,
+        offsets: layout.field_offsets,
+    });
+    mono.kir_structs.insert(key, id);
+    Ok(id)
 }
 
-pub(super) fn build_error(error: kor_kir::BuildError) -> LowerError {
-    LowerError {
-        message: format!("KIR builder error: {error:?}"),
+/// Byte stride and alignment of a mono type.
+pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32) {
+    match ty {
+        MonoTy::Bool | MonoTy::I8 | MonoTy::U8 => (1, 1),
+        MonoTy::I16 | MonoTy::U16 => (2, 2),
+        MonoTy::I32 | MonoTy::U32 | MonoTy::F32 => (4, 4),
+        MonoTy::I64 | MonoTy::U64 | MonoTy::F64 | MonoTy::Isize | MonoTy::Usize => (8, 8),
+        MonoTy::Ptr { .. } => (8, 8),
+        MonoTy::Option(inner) => {
+            let (size, align) = mono_size_align(arena, inner);
+            (
+                align_up_u32(align_up_u32(1, align).saturating_add(size), align),
+                align,
+            )
+        }
+        MonoTy::Array { elem, len } => {
+            let (size, align) = mono_size_align(arena, elem);
+            (
+                size.saturating_mul(u32::try_from(*len).unwrap_or(u32::MAX)),
+                align,
+            )
+        }
+        MonoTy::Slice { .. } => (16, 8),
+        MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } => arena
+            .layout_of(ty)
+            .map(|layout| (layout.size, layout.align))
+            .unwrap_or((0, 1)),
+        MonoTy::Enum(id) => arena
+            .enum_info(*id)
+            .map(|info| mono_size_align(arena, &info.backing_ty))
+            .unwrap_or((1, 1)),
+        MonoTy::TypeParam(_) | MonoTy::Void | MonoTy::Never => (0, 1),
     }
+}
+
+fn align_up_u32(value: u32, align: u32) -> u32 {
+    let align = align.max(1);
+    value.saturating_add(align - 1) / align * align
 }

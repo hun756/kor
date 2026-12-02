@@ -1,19 +1,14 @@
 //! Stack slots and linear memory-state helpers.
 
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
-use kor_sema::Ty;
 
-use super::types::{build_error, kir_field_type, kir_type, kir_value_type_of};
+use super::mono::MonoTy;
+use super::types::{build_error, kir_field_from_mono, kir_type_from_mono, monoty_is_aggregate};
 use super::{LocalSlot, LowerError, Lowerer, OptionSlot, SliceSlot};
 
-pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot, LowerError> {
-    if let Ty::Option(inner) = ty {
-        let val_kir = kir_value_type_of(
-            &mut lowerer.builder,
-            inner,
-            &lowerer.typed.types,
-            lowerer.interner,
-        );
+pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<LocalSlot, LowerError> {
+    if let MonoTy::Option(inner) = ty {
+        let val_kir = kir_value_kir(lowerer, inner)?;
         let bool_ty = lowerer.builder.ty_bool();
         let flag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
             pointee: bool_ty,
@@ -40,13 +35,8 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
             slice: None,
         });
     }
-    if let Ty::Slice { elem, mutable } = ty {
-        let elem_kir = kir_value_type_of(
-            &mut lowerer.builder,
-            elem,
-            &lowerer.typed.types,
-            lowerer.interner,
-        );
+    if let MonoTy::Slice { elem, mutable } = ty {
+        let elem_kir = kir_value_kir(lowerer, elem)?;
         let ptr_value_kir = lowerer.builder.ty(KirType::Ptr {
             pointee: elem_kir,
             mutable: *mutable,
@@ -82,7 +72,7 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
             }),
         });
     }
-    let elem_ty = kir_type(lowerer, ty)?;
+    let elem_ty = kir_value_kir(lowerer, ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_ty,
         mutable: true,
@@ -104,6 +94,10 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &Ty) -> Result<LocalSlot
         option: None,
         slice: None,
     })
+}
+
+fn kir_value_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
+    kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
 }
 
 pub(super) fn store_slot(
@@ -198,11 +192,11 @@ fn store_option(
 fn load_option(
     lowerer: &mut Lowerer<'_>,
     option: &OptionSlot,
-    opt_ty: &Ty,
+    opt_ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let flag = load(lowerer, option.flag_ptr, Ty::Bool)?;
+    let flag = load(lowerer, option.flag_ptr, MonoTy::Bool)?;
     let payload = load(lowerer, option.val_ptr, option.inner_ty.clone())?;
-    let opt_kir = kir_type(lowerer, opt_ty)?;
+    let opt_kir = kir_value_kir(lowerer, opt_ty)?;
     let then_param = lowerer.builder.alloc_value(option.val_kir);
     let then_region = lowerer
         .builder
@@ -273,9 +267,9 @@ pub(super) fn store(
 pub(super) fn load(
     lowerer: &mut Lowerer<'_>,
     ptr: KirValId,
-    ty: Ty,
+    ty: MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let ty_id = kir_type(lowerer, &ty)?;
+    let ty_id = kir_value_kir(lowerer, &ty)?;
     let results = lowerer
         .builder
         .emit_op(
@@ -312,20 +306,25 @@ pub(super) fn copy_aggregate(
     lowerer: &mut Lowerer<'_>,
     dest: KirValId,
     src: KirValId,
-    ty: &Ty,
+    ty: &MonoTy,
+    dest_mutable: bool,
+    src_mutable: bool,
 ) -> Result<(), LowerError> {
-    let Ty::Aggregate(type_id) = ty else {
+    let arena = lowerer.arena;
+    let Some(fields) = arena.concrete_fields(ty) else {
         return Err(LowerError::new("aggregate copy requires an aggregate type"));
     };
-    let Some(info) = lowerer.typed.types.get(*type_id).cloned() else {
-        return Err(LowerError::new("aggregate copy has no type layout"));
-    };
-    for (index, (_, field_ty)) in info.fields.iter().enumerate() {
-        let offset = info.layout.field_offsets.get(index).copied().unwrap_or(0);
-        let field_elem = kir_field_type(lowerer, field_ty)?;
-        let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+    let layout = arena.layout_of(ty)?;
+    for (index, (_, field_ty)) in fields.iter().enumerate() {
+        let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
+        let field_elem = kir_field_from_mono(&mut lowerer.builder, arena, lowerer.mono, field_ty)?;
+        let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
             pointee: field_elem,
-            mutable: true,
+            mutable: dest_mutable,
+        });
+        let src_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: src_mutable,
         });
         let dest_field = lowerer
             .builder
@@ -335,7 +334,7 @@ pub(super) fn copy_aggregate(
                     field_index: u32::try_from(index).unwrap_or(u32::MAX),
                     byte_offset: offset,
                 },
-                vec![ptr_ty],
+                vec![dest_ptr_ty],
             )
             .map_err(build_error)?
             .first()
@@ -349,14 +348,21 @@ pub(super) fn copy_aggregate(
                     field_index: u32::try_from(index).unwrap_or(u32::MAX),
                     byte_offset: offset,
                 },
-                vec![ptr_ty],
+                vec![src_ptr_ty],
             )
             .map_err(build_error)?
             .first()
             .copied()
             .ok_or_else(|| LowerError::new("source field address produced no pointer"))?;
-        if matches!(field_ty, Ty::Aggregate(_)) {
-            copy_aggregate(lowerer, dest_field, src_field, field_ty)?;
+        if monoty_is_aggregate(field_ty) {
+            copy_aggregate(
+                lowerer,
+                dest_field,
+                src_field,
+                field_ty,
+                dest_mutable,
+                src_mutable,
+            )?;
         } else {
             let value = load(lowerer, src_field, field_ty.clone())?;
             store(lowerer, dest_field, value)?;
