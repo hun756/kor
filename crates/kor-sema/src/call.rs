@@ -158,14 +158,17 @@ impl Checker<'_> {
                 let Some(target) = self.intrinsic_type_arg(type_args, span) else {
                     return Some(Ty::Error);
                 };
-                if self.single_pointer_arg(args, span, &name, locals).is_none() {
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
-                }
+                };
+                let Ty::Ptr { mutable, .. } = pointer else {
+                    return Some(Ty::Error);
+                };
                 self.instantiated_calls
                     .insert(expr_id, vec![GenericArgVal::Ty(target.clone())]);
                 Some(Ty::Ptr {
                     inner: Box::new(target),
-                    mutable: true,
+                    mutable,
                 })
             }
             "ptrAdd" => {
@@ -183,6 +186,42 @@ impl Checker<'_> {
                 let actual = self.check_expr(*index, Some(Ty::Usize), locals);
                 self.require_type(actual, Ty::Usize, *index);
                 Some(Ty::Ptr { inner, mutable })
+            }
+            "ptrSlice" => {
+                self.require_raw_context(span, &name);
+                let Some(inner) = self.intrinsic_type_arg(type_args, span) else {
+                    return Some(Ty::Error);
+                };
+                let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
+                    return Some(Ty::Error);
+                };
+                let Ty::Ptr {
+                    inner: pointer_inner,
+                    ..
+                } = pointer
+                else {
+                    return Some(Ty::Error);
+                };
+                if *pointer_inner != inner {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "ptrSlice pointee type does not match the slice element",
+                    );
+                    return Some(Ty::Error);
+                }
+                let Some(length) = args.get(1) else {
+                    self.error(DiagCode::TypeMismatch, span, "ptrSlice expects a length");
+                    return Some(Ty::Error);
+                };
+                let actual = self.check_expr(*length, Some(Ty::Usize), locals);
+                self.require_type(actual, Ty::Usize, *length);
+                self.instantiated_calls
+                    .insert(expr_id, vec![GenericArgVal::Ty(inner.clone())]);
+                Some(Ty::Slice {
+                    elem: Box::new(inner),
+                    mutable: false,
+                })
             }
             "ptrRead" => {
                 self.require_raw_context(span, &name);
@@ -320,10 +359,14 @@ impl Checker<'_> {
             return Ty::I32;
         }
         if let Some(target_ty) = match self.resolve(method).as_str() {
+            "toI8" => Some(Ty::I8),
             "toI32" => Some(Ty::I32),
-            "toUsize" => Some(Ty::Usize),
-            "toU8" => Some(Ty::U8),
             "toI64" => Some(Ty::I64),
+            "toU8" => Some(Ty::U8),
+            "toU32" => Some(Ty::U32),
+            "toU64" => Some(Ty::U64),
+            "toIsize" => Some(Ty::Isize),
+            "toUsize" => Some(Ty::Usize),
             _ => None,
         } {
             let receiver_ty = self.check_expr(target, None, locals);
@@ -876,25 +919,7 @@ impl Checker<'_> {
                 );
             }
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
-            if !(info.is_extern && extern_pointer_compatible(&actual, expected)) {
-                self.require_type(actual, expected.clone(), *arg);
-            }
+            self.require_type(actual, expected.clone(), *arg);
         }
     }
-}
-
-fn extern_pointer_compatible(actual: &Ty, expected: &Ty) -> bool {
-    matches!(
-        (actual, expected),
-        (
-            Ty::Ptr {
-                inner: actual_inner,
-                mutable: false,
-            },
-            Ty::Ptr {
-                inner: expected_inner,
-                mutable: true,
-            },
-        ) if actual_inner == expected_inner
-    )
 }
