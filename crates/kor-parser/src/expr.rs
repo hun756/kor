@@ -105,7 +105,7 @@ impl Parser<'_> {
             }
             SyntaxKind::Try | SyntaxKind::Move | SyntaxKind::Inout => {
                 self.bump();
-                self.expression(85, true);
+                self.expression(85, allow_struct_lit);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
                 self.builder.finish_node();
@@ -275,7 +275,7 @@ impl Parser<'_> {
             self.consume_trivia();
             if self.peek() == SyntaxKind::Semicolon {
                 self.bump();
-                self.expect(SyntaxKind::IntNumber);
+                self.expression(0, true);
             } else {
                 while self.peek() == SyntaxKind::Comma {
                     self.bump();
@@ -341,9 +341,7 @@ impl Parser<'_> {
             SyntaxKind::Dot => {
                 self.bump();
                 self.expect(SyntaxKind::Ident);
-                self.builder
-                    .start_node_at(checkpoint, SyntaxKind::DotVariant.into());
-                self.builder.finish_node();
+                self.finish_variant_pattern(checkpoint, SyntaxKind::DotVariant);
             }
             SyntaxKind::Minus | SyntaxKind::Plus => {
                 self.bump();
@@ -371,12 +369,44 @@ impl Parser<'_> {
             }
             SyntaxKind::Ident => {
                 self.parse_qual_ident();
+                self.finish_variant_pattern(checkpoint, SyntaxKind::QualIdent);
             }
             _ => {
                 self.error_here(DiagCode::MissingExpression, "expected switch pattern");
                 self.builder.token(SyntaxKind::Missing.into(), "");
             }
         }
+    }
+
+    /// Wraps `path(bindings, ..)` into a VariantPattern when a payload follows.
+    fn finish_variant_pattern(&mut self, checkpoint: kor_syntax::Checkpoint, plain: SyntaxKind) {
+        self.builder.start_node_at(checkpoint, plain.into());
+        self.builder.finish_node();
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::LParen {
+            return;
+        }
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::VariantPattern.into());
+        self.bump();
+        while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+            let before = self.position;
+            self.builder.start_node(SyntaxKind::PatternBinding.into());
+            self.expect(SyntaxKind::Ident);
+            self.builder.finish_node();
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+                self.consume_trivia();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::RParen);
+        self.builder.finish_node();
     }
 
     fn looks_like_type_arg_list(&self, allow_struct_lit: bool) -> bool {
@@ -425,7 +455,9 @@ impl Parser<'_> {
                 | SyntaxKind::Question
                 | SyntaxKind::LBracket
                 | SyntaxKind::RBracket
-                | SyntaxKind::IntNumber => {}
+                | SyntaxKind::IntNumber
+                | SyntaxKind::True
+                | SyntaxKind::False => {}
                 _ => return None,
             }
             position += 1;
