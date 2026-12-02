@@ -45,6 +45,7 @@ pub(crate) fn build_enum_table(
             backing,
             variants: decl.variants.clone(),
             span: decl.span,
+            origin_module: None,
         });
         ids.insert(decl.name, id);
     }
@@ -58,21 +59,58 @@ pub(crate) fn ty_from_summary_with(
     interner: &Interner,
     units: &BTreeMap<String, Ty>,
 ) -> Ty {
+    ty_from_summary_generics(
+        summary,
+        type_ids,
+        enum_ids,
+        interner,
+        units,
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) fn ty_from_summary_generics(
+    summary: Option<&TypeRefSummary>,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    interner: &Interner,
+    units: &BTreeMap<String, Ty>,
+    generics: &BTreeMap<SymId, Ty>,
+) -> Ty {
     let Some(summary) = summary else {
         return Ty::Error;
     };
-    if summary.array_len.is_none()
-        && summary.slice.is_none()
-        && !summary.pointer
-        && let Some(unit) = units.get(summary.name.trim())
-    {
-        let mut ty = unit.clone();
-        if summary.optional {
-            ty = Ty::Option(Box::new(ty));
+    if summary.array_len.is_none() && summary.slice.is_none() && !summary.pointer {
+        let symbol = interner.intern(summary.name.trim());
+        if let Some(param) = generics.get(&symbol) {
+            return param.clone();
         }
-        return ty;
+        if summary.type_args.is_empty()
+            && let Some(unit) = units.get(summary.name.trim())
+        {
+            let mut ty = unit.clone();
+            if summary.optional {
+                ty = Ty::Option(Box::new(ty));
+            }
+            return ty;
+        }
     }
     let base = ty_from_name(&summary.name, type_ids, enum_ids, interner);
+    if !summary.type_args.is_empty()
+        && let Ty::Aggregate(base_id) = base
+    {
+        let args = summary
+            .type_args
+            .iter()
+            .map(|arg| {
+                ty_from_summary_generics(Some(arg), type_ids, enum_ids, interner, units, generics)
+            })
+            .collect::<Vec<_>>();
+        return Ty::GenericApp {
+            base: base_id,
+            args,
+        };
+    }
     let mut ty = if let Some(len) = summary.array_len {
         Ty::Array {
             elem: Box::new(base),

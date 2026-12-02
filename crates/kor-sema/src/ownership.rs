@@ -205,6 +205,21 @@ impl Checker<'_> {
             _ => {}
         }
         let Ty::Aggregate(id) = ty else {
+            if let Ty::GenericApp { base, args } = ty {
+                if !visited.insert(*base) {
+                    return false;
+                }
+                let Some(info) = self.types.get(*base) else {
+                    return false;
+                };
+                if linear && info.kind == TypeDeclKind::LinearClass {
+                    return true;
+                }
+                let fields = crate::ty::substitute_fields(&info.fields, args);
+                return fields
+                    .iter()
+                    .any(|(_, field)| self.type_flag(field, linear, visited));
+            }
             return false;
         };
         if !visited.insert(*id) {

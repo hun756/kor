@@ -13,6 +13,7 @@ pub mod layout;
 
 mod call;
 mod expr;
+mod generics;
 mod imports;
 mod ownership;
 mod stmt;
@@ -29,18 +30,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use kor_base::{Arena, FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{
-    FuncSigItem, HirFuncId, HirModule, ItemTree, PROFILE_GPU, ParamMode, ProfileSet, ReceiverMode,
-    TypeRefSummary,
+    FuncSigItem, HirExprId, HirFuncId, HirModule, ItemTree, PROFILE_GPU, ParamMode, ProfileSet,
+    ReceiverMode, TypeRefSummary,
 };
 use layout::{TypeId, TypeInfo, build_type_table};
 use ownership::{LocalInfo, OwnershipState};
-use table::{build_enum_table, ty_from_summary_with};
+use table::{build_enum_table, ty_from_summary_generics, ty_from_summary_with};
 use ty::FunctionInfo;
 
 pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
 pub use ty::{
-    EnumId, EnumInfo, FunctionSignature, ImportedFunction, QualifiedSymbol, Ty, TypedFunction,
-    TypedModule,
+    EnumId, EnumInfo, FunctionSignature, ImportedFunction, InterfaceInfo, InterfaceKey,
+    InterfaceMethodInfo, QualifiedSymbol, Ty, TypedFunction, TypedModule,
 };
 
 pub fn check_module(
@@ -72,12 +73,17 @@ pub fn check_module_with_imports(
         enum_diagnostics.push(diagnostic.clone());
     }
     let units = units::build_unit_table(item_tree, &type_ids, &enum_ids, interner);
+    let interfaces = build_interface_table(hir, &type_ids, &enum_ids, interner, &units);
     let mut checker = Checker {
         hir,
         interner,
         functions: BTreeMap::new(),
         methods: BTreeMap::new(),
         units,
+        interfaces,
+        current_generics: BTreeMap::new(),
+        instantiated_calls: BTreeMap::new(),
+        instantiated_types: BTreeMap::new(),
         types,
         type_ids,
         enums,
@@ -111,6 +117,7 @@ pub fn check_module_with_imports(
     for function in &item_tree.functions {
         let info = function_info(
             function,
+            &[],
             &checker.type_ids,
             &checker.enum_ids,
             interner,
@@ -119,9 +126,15 @@ pub fn check_module_with_imports(
         checker.functions.insert(function.name, info);
     }
     for item in &item_tree.types {
+        let owner_generics = item
+            .generic_params
+            .iter()
+            .map(|param| (param.name, param.bounds.clone()))
+            .collect::<Vec<_>>();
         for method in &item.methods {
             let info = function_info(
                 method,
+                &owner_generics,
                 &checker.type_ids,
                 &checker.enum_ids,
                 interner,
@@ -130,6 +143,7 @@ pub fn check_module_with_imports(
             checker.methods.insert((item.name, method.name), info);
         }
     }
+    checker.check_conformances(item_tree);
     let function_snapshot = hir
         .functions
         .iter()
@@ -153,6 +167,9 @@ pub fn check_module_with_imports(
             imported_methods: checker.imported_methods,
             module_functions: checker.module_functions,
             module_aliases: checker.module_aliases,
+            interfaces: checker.interfaces,
+            instantiated_calls: checker.instantiated_calls,
+            instantiated_types: checker.instantiated_types,
         },
         checker.diagnostics,
     )
@@ -164,6 +181,10 @@ struct Checker<'a> {
     functions: BTreeMap<SymId, FunctionInfo>,
     methods: BTreeMap<(SymId, SymId), FunctionInfo>,
     units: BTreeMap<String, Ty>,
+    interfaces: BTreeMap<SymId, InterfaceInfo>,
+    current_generics: BTreeMap<SymId, Ty>,
+    instantiated_calls: BTreeMap<HirExprId, Vec<Ty>>,
+    instantiated_types: BTreeMap<HirExprId, Vec<Ty>>,
     types: Arena<TypeInfo>,
     type_ids: BTreeMap<SymId, TypeId>,
     enums: Arena<EnumInfo>,
@@ -210,6 +231,7 @@ impl Checker<'_> {
         self.forbidden = info.forbidden.clone();
         self.error_effects = info.error_effects.iter().copied().collect();
         self.profiles = info.profiles;
+        self.current_generics = info.generic_params.clone();
         self.return_ty = info.ret.clone();
         self.defer_depth = 0;
         self.try_depth = 0;
@@ -296,6 +318,7 @@ impl Checker<'_> {
             name: function.name,
             visibility: function.visibility,
             owner_type: function.owner_type,
+            generic_params: info.generic_params.keys().copied().collect(),
             receiver_mode: function.receiver_mode.clone(),
             signature: FunctionSignature {
                 params: info.params,
@@ -406,12 +429,13 @@ impl Checker<'_> {
     }
 
     pub(crate) fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
-        ty_from_summary_with(
+        ty_from_summary_generics(
             summary,
             &self.type_ids,
             &self.enum_ids,
             self.interner,
             &self.units,
+            &self.current_generics,
         )
     }
 
@@ -434,11 +458,35 @@ impl Checker<'_> {
 
 fn function_info(
     function: &FuncSigItem,
+    owner_generics: &[(SymId, Vec<SymId>)],
     type_ids: &BTreeMap<SymId, TypeId>,
     enum_ids: &BTreeMap<SymId, EnumId>,
     interner: &Interner,
     units: &BTreeMap<String, Ty>,
 ) -> FunctionInfo {
+    let mut generic_params = BTreeMap::new();
+    let all_generics = owner_generics
+        .iter()
+        .chain(
+            function
+                .generic_params
+                .iter()
+                .map(|param| (param.name, param.bounds.clone()))
+                .collect::<Vec<_>>()
+                .iter(),
+        )
+        .cloned()
+        .collect::<Vec<_>>();
+    for (index, (name, bounds)) in all_generics.iter().enumerate() {
+        generic_params.insert(
+            *name,
+            Ty::TypeParam {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                name: *name,
+                bounds: bounds.clone(),
+            },
+        );
+    }
     let error_symbols = function
         .effects
         .allowed
@@ -454,13 +502,31 @@ fn function_info(
         params: function
             .params
             .iter()
-            .map(|param| ty_from_summary_with(Some(&param.ty), type_ids, enum_ids, interner, units))
+            .map(|param| {
+                ty_from_summary_generics(
+                    Some(&param.ty),
+                    type_ids,
+                    enum_ids,
+                    interner,
+                    units,
+                    &generic_params,
+                )
+            })
             .collect(),
         param_modes: function.params.iter().map(|param| param.mode).collect(),
         ret: function
             .ret_ty
             .as_ref()
-            .map(|ty| ty_from_summary_with(Some(ty), type_ids, enum_ids, interner, units))
+            .map(|ty| {
+                ty_from_summary_generics(
+                    Some(ty),
+                    type_ids,
+                    enum_ids,
+                    interner,
+                    units,
+                    &generic_params,
+                )
+            })
             .unwrap_or(Ty::Void),
         allowed: function.effects.allowed.clone(),
         forbidden: function.effects.forbidden.clone(),
@@ -468,5 +534,61 @@ fn function_info(
         error_symbols,
         profiles: function.profiles,
         receiver_mode: function.receiver_mode.clone(),
+        generic_params,
     }
+}
+
+fn build_interface_table(
+    hir: &HirModule,
+    type_ids: &BTreeMap<SymId, TypeId>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    interner: &Interner,
+    units: &BTreeMap<String, Ty>,
+) -> BTreeMap<SymId, InterfaceInfo> {
+    let mut interfaces = BTreeMap::new();
+    for (_, decl) in hir.interfaces.iter() {
+        let methods = decl
+            .methods
+            .iter()
+            .map(|method| InterfaceMethodInfo {
+                name: method.name,
+                receiver_mode: method.receiver_mode.clone(),
+                signature: FunctionSignature {
+                    params: method
+                        .params
+                        .iter()
+                        .map(|param| {
+                            ty_from_summary_with(
+                                Some(&param.ty),
+                                type_ids,
+                                enum_ids,
+                                interner,
+                                units,
+                            )
+                        })
+                        .collect(),
+                    param_modes: method.params.iter().map(|param| param.mode).collect(),
+                    ret: method
+                        .ret_ty
+                        .as_ref()
+                        .map(|ty| {
+                            ty_from_summary_with(Some(ty), type_ids, enum_ids, interner, units)
+                        })
+                        .unwrap_or(Ty::Void),
+                    allowed_effects: method.effects.allowed.clone(),
+                    forbidden_effects: method.effects.forbidden.clone(),
+                    error_effects: Vec::new(),
+                },
+            })
+            .collect();
+        interfaces.insert(
+            decl.name,
+            InterfaceInfo {
+                name: decl.name,
+                visibility: decl.visibility,
+                methods,
+            },
+        );
+    }
+    interfaces
 }

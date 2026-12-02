@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{BinaryOp, HirExprId, HirExprKind, UnaryOp};
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, TypeRefSummary, UnaryOp};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState};
-use crate::ty::Ty;
+use crate::ty::{Ty, substitute_fields};
 
 impl Checker<'_> {
     pub(crate) fn check_expr(
@@ -92,12 +92,17 @@ impl Checker<'_> {
             HirExprKind::Binary { op, lhs, rhs } => {
                 self.check_binary(*op, *lhs, *rhs, expr.span, locals)
             }
-            HirExprKind::Call { callee, args } => self.check_call(*callee, args, expr.span, locals),
+            HirExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call(*callee, type_args, args, expr_id, expr.span, locals),
             HirExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
-            } => self.check_method_call(*receiver, *method, args, expr.span, locals),
+            } => self.check_method_call(*receiver, *method, type_args, args, expr.span, locals),
             HirExprKind::This => {
                 let this_symbol = self.interner.intern("this");
                 match locals.get(&this_symbol) {
@@ -176,9 +181,11 @@ impl Checker<'_> {
                 let fallback_ty = self.check_expr(*fallback, Some(ty.clone()), locals);
                 self.unify_branches(ty, fallback_ty, expr.span)
             }
-            HirExprKind::StructLit { type_name, fields } => {
-                self.check_struct_lit(*type_name, fields, expr.span, locals)
-            }
+            HirExprKind::StructLit {
+                type_name,
+                type_args,
+                fields,
+            } => self.check_struct_lit(*type_name, type_args, fields, expr_id, expr.span, locals),
             HirExprKind::FieldAccess { base, field } => {
                 self.check_field_access(*base, *field, expr.span, locals)
             }
@@ -345,6 +352,7 @@ impl Checker<'_> {
                 }
             }
             HirExprKind::Block(block) => self.check_block(block, expected, locals),
+            HirExprKind::TypeInst { base, type_args: _ } => self.check_expr(*base, None, locals),
             HirExprKind::Missing => Ty::Error,
         };
         let ty = if matches!(ty, Ty::Error | Ty::Never) {
@@ -367,7 +375,9 @@ impl Checker<'_> {
     fn check_struct_lit(
         &mut self,
         type_name: SymId,
+        type_args: &[TypeRefSummary],
         fields: &[(SymId, HirExprId)],
+        expr_id: HirExprId,
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
@@ -382,6 +392,46 @@ impl Checker<'_> {
         let Some(info) = self.types.get(type_id).cloned() else {
             return Ty::Error;
         };
+        let concrete = if info.generic_params.is_empty() {
+            if !type_args.is_empty() {
+                self.error(
+                    DiagCode::GenericArityMismatch,
+                    span,
+                    format!(
+                        "type `{}` does not take generic arguments",
+                        self.resolve(type_name)
+                    ),
+                );
+            }
+            None
+        } else {
+            if type_args.len() != info.generic_params.len() {
+                self.error(
+                    DiagCode::GenericArityMismatch,
+                    span,
+                    format!(
+                        "type `{}` expects {} generic argument(s), found {}",
+                        self.resolve(type_name),
+                        info.generic_params.len(),
+                        type_args.len()
+                    ),
+                );
+                return Ty::Error;
+            }
+            let args = type_args
+                .iter()
+                .map(|summary| self.ty_from_summary(Some(summary)))
+                .collect::<Vec<_>>();
+            for ((_, bounds), ty) in info.generic_params.iter().zip(&args) {
+                self.check_bounds(ty, bounds, span);
+            }
+            self.instantiated_types.insert(expr_id, args.clone());
+            Some(args)
+        };
+        let expected_fields = match &concrete {
+            Some(args) => substitute_fields(&info.fields, args),
+            None => info.fields.clone(),
+        };
         let mut seen = BTreeSet::new();
         for (name, value) in fields {
             if !seen.insert(*name) {
@@ -392,8 +442,7 @@ impl Checker<'_> {
                 );
                 continue;
             }
-            let Some((_, field_ty)) = info
-                .fields
+            let Some((_, field_ty)) = expected_fields
                 .iter()
                 .find(|(field_name, _)| field_name == name)
             else {
@@ -407,7 +456,7 @@ impl Checker<'_> {
             let actual = self.check_expr(*value, Some(field_ty.clone()), locals);
             self.require_type(actual, field_ty.clone(), *value);
         }
-        for (field_name, _) in &info.fields {
+        for (field_name, _) in &expected_fields {
             if !seen.contains(field_name) {
                 self.error(
                     DiagCode::TypeMismatch,
@@ -416,7 +465,13 @@ impl Checker<'_> {
                 );
             }
         }
-        Ty::Aggregate(type_id)
+        match concrete {
+            Some(args) => Ty::GenericApp {
+                base: type_id,
+                args,
+            },
+            None => Ty::Aggregate(type_id),
+        }
     }
 
     fn check_field_access(
@@ -447,6 +502,31 @@ impl Checker<'_> {
         let base_ty = self.check_expr(base, None, locals);
         if base_ty == Ty::Error {
             return Ty::Error;
+        }
+        if let Ty::TypeParam { .. } = &base_ty {
+            self.error(
+                DiagCode::UnsatisfiedGenericBound,
+                span,
+                "field access requires a concrete type or an interface bound",
+            );
+            return Ty::Error;
+        }
+        if let Ty::GenericApp { base, args } = &base_ty {
+            let Some(info) = self.types.get(*base).cloned() else {
+                return Ty::Error;
+            };
+            let fields = substitute_fields(&info.fields, args);
+            match fields.iter().find(|(field_name, _)| field_name == &field) {
+                Some((_, ty)) => return ty.clone(),
+                None => {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        span,
+                        format!("unknown field `{}`", self.resolve(field)),
+                    );
+                    return Ty::Error;
+                }
+            }
         }
         if matches!(base_ty, Ty::Array { .. } | Ty::Slice { .. }) && self.resolve(field) == "len" {
             return Ty::Usize;
