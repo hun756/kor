@@ -730,6 +730,9 @@ fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
     {
         return Some(ImportedKind::Function);
     }
+    if item.interfaces.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::Interface);
+    }
     if item.types.iter().any(|ty| ty.name == name) {
         return Some(ImportedKind::Type);
     }
@@ -752,6 +755,10 @@ fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -
         }),
         ImportedKind::Type => item
             .types
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::Interface => item
+            .interfaces
             .iter()
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Enum => item

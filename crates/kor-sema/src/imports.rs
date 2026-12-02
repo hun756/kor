@@ -23,6 +23,7 @@ pub enum ImportedKind {
     Type,
     Enum,
     Unit,
+    Interface,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,7 @@ impl Checker<'_> {
                     ImportedKind::Unit => self.merge_unit(module, selector),
                     ImportedKind::Enum => self.merge_enum(module, selector, &mut remap),
                     ImportedKind::Type => self.merge_type(module, selector, &mut remap),
+                    ImportedKind::Interface => self.merge_interface(module, selector),
                     ImportedKind::Function => self.merge_function(module, selector, &mut remap),
                 }
             }
@@ -163,6 +165,12 @@ impl Checker<'_> {
                     receiver_mode: function.receiver_mode.clone(),
                 },
             );
+        }
+    }
+
+    fn merge_interface(&mut self, module: &ImportedModule, selector: &ImportedSelector) {
+        if let Some(info) = module.typed.interfaces.get(&selector.name).cloned() {
+            self.interfaces.insert(selector.alias, info);
         }
     }
 
@@ -440,7 +448,8 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::Unit => 0,
         ImportedKind::Enum => 1,
         ImportedKind::Type => 2,
-        ImportedKind::Function => 3,
+        ImportedKind::Interface => 3,
+        ImportedKind::Function => 4,
     }
 }
 
