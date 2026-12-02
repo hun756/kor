@@ -8,7 +8,7 @@ use kor_kir::{CallingConv, KirBuilder, KirLambdaId, KirType, KirTypeId};
 use kor_sema::{FunctionSignature, TypedModule};
 
 use super::mono::{
-    GlobalTypeArena, MonoCallKey, MonoLambdaPlan, MonoRuntime, MonoTy, mangle_mono_ty,
+    GlobalTypeArena, MonoArg, MonoCallKey, MonoLambdaPlan, MonoRuntime, MonoTy, mangle_mono_arg,
     module_path_text,
 };
 use super::types::{
@@ -133,7 +133,7 @@ pub(super) fn ensure_mono_lambda(
     let args = key
         .subst
         .iter()
-        .map(|ty| mangle_mono_ty(ty, arena))
+        .map(|arg| mangle_mono_arg(arg, arena))
         .collect::<Vec<_>>()
         .join("_");
     let name = match function.owner_type {
@@ -214,7 +214,7 @@ fn plan_shape(
     signature: &FunctionSignature,
     owner: Option<SymId>,
     receiver_mode: Option<ReceiverMode>,
-    subst: &[MonoTy],
+    subst: &[MonoArg],
 ) -> Result<PlanShape, LowerError> {
     let mut params = Vec::with_capacity(signature.params.len());
     let mut param_types = Vec::with_capacity(signature.params.len());
@@ -225,8 +225,8 @@ fn plan_shape(
     }
     let ret = mono_substituted(arena, module_idx, subst, &signature.ret);
     let value_ret = kir_type_from_mono(builder, arena, mono, &ret)?;
-    let sret = if super::types::monoty_is_aggregate(&ret) {
-        let struct_ty = kir_struct_from_mono(builder, arena, mono, &ret)?;
+    let sret = if super::types::monoty_is_aggregate_like(arena, &ret) {
+        let struct_ty = super::types::kir_inline_aggregate_from_mono(builder, arena, mono, &ret)?;
         let ptr_ty = builder.ty(KirType::Ptr {
             pointee: struct_ty,
             mutable: true,
