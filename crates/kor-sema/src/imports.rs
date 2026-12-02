@@ -331,6 +331,13 @@ impl Checker<'_> {
                 backing: Box::new(self.import_ty(remap, module, backing)),
             },
             Ty::Aggregate(id) => Ty::Aggregate(self.import_type(remap, module, *id, None)),
+            Ty::GenericApp { base, args } => Ty::GenericApp {
+                base: self.import_type(remap, module, *base, None),
+                args: args
+                    .iter()
+                    .map(|arg| self.import_ty(remap, module, arg))
+                    .collect(),
+            },
             Ty::Enum(id) => Ty::Enum(self.import_enum(remap, module, *id, None)),
             _ => ty.clone(),
         }
