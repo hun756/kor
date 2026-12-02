@@ -8,14 +8,15 @@ use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 use crate::hash::{interface_hash, item_tree_hash};
 use crate::hir::{
     BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirExpr, HirExprId, HirExprKind,
-    HirFieldDecl, HirFunc, HirFuncId, HirModule, HirStmt, HirStmtId, HirStmtKind, HirSwitchArm,
-    HirSwitchPattern, HirTypeDecl, UnaryOp,
+    HirFieldDecl, HirFunc, HirFuncId, HirGenericParam, HirInterfaceDecl, HirInterfaceMethod,
+    HirModule, HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl,
+    UnaryOp,
 };
 use crate::item::{
-    EnumDeclSummary, ExportFuncSummary, FieldDeclSummary, FuncSigItem, ImportItemSummary, ItemTree,
-    KriInterface, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode,
-    ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary, TypeRefSummary,
-    UnitDeclSummary, UnitExprSummary, Visibility,
+    EnumDeclSummary, ExportFuncSummary, FieldDeclSummary, FuncSigItem, GenericParamSummary,
+    ImportItemSummary, InterfaceDeclSummary, ItemTree, KriInterface, PROFILE_FREESTANDING,
+    PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode,
+    TypeDeclKind, TypeDeclSummary, TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -58,6 +59,7 @@ pub fn lower_cst_to_hir(
         .collect::<Vec<_>>();
 
     let mut types = Vec::new();
+    let mut interfaces = Vec::new();
     let mut enums = Vec::new();
     let mut units = Vec::new();
     let mut functions = Vec::new();
@@ -65,6 +67,8 @@ pub fn lower_cst_to_hir(
         if let Some(struct_decl) = item.struct_decl() {
             let summary = lowerer.lower_struct_decl(&struct_decl, module_profiles);
             types.push(summary);
+        } else if let Some(interface_decl) = item.interface_decl() {
+            interfaces.push(lowerer.lower_interface_decl(&interface_decl));
         } else if let Some(class_decl) = item.class_decl() {
             let kind = if class_decl.linears().next().is_some() {
                 TypeDeclKind::LinearClass
@@ -93,6 +97,7 @@ pub fn lower_cst_to_hir(
         module_profiles,
         &imports,
         &types,
+        &interfaces,
         &enums,
         &units,
         &functions,
@@ -102,6 +107,7 @@ pub fn lower_cst_to_hir(
         profiles: module_profiles,
         imports,
         types,
+        interfaces,
         enums,
         units,
         functions,
@@ -142,6 +148,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         })
         .collect::<Vec<_>>();
     exported_types.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_interfaces = item_tree
+        .interfaces
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_interfaces.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let mut exported_enums = item_tree
         .enums
         .iter()
@@ -162,6 +175,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         item_tree.profiles,
         &exported,
         &exported_types,
+        &exported_interfaces,
         &exported_enums,
         &exported_units,
     );
@@ -174,6 +188,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         profiles: item_tree.profiles,
         exported_functions: exported,
         exported_types,
+        exported_interfaces,
         exported_enums,
         exported_units,
         transitive_effects,
@@ -270,6 +285,9 @@ impl HirLowerer<'_> {
             .map(|token| self.interner.intern(token.text()))
             .unwrap_or_else(|| self.interner.intern("<missing>"));
         let visibility = visibility_of(decl.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(decl.generic_param_list());
+        let conforms_to = self.conformance(decl.conformance_list());
+        let conform_flat = conforms_to.iter().flatten().copied().collect::<Vec<_>>();
         let fields = decl
             .field_decls()
             .map(|field| self.lower_field_decl(&field))
@@ -279,6 +297,8 @@ impl HirLowerer<'_> {
             name,
             kind: TypeDeclKind::Struct,
             visibility,
+            generic_params,
+            conforms_to: conform_flat,
             fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
             methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
             span,
@@ -287,6 +307,8 @@ impl HirLowerer<'_> {
             name,
             kind: TypeDeclKind::Struct,
             visibility,
+            generic_params: hir_generic_params,
+            conforms_to,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
             methods: methods.into_iter().map(|(_, id)| id).collect(),
             span,
@@ -306,6 +328,9 @@ impl HirLowerer<'_> {
             .map(|token| self.interner.intern(token.text()))
             .unwrap_or_else(|| self.interner.intern("<missing>"));
         let visibility = visibility_of(decl.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(decl.generic_param_list());
+        let conforms_to = self.conformance(decl.conformance_list());
+        let conform_flat = conforms_to.iter().flatten().copied().collect::<Vec<_>>();
         let fields = decl
             .field_decls()
             .map(|field| self.lower_field_decl(&field))
@@ -315,6 +340,8 @@ impl HirLowerer<'_> {
             name,
             kind,
             visibility,
+            generic_params,
+            conforms_to: conform_flat,
             fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
             methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
             span,
@@ -323,6 +350,8 @@ impl HirLowerer<'_> {
             name,
             kind,
             visibility,
+            generic_params: hir_generic_params,
+            conforms_to,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
             methods: methods.into_iter().map(|(_, id)| id).collect(),
             span,
@@ -362,6 +391,158 @@ impl HirLowerer<'_> {
             return ReceiverMode::Static;
         }
         if func.inouts().next().is_some() {
+            return ReceiverMode::Inout;
+        }
+        ReceiverMode::In
+    }
+
+    fn generic_params(
+        &self,
+        list: Option<ast::GenericParamList>,
+    ) -> (Vec<GenericParamSummary>, Vec<HirGenericParam>) {
+        let Some(list) = list else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut summaries = Vec::new();
+        let mut hirs = Vec::new();
+        for param in list.generic_params() {
+            let Some(token) = param.name() else {
+                continue;
+            };
+            let name = self.interner.intern(token.text());
+            let bounds = param
+                .type_bound_list()
+                .map(|list| self.bound_list(&list))
+                .unwrap_or_default();
+            summaries.push(GenericParamSummary {
+                name,
+                bounds: bounds.clone(),
+            });
+            hirs.push(HirGenericParam {
+                name,
+                bounds: vec![bounds],
+                span: span_of(param.syntax()),
+            });
+        }
+        (summaries, hirs)
+    }
+
+    fn bound_list(&self, list: &ast::TypeBoundList) -> Vec<SymId> {
+        list.qual_idents()
+            .map(|path| {
+                self.interner
+                    .intern(path.syntax().text().to_string().trim())
+            })
+            .collect()
+    }
+
+    fn conformance(&self, list: Option<ast::ConformanceList>) -> Vec<Vec<SymId>> {
+        list.and_then(|list| list.type_bound_list())
+            .map(|list| vec![self.bound_list(&list)])
+            .unwrap_or_default()
+    }
+
+    fn lower_interface_decl(&mut self, decl: &ast::InterfaceDecl) -> InterfaceDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let methods = decl
+            .interface_methods()
+            .map(|method| self.lower_interface_method(&method))
+            .collect::<Vec<_>>();
+        self.module.interfaces.alloc(HirInterfaceDecl {
+            name,
+            visibility,
+            methods: methods.iter().map(|(_, hir)| hir.clone()).collect(),
+            span,
+        });
+        InterfaceDeclSummary {
+            name,
+            visibility,
+            methods: methods.into_iter().map(|(summary, _)| summary).collect(),
+            span,
+        }
+    }
+
+    fn lower_interface_method(
+        &mut self,
+        method: &ast::InterfaceMethod,
+    ) -> (FuncSigItem, HirInterfaceMethod) {
+        let span = span_of(method.syntax());
+        let name = method
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let params = method
+            .param_list()
+            .map(|list| self.params_of(list))
+            .unwrap_or_default();
+        let ret_ty = method
+            .return_type()
+            .and_then(|return_type| return_type.ty())
+            .map(|ty| type_ref_summary(Some(&ty)));
+        let effects = method
+            .effect_clause()
+            .map(|clause| effect_row(&clause, self.interner))
+            .unwrap_or_default();
+        let receiver_mode = self.interface_receiver_mode(method);
+        let summary = FuncSigItem {
+            name,
+            visibility: Visibility::Internal,
+            generic_params: Vec::new(),
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effects.clone(),
+            is_raw: method.raws().next().is_some(),
+            profiles: ProfileSet::default(),
+            owner_type: None,
+            receiver_mode: Some(receiver_mode.clone()),
+            span,
+        };
+        (
+            summary,
+            HirInterfaceMethod {
+                name,
+                receiver_mode: Some(receiver_mode),
+                params,
+                ret_ty,
+                effects,
+                span,
+            },
+        )
+    }
+
+    fn params_of(&self, list: ast::ParamList) -> Vec<ParamSig> {
+        list.params()
+            .map(|param| ParamSig {
+                name: param
+                    .name()
+                    .map(|token| self.interner.intern(token.text()))
+                    .unwrap_or_else(|| self.interner.intern("<missing>")),
+                mode: param_mode(&param),
+                ty: type_ref_summary(param.ty().as_ref()),
+            })
+            .collect()
+    }
+
+    fn interface_receiver_mode(&self, method: &ast::InterfaceMethod) -> ReceiverMode {
+        if let Some(projection) = method.field_projs().next() {
+            let fields = projection
+                .idents()
+                .map(|token| self.interner.intern(token.text()))
+                .collect();
+            return ReceiverMode::InoutFields(fields);
+        }
+        if method.move_s().next().is_some() {
+            return ReceiverMode::Move;
+        }
+        if method.static_s().next().is_some() {
+            return ReceiverMode::Static;
+        }
+        if method.inouts().next().is_some() {
             return ReceiverMode::Inout;
         }
         ReceiverMode::In
@@ -430,6 +611,7 @@ impl HirLowerer<'_> {
             .map(|token| self.interner.intern(token.text()))
             .unwrap_or_else(|| self.interner.intern("<missing>"));
         let visibility = visibility_of(func.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(func.generic_param_list());
         let is_raw = func.raws().next().is_some();
         let profiles = profile_of(func.attrs(), module_profiles);
         let params = func
@@ -480,6 +662,7 @@ impl HirLowerer<'_> {
         let summary = FuncSigItem {
             name,
             visibility,
+            generic_params,
             params: params.clone(),
             ret_ty: ret_ty.clone(),
             effects: effects.clone(),
@@ -491,6 +674,7 @@ impl HirLowerer<'_> {
         };
         let hir = HirFunc {
             name,
+            generic_params: hir_generic_params,
             params,
             ret_ty,
             effects,
@@ -614,6 +798,28 @@ impl HirLowerer<'_> {
         Some(self.module.stmts.alloc(HirStmt { span, kind }))
     }
 
+    fn split_type_inst(
+        &self,
+        expression: Option<ast::Expr>,
+    ) -> (Option<ast::Expr>, Vec<TypeRefSummary>) {
+        if let Some(expression) = &expression
+            && let Some(inst) = expression.type_inst_expr()
+        {
+            let type_args = inst
+                .type_arg_list()
+                .map(|list| self.type_args(&list))
+                .unwrap_or_default();
+            return (inst.base(), type_args);
+        }
+        (expression, Vec::new())
+    }
+
+    fn type_args(&self, list: &ast::TypeArgList) -> Vec<TypeRefSummary> {
+        list.type_refs()
+            .map(|ty| type_ref_summary(Some(&ty)))
+            .collect()
+    }
+
     fn lower_expr(&mut self, expression: &ast::Expr) -> HirExprId {
         let span = span_of(expression.syntax());
         let kind = if let Some(literal) = expression.literal() {
@@ -668,13 +874,18 @@ impl HirLowerer<'_> {
                 })
                 .unwrap_or_default();
             let callee = call.callee();
+            let (callee, type_args) = self.split_type_inst(callee);
             let simple = callee
                 .as_ref()
                 .and_then(|callee| callee.ident_ref())
                 .and_then(|identifier| identifier.ident())
                 .map(|token| self.interner.intern(token.text()));
             if let Some(callee) = simple {
-                HirExprKind::Call { callee, args }
+                HirExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                }
             } else if let Some(field) = callee.as_ref().and_then(|callee| callee.field_expr()) {
                 let receiver = field
                     .base()
@@ -687,6 +898,7 @@ impl HirLowerer<'_> {
                 HirExprKind::MethodCall {
                     receiver,
                     method,
+                    type_args,
                     args,
                 }
             } else {
@@ -711,7 +923,15 @@ impl HirLowerer<'_> {
                     Some((name, value))
                 })
                 .collect();
-            HirExprKind::StructLit { type_name, fields }
+            let type_args = struct_lit
+                .type_arg_list()
+                .map(|list| self.type_args(&list))
+                .unwrap_or_default();
+            HirExprKind::StructLit {
+                type_name,
+                type_args,
+                fields,
+            }
         } else if let Some(paren) = expression.paren_expr() {
             return paren
                 .expr()
@@ -754,6 +974,16 @@ impl HirLowerer<'_> {
                 .map(|expression| self.lower_expr(&expression))
                 .unwrap_or_else(|| self.lower_missing(span));
             HirExprKind::Catch { expr, fallback }
+        } else if let Some(inst) = expression.type_inst_expr() {
+            let base = inst
+                .base()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            let type_args = inst
+                .type_arg_list()
+                .map(|list| self.type_args(&list))
+                .unwrap_or_default();
+            HirExprKind::TypeInst { base, type_args }
         } else if let Some(field) = expression.field_expr() {
             let base = field
                 .base()
@@ -1057,6 +1287,7 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
     let Some(ty) = ty else {
         return TypeRefSummary {
             name: "i32".into(),
+            type_args: Vec::new(),
             pointer: false,
             optional: false,
             slice: None,
@@ -1068,6 +1299,14 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .qual_ident()
             .map(|path| path.syntax().text().to_string())
             .unwrap_or_else(|| "i32".into()),
+        type_args: ty
+            .type_arg_list()
+            .map(|list| {
+                list.type_refs()
+                    .map(|arg| type_ref_summary(Some(&arg)))
+                    .collect()
+            })
+            .unwrap_or_default(),
         pointer: ty
             .type_suffixs()
             .any(|suffix| suffix.ptr_suffix().is_some()),

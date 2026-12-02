@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use kor_base::{ContentHash, Interner, SymId};
 
 use crate::item::{
-    EnumDeclSummary, ExportFuncSummary, FuncSigItem, ImportItemSummary, ProfileSet, ReceiverMode,
-    TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
+    EnumDeclSummary, ExportFuncSummary, FuncSigItem, GenericParamSummary, ImportItemSummary,
+    InterfaceDeclSummary, ProfileSet, ReceiverMode, TypeDeclSummary, TypeRefSummary,
+    UnitDeclSummary,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -17,6 +18,7 @@ pub(crate) fn item_tree_hash(
     profiles: ProfileSet,
     imports: &[ImportItemSummary],
     types: &[TypeDeclSummary],
+    interfaces: &[InterfaceDeclSummary],
     enums: &[EnumDeclSummary],
     units: &[UnitDeclSummary],
     functions: &[FuncSigItem],
@@ -29,6 +31,9 @@ pub(crate) fn item_tree_hash(
     }
     for item in types {
         write_type_sig(&mut canonical, item, interner);
+    }
+    for item in interfaces {
+        write_interface_sig(&mut canonical, item, interner);
     }
     for item in enums {
         write_enum_sig(&mut canonical, item, interner);
@@ -48,6 +53,7 @@ pub(crate) fn interface_hash(
     profiles: ProfileSet,
     functions: &[ExportFuncSummary],
     types: &[TypeDeclSummary],
+    interfaces: &[InterfaceDeclSummary],
     enums: &[EnumDeclSummary],
     units: &[UnitDeclSummary],
 ) -> ContentHash {
@@ -82,6 +88,14 @@ pub(crate) fn interface_hash(
     for (name, item) in sorted_types {
         write_type_sig(&mut canonical, item, interner);
         let _ = writeln!(canonical, "export-type {name}");
+    }
+    let mut sorted_interfaces = BTreeMap::new();
+    for item in interfaces {
+        sorted_interfaces.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_interfaces {
+        write_interface_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-interface {name}");
     }
     let mut sorted_enums = BTreeMap::new();
     for item in enums {
@@ -138,11 +152,24 @@ fn write_path(output: &mut String, path: Option<&[SymId]>, interner: &Interner) 
 fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Interner) {
     let _ = write!(
         output,
-        "type {:?} {:?} {} {{",
+        "type {:?} {:?} {}",
         item.kind,
         item.visibility,
         interner.resolve(item.name, str::to_string)
     );
+    write_generic_params(output, &item.generic_params, interner);
+    if !item.conforms_to.is_empty() {
+        let _ = write!(
+            output,
+            " : {}",
+            item.conforms_to
+                .iter()
+                .map(|bound| interner.resolve(*bound, str::to_string))
+                .collect::<Vec<_>>()
+                .join("+")
+        );
+    }
+    let _ = write!(output, " {{");
     for field in &item.fields {
         let _ = write!(
             output,
@@ -156,6 +183,45 @@ fn write_type_sig(output: &mut String, item: &TypeDeclSummary, interner: &Intern
         write_func_sig(output, method, interner);
     }
     let _ = writeln!(output, " }}");
+}
+
+fn write_interface_sig(output: &mut String, item: &InterfaceDeclSummary, interner: &Interner) {
+    let _ = writeln!(
+        output,
+        "interface {:?} {} {{",
+        item.visibility,
+        interner.resolve(item.name, str::to_string)
+    );
+    for method in &item.methods {
+        write_func_sig(output, method, interner);
+    }
+    let _ = writeln!(output, "}}");
+}
+
+fn write_generic_params(output: &mut String, params: &[GenericParamSummary], interner: &Interner) {
+    if params.is_empty() {
+        return;
+    }
+    let _ = write!(output, "<");
+    for (index, param) in params.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        output.push_str(&interner.resolve(param.name, str::to_string));
+        if !param.bounds.is_empty() {
+            let _ = write!(
+                output,
+                ":{}",
+                param
+                    .bounds
+                    .iter()
+                    .map(|bound| interner.resolve(*bound, str::to_string))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+        }
+    }
+    let _ = write!(output, ">");
 }
 
 fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Interner) {
@@ -178,10 +244,12 @@ fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Intern
 fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Interner) {
     let _ = write!(
         output,
-        "{:?} {}(",
+        "{:?} {}",
         function.visibility,
         interner.resolve(function.name, str::to_string)
     );
+    write_generic_params(output, &function.generic_params, interner);
+    let _ = write!(output, "(");
     for param in &function.params {
         let _ = write!(
             output,
@@ -227,6 +295,17 @@ fn receiver_text(mode: &Option<ReceiverMode>, interner: &Interner) -> String {
 
 fn type_summary_text(ty: &TypeRefSummary) -> String {
     let mut text = ty.name.clone();
+    if !ty.type_args.is_empty() {
+        text.push('<');
+        text.push_str(
+            &ty.type_args
+                .iter()
+                .map(type_summary_text)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        text.push('>');
+    }
     if let Some(len) = ty.array_len {
         text.push_str(&format!("[{len}]"));
     }
