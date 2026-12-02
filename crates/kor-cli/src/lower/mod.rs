@@ -594,7 +594,12 @@ impl Lowerer<'_> {
                     let binding_ty = ty
                         .as_ref()
                         .map(|summary| {
-                            let local = types::binding_ty_from_summary(summary, &self.typed.units);
+                            let local = types::binding_ty_from_summary(
+                                summary,
+                                &self.typed.units,
+                                self.typed,
+                                self.interner,
+                            );
                             self.mono_ty_of(&local)
                         })
                         .unwrap_or(init_ty);
