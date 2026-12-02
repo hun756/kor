@@ -7,24 +7,23 @@
 //! `kor_sema::Ty` but only carries global ids, which keeps substituted generic
 //! bodies valid no matter which module is being lowered.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use kor_base::{Interner, SymId};
-use kor_hir::{HirFuncId, ParamMode, ReceiverMode};
-use kor_sema::{Ty, TypedModule};
+use kor_hir::HirFuncId;
+use kor_kir::KirTypeId;
+use kor_sema::Ty;
 
-use super::{LowerError, WorkspaceModule};
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GlobalTypeId(pub usize);
+use super::{FuncPlan, LowerError, WorkspaceModule};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GlobalEnumId(pub usize);
+pub(super) struct GlobalTypeId(pub usize);
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct GlobalEnumId(pub usize);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MonoTy {
+pub(super) enum MonoTy {
     Void,
     Bool,
     I8,
@@ -63,21 +62,14 @@ pub enum MonoTy {
 }
 
 #[derive(Debug, Clone)]
-pub struct GlobalMethodInfo {
+pub(super) struct GlobalMethodInfo {
     pub func_id: HirFuncId,
-    pub receiver_mode: Option<ReceiverMode>,
     pub owner_module_idx: usize,
-    pub generic_params: usize,
-    pub param_tys: Vec<MonoTy>,
-    pub param_modes: Vec<ParamMode>,
-    pub ret_ty: MonoTy,
-    pub error_ty: Option<MonoTy>,
 }
 
 #[derive(Debug, Clone)]
-pub struct GlobalTypeInfo {
+pub(super) struct GlobalTypeInfo {
     pub owner_module_idx: usize,
-    pub owner_module_text: String,
     pub name: SymId,
     pub name_text: String,
     pub generic_param_count: usize,
@@ -86,47 +78,47 @@ pub struct GlobalTypeInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct GlobalEnumInfo {
-    pub owner_module_idx: usize,
-    pub owner_module_text: String,
-    pub name: SymId,
+pub(super) struct GlobalEnumInfo {
     pub name_text: String,
     pub backing_ty: MonoTy,
     pub variants: Vec<SymId>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct GlobalLayout {
+pub(super) struct GlobalLayout {
     pub size: u32,
     pub align: u32,
     pub field_offsets: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
-pub struct GlobalTypeArena {
+pub(super) struct GlobalTypeArena {
     pub types: Vec<GlobalTypeInfo>,
     pub enums: Vec<GlobalEnumInfo>,
     keys: BTreeMap<(String, SymId), GlobalTypeId>,
     enum_keys: BTreeMap<(String, SymId), GlobalEnumId>,
-    local_types: Vec<Vec<GlobalTypeId>>,
-    local_enums: Vec<Vec<GlobalEnumId>>,
-    interner_text: BTreeMap<SymId, String>,
+    local_types: Vec<Vec<Option<GlobalTypeId>>>,
+    local_enums: Vec<Vec<Option<GlobalEnumId>>>,
+    module_index: BTreeMap<String, usize>,
 }
 
 impl GlobalTypeArena {
-    pub fn build(modules: &[WorkspaceModule<'_>], interner: &Interner) -> GlobalTypeArena {
+    pub(super) fn build(modules: &[WorkspaceModule<'_>], interner: &Interner) -> GlobalTypeArena {
         let mut arena = GlobalTypeArena::default();
         let module_texts = modules
             .iter()
             .map(|module| module_path_text(module.typed.module_path.as_deref(), interner))
             .collect::<Vec<_>>();
+        for (module_idx, text) in module_texts.iter().enumerate() {
+            arena.module_index.insert(text.clone(), module_idx);
+        }
 
         // Pass 1: index locally declared types/enums.
         for (module_idx, module) in modules.iter().enumerate() {
             let mut locals = Vec::new();
             for (id, info) in module.typed.types.iter() {
                 if info.origin_module.is_some() {
-                    locals.push(GlobalTypeId(usize::MAX));
+                    locals.push(None);
                     continue;
                 }
                 let name_text = resolve(interner, info.name);
@@ -136,7 +128,6 @@ impl GlobalTypeArena {
                     .insert((module_texts[module_idx].clone(), info.name), global);
                 arena.types.push(GlobalTypeInfo {
                     owner_module_idx: module_idx,
-                    owner_module_text: module_texts[module_idx].clone(),
                     name: info.name,
                     name_text,
                     generic_param_count: info.generic_params.len(),
@@ -144,14 +135,14 @@ impl GlobalTypeArena {
                     methods: BTreeMap::new(),
                 });
                 debug_assert_eq!(id.into_usize(), locals.len());
-                locals.push(global);
+                locals.push(Some(global));
             }
             arena.local_types.push(locals);
 
             let mut locals = Vec::new();
             for (id, info) in module.typed.enums.iter() {
                 if info.origin_module.is_some() {
-                    locals.push(GlobalEnumId(usize::MAX));
+                    locals.push(None);
                     continue;
                 }
                 let name_text = resolve(interner, info.name);
@@ -160,15 +151,12 @@ impl GlobalTypeArena {
                     .enum_keys
                     .insert((module_texts[module_idx].clone(), info.name), global);
                 arena.enums.push(GlobalEnumInfo {
-                    owner_module_idx: module_idx,
-                    owner_module_text: module_texts[module_idx].clone(),
-                    name: info.name,
                     name_text,
                     backing_ty: MonoTy::U8,
                     variants: info.variants.clone(),
                 });
                 debug_assert_eq!(id.into_usize(), locals.len());
-                locals.push(global);
+                locals.push(Some(global));
             }
             arena.local_enums.push(locals);
         }
@@ -180,7 +168,7 @@ impl GlobalTypeArena {
                 if info.origin_module.is_some() {
                     let origin = module_path_text(info.origin_module.as_deref(), interner);
                     if let Some(global) = arena.keys.get(&(origin, info.name)).copied() {
-                        arena.local_types[module_idx][slot] = global;
+                        arena.local_types[module_idx][slot] = Some(global);
                     }
                 }
             }
@@ -189,15 +177,15 @@ impl GlobalTypeArena {
                 if info.origin_module.is_some() {
                     let origin = module_path_text(info.origin_module.as_deref(), interner);
                     if let Some(global) = arena.enum_keys.get(&(origin, info.name)).copied() {
-                        arena.local_enums[module_idx][slot] = global;
+                        arena.local_enums[module_idx][slot] = Some(global);
                     }
                 }
             }
         }
 
         // Pass 3: fill fields, backings and methods in global terms.
-        for module_idx in 0..modules.len() {
-            arena.fill_module(module_idx, &modules[module_idx]);
+        for (module_idx, module) in modules.iter().enumerate() {
+            arena.fill_module(module_idx, module);
         }
         arena
     }
@@ -207,10 +195,15 @@ impl GlobalTypeArena {
             if info.origin_module.is_some() {
                 continue;
             }
-            let global = self.local_types[module_idx][id.into_usize()];
-            if global.0 == usize::MAX || global.0 >= self.types.len() {
+            let Some(global) = self
+                .local_types
+                .get(module_idx)
+                .and_then(|locals| locals.get(id.into_usize()))
+                .copied()
+                .flatten()
+            else {
                 continue;
-            }
+            };
             let fields = info
                 .fields
                 .iter()
@@ -222,28 +215,11 @@ impl GlobalTypeArena {
                 if function.owner_type != Some(info.name) {
                     continue;
                 }
-                let error_ty = function
-                    .signature
-                    .error_effects
-                    .first()
-                    .and_then(|enum_id| module.typed.enums.get(*enum_id))
-                    .map(|info| self.mono_of(module_idx, &info.backing));
                 methods.insert(
                     function.name,
                     GlobalMethodInfo {
                         func_id: function.func,
-                        receiver_mode: function.receiver_mode.clone(),
                         owner_module_idx: module_idx,
-                        generic_params: function.generic_params.len(),
-                        param_tys: function
-                            .signature
-                            .params
-                            .iter()
-                            .map(|ty| self.mono_of(module_idx, ty))
-                            .collect(),
-                        param_modes: function.signature.param_modes.clone(),
-                        ret_ty: self.mono_of(module_idx, &function.signature.ret),
-                        error_ty,
                     },
                 );
             }
@@ -253,16 +229,21 @@ impl GlobalTypeArena {
             if info.origin_module.is_some() {
                 continue;
             }
-            let global = self.local_enums[module_idx][id.into_usize()];
-            if global.0 == usize::MAX || global.0 >= self.enums.len() {
+            let Some(global) = self
+                .local_enums
+                .get(module_idx)
+                .and_then(|locals| locals.get(id.into_usize()))
+                .copied()
+                .flatten()
+            else {
                 continue;
-            }
+            };
             self.enums[global.0].backing_ty = self.mono_of(module_idx, &info.backing);
             self.enums[global.0].variants = info.variants.clone();
         }
     }
 
-    pub fn mono_of(&self, module_idx: usize, ty: &Ty) -> MonoTy {
+    pub(super) fn mono_of(&self, module_idx: usize, ty: &Ty) -> MonoTy {
         match ty {
             Ty::Void => MonoTy::Void,
             Ty::Bool => MonoTy::Bool,
@@ -294,14 +275,14 @@ impl GlobalTypeArena {
             Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
                 self.mono_of(module_idx, backing)
             }
-            Ty::Aggregate(id) => {
-                let global = self.local_types[module_idx][id.into_usize()];
-                if global.0 == usize::MAX {
-                    MonoTy::Never
-                } else {
-                    MonoTy::Aggregate(global)
-                }
-            }
+            Ty::Aggregate(id) => self
+                .local_types
+                .get(module_idx)
+                .and_then(|locals| locals.get(id.into_usize()))
+                .copied()
+                .flatten()
+                .map(MonoTy::Aggregate)
+                .unwrap_or(MonoTy::Never),
             Ty::Enum(id) => {
                 let Some(global) = self.mono_enum(module_idx, id.into_usize()) else {
                     return MonoTy::Never;
@@ -325,28 +306,63 @@ impl GlobalTypeArena {
         }
     }
 
-    fn mono_enum(&self, module_idx: usize, slot: usize) -> Option<GlobalEnumId> {
-        let global = *self.local_enums.get(module_idx)?.get(slot)?;
-        if global.0 == usize::MAX || global.0 >= self.enums.len() {
-            None
-        } else {
-            Some(global)
-        }
+    /// Local enum slot to global enum id, for plan building.
+    pub(super) fn mono_enum(&self, module_idx: usize, slot: usize) -> Option<GlobalEnumId> {
+        self.local_enums
+            .get(module_idx)?
+            .get(slot)
+            .copied()
+            .flatten()
     }
 
-    pub fn text(&self, symbol: SymId) -> Option<&str> {
-        self.interner_text.get(&symbol).map(String::as_str)
-    }
-
-    pub fn type_info(&self, id: GlobalTypeId) -> Option<&GlobalTypeInfo> {
+    pub(super) fn type_info(&self, id: GlobalTypeId) -> Option<&GlobalTypeInfo> {
         self.types.get(id.0)
     }
 
-    pub fn enum_info(&self, id: GlobalEnumId) -> Option<&GlobalEnumInfo> {
+    pub(super) fn module_idx(&self, module_text: &str) -> Option<usize> {
+        self.module_index.get(module_text).copied()
+    }
+
+    pub(super) fn local_type_global(&self, module_idx: usize, slot: usize) -> Option<GlobalTypeId> {
+        self.local_types.get(module_idx)?.get(slot)?.to_owned()
+    }
+
+    pub(super) fn generic_param_count(&self, module_idx: usize, slot: usize) -> usize {
+        self.local_types
+            .get(module_idx)
+            .and_then(|locals| locals.get(slot))
+            .and_then(|global| global.map(|id| self.types[id.0].generic_param_count))
+            .unwrap_or(0)
+    }
+
+    /// Global type declared in `module_idx` under `name` (methods of generic types).
+    pub(super) fn type_global_of(&self, module_idx: usize, name: SymId) -> Option<GlobalTypeId> {
+        self.types
+            .iter()
+            .enumerate()
+            .find(|(_, info)| info.owner_module_idx == module_idx && info.name == name)
+            .map(|(index, _)| GlobalTypeId(index))
+    }
+
+    pub(super) fn enum_info(&self, id: GlobalEnumId) -> Option<&GlobalEnumInfo> {
         self.enums.get(id.0)
     }
 
-    pub fn layout_of(&self, ty: &MonoTy) -> Result<GlobalLayout, LowerError> {
+    /// Field list of an aggregate-shaped type with generic arguments applied.
+    pub(super) fn concrete_fields(&self, ty: &MonoTy) -> Option<Vec<(SymId, MonoTy)>> {
+        match ty {
+            MonoTy::Aggregate(id) => self.types.get(id.0).map(|info| info.fields.clone()),
+            MonoTy::GenericApp { base, args } => self.types.get(base.0).map(|info| {
+                info.fields
+                    .iter()
+                    .map(|(name, ty)| (*name, substitute_mono_ty(ty, args)))
+                    .collect()
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn layout_of(&self, ty: &MonoTy) -> Result<GlobalLayout, LowerError> {
         self.layout_of_depth(ty, 0)
     }
 
@@ -360,16 +376,14 @@ impl GlobalTypeArena {
                     .types
                     .get(id.0)
                     .ok_or_else(|| LowerError::new("unknown global type"))?;
-                let fields = info.fields.clone();
-                Ok(self.layout_fields(&fields, &[], depth)?)
+                Ok(self.layout_fields(&info.fields, &[], depth)?)
             }
             MonoTy::GenericApp { base, args } => {
                 let info = self
                     .types
                     .get(base.0)
                     .ok_or_else(|| LowerError::new("unknown generic base"))?;
-                let fields = info.fields.clone();
-                Ok(self.layout_fields(&fields, args, depth)?)
+                Ok(self.layout_fields(&info.fields, args, depth)?)
             }
             other => {
                 let (size, align) = self.size_align(other, &[], depth)?;
@@ -393,7 +407,7 @@ impl GlobalTypeArena {
         let mut max_align = 1u32;
         for (_, ty) in fields {
             let concrete = substitute_mono_ty(ty, subst);
-            let (size, align) = self.size_align(&concrete, subst, depth + 1)?;
+            let (size, align) = self.size_align(&concrete, &[], depth + 1)?;
             offset = align_up(offset, align);
             offsets.push(offset);
             offset = offset.saturating_add(size);
@@ -428,7 +442,10 @@ impl GlobalTypeArena {
             | MonoTy::Ptr { .. } => (8, 8),
             MonoTy::Option(inner) => {
                 let (size, align) = self.size_align(inner, &[], depth + 1)?;
-                (size.saturating_add(1), align)
+                (
+                    align_up(align_up(1, align).saturating_add(size), align),
+                    align,
+                )
             }
             MonoTy::Array { elem, len } => {
                 let (size, align) = self.size_align(elem, &[], depth + 1)?;
@@ -455,7 +472,7 @@ impl GlobalTypeArena {
     }
 }
 
-pub fn substitute_mono_ty(ty: &MonoTy, args: &[MonoTy]) -> MonoTy {
+pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoTy]) -> MonoTy {
     match ty {
         MonoTy::TypeParam(index) => args
             .get(*index as usize)
@@ -485,7 +502,7 @@ pub fn substitute_mono_ty(ty: &MonoTy, args: &[MonoTy]) -> MonoTy {
     }
 }
 
-pub fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
+pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
     match ty {
         MonoTy::Void => "void".into(),
         MonoTy::Bool => "bool".into(),
@@ -532,34 +549,46 @@ pub fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct MonoCallKey {
+pub(super) struct MonoCallKey {
     pub module_idx: usize,
     pub func_id: HirFuncId,
     pub subst: Vec<MonoTy>,
 }
 
 #[derive(Debug, Default)]
-pub struct MonoWorklist {
+pub(super) struct MonoWorklist {
     queue: std::collections::VecDeque<MonoCallKey>,
     seen: std::collections::BTreeSet<MonoCallKey>,
 }
 
 impl MonoWorklist {
-    pub fn enqueue(&mut self, key: MonoCallKey) -> bool {
+    pub(super) fn enqueue(&mut self, key: MonoCallKey) {
         if self.seen.insert(key.clone()) {
             self.queue.push_back(key);
-            true
-        } else {
-            false
         }
     }
 
-    pub fn pop(&mut self) -> Option<MonoCallKey> {
+    pub(super) fn pop(&mut self) -> Option<MonoCallKey> {
         self.queue.pop_front()
     }
 }
 
-pub fn module_path_text(path: Option<&[SymId]>, interner: &Interner) -> String {
+#[derive(Debug, Clone)]
+pub(super) struct MonoLambdaPlan {
+    pub plan: FuncPlan,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MonoRuntime {
+    pub kir_structs: BTreeMap<String, KirTypeId>,
+    /// Concrete method plans so generic bodies can resolve method calls on
+    /// materialized types workspace-wide.
+    pub concrete_method_lambdas: BTreeMap<(GlobalTypeId, SymId), MonoLambdaPlan>,
+    pub mono_lambdas: BTreeMap<MonoCallKey, MonoLambdaPlan>,
+    pub worklist: MonoWorklist,
+}
+
+pub(super) fn module_path_text(path: Option<&[SymId]>, interner: &Interner) -> String {
     path.map(|symbols| {
         symbols
             .iter()
@@ -577,9 +606,4 @@ fn resolve(interner: &Interner, symbol: SymId) -> String {
 fn align_up(value: u32, align: u32) -> u32 {
     let align = align.max(1);
     value.saturating_add(align - 1) / align * align
-}
-
-#[allow(dead_code)]
-fn typed_of<'a>(modules: &'a [WorkspaceModule<'a>], index: usize) -> &'a TypedModule {
-    modules[index].typed
 }

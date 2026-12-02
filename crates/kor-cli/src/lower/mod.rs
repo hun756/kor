@@ -3,8 +3,8 @@
 //! The lowering pipeline is split by concern: [`plan`] reserves lambdas and
 //! signatures, [`flow`] models guard/try/catch and LIFO defers, [`expr`]
 //! lowers expressions and calls, [`control`] lowers Gamma/Theta branches,
-//! [`memory`] owns the linear memory-state helpers, and [`types`] maps semantic
-//! types onto KIR types.
+//! [`memory`] owns the linear memory-state helpers, and [`types`] maps global
+//! monomorphized types onto KIR types.
 
 mod control;
 mod expr;
@@ -23,7 +23,8 @@ use kor_kir::{KirBuilder, KirRegionId, KirType, KirTypeId, KirValId, Omega, veri
 use kor_sema::{Ty, TypedModule};
 
 use memory::{alloc_slot, state_value, store_slot, void};
-use types::build_error;
+use mono::{MonoRuntime, MonoTy};
+use types::{build_error, mono_of, mono_substituted};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerError {
@@ -49,12 +50,12 @@ impl std::error::Error for LowerError {}
 #[derive(Debug, Clone)]
 struct FuncPlan {
     lambda: kor_kir::KirLambdaId,
-    params: Vec<Ty>,
+    params: Vec<MonoTy>,
     param_modes: Vec<ParamMode>,
-    ret: Ty,
+    ret: MonoTy,
     fallible: Option<FallibleInfo>,
     receiver: Option<kor_hir::ReceiverMode>,
-    receiver_ty: Option<Ty>,
+    receiver_ty: Option<MonoTy>,
     this_ty: Option<KirTypeId>,
     sret: Option<SretPlan>,
 }
@@ -84,7 +85,7 @@ struct DeferHook {
 #[derive(Debug, Clone)]
 struct LocalSlot {
     ptr: KirValId,
-    ty: Ty,
+    ty: MonoTy,
     ptr_ty: KirTypeId,
     aggregate: bool,
     mutable: bool,
@@ -106,7 +107,7 @@ struct OptionSlot {
     flag_ptr: KirValId,
     val_ptr: KirValId,
     val_kir: KirTypeId,
-    inner_ty: Ty,
+    inner_ty: MonoTy,
 }
 
 #[derive(Debug, Clone)]
@@ -150,8 +151,8 @@ pub struct WorkspaceModule<'a> {
     pub is_entry: bool,
 }
 
-pub fn lower_workspace_to_kir(
-    modules: &[WorkspaceModule<'_>],
+pub fn lower_workspace_to_kir<'a>(
+    modules: &'a [WorkspaceModule<'a>],
     interner: &Interner,
 ) -> Result<Omega, LowerError> {
     let mut builder = KirBuilder::new("program");
@@ -160,7 +161,8 @@ pub fn lower_workspace_to_kir(
         profile_mask |= module.typed.profiles.0;
     }
     builder.set_profile_mask(profile_mask);
-    let _global_types = mono::GlobalTypeArena::build(modules, interner);
+    let arena = mono::GlobalTypeArena::build(modules, interner);
+    let mut mono_runtime = mono::MonoRuntime::default();
     let state_ty = builder.ty_state_mem();
     let void_ty = builder.ty_void();
     let Some(first) = modules.first() else {
@@ -175,6 +177,11 @@ pub fn lower_workspace_to_kir(
         typed: first.typed,
         hir: first.hir,
         interner,
+        arena: &arena,
+        mono: &mut mono_runtime,
+        modules,
+        module_idx: 0,
+        subst: Vec::new(),
         state_ty,
         void_ty,
         plans: BTreeMap::new(),
@@ -184,15 +191,17 @@ pub fn lower_workspace_to_kir(
         fallible: None,
         early_return: None,
         function_result_ty: void_ty,
-        function_ret: Ty::Void,
+        function_ret: MonoTy::Void,
         function_sret: None,
         this_mutable: false,
         state: None,
         void_value: None,
     };
-    for module in modules {
+    for (module_idx, module) in modules.iter().enumerate() {
         lowerer.typed = module.typed;
         lowerer.hir = module.hir;
+        lowerer.module_idx = module_idx;
+        lowerer.subst.clear();
         let prefix = if module.is_entry {
             String::new()
         } else {
@@ -200,38 +209,71 @@ pub fn lower_workspace_to_kir(
         };
         let mut plans = plan::reserve_plans(
             &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
             module.typed,
+            module_idx,
             interner,
             state_ty,
             &prefix,
-        );
+        )?;
         plans.extend(seed_import_plans(
             &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
             module.typed,
-            interner,
+            module_idx,
             state_ty,
             &module_plans,
-        ));
+        )?);
         lowerer.plans = plans;
-        lowerer.env.clear();
-        lowerer.defers.clear();
-        lowerer.loop_stack.clear();
-        lowerer.fallible = None;
-        lowerer.early_return = None;
-        lowerer.function_result_ty = void_ty;
-        lowerer.function_ret = Ty::Void;
-        lowerer.function_sret = None;
-        lowerer.this_mutable = false;
-        lowerer.state = None;
-        lowerer.void_value = None;
+        reset_function_state(&mut lowerer);
         for function in &module.typed.functions {
+            if !function.generic_params.is_empty() {
+                continue;
+            }
             let Some(hir_func) = module.hir.functions.get(function.func).cloned() else {
                 return Err(LowerError::new("typed function has no HIR body"));
             };
-            lowerer.lower_function(function, &hir_func)?;
+            let plan = lowerer
+                .plans
+                .get(&(function.owner_type, function.name))
+                .cloned()
+                .ok_or_else(|| LowerError::new("function has no reserved lambda"))?;
+            lowerer.lower_function(function, &hir_func, plan)?;
         }
         module_plans.insert(module.name.clone(), lowerer.plans.clone());
     }
+
+    // Instantiate every generic body requested during concrete lowering.
+    while let Some(key) = lowerer.mono.worklist.pop() {
+        let Some(entry) = lowerer.mono.mono_lambdas.get(&key).cloned() else {
+            return Err(LowerError::new("worklist entry has no mono plan"));
+        };
+        let module = modules
+            .get(key.module_idx)
+            .ok_or_else(|| LowerError::new("mono body module is out of range"))?;
+        lowerer.typed = module.typed;
+        lowerer.hir = module.hir;
+        lowerer.module_idx = key.module_idx;
+        lowerer.subst = key.subst.clone();
+        lowerer.plans = module_plans.get(&module.name).cloned().unwrap_or_default();
+        reset_function_state(&mut lowerer);
+        let Some(function) = module
+            .typed
+            .functions
+            .iter()
+            .find(|function| function.func == key.func_id)
+            .cloned()
+        else {
+            return Err(LowerError::new("mono target has no typed function"));
+        };
+        let Some(hir_func) = module.hir.functions.get(function.func).cloned() else {
+            return Err(LowerError::new("typed function has no HIR body"));
+        };
+        lowerer.lower_function(&function, &hir_func, entry.plan)?;
+    }
+
     let omega = lowerer.builder.finish();
     verify_module(&omega, u64::MAX).map_err(|errors| {
         let detail = errors
@@ -247,15 +289,35 @@ pub fn lower_workspace_to_kir(
     Ok(omega)
 }
 
+fn reset_function_state(lowerer: &mut Lowerer<'_>) {
+    lowerer.env.clear();
+    lowerer.defers.clear();
+    lowerer.loop_stack.clear();
+    lowerer.fallible = None;
+    lowerer.early_return = None;
+    lowerer.function_result_ty = lowerer.void_ty;
+    lowerer.function_ret = MonoTy::Void;
+    lowerer.function_sret = None;
+    lowerer.this_mutable = false;
+    lowerer.state = None;
+    lowerer.void_value = None;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn seed_import_plans(
     builder: &mut KirBuilder,
+    arena: &mono::GlobalTypeArena,
+    mono: &mut MonoRuntime,
     typed: &TypedModule,
-    interner: &Interner,
+    module_idx: usize,
     state_ty: KirTypeId,
     module_plans: &BTreeMap<String, BTreeMap<PlanKey, FuncPlan>>,
-) -> BTreeMap<PlanKey, FuncPlan> {
+) -> Result<BTreeMap<PlanKey, FuncPlan>, LowerError> {
     let mut plans = BTreeMap::new();
     for (alias, function) in &typed.imported_functions {
+        if !function.generic_params.is_empty() {
+            continue;
+        }
         let Some(target) = module_plans
             .get(&function.symbol.module)
             .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
@@ -264,17 +326,29 @@ fn seed_import_plans(
         };
         let plan = plan::plan_for_import(
             builder,
-            typed,
-            interner,
+            arena,
+            mono,
+            module_idx,
             state_ty,
             &function.signature,
             None,
             function.receiver_mode.clone(),
             target.lambda,
-        );
+        )?;
         plans.insert((None, *alias), plan);
     }
     for ((owner, method), function) in &typed.imported_methods {
+        if !function.generic_params.is_empty() {
+            continue;
+        }
+        let owner_is_generic = typed
+            .types
+            .iter()
+            .find(|(_, info)| info.name == *owner)
+            .is_some_and(|(slot, _)| arena.generic_param_count(module_idx, slot.into_usize()) > 0);
+        if owner_is_generic {
+            continue;
+        }
         let Some(target) = module_plans
             .get(&function.symbol.module)
             .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
@@ -283,17 +357,21 @@ fn seed_import_plans(
         };
         let plan = plan::plan_for_import(
             builder,
-            typed,
-            interner,
+            arena,
+            mono,
+            module_idx,
             state_ty,
             &function.signature,
             Some(*owner),
             function.receiver_mode.clone(),
             target.lambda,
-        );
+        )?;
         plans.insert((Some(*owner), *method), plan);
     }
     for ((alias, method), function) in &typed.module_functions {
+        if !function.generic_params.is_empty() {
+            continue;
+        }
         let Some(target) = module_plans
             .get(&function.symbol.module)
             .and_then(|plans| plans.get(&(function.owner, function.symbol.name)))
@@ -302,17 +380,18 @@ fn seed_import_plans(
         };
         let plan = plan::plan_for_import(
             builder,
-            typed,
-            interner,
+            arena,
+            mono,
+            module_idx,
             state_ty,
             &function.signature,
             None,
             function.receiver_mode.clone(),
             target.lambda,
-        );
+        )?;
         plans.insert((Some(*alias), *method), plan);
     }
-    plans
+    Ok(plans)
 }
 
 struct Lowerer<'a> {
@@ -320,6 +399,11 @@ struct Lowerer<'a> {
     typed: &'a TypedModule,
     hir: &'a kor_hir::HirModule,
     interner: &'a Interner,
+    arena: &'a mono::GlobalTypeArena,
+    mono: &'a mut mono::MonoRuntime,
+    modules: &'a [WorkspaceModule<'a>],
+    module_idx: usize,
+    subst: Vec<MonoTy>,
     state_ty: KirTypeId,
     void_ty: KirTypeId,
     plans: BTreeMap<PlanKey, FuncPlan>,
@@ -329,7 +413,7 @@ struct Lowerer<'a> {
     fallible: Option<FallibleInfo>,
     early_return: Option<EarlyReturn>,
     function_result_ty: KirTypeId,
-    function_ret: Ty,
+    function_ret: MonoTy,
     function_sret: Option<KirValId>,
     this_mutable: bool,
     state: Option<KirValId>,
@@ -337,16 +421,46 @@ struct Lowerer<'a> {
 }
 
 impl Lowerer<'_> {
+    /// Monomorphized type of a HIR expression.
+    fn expr_ty(&self, expr: HirExprId) -> MonoTy {
+        mono_substituted(
+            self.arena,
+            self.module_idx,
+            &self.subst,
+            &self.typed.expr_ty(expr),
+        )
+    }
+
+    /// Monomorphized view of a local semantic type.
+    fn mono_ty_of(&self, ty: &Ty) -> MonoTy {
+        mono_substituted(self.arena, self.module_idx, &self.subst, ty)
+    }
+
+    fn mono_plain_ty(&self, ty: &Ty) -> MonoTy {
+        mono_of(self.arena, self.module_idx, ty)
+    }
+
+    fn ensure_mono_lambda(
+        &mut self,
+        key: &mono::MonoCallKey,
+    ) -> Result<mono::MonoLambdaPlan, LowerError> {
+        plan::ensure_mono_lambda(
+            &mut self.builder,
+            self.arena,
+            self.mono,
+            self.modules,
+            self.interner,
+            self.state_ty,
+            key,
+        )
+    }
+
     fn lower_function(
         &mut self,
-        typed: &kor_sema::TypedFunction,
+        _typed: &kor_sema::TypedFunction,
         function: &HirFunc,
+        plan: FuncPlan,
     ) -> Result<(), LowerError> {
-        let plan = self
-            .plans
-            .get(&(function.owner_type, function.name))
-            .cloned()
-            .ok_or_else(|| LowerError::new("function has no reserved lambda"))?;
         let mut root_values = Vec::with_capacity(plan.params.len() + 3);
         if let Some(sret) = &plan.sret {
             root_values.push(self.builder.alloc_value(sret.ptr_ty));
@@ -358,13 +472,8 @@ impl Lowerer<'_> {
         });
         let param_base = root_values.len();
         for (ty, mode) in plan.params.iter().zip(&plan.param_modes) {
-            let ty_id = types::kir_param_type_of(
-                &mut self.builder,
-                &types::erase_enum(ty, &self.typed.enums),
-                *mode,
-                &self.typed.types,
-                self.interner,
-            );
+            let ty_id =
+                types::kir_param_from_mono(&mut self.builder, self.arena, self.mono, ty, *mode)?;
             root_values.push(self.builder.alloc_value(ty_id));
         }
         let state_init = self.builder.alloc_value(self.state_ty);
@@ -384,7 +493,7 @@ impl Lowerer<'_> {
         self.function_result_ty = match plan.fallible {
             Some(info) => info.result_ty,
             None if plan.sret.is_some() => self.void_ty,
-            None => types::kir_type(self, &plan.ret)?,
+            None => types::kir_type_from_mono(&mut self.builder, self.arena, self.mono, &plan.ret)?,
         };
         self.void_value = Some(self.builder.alloc_value(self.void_ty));
 
@@ -419,19 +528,19 @@ impl Lowerer<'_> {
                 .get(index)
                 .copied()
                 .unwrap_or(ParamMode::In);
-            let aggregate = matches!(ty, Ty::Aggregate(_));
-            let slot = if matches!(ty, Ty::Slice { .. }) {
+            let aggregate = types::monoty_is_aggregate(&ty);
+            let slot = if matches!(ty, MonoTy::Slice { .. }) {
                 let slot = alloc_slot(self, &ty)?;
                 store_slot(self, &slot, root_values[param_base + index])?;
                 slot
             } else if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
-                let ptr_ty = types::kir_param_type_of(
+                let ptr_ty = types::kir_param_from_mono(
                     &mut self.builder,
-                    &types::erase_enum(&ty, &self.typed.enums),
+                    self.arena,
+                    self.mono,
+                    &ty,
                     mode,
-                    &self.typed.types,
-                    self.interner,
-                );
+                )?;
                 LocalSlot {
                     ptr: root_values[param_base + index],
                     ty,
@@ -456,7 +565,6 @@ impl Lowerer<'_> {
             .finish_region(root, vec![result_value, state])
             .map_err(build_error)?;
         self.builder.set_lambda_root(plan.lambda, root);
-        let _ = typed;
         Ok(())
     }
 
@@ -473,22 +581,37 @@ impl Lowerer<'_> {
                     ty,
                     init,
                 } => {
-                    let init_ty = self.typed.expr_ty(init);
+                    let init_ty = self.expr_ty(init);
                     let binding_ty = ty
                         .as_ref()
-                        .map(|summary| types::binding_ty_from_summary(summary, &self.typed.units))
+                        .map(|summary| {
+                            let local = types::binding_ty_from_summary(summary, &self.typed.units);
+                            self.mono_ty_of(&local)
+                        })
                         .unwrap_or(init_ty);
                     let value = expr::lower_expr(self, init)?;
-                    let slot = if matches!(binding_ty, Ty::Aggregate(_) | Ty::Array { .. }) {
+                    let slot = if types::monoty_is_aggregate(&binding_ty)
+                        || matches!(binding_ty, MonoTy::Array { .. })
+                    {
                         let ptr_ty = match &binding_ty {
-                            Ty::Array { .. } => {
-                                let array_ty = types::kir_type(self, &binding_ty)?;
+                            MonoTy::Array { .. } => {
+                                let array_ty = types::kir_type_from_mono(
+                                    &mut self.builder,
+                                    self.arena,
+                                    self.mono,
+                                    &binding_ty,
+                                )?;
                                 self.builder.ty(KirType::Ptr {
                                     pointee: array_ty,
                                     mutable: true,
                                 })
                             }
-                            _ => types::kir_type(self, &binding_ty)?,
+                            _ => types::kir_type_from_mono(
+                                &mut self.builder,
+                                self.arena,
+                                self.mono,
+                                &binding_ty,
+                            )?,
                         };
                         LocalSlot {
                             ptr: value,

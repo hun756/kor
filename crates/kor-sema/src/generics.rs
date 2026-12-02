@@ -137,20 +137,22 @@ impl Checker<'_> {
                 );
             }
         }
-        let mut concrete = Vec::with_capacity(count);
+        let mut concrete = vec![Ty::Error; count];
         for (name, param) in &info.generic_params {
             let Ty::TypeParam { index, .. } = param else {
                 continue;
             };
+            let Some(slot) = concrete.get_mut(*index as usize) else {
+                continue;
+            };
             match resolved.get(index).cloned() {
-                Some(ty) => concrete.push(ty),
+                Some(ty) => *slot = ty,
                 None => {
                     self.error(
                         DiagCode::TypeMismatch,
                         span,
                         format!("cannot infer generic parameter `{}`", self.resolve(*name)),
                     );
-                    concrete.push(Ty::Error);
                 }
             }
         }

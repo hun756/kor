@@ -3,11 +3,11 @@
 use kor_base::SymId;
 use kor_hir::{HirBlock, HirExprId};
 use kor_kir::{KirOp, KirRegionId, KirTypeId, KirValId};
-use kor_sema::Ty;
 
 use super::expr::lower_expr;
 use super::memory::{alloc_slot, load_slot, state_value, store, store_slot, void};
-use super::types::{build_error, kir_type};
+use super::mono::MonoTy;
+use super::types::build_error;
 use super::{BranchStart, EarlyReturn, LocalSlot, LoopContext, LowerError, Lowerer};
 
 fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
@@ -15,11 +15,11 @@ fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
         return Ok(());
     }
     let ret_ty = lowerer.function_ret.clone();
-    if matches!(ret_ty, Ty::Void | Ty::Never) {
+    if matches!(ret_ty, MonoTy::Void | MonoTy::Never) {
         return Ok(());
     }
     let value_slot = alloc_slot(lowerer, &ret_ty)?;
-    let flag = alloc_slot(lowerer, &Ty::Bool)?;
+    let flag = alloc_slot(lowerer, &MonoTy::Bool)?;
     let cleared = lowerer
         .builder
         .emit_const_bool(false)
@@ -114,8 +114,8 @@ pub(super) fn lower_if(
     else_branch: Option<&kor_hir::HirElse>,
 ) -> Result<KirValId, LowerError> {
     let condition = lower_expr(lowerer, cond)?;
-    let value_ty = lowerer.typed.expr_ty(expr);
-    let want_value = !matches!(value_ty, Ty::Void | Ty::Never);
+    let value_ty = lowerer.expr_ty(expr);
+    let want_value = !matches!(value_ty, MonoTy::Void | MonoTy::Never);
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let then_region = lower_if_branch(lowerer, Some(then_block), &slots, want_value)?;
@@ -132,7 +132,12 @@ pub(super) fn lower_if(
     for (_, slot) in &slots {
         inputs.push(slot.ptr);
     }
-    let value_ty_id = kir_type(lowerer, &value_ty)?;
+    let value_ty_id = super::types::kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &value_ty,
+    )?;
     let results = lowerer
         .builder
         .emit_gamma(
@@ -198,8 +203,8 @@ pub(super) fn lower_while(
 ) -> Result<(), LowerError> {
     ensure_early_return(lowerer)?;
     let slots = capture_slots(lowerer);
-    let break_slot = alloc_slot(lowerer, &Ty::Bool)?;
-    let continue_slot = alloc_slot(lowerer, &Ty::Bool)?;
+    let break_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
+    let continue_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
     let cleared = lowerer
         .builder
         .emit_const_bool(false)
@@ -322,7 +327,7 @@ pub(super) fn lower_for(
     else {
         return Err(LowerError::new("`for` iterable is not a range"));
     };
-    let loop_ty = lowerer.typed.expr_ty(start);
+    let loop_ty = lowerer.expr_ty(start);
     let start_value = lower_expr(lowerer, start)?;
     let end_value = lower_expr(lowerer, end)?;
     let cur_slot = alloc_slot(lowerer, &loop_ty)?;
@@ -332,8 +337,8 @@ pub(super) fn lower_for(
     lowerer.env.insert(binding, iter_slot.clone());
 
     let slots = capture_slots(lowerer);
-    let break_slot = alloc_slot(lowerer, &Ty::Bool)?;
-    let continue_slot = alloc_slot(lowerer, &Ty::Bool)?;
+    let break_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
+    let continue_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
     let cleared = lowerer
         .builder
         .emit_const_bool(false)
@@ -436,7 +441,12 @@ pub(super) fn lower_for(
         next_condition = and_bools(lowerer, next_condition, at_end)?;
     }
     let next_condition = with_early_guard(lowerer, next_condition)?;
-    let loop_kir = kir_type(lowerer, &loop_ty)?;
+    let loop_kir = super::types::kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &loop_ty,
+    )?;
     let one = lowerer
         .builder
         .emit_const_int(loop_kir, 1)
@@ -564,8 +574,8 @@ pub(super) fn capture_slots(lowerer: &Lowerer<'_>) -> Vec<(SymId, LocalSlot)> {
 pub(super) fn lower_loop(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), LowerError> {
     ensure_early_return(lowerer)?;
     let slots = capture_slots(lowerer);
-    let break_slot = alloc_slot(lowerer, &Ty::Bool)?;
-    let continue_slot = alloc_slot(lowerer, &Ty::Bool)?;
+    let break_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
+    let continue_slot = alloc_slot(lowerer, &MonoTy::Bool)?;
     let initial = lowerer
         .builder
         .emit_const_bool(false)

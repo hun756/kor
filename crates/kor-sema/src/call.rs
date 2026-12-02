@@ -104,7 +104,7 @@ impl Checker<'_> {
         &mut self,
         receiver: HirExprId,
         method: SymId,
-        type_args: &[TypeRefSummary],
+        _type_args: &[TypeRefSummary],
         args: &[HirExprId],
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
@@ -350,6 +350,7 @@ impl Checker<'_> {
         info.ret
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_static_method_generic(
         &mut self,
         type_name: SymId,

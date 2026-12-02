@@ -47,6 +47,7 @@ pub(crate) fn item_tree_hash(
     ContentHash::of_bytes(canonical.as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn interface_hash(
     interner: &Interner,
     module_path: Option<&[SymId]>,

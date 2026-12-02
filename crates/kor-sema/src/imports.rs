@@ -23,6 +23,7 @@ pub enum ImportedKind {
     Type,
     Enum,
     Unit,
+    Interface,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,7 @@ impl Checker<'_> {
                     ImportedKind::Unit => self.merge_unit(module, selector),
                     ImportedKind::Enum => self.merge_enum(module, selector, &mut remap),
                     ImportedKind::Type => self.merge_type(module, selector, &mut remap),
+                    ImportedKind::Interface => self.merge_interface(module, selector),
                     ImportedKind::Function => self.merge_function(module, selector, &mut remap),
                 }
             }
@@ -143,7 +145,12 @@ impl Checker<'_> {
             .filter(|function| function.owner_type == Some(selector.name))
         {
             let signature = self.import_signature(remap, module, &function.signature);
-            let info = self.imported_info(module, &signature, function.receiver_mode.clone());
+            let info = self.imported_info(
+                module,
+                &signature,
+                function.receiver_mode.clone(),
+                &function.generic_params,
+            );
             self.methods.insert((selector.alias, function.name), info);
             self.imported_methods.insert(
                 (selector.alias, function.name),
@@ -158,6 +165,12 @@ impl Checker<'_> {
                     receiver_mode: function.receiver_mode.clone(),
                 },
             );
+        }
+    }
+
+    fn merge_interface(&mut self, module: &ImportedModule, selector: &ImportedSelector) {
+        if let Some(info) = module.typed.interfaces.get(&selector.name).cloned() {
+            self.interfaces.insert(selector.alias, info);
         }
     }
 
@@ -176,7 +189,12 @@ impl Checker<'_> {
             return;
         };
         let signature = self.import_signature(remap, module, &function.signature);
-        let info = self.imported_info(module, &signature, function.receiver_mode.clone());
+        let info = self.imported_info(
+            module,
+            &signature,
+            function.receiver_mode.clone(),
+            &function.generic_params,
+        );
         self.functions.insert(selector.alias, info);
         self.imported_functions.insert(
             selector.alias,
@@ -242,7 +260,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
-            generic_params: BTreeMap::new(),
+            generic_params: generic_params_map(&function.generic_params),
         }
     }
 
@@ -251,6 +269,7 @@ impl Checker<'_> {
         module: &ImportedModule,
         signature: &FunctionSignature,
         receiver_mode: Option<ReceiverMode>,
+        generic_params: &[(SymId, Vec<SymId>)],
     ) -> FunctionInfo {
         let enum_names = module
             .typed
@@ -274,7 +293,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: module.typed.profiles,
             receiver_mode,
-            generic_params: BTreeMap::new(),
+            generic_params: generic_params_map(generic_params),
         }
     }
 
@@ -331,6 +350,13 @@ impl Checker<'_> {
                 backing: Box::new(self.import_ty(remap, module, backing)),
             },
             Ty::Aggregate(id) => Ty::Aggregate(self.import_type(remap, module, *id, None)),
+            Ty::GenericApp { base, args } => Ty::GenericApp {
+                base: self.import_type(remap, module, *base, None),
+                args: args
+                    .iter()
+                    .map(|arg| self.import_ty(remap, module, arg))
+                    .collect(),
+            },
             Ty::Enum(id) => Ty::Enum(self.import_enum(remap, module, *id, None)),
             _ => ty.clone(),
         }
@@ -422,6 +448,24 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::Unit => 0,
         ImportedKind::Enum => 1,
         ImportedKind::Type => 2,
-        ImportedKind::Function => 3,
+        ImportedKind::Interface => 3,
+        ImportedKind::Function => 4,
     }
+}
+
+fn generic_params_map(params: &[(SymId, Vec<SymId>)]) -> BTreeMap<SymId, Ty> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, (name, bounds))| {
+            (
+                *name,
+                Ty::TypeParam {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    name: *name,
+                    bounds: bounds.clone(),
+                },
+            )
+        })
+        .collect()
 }

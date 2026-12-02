@@ -1,90 +1,169 @@
-//! Lambda reservation and signature planning for Q5.
+//! Lambda reservation, mono instantiation plans and call signatures.
 
 use std::collections::BTreeMap;
 
 use kor_base::{Interner, SymId};
 use kor_hir::ReceiverMode;
 use kor_kir::{CallingConv, KirBuilder, KirLambdaId, KirType, KirTypeId};
-use kor_sema::{FunctionSignature, Ty, TypedModule};
+use kor_sema::{FunctionSignature, TypedModule};
 
-use super::types::{erase_enum, kir_param_type_of, kir_struct_type_of, kir_value_type_of};
-use super::{FallibleInfo, FuncPlan, PlanKey, SretPlan};
+use super::mono::{
+    GlobalTypeArena, MonoCallKey, MonoLambdaPlan, MonoRuntime, MonoTy, mangle_mono_ty,
+    module_path_text,
+};
+use super::types::{
+    kir_param_from_mono, kir_scalar_from_mono, kir_struct_from_mono, kir_type_from_mono,
+    mono_substituted,
+};
+use super::{FallibleInfo, FuncPlan, LowerError, PlanKey, SretPlan, WorkspaceModule};
 
+/// Reserves lambdas for every concrete function/method of `typed`.
+///
+/// Generic free functions and methods of generic types are skipped; their
+/// bodies are instantiated on demand through [`ensure_mono_lambda`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reserve_plans(
     builder: &mut KirBuilder,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
     typed: &TypedModule,
+    module_idx: usize,
     interner: &Interner,
     state_ty: KirTypeId,
     prefix: &str,
-) -> BTreeMap<PlanKey, FuncPlan> {
+) -> Result<BTreeMap<PlanKey, FuncPlan>, LowerError> {
     let mut plans = BTreeMap::new();
     for function in &typed.functions {
+        if !function.generic_params.is_empty() {
+            continue;
+        }
+        let owner_slot = match function.owner_type {
+            Some(owner) => match typed.types.iter().find(|(_, info)| info.name == owner) {
+                Some((slot, _)) => {
+                    if arena.generic_param_count(module_idx, slot.into_usize()) > 0 {
+                        continue;
+                    }
+                    Some((owner, slot))
+                }
+                None => None,
+            },
+            None => None,
+        };
         let shape = plan_shape(
             builder,
-            typed,
-            interner,
+            arena,
+            mono,
+            module_idx,
             state_ty,
             &function.signature,
             function.owner_type,
             function.receiver_mode.clone(),
-        );
+            &[],
+        )?;
         let name = lambda_name(interner, prefix, function.owner_type, function.name);
         let lambda = builder.reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
-        plans.insert(
-            (function.owner_type, function.name),
-            shape.into_plan(&function.signature, lambda),
-        );
+        let plan = shape.into_plan(&function.signature, lambda);
+        if let Some((_owner, slot)) = owner_slot
+            && let Some(gid) = arena.local_type_global(module_idx, slot.into_usize())
+        {
+            let entry = MonoLambdaPlan { plan: plan.clone() };
+            mono.concrete_method_lambdas
+                .insert((gid, function.name), entry);
+        }
+        plans.insert((function.owner_type, function.name), plan);
     }
-    plans
+    Ok(plans)
 }
 
 /// Reuses a lambda reserved by another module with this module's type arena.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_for_import(
     builder: &mut KirBuilder,
-    typed: &TypedModule,
-    interner: &Interner,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    module_idx: usize,
     state_ty: KirTypeId,
     signature: &FunctionSignature,
     owner: Option<SymId>,
     receiver_mode: Option<ReceiverMode>,
     lambda: KirLambdaId,
-) -> FuncPlan {
+) -> Result<FuncPlan, LowerError> {
     let shape = plan_shape(
         builder,
-        typed,
-        interner,
+        arena,
+        mono,
+        module_idx,
         state_ty,
         signature,
         owner,
         receiver_mode,
-    );
-    shape.into_plan(signature, lambda)
+        &[],
+    )?;
+    Ok(shape.into_plan(signature, lambda))
 }
 
-struct PlanShape {
-    kir_signature: KirTypeId,
-    fallible: Option<FallibleInfo>,
-    receiver: Option<ReceiverMode>,
-    receiver_ty: Option<Ty>,
-    this_ty: Option<KirTypeId>,
-    sret: Option<SretPlan>,
-}
-
-impl PlanShape {
-    fn into_plan(self, signature: &FunctionSignature, lambda: KirLambdaId) -> FuncPlan {
-        FuncPlan {
-            lambda,
-            params: signature.params.clone(),
-            param_modes: signature.param_modes.clone(),
-            ret: signature.ret.clone(),
-            fallible: self.fallible,
-            receiver: self.receiver,
-            receiver_ty: self.receiver_ty,
-            this_ty: self.this_ty,
-            sret: self.sret,
-        }
+/// Instantiates the generic function/method identified by `key`.
+///
+/// The plan is cached in `mono.mono_lambdas` and the body is scheduled on the
+/// worklist for lowering in its defining module.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ensure_mono_lambda(
+    builder: &mut KirBuilder,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    modules: &[WorkspaceModule<'_>],
+    interner: &Interner,
+    state_ty: KirTypeId,
+    key: &MonoCallKey,
+) -> Result<MonoLambdaPlan, LowerError> {
+    if let Some(plan) = mono.mono_lambdas.get(key) {
+        return Ok(plan.clone());
     }
+    let module = modules
+        .get(key.module_idx)
+        .ok_or_else(|| LowerError::new("generic target module is out of range"))?;
+    let function = module
+        .typed
+        .functions
+        .iter()
+        .find(|function| function.func == key.func_id)
+        .ok_or_else(|| LowerError::new("generic target has no typed signature"))?;
+    let module_text = module_path_text(module.typed.module_path.as_deref(), interner);
+    let prefix = format!("{}__", module_text.replace('.', "_"));
+    let args = key
+        .subst
+        .iter()
+        .map(|ty| mangle_mono_ty(ty, arena))
+        .collect::<Vec<_>>()
+        .join("_");
+    let name = match function.owner_type {
+        Some(owner) => format!(
+            "{prefix}{}__{args}__{}",
+            interner.resolve(owner, str::to_string),
+            interner.resolve(function.name, str::to_string)
+        ),
+        None => format!(
+            "{prefix}{}__{args}",
+            interner.resolve(function.name, str::to_string)
+        ),
+    };
+    let shape = plan_shape(
+        builder,
+        arena,
+        mono,
+        key.module_idx,
+        state_ty,
+        &function.signature,
+        function.owner_type,
+        function.receiver_mode.clone(),
+        &key.subst,
+    )?;
+    let lambda = builder.reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
+    let plan = shape.into_plan(&function.signature, lambda);
+    let entry = MonoLambdaPlan { plan: plan.clone() };
+    mono.mono_lambdas.insert(key.clone(), entry.clone());
+    mono.worklist.enqueue(key.clone());
+    Ok(entry)
 }
 
 fn lambda_name(interner: &Interner, prefix: &str, owner: Option<SymId>, name: SymId) -> String {
@@ -98,82 +177,108 @@ fn lambda_name(interner: &Interner, prefix: &str, owner: Option<SymId>, name: Sy
     }
 }
 
+struct PlanShape {
+    kir_signature: KirTypeId,
+    params: Vec<MonoTy>,
+    ret: MonoTy,
+    fallible: Option<FallibleInfo>,
+    receiver: Option<ReceiverMode>,
+    receiver_ty: Option<MonoTy>,
+    this_ty: Option<KirTypeId>,
+    sret: Option<SretPlan>,
+}
+
+impl PlanShape {
+    fn into_plan(self, signature: &FunctionSignature, lambda: KirLambdaId) -> FuncPlan {
+        FuncPlan {
+            lambda,
+            params: self.params,
+            param_modes: signature.param_modes.clone(),
+            ret: self.ret,
+            fallible: self.fallible,
+            receiver: self.receiver,
+            receiver_ty: self.receiver_ty,
+            this_ty: self.this_ty,
+            sret: self.sret,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_shape(
     builder: &mut KirBuilder,
-    typed: &TypedModule,
-    interner: &Interner,
+    arena: &GlobalTypeArena,
+    mono: &mut MonoRuntime,
+    module_idx: usize,
     state_ty: KirTypeId,
     signature: &FunctionSignature,
     owner: Option<SymId>,
     receiver_mode: Option<ReceiverMode>,
-) -> PlanShape {
-    let param_types = signature
-        .params
-        .iter()
-        .zip(&signature.param_modes)
-        .map(|(ty, mode)| {
-            let ty = erase_enum(ty, &typed.enums);
-            kir_param_type_of(builder, &ty, *mode, &typed.types, interner)
-        })
-        .collect::<Vec<_>>();
-    let semantic_ret = signature.ret.clone();
-    let value_ret = kir_value_type_of(
-        builder,
-        &erase_enum(&semantic_ret, &typed.enums),
-        &typed.types,
-        interner,
-    );
-    let sret = match &semantic_ret {
-        Ty::Aggregate(type_id) => {
-            let struct_ty = kir_struct_type_of(builder, *type_id, &typed.types, interner);
-            let ptr_ty = builder.ty(KirType::Ptr {
-                pointee: struct_ty,
-                mutable: true,
-            });
-            Some(SretPlan { struct_ty, ptr_ty })
-        }
-        _ => None,
+    subst: &[MonoTy],
+) -> Result<PlanShape, LowerError> {
+    let mut params = Vec::with_capacity(signature.params.len());
+    let mut param_types = Vec::with_capacity(signature.params.len());
+    for (ty, mode) in signature.params.iter().zip(&signature.param_modes) {
+        let mono_ty = mono_substituted(arena, module_idx, subst, ty);
+        param_types.push(kir_param_from_mono(builder, arena, mono, &mono_ty, *mode)?);
+        params.push(mono_ty);
+    }
+    let ret = mono_substituted(arena, module_idx, subst, &signature.ret);
+    let value_ret = kir_type_from_mono(builder, arena, mono, &ret)?;
+    let sret = if super::types::monoty_is_aggregate(&ret) {
+        let struct_ty = kir_struct_from_mono(builder, arena, mono, &ret)?;
+        let ptr_ty = builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        });
+        Some(SretPlan { struct_ty, ptr_ty })
+    } else {
+        None
     };
     let (receiver, receiver_ty, this_ty) = match (owner, receiver_mode) {
         (Some(owner), Some(mode)) if mode != ReceiverMode::Static => {
-            let receiver_ty = typed
-                .types
-                .iter()
-                .find(|(_, info)| info.name == owner)
-                .map(|(type_id, _)| Ty::Aggregate(type_id));
-            let this_ty = match &receiver_ty {
-                Some(Ty::Aggregate(type_id)) => {
-                    let struct_ty = kir_struct_type_of(builder, *type_id, &typed.types, interner);
-                    Some(builder.ty(KirType::Ptr {
-                        pointee: struct_ty,
-                        mutable: !matches!(mode, ReceiverMode::In),
-                    }))
-                }
-                _ => None,
+            let receiver_mono = match arena.type_global_of(module_idx, owner) {
+                Some(gid) if subst.is_empty() => MonoTy::Aggregate(gid),
+                Some(gid) => MonoTy::GenericApp {
+                    base: gid,
+                    args: subst.to_vec(),
+                },
+                None => MonoTy::Never,
             };
-            (Some(mode), receiver_ty, this_ty)
+            let this_ty = if super::types::monoty_is_aggregate(&receiver_mono) {
+                let struct_ty = kir_struct_from_mono(builder, arena, mono, &receiver_mono)?;
+                Some(builder.ty(KirType::Ptr {
+                    pointee: struct_ty,
+                    mutable: !matches!(mode, ReceiverMode::In),
+                }))
+            } else {
+                None
+            };
+            (Some(mode), Some(receiver_mono), this_ty)
         }
         _ => (None, None, None),
     };
-    let fallible = signature.error_effects.first().map(|enum_id| {
-        let err_ty = typed
-            .enums
-            .get(*enum_id)
-            .map(|info| kir_value_type_of(builder, &info.backing, &typed.types, interner))
-            .unwrap_or_else(|| builder.ty_i32());
-        let ok_ty = sret.map(|plan| plan.ptr_ty).unwrap_or(value_ret);
-        let result_ty = builder.ty(KirType::Result {
-            ok: ok_ty,
-            err: err_ty,
-        });
-        FallibleInfo {
-            ok_ty,
-            ok_is_void: sret.is_none() && semantic_ret == Ty::Void,
-            err_ty,
-            result_ty,
+    let fallible = match signature.error_effects.first() {
+        Some(enum_id) => {
+            let err_mono = arena
+                .mono_enum(module_idx, enum_id.into_usize())
+                .map(MonoTy::Enum)
+                .unwrap_or(MonoTy::U8);
+            let err_ty = kir_scalar_backing(builder, arena, &err_mono);
+            let ok_ty = sret.map(|plan| plan.ptr_ty).unwrap_or(value_ret);
+            let result_ty = builder.ty(KirType::Result {
+                ok: ok_ty,
+                err: err_ty,
+            });
+            Some(FallibleInfo {
+                ok_ty,
+                ok_is_void: sret.is_none() && ret == MonoTy::Void,
+                err_ty,
+                result_ty,
+            })
         }
-    });
+        None => None,
+    };
     let signature_ret = match fallible {
         Some(info) => info.result_ty,
         None if sret.is_some() => builder.ty_void(),
@@ -189,12 +294,25 @@ fn plan_shape(
     signature_params.extend(param_types);
     signature_params.push(state_ty);
     let kir_signature = builder.ty_fn_sig(signature_params, vec![signature_ret, state_ty]);
-    PlanShape {
+    Ok(PlanShape {
         kir_signature,
+        params,
+        ret,
         fallible,
         receiver,
         receiver_ty,
         this_ty,
         sret,
-    }
+    })
+}
+
+fn kir_scalar_backing(builder: &mut KirBuilder, arena: &GlobalTypeArena, ty: &MonoTy) -> KirTypeId {
+    let backing = match ty {
+        MonoTy::Enum(id) => arena
+            .enum_info(*id)
+            .map(|info| info.backing_ty.clone())
+            .unwrap_or(MonoTy::U8),
+        other => other.clone(),
+    };
+    kir_scalar_from_mono(builder, &backing)
 }
