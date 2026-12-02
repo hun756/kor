@@ -22,6 +22,7 @@ impl Parser<'_> {
             | SyntaxKind::Class
             | SyntaxKind::Linear
             | SyntaxKind::Pinned
+            | SyntaxKind::Interface
             | SyntaxKind::Enum => {
                 let kind = self.type_decl_kind();
                 self.parse_type_contents();
@@ -36,6 +37,7 @@ impl Parser<'_> {
                             | SyntaxKind::Class
                             | SyntaxKind::Linear
                             | SyntaxKind::Pinned
+                            | SyntaxKind::Interface
                             | SyntaxKind::Enum
                     )
                 }) =>
@@ -118,6 +120,7 @@ impl Parser<'_> {
             };
             match token.kind {
                 SyntaxKind::Struct => return SyntaxKind::StructDecl,
+                SyntaxKind::Interface => return SyntaxKind::InterfaceDecl,
                 SyntaxKind::Enum => return SyntaxKind::EnumDecl,
                 SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
                     return SyntaxKind::ClassDecl;
@@ -232,13 +235,165 @@ impl Parser<'_> {
             self.parse_enum_block();
             return;
         }
+        if self.peek() == SyntaxKind::Interface {
+            self.bump();
+            self.expect(SyntaxKind::Ident);
+            self.parse_interface_block();
+            return;
+        }
         if self.peek() == SyntaxKind::Struct {
             self.bump();
         } else {
             self.expect(SyntaxKind::Class);
         }
         self.expect(SyntaxKind::Ident);
+        self.parse_generic_param_list_opt();
+        self.parse_conformance_list_opt();
         self.parse_field_block();
+    }
+
+    fn parse_interface_block(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        while !matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_interface_method();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+    }
+
+    fn parse_interface_method(&mut self) {
+        self.builder.start_node(SyntaxKind::InterfaceMethod.into());
+        self.parse_attributes();
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        self.consume_trivia();
+        while matches!(
+            self.peek(),
+            SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
+        ) {
+            if self.peek() == SyntaxKind::Inout
+                && self.peek_significant(1) == Some(SyntaxKind::LParen)
+            {
+                self.parse_field_proj();
+            } else {
+                self.bump();
+            }
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Func);
+        self.expect(SyntaxKind::Ident);
+        self.parse_param_list();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.parse_return_type();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Bang {
+            self.parse_effect_clause();
+        }
+        self.finish_statement();
+        self.builder.finish_node();
+    }
+
+    fn parse_generic_param_list_opt(&mut self) {
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::Lt {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::GenericParamList.into());
+        self.expect(SyntaxKind::Lt);
+        while !matches!(self.peek(), SyntaxKind::Gt | SyntaxKind::Eof) {
+            let before = self.position;
+            self.parse_generic_param();
+            if self.position == before {
+                self.bump();
+            }
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(SyntaxKind::Gt);
+        self.builder.finish_node();
+    }
+
+    fn parse_generic_param(&mut self) {
+        self.builder.start_node(SyntaxKind::GenericParam.into());
+        self.expect(SyntaxKind::Ident);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            self.parse_type_bound_list();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_type_bound_list(&mut self) {
+        self.builder.start_node(SyntaxKind::TypeBoundList.into());
+        self.parse_qual_ident();
+        loop {
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Plus {
+                self.bump();
+                self.parse_qual_ident();
+            } else {
+                break;
+            }
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_conformance_list_opt(&mut self) {
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::Colon {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::ConformanceList.into());
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_bound_list();
+        self.builder.finish_node();
+    }
+
+    pub(super) fn parse_type_arg_list_opt(&mut self) {
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::Lt {
+            return;
+        }
+        self.parse_type_arg_list();
+    }
+
+    pub(super) fn parse_type_arg_list(&mut self) {
+        self.builder.start_node(SyntaxKind::TypeArgList.into());
+        self.expect(SyntaxKind::Lt);
+        if self.peek() != SyntaxKind::Gt {
+            loop {
+                let before = self.position;
+                self.parse_type_ref();
+                if self.position == before {
+                    self.bump();
+                }
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(SyntaxKind::Gt);
+        self.builder.finish_node();
     }
 
     fn parse_enum_block(&mut self) {
@@ -475,6 +630,7 @@ impl Parser<'_> {
         }
         self.expect(SyntaxKind::Func);
         self.expect(SyntaxKind::Ident);
+        self.parse_generic_param_list_opt();
         self.parse_param_list();
         self.consume_trivia();
         if self.peek() == SyntaxKind::Colon {
@@ -586,6 +742,7 @@ impl Parser<'_> {
     pub(super) fn parse_type_ref(&mut self) {
         self.builder.start_node(SyntaxKind::TypeRef.into());
         self.parse_qual_ident();
+        self.parse_type_arg_list_opt();
         loop {
             self.consume_trivia();
             match self.peek() {
