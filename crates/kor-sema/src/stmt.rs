@@ -59,6 +59,48 @@ impl Checker<'_> {
                 );
                 Ty::Void
             }
+            HirStmtKind::MetaConst { name, ty, value } => {
+                let declared = self.ty_from_summary(Some(ty));
+                let env = crate::const_eval::ConstEnv {
+                    meta: &self.meta_values,
+                    consts: &self.const_params,
+                };
+                match crate::const_eval::eval_const_expr(self.hir, *value, &env) {
+                    Ok(crate::ty::ConstVal::Int(_)) if !declared.is_integer() => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            stmt.span,
+                            "meta const value does not match its declared type",
+                        );
+                    }
+                    Ok(crate::ty::ConstVal::Bool(_)) if declared != Ty::Bool => {
+                        self.error(
+                            DiagCode::TypeMismatch,
+                            stmt.span,
+                            "meta const value does not match its declared type",
+                        );
+                    }
+                    Ok(crate::ty::ConstVal::Param(_)) => {
+                        self.error(
+                            DiagCode::NonConstantMetaExpr,
+                            stmt.span,
+                            "meta const cannot depend on a generic parameter",
+                        );
+                    }
+                    Ok(value) => {
+                        self.meta_values.insert(*name, value);
+                        self.meta_types.insert(*name, declared);
+                    }
+                    Err(code) => {
+                        self.error(
+                            code,
+                            stmt.span,
+                            "meta const value must be a compile-time constant",
+                        );
+                    }
+                }
+                Ty::Void
+            }
             HirStmtKind::Return { value } => {
                 if self.defer_depth > 0 {
                     self.error(

@@ -202,6 +202,17 @@ impl Checker<'_> {
             Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
                 return self.type_flag(backing, linear, visited);
             }
+            Ty::Enum(id) => {
+                let Some(info) = self.enums.get(*id) else {
+                    return false;
+                };
+                return info.variants.iter().any(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .any(|field| field != ty && self.type_flag(field, linear, visited))
+                });
+            }
             _ => {}
         }
         let Ty::Aggregate(id) = ty else {
