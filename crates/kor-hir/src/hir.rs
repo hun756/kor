@@ -33,11 +33,13 @@ pub enum HirExprKind {
     },
     Call {
         callee: SymId,
+        type_args: Vec<TypeRefSummary>,
         args: Vec<HirExprId>,
     },
     MethodCall {
         receiver: HirExprId,
         method: SymId,
+        type_args: Vec<TypeRefSummary>,
         args: Vec<HirExprId>,
     },
     This,
@@ -83,7 +85,12 @@ pub enum HirExprKind {
     Inout(HirExprId),
     StructLit {
         type_name: SymId,
+        type_args: Vec<TypeRefSummary>,
         fields: Vec<(SymId, HirExprId)>,
+    },
+    TypeInst {
+        base: HirExprId,
+        type_args: Vec<TypeRefSummary>,
     },
     FieldAccess {
         base: HirExprId,
@@ -229,6 +236,7 @@ pub enum DeferKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirFunc {
     pub name: SymId,
+    pub generic_params: Vec<HirGenericParam>,
     pub params: Vec<ParamSig>,
     pub ret_ty: Option<TypeRefSummary>,
     pub effects: crate::item::EffectRowSummary,
@@ -246,8 +254,35 @@ pub struct HirTypeDecl {
     pub name: SymId,
     pub kind: TypeDeclKind,
     pub visibility: Visibility,
+    pub generic_params: Vec<HirGenericParam>,
+    pub conforms_to: Vec<Vec<SymId>>,
     pub fields: Vec<HirFieldDecl>,
     pub methods: Vec<HirFuncId>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirGenericParam {
+    pub name: SymId,
+    pub bounds: Vec<Vec<SymId>>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirInterfaceDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub methods: Vec<HirInterfaceMethod>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirInterfaceMethod {
+    pub name: SymId,
+    pub receiver_mode: Option<ReceiverMode>,
+    pub params: Vec<ParamSig>,
+    pub ret_ty: Option<TypeRefSummary>,
+    pub effects: crate::item::EffectRowSummary,
     pub span: TextSpan,
 }
 
@@ -273,6 +308,7 @@ pub struct HirModule {
     pub stmts: Arena<HirStmt>,
     pub functions: Arena<HirFunc>,
     pub types: Arena<HirTypeDecl>,
+    pub interfaces: Arena<HirInterfaceDecl>,
     pub enums: Arena<HirEnumDecl>,
 }
 
@@ -283,6 +319,7 @@ impl Default for HirModule {
             stmts: Arena::new(),
             functions: Arena::new(),
             types: Arena::new(),
+            interfaces: Arena::new(),
             enums: Arena::new(),
         }
     }
