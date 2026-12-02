@@ -7,16 +7,17 @@ use kor_syntax::{AstNode, NodeOrToken, SyntaxKind, ast};
 
 use crate::hash::{interface_hash, item_tree_hash};
 use crate::hir::{
-    BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirExpr, HirExprId, HirExprKind,
-    HirFieldDecl, HirFunc, HirFuncId, HirGenericParam, HirInterfaceDecl, HirInterfaceMethod,
-    HirModule, HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl,
-    UnaryOp,
+    BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirEnumVariant, HirExpr, HirExprId,
+    HirExprKind, HirFieldDecl, HirFunc, HirFuncId, HirGenericParam, HirGenericParamKind,
+    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirModule, HirStmt, HirStmtId,
+    HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl, UnaryOp,
 };
 use crate::item::{
-    EnumDeclSummary, ExportFuncSummary, FieldDeclSummary, FuncSigItem, GenericParamSummary,
-    ImportItemSummary, InterfaceDeclSummary, ItemTree, KriInterface, PROFILE_FREESTANDING,
-    PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode,
-    TypeDeclKind, TypeDeclSummary, TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
+    ArrayLenSummary, EnumDeclSummary, EnumVariantSummary, ExportFuncSummary, FieldDeclSummary,
+    FuncSigItem, GenericParamSummary, HirGenericArg, ImportItemSummary, InterfaceDeclSummary,
+    ItemTree, KriInterface, MetaConstSummary, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE,
+    PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeDeclSummary,
+    TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -61,6 +62,7 @@ pub fn lower_cst_to_hir(
     let mut types = Vec::new();
     let mut interfaces = Vec::new();
     let mut enums = Vec::new();
+    let mut meta_consts = Vec::new();
     let mut units = Vec::new();
     let mut functions = Vec::new();
     for item in root.items() {
@@ -80,6 +82,8 @@ pub fn lower_cst_to_hir(
         } else if let Some(enum_decl) = item.enum_decl() {
             let summary = lowerer.lower_enum_decl(&enum_decl);
             enums.push(summary);
+        } else if let Some(meta) = item.meta_const_decl() {
+            meta_consts.push(lowerer.lower_meta_const_decl(&meta));
         } else if let Some(unit_decl) = item.unit_decl() {
             units.push(lower_unit_decl(&unit_decl, interner));
         } else if let Some(affine) = item.affine_unit_decl() {
@@ -99,6 +103,7 @@ pub fn lower_cst_to_hir(
         &types,
         &interfaces,
         &enums,
+        &meta_consts,
         &units,
         &functions,
     );
@@ -109,6 +114,7 @@ pub fn lower_cst_to_hir(
         types,
         interfaces,
         enums,
+        meta_consts,
         units,
         functions,
         hash: item_hash,
@@ -162,6 +168,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .cloned()
         .collect::<Vec<_>>();
     exported_enums.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_meta_consts = item_tree
+        .meta_consts
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_meta_consts.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let mut exported_units = item_tree
         .units
         .iter()
@@ -177,6 +190,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported_types,
         &exported_interfaces,
         &exported_enums,
+        &exported_meta_consts,
         &exported_units,
     );
     let mut transitive_effects = BTreeSet::new();
@@ -190,6 +204,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         exported_types,
         exported_interfaces,
         exported_enums,
+        exported_meta_consts,
         exported_units,
         transitive_effects,
         kri_hash,
@@ -406,21 +421,45 @@ impl HirLowerer<'_> {
         let mut summaries = Vec::new();
         let mut hirs = Vec::new();
         for param in list.generic_params() {
-            let Some(token) = param.name() else {
+            if let Some(meta) = param.const_generic_param() {
+                let Some(token) = meta.name() else {
+                    continue;
+                };
+                let name = self.interner.intern(token.text());
+                let meta_ty = type_ref_summary(meta.ty().as_ref());
+                summaries.push(GenericParamSummary {
+                    name,
+                    bounds: Vec::new(),
+                    meta_ty: Some(meta_ty.clone()),
+                });
+                hirs.push(HirGenericParam {
+                    name,
+                    kind: HirGenericParamKind::MetaConst { ty: meta_ty },
+                    span: span_of(param.syntax()),
+                });
+                continue;
+            }
+            let Some(plain) = param.type_generic_param() else {
+                continue;
+            };
+            let Some(token) = plain.name() else {
                 continue;
             };
             let name = self.interner.intern(token.text());
-            let bounds = param
+            let bounds = plain
                 .type_bound_list()
                 .map(|list| self.bound_list(&list))
                 .unwrap_or_default();
             summaries.push(GenericParamSummary {
                 name,
                 bounds: bounds.clone(),
+                meta_ty: None,
             });
             hirs.push(HirGenericParam {
                 name,
-                bounds: vec![bounds],
+                kind: HirGenericParamKind::Type {
+                    bounds: vec![bounds],
+                },
                 span: span_of(param.syntax()),
             });
         }
@@ -515,7 +554,7 @@ impl HirLowerer<'_> {
         )
     }
 
-    fn params_of(&self, list: ast::ParamList) -> Vec<ParamSig> {
+    fn params_of(&mut self, list: ast::ParamList) -> Vec<ParamSig> {
         list.params()
             .map(|param| ParamSig {
                 name: param
@@ -523,7 +562,7 @@ impl HirLowerer<'_> {
                     .map(|token| self.interner.intern(token.text()))
                     .unwrap_or_else(|| self.interner.intern("<missing>")),
                 mode: param_mode(&param),
-                ty: type_ref_summary(param.ty().as_ref()),
+                ty: self.type_ref(param.ty().as_ref()),
             })
             .collect()
     }
@@ -555,25 +594,76 @@ impl HirLowerer<'_> {
             .map(|token| self.interner.intern(token.text()))
             .unwrap_or_else(|| self.interner.intern("<missing>"));
         let visibility = visibility_of(decl.visibility());
-        let backing_ty = decl.backing().as_ref().map(|ty| type_ref_summary(Some(ty)));
-        let variants = decl
-            .enum_variants()
-            .filter_map(|variant| variant.name())
-            .map(|token| self.interner.intern(token.text()))
-            .collect::<Vec<_>>();
+        let backing_ty = decl.backing().as_ref().map(|ty| self.type_ref(Some(ty)));
+        let mut summaries = Vec::new();
+        let mut hirs = Vec::new();
+        for variant in decl.enum_variants() {
+            let Some(token) = variant.name() else {
+                continue;
+            };
+            let variant_name = self.interner.intern(token.text());
+            let fields = variant
+                .variant_payload()
+                .map(|payload| {
+                    payload
+                        .type_refs()
+                        .map(|ty| self.type_ref(Some(&ty)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            summaries.push(EnumVariantSummary {
+                name: variant_name,
+                fields: fields.clone(),
+            });
+            hirs.push(HirEnumVariant {
+                name: variant_name,
+                fields,
+                span: span_of(variant.syntax()),
+            });
+        }
         self.module.enums.alloc(HirEnumDecl {
             name,
             visibility,
             backing_ty: backing_ty.clone(),
-            variants: variants.clone(),
+            variants: hirs,
             span,
         });
         EnumDeclSummary {
             name,
             visibility,
             backing_ty,
-            variants,
+            variants: summaries,
             span,
+        }
+    }
+
+    fn lower_meta_const_decl(&mut self, decl: &ast::MetaConstDecl) -> MetaConstSummary {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let ty = self.type_ref(decl.ty().as_ref());
+        let value = decl
+            .value()
+            .map(|expression| self.lower_expr(&expression))
+            .unwrap_or_else(|| self.lower_missing(span));
+        let value_text = decl
+            .value()
+            .map(|expression| expression.syntax().text().to_string().trim().to_string())
+            .unwrap_or_default();
+        self.module.meta_consts.alloc(HirMetaConstDecl {
+            name,
+            visibility: visibility_of(decl.visibility()),
+            ty: ty.clone(),
+            value,
+            span,
+        });
+        MetaConstSummary {
+            name,
+            visibility: visibility_of(decl.visibility()),
+            ty,
+            value_text,
         }
     }
 
@@ -583,7 +673,7 @@ impl HirLowerer<'_> {
             .name()
             .map(|token| self.interner.intern(token.text()))
             .unwrap_or_else(|| self.interner.intern("<missing>"));
-        let ty = type_ref_summary(field.ty().as_ref());
+        let ty = self.type_ref(field.ty().as_ref());
         (
             FieldDeclSummary {
                 visibility,
@@ -624,7 +714,7 @@ impl HirLowerer<'_> {
                             .map(|token| self.interner.intern(token.text()))
                             .unwrap_or_else(|| self.interner.intern("<missing>")),
                         mode: param_mode(&param),
-                        ty: type_ref_summary(param.ty().as_ref()),
+                        ty: self.type_ref(param.ty().as_ref()),
                     })
                     .collect::<Vec<_>>()
             })
@@ -632,7 +722,7 @@ impl HirLowerer<'_> {
         let ret_ty = func
             .return_type()
             .and_then(|return_type| return_type.ty())
-            .map(|ty| type_ref_summary(Some(&ty)));
+            .map(|ty| self.type_ref(Some(&ty)));
         let effects = func
             .effect_clause()
             .map(|clause| effect_row(&clause, self.interner))
@@ -707,7 +797,7 @@ impl HirLowerer<'_> {
                     .name()
                     .map(|token| self.interner.intern(token.text()))
                     .unwrap_or_else(|| self.interner.intern("<missing>")),
-                ty: binding.ty().as_ref().map(|ty| type_ref_summary(Some(ty))),
+                ty: binding.ty().as_ref().map(|ty| self.type_ref(Some(ty))),
                 init: binding
                     .value()
                     .map(|expression| self.lower_expr(&expression))
@@ -720,8 +810,20 @@ impl HirLowerer<'_> {
                     .name()
                     .map(|token| self.interner.intern(token.text()))
                     .unwrap_or_else(|| self.interner.intern("<missing>")),
-                ty: binding.ty().as_ref().map(|ty| type_ref_summary(Some(ty))),
+                ty: binding.ty().as_ref().map(|ty| self.type_ref(Some(ty))),
                 init: binding
+                    .value()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span)),
+            }
+        } else if let Some(meta) = stmt.meta_const_decl() {
+            HirStmtKind::MetaConst {
+                name: meta
+                    .name()
+                    .map(|token| self.interner.intern(token.text()))
+                    .unwrap_or_else(|| self.interner.intern("<missing>")),
+                ty: self.type_ref(meta.ty().as_ref()),
+                value: meta
                     .value()
                     .map(|expression| self.lower_expr(&expression))
                     .unwrap_or_else(|| self.lower_missing(span)),
@@ -799,25 +901,75 @@ impl HirLowerer<'_> {
     }
 
     fn split_type_inst(
-        &self,
+        &mut self,
         expression: Option<ast::Expr>,
-    ) -> (Option<ast::Expr>, Vec<TypeRefSummary>) {
+    ) -> (Option<ast::Expr>, Vec<HirGenericArg>) {
         if let Some(expression) = &expression
             && let Some(inst) = expression.type_inst_expr()
         {
             let type_args = inst
                 .type_arg_list()
-                .map(|list| self.type_args(&list))
+                .map(|list| self.generic_args(&list))
                 .unwrap_or_default();
             return (inst.base(), type_args);
         }
         (expression, Vec::new())
     }
 
-    fn type_args(&self, list: &ast::TypeArgList) -> Vec<TypeRefSummary> {
-        list.type_refs()
-            .map(|ty| type_ref_summary(Some(&ty)))
+    fn generic_args(&mut self, list: &ast::TypeArgList) -> Vec<HirGenericArg> {
+        list.generic_args()
+            .map(|arg| {
+                if let Some(ty) = arg.type_ref() {
+                    HirGenericArg::Type(self.type_ref(Some(&ty)))
+                } else if let Some(literal) = arg.literal() {
+                    generic_arg_literal(&literal)
+                } else {
+                    HirGenericArg::Type(type_ref_summary(None))
+                }
+            })
             .collect()
+    }
+
+    fn type_ref(&mut self, ty: Option<&ast::TypeRef>) -> TypeRefSummary {
+        let Some(ty) = ty else {
+            return type_ref_summary(None);
+        };
+        let type_args = ty
+            .type_arg_list()
+            .map(|list| self.generic_args(&list))
+            .unwrap_or_default();
+        let array_len = ty
+            .type_suffixs()
+            .find_map(|suffix| suffix.array_suffix())
+            .and_then(|array| {
+                let len = array.len()?;
+                if let Some(literal) = len.literal()
+                    && let Some(token) = literal.int_number()
+                    && let Ok(value) = token.text().parse::<u64>()
+                {
+                    return Some(ArrayLenSummary::Literal(value));
+                }
+                let text = len.syntax().text().to_string().trim().to_string();
+                let expr = self.lower_expr(&len);
+                Some(ArrayLenSummary::Expr { expr, text })
+            });
+        TypeRefSummary {
+            name: ty
+                .qual_ident()
+                .map(|path| path.syntax().text().to_string())
+                .unwrap_or_else(|| "i32".into()),
+            type_args,
+            pointer: ty
+                .type_suffixs()
+                .any(|suffix| suffix.ptr_suffix().is_some()),
+            optional: ty
+                .type_suffixs()
+                .any(|suffix| suffix.opt_suffix().is_some()),
+            slice: ty
+                .type_suffixs()
+                .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.ro().is_none())),
+            array_len,
+        }
     }
 
     fn lower_expr(&mut self, expression: &ast::Expr) -> HirExprId {
@@ -925,7 +1077,7 @@ impl HirLowerer<'_> {
                 .collect();
             let type_args = struct_lit
                 .type_arg_list()
-                .map(|list| self.type_args(&list))
+                .map(|list| self.generic_args(&list))
                 .unwrap_or_default();
             HirExprKind::StructLit {
                 type_name,
@@ -981,7 +1133,7 @@ impl HirLowerer<'_> {
                 .unwrap_or_else(|| self.lower_missing(span));
             let type_args = inst
                 .type_arg_list()
-                .map(|list| self.type_args(&list))
+                .map(|list| self.generic_args(&list))
                 .unwrap_or_default();
             HirExprKind::TypeInst { base, type_args }
         } else if let Some(field) = expression.field_expr() {
@@ -1042,10 +1194,11 @@ impl HirLowerer<'_> {
                 span,
             }
         } else if let Some(array_lit) = expression.array_lit_expr() {
-            if let Some(count) = array_lit
-                .repeat_count()
-                .and_then(|token| token.text().parse::<u64>().ok())
-            {
+            if array_lit.semicolon().is_some() {
+                let count = array_lit
+                    .repeat_count()
+                    .map(|expression| self.lower_expr(&expression))
+                    .unwrap_or_else(|| self.lower_missing(span));
                 HirExprKind::ArrayRepeat {
                     value: array_lit
                         .repeat_value()
@@ -1181,10 +1334,61 @@ impl HirLowerer<'_> {
     }
 
     fn lower_switch_pattern(&mut self, pattern: &ast::SwitchPattern) -> HirSwitchPattern {
+        if let Some(variant) = pattern.variant_pattern() {
+            let bindings = variant
+                .pattern_bindings()
+                .map(|binding| {
+                    let text = binding.name().map(|token| token.text().to_string());
+                    match text.as_deref() {
+                        Some("_") | None => None,
+                        Some(name) => Some(self.interner.intern(name)),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let path = variant.path();
+            if let Some(dot) = path
+                .as_ref()
+                .and_then(|path| ast::DotVariant::cast(path.clone()))
+                && let Some(name) = dot.name()
+            {
+                return HirSwitchPattern::DotVariant {
+                    variant: self.interner.intern(name.text()),
+                    bindings: Some(bindings),
+                };
+            }
+            if let Some(qual) = path
+                .as_ref()
+                .and_then(|path| ast::QualIdent::cast(path.clone()))
+            {
+                let text = qual.syntax().text().to_string();
+                let parts = text
+                    .split('.')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>();
+                if let [enum_name, variant] = parts.as_slice() {
+                    return HirSwitchPattern::EnumVariant {
+                        enum_name: self.interner.intern(enum_name),
+                        variant: self.interner.intern(variant),
+                        bindings: Some(bindings),
+                    };
+                }
+                if let [name] = parts.as_slice() {
+                    return HirSwitchPattern::DotVariant {
+                        variant: self.interner.intern(name),
+                        bindings: Some(bindings),
+                    };
+                }
+            }
+            return HirSwitchPattern::Wildcard;
+        }
         if let Some(variant) = pattern.dot_variant()
             && let Some(name) = variant.name()
         {
-            return HirSwitchPattern::DotVariant(self.interner.intern(name.text()));
+            return HirSwitchPattern::DotVariant {
+                variant: self.interner.intern(name.text()),
+                bindings: None,
+            };
         }
         if let Some(qual) = pattern.qual_ident() {
             let text = qual.syntax().text().to_string();
@@ -1195,10 +1399,14 @@ impl HirLowerer<'_> {
                 .collect::<Vec<_>>();
             return match parts.as_slice() {
                 ["_"] => HirSwitchPattern::Wildcard,
-                [name] => HirSwitchPattern::DotVariant(self.interner.intern(name)),
+                [name] => HirSwitchPattern::DotVariant {
+                    variant: self.interner.intern(name),
+                    bindings: None,
+                },
                 [enum_name, variant] => HirSwitchPattern::EnumVariant {
                     enum_name: self.interner.intern(enum_name),
                     variant: self.interner.intern(variant),
+                    bindings: None,
                 },
                 _ => HirSwitchPattern::Wildcard,
             };
@@ -1302,8 +1510,16 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
         type_args: ty
             .type_arg_list()
             .map(|list| {
-                list.type_refs()
-                    .map(|arg| type_ref_summary(Some(&arg)))
+                list.generic_args()
+                    .map(|arg| {
+                        if let Some(inner) = arg.type_ref() {
+                            HirGenericArg::Type(type_ref_summary(Some(&inner)))
+                        } else if let Some(literal) = arg.literal() {
+                            generic_arg_literal(&literal)
+                        } else {
+                            HirGenericArg::Type(type_ref_summary(None))
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -1316,12 +1532,28 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
         slice: ty
             .type_suffixs()
             .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.ro().is_none())),
-        array_len: ty.type_suffixs().find_map(|suffix| {
-            suffix
-                .array_suffix()
-                .and_then(|array| array.len())
-                .and_then(|token| token.text().parse::<u64>().ok())
-        }),
+        array_len: ty
+            .type_suffixs()
+            .find_map(|suffix| suffix.array_suffix())
+            .and_then(|array| array.len())
+            .and_then(|expr| {
+                let literal = expr.literal()?;
+                let token = literal.int_number()?;
+                let value = token.text().parse::<u64>().ok()?;
+                Some(ArrayLenSummary::Literal(value))
+            }),
+    }
+}
+
+fn generic_arg_literal(literal: &ast::Literal) -> HirGenericArg {
+    if let Some(token) = literal.int_number() {
+        HirGenericArg::Int(parse_int(token.text()).unwrap_or(0))
+    } else if literal.true_().is_some() {
+        HirGenericArg::Bool(true)
+    } else if literal.false_().is_some() {
+        HirGenericArg::Bool(false)
+    } else {
+        HirGenericArg::Type(type_ref_summary(None))
     }
 }
 

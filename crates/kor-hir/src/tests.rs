@@ -56,6 +56,30 @@ fn export_enum_changes_kri() {
 }
 
 #[test]
+fn switch_payload_bindings_lower_to_hir() {
+    let (_, _, module) = lower(
+        "enum Shape: u8 { Empty, Circle(i32) }\nfunc area(s: Shape): i32 {\n  return switch s {\n    .Empty => 0\n    .Circle(r) => r\n  }\n}\n",
+    );
+    let function = module.functions.iter().next().unwrap().1;
+    let return_stmt = module.stmts[function.body.stmts[0]].kind.clone();
+    let HirStmtKind::Return { value: Some(value) } = return_stmt else {
+        panic!("expected a return value");
+    };
+    let HirExprKind::Switch { arms, .. } = &module.exprs[value].kind else {
+        panic!("expected a switch expression");
+    };
+    let HirSwitchPattern::DotVariant {
+        bindings: Some(bindings),
+        ..
+    } = &arms[1].pattern
+    else {
+        panic!("expected payload bindings, found {:?}", arms[1].pattern);
+    };
+    assert_eq!(bindings.len(), 1);
+    assert!(bindings[0].is_some());
+}
+
+#[test]
 fn guard_defer_throw_catch_lower_to_hir() {
     let (_, _, module) = lower(
         "func f(): i32 ! E {\n  defer { let a = 1 }\n  guard true else { throw E.Bad }\n  return try g() catch 0\n}\n",
