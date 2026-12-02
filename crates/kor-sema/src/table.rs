@@ -170,9 +170,14 @@ pub(crate) fn ty_from_summary_generics(
     if summary.array_len.is_none() && summary.slice.is_none() && !summary.pointer {
         let symbol = interner.intern(summary.name.trim());
         if let Some(binding) = generics.get(&symbol) {
-            return match binding {
+            let ty = match binding {
                 GenericBinding::Type(ty) => ty.clone(),
                 GenericBinding::Const { .. } => Ty::Error,
+            };
+            return if summary.optional {
+                Ty::Option(Box::new(ty))
+            } else {
+                ty
             };
         }
         if summary.type_args.is_empty()
