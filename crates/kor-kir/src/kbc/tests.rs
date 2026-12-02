@@ -20,6 +20,57 @@ fn demo_omega() -> Omega {
 }
 
 #[test]
+fn kbc_round_trips_slice_memory_ops() {
+    let mut builder = KirBuilder::new("slice-mem-kbc");
+    let u8_ty = builder.ty(crate::types::KirType::U8);
+    let slice_ty = builder.ty(crate::types::KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let slice_ptr_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: slice_ty,
+        mutable: true,
+    });
+    let state_ty = builder.ty_state_mem();
+    let state = builder.alloc_value(state_ty);
+    let ptr = builder.alloc_value(slice_ptr_ty);
+    let slice = builder.alloc_value(slice_ty);
+    let region = builder.begin_region(vec![state, ptr, slice]).unwrap();
+    let stored = builder
+        .emit_op(
+            crate::ir::KirOp::MemStore {
+                mem: state,
+                ptr,
+                value: slice,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            crate::ir::KirOp::MemLoad { mem: stored, ptr },
+            vec![slice_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(region, vec![loaded[0], loaded[1]])
+        .unwrap();
+    let sig = builder.ty_fn_sig(
+        vec![state_ty, slice_ptr_ty, slice_ty],
+        vec![slice_ty, state_ty],
+    );
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    let omega = builder.finish();
+
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert_eq!(decoded.omega.nodes.len(), omega.nodes.len());
+    assert!(crate::verify::verify_module(&decoded.omega, u64::MAX).is_ok());
+    assert!(crate::text::emit_text(&decoded.omega).contains("slice<@t"));
+}
+
+#[test]
 fn kbc_round_trips() {
     let omega = demo_omega();
     let bytes = emit_kbc(&omega, u64::MAX).unwrap();
