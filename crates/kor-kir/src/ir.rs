@@ -92,6 +92,12 @@ pub enum KirOp {
     AddSat(KirValId, KirValId),
     SubSat(KirValId, KirValId),
     MulSat(KirValId, KirValId),
+    BitAnd(KirValId, KirValId),
+    BitOr(KirValId, KirValId),
+    BitXor(KirValId, KirValId),
+    BitNot(KirValId),
+    ShlExact(KirValId, KirValId),
+    ShrExact(KirValId, KirValId),
     CmpEq(KirValId, KirValId),
     CmpNe(KirValId, KirValId),
     CmpSlt(KirValId, KirValId),
@@ -235,6 +241,11 @@ impl KirOp {
             | Self::AddSat(a, b)
             | Self::SubSat(a, b)
             | Self::MulSat(a, b)
+            | Self::BitAnd(a, b)
+            | Self::BitOr(a, b)
+            | Self::BitXor(a, b)
+            | Self::ShlExact(a, b)
+            | Self::ShrExact(a, b)
             | Self::CmpEq(a, b)
             | Self::CmpNe(a, b)
             | Self::CmpSlt(a, b)
@@ -255,6 +266,7 @@ impl KirOp {
             Self::ExternCall { args, .. } => args.clone(),
             Self::GlobalDataAddr { .. } | Self::PtrNull { .. } => Vec::new(),
             Self::PtrIsNull(value) => vec![*value],
+            Self::BitNot(value) => vec![*value],
             Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
