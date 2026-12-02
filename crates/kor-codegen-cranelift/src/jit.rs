@@ -3,6 +3,7 @@
 //! The only module allowed to execute JIT function pointers.
 
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
@@ -37,6 +38,24 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol(
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
+    );
+    builder.symbol("kor_rt_argc", kor_rt_argc as *const () as *const u8);
+    builder.symbol("kor_rt_argv_len", kor_rt_argv_len as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_argv_copy",
+        kor_rt_argv_copy as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_file_size",
+        kor_rt_file_size as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_file_read_into",
+        kor_rt_file_read_into as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_file_write",
+        kor_rt_file_write as *const () as *const u8,
     );
     let mut module = JITModule::new(builder);
     let func_ids = declare_lambdas(&mut module, omega)?;
@@ -117,6 +136,116 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
 
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
+}
+
+static JIT_ARGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn args_store() -> &'static Mutex<Vec<String>> {
+    JIT_ARGS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn set_jit_args(args: Vec<String>) {
+    if let Ok(mut stored) = args_store().lock() {
+        *stored = args;
+    }
+}
+
+unsafe extern "C" fn kor_rt_argc() -> usize {
+    args_store().lock().map(|args| args.len()).unwrap_or(0)
+}
+
+unsafe extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
+    args_store()
+        .lock()
+        .ok()
+        .and_then(|args| args.get(idx).map(String::len))
+        .unwrap_or(0)
+}
+
+unsafe extern "C" fn kor_rt_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+    if dst.is_null() {
+        return 0;
+    }
+    let Ok(args) = args_store().lock() else {
+        return 0;
+    };
+    let Some(arg) = args.get(idx) else {
+        return 0;
+    };
+    let len = arg.len().min(cap);
+    // SAFETY: the caller guarantees `dst` is writable for `cap` bytes and
+    // the copy is bounded by `len <= cap`.
+    unsafe { std::ptr::copy_nonoverlapping(arg.as_ptr(), dst, len) };
+    len
+}
+
+fn raw_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes a readable buffer of at least `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(std::path::PathBuf::from(text))
+}
+
+unsafe extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+    let Some(path) = raw_path(path_ptr, path_len) else {
+        return -2;
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) => i64::try_from(metadata.len()).unwrap_or(-2),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+unsafe extern "C" fn kor_rt_file_read_into(
+    path_ptr: *const u8,
+    path_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(path) = raw_path(path_ptr, path_len) else {
+        return -2;
+    };
+    if dst.is_null() {
+        return -2;
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() <= cap => {
+            // SAFETY: `dst` is writable for `cap` bytes and `bytes.len() <= cap`.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            i64::try_from(bytes.len()).unwrap_or(-2)
+        }
+        Ok(_) => -3,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+unsafe extern "C" fn kor_rt_file_write(
+    path_ptr: *const u8,
+    path_len: usize,
+    src: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(path) = raw_path(path_ptr, path_len) else {
+        return -2;
+    };
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        if src.is_null() {
+            return -2;
+        }
+        // SAFETY: the caller passes a readable buffer of `len` bytes.
+        unsafe { std::slice::from_raw_parts(src, len) }
+    };
+    match std::fs::write(path, bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
 }
 
 impl JitCompiledModule {
