@@ -696,6 +696,7 @@ fn empty_item_tree() -> ItemTree {
         types: Vec::new(),
         interfaces: Vec::new(),
         enums: Vec::new(),
+        meta_consts: Vec::new(),
         units: Vec::new(),
         functions: Vec::new(),
         hash: ContentHash::of_bytes(b""),
@@ -733,6 +734,9 @@ fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
     if item.interfaces.iter().any(|decl| decl.name == name) {
         return Some(ImportedKind::Interface);
     }
+    if item.meta_consts.iter().any(|decl| decl.name == name) {
+        return Some(ImportedKind::MetaConst);
+    }
     if item.types.iter().any(|ty| ty.name == name) {
         return Some(ImportedKind::Type);
     }
@@ -759,6 +763,10 @@ fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Interface => item
             .interfaces
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::MetaConst => item
+            .meta_consts
             .iter()
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Enum => item

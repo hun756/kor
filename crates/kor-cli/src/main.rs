@@ -342,6 +342,9 @@ fn import_kind(item: &kor_hir::ItemTree, name: kor_base::SymId) -> Option<kor_se
     if item.interfaces.iter().any(|decl| decl.name == name) {
         return Some(kor_sema::ImportedKind::Interface);
     }
+    if item.meta_consts.iter().any(|decl| decl.name == name) {
+        return Some(kor_sema::ImportedKind::MetaConst);
+    }
     if item.types.iter().any(|ty| ty.name == name) {
         return Some(kor_sema::ImportedKind::Type);
     }
@@ -373,6 +376,10 @@ fn import_exported(
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Interface => item
             .interfaces
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::MetaConst => item
+            .meta_consts
             .iter()
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Enum => item
