@@ -71,6 +71,102 @@ pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
 }
 
+#[no_mangle]
+pub extern "C" fn kor_rt_argc() -> usize {
+    std::env::args_os().count()
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
+    std::env::args_os()
+        .nth(idx)
+        .map(|argument| argument.to_string_lossy().len())
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+    if dst.is_null() {
+        return 0;
+    }
+    let Some(argument) = std::env::args_os().nth(idx) else {
+        return 0;
+    };
+    let text = argument.to_string_lossy();
+    let len = text.len().min(cap);
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, len) };
+    len
+}
+
+fn shim_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(std::path::PathBuf::from(text))
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -2;
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) => i64::try_from(metadata.len()).unwrap_or(-2),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_read_into(
+    path_ptr: *const u8,
+    path_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -2;
+    };
+    if dst.is_null() {
+        return -2;
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() <= cap => {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            i64::try_from(bytes.len()).unwrap_or(-2)
+        }
+        Ok(_) => -3,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_write(
+    path_ptr: *const u8,
+    path_len: usize,
+    src: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -2;
+    };
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        if src.is_null() {
+            return -2;
+        }
+        unsafe { std::slice::from_raw_parts(src, len) }
+    };
+    match std::fs::write(path, bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 fn main() {
     let code = unsafe { kor_entry_main() };
     std::process::exit(code);
