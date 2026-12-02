@@ -52,7 +52,7 @@ pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
     if summary.pointer {
         ty = Ty::Ptr {
             inner: Box::new(ty),
-            mutable: true,
+            mutable: summary.pointer_mutable,
         };
     }
     if summary.optional {
@@ -164,14 +164,14 @@ pub(super) fn kir_type_from_mono(
         return Ok(builder.ty(KirType::Option(inner)));
     }
     if let MonoTy::Ptr { inner, mutable } = ty {
-        let pointee = kir_type_from_mono(builder, arena, mono, inner)?;
+        let pointee = kir_field_from_mono(builder, arena, mono, inner)?;
         return Ok(builder.ty(KirType::Ptr {
             pointee,
             mutable: *mutable,
         }));
     }
     if let MonoTy::Array { elem, len } = ty {
-        let elem_ty = kir_type_from_mono(builder, arena, mono, elem)?;
+        let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
         let (stride, align) = mono_size_align(arena, elem);
         let len = match len {
             MonoArrayLen::Concrete(value) => *value,
@@ -185,7 +185,7 @@ pub(super) fn kir_type_from_mono(
         }));
     }
     if let MonoTy::Slice { elem, mutable } = ty {
-        let elem_ty = kir_type_from_mono(builder, arena, mono, elem)?;
+        let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
         return Ok(builder.ty(KirType::Slice {
             elem: elem_ty,
             mutable: *mutable,
@@ -259,6 +259,11 @@ pub(super) fn kir_field_from_mono(
     {
         return kir_union_from_mono(builder, arena, mono, ty);
     }
+    if let MonoTy::Enum(id) = ty
+        && let Some(info) = arena.enum_info(*id)
+    {
+        return Ok(kir_scalar_from_mono(builder, &info.backing_ty));
+    }
     if let MonoTy::Array { elem, len } = ty {
         let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
         let (stride, align) = mono_size_align(arena, elem);
@@ -274,7 +279,7 @@ pub(super) fn kir_field_from_mono(
         }));
     }
     if let MonoTy::Ptr { inner, mutable } = ty {
-        let pointee = kir_type_from_mono(builder, arena, mono, inner)?;
+        let pointee = kir_field_from_mono(builder, arena, mono, inner)?;
         return Ok(builder.ty(KirType::Ptr {
             pointee,
             mutable: *mutable,
