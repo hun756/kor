@@ -494,6 +494,93 @@ fn emits_and_verifies_kbc_with_monomorphized_generics() {
 }
 
 #[test]
+fn runs_tagged_unions_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("tagged_unions/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 130"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_tagged_union_layout() {
+    let path = temp_kbc("tagged");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("tagged_unions/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("taggedunion"), "{text}");
+    assert!(text.contains("variant.field.ptr"), "{text}");
+    assert!(text.contains("tag.ptr"), "{text}");
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn runs_meta_const_and_generics_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("meta_const_and_generics/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 107"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn meta_consts_fully_erase_from_emitted_kir() {
+    let path = temp_kbc("meta-erasure");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("meta_const_and_generics/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("sumFixed__4"), "{text}");
+    assert!(text.contains("countTo__3"), "{text}");
+    assert!(text.contains("array<@t"), "{text}");
+    assert!(
+        !text.contains("meta"),
+        "meta consts must not survive in KIR: {text}"
+    );
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
 fn builds_generics_object_file() {
     let path = temp_obj("generics");
     let output = Command::new(env!("CARGO_BIN_EXE_kor"))
