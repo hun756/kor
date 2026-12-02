@@ -522,3 +522,132 @@ fn catch_on_a_new_line_continues_the_expression() {
             .any(|node| node.kind() == SyntaxKind::CatchExpr)
     );
 }
+
+#[test]
+fn comparison_operators_are_not_type_arguments() {
+    let source = "func f(a: i32, b: i32, c: i32, d: i32): bool => a < b && c > d\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    assert_eq!(
+        root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::TypeInstExpr)
+            .count(),
+        0
+    );
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let body = function.arrow_body().unwrap();
+    let and = body.expr().unwrap().binary_expr().unwrap();
+    assert_eq!(and.op().unwrap().kind(), SyntaxKind::AmpAmp);
+    assert!(and.left().unwrap().binary_expr().is_some());
+}
+
+#[test]
+fn if_condition_less_than_stays_a_comparison() {
+    let source = "func f(x: i32, y: i32): i32 {\n  if x < y { return 1 }\n  return 0\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    assert!(
+        root.descendants()
+            .all(|node| node.kind() != SyntaxKind::TypeArgList)
+    );
+}
+
+#[test]
+fn generic_call_type_arguments_parse_losslessly() {
+    let source = "func f(s: Square): i32 => doubleArea<Square>(s)\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let call = function
+        .arrow_body()
+        .unwrap()
+        .expr()
+        .unwrap()
+        .call_expr()
+        .unwrap();
+    let callee = call.callee().unwrap();
+    assert!(callee.type_inst_expr().is_some());
+}
+
+#[test]
+fn generic_method_receiver_parses_type_arguments() {
+    let source = "func f(): Pair<i32, i32> => Pair<i32, i32>.make(1, 2)\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let call = function
+        .arrow_body()
+        .unwrap()
+        .expr()
+        .unwrap()
+        .call_expr()
+        .unwrap();
+    assert!(call.callee().unwrap().field_expr().is_some());
+}
+
+#[test]
+fn generic_struct_literal_parses_type_arguments() {
+    let source = "func f(r: Rect, s: Square): Pair<Rect, Square> => Pair<Rect, Square> { first: r, second: s }\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let literal = function
+        .arrow_body()
+        .unwrap()
+        .expr()
+        .unwrap()
+        .struct_lit_expr()
+        .unwrap();
+    assert_eq!(literal.type_arg_list().unwrap().type_refs().count(), 2);
+}
+
+#[test]
+fn interface_and_generic_declarations_parse_losslessly() {
+    let source = "export interface Measurable {\n    func area(): i32\n}\n\nexport struct Pair<A, B> {\n    export first: A\n    export second: B\n}\n\nexport func doubleArea<T: Measurable>(item: T): i32 {\n    return item.area() * 2\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let interface = source_file
+        .items()
+        .find_map(|item| item.interface_decl())
+        .unwrap();
+    assert_eq!(interface.interface_methods().count(), 1);
+    let decl = source_file
+        .items()
+        .find_map(|item| item.struct_decl())
+        .unwrap();
+    assert_eq!(
+        decl.generic_param_list().unwrap().generic_params().count(),
+        2
+    );
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    assert!(
+        function
+            .generic_param_list()
+            .unwrap()
+            .generic_params()
+            .next()
+            .unwrap()
+            .type_bound_list()
+            .is_some()
+    );
+}
