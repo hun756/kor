@@ -143,7 +143,12 @@ impl Checker<'_> {
             .filter(|function| function.owner_type == Some(selector.name))
         {
             let signature = self.import_signature(remap, module, &function.signature);
-            let info = self.imported_info(module, &signature, function.receiver_mode.clone());
+            let info = self.imported_info(
+                module,
+                &signature,
+                function.receiver_mode.clone(),
+                &function.generic_params,
+            );
             self.methods.insert((selector.alias, function.name), info);
             self.imported_methods.insert(
                 (selector.alias, function.name),
@@ -176,7 +181,12 @@ impl Checker<'_> {
             return;
         };
         let signature = self.import_signature(remap, module, &function.signature);
-        let info = self.imported_info(module, &signature, function.receiver_mode.clone());
+        let info = self.imported_info(
+            module,
+            &signature,
+            function.receiver_mode.clone(),
+            &function.generic_params,
+        );
         self.functions.insert(selector.alias, info);
         self.imported_functions.insert(
             selector.alias,
@@ -242,7 +252,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
-            generic_params: BTreeMap::new(),
+            generic_params: generic_params_map(&function.generic_params),
         }
     }
 
@@ -251,6 +261,7 @@ impl Checker<'_> {
         module: &ImportedModule,
         signature: &FunctionSignature,
         receiver_mode: Option<ReceiverMode>,
+        generic_params: &[(SymId, Vec<SymId>)],
     ) -> FunctionInfo {
         let enum_names = module
             .typed
@@ -274,7 +285,7 @@ impl Checker<'_> {
             error_symbols,
             profiles: module.typed.profiles,
             receiver_mode,
-            generic_params: BTreeMap::new(),
+            generic_params: generic_params_map(generic_params),
         }
     }
 
@@ -431,4 +442,21 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::Type => 2,
         ImportedKind::Function => 3,
     }
+}
+
+fn generic_params_map(params: &[(SymId, Vec<SymId>)]) -> BTreeMap<SymId, Ty> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, (name, bounds))| {
+            (
+                *name,
+                Ty::TypeParam {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    name: *name,
+                    bounds: bounds.clone(),
+                },
+            )
+        })
+        .collect()
 }

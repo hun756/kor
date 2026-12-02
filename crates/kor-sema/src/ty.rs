@@ -9,7 +9,7 @@ use crate::layout::{TypeId, TypeInfo};
 
 pub type EnumId = kor_base::Idx<EnumInfo>;
 pub type InterfaceKey = SymId;
-pub type ModulePath = Vec<SymId>;
+pub(crate) type ModulePath = Vec<SymId>;
 
 pub(crate) fn normalize_dims(dims: &mut BTreeMap<String, i8>) {
     dims.retain(|_, exponent| *exponent != 0);
@@ -257,7 +257,7 @@ pub struct QualifiedSymbol {
 pub struct ImportedFunction {
     pub symbol: QualifiedSymbol,
     pub owner: Option<SymId>,
-    pub generic_params: Vec<SymId>,
+    pub generic_params: Vec<(SymId, Vec<SymId>)>,
     pub signature: FunctionSignature,
     pub receiver_mode: Option<ReceiverMode>,
 }
@@ -268,7 +268,7 @@ pub struct TypedFunction {
     pub name: SymId,
     pub visibility: Visibility,
     pub owner_type: Option<SymId>,
-    pub generic_params: Vec<SymId>,
+    pub generic_params: Vec<(SymId, Vec<SymId>)>,
     pub receiver_mode: Option<ReceiverMode>,
     pub signature: FunctionSignature,
 }

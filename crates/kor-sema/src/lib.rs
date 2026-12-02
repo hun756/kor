@@ -41,7 +41,8 @@ use ty::FunctionInfo;
 pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
 pub use ty::{
     EnumId, EnumInfo, FunctionSignature, ImportedFunction, InterfaceInfo, InterfaceKey,
-    InterfaceMethodInfo, QualifiedSymbol, Ty, TypedFunction, TypedModule,
+    InterfaceMethodInfo, QualifiedSymbol, Ty, TypedFunction, TypedModule, substitute_fields,
+    substitute_ty,
 };
 
 pub fn check_module(
@@ -318,7 +319,7 @@ impl Checker<'_> {
             name: function.name,
             visibility: function.visibility,
             owner_type: function.owner_type,
-            generic_params: info.generic_params.keys().copied().collect(),
+            generic_params: generic_param_list(&info.generic_params),
             receiver_mode: function.receiver_mode.clone(),
             signature: FunctionSignature {
                 params: info.params,
@@ -454,6 +455,21 @@ impl Checker<'_> {
         self.diagnostics
             .error(code, self.file, span.start, span.end, message);
     }
+}
+
+fn generic_param_list(params: &BTreeMap<SymId, Ty>) -> Vec<(SymId, Vec<SymId>)> {
+    let mut ordered = params
+        .iter()
+        .filter_map(|(name, ty)| match ty {
+            Ty::TypeParam { index, bounds, .. } => Some((*index, *name, bounds.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|(index, _, _)| *index);
+    ordered
+        .into_iter()
+        .map(|(_, name, bounds)| (name, bounds))
+        .collect()
 }
 
 fn function_info(
