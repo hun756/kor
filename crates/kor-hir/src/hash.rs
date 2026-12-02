@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 use kor_base::{ContentHash, Interner, SymId};
 
 use crate::item::{
-    EnumDeclSummary, ExportFuncSummary, FuncSigItem, GenericParamSummary, ImportItemSummary,
-    InterfaceDeclSummary, ProfileSet, ReceiverMode, TypeDeclSummary, TypeRefSummary,
-    UnitDeclSummary,
+    ArrayLenSummary, EnumDeclSummary, ExportFuncSummary, FuncSigItem, GenericParamSummary,
+    HirGenericArg, ImportItemSummary, InterfaceDeclSummary, MetaConstSummary, ProfileSet,
+    ReceiverMode, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -20,6 +20,7 @@ pub(crate) fn item_tree_hash(
     types: &[TypeDeclSummary],
     interfaces: &[InterfaceDeclSummary],
     enums: &[EnumDeclSummary],
+    meta_consts: &[MetaConstSummary],
     units: &[UnitDeclSummary],
     functions: &[FuncSigItem],
 ) -> ContentHash {
@@ -37,6 +38,9 @@ pub(crate) fn item_tree_hash(
     }
     for item in enums {
         write_enum_sig(&mut canonical, item, interner);
+    }
+    for meta in meta_consts {
+        write_meta_const_sig(&mut canonical, meta, interner);
     }
     for unit in units {
         write_unit_sig(&mut canonical, unit, interner);
@@ -56,6 +60,7 @@ pub(crate) fn interface_hash(
     types: &[TypeDeclSummary],
     interfaces: &[InterfaceDeclSummary],
     enums: &[EnumDeclSummary],
+    meta_consts: &[MetaConstSummary],
     units: &[UnitDeclSummary],
 ) -> ContentHash {
     let mut canonical = String::new();
@@ -106,6 +111,14 @@ pub(crate) fn interface_hash(
         write_enum_sig(&mut canonical, item, interner);
         let _ = writeln!(canonical, "export-enum {name}");
     }
+    let mut sorted_meta = BTreeMap::new();
+    for item in meta_consts {
+        sorted_meta.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_meta {
+        write_meta_const_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-meta {name}");
+    }
     let mut sorted_units = BTreeMap::new();
     for unit in units {
         sorted_units.insert(interner.resolve(unit.name, str::to_string), unit);
@@ -115,6 +128,17 @@ pub(crate) fn interface_hash(
         let _ = writeln!(canonical, "export-unit {name}");
     }
     ContentHash::of_bytes(canonical.as_bytes())
+}
+
+fn write_meta_const_sig(output: &mut String, item: &MetaConstSummary, interner: &Interner) {
+    let _ = writeln!(
+        output,
+        "meta {:?} {}:{} = {}",
+        item.visibility,
+        interner.resolve(item.name, str::to_string),
+        type_summary_text(&item.ty),
+        item.value_text
+    );
 }
 
 fn write_unit_sig(output: &mut String, unit: &UnitDeclSummary, interner: &Interner) {
@@ -209,6 +233,9 @@ fn write_generic_params(output: &mut String, params: &[GenericParamSummary], int
             output.push(',');
         }
         output.push_str(&interner.resolve(param.name, str::to_string));
+        if let Some(meta_ty) = &param.meta_ty {
+            let _ = write!(output, ":meta:{}", type_summary_text(meta_ty));
+        }
         if !param.bounds.is_empty() {
             let _ = write!(
                 output,
@@ -237,7 +264,24 @@ fn write_enum_sig(output: &mut String, item: &EnumDeclSummary, interner: &Intern
     }
     output.push_str(" {");
     for variant in &item.variants {
-        let _ = write!(output, " {},", interner.resolve(*variant, str::to_string));
+        let _ = write!(
+            output,
+            " {}",
+            interner.resolve(variant.name, str::to_string)
+        );
+        if !variant.fields.is_empty() {
+            let _ = write!(
+                output,
+                "({})",
+                variant
+                    .fields
+                    .iter()
+                    .map(type_summary_text)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        output.push(',');
     }
     let _ = writeln!(output, " }}");
 }
@@ -301,14 +345,17 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         text.push_str(
             &ty.type_args
                 .iter()
-                .map(type_summary_text)
+                .map(generic_arg_text)
                 .collect::<Vec<_>>()
                 .join(","),
         );
         text.push('>');
     }
-    if let Some(len) = ty.array_len {
-        text.push_str(&format!("[{len}]"));
+    if let Some(len) = &ty.array_len {
+        match len {
+            ArrayLenSummary::Literal(value) => text.push_str(&format!("[{value}]")),
+            ArrayLenSummary::Expr { text: src, .. } => text.push_str(&format!("[{src}]")),
+        }
     }
     if let Some(mutable) = ty.slice {
         text.push_str(if mutable { "[]" } else { " ro[]" });
@@ -320,6 +367,14 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         text.push('?');
     }
     text
+}
+
+fn generic_arg_text(arg: &HirGenericArg) -> String {
+    match arg {
+        HirGenericArg::Type(ty) => type_summary_text(ty),
+        HirGenericArg::Int(value) => value.to_string(),
+        HirGenericArg::Bool(value) => value.to_string(),
+    }
 }
 
 fn sym_set_text(interner: &Interner, symbols: &BTreeSet<SymId>) -> String {

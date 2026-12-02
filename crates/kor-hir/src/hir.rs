@@ -2,7 +2,9 @@
 
 use kor_base::{Arena, Idx, SymId, TextSpan};
 
-use crate::item::{ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeRefSummary, Visibility};
+use crate::item::{
+    HirGenericArg, ParamSig, ProfileSet, ReceiverMode, TypeDeclKind, TypeRefSummary, Visibility,
+};
 
 pub type HirExprId = Idx<HirExpr>;
 pub type HirStmtId = Idx<HirStmt>;
@@ -33,13 +35,13 @@ pub enum HirExprKind {
     },
     Call {
         callee: SymId,
-        type_args: Vec<TypeRefSummary>,
+        type_args: Vec<HirGenericArg>,
         args: Vec<HirExprId>,
     },
     MethodCall {
         receiver: HirExprId,
         method: SymId,
-        type_args: Vec<TypeRefSummary>,
+        type_args: Vec<HirGenericArg>,
         args: Vec<HirExprId>,
     },
     This,
@@ -59,7 +61,7 @@ pub enum HirExprKind {
     ArrayLit(Vec<HirExprId>),
     ArrayRepeat {
         value: HirExprId,
-        count: u64,
+        count: HirExprId,
     },
     Index {
         base: HirExprId,
@@ -85,12 +87,12 @@ pub enum HirExprKind {
     Inout(HirExprId),
     StructLit {
         type_name: SymId,
-        type_args: Vec<TypeRefSummary>,
+        type_args: Vec<HirGenericArg>,
         fields: Vec<(SymId, HirExprId)>,
     },
     TypeInst {
         base: HirExprId,
-        type_args: Vec<TypeRefSummary>,
+        type_args: Vec<HirGenericArg>,
     },
     FieldAccess {
         base: HirExprId,
@@ -170,8 +172,15 @@ pub struct HirSwitchArm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HirSwitchPattern {
     Wildcard,
-    DotVariant(SymId),
-    EnumVariant { enum_name: SymId, variant: SymId },
+    DotVariant {
+        variant: SymId,
+        bindings: Option<Vec<Option<SymId>>>,
+    },
+    EnumVariant {
+        enum_name: SymId,
+        variant: SymId,
+        bindings: Option<Vec<Option<SymId>>>,
+    },
     BoolLit(bool),
     IntLit(i128),
 }
@@ -195,6 +204,11 @@ pub enum HirStmtKind {
         name: SymId,
         ty: Option<TypeRefSummary>,
         init: HirExprId,
+    },
+    MetaConst {
+        name: SymId,
+        ty: TypeRefSummary,
+        value: HirExprId,
     },
     Return {
         value: Option<HirExprId>,
@@ -262,9 +276,15 @@ pub struct HirTypeDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirGenericParamKind {
+    Type { bounds: Vec<Vec<SymId>> },
+    MetaConst { ty: TypeRefSummary },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirGenericParam {
     pub name: SymId,
-    pub bounds: Vec<Vec<SymId>>,
+    pub kind: HirGenericParamKind,
     pub span: TextSpan,
 }
 
@@ -294,11 +314,27 @@ pub struct HirFieldDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct HirEnumVariant {
+    pub name: SymId,
+    pub fields: Vec<TypeRefSummary>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirEnumDecl {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing_ty: Option<TypeRefSummary>,
-    pub variants: Vec<SymId>,
+    pub variants: Vec<HirEnumVariant>,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirMetaConstDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub ty: TypeRefSummary,
+    pub value: HirExprId,
     pub span: TextSpan,
 }
 
@@ -310,6 +346,7 @@ pub struct HirModule {
     pub types: Arena<HirTypeDecl>,
     pub interfaces: Arena<HirInterfaceDecl>,
     pub enums: Arena<HirEnumDecl>,
+    pub meta_consts: Arena<HirMetaConstDecl>,
 }
 
 impl Default for HirModule {
@@ -321,6 +358,7 @@ impl Default for HirModule {
             types: Arena::new(),
             interfaces: Arena::new(),
             enums: Arena::new(),
+            meta_consts: Arena::new(),
         }
     }
 }

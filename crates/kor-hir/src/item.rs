@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 
 use kor_base::{ContentHash, SymId, TextSpan};
 
+use crate::hir::HirExprId;
+
 pub const PROFILE_NATIVE: u32 = 1 << 0;
 pub const PROFILE_GPU: u32 = 1 << 1;
 pub const PROFILE_WASM: u32 = 1 << 2;
@@ -44,13 +46,26 @@ pub enum ParamMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRefSummary {
     pub name: String,
-    pub type_args: Vec<TypeRefSummary>,
+    pub type_args: Vec<HirGenericArg>,
     pub pointer: bool,
     pub optional: bool,
     /// `Some(mutable)` for a slice `T[]` / `T ro[]`.
     pub slice: Option<bool>,
     /// `Some(len)` for a fixed-size array `T[N]`.
-    pub array_len: Option<u64>,
+    pub array_len: Option<ArrayLenSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirGenericArg {
+    Type(TypeRefSummary),
+    Int(i128),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayLenSummary {
+    Literal(u64),
+    Expr { expr: HirExprId, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +108,22 @@ pub struct FieldDeclSummary {
 pub struct GenericParamSummary {
     pub name: SymId,
     pub bounds: Vec<SymId>,
+    /// `Some(ty)` for a const generic parameter (`meta const N: usize`).
+    pub meta_ty: Option<TypeRefSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariantSummary {
+    pub name: SymId,
+    pub fields: Vec<TypeRefSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaConstSummary {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub ty: TypeRefSummary,
+    pub value_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +151,7 @@ pub struct EnumDeclSummary {
     pub name: SymId,
     pub visibility: Visibility,
     pub backing_ty: Option<TypeRefSummary>,
-    pub variants: Vec<SymId>,
+    pub variants: Vec<EnumVariantSummary>,
     pub span: TextSpan,
 }
 
@@ -169,6 +200,7 @@ pub struct ItemTree {
     pub types: Vec<TypeDeclSummary>,
     pub interfaces: Vec<InterfaceDeclSummary>,
     pub enums: Vec<EnumDeclSummary>,
+    pub meta_consts: Vec<MetaConstSummary>,
     pub units: Vec<UnitDeclSummary>,
     pub functions: Vec<FuncSigItem>,
     pub hash: ContentHash,
@@ -191,6 +223,7 @@ pub struct KriInterface {
     pub exported_types: Vec<TypeDeclSummary>,
     pub exported_interfaces: Vec<InterfaceDeclSummary>,
     pub exported_enums: Vec<EnumDeclSummary>,
+    pub exported_meta_consts: Vec<MetaConstSummary>,
     pub exported_units: Vec<UnitDeclSummary>,
     pub transitive_effects: BTreeSet<SymId>,
     pub kri_hash: ContentHash,
