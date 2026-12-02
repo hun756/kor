@@ -13,6 +13,12 @@ use crate::lower::{declare_lambdas, lower_module};
 use crate::{CodegenError, host_isa};
 
 /// A finalized in-memory module. Keep it alive while calling its functions.
+#[repr(C)]
+struct KorSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
 pub struct JitCompiledModule {
     module: JITModule,
 }
@@ -273,6 +279,23 @@ impl JitCompiledModule {
         // () -> I32, and Cranelift finalized that exact function.
         let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(pointer) };
         Ok(function())
+    }
+
+    /// Calls `main(args: Str[])` with a freshly materialized fat-pointer array.
+    pub fn call_main_with_args(&self, args: &[String]) -> Result<i32, CodegenError> {
+        let pointer = self.get_fn_ptr("main")?;
+        let slices = args
+            .iter()
+            .map(|argument| KorSlice {
+                ptr: argument.as_ptr(),
+                len: argument.len(),
+            })
+            .collect::<Vec<_>>();
+        // SAFETY: the entry lambda was verified with a single `Slice<Slice<U8>>`
+        // parameter, and Cranelift lowered it to `(ptr, len) -> i32`.
+        let function: extern "C" fn(*const KorSlice, usize) -> i32 =
+            unsafe { std::mem::transmute(pointer) };
+        Ok(function(slices.as_ptr(), slices.len()))
     }
 
     /// Calls a two-`i32` to one-`i32` lambda.

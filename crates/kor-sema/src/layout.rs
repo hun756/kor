@@ -52,6 +52,7 @@ pub fn build_type_table(
     meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
     file: FileId,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> (Arena<TypeInfo>, BTreeMap<SymId, TypeId>, DiagnosticBag) {
     let decls = hir
         .types
@@ -105,6 +106,7 @@ pub fn build_type_table(
             interner,
             file,
             &mut diagnostics,
+            aliases,
         );
     }
     (types, ids, diagnostics)
@@ -124,6 +126,7 @@ fn visit_type(
     interner: &Interner,
     file: FileId,
     diagnostics: &mut DiagnosticBag,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> Ty {
     if states.get(&name) == Some(&VisitState::Done) {
         return ids
@@ -166,6 +169,7 @@ fn visit_type(
             file,
             diagnostics,
             &generic,
+            aliases,
         );
         fields.push((field.name, ty));
     }
@@ -228,22 +232,29 @@ fn resolve_field_type(
     file: FileId,
     diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> Ty {
-    let base = resolve_named_type(
-        &summary.name,
-        decls,
-        hir,
-        ids,
-        types,
-        enums,
-        enum_ids,
-        meta,
-        states,
-        interner,
-        file,
-        diagnostics,
-        generic,
-    );
+    let base = aliases
+        .get(&interner.intern(summary.name.trim()))
+        .cloned()
+        .unwrap_or_else(|| {
+            resolve_named_type(
+                &summary.name,
+                decls,
+                hir,
+                ids,
+                types,
+                enums,
+                enum_ids,
+                meta,
+                states,
+                interner,
+                file,
+                diagnostics,
+                generic,
+                aliases,
+            )
+        });
     if !summary.type_args.is_empty()
         && let Ty::Aggregate(base_id) = base
     {
@@ -265,6 +276,7 @@ fn resolve_field_type(
                     file,
                     diagnostics,
                     generic,
+                    aliases,
                 )
             })
             .collect::<Vec<_>>();
@@ -314,6 +326,7 @@ fn resolve_generic_arg(
     file: FileId,
     diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> GenericArgVal {
     match arg {
         HirGenericArg::Int(value) => GenericArgVal::Const(ConstVal::Int(*value)),
@@ -340,6 +353,7 @@ fn resolve_generic_arg(
                 file,
                 diagnostics,
                 generic,
+                aliases,
             ))
         }
     }
@@ -360,6 +374,7 @@ fn resolve_named_type(
     file: FileId,
     diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
+    aliases: &BTreeMap<SymId, Ty>,
 ) -> Ty {
     if let Some(primitive) = primitive_type(name) {
         return primitive;
@@ -385,6 +400,7 @@ fn resolve_named_type(
             interner,
             file,
             diagnostics,
+            aliases,
         );
         return ids
             .get(&symbol)

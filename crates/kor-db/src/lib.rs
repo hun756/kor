@@ -700,6 +700,7 @@ fn empty_item_tree() -> ItemTree {
         units: Vec::new(),
         functions: Vec::new(),
         extern_funcs: Vec::new(),
+        type_aliases: Vec::new(),
         hash: ContentHash::of_bytes(b""),
     }
 }
@@ -744,6 +745,9 @@ fn import_kind(item: &ItemTree, name: kor_base::SymId) -> Option<ImportedKind> {
     if item.types.iter().any(|ty| ty.name == name) {
         return Some(ImportedKind::Type);
     }
+    if item.type_aliases.iter().any(|alias| alias.name == name) {
+        return Some(ImportedKind::TypeAlias);
+    }
     if item.enums.iter().any(|decl| decl.name == name) {
         return Some(ImportedKind::Enum);
     }
@@ -783,6 +787,10 @@ fn import_exported(item: &ItemTree, name: kor_base::SymId, kind: ImportedKind) -
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
         ImportedKind::Unit => item
             .units
+            .iter()
+            .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
+        ImportedKind::TypeAlias => item
+            .type_aliases
             .iter()
             .any(|decl| decl.name == name && decl.visibility == Visibility::Export),
     }

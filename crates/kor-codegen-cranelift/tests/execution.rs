@@ -1008,3 +1008,103 @@ fn jit_bitwise_shift_and_slice_return() {
     assert_eq!(module.call_i32("bitnot", 0).unwrap(), -1);
     assert_eq!(module.call_i64_0("ro_slice_len").unwrap(), 3);
 }
+
+fn nested_slice_module() -> Omega {
+    let mut builder = KirBuilder::new("nested-slice");
+    let i64_ty = builder.ty(KirType::I64);
+    let u8_ty = builder.ty(KirType::U8);
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let inner_slice_ty = builder.ty(KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let outer_slice_ty = builder.ty(KirType::Slice {
+        elem: inner_slice_ty,
+        mutable: false,
+    });
+    let inner_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: inner_slice_ty,
+        mutable: false,
+    });
+    let args = builder.alloc_value(outer_slice_ty);
+    let memory = builder.alloc_value(state_ty);
+    let region = builder.begin_region(vec![args, memory]).unwrap();
+
+    let zero = builder.emit_const_int(usize_ty, 0).unwrap();
+    let count = builder
+        .emit_op(KirOp::SliceLen(args), vec![usize_ty])
+        .unwrap()[0];
+    builder
+        .emit_op(
+            KirOp::BoundsCheck {
+                index: zero,
+                len: count,
+            },
+            vec![],
+        )
+        .unwrap();
+    let base = builder
+        .emit_op(KirOp::SlicePtr(args), vec![inner_ptr_ty])
+        .unwrap()[0];
+    let element = builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: base,
+                index: zero,
+                elem_stride: 16,
+            },
+            vec![inner_ptr_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: memory,
+                ptr: element,
+            },
+            vec![inner_slice_ty, state_ty],
+        )
+        .unwrap();
+    let bytes_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let bytes = builder
+        .emit_op(KirOp::SlicePtr(loaded[0]), vec![bytes_ptr_ty])
+        .unwrap()[0];
+    let first = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: loaded[1],
+                ptr: bytes,
+            },
+            vec![u8_ty, state_ty],
+        )
+        .unwrap();
+    let widened = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: first[0],
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    builder
+        .finish_region(region, vec![widened, first[1]])
+        .unwrap();
+    let sig = builder.ty_fn_sig(vec![outer_slice_ty, state_ty], vec![i64_ty, state_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn jit_slice_in_memory_and_nested_slice_arg() {
+    let module = compile_jit(&nested_slice_module()).unwrap();
+    assert_eq!(
+        module.call_main_with_args(&["abc".to_string()]).unwrap(),
+        97
+    );
+}

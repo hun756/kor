@@ -29,8 +29,12 @@ pub(super) fn lower_scope(
             let binding_ty = ty
                 .as_ref()
                 .map(|summary| {
-                    let local =
-                        super::types::binding_ty_from_summary(summary, &lowerer.typed.units);
+                    let local = super::types::binding_ty_from_summary(
+                        summary,
+                        &lowerer.typed.units,
+                        lowerer.typed,
+                        lowerer.interner,
+                    );
                     lowerer.mono_ty_of(&local)
                 })
                 .unwrap_or_else(|| lowerer.expr_ty(init));

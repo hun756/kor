@@ -197,7 +197,7 @@ impl Checker<'_> {
                 };
                 let Ty::Ptr {
                     inner: pointer_inner,
-                    ..
+                    mutable: pointer_mutable,
                 } = pointer
                 else {
                     return Some(Ty::Error);
@@ -220,7 +220,7 @@ impl Checker<'_> {
                     .insert(expr_id, vec![GenericArgVal::Ty(inner.clone())]);
                 Some(Ty::Slice {
                     elem: Box::new(inner),
-                    mutable: false,
+                    mutable: pointer_mutable,
                 })
             }
             "ptrRead" => {
@@ -919,6 +919,12 @@ impl Checker<'_> {
                 );
             }
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
+            let inout_read_only_slice = matches!(mode, ParamMode::Inout | ParamMode::Out)
+                && matches!(actual, Ty::Slice { mutable: false, .. })
+                && matches!(expected, Ty::Slice { mutable: true, .. });
+            if inout_read_only_slice {
+                continue;
+            }
             self.require_type(actual, expected.clone(), *arg);
         }
     }

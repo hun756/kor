@@ -8,7 +8,7 @@ use kor_base::{ContentHash, Interner, SymId};
 use crate::item::{
     ArrayLenSummary, EnumDeclSummary, ExportFuncSummary, ExternFuncItem, FuncSigItem,
     GenericParamSummary, HirGenericArg, ImportItemSummary, InterfaceDeclSummary, MetaConstSummary,
-    ProfileSet, ReceiverMode, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
+    ProfileSet, ReceiverMode, TypeAliasItem, TypeDeclSummary, TypeRefSummary, UnitDeclSummary,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -24,6 +24,7 @@ pub(crate) fn item_tree_hash(
     units: &[UnitDeclSummary],
     functions: &[FuncSigItem],
     extern_funcs: &[ExternFuncItem],
+    type_aliases: &[TypeAliasItem],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -52,6 +53,9 @@ pub(crate) fn item_tree_hash(
     for extern_func in extern_funcs {
         write_extern_sig(&mut canonical, extern_func, interner);
     }
+    for alias in type_aliases {
+        write_alias_sig(&mut canonical, alias, interner);
+    }
     ContentHash::of_bytes(canonical.as_bytes())
 }
 
@@ -67,6 +71,7 @@ pub(crate) fn interface_hash(
     meta_consts: &[MetaConstSummary],
     units: &[UnitDeclSummary],
     extern_funcs: &[ExternFuncItem],
+    type_aliases: &[TypeAliasItem],
 ) -> ContentHash {
     let mut canonical = String::new();
     write_path(&mut canonical, module_path, interner);
@@ -139,6 +144,14 @@ pub(crate) fn interface_hash(
     for (name, item) in sorted_externs {
         write_extern_sig(&mut canonical, item, interner);
         let _ = writeln!(canonical, "export-extern {name}");
+    }
+    let mut sorted_aliases = BTreeMap::new();
+    for item in type_aliases {
+        sorted_aliases.insert(interner.resolve(item.name, str::to_string), item);
+    }
+    for (name, item) in sorted_aliases {
+        write_alias_sig(&mut canonical, item, interner);
+        let _ = writeln!(canonical, "export-type-alias {name}");
     }
     ContentHash::of_bytes(canonical.as_bytes())
 }
@@ -328,6 +341,16 @@ fn write_extern_sig(output: &mut String, item: &ExternFuncItem, interner: &Inter
     );
 }
 
+fn write_alias_sig(output: &mut String, item: &TypeAliasItem, interner: &Interner) {
+    let _ = writeln!(
+        output,
+        "{:?} type-alias {} = {}",
+        item.visibility,
+        interner.resolve(item.name, str::to_string),
+        type_summary_text(&item.target)
+    );
+}
+
 fn write_func_sig(output: &mut String, function: &FuncSigItem, interner: &Interner) {
     let _ = write!(
         output,
@@ -400,7 +423,7 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         }
     }
     if let Some(mutable) = ty.slice {
-        text.push_str(if mutable { "[]" } else { " ro[]" });
+        text.push_str(if mutable { " mut[]" } else { "[]" });
     }
     if ty.pointer {
         if ty.pointer_mutable {

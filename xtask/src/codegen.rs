@@ -373,6 +373,7 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("const", "Const"),
     ("meta", "Meta"),
     ("extern", "Extern"),
+    ("type", "Type"),
     ("return", "Return"),
     ("if", "If"),
     ("else", "Else"),

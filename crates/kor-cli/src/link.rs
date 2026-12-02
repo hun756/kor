@@ -3,15 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use kor_kir::Omega;
+use kor_kir::{KirType, Omega};
 
 use crate::link_error;
 
 const RUNTIME_SHIM: &str = r#"use std::io::Write;
-
-unsafe extern "C" {
-    fn kor_entry_main() -> i32;
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
@@ -167,8 +163,64 @@ pub extern "C" fn kor_rt_file_write(
     }
 }
 
+//__KOR_MAIN__
+"#;
+
+pub(crate) fn takes_slice_args(omega: &Omega, symbol: &str) -> bool {
+    let Some(lambda) = omega
+        .lambdas
+        .iter()
+        .map(|(_, lambda)| lambda)
+        .find(|lambda| lambda.name == symbol)
+    else {
+        return false;
+    };
+    match omega.types.get(lambda.sig) {
+        Some(KirType::FnSig { params, .. }) => {
+            let mut values = params
+                .iter()
+                .filter(|param| !matches!(omega.types.get(**param), Some(KirType::State(_))));
+            let takes_args = values.next().is_some_and(|param| {
+                matches!(omega.types.get(*param), Some(KirType::Slice { .. }))
+            });
+            takes_args && values.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+const MAIN_WITHOUT_ARGS: &str = r#"
+unsafe extern "C" {
+    fn kor_entry_main() -> i32;
+}
+
 fn main() {
     let code = unsafe { kor_entry_main() };
+    std::process::exit(code);
+}
+"#;
+
+const MAIN_WITH_ARGS: &str = r#"
+#[repr(C)]
+struct KorSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe extern "C" {
+    fn kor_entry_main(args_ptr: *const KorSlice, args_len: usize) -> i32;
+}
+
+fn main() {
+    let owned: Vec<String> = std::env::args().collect();
+    let slices: Vec<KorSlice> = owned
+        .iter()
+        .map(|argument| KorSlice {
+            ptr: argument.as_ptr(),
+            len: argument.len(),
+        })
+        .collect();
+    let code = unsafe { kor_entry_main(slices.as_ptr(), slices.len()) };
     std::process::exit(code);
 }
 "#;
@@ -182,7 +234,12 @@ pub(crate) fn build_executable(omega: &Omega, output: &Path) -> Result<(), Strin
     let shim = temp.join("kor_entry_shim.rs");
     std::fs::write(&object, &object_bytes)
         .map_err(|error| format!("cannot write {}: {error}", object.display()))?;
-    std::fs::write(&shim, RUNTIME_SHIM)
+    let shim_source = if takes_slice_args(omega, "kor_entry_main") {
+        RUNTIME_SHIM.replace("//__KOR_MAIN__", MAIN_WITH_ARGS)
+    } else {
+        RUNTIME_SHIM.replace("//__KOR_MAIN__", MAIN_WITHOUT_ARGS)
+    };
+    std::fs::write(&shim, shim_source)
         .map_err(|error| format!("cannot write {}: {error}", shim.display()))?;
 
     let link_arg = format!("-Clink-arg={}", object.display());

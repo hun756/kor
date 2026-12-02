@@ -149,11 +149,28 @@ pub(super) fn compare_value_types(
         if !same_type(omega, actual, *expected_ty) {
             let actual_ty = omega.types.get(actual);
             let expected = omega.types.get(*expected_ty);
+            let pointee_detail = match (actual_ty, expected) {
+                (
+                    Some(KirType::Ptr {
+                        pointee: actual_pointee,
+                        ..
+                    }),
+                    Some(KirType::Ptr {
+                        pointee: expected_pointee,
+                        ..
+                    }),
+                ) => format!(
+                    " actual_pointee={:?} expected_pointee={:?}",
+                    omega.types.get(*actual_pointee),
+                    omega.types.get(*expected_pointee)
+                ),
+                _ => String::new(),
+            };
             push_error(
                 errors,
                 DiagCode::KirPortTypeMismatch,
                 format!(
-                    "value type mismatch: actual={actual_ty:?} expected={expected:?} region={region:?} node={node:?}"
+                    "value type mismatch: actual={actual_ty:?} expected={expected:?}{pointee_detail} region={region:?} node={node:?}"
                 ),
                 region,
                 node,

@@ -16,7 +16,8 @@ use super::memory::{
 use super::mono::{MonoArg, MonoCallKey, MonoTy};
 use super::types::{
     build_error, kir_field_from_mono, kir_scalar_from_mono, kir_struct_from_mono,
-    kir_type_from_mono, kir_union_from_mono, monoty_is_aggregate_like, resolve, tagged_enum_info,
+    kir_type_from_mono, kir_union_from_mono, mono_size_align, monoty_is_aggregate_like, resolve,
+    tagged_enum_info,
 };
 use super::{FuncPlan, LowerError, Lowerer};
 
@@ -410,13 +411,13 @@ fn lower_string_lit(
         .ok_or_else(|| LowerError::new("string slice produced no value"))
 }
 
-fn elem_stride_of(ty: &MonoTy) -> u32 {
+fn elem_stride_of(lowerer: &Lowerer<'_>, ty: &MonoTy) -> u32 {
     match ty {
         MonoTy::Bool | MonoTy::I8 | MonoTy::U8 => 1,
         MonoTy::I16 | MonoTy::U16 => 2,
         MonoTy::I32 | MonoTy::U32 | MonoTy::F32 => 4,
-        MonoTy::Option(inner) => elem_stride_of(inner).saturating_add(1),
-        _ => 8,
+        MonoTy::Option(inner) => elem_stride_of(lowerer, inner).saturating_add(1),
+        _ => mono_size_align(lowerer.arena, ty).0,
     }
 }
 
@@ -486,7 +487,7 @@ fn write_array_elements(
         mutable: true,
     });
     let usize_ty = lowerer.builder.ty(KirType::Usize);
-    let stride = elem_stride_of(elem_ty);
+    let stride = elem_stride_of(lowerer, elem_ty);
     for (index, value) in values.enumerate() {
         let index_value = lowerer
             .builder
@@ -573,7 +574,7 @@ fn lower_index_ptr(
             KirOp::ElemPtr {
                 base_ptr,
                 index: index_value,
-                elem_stride: elem_stride_of(&elem_ty),
+                elem_stride: elem_stride_of(lowerer, &elem_ty),
             },
             vec![ptr_ty],
         )
@@ -1907,11 +1908,12 @@ fn lower_intrinsic_call(
             let pointer = lower_expr(lowerer, *pointer_expr)?;
             let length = lower_expr(lowerer, *length_expr)?;
             let mono = intrinsic_type_mono(lowerer, expr)?;
+            let mutable = matches!(lowerer.expr_ty(expr), MonoTy::Slice { mutable: true, .. });
             let elem_kir =
                 kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
             let slice_ty = lowerer.builder.ty(KirType::Slice {
                 elem: elem_kir,
-                mutable: false,
+                mutable,
             });
             let value = lowerer
                 .builder

@@ -30,8 +30,13 @@ pub(super) fn mono_substituted(
     super::mono::substitute_mono_ty(&arena.mono_of(module_idx, ty), subst)
 }
 
-pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
-    let base = ty_from_name(&summary.name);
+pub(super) fn ty_from_summary(
+    summary: &kor_hir::TypeRefSummary,
+    typed: &kor_sema::TypedModule,
+    interner: &kor_base::Interner,
+) -> Ty {
+    let base = alias_target(typed, interner, summary.name.trim())
+        .unwrap_or_else(|| ty_from_name(&summary.name));
     let mut ty = if let Some(len) = &summary.array_len {
         let len = match len {
             kor_hir::ArrayLenSummary::Literal(value) => kor_sema::ArrayLen::Concrete(*value),
@@ -64,6 +69,8 @@ pub(super) fn ty_from_summary(summary: &kor_hir::TypeRefSummary) -> Ty {
 pub(super) fn binding_ty_from_summary(
     summary: &kor_hir::TypeRefSummary,
     units: &std::collections::BTreeMap<String, Ty>,
+    typed: &kor_sema::TypedModule,
+    interner: &kor_base::Interner,
 ) -> Ty {
     if summary.array_len.is_none()
         && summary.slice.is_none()
@@ -73,7 +80,27 @@ pub(super) fn binding_ty_from_summary(
     {
         return unit.clone();
     }
-    ty_from_summary(summary)
+    ty_from_summary(summary, typed, interner)
+}
+
+fn alias_target(
+    typed: &kor_sema::TypedModule,
+    interner: &kor_base::Interner,
+    name: &str,
+) -> Option<Ty> {
+    if let Some((module, member)) = name.split_once('.') {
+        let key = (
+            interner.intern(module.trim()),
+            interner.intern(member.trim()),
+        );
+        typed.module_type_aliases.get(&key).cloned()
+    } else {
+        typed
+            .type_aliases
+            .iter()
+            .find(|alias| interner.resolve(alias.name, str::to_string) == name)
+            .map(|alias| alias.target.clone())
+    }
 }
 
 fn ty_from_name(name: &str) -> Ty {
@@ -263,6 +290,13 @@ pub(super) fn kir_field_from_mono(
         && let Some(info) = arena.enum_info(*id)
     {
         return Ok(kir_scalar_from_mono(builder, &info.backing_ty));
+    }
+    if let MonoTy::Slice { elem, mutable } = ty {
+        let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;
+        return Ok(builder.ty(KirType::Slice {
+            elem: elem_ty,
+            mutable: *mutable,
+        }));
     }
     if let MonoTy::Array { elem, len } = ty {
         let elem_ty = kir_field_from_mono(builder, arena, mono, elem)?;

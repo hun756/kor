@@ -74,6 +74,55 @@ fn rejects_mismatched_operand_types_with_k0110() {
     );
 }
 
+fn slice_memory_module() -> Omega {
+    let mut builder = KirBuilder::new("slice-mem");
+    let u8_ty = builder.ty(crate::types::KirType::U8);
+    let slice_ty = builder.ty(crate::types::KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let slice_ptr_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: slice_ty,
+        mutable: true,
+    });
+    let state_ty = builder.ty_state_mem();
+    let state = builder.alloc_value(state_ty);
+    let ptr = builder.alloc_value(slice_ptr_ty);
+    let slice = builder.alloc_value(slice_ty);
+    let region = builder.begin_region(vec![state, ptr, slice]).unwrap();
+    let stored = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: state,
+                ptr,
+                value: slice,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad { mem: stored, ptr },
+            vec![slice_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(region, vec![loaded[0], loaded[1]])
+        .unwrap();
+    let sig = builder.ty_fn_sig(
+        vec![state_ty, slice_ptr_ty, slice_ty],
+        vec![slice_ty, state_ty],
+    );
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_slice_memory_load_and_store() {
+    assert!(verify_module(&slice_memory_module(), u64::MAX).is_ok());
+}
+
 fn pointer_call_module(pass_mutable: bool) -> Omega {
     let mut builder = KirBuilder::new("ptr-ro");
     let i32_ty = builder.ty_i32();

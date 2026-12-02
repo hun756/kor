@@ -28,6 +28,10 @@ impl FunctionLowerer<'_, '_, '_> {
                     .max(1);
                 (size, *align)
             }
+            Some(KirType::Slice { .. }) => {
+                let width = self.pointer_type.bytes();
+                (width.saturating_mul(2), width)
+            }
             _ => {
                 let elem = self.clif_type_id(elem_ty)?.ok_or_else(|| {
                     CodegenError::UnsupportedOp("StackSlot element is not a runtime type".into())
@@ -141,6 +145,32 @@ impl FunctionLowerer<'_, '_, '_> {
         }
         let _ = self.value(mem)?;
         let pointer = self.eval_operand(ptr)?;
+        let result_ty = self
+            .omega
+            .value_type(results[0])
+            .ok_or_else(|| CodegenError::UnsupportedOp("MemLoad result has no type".into()))?;
+        if matches!(self.omega.types.get(result_ty), Some(KirType::Slice { .. })) {
+            let width = i32::try_from(self.pointer_type.bytes())
+                .map_err(|_| CodegenError::UnsupportedOp("pointer too wide".into()))?;
+            let ptr_val =
+                self.builder
+                    .ins()
+                    .load(self.pointer_type, MemFlags::trusted(), pointer, 0);
+            let len_val =
+                self.builder
+                    .ins()
+                    .load(self.pointer_type, MemFlags::trusted(), pointer, width);
+            return Ok(NodeOutcome {
+                values: vec![
+                    LoweredVal::Slice {
+                        ptr: ptr_val,
+                        len: len_val,
+                    },
+                    LoweredVal::Void,
+                ],
+                terminated: false,
+            });
+        }
         let load_ty = self.value_type_clif(results[0])?.ok_or_else(|| {
             CodegenError::UnsupportedOp("MemLoad result is not a runtime type".into())
         })?;
@@ -163,10 +193,21 @@ impl FunctionLowerer<'_, '_, '_> {
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.value(mem)?;
         let pointer = self.eval_operand(ptr)?;
-        let stored = self.eval_operand(value)?;
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), stored, pointer, 0);
+        if let LoweredVal::Slice { ptr: data, len } = self.value(value)? {
+            let width = i32::try_from(self.pointer_type.bytes())
+                .map_err(|_| CodegenError::UnsupportedOp("pointer too wide".into()))?;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), data, pointer, 0);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), len, pointer, width);
+        } else {
+            let stored = self.eval_operand(value)?;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), stored, pointer, 0);
+        }
         Ok(NodeOutcome {
             values: vec![LoweredVal::Void; results.len()],
             terminated: false,

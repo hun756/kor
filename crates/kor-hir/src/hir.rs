@@ -275,6 +275,14 @@ pub struct HirExternFuncDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct HirTypeAliasDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub target: TypeRefSummary,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirFunc {
     pub name: SymId,
     pub generic_params: Vec<HirGenericParam>,
@@ -375,6 +383,7 @@ pub struct HirModule {
     pub enums: Arena<HirEnumDecl>,
     pub meta_consts: Arena<HirMetaConstDecl>,
     pub extern_funcs: Arena<HirExternFuncDecl>,
+    pub type_aliases: Arena<HirTypeAliasDecl>,
 }
 
 impl Default for HirModule {
@@ -388,6 +397,7 @@ impl Default for HirModule {
             enums: Arena::new(),
             meta_consts: Arena::new(),
             extern_funcs: Arena::new(),
+            type_aliases: Arena::new(),
         }
     }
 }
