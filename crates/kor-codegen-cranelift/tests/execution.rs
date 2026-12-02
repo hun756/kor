@@ -1108,3 +1108,140 @@ fn jit_slice_in_memory_and_nested_slice_arg() {
         97
     );
 }
+
+fn option_abi_module() -> Omega {
+    let mut builder = KirBuilder::new("option-abi");
+    let u64_ty = builder.ty(KirType::U64);
+    let i64_ty = builder.ty(KirType::I64);
+    let f64_ty = builder.ty(KirType::F64);
+    let opt_u64 = builder.ty(KirType::Option(u64_ty));
+    let opt_i64 = builder.ty(KirType::Option(i64_ty));
+    let opt_f64 = builder.ty(KirType::Option(f64_ty));
+
+    let u64_region = builder.begin_region(vec![]).unwrap();
+    let max = builder
+        .emit_const_int(u64_ty, i128::from(u64::MAX))
+        .unwrap();
+    let some = builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: max,
+                opt_ty: opt_u64,
+            },
+            vec![opt_u64],
+        )
+        .unwrap()[0];
+    builder.finish_region(u64_region, vec![some]).unwrap();
+    let u64_sig = builder.ty_fn_sig(vec![], vec![opt_u64]);
+    let u64_lambda = builder.begin_lambda("opt_u64", u64_sig, CallingConv::Kor);
+    let u64_lambda_id = builder.finish_lambda(u64_lambda, u64_region);
+
+    let i64_region = builder.begin_region(vec![]).unwrap();
+    let min = builder
+        .emit_const_int(i64_ty, i128::from(i64::MIN))
+        .unwrap();
+    let some = builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: min,
+                opt_ty: opt_i64,
+            },
+            vec![opt_i64],
+        )
+        .unwrap()[0];
+    builder.finish_region(i64_region, vec![some]).unwrap();
+    let i64_sig = builder.ty_fn_sig(vec![], vec![opt_i64]);
+    let i64_lambda = builder.begin_lambda("opt_i64", i64_sig, CallingConv::Kor);
+    let i64_lambda_id = builder.finish_lambda(i64_lambda, i64_region);
+
+    let f64_region = builder.begin_region(vec![]).unwrap();
+    let three_five = builder.emit_const_float(f64_ty, 3.5f64.to_bits()).unwrap();
+    let some = builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: three_five,
+                opt_ty: opt_f64,
+            },
+            vec![opt_f64],
+        )
+        .unwrap()[0];
+    builder.finish_region(f64_region, vec![some]).unwrap();
+    let f64_sig = builder.ty_fn_sig(vec![], vec![opt_f64]);
+    let f64_lambda = builder.begin_lambda("opt_f64", f64_sig, CallingConv::Kor);
+    let f64_lambda_id = builder.finish_lambda(f64_lambda, f64_region);
+
+    let none_region = builder.begin_region(vec![]).unwrap();
+    let none = builder
+        .emit_op(KirOp::OptionNone { opt_ty: opt_f64 }, vec![opt_f64])
+        .unwrap()[0];
+    builder.finish_region(none_region, vec![none]).unwrap();
+    let none_sig = builder.ty_fn_sig(vec![], vec![opt_f64]);
+    let none_lambda = builder.begin_lambda("opt_f64_none", none_sig, CallingConv::Kor);
+    let none_lambda_id = builder.finish_lambda(none_lambda, none_region);
+
+    let payload_region = builder.begin_region(vec![]).unwrap();
+    let value = builder
+        .emit_call(u64_lambda_id, vec![], vec![opt_u64])
+        .unwrap();
+    let payload = builder
+        .emit_op(KirOp::OptionUnwrap(value[0]), vec![u64_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(payload_region, vec![payload])
+        .unwrap();
+    let payload_sig = builder.ty_fn_sig(vec![], vec![u64_ty]);
+    let payload_lambda = builder.begin_lambda("u64_payload", payload_sig, CallingConv::Kor);
+    builder.finish_lambda(payload_lambda, payload_region);
+
+    let i64_payload_region = builder.begin_region(vec![]).unwrap();
+    let value = builder
+        .emit_call(i64_lambda_id, vec![], vec![opt_i64])
+        .unwrap();
+    let payload = builder
+        .emit_op(KirOp::OptionUnwrap(value[0]), vec![i64_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(i64_payload_region, vec![payload])
+        .unwrap();
+    let i64_payload_sig = builder.ty_fn_sig(vec![], vec![i64_ty]);
+    let i64_payload = builder.begin_lambda("i64_payload", i64_payload_sig, CallingConv::Kor);
+    builder.finish_lambda(i64_payload, i64_payload_region);
+
+    let f64_payload_region = builder.begin_region(vec![]).unwrap();
+    let value = builder
+        .emit_call(f64_lambda_id, vec![], vec![opt_f64])
+        .unwrap();
+    let payload = builder
+        .emit_op(KirOp::OptionUnwrap(value[0]), vec![f64_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(f64_payload_region, vec![payload])
+        .unwrap();
+    let f64_payload_sig = builder.ty_fn_sig(vec![], vec![f64_ty]);
+    let f64_payload = builder.begin_lambda("f64_payload", f64_payload_sig, CallingConv::Kor);
+    builder.finish_lambda(f64_payload, f64_payload_region);
+
+    let none_payload_region = builder.begin_region(vec![]).unwrap();
+    let value = builder
+        .emit_call(none_lambda_id, vec![], vec![opt_f64])
+        .unwrap();
+    let payload = builder
+        .emit_op(KirOp::OptionUnwrap(value[0]), vec![f64_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(none_payload_region, vec![payload])
+        .unwrap();
+    let none_payload_sig = builder.ty_fn_sig(vec![], vec![f64_ty]);
+    let none_payload = builder.begin_lambda("f64_none_payload", none_payload_sig, CallingConv::Kor);
+    builder.finish_lambda(none_payload, none_payload_region);
+    builder.finish()
+}
+
+#[test]
+fn jit_option_64bit_and_f64_no_truncation() {
+    let module = compile_jit(&option_abi_module()).unwrap();
+    assert_eq!(module.call_i64_0("u64_payload").unwrap(), -1);
+    assert_eq!(module.call_i64_0("i64_payload").unwrap(), i64::MIN);
+    assert_eq!(module.call_f64_0("f64_payload").unwrap(), 3.5);
+    assert_eq!(module.call_f64_0("f64_none_payload").unwrap(), 0.0);
+}
