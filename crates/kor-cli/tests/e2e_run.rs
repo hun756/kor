@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -889,4 +890,173 @@ fn emits_and_verifies_kbc_for_kor_lex_tool() {
     let _ = std::fs::remove_file(&path);
     assert!(verify.status.success(), "{verify:?}");
     assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn fmt_check_write_round_trip_on_a_temp_file() {
+    let path = std::env::temp_dir().join(format!("kor-fmt-e2e-{}.kr", std::process::id()));
+    std::fs::write(
+        &path,
+        "module app.main\n\nexport func main():i32{\nconst x=1\nreturn x\n}\n",
+    )
+    .unwrap();
+    let check = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+
+    let write = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--write")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(write.status.success(), "{write:?}");
+    let formatted = std::fs::read_to_string(&path).unwrap();
+    assert!(formatted.contains("export func main(): i32 {"));
+    assert!(formatted.contains("    const x = 1"));
+
+    let check_again = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(check_again.status.success(), "{check_again:?}");
+    let sema = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(sema.status.success(), "{sema:?}");
+}
+
+#[test]
+fn lsp_subprocess_serves_hover_and_definition_over_stdio() {
+    let main = fixture("units_physics/main.kr");
+    let source = std::fs::read_to_string(&main).unwrap();
+    let uri = kor_lsp::uri::path_to_file_uri(&main);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |input: &mut std::process::ChildStdin, value: serde_json::Value| {
+        kor_lsp::transport::write_message(input, &value).unwrap();
+    };
+    send(
+        &mut input,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    );
+    send(
+        &mut input,
+        serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    );
+    send(
+        &mut input,
+        serde_json::json!({
+            "jsonrpc":"2.0",
+            "method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"languageId":"kor","version":1,"text":source}}
+        }),
+    );
+    let hover_offset = source.find("phys.travelPosition").unwrap() + "phys.".len() + 2;
+    let hover_pos = kor_lsp::position::byte_offset_to_lsp_pos(&source, hover_offset as u32);
+    send(
+        &mut input,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"textDocument/hover",
+            "params":{"textDocument":{"uri":uri},"position":{"line":hover_pos.line,"character":hover_pos.character}}
+        }),
+    );
+    let definition_offset = source.find("phys.accelStep").unwrap() + "phys.".len() + 1;
+    let definition_pos =
+        kor_lsp::position::byte_offset_to_lsp_pos(&source, definition_offset as u32);
+    send(
+        &mut input,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"textDocument/definition",
+            "params":{"textDocument":{"uri":uri},"position":{"line":definition_pos.line,"character":definition_pos.character}}
+        }),
+    );
+    send(
+        &mut input,
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"shutdown","params":{}}),
+    );
+    send(
+        &mut input,
+        serde_json::json!({"jsonrpc":"2.0","method":"exit","params":{}}),
+    );
+    input.flush().unwrap();
+    drop(input);
+
+    let mut hover = None;
+    let mut definition = None;
+    let mut shutdown = false;
+    while let Some(message) = kor_lsp::transport::read_message(&mut output).unwrap() {
+        match message.get("id").and_then(|id| id.as_u64()) {
+            Some(2) => hover = Some(message),
+            Some(3) => definition = Some(message),
+            Some(4) => shutdown = true,
+            _ => {}
+        }
+        if shutdown {
+            break;
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let hover = hover.unwrap();
+    assert!(
+        hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("travelPosition")
+    );
+    let definition = definition.unwrap();
+    assert!(
+        definition["result"]["uri"]
+            .as_str()
+            .unwrap()
+            .contains("phys/units.kr")
+    );
+}
+
+#[test]
+fn fmt_check_and_write_recurse_through_directories() {
+    let root = std::env::temp_dir().join(format!("kor-fmt-dir-{}", std::process::id()));
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let path = nested.join("main.kr");
+    std::fs::write(&path, "module app.main\nfunc main():i32{return 1}\n").unwrap();
+    let check = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let write = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--write")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(write.status.success(), "{write:?}");
+    let check_again = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(check_again.status.success(), "{check_again:?}");
 }
