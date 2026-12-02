@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use kor_base::SymId;
 use kor_diag::DiagCode;
-use kor_hir::{HirBlock, HirStmt, HirStmtKind};
+use kor_hir::{DeferKind, HirBlock, HirStmt, HirStmtKind};
 
 use crate::Checker;
-use crate::ownership::{LocalInfo, OwnershipState};
+use crate::ownership::{LocalInfo, OwnershipState, SliceProvenance};
 use crate::ty::Ty;
 
 impl Checker<'_> {
@@ -55,6 +55,7 @@ impl Checker<'_> {
                         ty: binding_ty,
                         mutable: *is_mut,
                         state: OwnershipState::Live,
+                        provenance: self.expr_provenance(*init),
                     },
                 );
                 Ty::Void
@@ -121,6 +122,16 @@ impl Checker<'_> {
                             );
                         }
                         let actual = self.check_expr(*value, Some(self.return_ty.clone()), locals);
+                        if let Some(SliceProvenance::Local(owners)) = self.expr_provenance(*value)
+                            && !owners.is_empty()
+                            && !matches!(self.return_ty, Ty::Array { .. })
+                        {
+                            self.error(
+                                DiagCode::EscapingLocalSlice,
+                                stmt.span,
+                                "slice borrowing a local value cannot escape the function",
+                            );
+                        }
                         self.require_type(actual, self.return_ty.clone(), *value);
                         if let Some(path) = self.place_path(*value)
                             && path.segments.is_empty()
@@ -196,6 +207,7 @@ impl Checker<'_> {
                             ty: inner,
                             mutable: false,
                             state: OwnershipState::Live,
+                            provenance: None,
                         },
                     );
                 }
@@ -217,11 +229,41 @@ impl Checker<'_> {
                 }
                 Ty::Never
             }
-            HirStmtKind::Defer { body, .. } => {
+            HirStmtKind::Defer { kind, body, span } => {
                 let mut defer_locals = locals.clone();
                 self.defer_depth += 1;
                 let _ = self.check_expr(*body, None, &mut defer_locals);
                 self.defer_depth -= 1;
+                for (name, local) in locals.iter() {
+                    if !self.is_linear_ty(&local.ty) {
+                        continue;
+                    }
+                    let consumed = defer_locals.get(name).is_some_and(|defer_local| {
+                        matches!(defer_local.state, OwnershipState::Moved(_))
+                    });
+                    if !consumed {
+                        continue;
+                    }
+                    if self.defer_consumed.contains(name)
+                        || self.errdefer_consumed.contains(name)
+                        || self.okdefer_consumed.contains(name)
+                    {
+                        self.error(
+                            DiagCode::UseAfterMove,
+                            *span,
+                            format!(
+                                "linear value `{}` already has a deferred cleanup",
+                                self.resolve(*name)
+                            ),
+                        );
+                        continue;
+                    }
+                    match kind {
+                        DeferKind::Defer => self.defer_consumed.insert(*name),
+                        DeferKind::Errdefer => self.errdefer_consumed.insert(*name),
+                        DeferKind::Okdefer => self.okdefer_consumed.insert(*name),
+                    };
+                }
                 Ty::Void
             }
             HirStmtKind::Expr { expr } => self.check_expr(*expr, expected, locals),

@@ -36,7 +36,7 @@ use kor_hir::{
     ParamMode, ProfileSet, ReceiverMode, TypeRefSummary,
 };
 use layout::{GenericBinding, TypeId, TypeInfo, build_type_table};
-use ownership::{LocalInfo, OwnershipState};
+use ownership::{LocalInfo, OwnershipState, SliceProvenance};
 use table::{build_enum_ids, fill_enum_table, ty_from_summary_aliased, ty_from_summary_generics};
 use ty::{FunctionInfo, MetaConstValue};
 
@@ -160,6 +160,7 @@ pub fn check_module_with_imports(
         enums,
         enum_ids,
         typed_exprs: vec![Ty::Error; hir.exprs.len()],
+        expr_provenance: vec![None; hir.exprs.len()],
         diagnostics,
         current: BTreeMap::new(),
         current_func: None,
@@ -170,6 +171,9 @@ pub fn check_module_with_imports(
         profiles: ProfileSet::default(),
         return_ty: Ty::Void,
         defer_depth: 0,
+        defer_consumed: BTreeSet::new(),
+        errdefer_consumed: BTreeSet::new(),
+        okdefer_consumed: BTreeSet::new(),
         try_depth: 0,
         catch_depth: 0,
         loop_depth: 0,
@@ -321,6 +325,7 @@ struct Checker<'a> {
     enums: Arena<EnumInfo>,
     enum_ids: BTreeMap<SymId, EnumId>,
     typed_exprs: Vec<Ty>,
+    expr_provenance: Vec<Option<SliceProvenance>>,
     diagnostics: DiagnosticBag,
     current: BTreeMap<SymId, LocalInfo>,
     current_func: Option<SymId>,
@@ -331,6 +336,9 @@ struct Checker<'a> {
     profiles: ProfileSet,
     return_ty: Ty,
     defer_depth: usize,
+    defer_consumed: BTreeSet<SymId>,
+    errdefer_consumed: BTreeSet<SymId>,
+    okdefer_consumed: BTreeSet<SymId>,
     try_depth: usize,
     catch_depth: usize,
     loop_depth: usize,
@@ -472,6 +480,9 @@ impl Checker<'_> {
         }
         self.return_ty = info.ret.clone();
         self.defer_depth = 0;
+        self.defer_consumed.clear();
+        self.errdefer_consumed.clear();
+        self.okdefer_consumed.clear();
         self.try_depth = 0;
         self.catch_depth = 0;
         self.loop_depth = 0;
@@ -505,6 +516,7 @@ impl Checker<'_> {
                     ty: ty.clone(),
                     mutable: writable,
                     state: OwnershipState::Live,
+                    provenance: matches!(ty, Ty::Slice { .. }).then_some(SliceProvenance::Param),
                 },
             );
         }
@@ -519,6 +531,7 @@ impl Checker<'_> {
                     ty: Ty::Aggregate(type_id),
                     mutable: !matches!(mode, ReceiverMode::In),
                     state: OwnershipState::Live,
+                    provenance: Some(SliceProvenance::Param),
                 },
             );
             if let ReceiverMode::InoutFields(fields) = mode {
@@ -562,7 +575,10 @@ impl Checker<'_> {
             if inout_params.contains(name) {
                 continue;
             }
-            if self.is_linear_ty(&local.ty) && local.state == OwnershipState::Live {
+            let consumed = matches!(local.state, OwnershipState::Moved(_))
+                || self.defer_consumed.contains(name)
+                || self.okdefer_consumed.contains(name);
+            if self.is_linear_ty(&local.ty) && !consumed {
                 self.error(
                     DiagCode::UnconsumedLinearResource,
                     function.span,

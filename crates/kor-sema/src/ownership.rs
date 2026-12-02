@@ -16,11 +16,19 @@ pub(crate) enum OwnershipState {
     Moved(TextSpan),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SliceProvenance {
+    Static,
+    Param,
+    Local(BTreeSet<SymId>),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LocalInfo {
     pub(crate) ty: Ty,
     pub(crate) mutable: bool,
     pub(crate) state: OwnershipState,
+    pub(crate) provenance: Option<SliceProvenance>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +45,108 @@ pub(crate) struct PlacePath {
 }
 
 impl Checker<'_> {
+    pub(crate) fn expr_provenance(&self, expr: HirExprId) -> Option<SliceProvenance> {
+        self.expr_provenance
+            .get(expr.into_usize())
+            .cloned()
+            .flatten()
+    }
+
+    pub(crate) fn derive_provenance(
+        &self,
+        expr: HirExprId,
+        ty: &Ty,
+        locals: &BTreeMap<SymId, LocalInfo>,
+    ) -> Option<SliceProvenance> {
+        let node = self.hir.exprs.get(expr)?;
+        match &node.kind {
+            HirExprKind::StringLit { .. } => Some(SliceProvenance::Static),
+            HirExprKind::This => Some(SliceProvenance::Param),
+            HirExprKind::LocalRef(name) => {
+                if let Some(provenance) =
+                    locals.get(name).and_then(|local| local.provenance.clone())
+                {
+                    return Some(provenance);
+                }
+                match ty {
+                    Ty::Slice { .. } | Ty::Array { .. } => {
+                        Some(SliceProvenance::Local(BTreeSet::from([*name])))
+                    }
+                    _ => None,
+                }
+            }
+            HirExprKind::Move(inner)
+            | HirExprKind::Inout(inner)
+            | HirExprKind::Deref(inner)
+            | HirExprKind::TypeInst { base: inner, .. } => self.expr_provenance(*inner),
+            HirExprKind::FieldAccess { base, .. } => {
+                if matches!(ty, Ty::Slice { .. }) {
+                    self.expr_provenance(*base)
+                } else {
+                    None
+                }
+            }
+            HirExprKind::Index { base, .. } => {
+                if matches!(ty, Ty::Slice { .. }) {
+                    self.expr_provenance(*base)
+                } else {
+                    None
+                }
+            }
+            HirExprKind::StructLit { fields, .. } => {
+                let mut owners = BTreeSet::new();
+                let mut saw_local = false;
+                for (_, field) in fields {
+                    if let Some(SliceProvenance::Local(set)) = self.expr_provenance(*field) {
+                        owners.extend(set);
+                        saw_local = true;
+                    }
+                }
+                saw_local.then_some(SliceProvenance::Local(owners))
+            }
+            HirExprKind::ArrayLit(elems) => {
+                let mut owners = BTreeSet::new();
+                let mut saw_local = false;
+                for elem in elems {
+                    if let Some(SliceProvenance::Local(set)) = self.expr_provenance(*elem) {
+                        owners.extend(set);
+                        saw_local = true;
+                    }
+                }
+                saw_local.then_some(SliceProvenance::Local(owners))
+            }
+            HirExprKind::MethodCall { receiver, .. } => {
+                if !matches!(ty, Ty::Slice { .. }) {
+                    return None;
+                }
+                let path = self.place_path(*receiver)?;
+                let this_symbol = self.interner.intern("this");
+                if path.root == this_symbol {
+                    Some(SliceProvenance::Param)
+                } else {
+                    Some(SliceProvenance::Local(BTreeSet::from([path.root])))
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                if !matches!(ty, Ty::Slice { .. }) {
+                    return None;
+                }
+                if self.resolve(*callee) != "ptrSlice" {
+                    return None;
+                }
+                let pointer = args.first()?;
+                let path = self.place_path(*pointer)?;
+                let this_symbol = self.interner.intern("this");
+                if path.root == this_symbol {
+                    Some(SliceProvenance::Param)
+                } else {
+                    Some(SliceProvenance::Local(BTreeSet::from([path.root])))
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn move_root(
         &mut self,
         expr: HirExprId,
@@ -46,6 +156,20 @@ impl Checker<'_> {
         if let Some(path) = self.place_path(expr)
             && let Some(local) = locals.get_mut(&path.root)
         {
+            if self.defer_consumed.contains(&path.root)
+                || self.errdefer_consumed.contains(&path.root)
+                || self.okdefer_consumed.contains(&path.root)
+            {
+                self.error(
+                    DiagCode::UseAfterMove,
+                    span,
+                    format!(
+                        "linear value `{}` is already scheduled for deferred cleanup",
+                        self.resolve(path.root)
+                    ),
+                );
+                return;
+            }
             local.state = OwnershipState::Moved(span);
         }
     }
