@@ -733,6 +733,10 @@ fn builds_standalone_kor_lex_tool() {
     assert!(build.status.success(), "{build:?}");
     let input = fixture("factorial_while.kr");
     let run = Command::new(&exe).arg(&input).output().unwrap();
+    let missing = Command::new(&exe)
+        .arg("definitely_missing_file_xyz.kr")
+        .output()
+        .unwrap();
     let _ = std::fs::remove_file(&exe);
     assert_eq!(run.status.code(), Some(0), "{run:?}");
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -743,6 +747,62 @@ fn builds_standalone_kor_lex_tool() {
         .next()
         .unwrap_or(0);
     assert!(count > 20, "expected more than 20 tokens, got {stdout:?}");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+}
+
+#[test]
+fn runs_slices_aliases_and_args_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("slices_aliases_and_args/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 126"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_slices_aliases_and_args_with_cli_argument() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("slices_aliases_and_args/main.kr"))
+        .arg("--")
+        .arg("hello_kor")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 135"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_slices_aliases_and_args() {
+    let path = temp_kbc("slices-aliases");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("slices_aliases_and_args/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("slice.make"), "{text}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
 }
 
 #[test]
