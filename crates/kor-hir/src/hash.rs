@@ -403,7 +403,11 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         text.push_str(if mutable { "[]" } else { " ro[]" });
     }
     if ty.pointer {
-        text.push('*');
+        if ty.pointer_mutable {
+            text.push('*');
+        } else {
+            text.push_str(" ro*");
+        }
     }
     if ty.optional {
         text.push('?');

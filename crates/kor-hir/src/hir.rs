@@ -19,6 +19,7 @@ pub struct HirExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirExprKind {
     IntLit(i128),
+    ByteLit(u8),
     BoolLit(bool),
     FloatLit(f64),
     StringLit {
@@ -125,6 +126,7 @@ pub enum HirExprKind {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -152,11 +154,21 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Assign,
     AddAssign,
     SubAssign,
     MulAssign,
     DivAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
     Other,
 }
 

@@ -48,6 +48,8 @@ pub struct TypeRefSummary {
     pub name: String,
     pub type_args: Vec<HirGenericArg>,
     pub pointer: bool,
+    /// Mutability of a pointer suffix: `T*` is mutable, `T ro*` is read-only.
+    pub pointer_mutable: bool,
     pub optional: bool,
     /// `Some(mutable)` for a slice `T[]` / `T ro[]`.
     pub slice: Option<bool>,
