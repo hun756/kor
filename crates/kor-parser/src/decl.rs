@@ -885,7 +885,7 @@ impl Parser<'_> {
         self.consume_trivia();
         if matches!(
             self.peek(),
-            SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Out
+            SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move
         ) {
             self.bump();
         }
@@ -966,6 +966,10 @@ impl Parser<'_> {
                     if self.current().text == "mut"
                         && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
                 {
+                    self.error_here(
+                        DiagCode::UnexpectedToken,
+                        "mutable slice suffix `mut[]` is retired; use `inout` parameters",
+                    );
                     self.builder.start_node(SyntaxKind::SliceSuffix.into());
                     self.bump();
                     self.expect(SyntaxKind::LBracket);
