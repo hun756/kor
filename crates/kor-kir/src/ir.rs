@@ -8,6 +8,8 @@ pub type KirValId = Idx<KirValue>;
 pub type KirNodeId = Idx<KirNode>;
 pub type KirRegionId = Idx<KirRegion>;
 pub type KirLambdaId = Idx<KirLambda>;
+pub type KirExternId = Idx<KirExternFunc>;
+pub type KirDeltaId = Idx<KirDelta>;
 
 pub const PROFILE_NATIVE: u32 = 1 << 0;
 pub const PROFILE_GPU: u32 = 1 << 1;
@@ -58,7 +60,14 @@ pub struct KirLambda {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KirDelta {
     pub name: String,
-    pub lambda: KirLambdaId,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KirExternFunc {
+    pub name: String,
+    pub sig: KirTypeId,
+    pub calling_conv: CallingConv,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +128,25 @@ pub enum KirOp {
         variant_index: u32,
         field_index: u32,
         byte_offset: u32,
+    },
+    ExternCall {
+        callee: KirExternId,
+        args: Vec<KirValId>,
+    },
+    GlobalDataAddr {
+        delta: KirDeltaId,
+    },
+    PtrNull {
+        ptr_ty: KirTypeId,
+    },
+    PtrIsNull(KirValId),
+    PtrCast {
+        ptr: KirValId,
+        dst_ptr_ty: KirTypeId,
+    },
+    IntCast {
+        val: KirValId,
+        dst_ty: KirTypeId,
     },
     MemLoad {
         mem: KirValId,
@@ -224,6 +252,10 @@ impl KirOp {
             Self::FieldPtr { base_ptr, .. } => vec![*base_ptr],
             Self::TagPtr { base_ptr } => vec![*base_ptr],
             Self::VariantFieldPtr { base_ptr, .. } => vec![*base_ptr],
+            Self::ExternCall { args, .. } => args.clone(),
+            Self::GlobalDataAddr { .. } | Self::PtrNull { .. } => Vec::new(),
+            Self::PtrIsNull(value) => vec![*value],
+            Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
             Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],
@@ -273,7 +305,8 @@ pub struct Omega {
     pub nodes: Arena<KirNode>,
     pub regions: Arena<KirRegion>,
     pub lambdas: Arena<KirLambda>,
-    pub deltas: Vec<KirDelta>,
+    pub externs: Arena<KirExternFunc>,
+    pub deltas: Arena<KirDelta>,
     pub rec_groups: Vec<Vec<KirLambdaId>>,
 }
 
@@ -291,7 +324,8 @@ impl Omega {
             nodes: Arena::new(),
             regions: Arena::new(),
             lambdas: Arena::new(),
-            deltas: Vec::new(),
+            externs: Arena::new(),
+            deltas: Arena::new(),
             rec_groups: Vec::new(),
         }
     }

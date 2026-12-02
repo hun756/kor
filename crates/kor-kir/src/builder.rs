@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    CallingConv, KirLambda, KirLambdaId, KirNode, KirOp, KirRegion, KirRegionId, KirValId,
-    KirValue, Omega,
+    CallingConv, KirDelta, KirDeltaId, KirExternFunc, KirExternId, KirLambda, KirLambdaId, KirNode,
+    KirOp, KirRegion, KirRegionId, KirValId, KirValue, Omega,
 };
 use crate::types::{KirType, KirTypeId, StateKind};
 
@@ -58,6 +58,30 @@ impl KirBuilder {
 
     pub fn type_at(&self, ty: KirTypeId) -> Option<&KirType> {
         self.omega.types.get(ty)
+    }
+
+    pub fn ty_u8(&mut self) -> KirTypeId {
+        self.ty(KirType::U8)
+    }
+
+    pub fn declare_extern(
+        &mut self,
+        name: impl Into<String>,
+        sig: KirTypeId,
+        calling_conv: CallingConv,
+    ) -> KirExternId {
+        self.omega.externs.alloc(KirExternFunc {
+            name: name.into(),
+            sig,
+            calling_conv,
+        })
+    }
+
+    pub fn add_delta(&mut self, name: impl Into<String>, bytes: Vec<u8>) -> KirDeltaId {
+        self.omega.deltas.alloc(KirDelta {
+            name: name.into(),
+            bytes,
+        })
     }
 
     pub fn ty_void(&mut self) -> KirTypeId {

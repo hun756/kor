@@ -14,7 +14,8 @@ use kor_base::{Arena, ContentHash};
 use kor_diag::DiagCode;
 
 use crate::ir::{
-    CallingConv, KirDelta, KirLambda, KirNode, KirNodeId, KirOp, KirRegion, KirValue, Omega,
+    CallingConv, KirDelta, KirExternFunc, KirLambda, KirNode, KirNodeId, KirOp, KirRegion,
+    KirValue, Omega,
 };
 use crate::text::emit_text;
 use crate::types::KirType;
@@ -34,6 +35,7 @@ pub const KBC_EDITION: u16 = 2026;
 pub const SECTION_CAP_MANIFEST: u32 = 0x01;
 pub const SECTION_RVSDG_CODE_BODY: u32 = 0x04;
 pub const SECTION_PROOF_CERTS: u32 = 0x07;
+pub const SECTION_RODATA_AND_VTABLES: u32 = 0x08;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KbcHeader {
@@ -88,18 +90,21 @@ pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErro
     write_u32(&mut proof_payload, proof.region_count);
     write_u64(&mut proof_payload, proof.cap_mask);
 
-    let sections = [
+    let mut sections = vec![
         (SECTION_CAP_MANIFEST, cap_payload),
         (SECTION_RVSDG_CODE_BODY, encode_omega(omega)),
         (SECTION_PROOF_CERTS, proof_payload),
     ];
+    if !omega.deltas.is_empty() {
+        sections.push((SECTION_RODATA_AND_VTABLES, encode_deltas(omega)));
+    }
     encode_container(omega, allowed_cap_mask, sections)
 }
 
 fn encode_container(
     omega: &Omega,
     _allowed_cap_mask: u64,
-    sections: [(u32, Vec<u8>); 3],
+    sections: Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<u8>, KbcError> {
     let table_off = 64u64;
     let table_len = 24u64 * sections.len() as u64;
@@ -209,6 +214,7 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
     let mut allowed_cap_mask = None;
     let mut omega = None;
     let mut proof_counts = None;
+    let mut deltas = None;
     for (id, _flags, offset, length) in entries {
         let offset = usize::try_from(offset)
             .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
@@ -226,6 +232,9 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
             }
             SECTION_RVSDG_CODE_BODY => {
                 omega = Some(decode_omega(payload)?);
+            }
+            SECTION_RODATA_AND_VTABLES => {
+                deltas = Some(decode_deltas(payload)?);
             }
             SECTION_PROOF_CERTS => {
                 if payload.len() != 24 {
@@ -249,7 +258,12 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
         }
     }
 
-    let omega = omega.ok_or_else(|| KbcError::MalformedHeader("missing RVSDG_CODE_BODY".into()))?;
+    let mut omega =
+        omega.ok_or_else(|| KbcError::MalformedHeader("missing RVSDG_CODE_BODY".into()))?;
+    if let Some(deltas) = deltas {
+        omega.deltas = deltas;
+    }
+    validate_omega_refs(&omega)?;
     let allowed_cap_mask =
         allowed_cap_mask.ok_or_else(|| KbcError::MalformedHeader("missing CAP_MANIFEST".into()))?;
     let (lambda_count, value_count, node_count, region_count, cap_mask) =
@@ -314,6 +328,30 @@ fn read_header(bytes: &[u8]) -> Result<KbcHeader, KbcError> {
     })
 }
 
+fn encode_deltas(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    write_u32(&mut output, omega.deltas.len() as u32);
+    for (_, delta) in omega.deltas.iter() {
+        write_string(&mut output, &delta.name);
+        write_u32(&mut output, delta.bytes.len() as u32);
+        output.extend_from_slice(&delta.bytes);
+    }
+    output
+}
+
+fn decode_deltas(payload: &[u8]) -> Result<Arena<KirDelta>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u32()? as usize;
+    let mut deltas = Arena::new();
+    for _ in 0..count {
+        let name = reader.string()?;
+        let length = reader.u32()? as usize;
+        let bytes = reader.take(length)?.to_vec();
+        deltas.alloc(KirDelta { name, bytes });
+    }
+    Ok(deltas)
+}
+
 fn encode_omega(omega: &Omega) -> Vec<u8> {
     let mut output = Vec::new();
     write_string(&mut output, &omega.name);
@@ -359,10 +397,17 @@ fn encode_omega(omega: &Omega) -> Vec<u8> {
         );
         write_u32(&mut output, lambda.root_region.raw_u32());
     }
-    write_u32(&mut output, omega.deltas.len() as u32);
-    for delta in &omega.deltas {
-        write_string(&mut output, &delta.name);
-        write_u32(&mut output, delta.lambda.raw_u32());
+    write_u32(&mut output, omega.externs.len() as u32);
+    for (_, extern_func) in omega.externs.iter() {
+        write_string(&mut output, &extern_func.name);
+        write_u32(&mut output, extern_func.sig.raw_u32());
+        write_u8(
+            &mut output,
+            match extern_func.calling_conv {
+                CallingConv::Kor => 0,
+                CallingConv::C => 1,
+            },
+        );
     }
     write_u32(&mut output, omega.rec_groups.len() as u32);
     for group in &omega.rec_groups {
@@ -439,13 +484,24 @@ fn decode_omega(bytes: &[u8]) -> Result<Omega, KbcError> {
             root_region,
         });
     }
-    let mut deltas = Vec::new();
-    let delta_count = reader.u32()? as usize;
-    for _ in 0..delta_count {
+    let mut externs = Arena::new();
+    let extern_count = reader.u32()? as usize;
+    for _ in 0..extern_count {
         let name = reader.string()?;
-        deltas.push(KirDelta {
+        let sig = read_idx(&mut reader)?;
+        let calling_conv = match reader.u8()? {
+            0 => CallingConv::Kor,
+            1 => CallingConv::C,
+            _ => {
+                return Err(KbcError::MalformedHeader(
+                    "invalid calling convention".into(),
+                ));
+            }
+        };
+        externs.alloc(KirExternFunc {
             name,
-            lambda: read_idx(&mut reader)?,
+            sig,
+            calling_conv,
         });
     }
     let mut rec_groups = Vec::new();
@@ -473,10 +529,10 @@ fn decode_omega(bytes: &[u8]) -> Result<Omega, KbcError> {
         nodes,
         regions,
         lambdas,
-        deltas,
+        externs,
+        deltas: Arena::new(),
         rec_groups,
     };
-    validate_omega_refs(&omega)?;
     Ok(omega)
 }
 
@@ -486,6 +542,15 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
     let node_len = omega.nodes.len();
     let region_len = omega.regions.len();
     let lambda_len = omega.lambdas.len();
+    let extern_len = omega.externs.len();
+    let delta_len = omega.deltas.len();
+    for (_, extern_func) in omega.externs.iter() {
+        if (extern_func.sig.raw_u32() as usize) >= type_len {
+            return Err(KbcError::MalformedHeader(
+                "extern signature reference is out of bounds".into(),
+            ));
+        }
+    }
     for (_, ty) in omega.types.iter() {
         let valid = match ty {
             KirType::Ptr { pointee, .. } | KirType::Linear(pointee) => {
@@ -546,6 +611,16 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
                     ));
                 }
             }
+            KirOp::ExternCall { callee, .. } if (callee.raw_u32() as usize) >= extern_len => {
+                return Err(KbcError::MalformedHeader(
+                    "ExternCall reference is out of bounds".into(),
+                ));
+            }
+            KirOp::GlobalDataAddr { delta } if (delta.raw_u32() as usize) >= delta_len => {
+                return Err(KbcError::MalformedHeader(
+                    "GlobalDataAddr reference is out of bounds".into(),
+                ));
+            }
             KirOp::Theta { body, .. } => {
                 if (body.raw_u32() as usize) >= region_len {
                     return Err(KbcError::MalformedHeader(
@@ -585,15 +660,6 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
                 "lambda reference is out of bounds".into(),
             ));
         }
-    }
-    if omega
-        .deltas
-        .iter()
-        .any(|delta| (delta.lambda.raw_u32() as usize) >= lambda_len)
-    {
-        return Err(KbcError::MalformedHeader(
-            "delta reference is out of bounds".into(),
-        ));
     }
     if omega
         .rec_groups

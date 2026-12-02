@@ -18,7 +18,7 @@ impl<'a> Reader<'a> {
         self.bytes.len().saturating_sub(self.position)
     }
 
-    fn take(&mut self, length: usize) -> Result<&'a [u8], KbcError> {
+    pub(super) fn take(&mut self, length: usize) -> Result<&'a [u8], KbcError> {
         let end = self
             .position
             .checked_add(length)

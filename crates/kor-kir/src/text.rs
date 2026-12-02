@@ -51,12 +51,27 @@ pub fn emit_text(omega: &Omega) -> String {
             lambda.root_region.raw_u32()
         );
     }
-    for delta in &omega.deltas {
+    for (index, extern_func) in omega.externs.iter() {
+        let convention = match extern_func.calling_conv {
+            crate::ir::CallingConv::Kor => "kor",
+            crate::ir::CallingConv::C => "c",
+        };
         let _ = writeln!(
             output,
-            "  delta @{} @l{}",
+            "  extern @x{} {} sig=@t{} conv={}",
+            index.raw_u32(),
+            extern_func.name,
+            extern_func.sig.raw_u32(),
+            convention
+        );
+    }
+    for (index, delta) in omega.deltas.iter() {
+        let _ = writeln!(
+            output,
+            "  delta @d{} {} len={}",
+            index.raw_u32(),
             delta.name,
-            delta.lambda.raw_u32()
+            delta.bytes.len()
         );
     }
     for group in &omega.rec_groups {
@@ -284,6 +299,29 @@ fn write_op(output: &mut String, node: &KirNode) {
             output,
             "variant.field.ptr @v{} variant={variant_index} field={field_index} offset={byte_offset}",
             base_ptr.raw_u32()
+        ),
+        KirOp::ExternCall { callee, args } => write!(
+            output,
+            "extern.call @x{} args={}",
+            callee.raw_u32(),
+            value_list(args)
+        ),
+        KirOp::GlobalDataAddr { delta } => {
+            write!(output, "data.addr @d{}", delta.raw_u32())
+        }
+        KirOp::PtrNull { ptr_ty } => write!(output, "ptr.null @t{}", ptr_ty.raw_u32()),
+        KirOp::PtrIsNull(value) => write!(output, "ptr.is_null @v{}", value.raw_u32()),
+        KirOp::PtrCast { ptr, dst_ptr_ty } => write!(
+            output,
+            "ptr.cast @v{} -> @t{}",
+            ptr.raw_u32(),
+            dst_ptr_ty.raw_u32()
+        ),
+        KirOp::IntCast { val, dst_ty } => write!(
+            output,
+            "int.cast @v{} -> @t{}",
+            val.raw_u32(),
+            dst_ty.raw_u32()
         ),
         KirOp::MemLoad { mem, ptr } => {
             write!(output, "mem.load @v{}, @v{}", mem.raw_u32(), ptr.raw_u32())
