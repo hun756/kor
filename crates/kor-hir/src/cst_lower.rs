@@ -10,14 +10,16 @@ use crate::hir::{
     BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirEnumVariant, HirExpr, HirExprId,
     HirExprKind, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId, HirGenericParam,
     HirGenericParamKind, HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirModule,
-    HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeDecl, UnaryOp,
+    HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeAliasDecl, HirTypeDecl,
+    UnaryOp,
 };
 use crate::item::{
     ArrayLenSummary, EnumDeclSummary, EnumVariantSummary, ExportFuncSummary, ExternFuncItem,
     FieldDeclSummary, FuncSigItem, GenericParamSummary, HirGenericArg, ImportItemSummary,
     InterfaceDeclSummary, ItemTree, KriInterface, MetaConstSummary, PROFILE_FREESTANDING,
     PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM, ParamMode, ParamSig, ProfileSet, ReceiverMode,
-    TypeDeclKind, TypeDeclSummary, TypeRefSummary, UnitDeclSummary, UnitExprSummary, Visibility,
+    TypeAliasItem, TypeDeclKind, TypeDeclSummary, TypeRefSummary, UnitDeclSummary, UnitExprSummary,
+    Visibility,
 };
 
 pub fn lower_cst_to_hir(
@@ -66,6 +68,7 @@ pub fn lower_cst_to_hir(
     let mut units = Vec::new();
     let mut functions = Vec::new();
     let mut extern_funcs = Vec::new();
+    let mut type_aliases = Vec::new();
     for item in root.items() {
         if let Some(struct_decl) = item.struct_decl() {
             let summary = lowerer.lower_struct_decl(&struct_decl, module_profiles);
@@ -95,6 +98,8 @@ pub fn lower_cst_to_hir(
             lowerer.module.functions.alloc(hir_func);
         } else if let Some(extern_decl) = item.extern_func_decl() {
             extern_funcs.push(lowerer.lower_extern(&extern_decl));
+        } else if let Some(alias_decl) = item.type_alias_decl() {
+            type_aliases.push(lowerer.lower_type_alias(&alias_decl));
         }
     }
 
@@ -110,6 +115,7 @@ pub fn lower_cst_to_hir(
         &units,
         &functions,
         &extern_funcs,
+        &type_aliases,
     );
     let item_tree = ItemTree {
         module_path,
@@ -122,6 +128,7 @@ pub fn lower_cst_to_hir(
         units,
         functions,
         extern_funcs,
+        type_aliases,
         hash: item_hash,
     };
     let interface = kri_from_item_tree(&item_tree, interner);
@@ -194,6 +201,13 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         .cloned()
         .collect::<Vec<_>>();
     exported_extern_funcs.sort_by_key(|item| interner.resolve(item.name, str::to_string));
+    let mut exported_type_aliases = item_tree
+        .type_aliases
+        .iter()
+        .filter(|item| item.visibility == Visibility::Export)
+        .cloned()
+        .collect::<Vec<_>>();
+    exported_type_aliases.sort_by_key(|item| interner.resolve(item.name, str::to_string));
     let kri_hash = interface_hash(
         interner,
         item_tree.module_path.as_deref(),
@@ -205,6 +219,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         &exported_meta_consts,
         &exported_units,
         &exported_extern_funcs,
+        &exported_type_aliases,
     );
     let mut transitive_effects = BTreeSet::new();
     for function in &exported {
@@ -223,6 +238,7 @@ pub fn kri_from_item_tree(item_tree: &ItemTree, interner: &Interner) -> KriInter
         exported_meta_consts,
         exported_units,
         exported_extern_funcs,
+        exported_type_aliases,
         transitive_effects,
         kri_hash,
     }
@@ -749,6 +765,31 @@ impl HirLowerer<'_> {
         }
     }
 
+    fn lower_type_alias(&mut self, decl: &ast::TypeAliasDecl) -> TypeAliasItem {
+        let span = span_of(decl.syntax());
+        let name = decl
+            .name()
+            .map(|token| self.interner.intern(token.text()))
+            .unwrap_or_else(|| self.interner.intern("<missing>"));
+        let visibility = visibility_of(decl.visibility());
+        let target = decl
+            .target()
+            .map(|ty| self.type_ref(Some(&ty)))
+            .unwrap_or_else(|| type_ref_summary(None));
+        self.module.type_aliases.alloc(HirTypeAliasDecl {
+            name,
+            visibility,
+            target: target.clone(),
+            span,
+        });
+        TypeAliasItem {
+            name,
+            visibility,
+            target,
+            span,
+        }
+    }
+
     fn lower_func(
         &mut self,
         func: &ast::FuncDecl,
@@ -1032,7 +1073,7 @@ impl HirLowerer<'_> {
                 .any(|suffix| suffix.opt_suffix().is_some()),
             slice: ty
                 .type_suffixs()
-                .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.ro().is_none())),
+                .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.mut_().is_some())),
             array_len,
         }
     }
@@ -1623,7 +1664,7 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .any(|suffix| suffix.opt_suffix().is_some()),
         slice: ty
             .type_suffixs()
-            .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.ro().is_none())),
+            .find_map(|suffix| suffix.slice_suffix().map(|slice| slice.mut_().is_some())),
         array_len: ty
             .type_suffixs()
             .find_map(|suffix| suffix.array_suffix())

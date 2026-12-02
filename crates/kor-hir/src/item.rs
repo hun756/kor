@@ -191,6 +191,14 @@ pub struct ExternFuncItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasItem {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub target: TypeRefSummary,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncSigItem {
     pub name: SymId,
     pub visibility: Visibility,
@@ -217,6 +225,7 @@ pub struct ItemTree {
     pub units: Vec<UnitDeclSummary>,
     pub functions: Vec<FuncSigItem>,
     pub extern_funcs: Vec<ExternFuncItem>,
+    pub type_aliases: Vec<TypeAliasItem>,
     pub hash: ContentHash,
 }
 
@@ -240,6 +249,7 @@ pub struct KriInterface {
     pub exported_meta_consts: Vec<MetaConstSummary>,
     pub exported_units: Vec<UnitDeclSummary>,
     pub exported_extern_funcs: Vec<ExternFuncItem>,
+    pub exported_type_aliases: Vec<TypeAliasItem>,
     pub transitive_effects: BTreeSet<SymId>,
     pub kri_hash: ContentHash,
 }
