@@ -53,6 +53,7 @@ impl Parser<'_> {
                             | SyntaxKind::Enum
                             | SyntaxKind::Unit
                             | SyntaxKind::Affine
+                            | SyntaxKind::Meta
                     )
                 }) {
                     self.attributed_item();
@@ -62,6 +63,7 @@ impl Parser<'_> {
             }
             SyntaxKind::Let => self.let_or_const(SyntaxKind::LetStmt),
             SyntaxKind::Const => self.let_or_const(SyntaxKind::ConstStmt),
+            SyntaxKind::Meta => self.meta_const_decl(),
             _ => self.expression_statement(),
         }
     }

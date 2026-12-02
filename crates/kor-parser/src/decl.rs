@@ -47,6 +47,20 @@ impl Parser<'_> {
                 self.builder.start_node_at(checkpoint, kind.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Meta => {
+                self.parse_meta_const_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::MetaConstDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1) == Some(SyntaxKind::Meta) =>
+            {
+                self.parse_meta_const_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::MetaConstDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Unit => {
                 self.parse_unit_contents();
                 self.builder
@@ -131,6 +145,33 @@ impl Parser<'_> {
                 _ => return SyntaxKind::ClassDecl,
             }
         }
+    }
+
+    pub(super) fn meta_const_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::MetaConstDecl.into());
+        self.parse_meta_const_contents();
+        self.builder.finish_node();
+    }
+
+    fn parse_meta_const_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Meta);
+        self.expect(SyntaxKind::Const);
+        self.expect(SyntaxKind::Ident);
+        self.expect(SyntaxKind::Colon);
+        self.parse_type_ref();
+        self.expect(SyntaxKind::Eq);
+        self.expression(0, true);
+        self.finish_statement();
     }
 
     fn parse_unit_contents(&mut self) {
@@ -330,14 +371,26 @@ impl Parser<'_> {
     }
 
     fn parse_generic_param(&mut self) {
-        self.builder.start_node(SyntaxKind::GenericParam.into());
-        self.expect(SyntaxKind::Ident);
         self.consume_trivia();
-        if self.peek() == SyntaxKind::Colon {
-            self.bump();
-            self.parse_type_bound_list();
+        if self.peek() == SyntaxKind::Meta {
+            self.builder
+                .start_node(SyntaxKind::ConstGenericParam.into());
+            self.expect(SyntaxKind::Meta);
+            self.expect(SyntaxKind::Const);
+            self.expect(SyntaxKind::Ident);
+            self.expect(SyntaxKind::Colon);
+            self.parse_type_ref();
+            self.builder.finish_node();
+        } else {
+            self.builder.start_node(SyntaxKind::TypeGenericParam.into());
+            self.expect(SyntaxKind::Ident);
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Colon {
+                self.bump();
+                self.parse_type_bound_list();
+            }
+            self.builder.finish_node();
         }
-        self.builder.finish_node();
     }
 
     fn parse_type_bound_list(&mut self) {
@@ -380,7 +433,7 @@ impl Parser<'_> {
         if self.peek() != SyntaxKind::Gt {
             loop {
                 let before = self.position;
-                self.parse_type_ref();
+                self.parse_generic_arg();
                 if self.position == before {
                     self.bump();
                 }
@@ -394,6 +447,20 @@ impl Parser<'_> {
         }
         self.expect(SyntaxKind::Gt);
         self.builder.finish_node();
+    }
+
+    fn parse_generic_arg(&mut self) {
+        self.consume_trivia();
+        match self.peek() {
+            SyntaxKind::IntNumber | SyntaxKind::True | SyntaxKind::False => {
+                let literal = self.builder.checkpoint();
+                self.bump();
+                self.builder
+                    .start_node_at(literal, SyntaxKind::Literal.into());
+                self.builder.finish_node();
+            }
+            _ => self.parse_type_ref(),
+        }
     }
 
     fn parse_enum_block(&mut self) {
@@ -412,6 +479,27 @@ impl Parser<'_> {
         self.builder.start_node(SyntaxKind::EnumVariant.into());
         self.expect(SyntaxKind::Ident);
         self.consume_trivia();
+        if self.peek() == SyntaxKind::LParen {
+            self.builder.start_node(SyntaxKind::VariantPayload.into());
+            self.bump();
+            while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
+                let before = self.position;
+                self.parse_type_ref();
+                if self.position == before {
+                    self.bump();
+                }
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                    self.consume_trivia();
+                } else {
+                    break;
+                }
+            }
+            self.expect(SyntaxKind::RParen);
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
         if self.peek() == SyntaxKind::Comma {
             self.bump();
         }
@@ -772,10 +860,16 @@ impl Parser<'_> {
                         self.bump();
                         self.bump();
                         self.builder.finish_node();
-                    } else if self.peek_significant(1) == Some(SyntaxKind::IntNumber) {
+                    } else if self
+                        .peek_significant(1)
+                        .is_some_and(crate::expr::can_start_expression)
+                    {
                         self.builder.start_node(SyntaxKind::ArraySuffix.into());
                         self.bump();
-                        self.bump();
+                        let saved = self.stop_at_newline;
+                        self.stop_at_newline = false;
+                        self.expression(0, false);
+                        self.stop_at_newline = saved;
                         self.expect(SyntaxKind::RBracket);
                         self.builder.finish_node();
                     } else {
