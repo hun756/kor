@@ -21,7 +21,10 @@ pub enum HirExprKind {
     IntLit(i128),
     BoolLit(bool),
     FloatLit(f64),
-    StringLit(SymId),
+    StringLit {
+        text: SymId,
+        bytes: Vec<u8>,
+    },
     Null,
     LocalRef(SymId),
     Unary {
@@ -49,6 +52,7 @@ pub enum HirExprKind {
         scrutinee: HirExprId,
         arms: Vec<HirSwitchArm>,
     },
+    RawBlock(HirBlock),
     IfConst {
         name: SymId,
         value: HirExprId,
@@ -248,6 +252,17 @@ pub enum DeferKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct HirExternFuncDecl {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub abi: SymId,
+    pub params: Vec<ParamSig>,
+    pub ret_ty: Option<TypeRefSummary>,
+    pub effects: crate::item::EffectRowSummary,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirFunc {
     pub name: SymId,
     pub generic_params: Vec<HirGenericParam>,
@@ -347,6 +362,7 @@ pub struct HirModule {
     pub interfaces: Arena<HirInterfaceDecl>,
     pub enums: Arena<HirEnumDecl>,
     pub meta_consts: Arena<HirMetaConstDecl>,
+    pub extern_funcs: Arena<HirExternFuncDecl>,
 }
 
 impl Default for HirModule {
@@ -359,6 +375,58 @@ impl Default for HirModule {
             interfaces: Arena::new(),
             enums: Arena::new(),
             meta_consts: Arena::new(),
+            extern_funcs: Arena::new(),
         }
     }
+}
+
+/// Decodes a string literal token (including quotes) into deterministic UTF-8 bytes.
+pub fn decode_string_literal(text: &str) -> Result<Vec<u8>, String> {
+    let Some(inner) = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return Err("string literal is missing its quotes".into());
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            let mut buffer = [0u8; 4];
+            bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            return Err("string literal ends with a dangling escape".into());
+        };
+        match escape {
+            'n' => bytes.push(b'\n'),
+            'r' => bytes.push(b'\r'),
+            't' => bytes.push(b'\t'),
+            '"' => bytes.push(b'"'),
+            '\\' => bytes.push(b'\\'),
+            '0' => bytes.push(0),
+            'u' => {
+                if chars.next() != Some('{') {
+                    return Err("unicode escape must start with `\\u{`".into());
+                }
+                let mut hex = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(digit) => hex.push(digit),
+                        None => return Err("unterminated unicode escape".into()),
+                    }
+                }
+                let value = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| "invalid unicode escape digits".to_string())?;
+                let character = char::from_u32(value)
+                    .ok_or_else(|| "unicode escape is not a scalar value".to_string())?;
+                let mut buffer = [0u8; 4];
+                bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            }
+            other => return Err(format!("unsupported escape sequence `\\{other}`")),
+        }
+    }
+    Ok(bytes)
 }

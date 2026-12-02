@@ -541,6 +541,254 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::ExternCall { callee, args } => {
+            let Some(extern_func) = omega.externs.get(callee) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown extern callee",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::FnSig {
+                params,
+                results: signature_results,
+            }) = omega.types.get(extern_func.sig)
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "extern callee has no function signature",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if args.len() != params.len() {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "extern call argument arity does not match the signature",
+                    region,
+                    node_id,
+                ));
+            } else {
+                for (arg, param) in args.iter().zip(params) {
+                    let accepted = omega.value_type(*arg).is_some_and(|actual| {
+                        same_type(omega, actual, *param)
+                            || extern_pointer_coercion(omega, actual, *param)
+                    });
+                    if !accepted {
+                        errors.push(node_error(
+                            DiagCode::KirPortTypeMismatch,
+                            "extern call argument type does not match the signature",
+                            region,
+                            node_id,
+                        ));
+                    }
+                }
+            }
+            if !same_type_signature(omega, &result_types(omega, results), signature_results) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "extern call result types do not match the signature",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::GlobalDataAddr { delta } => {
+            if omega.deltas.get(delta).is_none() {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown GlobalDataAddr delta",
+                    region,
+                    node_id,
+                ));
+                return;
+            }
+            let Ok(u8_ty) = omega
+                .types
+                .iter()
+                .find(|(_, ty)| matches!(ty, KirType::U8))
+                .map(|(id, _)| id)
+                .ok_or(())
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "GlobalDataAddr requires a U8 type",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let expected = KirType::Ptr {
+                pointee: u8_ty,
+                mutable: false,
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| ty == &expected,
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "GlobalDataAddr must produce ptr.ro<u8>",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::PtrNull { ptr_ty } => {
+            if !matches!(omega.types.get(ptr_ty), Some(KirType::Ptr { .. })) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrNull type must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            }
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| omega.types.get(ptr_ty) == Some(ty),
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrNull result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::PtrIsNull(value) => {
+            let Some(KirType::Ptr { .. }) =
+                omega.value_type(value).and_then(|ty| omega.types.get(ty))
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrIsNull operand must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| matches!(ty, KirType::Bool),
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrIsNull result must be bool",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::PtrCast { ptr, dst_ptr_ty } => {
+            let Some(KirType::Ptr {
+                mutable: src_mutable,
+                ..
+            }) = omega.value_type(ptr).and_then(|ty| omega.types.get(ty))
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrCast source must be a pointer",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(KirType::Ptr {
+                mutable: dst_mutable,
+                ..
+            }) = omega.types.get(dst_ptr_ty)
+            else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrCast destination must be a pointer type",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !src_mutable && *dst_mutable {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrCast cannot turn ptr.ro into an exclusive pointer",
+                    region,
+                    node_id,
+                ));
+            }
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| omega.types.get(dst_ptr_ty) == Some(ty),
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "PtrCast result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::IntCast { val, dst_ty } => {
+            let Some(src_ty) = omega.value_type(val).and_then(|ty| omega.types.get(ty)) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown IntCast operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            let Some(dst) = omega.types.get(dst_ty) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown IntCast destination type",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !is_integer_kir_type(src_ty) || !is_integer_kir_type(dst) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "IntCast requires integer source and destination types",
+                    region,
+                    node_id,
+                ));
+            }
+            if !result_matches_kind(
+                omega,
+                results,
+                |ty| omega.types.get(dst_ty) == Some(ty),
+                region,
+                node_id,
+                errors,
+            ) {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "IntCast result type mismatch",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::MemLoad { mem, ptr } => {
             let Some(mem_ty) = omega.value_type(mem) else {
                 errors.push(node_error(
@@ -1247,6 +1495,26 @@ fn read_only_pointer_coercion(
     )
 }
 
+fn extern_pointer_coercion(
+    omega: &Omega,
+    actual: crate::types::KirTypeId,
+    expected: crate::types::KirTypeId,
+) -> bool {
+    matches!(
+        (omega.types.get(actual), omega.types.get(expected)),
+        (
+            Some(KirType::Ptr {
+                pointee: actual_pointee,
+                mutable: false,
+            }),
+            Some(KirType::Ptr {
+                pointee: expected_pointee,
+                mutable: true,
+            }),
+        ) if actual_pointee == expected_pointee
+    )
+}
+
 fn check_same_binary_types(
     omega: &Omega,
     lhs: KirValId,
@@ -1284,4 +1552,20 @@ fn check_same_binary_types(
             node,
         ));
     }
+}
+
+fn is_integer_kir_type(ty: &KirType) -> bool {
+    matches!(
+        ty,
+        KirType::I8
+            | KirType::I16
+            | KirType::I32
+            | KirType::I64
+            | KirType::U8
+            | KirType::U16
+            | KirType::U32
+            | KirType::U64
+            | KirType::Isize
+            | KirType::Usize
+    )
 }

@@ -600,3 +600,90 @@ fn builds_generics_object_file() {
         "unexpected object header: {bytes:?}"
     );
 }
+
+#[test]
+fn runs_std_heap_and_io_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("std_heap_and_io/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("KOR-0"), "{output:?}");
+    assert!(stdout.contains("result = 68"), "{output:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_with_rodata_and_externs() {
+    let path = temp_kbc("std-heap");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("std_heap_and_io/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("extern @x"), "{text}");
+    assert!(text.contains("__kor_rodata_"), "{text}");
+    assert!(text.contains("extern.call"), "{text}");
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn builds_standalone_std_heap_and_io_executable() {
+    let path = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-std-heap{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&path);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("std_heap_and_io/main.kr"))
+        .arg("-o")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&path).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(run.status.code(), Some(68), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("KOR-0"),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn builds_std_heap_and_io_object_file() {
+    let path = temp_obj("std-heap");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("std_heap_and_io/main.kr"))
+        .arg("--emit-obj")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("OK: wrote object"));
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(!bytes.is_empty());
+    assert!(
+        is_host_object(&bytes),
+        "unexpected object header: {bytes:?}"
+    );
+}

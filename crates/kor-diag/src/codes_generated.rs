@@ -123,6 +123,12 @@ pub enum DiagCode {
     RedundantTry,
     /// E0430 (RFC-0006): Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.
     ControlFlowEscapesDefer,
+    /// E0510 (RFC-0011): Calling a 'raw' function, 'raw extern' FFI symbol, or raw pointer intrinsic requires a 'raw { ... }' block or 'raw func'.
+    RawOperationRequiresRawContext,
+    /// E0511 (RFC-0011): 'raw extern "C"' parameters and return type must be C-ABI compatible (primitives or raw pointers).
+    InvalidExternSignature,
+    /// E0512 (RFC-0011): Raw pointer intrinsic requires a raw pointer type ('T*') with compatible target type.
+    InvalidPointerOp,
 }
 
 #[rustfmt::skip]
@@ -187,6 +193,9 @@ impl DiagCode {
             Self::ExpectedOptionalType => "E0408",
             Self::RedundantTry => "E0422",
             Self::ControlFlowEscapesDefer => "E0430",
+            Self::RawOperationRequiresRawContext => "E0510",
+            Self::InvalidExternSignature => "E0511",
+            Self::InvalidPointerOp => "E0512",
         }
     }
 
@@ -250,6 +259,9 @@ impl DiagCode {
             Self::ExpectedOptionalType => "RFC-0006",
             Self::RedundantTry => "RFC-0006",
             Self::ControlFlowEscapesDefer => "RFC-0006",
+            Self::RawOperationRequiresRawContext => "RFC-0011",
+            Self::InvalidExternSignature => "RFC-0011",
+            Self::InvalidPointerOp => "RFC-0011",
         }
     }
 
@@ -313,6 +325,9 @@ impl DiagCode {
             Self::ExpectedOptionalType => "Expected an optional type ('T?') for '??', 'if const', or 'guard const'.",
             Self::RedundantTry => "'try' applied to an expression that cannot fail with a Layer-1 error effect.",
             Self::ControlFlowEscapesDefer => "Control-flow escape ('return' or 'throw') is forbidden inside defer/errdefer/okdefer.",
+            Self::RawOperationRequiresRawContext => "Calling a 'raw' function, 'raw extern' FFI symbol, or raw pointer intrinsic requires a 'raw { ... }' block or 'raw func'.",
+            Self::InvalidExternSignature => "'raw extern \"C\"' parameters and return type must be C-ABI compatible (primitives or raw pointers).",
+            Self::InvalidPointerOp => "Raw pointer intrinsic requires a raw pointer type ('T*') with compatible target type.",
         }
     }
 
@@ -376,11 +391,14 @@ impl DiagCode {
             Self::ExpectedOptionalType => Severity::Error,
             Self::RedundantTry => Severity::Error,
             Self::ControlFlowEscapesDefer => Severity::Error,
+            Self::RawOperationRequiresRawContext => Severity::Error,
+            Self::InvalidExternSignature => Severity::Error,
+            Self::InvalidPointerOp => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -443,6 +461,9 @@ impl DiagCode {
             "E0408" => Some(Self::ExpectedOptionalType),
             "E0422" => Some(Self::RedundantTry),
             "E0430" => Some(Self::ControlFlowEscapesDefer),
+            "E0510" => Some(Self::RawOperationRequiresRawContext),
+            "E0511" => Some(Self::InvalidExternSignature),
+            "E0512" => Some(Self::InvalidPointerOp),
             _ => None,
         }
     }

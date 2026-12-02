@@ -1,6 +1,8 @@
 //! Stack slots and memory access lowering.
 
-use cranelift_codegen::ir::{InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::ir::{
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, condcodes::IntCC,
+};
 use kor_kir::{KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
@@ -89,6 +91,41 @@ impl FunctionLowerer<'_, '_, '_> {
             .iconst(self.pointer_type, i64::from(byte_offset));
         let address = self.builder.ins().iadd(base, offset);
         Ok(single_scalar(address))
+    }
+
+    pub(super) fn lower_global_data(
+        &mut self,
+        delta: kor_kir::KirDeltaId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let global = *self
+            .data_refs
+            .get(&delta)
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown data delta".into()))?;
+        let address = self.builder.ins().symbol_value(self.pointer_type, global);
+        Ok(single_scalar(address))
+    }
+
+    pub(super) fn lower_ptr_null(
+        &mut self,
+        _ptr_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let value = self.builder.ins().iconst(self.pointer_type, 0);
+        Ok(single_scalar(value))
+    }
+
+    pub(super) fn lower_ptr_is_null(
+        &mut self,
+        value: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let pointer = self.eval_operand(value)?;
+        let is_null = self.builder.ins().icmp_imm(IntCC::Equal, pointer, 0);
+        Ok(single_scalar(is_null))
     }
 
     pub(super) fn lower_load(

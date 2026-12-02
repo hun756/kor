@@ -51,17 +51,63 @@ fn collect_effects(
     module: &DiscoveredModule,
     by_name: &BTreeMap<String, &DiscoveredModule>,
     effects: &mut BTreeSet<String>,
-    visited: &mut BTreeSet<String>,
+    _visited: &mut BTreeSet<String>,
 ) {
-    if !visited.insert(module.name.clone()) {
-        return;
-    }
     effects.extend(declared_effects(&module.source));
     for import in &module.imports {
-        if let Some(target) = by_name.get(&import.path) {
-            collect_effects(target, by_name, effects, visited);
+        let Some(target) = by_name.get(&import.path) else {
+            continue;
+        };
+        let symbols = symbol_effects(&target.source);
+        if import.items.is_empty() {
+            for symbol_effects in symbols.values() {
+                effects.extend(symbol_effects.iter().cloned());
+            }
+            continue;
+        }
+        for (name, _) in &import.items {
+            if let Some(symbol_effects) = symbols.get(name) {
+                effects.extend(symbol_effects.iter().cloned());
+            }
         }
     }
+}
+
+fn symbol_effects(source: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut effects = BTreeMap::new();
+    for line in source.lines() {
+        let Some(func_at) = line.find("func ") else {
+            continue;
+        };
+        let after = &line[func_at + 5..];
+        let name = after
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .next()
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        effects.insert(name.to_string(), line_effects(line));
+    }
+    effects
+}
+
+fn line_effects(line: &str) -> BTreeSet<String> {
+    let mut effects = BTreeSet::new();
+    let Some(bang) = line.find('!') else {
+        return effects;
+    };
+    let rest = &line[bang + 1..];
+    let end = rest
+        .find('{')
+        .or_else(|| rest.find("=>"))
+        .unwrap_or(rest.len());
+    for token in rest[..end].split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if token.chars().next().is_some_and(char::is_uppercase) {
+            effects.insert(token.to_string());
+        }
+    }
+    effects
 }
 
 fn declared_effects(source: &str) -> BTreeSet<String> {

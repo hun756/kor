@@ -370,6 +370,8 @@ pub struct ImportedFunction {
     pub generic_params: Vec<GenericParamInfo>,
     pub signature: FunctionSignature,
     pub receiver_mode: Option<ReceiverMode>,
+    pub is_raw: bool,
+    pub is_extern: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,6 +382,16 @@ pub struct TypedFunction {
     pub owner_type: Option<SymId>,
     pub generic_params: Vec<GenericParamInfo>,
     pub receiver_mode: Option<ReceiverMode>,
+    pub signature: FunctionSignature,
+    pub is_raw: bool,
+    pub is_extern: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedExtern {
+    pub name: SymId,
+    pub symbol: String,
+    pub abi: String,
     pub signature: FunctionSignature,
 }
 
@@ -412,6 +424,7 @@ pub struct TypedModule {
     pub variant_calls: BTreeMap<HirExprId, (EnumId, u32)>,
     pub instantiated_calls: BTreeMap<HirExprId, Vec<GenericArgVal>>,
     pub instantiated_types: BTreeMap<HirExprId, Vec<GenericArgVal>>,
+    pub externs: Vec<TypedExtern>,
 }
 
 impl Default for TypedModule {
@@ -436,6 +449,7 @@ impl Default for TypedModule {
             variant_calls: BTreeMap::new(),
             instantiated_calls: BTreeMap::new(),
             instantiated_types: BTreeMap::new(),
+            externs: Vec::new(),
         }
     }
 }
@@ -451,6 +465,8 @@ impl TypedModule {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionInfo {
+    pub(crate) is_raw: bool,
+    pub(crate) is_extern: bool,
     pub(crate) params: Vec<Ty>,
     pub(crate) param_modes: Vec<ParamMode>,
     pub(crate) ret: Ty,
@@ -480,6 +496,8 @@ impl FunctionInfo {
             profiles: self.profiles,
             receiver_mode: self.receiver_mode.clone(),
             generic_params: Vec::new(),
+            is_raw: self.is_raw,
+            is_extern: self.is_extern,
         }
     }
 }

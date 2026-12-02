@@ -47,10 +47,25 @@ impl Parser<'_> {
                 self.builder.start_node_at(checkpoint, kind.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Raw if self.peek_significant(1) == Some(SyntaxKind::Extern) => {
+                self.parse_extern_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::ExternFuncDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Meta => {
                 self.parse_meta_const_contents();
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::MetaConstDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.peek_significant(1) == Some(SyntaxKind::Raw)
+                    && self.peek_significant(2) == Some(SyntaxKind::Extern) =>
+            {
+                self.parse_extern_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::ExternFuncDecl.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
@@ -109,6 +124,46 @@ impl Parser<'_> {
                 self.builder.finish_node();
             }
         }
+    }
+
+    pub(super) fn extern_decl(&mut self) {
+        let checkpoint = self.builder.checkpoint();
+        self.parse_attributes();
+        self.parse_extern_contents();
+        self.builder
+            .start_node_at(checkpoint, SyntaxKind::ExternFuncDecl.into());
+        self.builder.finish_node();
+    }
+
+    fn parse_extern_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+        }
+        self.consume_trivia();
+        self.expect(SyntaxKind::Raw);
+        self.expect(SyntaxKind::Extern);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::String {
+            self.bump();
+        }
+        self.expect(SyntaxKind::Func);
+        self.expect(SyntaxKind::Ident);
+        self.parse_param_list();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.parse_return_type();
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Bang {
+            self.parse_effect_clause();
+        }
+        self.finish_statement();
     }
 
     pub(super) fn type_decl(&mut self) {
@@ -837,6 +892,13 @@ impl Parser<'_> {
                 SyntaxKind::Star => {
                     self.builder.start_node(SyntaxKind::PtrSuffix.into());
                     self.bump();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::StarQuestion => {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.builder.finish_node();
+                    self.builder.start_node(SyntaxKind::OptSuffix.into());
                     self.builder.finish_node();
                 }
                 SyntaxKind::Question => {

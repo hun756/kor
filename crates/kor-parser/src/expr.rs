@@ -150,6 +150,12 @@ impl Parser<'_> {
             SyntaxKind::Switch => {
                 self.parse_switch();
             }
+            SyntaxKind::Raw => {
+                self.builder.start_node(SyntaxKind::RawBlockExpr.into());
+                self.bump();
+                self.parse_block();
+                self.builder.finish_node();
+            }
             SyntaxKind::Dot => {
                 self.builder.start_node(SyntaxKind::DotVariant.into());
                 self.bump();
@@ -652,6 +658,7 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::Loop
             | SyntaxKind::For
             | SyntaxKind::LBracket
+            | SyntaxKind::Raw
             | SyntaxKind::This
             | SyntaxKind::Switch
     )

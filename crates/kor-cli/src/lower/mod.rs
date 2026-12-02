@@ -19,7 +19,10 @@ use std::fmt;
 
 use kor_base::{Interner, SymId};
 use kor_hir::{DeferKind, HirBlock, HirExprId, HirFunc, HirStmtKind, ParamMode};
-use kor_kir::{KirBuilder, KirRegionId, KirType, KirTypeId, KirValId, Omega, verify_module};
+use kor_kir::{
+    KirBuilder, KirDeltaId, KirExternId, KirRegionId, KirType, KirTypeId, KirValId, Omega,
+    verify_module,
+};
 use kor_sema::{Ty, TypedModule};
 
 use memory::{alloc_slot, state_value, store_slot, void};
@@ -196,6 +199,9 @@ pub fn lower_workspace_to_kir<'a>(
         this_mutable: false,
         state: None,
         void_value: None,
+        extern_kir: BTreeMap::new(),
+        rodata: BTreeMap::new(),
+        rodata_counter: 0,
     };
     for (module_idx, module) in modules.iter().enumerate() {
         lowerer.typed = module.typed;
@@ -418,6 +424,9 @@ struct Lowerer<'a> {
     this_mutable: bool,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
+    extern_kir: BTreeMap<String, KirExternId>,
+    rodata: BTreeMap<SymId, KirDeltaId>,
+    rodata_counter: usize,
 }
 
 impl Lowerer<'_> {

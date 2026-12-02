@@ -35,6 +35,9 @@ impl Parser<'_> {
             | SyntaxKind::Enum => {
                 self.type_decl();
             }
+            SyntaxKind::Raw if self.peek_significant(1) == Some(SyntaxKind::Extern) => {
+                self.extern_decl();
+            }
             SyntaxKind::Func
             | SyntaxKind::Inout
             | SyntaxKind::Move
@@ -42,7 +45,11 @@ impl Parser<'_> {
             | SyntaxKind::Static => self.function_decl(),
             SyntaxKind::Unit | SyntaxKind::Affine => self.attributed_item(),
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
-                if self.peek_significant(1).is_some_and(|kind| {
+                if self.peek_significant(1) == Some(SyntaxKind::Raw)
+                    && self.peek_significant(2) == Some(SyntaxKind::Extern)
+                {
+                    self.extern_decl();
+                } else if self.peek_significant(1).is_some_and(|kind| {
                     matches!(
                         kind,
                         SyntaxKind::Struct

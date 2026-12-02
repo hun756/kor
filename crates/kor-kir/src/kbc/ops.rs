@@ -72,6 +72,12 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::FloatToI32Sat(_) => 59,
         KirOp::TagPtr { .. } => 60,
         KirOp::VariantFieldPtr { .. } => 61,
+        KirOp::ExternCall { .. } => 62,
+        KirOp::GlobalDataAddr { .. } => 63,
+        KirOp::PtrNull { .. } => 64,
+        KirOp::PtrIsNull(_) => 65,
+        KirOp::PtrCast { .. } => 66,
+        KirOp::IntCast { .. } => 67,
     };
     write_u8(output, tag);
     match op {
@@ -138,6 +144,21 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, base_ptr.raw_u32());
             write_u32(output, *field_index);
             write_u32(output, *byte_offset);
+        }
+        KirOp::ExternCall { callee, args } => {
+            write_u32(output, callee.raw_u32());
+            write_id_list(output, args);
+        }
+        KirOp::GlobalDataAddr { delta } => write_u32(output, delta.raw_u32()),
+        KirOp::PtrNull { ptr_ty } => write_u32(output, ptr_ty.raw_u32()),
+        KirOp::PtrIsNull(value) => write_u32(output, value.raw_u32()),
+        KirOp::PtrCast { ptr, dst_ptr_ty } => {
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, dst_ptr_ty.raw_u32());
+        }
+        KirOp::IntCast { val, dst_ty } => {
+            write_u32(output, val.raw_u32());
+            write_u32(output, dst_ty.raw_u32());
         }
         KirOp::TagPtr { base_ptr } => write_u32(output, base_ptr.raw_u32()),
         KirOp::VariantFieldPtr {
@@ -363,6 +384,25 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             variant_index: reader.u32()?,
             field_index: reader.u32()?,
             byte_offset: reader.u32()?,
+        },
+        62 => KirOp::ExternCall {
+            callee: read_idx(reader)?,
+            args: read_id_list(reader)?,
+        },
+        63 => KirOp::GlobalDataAddr {
+            delta: read_idx(reader)?,
+        },
+        64 => KirOp::PtrNull {
+            ptr_ty: read_idx(reader)?,
+        },
+        65 => KirOp::PtrIsNull(read_idx(reader)?),
+        66 => KirOp::PtrCast {
+            ptr: read_idx(reader)?,
+            dst_ptr_ty: read_idx(reader)?,
+        },
+        67 => KirOp::IntCast {
+            val: read_idx(reader)?,
+            dst_ty: read_idx(reader)?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

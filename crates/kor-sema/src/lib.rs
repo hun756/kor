@@ -43,7 +43,7 @@ pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelec
 pub use ty::{
     ArrayLen, ConstVal, EnumId, EnumInfo, EnumVariantInfo, FunctionSignature, GenericArgVal,
     GenericParamInfo, ImportedFunction, InterfaceInfo, InterfaceKey, InterfaceMethodInfo,
-    QualifiedSymbol, Ty, TypedFunction, TypedModule, substitute_fields, substitute_ty,
+    QualifiedSymbol, Ty, TypedExtern, TypedFunction, TypedModule, substitute_fields, substitute_ty,
 };
 
 pub fn check_module(
@@ -166,6 +166,8 @@ pub fn check_module_with_imports(
         external_types: BTreeSet::new(),
         external_private_fields: BTreeSet::new(),
         external_private_methods: BTreeSet::new(),
+        in_raw_context: false,
+        externs: BTreeMap::new(),
     };
     checker.merge_imports(imports);
     for function in &item_tree.functions {
@@ -179,6 +181,9 @@ pub fn check_module_with_imports(
             &checker.meta_values,
         );
         checker.functions.insert(function.name, info);
+    }
+    for extern_func in &item_tree.extern_funcs {
+        checker.register_extern(extern_func);
     }
     for item in &item_tree.types {
         let owner_generics = item.generic_params.clone();
@@ -226,8 +231,29 @@ pub fn check_module_with_imports(
             variant_calls: checker.variant_calls.clone(),
             instantiated_calls: checker.instantiated_calls,
             instantiated_types: checker.instantiated_types,
+            externs: checker.externs.into_values().collect(),
         },
         checker.diagnostics,
+    )
+}
+
+fn is_c_abi_ty(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Isize
+            | Ty::Usize
+            | Ty::F32
+            | Ty::F64
+            | Ty::Ptr { .. }
     )
 }
 
@@ -276,9 +302,88 @@ struct Checker<'a> {
     external_types: BTreeSet<TypeId>,
     external_private_fields: BTreeSet<(SymId, SymId)>,
     external_private_methods: BTreeSet<(SymId, SymId)>,
+    in_raw_context: bool,
+    externs: BTreeMap<SymId, TypedExtern>,
 }
 
 impl Checker<'_> {
+    fn register_extern(&mut self, item: &kor_hir::ExternFuncItem) {
+        if !item.abi.is_empty() && item.abi != "C" {
+            self.error(
+                DiagCode::InvalidExternSignature,
+                item.span,
+                "only the C ABI is supported for raw extern declarations",
+            );
+        }
+        let mut params = Vec::with_capacity(item.params.len());
+        let mut param_modes = Vec::with_capacity(item.params.len());
+        for param in &item.params {
+            if param.mode != ParamMode::In {
+                self.error(
+                    DiagCode::InvalidExternSignature,
+                    item.span,
+                    "raw extern parameters cannot use inout, out or move modes",
+                );
+            }
+            let ty = self.ty_from_summary(Some(&param.ty));
+            if ty != Ty::Error && !is_c_abi_ty(&ty) {
+                self.error(
+                    DiagCode::InvalidExternSignature,
+                    item.span,
+                    "raw extern parameters must be C-ABI scalar or pointer types",
+                );
+            }
+            params.push(ty);
+            param_modes.push(param.mode);
+        }
+        let ret = item
+            .ret_ty
+            .as_ref()
+            .map(|ty| self.ty_from_summary(Some(ty)))
+            .unwrap_or(Ty::Void);
+        if ret != Ty::Void && ret != Ty::Error && !is_c_abi_ty(&ret) {
+            self.error(
+                DiagCode::InvalidExternSignature,
+                item.span,
+                "raw extern return types must be C-ABI scalar, pointer or void",
+            );
+        }
+        let signature = FunctionSignature {
+            params: params.clone(),
+            param_modes: param_modes.clone(),
+            ret: ret.clone(),
+            allowed_effects: item.effects.allowed.clone(),
+            forbidden_effects: item.effects.forbidden.clone(),
+            error_effects: Vec::new(),
+        };
+        self.functions.insert(
+            item.name,
+            FunctionInfo {
+                is_raw: false,
+                is_extern: true,
+                params,
+                param_modes,
+                ret,
+                allowed: item.effects.allowed.clone(),
+                forbidden: item.effects.forbidden.clone(),
+                error_effects: Vec::new(),
+                error_symbols: BTreeSet::new(),
+                profiles: ProfileSet::default(),
+                receiver_mode: None,
+                generic_params: Vec::new(),
+            },
+        );
+        self.externs.insert(
+            item.name,
+            TypedExtern {
+                name: item.name,
+                symbol: self.resolve(item.name),
+                abi: item.abi.clone(),
+                signature,
+            },
+        );
+    }
+
     fn check_function(&mut self, func_id: HirFuncId, function: &kor_hir::HirFunc) {
         let info = match function.owner_type {
             Some(owner) => self.methods.get(&(owner, function.name)).cloned(),
@@ -327,6 +432,7 @@ impl Checker<'_> {
         self.catch_depth = 0;
         self.loop_depth = 0;
         self.observed_errors.clear();
+        self.in_raw_context = info.is_raw;
 
         if self.allowed.intersection(&self.forbidden).next().is_some() {
             self.error(
@@ -393,7 +499,11 @@ impl Checker<'_> {
         }
         let mut locals = std::mem::take(&mut self.current);
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
+        let this_symbol = self.interner.intern("this");
         for (name, local) in &locals {
+            if *name == this_symbol && function.receiver_mode != Some(kor_hir::ReceiverMode::Move) {
+                continue;
+            }
             if self.is_linear_ty(&local.ty) && local.state == OwnershipState::Live {
                 self.error(
                     DiagCode::UnconsumedLinearResource,
@@ -417,6 +527,8 @@ impl Checker<'_> {
                 forbidden_effects: info.forbidden,
                 error_effects: info.error_effects,
             },
+            is_raw: info.is_raw,
+            is_extern: info.is_extern,
         });
     }
 
@@ -600,6 +712,8 @@ fn function_info(
         .filter_map(|symbol| enum_ids.get(symbol).copied())
         .collect::<Vec<_>>();
     FunctionInfo {
+        is_raw: function.is_raw,
+        is_extern: false,
         params: function
             .params
             .iter()

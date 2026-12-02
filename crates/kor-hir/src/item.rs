@@ -178,6 +178,17 @@ pub struct ImportItemSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFuncItem {
+    pub name: SymId,
+    pub visibility: Visibility,
+    pub abi: String,
+    pub params: Vec<ParamSig>,
+    pub ret_ty: Option<TypeRefSummary>,
+    pub effects: EffectRowSummary,
+    pub span: TextSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncSigItem {
     pub name: SymId,
     pub visibility: Visibility,
@@ -203,6 +214,7 @@ pub struct ItemTree {
     pub meta_consts: Vec<MetaConstSummary>,
     pub units: Vec<UnitDeclSummary>,
     pub functions: Vec<FuncSigItem>,
+    pub extern_funcs: Vec<ExternFuncItem>,
     pub hash: ContentHash,
 }
 
@@ -225,6 +237,7 @@ pub struct KriInterface {
     pub exported_enums: Vec<EnumDeclSummary>,
     pub exported_meta_consts: Vec<MetaConstSummary>,
     pub exported_units: Vec<UnitDeclSummary>,
+    pub exported_extern_funcs: Vec<ExternFuncItem>,
     pub transitive_effects: BTreeSet<SymId>,
     pub kri_hash: ContentHash,
 }

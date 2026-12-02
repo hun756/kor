@@ -751,6 +751,40 @@ fn switch_variant_patterns_parse_losslessly() {
 }
 
 #[test]
+fn raw_extern_declaration_parses_losslessly() {
+    let source =
+        "export raw extern \"C\" func kor_rt_alloc(bytes: usize, align: usize): u8* ! Alloc\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decl = source_file
+        .items()
+        .find_map(|item| item.extern_func_decl())
+        .unwrap();
+    assert_eq!(decl.abi().unwrap().text(), "\"C\"");
+    assert_eq!(decl.param_list().unwrap().params().count(), 2);
+}
+
+#[test]
+fn raw_block_expression_parses_losslessly() {
+    let source = "func f() { const p = raw { ptrNull<u8>() } }\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let block = function.body().unwrap();
+    assert!(block.stmts().any(|stmt| {
+        stmt.syntax()
+            .descendants()
+            .any(|node| ast::RawBlockExpr::can_cast(node.kind()))
+    }));
+}
+
+#[test]
 fn comparison_operators_survive_const_generic_scan() {
     let source = "func f(a: i32, b: i32, c: i32, d: i32): bool => a < b && c > d\n";
     let mut diagnostics = DiagnosticBag::default();

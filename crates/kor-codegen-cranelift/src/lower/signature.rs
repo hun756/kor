@@ -30,6 +30,29 @@ pub(super) fn build_signature(
     Ok(signature)
 }
 
+pub(super) fn build_signature_of(
+    omega: &Omega,
+    sig: KirTypeId,
+    call_conv: cranelift_codegen::isa::CallConv,
+    pointer_type: Type,
+) -> Result<Signature, CodegenError> {
+    let signature_type = omega
+        .types
+        .get(sig)
+        .ok_or_else(|| CodegenError::UnsupportedOp("signature type is missing".into()))?;
+    let KirType::FnSig { params, results } = signature_type else {
+        return Err(CodegenError::UnsupportedOp("expected a FnSig type".into()));
+    };
+    let mut signature = Signature::new(call_conv);
+    for param in params {
+        push_signature_types(omega, *param, pointer_type, &mut signature.params)?;
+    }
+    for result in results {
+        push_signature_types(omega, *result, pointer_type, &mut signature.returns)?;
+    }
+    Ok(signature)
+}
+
 fn push_signature_types(
     omega: &Omega,
     ty: KirTypeId,

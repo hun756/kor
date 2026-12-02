@@ -16,9 +16,9 @@ pub mod verify;
 pub use builder::{BuildError, KirBuilder, LambdaDraft};
 pub use ir::{
     CallingConv, DIALECT_AD, DIALECT_CORE, DIALECT_GPU, DIALECT_MANAGED, DIALECT_MEM, DIALECT_SIMD,
-    DIALECT_SYNC, KirDelta, KirLambda, KirLambdaId, KirNode, KirNodeId, KirOp, KirRegion,
-    KirRegionId, KirValId, KirValue, Omega, PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE,
-    PROFILE_WASM,
+    DIALECT_SYNC, KirDelta, KirDeltaId, KirExternFunc, KirExternId, KirLambda, KirLambdaId,
+    KirNode, KirNodeId, KirOp, KirRegion, KirRegionId, KirValId, KirValue, Omega,
+    PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM,
 };
 pub use kbc::{DecodedKbc, KbcError, KbcHeader, decode_kbc, emit_kbc};
 pub use text::emit_text;

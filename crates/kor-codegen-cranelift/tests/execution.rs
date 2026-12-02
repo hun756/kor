@@ -785,3 +785,123 @@ fn rejects_unverified_kir_before_codegen() {
         Err(CodegenError::VerificationFailed(_))
     ));
 }
+
+fn rodata_extern_module() -> Omega {
+    let mut builder = KirBuilder::new("rodata_extern");
+    let u8_ty = builder.ty_u8();
+    let i64_ty = builder.ty(KirType::I64);
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let void_ty = builder.ty_void();
+    let ro_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let mut_u8_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: true,
+    });
+    let i64_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: true,
+    });
+    let alloc_sig = builder.ty_fn_sig(
+        vec![usize_ty, usize_ty, state_ty],
+        vec![mut_u8_ptr_ty, state_ty],
+    );
+    let alloc = builder.declare_extern("kor_rt_alloc", alloc_sig, CallingConv::C);
+    let free_sig = builder.ty_fn_sig(
+        vec![mut_u8_ptr_ty, usize_ty, usize_ty, state_ty],
+        vec![void_ty, state_ty],
+    );
+    let free = builder.declare_extern("kor_rt_free", free_sig, CallingConv::C);
+    let delta = builder.add_delta("__kor_rodata_roundtrip", b"KOR".to_vec());
+
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![memory]).unwrap();
+    let data = builder
+        .emit_op(KirOp::GlobalDataAddr { delta }, vec![ro_ptr_ty])
+        .unwrap()[0];
+    let ro_loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: memory,
+                ptr: data,
+            },
+            vec![u8_ty, state_ty],
+        )
+        .unwrap();
+    let ro_byte = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: ro_loaded[0],
+                dst_ty: i64_ty,
+            },
+            vec![i64_ty],
+        )
+        .unwrap()[0];
+    let bytes = builder.emit_const_int(usize_ty, 8).unwrap();
+    let align = builder.emit_const_int(usize_ty, 8).unwrap();
+    let allocated = builder
+        .emit_op(
+            KirOp::ExternCall {
+                callee: alloc,
+                args: vec![bytes, align, ro_loaded[1]],
+            },
+            vec![mut_u8_ptr_ty, state_ty],
+        )
+        .unwrap();
+    let slot = builder
+        .emit_op(
+            KirOp::PtrCast {
+                ptr: allocated[0],
+                dst_ptr_ty: i64_ptr_ty,
+            },
+            vec![i64_ptr_ty],
+        )
+        .unwrap()[0];
+    let value = builder.emit_const_int(i64_ty, 42).unwrap();
+    let stored = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: allocated[1],
+                ptr: slot,
+                value,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let reloaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: stored,
+                ptr: slot,
+            },
+            vec![i64_ty, state_ty],
+        )
+        .unwrap();
+    let freed = builder
+        .emit_op(
+            KirOp::ExternCall {
+                callee: free,
+                args: vec![allocated[0], bytes, align, reloaded[1]],
+            },
+            vec![void_ty, state_ty],
+        )
+        .unwrap();
+    let sum = builder
+        .emit_op(KirOp::AddWrap(reloaded[0], ro_byte), vec![i64_ty])
+        .unwrap()[0];
+    builder
+        .emit_op(KirOp::Consume(freed[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![sum]).unwrap();
+    let sig = builder.ty_fn_sig(vec![state_ty], vec![i64_ty]);
+    finish_lambda(builder, "rodata_extern_roundtrip", sig, root)
+}
+
+#[test]
+fn jit_rodata_and_extern_alloc_roundtrip() {
+    let module = compile_jit(&rodata_extern_module()).unwrap();
+    assert_eq!(module.call_i64_0("rodata_extern_roundtrip").unwrap(), 117);
+}

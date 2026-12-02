@@ -132,6 +132,16 @@ pub(super) fn lower_scope(
                     fallback,
                 }) => lower_catch_flow(lowerer, None, inner, fallback, stmts, start + 1, base),
                 Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+                Some(HirExprKind::If {
+                    cond,
+                    then_block,
+                    else_branch: None,
+                }) if start + 1 < stmts.len()
+                    && lowerer.loop_stack.is_empty()
+                    && block_returns(lowerer, &then_block) =>
+                {
+                    lower_if_return_flow(lowerer, cond, &then_block, stmts, start + 1, base)
+                }
                 _ => {
                     let value = lower_expr(lowerer, expr)?;
                     if start + 1 == stmts.len() {
@@ -524,6 +534,49 @@ fn lower_guard(
     base: usize,
 ) -> Result<KirValId, LowerError> {
     let condition = lower_expr(lowerer, cond)?;
+    lower_guard_condition(lowerer, condition, else_block, stmts, next, base)
+}
+
+fn lower_if_return_flow(
+    lowerer: &mut Lowerer<'_>,
+    cond: HirExprId,
+    then_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    let condition = lower_expr(lowerer, cond)?;
+    let false_value = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let negated = lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(condition, false_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    lower_guard_condition(lowerer, negated, then_block, stmts, next, base)
+}
+
+fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
+    let Some(stmt) = block
+        .stmts
+        .last()
+        .and_then(|stmt| lowerer.hir.stmts.get(*stmt))
+    else {
+        return false;
+    };
+    matches!(stmt.kind, HirStmtKind::Return { .. })
+}
+
+fn lower_guard_condition(
+    lowerer: &mut Lowerer<'_>,
+    condition: KirValId,
+    else_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();

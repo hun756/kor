@@ -26,6 +26,7 @@ pub enum ImportedKind {
     Unit,
     Interface,
     MetaConst,
+    Extern,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +79,7 @@ impl Checker<'_> {
                     ImportedKind::Interface => self.merge_interface(module, selector),
                     ImportedKind::MetaConst => self.merge_meta(module, selector),
                     ImportedKind::Function => self.merge_function(module, selector, &mut remap),
+                    ImportedKind::Extern => self.merge_extern(module, selector, &mut remap),
                 }
             }
             if let Some(alias) = module.module_alias {
@@ -153,6 +155,8 @@ impl Checker<'_> {
                 &signature,
                 function.receiver_mode.clone(),
                 &function.generic_params,
+                function.is_raw,
+                function.is_extern,
             );
             self.methods.insert((selector.alias, function.name), info);
             self.imported_methods.insert(
@@ -166,6 +170,8 @@ impl Checker<'_> {
                     generic_params: function.generic_params.clone(),
                     signature,
                     receiver_mode: function.receiver_mode.clone(),
+                    is_raw: function.is_raw,
+                    is_extern: function.is_extern,
                 },
             );
         }
@@ -212,6 +218,8 @@ impl Checker<'_> {
             &signature,
             function.receiver_mode.clone(),
             &function.generic_params,
+            function.is_raw,
+            function.is_extern,
         );
         self.functions.insert(selector.alias, info);
         self.imported_functions.insert(
@@ -225,6 +233,38 @@ impl Checker<'_> {
                 generic_params: function.generic_params.clone(),
                 signature,
                 receiver_mode: function.receiver_mode.clone(),
+                is_raw: function.is_raw,
+                is_extern: function.is_extern,
+            },
+        );
+    }
+
+    fn merge_extern(
+        &mut self,
+        module: &ImportedModule,
+        selector: &ImportedSelector,
+        remap: &mut Remap,
+    ) {
+        let Some(extern_func) = module
+            .typed
+            .externs
+            .iter()
+            .find(|item| item.name == selector.name)
+        else {
+            return;
+        };
+        let signature = self.import_signature(remap, module, &extern_func.signature);
+        let mut info = self.imported_info(module, &signature, None, &[], false, true);
+        info.is_extern = true;
+        info.is_raw = false;
+        self.functions.insert(selector.alias, info);
+        self.externs.insert(
+            selector.alias,
+            crate::ty::TypedExtern {
+                name: selector.alias,
+                symbol: extern_func.symbol.clone(),
+                abi: extern_func.abi.clone(),
+                signature,
             },
         );
     }
@@ -255,6 +295,8 @@ impl Checker<'_> {
                     generic_params: function.generic_params.clone(),
                     signature,
                     receiver_mode: function.receiver_mode.clone(),
+                    is_raw: function.is_raw,
+                    is_extern: function.is_extern,
                 },
             );
         }
@@ -279,6 +321,8 @@ impl Checker<'_> {
             profiles: ProfileSet::default(),
             receiver_mode: function.receiver_mode.clone(),
             generic_params: function.generic_params.clone(),
+            is_raw: function.is_raw,
+            is_extern: function.is_extern,
         }
     }
 
@@ -288,6 +332,8 @@ impl Checker<'_> {
         signature: &FunctionSignature,
         receiver_mode: Option<ReceiverMode>,
         generic_params: &[GenericParamInfo],
+        is_raw: bool,
+        is_extern: bool,
     ) -> FunctionInfo {
         let enum_names = module
             .typed
@@ -312,6 +358,8 @@ impl Checker<'_> {
             profiles: module.typed.profiles,
             receiver_mode,
             generic_params: generic_params.to_vec(),
+            is_raw,
+            is_extern,
         }
     }
 
@@ -495,5 +543,6 @@ fn selector_kind_rank(kind: ImportedKind) -> u8 {
         ImportedKind::Interface => 3,
         ImportedKind::MetaConst => 4,
         ImportedKind::Function => 5,
+        ImportedKind::Extern => 6,
     }
 }
