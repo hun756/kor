@@ -16,6 +16,7 @@ impl FunctionLowerer<'_, '_, '_> {
         let _ = self.single_result(results)?;
         let (size, align) = match self.omega.types.get(elem_ty) {
             Some(KirType::Struct { size, align, .. }) => (*size, *align),
+            Some(KirType::TaggedUnion { size, align, .. }) => (*size, *align),
             Some(KirType::Array {
                 len, stride, align, ..
             }) => {
@@ -54,6 +55,33 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.single_result(results)?;
+        self.lower_address_offset(base_ptr, byte_offset)
+    }
+
+    pub(super) fn lower_tag_ptr(
+        &mut self,
+        base_ptr: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        Ok(single_scalar(self.eval_operand(base_ptr)?))
+    }
+
+    pub(super) fn lower_variant_field_ptr(
+        &mut self,
+        base_ptr: KirValId,
+        byte_offset: u32,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        self.lower_address_offset(base_ptr, byte_offset)
+    }
+
+    fn lower_address_offset(
+        &mut self,
+        base_ptr: KirValId,
+        byte_offset: u32,
+    ) -> Result<NodeOutcome, CodegenError> {
         let base = self.eval_operand(base_ptr)?;
         let offset = self
             .builder
