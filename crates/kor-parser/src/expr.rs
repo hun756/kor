@@ -62,6 +62,16 @@ impl Parser<'_> {
                 self.builder.finish_node();
                 continue;
             }
+            if kind == SyntaxKind::Lt
+                && !newline_before
+                && self.looks_like_type_arg_list(allow_struct_lit)
+            {
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeInstExpr.into());
+                self.parse_type_arg_list();
+                self.builder.finish_node();
+                continue;
+            }
             let Some((left_binding_power, right_binding_power)) = infix_binding(kind) else {
                 break;
             };
@@ -122,6 +132,7 @@ impl Parser<'_> {
             SyntaxKind::Ident if allow_struct_lit && self.struct_lit_ahead() => {
                 self.builder.start_node(SyntaxKind::StructLitExpr.into());
                 self.parse_qual_ident();
+                self.parse_type_arg_list_opt();
                 self.parse_struct_lit_fields();
                 self.builder.finish_node();
             }
@@ -368,6 +379,60 @@ impl Parser<'_> {
         }
     }
 
+    fn looks_like_type_arg_list(&self, allow_struct_lit: bool) -> bool {
+        let Some(end) = self.scan_type_arg_list(self.position) else {
+            return false;
+        };
+        let mut position = end;
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        match self.tokens.get(position).map(|token| token.kind) {
+            Some(SyntaxKind::LParen | SyntaxKind::Dot) => true,
+            Some(SyntaxKind::LBrace) => allow_struct_lit,
+            _ => false,
+        }
+    }
+
+    /// Scans a balanced `<...>` run made only of type-ref tokens.
+    fn scan_type_arg_list(&self, start: usize) -> Option<usize> {
+        if self.tokens.get(start).map(|token| token.kind) != Some(SyntaxKind::Lt) {
+            return None;
+        }
+        let mut position = start + 1;
+        let mut depth = 1usize;
+        while let Some(token) = self.tokens.get(position) {
+            if token.kind.is_trivia() {
+                position += 1;
+                continue;
+            }
+            match token.kind {
+                SyntaxKind::Lt => depth += 1,
+                SyntaxKind::Gt => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(position + 1);
+                    }
+                }
+                SyntaxKind::Ident
+                | SyntaxKind::Dot
+                | SyntaxKind::Comma
+                | SyntaxKind::Star
+                | SyntaxKind::Question
+                | SyntaxKind::LBracket
+                | SyntaxKind::RBracket
+                | SyntaxKind::IntNumber => {}
+                _ => return None,
+            }
+            position += 1;
+        }
+        None
+    }
+
     fn struct_lit_ahead(&self) -> bool {
         let mut position = self.position;
         while self
@@ -388,6 +453,21 @@ impl Parser<'_> {
                 .is_some_and(|token| token.kind.is_trivia())
             {
                 position += 1;
+            }
+            if self.tokens.get(position).map(|token| token.kind) == Some(SyntaxKind::Lt) {
+                let Some(end) = self.scan_type_arg_list(position) else {
+                    return false;
+                };
+                position = end;
+                while self
+                    .tokens
+                    .get(position)
+                    .is_some_and(|token| token.kind.is_trivia())
+                {
+                    position += 1;
+                }
+                return self.tokens.get(position).map(|token| token.kind)
+                    == Some(SyntaxKind::LBrace);
             }
             if self.tokens.get(position).map(|token| token.kind) == Some(SyntaxKind::LBrace) {
                 return true;
