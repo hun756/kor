@@ -242,7 +242,7 @@ pub(super) fn kir_param_from_mono(
     ty: &MonoTy,
     mode: kor_hir::ParamMode,
 ) -> Result<KirTypeId, LowerError> {
-    let mutable = matches!(mode, kor_hir::ParamMode::Inout | kor_hir::ParamMode::Out);
+    let mutable = matches!(mode, kor_hir::ParamMode::Inout);
     if monoty_is_aggregate(ty) {
         let struct_ty = kir_struct_from_mono(builder, arena, mono, ty)?;
         return Ok(builder.ty(KirType::Ptr {

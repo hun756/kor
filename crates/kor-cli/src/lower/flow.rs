@@ -38,6 +38,16 @@ pub(super) fn lower_scope(
                     lowerer.mono_ty_of(&local)
                 })
                 .unwrap_or_else(|| lowerer.expr_ty(init));
+            if let Some(inner) = super::expr::option_agg_inner(&binding_ty) {
+                let slot = super::expr::alloc_option_agg_slot(lowerer, &inner)?;
+                let option = slot
+                    .option
+                    .clone()
+                    .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+                super::expr::lower_option_agg_into(lowerer, option.val_ptr, init)?;
+                lowerer.env.insert(name, slot);
+                return lower_scope(lowerer, stmts, start + 1, base);
+            }
             match lowerer.hir.exprs.get(init).map(|expr| expr.kind.clone()) {
                 Some(HirExprKind::Try(inner)) => lower_try_flow(
                     lowerer,
@@ -77,27 +87,37 @@ pub(super) fn lower_scope(
                 return super::control::lower_guarded_return(lowerer, value);
             }
             match value {
-                Some(value) => match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
-                    Some(HirExprKind::Switch { scrutinee, arms })
-                        if lowerer.fallible.is_some()
-                            && arms
-                                .iter()
-                                .any(|arm| lowerer.expr_ty(arm.body) == MonoTy::Never) =>
-                    {
-                        super::expr::lower_switch_return(lowerer, scrutinee, &arms)
-                    }
-                    Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
-                    Some(HirExprKind::Catch {
-                        expr: inner,
-                        fallback,
-                    }) => lower_catch_return(lowerer, inner, fallback),
-                    Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
-                    _ => {
-                        let value = prelower_return_operand(lowerer, value)?;
+                Some(value) => {
+                    if lowerer.function_sret_option {
+                        let sret = lowerer
+                            .function_sret
+                            .ok_or_else(|| LowerError::new("option sret is missing"))?;
+                        let flag = super::expr::lower_option_agg_into(lowerer, sret, value)?;
                         run_exit_hooks(lowerer, false)?;
-                        finish_return_value(lowerer, value)
+                        return Ok(flag);
                     }
-                },
+                    match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
+                        Some(HirExprKind::Switch { scrutinee, arms })
+                            if lowerer.fallible.is_some()
+                                && arms
+                                    .iter()
+                                    .any(|arm| lowerer.expr_ty(arm.body) == MonoTy::Never) =>
+                        {
+                            super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+                        }
+                        Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
+                        Some(HirExprKind::Catch {
+                            expr: inner,
+                            fallback,
+                        }) => lower_catch_return(lowerer, inner, fallback),
+                        Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+                        _ => {
+                            let value = prelower_return_operand(lowerer, value)?;
+                            run_exit_hooks(lowerer, false)?;
+                            finish_return_value(lowerer, value)
+                        }
+                    }
+                }
                 None => {
                     run_exit_hooks(lowerer, false)?;
                     finish_ok(lowerer, None)
@@ -471,6 +491,9 @@ fn lower_guard_const_flow(
     next: usize,
     base: usize,
 ) -> Result<KirValId, LowerError> {
+    if let Some(inner) = super::expr::option_agg_inner(&lowerer.expr_ty(value)) {
+        return lower_guard_const_agg(lowerer, name, value, else_block, stmts, next, base, &inner);
+    }
     let opt_value = lower_expr(lowerer, value)?;
     let bool_ty = lowerer.builder.ty_bool();
     let condition = lowerer
@@ -499,6 +522,71 @@ fn lower_guard_const_flow(
         .map_err(build_error)?[0];
     super::memory::store_slot(lowerer, &slot, payload)?;
     lowerer.env.insert(name, slot);
+    let then_value = lower_scope(lowerer, stmts, next, base)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_base = lowerer.defers.len();
+    let else_value = lower_scope(lowerer, &else_block.stmts, 0, else_base)?;
+    lowerer.defers.truncate(else_base);
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    emit_gamma_flow(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_guard_const_agg(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    value: HirExprId,
+    else_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+    inner: &MonoTy,
+) -> Result<KirValId, LowerError> {
+    let option_slot = super::expr::alloc_option_agg_slot(lowerer, inner)?;
+    let option = option_slot
+        .option
+        .clone()
+        .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+    let condition = super::expr::lower_option_agg_into(lowerer, option.val_ptr, value)?;
+    let payload_slot = super::LocalSlot {
+        ptr: option.val_ptr,
+        ty: inner.clone(),
+        ptr_ty: lowerer.builder.ty(kor_kir::KirType::Ptr {
+            pointee: option.val_kir,
+            mutable: true,
+        }),
+        aggregate: true,
+        mutable: true,
+        option: None,
+        slice: None,
+    };
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    lowerer.env.insert(name, payload_slot);
     let then_value = lower_scope(lowerer, stmts, next, base)?;
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -570,7 +658,14 @@ fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
     else {
         return false;
     };
-    matches!(stmt.kind, HirStmtKind::Return { .. })
+    match &stmt.kind {
+        HirStmtKind::Return { .. } => true,
+        HirStmtKind::Expr { expr } => matches!(
+            lowerer.hir.exprs.get(*expr).map(|node| &node.kind),
+            Some(HirExprKind::Throw(_))
+        ),
+        _ => false,
+    }
 }
 
 fn lower_guard_condition(
