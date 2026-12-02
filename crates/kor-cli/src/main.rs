@@ -2,6 +2,7 @@
 
 mod link;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use kor_base::FileId;
@@ -10,7 +11,7 @@ use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
 use kor_kir::{KbcError, decode_kbc, emit_kbc, emit_text, verify_module};
 
-const USAGE: &str = "usage: kor <check|ir|run|build> ...";
+const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -27,6 +28,8 @@ fn main() -> ExitCode {
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe>");
+        println!("  fmt <path...> [--check|-w|--write]");
+        println!("  lsp");
         return ExitCode::SUCCESS;
     }
 
@@ -35,11 +38,126 @@ fn main() -> ExitCode {
         "ir" => run_ir(&arguments[1..]),
         "run" => run_source(&arguments[1..]),
         "build" => run_build(&arguments[1..]),
+        "fmt" => run_fmt(&arguments[1..]),
+        "lsp" => run_lsp(),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_fmt(arguments: &[String]) -> ExitCode {
+    let check = arguments.iter().any(|argument| argument == "--check");
+    let write = arguments
+        .iter()
+        .any(|argument| argument == "--write" || argument == "-w");
+    if check && write {
+        eprintln!("kor fmt: --check and --write are mutually exclusive");
+        return ExitCode::from(2);
+    }
+    let targets = arguments
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        eprintln!("usage: kor fmt <path...> [--check|-w|--write]");
+        return ExitCode::from(2);
+    }
+    if !check && !write && (targets.len() != 1 || targets[0].is_dir()) {
+        eprintln!("kor fmt: multiple files or directories require --check or --write");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for target in &targets {
+        if target.is_dir() {
+            collect_kr_files(target, &mut files);
+        } else {
+            files.push(target.clone());
+        }
+    }
+    if files.is_empty() {
+        eprintln!("kor fmt: no .kr files found");
+        return ExitCode::from(2);
+    }
+    files.sort();
+    files.dedup();
+    let mut failed = false;
+    for path in files {
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("kor: cannot read {}: {error}", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match kor_fmt::format_source(&source, &kor_fmt::FormatOptions::default()) {
+            Ok(formatted) => formatted,
+            Err(kor_fmt::FormatError::SyntaxErrors { count }) => {
+                eprintln!("kor: {} has {count} syntax error(s)", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        let changed = formatted != source;
+        if check && changed {
+            eprintln!("{}", path.display());
+            failed = true;
+        }
+        if write
+            && changed
+            && let Err(error) = write_formatted(&path, &formatted)
+        {
+            eprintln!("kor: cannot write {}: {error}", path.display());
+            failed = true;
+        }
+        if !check && !write {
+            print!("{formatted}");
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_lsp() -> ExitCode {
+    match kor_lsp::run_stdio() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("kor lsp: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn collect_kr_files(directory: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut paths = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_kr_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "kr") {
+            out.push(path);
+        }
+    }
+}
+
+fn write_formatted(path: &Path, contents: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("kr.fmt-{}.tmp", std::process::id()));
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 fn run_check(arguments: &[String]) -> ExitCode {
