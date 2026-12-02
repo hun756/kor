@@ -131,6 +131,62 @@ fn rejects_read_only_to_mutable_pointer_coercion() {
     );
 }
 
+fn extern_pointer_module(pass_read_only_to_mutable: bool) -> Omega {
+    let mut builder = KirBuilder::new("extern-ptr-ro");
+    let i32_ty = builder.ty_i32();
+    let mutable_ptr = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let read_only_ptr = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+    let param_ty = if pass_read_only_to_mutable {
+        mutable_ptr
+    } else {
+        read_only_ptr
+    };
+    let sig = builder.ty_fn_sig(vec![param_ty], vec![]);
+    let callee = builder.declare_extern("host_ptr", sig, CallingConv::C);
+    let argument_ty = if pass_read_only_to_mutable {
+        read_only_ptr
+    } else {
+        mutable_ptr
+    };
+    let argument = builder.alloc_value(argument_ty);
+    let region = builder.begin_region(vec![argument]).unwrap();
+    builder
+        .emit_op(
+            KirOp::ExternCall {
+                callee,
+                args: vec![argument],
+            },
+            vec![],
+        )
+        .unwrap();
+    builder.finish_region(region, vec![]).unwrap();
+    let main_sig = builder.ty_fn_sig(vec![argument_ty], vec![]);
+    let main = builder.begin_lambda("main", main_sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_mutable_to_read_only_extern_pointer_coercion() {
+    assert!(verify_module(&extern_pointer_module(false), u64::MAX).is_ok());
+}
+
+#[test]
+fn rejects_read_only_to_mutable_extern_pointer_coercion() {
+    let errors = verify_module(&extern_pointer_module(true), u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+    );
+}
+
 #[test]
 fn rejects_linear_leak_with_k0120() {
     let mut builder = KirBuilder::new("leak");

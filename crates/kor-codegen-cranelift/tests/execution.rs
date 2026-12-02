@@ -905,3 +905,106 @@ fn jit_rodata_and_extern_alloc_roundtrip() {
     let module = compile_jit(&rodata_extern_module()).unwrap();
     assert_eq!(module.call_i64_0("rodata_extern_roundtrip").unwrap(), 117);
 }
+
+fn bitwise_shift_module() -> Omega {
+    let mut builder = KirBuilder::new("bitops");
+    let i32_ty = builder.ty_i32();
+    let u8_ty = builder.ty_u8();
+    let u32_ty = builder.ty(KirType::U32);
+    let usize_ty = builder.ty(KirType::Usize);
+
+    let a = builder.alloc_value(i32_ty);
+    let b = builder.alloc_value(i32_ty);
+    let bit_region = builder.begin_region(vec![a, b]).unwrap();
+    let and = builder.emit_op(KirOp::BitAnd(a, b), vec![i32_ty]).unwrap()[0];
+    let xor = builder.emit_op(KirOp::BitXor(a, b), vec![i32_ty]).unwrap()[0];
+    let mix = builder
+        .emit_op(KirOp::BitOr(and, xor), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(bit_region, vec![mix]).unwrap();
+    let bit_sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![i32_ty]);
+    let bit_lambda = builder.begin_lambda("bitmix", bit_sig, CallingConv::Kor);
+    builder.finish_lambda(bit_lambda, bit_region);
+
+    let x = builder.alloc_value(i32_ty);
+    let shift_region = builder.begin_region(vec![x]).unwrap();
+    let two = builder.emit_const_int(u32_ty, 2).unwrap();
+    let shl = builder
+        .emit_op(KirOp::ShlExact(x, two), vec![i32_ty])
+        .unwrap()[0];
+    let negative = builder.emit_const_int(i32_ty, -16).unwrap();
+    let shr = builder
+        .emit_op(KirOp::ShrExact(negative, two), vec![i32_ty])
+        .unwrap()[0];
+    let sum = builder
+        .emit_op(KirOp::AddExact(shl, shr), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(shift_region, vec![sum]).unwrap();
+    let shift_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let shift_lambda = builder.begin_lambda("shifted", shift_sig, CallingConv::Kor);
+    builder.finish_lambda(shift_lambda, shift_region);
+
+    let y = builder.alloc_value(i32_ty);
+    let not_region = builder.begin_region(vec![y]).unwrap();
+    let not = builder.emit_op(KirOp::BitNot(y), vec![i32_ty]).unwrap()[0];
+    builder.finish_region(not_region, vec![not]).unwrap();
+    let not_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let not_lambda = builder.begin_lambda("bitnot", not_sig, CallingConv::Kor);
+    builder.finish_lambda(not_lambda, not_region);
+
+    let delta = builder.add_delta("__kor_slice_test", b"KOR".to_vec());
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let ro_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let slice_region = builder.begin_region(vec![]).unwrap();
+    let data = builder
+        .emit_op(KirOp::GlobalDataAddr { delta }, vec![ro_ptr_ty])
+        .unwrap()[0];
+    let len = builder.emit_const_int(usize_ty, 3).unwrap();
+    let slice = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: data,
+                len,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(slice_region, vec![slice]).unwrap();
+    let slice_sig = builder.ty_fn_sig(vec![], vec![slice_ty]);
+    let slice_lambda = builder.begin_lambda("ro_slice", slice_sig, CallingConv::Kor);
+    let slice_lambda_id = builder.finish_lambda(slice_lambda, slice_region);
+
+    let len_region = builder.begin_region(vec![]).unwrap();
+    let sliced = builder
+        .emit_call(slice_lambda_id, vec![], vec![slice_ty])
+        .unwrap();
+    let length_value = builder
+        .emit_op(KirOp::SliceLen(sliced[0]), vec![usize_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(len_region, vec![length_value])
+        .unwrap();
+    let len_sig = builder.ty_fn_sig(vec![], vec![usize_ty]);
+    let len_lambda = builder.begin_lambda("ro_slice_len", len_sig, CallingConv::Kor);
+    builder.finish_lambda(len_lambda, len_region);
+    builder.finish()
+}
+
+#[test]
+fn jit_bitwise_shift_and_slice_return() {
+    let module = compile_jit(&bitwise_shift_module()).unwrap();
+    assert_eq!(
+        module.call_i32_i32("bitmix", 240, 60).unwrap(),
+        (240i32 & 60) | (240i32 ^ 60)
+    );
+    assert_eq!(module.call_i32("shifted", 5).unwrap(), 16);
+    assert_eq!(module.call_i32("bitnot", 0).unwrap(), -1);
+    assert_eq!(module.call_i64_0("ro_slice_len").unwrap(), 3);
+}

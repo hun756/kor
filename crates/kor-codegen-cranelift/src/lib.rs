@@ -57,6 +57,16 @@ pub fn compile_jit(omega: &Omega) -> Result<JitCompiledModule, CodegenError> {
     jit::compile_verified(omega)
 }
 
+/// Verifies and compiles every lambda with the given process-local argv.
+pub fn compile_jit_with_args(
+    omega: &Omega,
+    args: Vec<String>,
+) -> Result<JitCompiledModule, CodegenError> {
+    verify(omega)?;
+    jit::set_jit_args(args);
+    jit::compile_verified(omega)
+}
+
 /// Verifies and emits a host-target object file (ELF, COFF, or Mach-O).
 pub fn emit_object(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
     verify(omega)?;

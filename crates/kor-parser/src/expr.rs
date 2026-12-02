@@ -103,6 +103,13 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Tilde => {
+                self.bump();
+                self.expression(80, true);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Try | SyntaxKind::Move | SyntaxKind::Inout => {
                 self.bump();
                 self.expression(85, allow_struct_lit);
@@ -120,6 +127,7 @@ impl Parser<'_> {
             | SyntaxKind::FloatNumber
             | SyntaxKind::DecNumber
             | SyntaxKind::String
+            | SyntaxKind::ByteLit
             | SyntaxKind::True
             | SyntaxKind::False
             | SyntaxKind::Null
@@ -364,6 +372,7 @@ impl Parser<'_> {
             | SyntaxKind::FloatNumber
             | SyntaxKind::DecNumber
             | SyntaxKind::String
+            | SyntaxKind::ByteLit
             | SyntaxKind::True
             | SyntaxKind::False
             | SyntaxKind::Null
@@ -453,6 +462,12 @@ impl Parser<'_> {
                     if depth == 0 {
                         return Some(position + 1);
                     }
+                }
+                SyntaxKind::Shr => {
+                    if depth <= 2 {
+                        return Some(position + 1);
+                    }
+                    depth -= 2;
                 }
                 SyntaxKind::Ident
                 | SyntaxKind::Dot
@@ -596,14 +611,22 @@ fn infix_binding(kind: SyntaxKind) -> Option<(u8, u8)> {
         | SyntaxKind::GtEq => Some((50, 51)),
         SyntaxKind::AmpAmp => Some((40, 41)),
         SyntaxKind::PipePipe => Some((30, 31)),
-        SyntaxKind::Pipe => Some((28, 29)),
+        SyntaxKind::Pipe => Some((52, 53)),
+        SyntaxKind::Caret => Some((54, 55)),
+        SyntaxKind::Amp => Some((56, 57)),
+        SyntaxKind::Shl | SyntaxKind::Shr => Some((58, 59)),
         SyntaxKind::QuestionQuestion => Some((25, 24)),
         SyntaxKind::Catch => Some((22, 23)),
         SyntaxKind::Eq
         | SyntaxKind::PlusEq
         | SyntaxKind::MinusEq
         | SyntaxKind::StarEq
-        | SyntaxKind::SlashEq => Some((10, 9)),
+        | SyntaxKind::SlashEq
+        | SyntaxKind::AmpEq
+        | SyntaxKind::PipeEq
+        | SyntaxKind::CaretEq
+        | SyntaxKind::ShlEq
+        | SyntaxKind::ShrEq => Some((10, 9)),
         _ => None,
     }
 }
@@ -640,6 +663,7 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::FloatNumber
             | SyntaxKind::DecNumber
             | SyntaxKind::String
+            | SyntaxKind::ByteLit
             | SyntaxKind::True
             | SyntaxKind::False
             | SyntaxKind::Null
@@ -649,6 +673,7 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
             | SyntaxKind::LBrace
             | SyntaxKind::Minus
             | SyntaxKind::Bang
+            | SyntaxKind::Tilde
             | SyntaxKind::Try
             | SyntaxKind::Move
             | SyntaxKind::Inout

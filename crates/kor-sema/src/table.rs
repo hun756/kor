@@ -220,7 +220,7 @@ pub(crate) fn ty_from_summary_generics(
     if summary.pointer {
         ty = Ty::Ptr {
             inner: Box::new(ty),
-            mutable: true,
+            mutable: summary.pointer_mutable,
         };
     }
     if summary.optional {

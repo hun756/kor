@@ -453,6 +453,18 @@ impl Checker<'_> {
                 layout: TypeLayout::default(),
             });
         };
+        let origin_module = info
+            .origin_module
+            .clone()
+            .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default());
+        if let Some((existing, _)) = self.types.iter().find(|(_, candidate)| {
+            candidate.name == info.name
+                && candidate.kind == info.kind
+                && candidate.origin_module.as_ref() == Some(&origin_module)
+        }) {
+            remap.types.insert(target, existing);
+            return existing;
+        }
         let local = self.types.alloc(TypeInfo {
             name: alias.unwrap_or(info.name),
             kind: info.kind,

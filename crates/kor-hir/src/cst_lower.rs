@@ -1023,6 +1023,10 @@ impl HirLowerer<'_> {
             pointer: ty
                 .type_suffixs()
                 .any(|suffix| suffix.ptr_suffix().is_some()),
+            pointer_mutable: ty
+                .type_suffixs()
+                .find_map(|suffix| suffix.ptr_suffix())
+                .is_none_or(|suffix| suffix.ro().is_none()),
             optional: ty
                 .type_suffixs()
                 .any(|suffix| suffix.opt_suffix().is_some()),
@@ -1163,6 +1167,10 @@ impl HirLowerer<'_> {
                 },
                 Some(SyntaxKind::Bang) => HirExprKind::Unary {
                     op: UnaryOp::Not,
+                    operand,
+                },
+                Some(SyntaxKind::Tilde) => HirExprKind::Unary {
+                    op: UnaryOp::BitNot,
                     operand,
                 },
                 Some(SyntaxKind::Move) => HirExprKind::Move(operand),
@@ -1489,6 +1497,9 @@ impl HirLowerer<'_> {
             if let Some(token) = literal.int_number() {
                 return HirSwitchPattern::IntLit(parse_int(token.text()).unwrap_or(0));
             }
+            if let Some(token) = literal.byte_lit() {
+                return HirSwitchPattern::IntLit(i128::from(parse_byte_literal(token.text())));
+            }
         }
         if let Some(prefix) = pattern.prefix_expr()
             && let Some(literal) = prefix.operand().and_then(|operand| operand.literal())
@@ -1508,6 +1519,8 @@ impl HirLowerer<'_> {
     fn lower_literal(&mut self, literal: &ast::Literal, span: TextSpan) -> HirExprKind {
         if let Some(token) = literal.int_number() {
             HirExprKind::IntLit(parse_int(token.text()).unwrap_or(0))
+        } else if let Some(token) = literal.byte_lit() {
+            HirExprKind::ByteLit(parse_byte_literal(token.text()))
         } else if let Some(token) = literal.float_number() {
             HirExprKind::FloatLit(token.text().parse().unwrap_or(0.0))
         } else if let Some(token) = literal.dec_number() {
@@ -1571,6 +1584,7 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             name: "i32".into(),
             type_args: Vec::new(),
             pointer: false,
+            pointer_mutable: true,
             optional: false,
             slice: None,
             array_len: None,
@@ -1600,6 +1614,10 @@ fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
         pointer: ty
             .type_suffixs()
             .any(|suffix| suffix.ptr_suffix().is_some()),
+        pointer_mutable: ty
+            .type_suffixs()
+            .find_map(|suffix| suffix.ptr_suffix())
+            .is_none_or(|suffix| suffix.ro().is_none()),
         optional: ty
             .type_suffixs()
             .any(|suffix| suffix.opt_suffix().is_some()),
@@ -1728,11 +1746,21 @@ fn binary_op(kind: Option<SyntaxKind>) -> BinaryOp {
         Some(SyntaxKind::GtEq) => BinaryOp::Ge,
         Some(SyntaxKind::AmpAmp) => BinaryOp::And,
         Some(SyntaxKind::PipePipe) => BinaryOp::Or,
+        Some(SyntaxKind::Amp) => BinaryOp::BitAnd,
+        Some(SyntaxKind::Pipe) => BinaryOp::BitOr,
+        Some(SyntaxKind::Caret) => BinaryOp::BitXor,
+        Some(SyntaxKind::Shl) => BinaryOp::Shl,
+        Some(SyntaxKind::Shr) => BinaryOp::Shr,
         Some(SyntaxKind::Eq) => BinaryOp::Assign,
         Some(SyntaxKind::PlusEq) => BinaryOp::AddAssign,
         Some(SyntaxKind::MinusEq) => BinaryOp::SubAssign,
         Some(SyntaxKind::StarEq) => BinaryOp::MulAssign,
         Some(SyntaxKind::SlashEq) => BinaryOp::DivAssign,
+        Some(SyntaxKind::AmpEq) => BinaryOp::BitAndAssign,
+        Some(SyntaxKind::PipeEq) => BinaryOp::BitOrAssign,
+        Some(SyntaxKind::CaretEq) => BinaryOp::BitXorAssign,
+        Some(SyntaxKind::ShlEq) => BinaryOp::ShlAssign,
+        Some(SyntaxKind::ShrEq) => BinaryOp::ShrAssign,
         _ => BinaryOp::Other,
     }
 }
@@ -1748,6 +1776,30 @@ fn parse_int(text: &str) -> Option<i128> {
     } else {
         text.parse().ok()
     }
+}
+
+fn parse_byte_literal(text: &str) -> u8 {
+    let Some(content) = text
+        .strip_prefix("b'")
+        .and_then(|rest| rest.strip_suffix('\''))
+    else {
+        return 0;
+    };
+    if let Some(escape) = content.strip_prefix('\\') {
+        return match escape {
+            "n" => b'\n',
+            "r" => b'\r',
+            "t" => b'\t',
+            "0" => 0,
+            "'" => b'\'',
+            "\\" => b'\\',
+            _ => escape
+                .strip_prefix('x')
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .unwrap_or(0),
+        };
+    }
+    content.as_bytes().first().copied().unwrap_or(0)
 }
 
 fn span_of(node: &kor_syntax::SyntaxNode<kor_syntax::KorLanguage>) -> TextSpan {

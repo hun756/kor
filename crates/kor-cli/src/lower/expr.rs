@@ -78,6 +78,13 @@ pub(super) fn lower_expr(
                 .emit_const_int(ty_id, value)
                 .map_err(build_error)
         }
+        HirExprKind::ByteLit(value) => {
+            let ty_id = lowerer.builder.ty_u8();
+            lowerer
+                .builder
+                .emit_const_int(ty_id, i128::from(value))
+                .map_err(build_error)
+        }
         HirExprKind::BoolLit(value) => lowerer.builder.emit_const_bool(value).map_err(build_error),
         HirExprKind::FloatLit(value) => {
             let ty_id = mono_kir(lowerer, &ty)?;
@@ -162,6 +169,17 @@ pub(super) fn lower_expr(
                         .first()
                         .copied()
                         .ok_or_else(|| LowerError::new("logical not produced no value"))
+                }
+                UnaryOp::BitNot => {
+                    let ty_id = mono_kir(lowerer, &ty)?;
+                    let results = lowerer
+                        .builder
+                        .emit_op(KirOp::BitNot(operand), vec![ty_id])
+                        .map_err(build_error)?;
+                    results
+                        .first()
+                        .copied()
+                        .ok_or_else(|| LowerError::new("bitwise not produced no value"))
                 }
             }
         }
@@ -248,13 +266,13 @@ pub(super) fn lower_expr(
                 return lower_expr(lowerer, base);
             }
             if resolve(lowerer.interner, field) == "ptr"
-                && let MonoTy::Slice { elem, .. } = &base_ty
+                && let MonoTy::Slice { elem, mutable } = &base_ty
             {
                 let slice = lower_expr(lowerer, base)?;
                 let elem_kir = mono_kir(lowerer, elem)?;
                 let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                     pointee: elem_kir,
-                    mutable: false,
+                    mutable: *mutable,
                 });
                 return Ok(lowerer
                     .builder
@@ -597,6 +615,7 @@ fn call_returns_optional(lowerer: &Lowerer<'_>, callee: SymId) -> bool {
             | "ptrIsNull"
             | "ptrCast"
             | "ptrAdd"
+            | "ptrSlice"
             | "ptrRead"
             | "ptrWrite"
     ) {
@@ -1225,6 +1244,9 @@ fn lower_binary(
     rhs: HirExprId,
     expr: HirExprId,
 ) -> Result<KirValId, LowerError> {
+    if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        return lower_logical(lowerer, op, lhs, rhs);
+    }
     if matches!(
         op,
         BinaryOp::Assign
@@ -1232,6 +1254,11 @@ fn lower_binary(
             | BinaryOp::SubAssign
             | BinaryOp::MulAssign
             | BinaryOp::DivAssign
+            | BinaryOp::BitAndAssign
+            | BinaryOp::BitOrAssign
+            | BinaryOp::BitXorAssign
+            | BinaryOp::ShlAssign
+            | BinaryOp::ShrAssign
     ) {
         if let Some(slot) = option_local_slot(lowerer, lhs) {
             let rhs_value = lower_expr(lowerer, rhs)?;
@@ -1241,7 +1268,13 @@ fn lower_binary(
         let (ptr, place_ty) = lower_place_ptr(lowerer, lhs)?;
         let rhs_value = lower_expr(lowerer, rhs)?;
         let value = match op {
-            BinaryOp::Assign => rhs_value,
+            BinaryOp::Assign => {
+                if super::types::monoty_is_aggregate_like(lowerer.arena, &place_ty) {
+                    super::memory::copy_aggregate(lowerer, ptr, rhs_value, &place_ty, true, true)?;
+                    return void(lowerer);
+                }
+                rhs_value
+            }
             BinaryOp::AddAssign => {
                 let old = load(lowerer, ptr, place_ty.clone())?;
                 emit_binary_value(lowerer, KirOp::AddExact(old, rhs_value), &place_ty)?
@@ -1257,6 +1290,26 @@ fn lower_binary(
             BinaryOp::DivAssign => {
                 let old = load(lowerer, ptr, place_ty.clone())?;
                 emit_binary_value(lowerer, KirOp::DivExact(old, rhs_value), &place_ty)?
+            }
+            BinaryOp::BitAndAssign => {
+                let old = load(lowerer, ptr, place_ty.clone())?;
+                emit_binary_value(lowerer, KirOp::BitAnd(old, rhs_value), &place_ty)?
+            }
+            BinaryOp::BitOrAssign => {
+                let old = load(lowerer, ptr, place_ty.clone())?;
+                emit_binary_value(lowerer, KirOp::BitOr(old, rhs_value), &place_ty)?
+            }
+            BinaryOp::BitXorAssign => {
+                let old = load(lowerer, ptr, place_ty.clone())?;
+                emit_binary_value(lowerer, KirOp::BitXor(old, rhs_value), &place_ty)?
+            }
+            BinaryOp::ShlAssign => {
+                let old = load(lowerer, ptr, place_ty.clone())?;
+                emit_binary_value(lowerer, KirOp::ShlExact(old, rhs_value), &place_ty)?
+            }
+            BinaryOp::ShrAssign => {
+                let old = load(lowerer, ptr, place_ty.clone())?;
+                emit_binary_value(lowerer, KirOp::ShrExact(old, rhs_value), &place_ty)?
             }
             _ => {
                 return Err(LowerError::new("unknown assignment operator"));
@@ -1322,6 +1375,11 @@ fn lower_binary(
         BinaryOp::AddSat => KirOp::AddSat(lhs_value, rhs_value),
         BinaryOp::SubSat => KirOp::SubSat(lhs_value, rhs_value),
         BinaryOp::MulSat => KirOp::MulSat(lhs_value, rhs_value),
+        BinaryOp::BitAnd => KirOp::BitAnd(lhs_value, rhs_value),
+        BinaryOp::BitOr => KirOp::BitOr(lhs_value, rhs_value),
+        BinaryOp::BitXor => KirOp::BitXor(lhs_value, rhs_value),
+        BinaryOp::Shl => KirOp::ShlExact(lhs_value, rhs_value),
+        BinaryOp::Shr => KirOp::ShrExact(lhs_value, rhs_value),
         BinaryOp::AddChecked => KirOp::AddChecked(lhs_value, rhs_value),
         BinaryOp::SubChecked => KirOp::SubChecked(lhs_value, rhs_value),
         BinaryOp::MulChecked => KirOp::MulChecked(lhs_value, rhs_value),
@@ -1339,6 +1397,63 @@ fn lower_binary(
     };
     let ty = lowerer.expr_ty(expr);
     emit_binary_value(lowerer, op, &ty)
+}
+
+fn lower_logical(
+    lowerer: &mut Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let lhs_value = lower_expr(lowerer, lhs)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (rhs_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let rhs_value = lower_expr(lowerer, rhs)?;
+    let rhs_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(rhs_region, vec![rhs_value, rhs_state])
+        .map_err(build_error)?;
+
+    let (short_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let short_value = lowerer
+        .builder
+        .emit_const_bool(op == BinaryOp::Or)
+        .map_err(build_error)?;
+    let short_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(short_region, vec![short_value, short_state])
+        .map_err(build_error)?;
+
+    let condition = if op == BinaryOp::And {
+        lhs_value
+    } else {
+        let false_value = lowerer
+            .builder
+            .emit_const_bool(false)
+            .map_err(build_error)?;
+        lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(lhs_value, false_value), vec![bool_ty])
+            .map_err(build_error)?[0]
+    };
+    emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![rhs_region, short_region],
+        bool_ty,
+    )
 }
 
 fn emit_binary_value(
@@ -1647,10 +1762,14 @@ fn lower_method_call(
             .map_err(build_error)?[0]);
     }
     if let Some(dst) = match resolve(lowerer.interner, method).as_str() {
+        "toI8" => Some(KirType::I8),
         "toI32" => Some(KirType::I32),
-        "toUsize" => Some(KirType::Usize),
-        "toU8" => Some(KirType::U8),
         "toI64" => Some(KirType::I64),
+        "toU8" => Some(KirType::U8),
+        "toU32" => Some(KirType::U32),
+        "toU64" => Some(KirType::U64),
+        "toIsize" => Some(KirType::Isize),
+        "toUsize" => Some(KirType::Usize),
         _ => None,
     } {
         let value = lower_expr(lowerer, target)?;
@@ -1758,9 +1877,13 @@ fn lower_intrinsic_call(
             let mono = intrinsic_type_mono(lowerer, expr)?;
             let pointee =
                 kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+            let source_mutable = match lowerer.expr_ty(*arg) {
+                MonoTy::Ptr { mutable, .. } => mutable,
+                _ => true,
+            };
             let dst_ptr_ty = lowerer.builder.ty(KirType::Ptr {
                 pointee,
-                mutable: true,
+                mutable: source_mutable,
             });
             let value = lowerer
                 .builder
@@ -1774,6 +1897,35 @@ fn lower_intrinsic_call(
                 .map_err(build_error)?[0];
             Ok(Some(value))
         }
+        "ptrSlice" => {
+            let Some(pointer_expr) = args.first() else {
+                return Err(LowerError::new("ptrSlice expects a pointer and a length"));
+            };
+            let Some(length_expr) = args.get(1) else {
+                return Err(LowerError::new("ptrSlice expects a pointer and a length"));
+            };
+            let pointer = lower_expr(lowerer, *pointer_expr)?;
+            let length = lower_expr(lowerer, *length_expr)?;
+            let mono = intrinsic_type_mono(lowerer, expr)?;
+            let elem_kir =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+            let slice_ty = lowerer.builder.ty(KirType::Slice {
+                elem: elem_kir,
+                mutable: false,
+            });
+            let value = lowerer
+                .builder
+                .emit_op(
+                    KirOp::SliceMake {
+                        ptr: pointer,
+                        len: length,
+                        slice_ty,
+                    },
+                    vec![slice_ty],
+                )
+                .map_err(build_error)?[0];
+            Ok(Some(value))
+        }
         "ptrAdd" => {
             let Some(pointer_expr) = args.first() else {
                 return Err(LowerError::new("ptrAdd expects a pointer and an index"));
@@ -1781,8 +1933,8 @@ fn lower_intrinsic_call(
             let Some(index_expr) = args.get(1) else {
                 return Err(LowerError::new("ptrAdd expects a pointer and an index"));
             };
-            let element = match lowerer.expr_ty(*pointer_expr) {
-                MonoTy::Ptr { inner, .. } => (*inner).clone(),
+            let (element, mutable) = match lowerer.expr_ty(*pointer_expr) {
+                MonoTy::Ptr { inner, mutable } => (*inner, mutable),
                 _ => return Err(LowerError::new("ptrAdd pointer type is not a pointer")),
             };
             let pointer = lower_expr(lowerer, *pointer_expr)?;
@@ -1794,7 +1946,7 @@ fn lower_intrinsic_call(
                 kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &element)?;
             let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                 pointee: elem_kir,
-                mutable: true,
+                mutable,
             });
             let value = lowerer
                 .builder

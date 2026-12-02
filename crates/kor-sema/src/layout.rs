@@ -290,7 +290,7 @@ fn resolve_field_type(
     if summary.pointer {
         ty = Ty::Ptr {
             inner: Box::new(ty),
-            mutable: true,
+            mutable: summary.pointer_mutable,
         };
     }
     if summary.optional {

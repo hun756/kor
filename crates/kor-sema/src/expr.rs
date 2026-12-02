@@ -32,6 +32,7 @@ impl Checker<'_> {
                     ty
                 }
             }
+            HirExprKind::ByteLit(_) => Ty::U8,
             HirExprKind::BoolLit(_) => Ty::Bool,
             HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
             HirExprKind::StringLit { .. } => Ty::Slice {
@@ -97,6 +98,7 @@ impl Checker<'_> {
                     }
                     UnaryOp::Neg if operand_ty.is_numeric() => operand_ty,
                     UnaryOp::Not if operand_ty == Ty::Bool => Ty::Bool,
+                    UnaryOp::BitNot if operand_ty.is_integer() => operand_ty,
                     _ => {
                         self.error(
                             DiagCode::TypeMismatch,
@@ -564,7 +566,7 @@ impl Checker<'_> {
             return Ty::Usize;
         }
         if self.resolve(field) == "ptr"
-            && let Ty::Slice { elem, .. } = &base_ty
+            && let Ty::Slice { elem, mutable } = &base_ty
         {
             if !self.in_raw_context {
                 self.error(
@@ -576,7 +578,7 @@ impl Checker<'_> {
             }
             return Ty::Ptr {
                 inner: elem.clone(),
-                mutable: false,
+                mutable: *mutable,
             };
         }
         if self.resolve(field) == "value" {
@@ -664,6 +666,68 @@ impl Checker<'_> {
             self.require_type(rhs_ty, lhs_ty, rhs);
             return Ty::Void;
         }
+        if matches!(
+            op,
+            BinaryOp::BitAndAssign
+                | BinaryOp::BitOrAssign
+                | BinaryOp::BitXorAssign
+                | BinaryOp::ShlAssign
+                | BinaryOp::ShrAssign
+        ) {
+            let lhs_ty = self.check_assignment_target(lhs, locals);
+            let constant = self.const_index(rhs);
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
+                return Ty::Void;
+            }
+            if !lhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "bitwise assignment requires an integer target",
+                );
+                return Ty::Void;
+            }
+            let shift = matches!(op, BinaryOp::ShlAssign | BinaryOp::ShrAssign);
+            if shift {
+                if let Some(value) = constant
+                    && !shift_in_range(&lhs_ty, value)
+                {
+                    self.error(
+                        DiagCode::UncheckedShiftAmount,
+                        span,
+                        "constant shift amount is out of range",
+                    );
+                    return Ty::Void;
+                }
+                if !rhs_ty.is_integer() {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "shift amount must be an integer",
+                    );
+                } else if constant.is_none() && rhs_ty != lhs_ty && rhs_ty != Ty::U32 {
+                    self.error(
+                        DiagCode::ImplicitNumericConversion,
+                        span,
+                        "implicit numeric conversion is forbidden",
+                    );
+                }
+            } else if !rhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "bitwise operators require integer operands",
+                );
+            } else if rhs_ty != lhs_ty {
+                self.error(
+                    DiagCode::ImplicitNumericConversion,
+                    span,
+                    "implicit numeric conversion is forbidden",
+                );
+            }
+            return Ty::Void;
+        }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
             let lhs_null = self.is_null_expr(lhs);
             let rhs_null = self.is_null_expr(rhs);
@@ -674,6 +738,73 @@ impl Checker<'_> {
                 let _ = self.check_expr(null_expr, Some(other_ty), locals);
                 return Ty::Bool;
             }
+        }
+        if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+            let lhs_ty = self.check_expr(lhs, None, locals);
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
+                return Ty::Error;
+            }
+            if !lhs_ty.is_integer() || !rhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "bitwise operators require integer operands",
+                );
+                return Ty::Error;
+            }
+            if lhs_ty != rhs_ty {
+                self.error(
+                    DiagCode::ImplicitNumericConversion,
+                    span,
+                    "implicit numeric conversion is forbidden",
+                );
+                return Ty::Error;
+            }
+            return lhs_ty;
+        }
+        if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            let lhs_ty = self.check_expr(lhs, None, locals);
+            let constant = self.const_index(rhs);
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            if lhs_ty == Ty::Error || rhs_ty == Ty::Error {
+                return Ty::Error;
+            }
+            if !lhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "shift operators require an integer left operand",
+                );
+                return Ty::Error;
+            }
+            if let Some(value) = constant
+                && !shift_in_range(&lhs_ty, value)
+            {
+                self.error(
+                    DiagCode::UncheckedShiftAmount,
+                    span,
+                    "constant shift amount is out of range",
+                );
+                return Ty::Error;
+            }
+            if !rhs_ty.is_integer() {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "shift amount must be an integer",
+                );
+                return Ty::Error;
+            }
+            if constant.is_none() && rhs_ty != lhs_ty && rhs_ty != Ty::U32 {
+                self.error(
+                    DiagCode::ImplicitNumericConversion,
+                    span,
+                    "implicit numeric conversion is forbidden",
+                );
+                return Ty::Error;
+            }
+            return lhs_ty;
         }
         if matches!(
             op,
@@ -1240,6 +1371,10 @@ impl Checker<'_> {
                 Some(HirExprKind::IntLit(value)) => Some(-*value),
                 _ => None,
             },
+            Some(HirExprKind::LocalRef(name)) => match self.meta_values.get(name) {
+                Some(crate::ty::ConstVal::Int(value)) => Some(*value),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1369,4 +1504,18 @@ fn unit_parts(ty: &Ty) -> Option<UnitParts> {
         })),
         _ => None,
     }
+}
+
+fn shift_bit_width(ty: &Ty) -> Option<i128> {
+    match ty {
+        Ty::I8 | Ty::U8 => Some(8),
+        Ty::I16 | Ty::U16 => Some(16),
+        Ty::I32 | Ty::U32 => Some(32),
+        Ty::I64 | Ty::U64 | Ty::Isize | Ty::Usize => Some(64),
+        _ => None,
+    }
+}
+
+fn shift_in_range(ty: &Ty, amount: i128) -> bool {
+    shift_bit_width(ty).is_some_and(|width| amount >= 0 && amount < width)
 }

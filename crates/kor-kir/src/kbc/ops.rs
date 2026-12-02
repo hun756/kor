@@ -78,6 +78,12 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::PtrIsNull(_) => 65,
         KirOp::PtrCast { .. } => 66,
         KirOp::IntCast { .. } => 67,
+        KirOp::BitAnd(..) => 68,
+        KirOp::BitOr(..) => 69,
+        KirOp::BitXor(..) => 70,
+        KirOp::BitNot(_) => 71,
+        KirOp::ShlExact(..) => 72,
+        KirOp::ShrExact(..) => 73,
     };
     write_u8(output, tag);
     match op {
@@ -101,6 +107,11 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         | KirOp::AddSat(a, b)
         | KirOp::SubSat(a, b)
         | KirOp::MulSat(a, b)
+        | KirOp::BitAnd(a, b)
+        | KirOp::BitOr(a, b)
+        | KirOp::BitXor(a, b)
+        | KirOp::ShlExact(a, b)
+        | KirOp::ShrExact(a, b)
         | KirOp::CmpEq(a, b)
         | KirOp::CmpNe(a, b)
         | KirOp::CmpSlt(a, b)
@@ -244,7 +255,7 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, a.raw_u32());
             write_u32(output, b.raw_u32());
         }
-        KirOp::FNeg(value) | KirOp::FloatToI32Sat(value) => {
+        KirOp::FNeg(value) | KirOp::FloatToI32Sat(value) | KirOp::BitNot(value) => {
             write_u32(output, value.raw_u32());
         }
         KirOp::Trap { code } => write_u16(output, *code),
@@ -404,6 +415,12 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             val: read_idx(reader)?,
             dst_ty: read_idx(reader)?,
         },
+        68 => KirOp::BitAnd(read_idx(reader)?, read_idx(reader)?),
+        69 => KirOp::BitOr(read_idx(reader)?, read_idx(reader)?),
+        70 => KirOp::BitXor(read_idx(reader)?, read_idx(reader)?),
+        71 => KirOp::BitNot(read_idx(reader)?),
+        72 => KirOp::ShlExact(read_idx(reader)?, read_idx(reader)?),
+        73 => KirOp::ShrExact(read_idx(reader)?, read_idx(reader)?),
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }

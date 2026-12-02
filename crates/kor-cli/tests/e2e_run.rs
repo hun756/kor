@@ -687,3 +687,86 @@ fn builds_std_heap_and_io_object_file() {
         "unexpected object header: {bytes:?}"
     );
 }
+
+#[test]
+fn runs_bitwise_and_bytes_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("bitwise_and_bytes.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 712"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn runs_kor_lex_tool_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("kor_lex_tool/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("LEX_SAMPLE_OK"), "{output:?}");
+    assert!(stdout.contains("result = 33"), "{output:?}");
+}
+
+#[test]
+fn builds_standalone_kor_lex_tool() {
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-lex-tool{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("kor_lex_tool/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let input = fixture("factorial_while.kr");
+    let run = Command::new(&exe).arg(&input).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("LEX_FILE_OK"), "{run:?}");
+    let count = stdout
+        .split_whitespace()
+        .filter_map(|part| part.parse::<i32>().ok())
+        .next()
+        .unwrap_or(0);
+    assert!(count > 20, "expected more than 20 tokens, got {stdout:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_kor_lex_tool() {
+    let path = temp_kbc("lex-tool");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("kor_lex_tool/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("slice.make"), "{text}");
+    assert!(text.contains("extern.call"), "{text}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}

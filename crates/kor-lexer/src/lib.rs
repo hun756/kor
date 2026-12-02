@@ -51,6 +51,16 @@ pub fn lex<'a>(source: &'a str, file: FileId, diagnostics: &mut DiagnosticBag) -
                 consume_block_comment(rest, file, start, diagnostics),
                 SyntaxKind::BlockComment,
             )
+        } else if rest.starts_with("b'") {
+            let (length, valid) = consume_byte(rest, file, start, diagnostics);
+            (
+                length,
+                if valid {
+                    SyntaxKind::ByteLit
+                } else {
+                    SyntaxKind::ErrorToken
+                },
+            )
         } else if is_ident_start(character) {
             let length = consume_while(rest, is_ident_continue);
             (length, classify_word(&rest[..length]))
@@ -292,6 +302,114 @@ fn consume_string(
     (position, false)
 }
 
+fn consume_byte(
+    text: &str,
+    file: FileId,
+    start: usize,
+    diagnostics: &mut DiagnosticBag,
+) -> (usize, bool) {
+    let mut position = 2usize;
+    let mut valid = true;
+    let unit_start = position;
+    if let Some(character) = char_at(text, position) {
+        match character {
+            '\\' => {
+                let escape_position = position + 1;
+                match char_at(text, escape_position) {
+                    Some('n' | 'r' | 't' | '0' | '\'' | '\\') => {
+                        position = escape_position + 1;
+                    }
+                    Some('x') => {
+                        let first = escape_position + 1;
+                        let second = first + 1;
+                        let digits = char_at(text, first).zip(char_at(text, second));
+                        if digits.is_some_and(|(hi, lo)| {
+                            hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()
+                        }) {
+                            position = second + 1;
+                        } else {
+                            valid = false;
+                            diagnostics.error(
+                                DiagCode::InvalidToken,
+                                file,
+                                offset_u32(start + unit_start),
+                                offset_u32(start + second.min(text.len())),
+                                "invalid byte literal escape",
+                            );
+                            position = second.min(text.len());
+                        }
+                    }
+                    Some(other) => {
+                        valid = false;
+                        diagnostics.error(
+                            DiagCode::InvalidToken,
+                            file,
+                            offset_u32(start + unit_start),
+                            offset_u32(start + escape_position + other.len_utf8()),
+                            "invalid byte literal escape",
+                        );
+                        position = escape_position + other.len_utf8();
+                    }
+                    None => position = text.len(),
+                }
+            }
+            '\'' => {
+                valid = false;
+                diagnostics.error(
+                    DiagCode::InvalidToken,
+                    file,
+                    offset_u32(start + unit_start),
+                    offset_u32(start + position + 1),
+                    "byte literal must contain exactly one ASCII byte",
+                );
+            }
+            other if !other.is_ascii() => {
+                valid = false;
+                diagnostics.error(
+                    DiagCode::InvalidToken,
+                    file,
+                    offset_u32(start + unit_start),
+                    offset_u32(start + position + other.len_utf8()),
+                    "byte literal must contain exactly one ASCII byte",
+                );
+                position += other.len_utf8();
+            }
+            _ => position += 1,
+        }
+    }
+    if char_at(text, position) == Some('\'') {
+        return (position + 1, valid);
+    }
+    let mut scan = position;
+    let mut closed = false;
+    while let Some(character) = char_at(text, scan) {
+        scan += character.len_utf8();
+        if character == '\'' {
+            closed = true;
+            break;
+        }
+    }
+    if closed {
+        diagnostics.error(
+            DiagCode::InvalidToken,
+            file,
+            offset_u32(start + unit_start),
+            offset_u32(start + scan),
+            "byte literal must contain exactly one ASCII byte",
+        );
+        (scan, false)
+    } else {
+        diagnostics.error(
+            DiagCode::UnclosedDelimiter,
+            file,
+            offset_u32(start),
+            offset_u32(start + scan),
+            "unclosed byte literal",
+        );
+        (scan, false)
+    }
+}
+
 fn char_at(text: &str, offset: usize) -> Option<char> {
     text.get(offset..).and_then(|rest| rest.chars().next())
 }
@@ -529,6 +647,44 @@ mod tests {
                 SyntaxKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn lexes_byte_literals_and_shift_tokens() {
+        assert_eq!(
+            significant_kinds("b'a' b'\\n' b'\\x41' ~ << >> &= |= ^= <<= >>="),
+            vec![
+                SyntaxKind::ByteLit,
+                SyntaxKind::ByteLit,
+                SyntaxKind::ByteLit,
+                SyntaxKind::Tilde,
+                SyntaxKind::Shl,
+                SyntaxKind::Shr,
+                SyntaxKind::AmpEq,
+                SyntaxKind::PipeEq,
+                SyntaxKind::CaretEq,
+                SyntaxKind::ShlEq,
+                SyntaxKind::ShrEq,
+                SyntaxKind::Eof,
+            ]
+        );
+        assert_eq!(
+            significant_kinds("b buf bits"),
+            vec![
+                SyntaxKind::Ident,
+                SyntaxKind::Ident,
+                SyntaxKind::Ident,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_byte_literal_reports_an_error() {
+        let mut diagnostics = DiagnosticBag::default();
+        let tokens = lex("b'AB'", FileId(0), &mut diagnostics);
+        assert_eq!(tokens[0].kind, SyntaxKind::ErrorToken);
+        assert!(diagnostics.has_errors());
     }
 
     #[test]

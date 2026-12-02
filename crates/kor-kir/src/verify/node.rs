@@ -75,6 +75,33 @@ pub(super) fn check_node(
         | KirOp::RemExact(a, b) => {
             check_same_binary_types(omega, a, b, results, region, node_id, errors);
         }
+        KirOp::BitAnd(a, b) | KirOp::BitOr(a, b) | KirOp::BitXor(a, b) => {
+            check_same_binary_types(omega, a, b, results, region, node_id, errors);
+        }
+        KirOp::BitNot(value) => {
+            let Some(ty) = omega.value_type(value) else {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "unknown bitwise operand",
+                    region,
+                    node_id,
+                ));
+                return;
+            };
+            if !is_integer(omega, ty)
+                || !result_matches(omega, results, &[ty], region, node_id, errors)
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "BitNot requires an integer operand and the same result type",
+                    region,
+                    node_id,
+                ));
+            }
+        }
+        KirOp::ShlExact(a, b) | KirOp::ShrExact(a, b) => {
+            check_shift_types(omega, a, b, results, region, node_id, errors);
+        }
         KirOp::CmpEq(a, b)
         | KirOp::CmpNe(a, b)
         | KirOp::CmpSlt(a, b)
@@ -575,7 +602,7 @@ pub(super) fn check_node(
                 for (arg, param) in args.iter().zip(params) {
                     let accepted = omega.value_type(*arg).is_some_and(|actual| {
                         same_type(omega, actual, *param)
-                            || extern_pointer_coercion(omega, actual, *param)
+                            || read_only_pointer_coercion(omega, actual, *param)
                     });
                     if !accepted {
                         errors.push(node_error(
@@ -1495,24 +1522,47 @@ fn read_only_pointer_coercion(
     )
 }
 
-fn extern_pointer_coercion(
+fn check_shift_types(
     omega: &Omega,
-    actual: crate::types::KirTypeId,
-    expected: crate::types::KirTypeId,
-) -> bool {
-    matches!(
-        (omega.types.get(actual), omega.types.get(expected)),
-        (
-            Some(KirType::Ptr {
-                pointee: actual_pointee,
-                mutable: false,
-            }),
-            Some(KirType::Ptr {
-                pointee: expected_pointee,
-                mutable: true,
-            }),
-        ) if actual_pointee == expected_pointee
-    )
+    lhs: KirValId,
+    rhs: KirValId,
+    results: &[KirValId],
+    region: KirRegionId,
+    node: KirNodeId,
+    errors: &mut Vec<KirVerifyError>,
+) {
+    let Some(lhs_ty) = omega.value_type(lhs) else {
+        errors.push(node_error(
+            DiagCode::KirPortTypeMismatch,
+            "unknown shift operand",
+            region,
+            node,
+        ));
+        return;
+    };
+    let Some(rhs_ty) = omega.value_type(rhs) else {
+        errors.push(node_error(
+            DiagCode::KirPortTypeMismatch,
+            "unknown shift operand",
+            region,
+            node,
+        ));
+        return;
+    };
+    let rhs_ok =
+        same_type(omega, lhs_ty, rhs_ty) || matches!(omega.types.get(rhs_ty), Some(KirType::U32));
+    if !is_integer(omega, lhs_ty)
+        || !is_integer(omega, rhs_ty)
+        || !rhs_ok
+        || !result_matches(omega, results, &[lhs_ty], region, node, errors)
+    {
+        errors.push(node_error(
+            DiagCode::KirPortTypeMismatch,
+            "Shift types must be integer with matching or U32 amount",
+            region,
+            node,
+        ));
+    }
 }
 
 fn check_same_binary_types(

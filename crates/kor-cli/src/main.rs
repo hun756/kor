@@ -5,7 +5,7 @@ mod link;
 use std::process::ExitCode;
 
 use kor_base::FileId;
-use kor_codegen_cranelift::compile_jit;
+use kor_codegen_cranelift::compile_jit_with_args;
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
 use kor_kir::{KbcError, decode_kbc, emit_kbc, emit_text, verify_module};
@@ -128,10 +128,16 @@ pub(crate) fn link_error(error: kor_codegen_cranelift::CodegenError) -> String {
 }
 
 fn run_source(arguments: &[String]) -> ExitCode {
-    let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor run <file.kr>");
+    let split = arguments.iter().position(|argument| argument == "--");
+    let source_arguments = split.map_or(arguments, |index| &arguments[..index]);
+    let Some(path) = source_path(source_arguments) else {
+        eprintln!("usage: kor run <file.kr> [-- <args...>]");
         return ExitCode::from(2);
     };
+    let mut program_args = vec![path.clone()];
+    if let Some(index) = split {
+        program_args.extend(arguments[index + 1..].iter().cloned());
+    }
     let mut frontend = match frontend(&path, false) {
         Ok(frontend) => frontend,
         Err(code) => return code,
@@ -146,7 +152,7 @@ fn run_source(arguments: &[String]) -> ExitCode {
     if let Err(errors) = verify_module(&omega, u64::MAX) {
         return render_kir_errors(&errors, &frontend.views);
     }
-    let jit = match compile_jit(&omega) {
+    let jit = match compile_jit_with_args(&omega, program_args) {
         Ok(jit) => jit,
         Err(error) => {
             eprintln!("kor: {error}");
