@@ -612,7 +612,7 @@ fn generic_struct_literal_parses_type_arguments() {
         .unwrap()
         .struct_lit_expr()
         .unwrap();
-    assert_eq!(literal.type_arg_list().unwrap().type_refs().count(), 2);
+    assert_eq!(literal.type_arg_list().unwrap().generic_args().count(), 2);
 }
 
 #[test]
@@ -647,7 +647,114 @@ fn interface_and_generic_declarations_parse_losslessly() {
             .generic_params()
             .next()
             .unwrap()
+            .type_generic_param()
+            .unwrap()
             .type_bound_list()
             .is_some()
     );
+}
+
+#[test]
+fn meta_const_declaration_parses_losslessly() {
+    let source = "export meta const CAP: usize = 4\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    assert!(
+        source_file
+            .items()
+            .next()
+            .unwrap()
+            .meta_const_decl()
+            .is_some()
+    );
+}
+
+#[test]
+fn const_generic_params_and_args_parse_losslessly() {
+    let source = "export struct FixedBuf<T, meta const N: usize> {\n    export data: T[N]\n}\n\nfunc f(): FixedBuf<i32, 6> => FixedBuf<i32, 6> { data: [0; 6] }\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decl = source_file
+        .items()
+        .find_map(|item| item.struct_decl())
+        .unwrap();
+    let kinds = decl
+        .generic_param_list()
+        .unwrap()
+        .generic_params()
+        .map(|param| {
+            (
+                param.type_generic_param().is_some(),
+                param.const_generic_param().is_some(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, vec![(true, false), (false, true)]);
+    let field_ty = decl.field_decls().next().unwrap().ty().unwrap();
+    let array = field_ty
+        .type_suffixs()
+        .find_map(|suffix| suffix.array_suffix())
+        .unwrap();
+    assert!(array.len().is_some());
+}
+
+#[test]
+fn enum_variant_payloads_parse_losslessly() {
+    let source = "export enum Shape { Empty, Circle(i32), Rect(i32, i32), Moved(Vec2, i32) }\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decl = source_file
+        .items()
+        .find_map(|item| item.enum_decl())
+        .unwrap();
+    let payloads = decl
+        .enum_variants()
+        .map(|variant| {
+            variant
+                .variant_payload()
+                .map(|payload| payload.type_refs().count())
+                .unwrap_or(0)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(payloads, vec![0, 1, 2, 2]);
+}
+
+#[test]
+fn switch_variant_patterns_parse_losslessly() {
+    let source = "func f(s: Shape): i32 => switch s {\n    .Rect(w, _) => w,\n    Shape.Circle(r) => r,\n    .Empty => 0\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let switch = function
+        .arrow_body()
+        .unwrap()
+        .expr()
+        .unwrap()
+        .switch_expr()
+        .unwrap();
+    let arms = switch.switch_arms().collect::<Vec<_>>();
+    let variant = arms[0].pattern().unwrap().variant_pattern().unwrap();
+    assert_eq!(variant.pattern_bindings().count(), 2);
+    assert!(arms[2].pattern().unwrap().dot_variant().is_some());
+}
+
+#[test]
+fn comparison_operators_survive_const_generic_scan() {
+    let source = "func f(a: i32, b: i32, c: i32, d: i32): bool => a < b && c > d\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
 }
