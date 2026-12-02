@@ -186,6 +186,7 @@ struct PlanShape {
     receiver_ty: Option<MonoTy>,
     this_ty: Option<KirTypeId>,
     sret: Option<SretPlan>,
+    option_sret: Option<MonoTy>,
 }
 
 impl PlanShape {
@@ -200,6 +201,7 @@ impl PlanShape {
             receiver_ty: self.receiver_ty,
             this_ty: self.this_ty,
             sret: self.sret,
+            option_sret: self.option_sret,
         }
     }
 }
@@ -224,8 +226,20 @@ fn plan_shape(
         params.push(mono_ty);
     }
     let ret = mono_substituted(arena, module_idx, subst, &signature.ret);
-    let value_ret = kir_type_from_mono(builder, arena, mono, &ret)?;
-    let sret = if super::types::monoty_is_aggregate_like(arena, &ret) {
+    let option_sret = match &ret {
+        MonoTy::Option(inner) if super::types::monoty_is_aggregate_like(arena, inner) => {
+            Some((**inner).clone())
+        }
+        _ => None,
+    };
+    let sret = if let Some(inner) = &option_sret {
+        let struct_ty = super::types::kir_inline_aggregate_from_mono(builder, arena, mono, inner)?;
+        let ptr_ty = builder.ty(KirType::Ptr {
+            pointee: struct_ty,
+            mutable: true,
+        });
+        Some(SretPlan { struct_ty, ptr_ty })
+    } else if super::types::monoty_is_aggregate_like(arena, &ret) {
         let struct_ty = super::types::kir_inline_aggregate_from_mono(builder, arena, mono, &ret)?;
         let ptr_ty = builder.ty(KirType::Ptr {
             pointee: struct_ty,
@@ -234,6 +248,11 @@ fn plan_shape(
         Some(SretPlan { struct_ty, ptr_ty })
     } else {
         None
+    };
+    let value_ret = if option_sret.is_some() {
+        builder.ty_bool()
+    } else {
+        kir_type_from_mono(builder, arena, mono, &ret)?
     };
     let (receiver, receiver_ty, this_ty) = match (owner, receiver_mode) {
         (Some(owner), Some(mode)) if mode != ReceiverMode::Static => {
@@ -281,6 +300,7 @@ fn plan_shape(
     };
     let signature_ret = match fallible {
         Some(info) => info.result_ty,
+        None if option_sret.is_some() => builder.ty_bool(),
         None if sret.is_some() => builder.ty_void(),
         None => value_ret,
     };
@@ -303,6 +323,7 @@ fn plan_shape(
         receiver_ty,
         this_ty,
         sret,
+        option_sret,
     })
 }
 

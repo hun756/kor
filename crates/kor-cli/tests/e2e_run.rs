@@ -806,6 +806,66 @@ fn emits_and_verifies_kbc_for_slices_aliases_and_args() {
 }
 
 #[test]
+fn runs_option_aggregate_and_defer_fixture() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("option_agg_and_defer_linear/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 125"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_option_aggregate_fixture() {
+    let path = temp_kbc("option-agg");
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("option_agg_and_defer_linear/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("option.is_some"), "{text}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"));
+}
+
+#[test]
+fn builds_standalone_option_aggregate_executable() {
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-option-agg{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("option_agg_and_defer_linear/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(125), "{run:?}");
+}
+
+#[test]
 fn emits_and_verifies_kbc_for_kor_lex_tool() {
     let path = temp_kbc("lex-tool");
     let output = Command::new(env!("CARGO_BIN_EXE_kor"))

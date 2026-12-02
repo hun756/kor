@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use kor_base::{Interner, SymId};
-use kor_hir::{DeferKind, HirBlock, HirExprId, HirFunc, HirStmtKind, ParamMode};
+use kor_hir::{DeferKind, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, ParamMode};
 use kor_kir::{
     KirBuilder, KirDeltaId, KirExternId, KirRegionId, KirType, KirTypeId, KirValId, Omega,
     verify_module,
@@ -61,6 +61,7 @@ struct FuncPlan {
     receiver_ty: Option<MonoTy>,
     this_ty: Option<KirTypeId>,
     sret: Option<SretPlan>,
+    option_sret: Option<MonoTy>,
 }
 
 type PlanKey = (Option<SymId>, SymId);
@@ -196,6 +197,9 @@ pub fn lower_workspace_to_kir<'a>(
         function_result_ty: void_ty,
         function_ret: MonoTy::Void,
         function_sret: None,
+        function_sret_option: false,
+        function_option_inner: None,
+        suppress_option_lift: false,
         this_mutable: false,
         state: None,
         void_value: None,
@@ -421,6 +425,9 @@ struct Lowerer<'a> {
     function_result_ty: KirTypeId,
     function_ret: MonoTy,
     function_sret: Option<KirValId>,
+    function_sret_option: bool,
+    function_option_inner: Option<MonoTy>,
+    suppress_option_lift: bool,
     this_mutable: bool,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
@@ -498,9 +505,12 @@ impl Lowerer<'_> {
         self.early_return = None;
         self.function_ret = plan.ret.clone();
         self.function_sret = sret_index.map(|index| root_values[index]);
+        self.function_sret_option = plan.option_sret.is_some();
+        self.function_option_inner = plan.option_sret.clone();
         self.this_mutable = !matches!(plan.receiver, Some(kor_hir::ReceiverMode::In));
         self.function_result_ty = match plan.fallible {
             Some(info) => info.result_ty,
+            None if plan.option_sret.is_some() => self.builder.ty_bool(),
             None if plan.sret.is_some() => self.void_ty,
             None => types::kir_type_from_mono(&mut self.builder, self.arena, self.mono, &plan.ret)?,
         };
@@ -542,7 +552,7 @@ impl Lowerer<'_> {
                 let slot = alloc_slot(self, &ty)?;
                 store_slot(self, &slot, root_values[param_base + index])?;
                 slot
-            } else if aggregate || matches!(mode, ParamMode::Inout | ParamMode::Out) {
+            } else if aggregate || matches!(mode, ParamMode::Inout) {
                 let ptr_ty = types::kir_param_from_mono(
                     &mut self.builder,
                     self.arena,
@@ -555,7 +565,7 @@ impl Lowerer<'_> {
                     ty,
                     ptr_ty,
                     aggregate,
-                    mutable: matches!(mode, ParamMode::Inout | ParamMode::Out),
+                    mutable: matches!(mode, ParamMode::Inout),
                     option: None,
                     slice: None,
                 }
@@ -603,6 +613,17 @@ impl Lowerer<'_> {
                             self.mono_ty_of(&local)
                         })
                         .unwrap_or(init_ty);
+                    if let Some(inner) = expr::option_agg_inner(&binding_ty) {
+                        let slot = expr::alloc_option_agg_slot(self, &inner)?;
+                        let option = slot
+                            .option
+                            .clone()
+                            .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+                        expr::lower_option_agg_into(self, option.val_ptr, init)?;
+                        self.env.insert(name, slot);
+                        last = void(self)?;
+                        continue;
+                    }
                     let value = expr::lower_expr(self, init)?;
                     let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
                         || matches!(binding_ty, MonoTy::Array { .. })
@@ -645,6 +666,15 @@ impl Lowerer<'_> {
                     last = void(self)?;
                 }
                 HirStmtKind::Return { value } => {
+                    if self.function_sret_option {
+                        let sret = self
+                            .function_sret
+                            .ok_or_else(|| LowerError::new("option sret is missing"))?;
+                        if let Some(value) = value {
+                            let flag = expr::lower_option_agg_into(self, sret, value)?;
+                            return Ok((flag, state_value(self)?));
+                        }
+                    }
                     if control::early_return_active(self)
                         && let Some(value) = value
                     {
@@ -659,6 +689,13 @@ impl Lowerer<'_> {
                     return Ok((returned, state_value(self)?));
                 }
                 HirStmtKind::Expr { expr } => {
+                    if matches!(
+                        self.hir.exprs.get(expr).map(|node| &node.kind),
+                        Some(HirExprKind::Throw(_))
+                    ) {
+                        let value = flow::lower_throw_expr(self, expr)?;
+                        return Ok((value, state_value(self)?));
+                    }
                     last = expr::lower_expr(self, expr)?;
                 }
                 HirStmtKind::Defer { kind, body, .. } => {

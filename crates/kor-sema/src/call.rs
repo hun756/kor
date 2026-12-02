@@ -197,7 +197,7 @@ impl Checker<'_> {
                 };
                 let Ty::Ptr {
                     inner: pointer_inner,
-                    mutable: pointer_mutable,
+                    ..
                 } = pointer
                 else {
                     return Some(Ty::Error);
@@ -220,7 +220,7 @@ impl Checker<'_> {
                     .insert(expr_id, vec![GenericArgVal::Ty(inner.clone())]);
                 Some(Ty::Slice {
                     elem: Box::new(inner),
-                    mutable: pointer_mutable,
+                    mutable: false,
                 })
             }
             "ptrRead" => {
@@ -866,7 +866,7 @@ impl Checker<'_> {
                         "`this` or a projected field is passed outside the inout(...) list",
                     );
                 }
-                if matches!(mode, ParamMode::Inout | ParamMode::Out)
+                if matches!(mode, ParamMode::Inout)
                     && let Some(local) = locals.get(&path.root)
                     && !local.mutable
                 {
@@ -887,8 +887,7 @@ impl Checker<'_> {
             for right in (left + 1)..arg_paths.len() {
                 let (left_path, left_mode) = &arg_paths[left];
                 let (right_path, right_mode) = &arg_paths[right];
-                if (matches!(left_mode, ParamMode::Inout | ParamMode::Out)
-                    || matches!(right_mode, ParamMode::Inout | ParamMode::Out))
+                if (matches!(left_mode, ParamMode::Inout) || matches!(right_mode, ParamMode::Inout))
                     && Self::paths_overlap(left_path, right_path)
                 {
                     self.error(
@@ -919,7 +918,7 @@ impl Checker<'_> {
                 );
             }
             let actual = self.check_expr(*arg, Some(expected.clone()), locals);
-            let inout_read_only_slice = matches!(mode, ParamMode::Inout | ParamMode::Out)
+            let inout_read_only_slice = matches!(mode, ParamMode::Inout)
                 && matches!(actual, Ty::Slice { mutable: false, .. })
                 && matches!(expected, Ty::Slice { mutable: true, .. });
             if inout_read_only_slice {

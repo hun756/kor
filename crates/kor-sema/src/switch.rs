@@ -372,6 +372,7 @@ impl Checker<'_> {
                             ty: field_ty.clone(),
                             mutable: false,
                             state: OwnershipState::Live,
+                            provenance: None,
                         },
                     );
                     bound.push((name, field_ty.clone()));

@@ -422,8 +422,8 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
             ArrayLenSummary::Expr { text: src, .. } => text.push_str(&format!("[{src}]")),
         }
     }
-    if let Some(mutable) = ty.slice {
-        text.push_str(if mutable { " mut[]" } else { "[]" });
+    if ty.slice.is_some() {
+        text.push_str("[]");
     }
     if ty.pointer {
         if ty.pointer_mutable {

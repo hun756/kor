@@ -24,7 +24,14 @@ impl Checker<'_> {
         let expected_ctx = expected.clone();
         let ty = match &expr.kind {
             HirExprKind::IntLit(value) => {
-                let ty = expected.filter(|ty| ty.is_integer()).unwrap_or(Ty::I32);
+                let ty = expected
+                    .as_ref()
+                    .and_then(|ty| match ty {
+                        Ty::Option(inner) if inner.is_integer() => Some((**inner).clone()),
+                        ty if ty.is_integer() => Some(ty.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::I32);
                 if let Ty::I32 | Ty::I64 | Ty::U32 | Ty::U64 | Ty::Isize | Ty::Usize = ty {
                     let _ = value;
                     ty
@@ -34,7 +41,14 @@ impl Checker<'_> {
             }
             HirExprKind::ByteLit(_) => Ty::U8,
             HirExprKind::BoolLit(_) => Ty::Bool,
-            HirExprKind::FloatLit(_) => expected.filter(|ty| ty.is_float()).unwrap_or(Ty::F64),
+            HirExprKind::FloatLit(_) => expected
+                .as_ref()
+                .and_then(|ty| match ty {
+                    Ty::Option(inner) if inner.is_float() => Some((**inner).clone()),
+                    ty if ty.is_float() => Some(ty.clone()),
+                    _ => None,
+                })
+                .unwrap_or(Ty::F64),
             HirExprKind::StringLit { .. } => Ty::Slice {
                 elem: Box::new(Ty::U8),
                 mutable: false,
@@ -72,7 +86,29 @@ impl Checker<'_> {
                             );
                             Ty::Error
                         }
-                        Some(local) => local.ty.clone(),
+                        Some(local) => {
+                            if let Some(crate::ownership::SliceProvenance::Local(owners)) =
+                                &local.provenance
+                            {
+                                for owner in owners {
+                                    if matches!(
+                                        locals.get(owner).map(|local| local.state),
+                                        Some(OwnershipState::Moved(_))
+                                    ) {
+                                        self.error(
+                                            DiagCode::EscapingLocalSlice,
+                                            expr.span,
+                                            format!(
+                                                "slice borrows `{}` after it was moved or consumed",
+                                                self.resolve(*owner)
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            local.ty.clone()
+                        }
                         None => {
                             self.error(
                                 DiagCode::UndefinedSymbol,
@@ -317,6 +353,7 @@ impl Checker<'_> {
                             ty: inner.clone(),
                             mutable: false,
                             state: OwnershipState::Live,
+                            provenance: None,
                         },
                     );
                     let then_ty =
@@ -414,6 +451,10 @@ impl Checker<'_> {
         };
         if let Some(slot) = self.typed_exprs.get_mut(expr_id.into_usize()) {
             *slot = ty.clone();
+        }
+        let provenance = self.derive_provenance(expr_id, &ty, locals);
+        if let Some(slot) = self.expr_provenance.get_mut(expr_id.into_usize()) {
+            *slot = provenance;
         }
         ty
     }
@@ -1435,6 +1476,7 @@ impl Checker<'_> {
                 ty: loop_ty,
                 mutable: false,
                 state: OwnershipState::Live,
+                provenance: None,
             },
         );
         self.loop_depth += 1;

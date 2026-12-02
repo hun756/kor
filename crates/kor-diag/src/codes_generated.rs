@@ -59,6 +59,8 @@ pub enum DiagCode {
     SymbolNotExported,
     /// E0562 (RFC-0010): Cyclic module import dependency detected.
     CyclicModuleImport,
+    /// E0301 (RFC-0002): A linear value is moved or consumed after its ownership was already transferred, including deferred cleanup.
+    UseAfterMove,
     /// E0302 (RFC-0002): Move-only (q = 1) value used after move without explicit clone.
     ImplicitCopyOfMoveOnly,
     /// E0303 (RFC-0002): Linear resource (q = 1) dropped without being consumed.
@@ -105,6 +107,8 @@ pub enum DiagCode {
     EffectCeilingBreach,
     /// E0311 (RFC-0002): Cannot assign to immutable 'const' binding or 'in' parameter.
     AssignToImmutable,
+    /// E0320 (RFC-0003): Slice borrowing a local variable cannot escape its scope or be used after its owner is moved or consumed.
+    EscapingLocalSlice,
     /// E0401 (RFC-0006): Branches of value-producing 'if' expression have incompatible types.
     IfBranchTypeMismatch,
     /// E0402 (RFC-0006): Condition of 'if' or 'while' must have type 'bool'.
@@ -161,6 +165,7 @@ impl DiagCode {
             Self::ModuleNotFound => "E0560",
             Self::SymbolNotExported => "E0561",
             Self::CyclicModuleImport => "E0562",
+            Self::UseAfterMove => "E0301",
             Self::ImplicitCopyOfMoveOnly => "E0302",
             Self::UnconsumedLinearResource => "E0303",
             Self::ExclusivityViolation => "E0310",
@@ -184,6 +189,7 @@ impl DiagCode {
             Self::UnhandledEffect => "E0270",
             Self::EffectCeilingBreach => "E0272",
             Self::AssignToImmutable => "E0311",
+            Self::EscapingLocalSlice => "E0320",
             Self::IfBranchTypeMismatch => "E0401",
             Self::NonBoolCondition => "E0402",
             Self::ProfileConstructForbidden => "E0502",
@@ -227,6 +233,7 @@ impl DiagCode {
             Self::ModuleNotFound => "RFC-0010",
             Self::SymbolNotExported => "RFC-0010",
             Self::CyclicModuleImport => "RFC-0010",
+            Self::UseAfterMove => "RFC-0002",
             Self::ImplicitCopyOfMoveOnly => "RFC-0002",
             Self::UnconsumedLinearResource => "RFC-0002",
             Self::ExclusivityViolation => "RFC-0002",
@@ -250,6 +257,7 @@ impl DiagCode {
             Self::UnhandledEffect => "RFC-0002",
             Self::EffectCeilingBreach => "RFC-0002",
             Self::AssignToImmutable => "RFC-0002",
+            Self::EscapingLocalSlice => "RFC-0003",
             Self::IfBranchTypeMismatch => "RFC-0006",
             Self::NonBoolCondition => "RFC-0006",
             Self::ProfileConstructForbidden => "RFC-0000",
@@ -293,6 +301,7 @@ impl DiagCode {
             Self::ModuleNotFound => "Imported module path could not be resolved in the workspace.",
             Self::SymbolNotExported => "Referenced or imported symbol is private and not accessible outside its defining module.",
             Self::CyclicModuleImport => "Cyclic module import dependency detected.",
+            Self::UseAfterMove => "A linear value is moved or consumed after its ownership was already transferred, including deferred cleanup.",
             Self::ImplicitCopyOfMoveOnly => "Move-only (q = 1) value used after move without explicit clone.",
             Self::UnconsumedLinearResource => "Linear resource (q = 1) dropped without being consumed.",
             Self::ExclusivityViolation => "Overlapping inout and in/inout access to the same memory path.",
@@ -316,6 +325,7 @@ impl DiagCode {
             Self::UnhandledEffect => "Callee requires an effect not declared in caller signature.",
             Self::EffectCeilingBreach => "Function violates declared negative effect ceiling ('! -Effect').",
             Self::AssignToImmutable => "Cannot assign to immutable 'const' binding or 'in' parameter.",
+            Self::EscapingLocalSlice => "Slice borrowing a local variable cannot escape its scope or be used after its owner is moved or consumed.",
             Self::IfBranchTypeMismatch => "Branches of value-producing 'if' expression have incompatible types.",
             Self::NonBoolCondition => "Condition of 'if' or 'while' must have type 'bool'.",
             Self::ProfileConstructForbidden => "Active profile forbids this language construct (e.g. recursion in .gpu).",
@@ -359,6 +369,7 @@ impl DiagCode {
             Self::ModuleNotFound => Severity::Error,
             Self::SymbolNotExported => Severity::Error,
             Self::CyclicModuleImport => Severity::Error,
+            Self::UseAfterMove => Severity::Error,
             Self::ImplicitCopyOfMoveOnly => Severity::Error,
             Self::UnconsumedLinearResource => Severity::Error,
             Self::ExclusivityViolation => Severity::Error,
@@ -382,6 +393,7 @@ impl DiagCode {
             Self::UnhandledEffect => Severity::Error,
             Self::EffectCeilingBreach => Severity::Error,
             Self::AssignToImmutable => Severity::Error,
+            Self::EscapingLocalSlice => Severity::Error,
             Self::IfBranchTypeMismatch => Severity::Error,
             Self::NonBoolCondition => Severity::Error,
             Self::ProfileConstructForbidden => Severity::Error,
@@ -398,7 +410,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -429,6 +441,7 @@ impl DiagCode {
             "E0560" => Some(Self::ModuleNotFound),
             "E0561" => Some(Self::SymbolNotExported),
             "E0562" => Some(Self::CyclicModuleImport),
+            "E0301" => Some(Self::UseAfterMove),
             "E0302" => Some(Self::ImplicitCopyOfMoveOnly),
             "E0303" => Some(Self::UnconsumedLinearResource),
             "E0310" => Some(Self::ExclusivityViolation),
@@ -452,6 +465,7 @@ impl DiagCode {
             "E0270" => Some(Self::UnhandledEffect),
             "E0272" => Some(Self::EffectCeilingBreach),
             "E0311" => Some(Self::AssignToImmutable),
+            "E0320" => Some(Self::EscapingLocalSlice),
             "E0401" => Some(Self::IfBranchTypeMismatch),
             "E0402" => Some(Self::NonBoolCondition),
             "E0502" => Some(Self::ProfileConstructForbidden),
