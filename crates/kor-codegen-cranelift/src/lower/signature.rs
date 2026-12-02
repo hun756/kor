@@ -68,8 +68,10 @@ fn push_signature_types(
             }
         }
         Some(KirType::Option(inner)) => {
-            let _ = inner;
-            out.push(AbiParam::new(types::I64));
+            out.push(AbiParam::new(types::I8));
+            if let Some(inner_ty) = clif_type(omega, *inner, pointer_type)? {
+                out.push(AbiParam::new(inner_ty));
+            }
         }
         Some(KirType::Slice { .. }) => {
             out.push(AbiParam::new(pointer_type));
