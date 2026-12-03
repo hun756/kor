@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn fixture(name: &str) -> PathBuf {
@@ -1301,4 +1301,147 @@ fn fmt_check_and_write_recurse_through_directories() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
     assert!(check_again.status.success(), "{check_again:?}");
+}
+
+fn kor1_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn temp_exe(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("kor-e2e-{}-{label}.exe", std::process::id()))
+}
+
+fn collect_kr_files(directory: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_kr_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "kr") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn runs_kor1_selftest_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("KOR1_SELFTEST_OK"), "{output:?}");
+    assert!(stdout.contains("result = 42"), "{output:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_kor1_workspace() {
+    let path = temp_kbc("kor1-workspace");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
+    let exe = temp_exe("kor1");
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let selftest = Command::new(&exe).output().unwrap();
+    assert_eq!(selftest.status.code(), Some(42), "{selftest:?}");
+    assert!(
+        String::from_utf8_lossy(&selftest.stdout).contains("KOR1_SELFTEST_OK"),
+        "{selftest:?}"
+    );
+
+    let root = kor1_root();
+    let mut files = Vec::new();
+    collect_kr_files(&root.join("kor1"), &mut files);
+    collect_kr_files(&root.join("tests/conformance/positive"), &mut files);
+    assert!(files.len() >= 40, "corpus is unexpectedly small");
+    for path in &files {
+        let output = Command::new(&exe).arg("parse").arg(path).output().unwrap();
+        assert!(output.status.success(), "{}: {output:?}", path.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(tokens.first(), Some(&"KOR1_PARSE_OK"), "{}", path.display());
+        assert_eq!(
+            tokens.last(),
+            Some(&"0"),
+            "{} has parse errors: {stdout}",
+            path.display()
+        );
+    }
+
+    for hir_path in [
+        root.join("kor1/syntax/parser.kr"),
+        root.join("tests/conformance/positive/units_physics/phys/units.kr"),
+    ] {
+        let output = Command::new(&exe)
+            .arg("hir")
+            .arg(&hir_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {output:?}",
+            hir_path.display()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(tokens.first(), Some(&"KOR1_HIR_OK"), "{stdout}");
+        let items = tokens.get(1).and_then(|value| value.parse::<i64>().ok());
+        let exports = tokens.get(2).and_then(|value| value.parse::<i64>().ok());
+        assert!(items.is_some_and(|value| value > 0), "{stdout}");
+        assert!(exports.is_some_and(|value| value > 0), "{stdout}");
+        assert_eq!(tokens.get(4), Some(&"0"), "{stdout}");
+    }
+
+    let ws = Command::new(&exe)
+        .arg("ws")
+        .arg(root.join("kor1/kor.ws"))
+        .output()
+        .unwrap();
+    assert!(ws.status.success(), "{ws:?}");
+    let ws_stdout = String::from_utf8_lossy(&ws.stdout);
+    let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"6"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"13"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"8"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
+
+    let missing = Command::new(&exe)
+        .arg("parse")
+        .arg(root.join("kor1/does_not_exist.kr"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
 }
