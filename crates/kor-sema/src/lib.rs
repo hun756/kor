@@ -193,6 +193,17 @@ pub fn check_module_with_imports(
         module_type_aliases: BTreeMap::new(),
     };
     checker.merge_imports(imports);
+    layout::refresh_type_fields(
+        checker.hir,
+        &mut checker.types,
+        &checker.type_ids,
+        &checker.enums,
+        &checker.enum_ids,
+        &checker.meta_values,
+        checker.interner,
+        checker.file,
+        &checker.type_aliases,
+    );
     for function in &item_tree.functions {
         let info = function_info(
             function,
