@@ -281,7 +281,8 @@ pub(super) fn lower_expr(
                 && let MonoTy::Slice { elem, mutable } = &base_ty
             {
                 let slice = lower_expr(lowerer, base)?;
-                let elem_kir = mono_kir(lowerer, elem)?;
+                let elem_kir =
+                    kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, elem)?;
                 let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                     pointee: elem_kir,
                     mutable: *mutable,
@@ -492,7 +493,7 @@ fn write_array_elements(
     elem_ty: &MonoTy,
     values: impl Iterator<Item = KirValId>,
 ) -> Result<(), LowerError> {
-    let elem_kir = mono_kir(lowerer, elem_ty)?;
+    let elem_kir = kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, elem_ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_kir,
         mutable: true,
@@ -548,7 +549,8 @@ fn lower_subslice(
         }
         MonoTy::Slice { elem, mutable } => {
             let value = lower_expr(lowerer, base)?;
-            let elem_kir = mono_kir(lowerer, &elem)?;
+            let elem_kir =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem)?;
             let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                 pointee: elem_kir,
                 mutable,
@@ -582,7 +584,8 @@ fn lower_subslice(
         )
         .map_err(build_error)?[0];
     lowerer.state = Some(checked_state);
-    let elem_kir = mono_kir(lowerer, &elem_ty)?;
+    let elem_kir =
+        kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem_ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_kir,
         mutable: base_mutable,
@@ -652,7 +655,8 @@ fn lower_index_ptr(
         }
         MonoTy::Slice { elem, mutable } => {
             let value = lower_expr(lowerer, base)?;
-            let elem_kir = mono_kir(lowerer, &elem)?;
+            let elem_kir =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem)?;
             let ptr_ty = lowerer.builder.ty(KirType::Ptr {
                 pointee: elem_kir,
                 mutable,
@@ -688,7 +692,8 @@ fn lower_index_ptr(
             vec![],
         )
         .map_err(build_error)?;
-    let elem_kir = mono_kir(lowerer, &elem_ty)?;
+    let elem_kir =
+        kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem_ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_kir,
         mutable: pointer_mutable,
@@ -2684,7 +2689,8 @@ fn push_call_args(
                 _ => *arg,
             };
             let actual_ty = lowerer.expr_ty(inner);
-            let elem_kir = mono_kir(lowerer, elem)?;
+            let elem_kir =
+                kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, elem)?;
             let usize_ty = lowerer.builder.ty(KirType::Usize);
             let slice_kir = mono_kir(lowerer, &slice_ty)?;
             let (ptr, len) = match &actual_ty {
