@@ -5,7 +5,7 @@ import std.str { Str }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
-import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
+import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
 import syntax.tree { SyntaxTree }
 import syntax.lexer { textIs }
 import hir.types { HirImport, HirItem, HirItemKind, HirModule, Visibility }
@@ -131,6 +131,7 @@ func isDeclNode(k: NodeKind): bool {
         || k == NodeKind.ExternFuncDecl
         || k == NodeKind.StructDecl
         || k == NodeKind.ClassDecl
+        || k == NodeKind.LinearClassDecl
         || k == NodeKind.EnumDecl
         || k == NodeKind.InterfaceDecl
         || k == NodeKind.TypeAliasDecl
@@ -147,6 +148,9 @@ func declKindOf(k: NodeKind): HirItemKind {
     }
     if k == NodeKind.ClassDecl {
         return HirItemKind.Class
+    }
+    if k == NodeKind.LinearClassDecl {
+        return HirItemKind.LinearClass
     }
     if k == NodeKind.EnumDecl {
         return HirItemKind.Enum
@@ -166,23 +170,13 @@ func declKindOf(k: NodeKind): HirItemKind {
     return HirItemKind.Func
 }
 
+// The parser records the declaration start before `export` / `private`, so the
+// first token of the node already carries the visibility keyword.
 func visibilityOf(src: Str, toks: Token[], n: SyntaxNode): Visibility {
-    let i = n.firstTok
-    skipHirTrivia(toks, inout i)
-    if i < n.firstTok + n.tokCount && tokTextIs(src, toks, i, "export") {
+    if n.firstTok < toks.len && tokTextIs(src, toks, n.firstTok, "export") {
         return Visibility.Export
     }
     return Visibility.Private
-}
-
-func isLinearClass(src: Str, toks: Token[], n: SyntaxNode): bool {
-    let i = n.firstTok
-    skipHirTrivia(toks, inout i)
-    if i < toks.len && tokTextIs(src, toks, i, "export") {
-        i += 1
-        skipHirTrivia(toks, inout i)
-    }
-    return i < toks.len && tokTextIs(src, toks, i, "linear")
 }
 
 // First identifier after the declaration keyword (skips `const` for meta).
@@ -193,18 +187,16 @@ func nameSymOf(src: Str, toks: Token[], n: SyntaxNode, inout interner: Interner)
     while i < end && i < toks.len {
         const t = toks[i]
         if t.kind == TokKind.Keyword {
-            if t.kind == TokKind.Keyword {
-                if tokTextIs(src, toks, i, "func")
-                    || tokTextIs(src, toks, i, "struct")
-                    || tokTextIs(src, toks, i, "class")
-                    || tokTextIs(src, toks, i, "enum")
-                    || tokTextIs(src, toks, i, "interface")
-                    || tokTextIs(src, toks, i, "type")
-                    || tokTextIs(src, toks, i, "unit")
-                    || tokTextIs(src, toks, i, "meta")
-                {
-                    seen_kw = true
-                }
+            if tokTextIs(src, toks, i, "func")
+                || tokTextIs(src, toks, i, "struct")
+                || tokTextIs(src, toks, i, "class")
+                || tokTextIs(src, toks, i, "enum")
+                || tokTextIs(src, toks, i, "interface")
+                || tokTextIs(src, toks, i, "type")
+                || tokTextIs(src, toks, i, "unit")
+                || tokTextIs(src, toks, i, "meta")
+            {
+                seen_kw = true
             }
         } else if t.kind == TokKind.Ident && seen_kw {
             return interner.intern(src[t.start..t.start + t.len])
@@ -214,9 +206,31 @@ func nameSymOf(src: Str, toks: Token[], n: SyntaxNode, inout interner: Interner)
     return 0
 }
 
-// First `{` or `=>` at depth 0 within the node; the func signature ends there.
-func sigEndOf(src: Str, toks: Token[], n: SyntaxNode): usize {
-    const end = n.firstTok + n.tokCount
+// Direct children of a node in pre-order: children are contiguous right after
+// the parent, so a bounded forward scan with a parent check is exact.
+func firstBodyChild(nodes: SyntaxNode[], nodeIdx: usize, n: SyntaxNode, kind: NodeKind): usize {
+    const end = nodeEnd(n)
+    let i = nodeIdx + 1
+    while i < nodes.len && nodes[i].firstTok < end {
+        if nodes[i].parent == nodeIdx.toU32() && nodes[i].kind == kind {
+            return i
+        }
+        i += 1
+    }
+    return nodes.len
+}
+
+func isBracedDecl(k: NodeKind): bool {
+    return k == NodeKind.StructDecl
+        || k == NodeKind.ClassDecl
+        || k == NodeKind.LinearClassDecl
+        || k == NodeKind.InterfaceDecl
+        || k == NodeKind.EnumDecl
+}
+
+// First `{` of a member list at depth 0 (parens/brackets/angles balanced).
+func braceStartOf(src: Str, toks: Token[], n: SyntaxNode): usize {
+    const end = nodeEnd(n)
     let i = n.firstTok
     let depth: i32 = 0
     while i < end && i < toks.len {
@@ -226,7 +240,7 @@ func sigEndOf(src: Str, toks: Token[], n: SyntaxNode): usize {
             if depth > 0 {
                 depth -= 1
             }
-        } else if depth == 0 && (tokTextIs(src, toks, i, "{") || tokTextIs(src, toks, i, "=>")) {
+        } else if depth == 0 && tokTextIs(src, toks, i, "{") {
             return i
         }
         i += 1
@@ -234,7 +248,7 @@ func sigEndOf(src: Str, toks: Token[], n: SyntaxNode): usize {
     return end
 }
 
-func matchBrace(src: Str, toks: Token[], open: usize): usize {
+func braceEndOf(src: Str, toks: Token[], open: usize): usize {
     let i = open
     let depth: i32 = 0
     while i < toks.len {
@@ -249,6 +263,69 @@ func matchBrace(src: Str, toks: Token[], open: usize): usize {
         i += 1
     }
     return toks.len
+}
+
+// Signature end: the body block's `{` for functions, the member-list `{` for
+// braced type declarations, the depth-0 `=>` for arrow bodies, else the end.
+func sigEndOf(src: Str, toks: Token[], nodes: SyntaxNode[], nodeIdx: usize, n: SyntaxNode): usize {
+    if isBracedDecl(n.kind) {
+        return braceStartOf(src, toks, n)
+    }
+    if n.kind == NodeKind.FuncDecl {
+        const body = firstBodyChild(nodes, nodeIdx, n, NodeKind.Block)
+        if body < nodes.len {
+            return nodes[body].firstTok
+        }
+        const end = nodeEnd(n)
+        let j = n.firstTok
+        let depth: i32 = 0
+        while j < end && j < toks.len {
+            if tokTextIs(src, toks, j, "(") || tokTextIs(src, toks, j, "[") || tokTextIs(src, toks, j, "<") {
+                depth += 1
+            } else if tokTextIs(src, toks, j, ")") || tokTextIs(src, toks, j, "]") || tokTextIs(src, toks, j, ">") {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokTextIs(src, toks, j, "=>") {
+                return j
+            }
+            j += 1
+        }
+        return end
+    }
+    return nodeEnd(n)
+}
+
+func bodyStartOf(src: Str, toks: Token[], nodes: SyntaxNode[], nodeIdx: usize, n: SyntaxNode, sigEnd: usize): usize {
+    if isBracedDecl(n.kind) {
+        return sigEnd
+    }
+    if n.kind == NodeKind.FuncDecl {
+        const body = firstBodyChild(nodes, nodeIdx, n, NodeKind.Block)
+        if body < nodes.len {
+            return nodes[body].firstTok
+        }
+        if sigEnd < toks.len && tokTextIs(src, toks, sigEnd, "=>") {
+            return sigEnd + 1
+        }
+    }
+    return sigEnd
+}
+
+func bodyEndOf(src: Str, toks: Token[], nodes: SyntaxNode[], nodeIdx: usize, n: SyntaxNode, bodyStart: usize): usize {
+    if isBracedDecl(n.kind) {
+        if bodyStart < toks.len && tokTextIs(src, toks, bodyStart, "{") {
+            return braceEndOf(src, toks, bodyStart)
+        }
+        return nodeEnd(n)
+    }
+    if n.kind == NodeKind.FuncDecl {
+        const body = firstBodyChild(nodes, nodeIdx, n, NodeKind.Block)
+        if body < nodes.len {
+            return nodeEnd(nodes[body])
+        }
+    }
+    return nodeEnd(n)
 }
 
 func moduleSymOf(src: Str, toks: Token[], n: SyntaxNode, inout interner: Interner): u32 ! Alloc {
@@ -347,6 +424,9 @@ func hashSymbol(h: u64, sym: u32): u64 {
     return acc
 }
 
+// Bariyer-2: exported struct/class members contribute only their public
+// surface. Private fields and private method bodies stay out of the hash;
+// exported methods contribute their signature up to the body.
 func hashChildSigs(
     src: Str,
     toks: Token[],
@@ -355,22 +435,26 @@ func hashChildSigs(
     seed: u64
 ): u64 {
     let h = seed
-    let child = nodes[parentIdx].firstChild
-    while child != NO_NODE {
-        const c = nodes[child.toUsize()]
-        if c.kind == NodeKind.FieldDecl {
-            let i = c.firstTok
-            skipHirTrivia(toks, inout i)
-            if i < toks.len && tokTextIs(src, toks, i, "export") {
+    const n = nodes[parentIdx]
+    const end = nodeEnd(n)
+    let i = parentIdx + 1
+    while i < nodes.len && nodes[i].firstTok < end {
+        const c = nodes[i]
+        if c.parent == parentIdx.toU32() {
+            if c.kind == NodeKind.FieldDecl {
+                if c.firstTok < toks.len && tokTextIs(src, toks, c.firstTok, "export") {
+                    h = hashRange(src, toks, c.firstTok, nodeEnd(c), h)
+                }
+            } else if c.kind == NodeKind.FuncDecl {
+                if c.firstTok < toks.len && tokTextIs(src, toks, c.firstTok, "export") {
+                    const sig_end = sigEndOf(src, toks, nodes, i, c)
+                    h = hashRange(src, toks, c.firstTok, sig_end, h)
+                }
+            } else if c.kind == NodeKind.EnumVariant {
                 h = hashRange(src, toks, c.firstTok, nodeEnd(c), h)
             }
-        } else if c.kind == NodeKind.FuncDecl {
-            const sig_end = sigEndOf(src, toks, c)
-            h = hashRange(src, toks, c.firstTok, sig_end, h)
-        } else if c.kind == NodeKind.EnumVariant {
-            h = hashRange(src, toks, c.firstTok, nodeEnd(c), h)
         }
-        child = c.nextSibling
+        i += 1
     }
     return h
 }
@@ -384,14 +468,15 @@ func itemKriHash(
 ): u64 {
     let h = hashSymbol(seed, item.nameSym)
     h = fnvByte(h, itemKindByte(item.kind))
-    const n = nodes[item.nodeIdx.toUsize()]
+    const idx = item.nodeIdx.toUsize()
+    const n = nodes[idx]
     if item.kind == HirItemKind.Func {
         h = hashRange(src, toks, n.firstTok, item.sigEndTok, h)
         return h
     }
     if item.kind == HirItemKind.Enum {
         h = hashRange(src, toks, n.firstTok, item.bodyStartTok, h)
-        h = hashChildSigs(src, toks, nodes, item.nodeIdx.toUsize(), h)
+        h = hashChildSigs(src, toks, nodes, idx, h)
         return h
     }
     if item.kind == HirItemKind.Struct
@@ -400,7 +485,7 @@ func itemKriHash(
         || item.kind == HirItemKind.Interface
     {
         h = hashRange(src, toks, n.firstTok, item.bodyStartTok, h)
-        h = hashChildSigs(src, toks, nodes, item.nodeIdx.toUsize(), h)
+        h = hashChildSigs(src, toks, nodes, idx, h)
         return h
     }
     h = hashRange(src, toks, n.firstTok, nodeEnd(n), h)
@@ -424,57 +509,49 @@ export func lowerToHir(
     let itemHash = FNV_OFFSET
     let kriHash = FNV_OFFSET
 
-    let child = nodes[0].firstChild
-    while child != NO_NODE {
-        const idx = child.toUsize()
+    let idx: usize = 1
+    while idx < nodes.len {
         const n = nodes[idx]
-        if n.kind == NodeKind.ModuleDecl {
-            moduleSym = moduleSymOf(src, toks, n, inout interner)
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
-        } else if n.kind == NodeKind.ImportDecl {
-            const imp = importOf(src, toks, n, idx, inout interner)
-            imports.push(imp)
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
-        } else if isDeclNode(n.kind) {
-            let kind = declKindOf(n.kind)
-            let realKind = kind
-            if realKind == HirItemKind.Class && isLinearClass(src, toks, n) {
-                realKind = HirItemKind.LinearClass
+        if n.parent == 0 {
+            if n.kind == NodeKind.ModuleDecl {
+                moduleSym = moduleSymOf(src, toks, n, inout interner)
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            } else if n.kind == NodeKind.ImportDecl {
+                const imp = importOf(src, toks, n, idx, inout interner)
+                imports.push(imp)
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            } else if isDeclNode(n.kind) {
+                const kind = declKindOf(n.kind)
+                const sigEnd = sigEndOf(src, toks, nodes, idx, n)
+                const bodyStart = bodyStartOf(src, toks, nodes, idx, n, sigEnd)
+                let bodyEnd = bodyEndOf(src, toks, nodes, idx, n, bodyStart)
+                if bodyEnd > toks.len {
+                    bodyEnd = toks.len
+                }
+                const vis = visibilityOf(src, toks, n)
+                const nameSym = nameSymOf(src, toks, n, inout interner)
+                const item = HirItem {
+                    kind: kind,
+                    vis: vis,
+                    nameSym: nameSym,
+                    sigStartTok: n.firstTok,
+                    sigEndTok: sigEnd,
+                    bodyStartTok: bodyStart,
+                    bodyEndTok: bodyEnd,
+                    nodeIdx: idx.toU32()
+                }
+                items.push(item)
+                if vis == Visibility.Export {
+                    exportCount += 1
+                    kriHash = itemKriHash(src, toks, nodes, item, kriHash)
+                }
+                if names.insert(nameSym, 1) == false {
+                    duplicateCount += 1
+                }
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
             }
-            const sigEnd = sigEndOf(src, toks, n)
-            let bodyStart = sigEnd
-            let bodyEnd = nodeEnd(n)
-            if bodyStart < toks.len && tokTextIs(src, toks, bodyStart, "{") {
-                bodyEnd = matchBrace(src, toks, bodyStart)
-            } else if bodyStart < toks.len && tokTextIs(src, toks, bodyStart, "=>") {
-                bodyStart = bodyStart + 1
-            }
-            if bodyEnd > toks.len {
-                bodyEnd = toks.len
-            }
-            const vis = visibilityOf(src, toks, n)
-            const nameSym = nameSymOf(src, toks, n, inout interner)
-            const item = HirItem {
-                kind: realKind,
-                vis: vis,
-                nameSym: nameSym,
-                sigStartTok: n.firstTok,
-                sigEndTok: sigEnd,
-                bodyStartTok: bodyStart,
-                bodyEndTok: bodyEnd,
-                nodeIdx: idx.toU32()
-            }
-            items.push(item)
-            if vis == Visibility.Export {
-                exportCount += 1
-                kriHash = itemKriHash(src, toks, nodes, item, kriHash)
-            }
-            if names.insert(nameSym, 1) == false {
-                duplicateCount += 1
-            }
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
         }
-        child = n.nextSibling
+        idx += 1
     }
     kriHash = hashSymbol(kriHash, moduleSym)
     (move tree).free()
