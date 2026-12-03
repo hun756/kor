@@ -1245,3 +1245,110 @@ fn jit_option_64bit_and_f64_no_truncation() {
     assert_eq!(module.call_f64_0("f64_payload").unwrap(), 3.5);
     assert_eq!(module.call_f64_0("f64_none_payload").unwrap(), 0.0);
 }
+
+fn slice_bounds_module() -> Omega {
+    let mut builder = KirBuilder::new("slice_bounds");
+    let i32_ty = builder.ty_i32();
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let array_ty = builder.ty(KirType::Array {
+        elem: i32_ty,
+        len: 6,
+        stride: 4,
+        align: 4,
+    });
+    let array_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: array_ty,
+        mutable: true,
+    });
+    let elem_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: i32_ty,
+        mutable: false,
+    });
+    let cases = [(1i128, 4i128, false), (1, 3, true), (5, 5, false)];
+    for (index, (start, end, inclusive)) in cases.iter().enumerate() {
+        let state = builder.alloc_value(state_ty);
+        let root = builder.begin_region(vec![state]).unwrap();
+        let slot = builder
+            .emit_op(KirOp::StackSlot { elem_ty: array_ty }, vec![array_ptr_ty])
+            .unwrap()[0];
+        let start = builder.emit_const_int(usize_ty, *start).unwrap();
+        let end = builder.emit_const_int(usize_ty, *end).unwrap();
+        let len = builder.emit_const_int(usize_ty, 6).unwrap();
+        let checked = builder
+            .emit_op(
+                KirOp::SliceBoundsCheck {
+                    start,
+                    end,
+                    len,
+                    inclusive: *inclusive,
+                    state,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+        builder
+            .emit_op(KirOp::Consume(checked), Vec::new())
+            .unwrap();
+        let ptr = builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: slot,
+                    index: start,
+                    elem_stride: 4,
+                },
+                vec![elem_ptr_ty],
+            )
+            .unwrap()[0];
+        let diff = builder
+            .emit_op(KirOp::SubWrap(end, start), vec![usize_ty])
+            .unwrap()[0];
+        let new_len = if *inclusive {
+            let one = builder.emit_const_int(usize_ty, 1).unwrap();
+            builder
+                .emit_op(KirOp::AddWrap(diff, one), vec![usize_ty])
+                .unwrap()[0]
+        } else {
+            diff
+        };
+        let slice = builder
+            .emit_op(
+                KirOp::SliceMake {
+                    ptr,
+                    len: new_len,
+                    slice_ty,
+                },
+                vec![slice_ty],
+            )
+            .unwrap()[0];
+        let slice_len = builder
+            .emit_op(KirOp::SliceLen(slice), vec![usize_ty])
+            .unwrap()[0];
+        let value = builder
+            .emit_op(
+                KirOp::IntCast {
+                    val: slice_len,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0];
+        builder.finish_region(root, vec![value]).unwrap();
+        let sig = builder.ty_fn_sig(vec![state_ty], vec![i32_ty]);
+        let draft = builder.begin_lambda(format!("case_{index}"), sig, CallingConv::Kor);
+        builder.finish_lambda(draft, root);
+    }
+    builder.finish()
+}
+
+#[test]
+fn jit_subslice_bounds_and_empty() {
+    let module = compile_jit(&slice_bounds_module()).unwrap();
+    assert_eq!(module.call_i32_0("case_0").unwrap(), 3);
+    assert_eq!(module.call_i32_0("case_1").unwrap(), 3);
+    assert_eq!(module.call_i32_0("case_2").unwrap(), 0);
+}

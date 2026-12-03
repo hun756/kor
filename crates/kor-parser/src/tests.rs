@@ -971,3 +971,30 @@ fn legacy_mut_slice_suffix_is_rejected() {
     let _ = parse(source, FileId(0), &mut diagnostics);
     assert!(diagnostics.has_errors());
 }
+
+#[test]
+fn parses_subslice_ranges_inside_index_expressions_losslessly() {
+    let source = "func f(s: u8[]) {\n    const a = s[0..4]\n    const b = s[1..=3]\n    const c = s[start + 1..start + len]\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    let ranges = function
+        .body()
+        .unwrap()
+        .stmts()
+        .filter_map(|statement| statement.const_stmt())
+        .filter_map(|statement| statement.value())
+        .filter_map(|value| value.index_expr())
+        .map(|index| index.index().unwrap().range_expr().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(ranges[0].op().unwrap().kind(), SyntaxKind::DotDot);
+    assert_eq!(ranges[1].op().unwrap().kind(), SyntaxKind::DotDotEq);
+    assert!(ranges[2].start().unwrap().binary_expr().is_some());
+}

@@ -206,6 +206,7 @@ pub fn lower_workspace_to_kir<'a>(
         extern_kir: BTreeMap::new(),
         rodata: BTreeMap::new(),
         rodata_counter: 0,
+        current_function: String::new(),
     };
     for (module_idx, module) in modules.iter().enumerate() {
         lowerer.typed = module.typed;
@@ -434,6 +435,7 @@ struct Lowerer<'a> {
     extern_kir: BTreeMap<String, KirExternId>,
     rodata: BTreeMap<SymId, KirDeltaId>,
     rodata_counter: usize,
+    current_function: String,
 }
 
 impl Lowerer<'_> {
@@ -499,6 +501,7 @@ impl Lowerer<'_> {
             .begin_region(root_values.clone())
             .map_err(build_error)?;
         self.state = Some(state_init);
+        self.current_function = self.interner.resolve(function.name, str::to_string);
         self.env.clear();
         self.defers.clear();
         self.fallible = plan.fallible;

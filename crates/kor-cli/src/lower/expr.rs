@@ -244,6 +244,12 @@ pub(super) fn lower_expr(
             let (ptr, _) = lower_index_ptr(lowerer, base, index)?;
             load(lowerer, ptr, elem_ty)
         }
+        HirExprKind::SubSlice {
+            base,
+            start,
+            end,
+            inclusive,
+        } => lower_subslice(lowerer, base, start, end, inclusive),
         HirExprKind::Null => {
             let opt_ty = mono_kir(lowerer, &ty)?;
             let results = lowerer
@@ -512,6 +518,120 @@ fn write_array_elements(
         store(lowerer, ptr, value)?;
     }
     Ok(())
+}
+
+fn lower_subslice(
+    lowerer: &mut Lowerer<'_>,
+    base: HirExprId,
+    start: HirExprId,
+    end: HirExprId,
+    inclusive: bool,
+) -> Result<KirValId, LowerError> {
+    let base_ty = lowerer.expr_ty(base);
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let (base_ptr, base_mutable, len_value, elem_ty) = match base_ty {
+        MonoTy::Array { elem, len } => {
+            let value = lower_expr(lowerer, base)?;
+            let base_mutable = match lowerer
+                .builder
+                .value_type(value)
+                .and_then(|ty| lowerer.builder.type_at(ty))
+            {
+                Some(KirType::Ptr { mutable, .. }) => *mutable,
+                _ => true,
+            };
+            let len_value = lowerer
+                .builder
+                .emit_const_int(usize_ty, i128::from(mono_len_value(&len)))
+                .map_err(build_error)?;
+            (value, base_mutable, len_value, *elem)
+        }
+        MonoTy::Slice { elem, mutable } => {
+            let value = lower_expr(lowerer, base)?;
+            let elem_kir = mono_kir(lowerer, &elem)?;
+            let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: elem_kir,
+                mutable,
+            });
+            let base_ptr = lowerer
+                .builder
+                .emit_op(KirOp::SlicePtr(value), vec![ptr_ty])
+                .map_err(build_error)?[0];
+            let len_value = lowerer
+                .builder
+                .emit_op(KirOp::SliceLen(value), vec![usize_ty])
+                .map_err(build_error)?[0];
+            (base_ptr, mutable, len_value, *elem)
+        }
+        _ => return Err(LowerError::new("subslice base is not an array or slice")),
+    };
+    let start_value = lower_expr(lowerer, start)?;
+    let end_value = lower_expr(lowerer, end)?;
+    let state = state_value(lowerer)?;
+    let checked_state = lowerer
+        .builder
+        .emit_op(
+            KirOp::SliceBoundsCheck {
+                start: start_value,
+                end: end_value,
+                len: len_value,
+                inclusive,
+                state,
+            },
+            vec![lowerer.state_ty],
+        )
+        .map_err(build_error)?[0];
+    lowerer.state = Some(checked_state);
+    let elem_kir = mono_kir(lowerer, &elem_ty)?;
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_kir,
+        mutable: base_mutable,
+    });
+    let new_ptr = lowerer
+        .builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr,
+                index: start_value,
+                elem_stride: elem_stride_of(lowerer, &elem_ty),
+            },
+            vec![ptr_ty],
+        )
+        .map_err(build_error)?[0];
+    let diff = lowerer
+        .builder
+        .emit_op(KirOp::SubWrap(end_value, start_value), vec![usize_ty])
+        .map_err(build_error)?[0];
+    let new_len = if inclusive {
+        let one = lowerer
+            .builder
+            .emit_const_int(usize_ty, 1)
+            .map_err(build_error)?;
+        lowerer
+            .builder
+            .emit_op(KirOp::AddWrap(diff, one), vec![usize_ty])
+            .map_err(build_error)?[0]
+    } else {
+        diff
+    };
+    let slice_ty = lowerer.builder.ty(KirType::Slice {
+        elem: elem_kir,
+        mutable: false,
+    });
+    lowerer
+        .builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: new_ptr,
+                len: new_len,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .map_err(build_error)?
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("subslice produced no value"))
 }
 
 fn lower_index_ptr(
@@ -2231,8 +2351,14 @@ fn lower_method_call(
     {
         return emit_plan_call(lowerer, &plan, args, None);
     }
-    let plan = resolve_value_method_plan(lowerer, target, method)?
-        .ok_or_else(|| LowerError::new("method target has no KIR lambda"))?;
+    let plan = resolve_value_method_plan(lowerer, target, method)?.ok_or_else(|| {
+        LowerError::new(format!(
+            "method target has no KIR lambda: `{}` on `{:?}` in `{}`",
+            lowerer.interner.resolve(method, str::to_string),
+            lowerer.expr_ty(target),
+            lowerer.current_function
+        ))
+    })?;
     let receiver_ptr = if plan.receiver.is_some() {
         let (pointer, _) = lower_place_ptr(lowerer, target)?;
         Some(pointer)

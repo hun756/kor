@@ -72,6 +72,12 @@ pub enum HirExprKind {
         base: HirExprId,
         index: HirExprId,
     },
+    SubSlice {
+        base: HirExprId,
+        start: HirExprId,
+        end: HirExprId,
+        inclusive: bool,
+    },
     Range {
         start: HirExprId,
         end: HirExprId,

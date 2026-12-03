@@ -1385,6 +1385,42 @@ pub(super) fn check_node(
                 ));
             }
         }
+        KirOp::SliceBoundsCheck {
+            start,
+            end,
+            len,
+            inclusive: _,
+            state,
+        } => {
+            let usize_operand = |value| {
+                omega
+                    .value_type(value)
+                    .and_then(|ty| omega.types.get(ty))
+                    .is_some_and(|ty| matches!(ty, KirType::Usize))
+            };
+            let state_ok = omega
+                .value_type(state)
+                .and_then(|ty| omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::State(crate::types::StateKind::Mem)));
+            let result_ok = results.len() == 1
+                && omega
+                    .value_type(results[0])
+                    .and_then(|ty| omega.types.get(ty))
+                    .is_some_and(|ty| matches!(ty, KirType::State(crate::types::StateKind::Mem)));
+            if !usize_operand(start)
+                || !usize_operand(end)
+                || !usize_operand(len)
+                || !state_ok
+                || !result_ok
+            {
+                errors.push(node_error(
+                    DiagCode::KirPortTypeMismatch,
+                    "SliceBoundsCheck requires usize bounds, a mem state, and one mem state result",
+                    region,
+                    node_id,
+                ));
+            }
+        }
         KirOp::SliceMake { ptr, len, slice_ty } => {
             let expected = match omega.types.get(slice_ty) {
                 Some(KirType::Slice { elem, mutable }) => Some((*elem, *mutable)),

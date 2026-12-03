@@ -1326,15 +1326,32 @@ impl HirLowerer<'_> {
                 )
             }
         } else if let Some(index_expr) = expression.index_expr() {
-            HirExprKind::Index {
-                base: index_expr
-                    .base()
-                    .map(|expression| self.lower_expr(&expression))
-                    .unwrap_or_else(|| self.lower_missing(span)),
-                index: index_expr
-                    .index()
-                    .map(|expression| self.lower_expr(&expression))
-                    .unwrap_or_else(|| self.lower_missing(span)),
+            let base = index_expr
+                .base()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            let index = index_expr
+                .index()
+                .map(|expression| self.lower_expr(&expression))
+                .unwrap_or_else(|| self.lower_missing(span));
+            if let Some(range) = index_expr
+                .index()
+                .and_then(|expression| expression.range_expr())
+            {
+                HirExprKind::SubSlice {
+                    base,
+                    start: range
+                        .start()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span)),
+                    end: range
+                        .end()
+                        .map(|expression| self.lower_expr(&expression))
+                        .unwrap_or_else(|| self.lower_missing(span)),
+                    inclusive: range.op().map(|token| token.kind()) == Some(SyntaxKind::DotDotEq),
+                }
+            } else {
+                HirExprKind::Index { base, index }
             }
         } else if let Some(range) = expression.range_expr() {
             let inclusive = range.op().map(|token| token.kind()) == Some(SyntaxKind::DotDotEq);
