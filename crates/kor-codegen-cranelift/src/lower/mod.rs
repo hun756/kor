@@ -143,6 +143,27 @@ pub(crate) fn lower_module<M: Module>(
     Ok(lowered)
 }
 
+/// Runs Cranelift's CLIF verifier on every lowered function before machine
+/// lowering, naming the failing lambda and its IR in the error.
+pub(crate) fn verify_lowered(
+    omega: &Omega,
+    lowered: &[LoweredFunction],
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+) -> Result<(), CodegenError> {
+    for function in lowered {
+        if let Err(errors) = cranelift_codegen::verify_function(&function.function, isa) {
+            let name = omega
+                .lambdas
+                .get(function.lambda)
+                .map_or("<unknown>", |lambda| lambda.name.as_str());
+            return Err(CodegenError::CraneliftError(format!(
+                "verifier rejected lambda `{name}`:\n{errors}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct FunctionLowerer<'omega, 'func, 'builder> {
     omega: &'omega Omega,
     builder: &'builder mut FunctionBuilder<'func>,
