@@ -41,32 +41,50 @@ fn comments(source: &str) -> Vec<String> {
         .collect()
 }
 
+fn kor1_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kor1")
+}
+
+fn check_file(path: &Path) {
+    let source = std::fs::read_to_string(path).unwrap();
+    let once = format_source(&source, &FormatOptions::default())
+        .unwrap_or_else(|error| panic!("{}: {error:?}", path.display()));
+    let twice = format_source(&once, &FormatOptions::default())
+        .unwrap_or_else(|error| panic!("{} second pass: {error:?}", path.display()));
+    assert_eq!(once, twice, "{} is not idempotent", path.display());
+
+    let mut diagnostics = DiagnosticBag::default();
+    let _ = kor_parser::parse(&once, FileId(0), &mut diagnostics);
+    assert!(
+        diagnostics.items().is_empty(),
+        "{} formatted output has parse errors: {:?}",
+        path.display(),
+        diagnostics.items()
+    );
+    assert_eq!(
+        comments(&source),
+        comments(&once),
+        "{} lost or reordered comments",
+        path.display()
+    );
+}
+
 #[test]
 fn every_positive_conformance_file_is_idempotent_parsable_and_comment_preserving() {
     let mut files = Vec::new();
     collect_kr_files(&positive_dir(), &mut files);
     assert!(!files.is_empty());
     for path in files {
-        let source = std::fs::read_to_string(&path).unwrap();
-        let once = format_source(&source, &FormatOptions::default())
-            .unwrap_or_else(|error| panic!("{}: {error:?}", path.display()));
-        let twice = format_source(&once, &FormatOptions::default())
-            .unwrap_or_else(|error| panic!("{} second pass: {error:?}", path.display()));
-        assert_eq!(once, twice, "{} is not idempotent", path.display());
+        check_file(&path);
+    }
+}
 
-        let mut diagnostics = DiagnosticBag::default();
-        let _ = kor_parser::parse(&once, FileId(0), &mut diagnostics);
-        assert!(
-            diagnostics.items().is_empty(),
-            "{} formatted output has parse errors: {:?}",
-            path.display(),
-            diagnostics.items()
-        );
-        assert_eq!(
-            comments(&source),
-            comments(&once),
-            "{} lost or reordered comments",
-            path.display()
-        );
+#[test]
+fn kor1_workspace_files_are_idempotent_parsable_and_comment_preserving() {
+    let mut files = Vec::new();
+    collect_kr_files(&kor1_dir(), &mut files);
+    assert!(!files.is_empty());
+    for path in files {
+        check_file(&path);
     }
 }
