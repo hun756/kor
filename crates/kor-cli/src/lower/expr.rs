@@ -2351,8 +2351,14 @@ fn lower_method_call(
     {
         return emit_plan_call(lowerer, &plan, args, None);
     }
-    let plan = resolve_value_method_plan(lowerer, target, method)?
-        .ok_or_else(|| LowerError::new("method target has no KIR lambda"))?;
+    let plan = resolve_value_method_plan(lowerer, target, method)?.ok_or_else(|| {
+        LowerError::new(format!(
+            "method target has no KIR lambda: `{}` on `{:?}` in `{}`",
+            lowerer.interner.resolve(method, str::to_string),
+            lowerer.expr_ty(target),
+            lowerer.current_function
+        ))
+    })?;
     let receiver_ptr = if plan.receiver.is_some() {
         let (pointer, _) = lower_place_ptr(lowerer, target)?;
         Some(pointer)
