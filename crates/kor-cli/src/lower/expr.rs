@@ -1219,6 +1219,57 @@ fn lower_coalesce_agg(
     )
 }
 
+/// Lowers an `if const name = value` scrutinee, binds `name` in the current
+/// scope, and returns the is-some condition. Used by the statement-level
+/// guard restructure so the branch body can use the binding.
+pub(super) fn bind_if_const_payload(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    value: HirExprId,
+) -> Result<KirValId, LowerError> {
+    if let Some(inner) = option_agg_inner(&lowerer.expr_ty(value)) {
+        let option_slot = alloc_option_agg_slot(lowerer, &inner)?;
+        let option = option_slot
+            .option
+            .clone()
+            .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+        let condition = lower_option_agg_into(lowerer, option.val_ptr, value)?;
+        let payload_slot = super::LocalSlot {
+            ptr: option.val_ptr,
+            ty: inner.clone(),
+            ptr_ty: lowerer.builder.ty(KirType::Ptr {
+                pointee: option.val_kir,
+                mutable: true,
+            }),
+            aggregate: true,
+            mutable: true,
+            option: None,
+            slice: None,
+        };
+        lowerer.env.insert(name, payload_slot);
+        return Ok(condition);
+    }
+    let opt_value = lower_expr(lowerer, value)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let inner = match lowerer.expr_ty(value) {
+        MonoTy::Option(inner) => *inner,
+        _ => MonoTy::Never,
+    };
+    let inner_ty = mono_kir(lowerer, &inner)?;
+    let payload = lowerer
+        .builder
+        .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
+        .map_err(build_error)?[0];
+    let slot = alloc_slot(lowerer, &inner)?;
+    store_slot(lowerer, &slot, payload)?;
+    lowerer.env.insert(name, slot);
+    Ok(condition)
+}
+
 fn lower_if_const(
     lowerer: &mut Lowerer<'_>,
     name: SymId,
@@ -1239,6 +1290,7 @@ fn lower_if_const(
         );
     }
     let opt_value = lower_expr(lowerer, value)?;
+    let want_value = !matches!(expr_ty, MonoTy::Void | MonoTy::Never);
     let bool_ty = lowerer.builder.ty_bool();
     let condition = lowerer
         .builder
@@ -1262,6 +1314,11 @@ fn lower_if_const(
     store_slot(lowerer, &slot, payload)?;
     lowerer.env.insert(name, slot);
     let (then_value, _then_state) = lowerer.lower_block(then_block)?;
+    let then_value = if want_value {
+        then_value
+    } else {
+        void(lowerer)?
+    };
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer.defers = saved_defers.clone();
@@ -1278,6 +1335,11 @@ fn lower_if_const(
         }
         Some(kor_hir::HirElse::If(if_expr)) => lower_expr(lowerer, *if_expr)?,
         None => void(lowerer)?,
+    };
+    let else_value = if want_value {
+        else_value
+    } else {
+        void(lowerer)?
     };
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -1307,6 +1369,7 @@ fn lower_if_const_agg(
     expr_ty: &MonoTy,
     inner: &MonoTy,
 ) -> Result<KirValId, LowerError> {
+    let want_value = !matches!(expr_ty, MonoTy::Void | MonoTy::Never);
     let option_slot = alloc_option_agg_slot(lowerer, inner)?;
     let option = option_slot
         .option
@@ -1332,6 +1395,11 @@ fn lower_if_const_agg(
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
     lowerer.env.insert(name, payload_slot);
     let (then_value, _then_state) = lowerer.lower_block(then_block)?;
+    let then_value = if want_value {
+        then_value
+    } else {
+        void(lowerer)?
+    };
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer.defers = saved_defers.clone();
@@ -1348,6 +1416,11 @@ fn lower_if_const_agg(
         }
         Some(kor_hir::HirElse::If(if_expr)) => lower_expr(lowerer, *if_expr)?,
         None => void(lowerer)?,
+    };
+    let else_value = if want_value {
+        else_value
+    } else {
+        void(lowerer)?
     };
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
