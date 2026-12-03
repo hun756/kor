@@ -1144,7 +1144,13 @@ fn option_agg_call_plan(
             let plan = resolve_value_method_plan(lowerer, *receiver, *method)?
                 .ok_or_else(|| LowerError::new("aggregate option method has no plan"))?;
             let receiver_ptr = if plan.receiver.is_some() {
-                Some(lower_place_ptr(lowerer, strip_move(lowerer, *receiver))?.0)
+                let (pointer, _) = lower_place_ptr(lowerer, strip_move(lowerer, *receiver))?;
+                Some(coerce_move_receiver(
+                    lowerer,
+                    pointer,
+                    plan.this_ty,
+                    plan.receiver_ty.as_ref(),
+                )?)
             } else {
                 None
             };
@@ -1876,6 +1882,46 @@ fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
     }
 }
 
+/// A move/inout receiver owns its value: when the caller only has a
+/// read-only pointer to an owned aggregate (e.g. a by-value parameter),
+/// copy it into a fresh mutable slot so the ownership transfer checks out.
+fn coerce_move_receiver(
+    lowerer: &mut Lowerer<'_>,
+    pointer: KirValId,
+    expected: Option<KirTypeId>,
+    ty: Option<&MonoTy>,
+) -> Result<KirValId, LowerError> {
+    let (Some(expected), Some(ty)) = (expected, ty) else {
+        return Ok(pointer);
+    };
+    let Some(KirType::Ptr {
+        pointee: want,
+        mutable: true,
+    }) = lowerer.builder.type_at(expected).cloned()
+    else {
+        return Ok(pointer);
+    };
+    let Some(actual) = lowerer.builder.value_type(pointer) else {
+        return Ok(pointer);
+    };
+    let Some(KirType::Ptr {
+        pointee: have,
+        mutable: false,
+    }) = lowerer.builder.type_at(actual).cloned()
+    else {
+        return Ok(pointer);
+    };
+    if have != want {
+        return Ok(pointer);
+    }
+    let slot = lowerer
+        .builder
+        .emit_op(KirOp::StackSlot { elem_ty: want }, vec![expected])
+        .map_err(build_error)?[0];
+    copy_aggregate(lowerer, slot, pointer, ty, true, false)?;
+    Ok(slot)
+}
+
 fn lower_place_ptr(
     lowerer: &mut Lowerer<'_>,
     expr: HirExprId,
@@ -2518,7 +2564,12 @@ fn lower_method_call(
     })?;
     let receiver_ptr = if plan.receiver.is_some() {
         let (pointer, _) = lower_place_ptr(lowerer, target)?;
-        Some(pointer)
+        Some(coerce_move_receiver(
+            lowerer,
+            pointer,
+            plan.this_ty,
+            plan.receiver_ty.as_ref(),
+        )?)
     } else {
         None
     };
