@@ -27,7 +27,19 @@ pub(super) fn mono_substituted(
     subst: &[super::mono::MonoArg],
     ty: &Ty,
 ) -> MonoTy {
-    super::mono::substitute_mono_ty(&arena.mono_of(module_idx, ty), subst)
+    let base = arena.mono_of(module_idx, ty);
+    if !subst.is_empty()
+        && let MonoTy::Aggregate(gid) = base
+        && arena
+            .type_info(gid)
+            .is_some_and(|info| info.generic_param_count > 0)
+    {
+        return MonoTy::GenericApp {
+            base: gid,
+            args: subst.to_vec(),
+        };
+    }
+    super::mono::substitute_mono_ty(&base, subst)
 }
 
 pub(super) fn ty_from_summary(
