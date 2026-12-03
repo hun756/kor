@@ -20,7 +20,7 @@ use std::fmt;
 use kor_base::{Interner, SymId};
 use kor_hir::{DeferKind, HirBlock, HirExprId, HirExprKind, HirFunc, HirStmtKind, ParamMode};
 use kor_kir::{
-    KirBuilder, KirDeltaId, KirExternId, KirRegionId, KirType, KirTypeId, KirValId, Omega,
+    KirBuilder, KirDeltaId, KirExternId, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega,
     verify_module,
 };
 use kor_sema::{Ty, TypedModule};
@@ -580,6 +580,9 @@ impl Lowerer<'_> {
             self.env.insert(param.name, slot);
         }
 
+        if control::body_has_loop(self, &function.body) {
+            control::ensure_early_return(self)?;
+        }
         let result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
         let result_value = control::select_early_return(self, result_value)?;
         let state = state_value(self)?;
@@ -627,46 +630,123 @@ impl Lowerer<'_> {
                         last = void(self)?;
                         continue;
                     }
-                    let value = expr::lower_expr(self, init)?;
-                    let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
-                        || matches!(binding_ty, MonoTy::Array { .. })
-                    {
-                        let ptr_ty = match &binding_ty {
-                            MonoTy::Array { .. } => {
-                                let array_ty = types::kir_type_from_mono(
+                    if self.early_return.is_some() {
+                        let aggregate = types::monoty_is_aggregate_like(self.arena, &binding_ty)
+                            || matches!(binding_ty, MonoTy::Array { .. });
+                        let run = control::run_condition(self)?;
+                        let slot = if aggregate {
+                            let elem_ty = if matches!(binding_ty, MonoTy::Array { .. }) {
+                                types::kir_type_from_mono(
                                     &mut self.builder,
                                     self.arena,
                                     self.mono,
                                     &binding_ty,
-                                )?;
-                                self.builder.ty(KirType::Ptr {
-                                    pointee: array_ty,
-                                    mutable: true,
-                                })
+                                )?
+                            } else {
+                                types::kir_struct_from_mono(
+                                    &mut self.builder,
+                                    self.arena,
+                                    self.mono,
+                                    &binding_ty,
+                                )?
+                            };
+                            let ptr_ty = self.builder.ty(KirType::Ptr {
+                                pointee: elem_ty,
+                                mutable: true,
+                            });
+                            let dst = self
+                                .builder
+                                .emit_op(KirOp::StackSlot { elem_ty }, vec![ptr_ty])
+                                .map_err(build_error)?[0];
+                            LocalSlot {
+                                ptr: dst,
+                                ptr_ty,
+                                ty: binding_ty.clone(),
+                                aggregate: true,
+                                mutable: true,
+                                option: None,
+                                slice: None,
                             }
-                            _ => types::kir_type_from_mono(
-                                &mut self.builder,
-                                self.arena,
-                                self.mono,
-                                &binding_ty,
-                            )?,
+                        } else {
+                            alloc_slot(self, &binding_ty)?
                         };
-                        LocalSlot {
-                            ptr: value,
-                            ptr_ty,
-                            ty: binding_ty,
-                            aggregate: true,
-                            mutable: true,
-                            option: None,
-                            slice: None,
+                        let slots = control::capture_slots(self);
+                        let saved_defers = self.defers.clone();
+                        let branch_state = state_value(self)?;
+                        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+                        let value = expr::lower_expr(self, init)?;
+                        if aggregate {
+                            memory::copy_aggregate(self, slot.ptr, value, &binding_ty, true, true)?;
+                        } else {
+                            store_slot(self, &slot, value)?;
                         }
+                        let then_state = state_value(self)?;
+                        control::restore_branch(self, saved);
+                        self.defers = saved_defers.clone();
+                        let then_void = void(self)?;
+                        self.builder
+                            .finish_region(then_region, vec![then_void, then_state])
+                            .map_err(build_error)?;
+                        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
+                        let else_state = state_value(self)?;
+                        control::restore_branch(self, saved);
+                        self.defers = saved_defers;
+                        let else_void = void(self)?;
+                        self.builder
+                            .finish_region(else_region, vec![else_void, else_state])
+                            .map_err(build_error)?;
+                        control::emit_gamma_typed(
+                            self,
+                            run,
+                            branch_state,
+                            &slots,
+                            vec![then_region, else_region],
+                            self.void_ty,
+                        )?;
+                        self.env.insert(name, slot);
+                        last = void(self)?;
                     } else {
-                        let slot = alloc_slot(self, &binding_ty)?;
-                        store_slot(self, &slot, value)?;
-                        slot
-                    };
-                    self.env.insert(name, slot);
-                    last = void(self)?;
+                        let value = expr::lower_expr(self, init)?;
+                        let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
+                            || matches!(binding_ty, MonoTy::Array { .. })
+                        {
+                            let ptr_ty = match &binding_ty {
+                                MonoTy::Array { .. } => {
+                                    let array_ty = types::kir_type_from_mono(
+                                        &mut self.builder,
+                                        self.arena,
+                                        self.mono,
+                                        &binding_ty,
+                                    )?;
+                                    self.builder.ty(KirType::Ptr {
+                                        pointee: array_ty,
+                                        mutable: true,
+                                    })
+                                }
+                                _ => types::kir_type_from_mono(
+                                    &mut self.builder,
+                                    self.arena,
+                                    self.mono,
+                                    &binding_ty,
+                                )?,
+                            };
+                            LocalSlot {
+                                ptr: value,
+                                ptr_ty,
+                                ty: binding_ty,
+                                aggregate: true,
+                                mutable: true,
+                                option: None,
+                                slice: None,
+                            }
+                        } else {
+                            let slot = alloc_slot(self, &binding_ty)?;
+                            store_slot(self, &slot, value)?;
+                            slot
+                        };
+                        self.env.insert(name, slot);
+                        last = void(self)?;
+                    }
                 }
                 HirStmtKind::Return { value } => {
                     if self.function_sret_option {

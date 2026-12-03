@@ -10,7 +10,7 @@ use super::mono::MonoTy;
 use super::types::build_error;
 use super::{BranchStart, EarlyReturn, LocalSlot, LoopContext, LowerError, Lowerer};
 
-fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
+pub(super) fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
     if lowerer.early_return.is_some() {
         return Ok(());
     }
@@ -31,6 +31,165 @@ fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
 
 pub(super) fn early_return_active(lowerer: &Lowerer<'_>) -> bool {
     lowerer.early_return.is_some() && !lowerer.loop_stack.is_empty()
+}
+
+/// Condition that is true only while the current region should keep running:
+/// not broken, not continued and no early return recorded.
+pub(super) fn run_condition(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
+    let bool_ty = lowerer.builder.ty_bool();
+    let false_value = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    let mut run = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+    if let Some(context) = lowerer.loop_stack.last().cloned() {
+        let broken = load_slot(lowerer, &context.break_slot)?;
+        let continued = load_slot(lowerer, &context.continue_slot)?;
+        let total = lowerer
+            .builder
+            .emit_op(KirOp::AddWrap(continued, broken), vec![bool_ty])
+            .map_err(build_error)?[0];
+        run = lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(total, false_value), vec![bool_ty])
+            .map_err(build_error)?[0];
+    }
+    if let Some(early) = lowerer.early_return.clone() {
+        let returned = load_slot(lowerer, &early.flag)?;
+        let not_run = lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(run, false_value), vec![bool_ty])
+            .map_err(build_error)?[0];
+        let total = lowerer
+            .builder
+            .emit_op(KirOp::AddWrap(not_run, returned), vec![bool_ty])
+            .map_err(build_error)?[0];
+        run = lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(total, false_value), vec![bool_ty])
+            .map_err(build_error)?[0];
+    }
+    Ok(run)
+}
+
+/// Returns true when the body contains any loop. Loops need early-return
+/// slots, so those are allocated in the function root region where their
+/// addresses dominate every branch and loop that reads or writes them.
+pub(super) fn body_has_loop(lowerer: &Lowerer<'_>, body: &HirBlock) -> bool {
+    block_has_loop(lowerer, body)
+}
+
+fn block_has_loop(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
+    block.stmts.iter().any(|stmt| stmt_has_loop(lowerer, *stmt))
+}
+
+fn stmt_has_loop(lowerer: &Lowerer<'_>, stmt_id: kor_hir::HirStmtId) -> bool {
+    let Some(stmt) = lowerer.hir.stmts.get(stmt_id) else {
+        return false;
+    };
+    match &stmt.kind {
+        kor_hir::HirStmtKind::Return { .. }
+        | kor_hir::HirStmtKind::Break { .. }
+        | kor_hir::HirStmtKind::Continue { .. } => false,
+        kor_hir::HirStmtKind::Guard {
+            cond, else_block, ..
+        } => expr_has_loop(lowerer, *cond) || block_has_loop(lowerer, else_block),
+        kor_hir::HirStmtKind::GuardConst {
+            value, else_block, ..
+        } => expr_has_loop(lowerer, *value) || block_has_loop(lowerer, else_block),
+        kor_hir::HirStmtKind::Binding { init, .. } => expr_has_loop(lowerer, *init),
+        kor_hir::HirStmtKind::MetaConst { value, .. } => expr_has_loop(lowerer, *value),
+        kor_hir::HirStmtKind::Defer { body, .. } => expr_has_loop(lowerer, *body),
+        kor_hir::HirStmtKind::Expr { expr } => expr_has_loop(lowerer, *expr),
+    }
+}
+
+fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId) -> bool {
+    let Some(expr) = lowerer.hir.exprs.get(expr_id) else {
+        return false;
+    };
+    let any = |ids: &[HirExprId]| ids.iter().any(|id| expr_has_loop(lowerer, *id));
+    match &expr.kind {
+        kor_hir::HirExprKind::While { .. }
+        | kor_hir::HirExprKind::For { .. }
+        | kor_hir::HirExprKind::Loop { .. } => true,
+        kor_hir::HirExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_loop(lowerer, *cond)
+                || block_has_loop(lowerer, then_block)
+                || match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block),
+                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner),
+                    None => false,
+                }
+        }
+        kor_hir::HirExprKind::IfConst {
+            value,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_has_loop(lowerer, *value)
+                || block_has_loop(lowerer, then_block)
+                || match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block),
+                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner),
+                    None => false,
+                }
+        }
+        kor_hir::HirExprKind::RawBlock(block) | kor_hir::HirExprKind::Block(block) => {
+            block_has_loop(lowerer, block)
+        }
+        kor_hir::HirExprKind::Switch { scrutinee, arms } => {
+            expr_has_loop(lowerer, *scrutinee)
+                || arms.iter().any(|arm| expr_has_loop(lowerer, arm.body))
+        }
+        kor_hir::HirExprKind::Unary { operand, .. } => expr_has_loop(lowerer, *operand),
+        kor_hir::HirExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_loop(lowerer, *lhs) || expr_has_loop(lowerer, *rhs)
+        }
+        kor_hir::HirExprKind::Call { args, .. } => any(args),
+        kor_hir::HirExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_loop(lowerer, *receiver) || any(args)
+        }
+        kor_hir::HirExprKind::Index { base, index } => {
+            expr_has_loop(lowerer, *base) || expr_has_loop(lowerer, *index)
+        }
+        kor_hir::HirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            expr_has_loop(lowerer, *base)
+                || expr_has_loop(lowerer, *start)
+                || expr_has_loop(lowerer, *end)
+        }
+        kor_hir::HirExprKind::Range { start, end, .. } => {
+            expr_has_loop(lowerer, *start) || expr_has_loop(lowerer, *end)
+        }
+        kor_hir::HirExprKind::Coalesce { lhs, rhs } => {
+            expr_has_loop(lowerer, *lhs) || expr_has_loop(lowerer, *rhs)
+        }
+        kor_hir::HirExprKind::Deref(inner)
+        | kor_hir::HirExprKind::Move(inner)
+        | kor_hir::HirExprKind::Inout(inner)
+        | kor_hir::HirExprKind::Try(inner)
+        | kor_hir::HirExprKind::Throw(inner) => expr_has_loop(lowerer, *inner),
+        kor_hir::HirExprKind::Catch { expr, fallback } => {
+            expr_has_loop(lowerer, *expr) || expr_has_loop(lowerer, *fallback)
+        }
+        kor_hir::HirExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| expr_has_loop(lowerer, *value)),
+        kor_hir::HirExprKind::TypeInst { base, .. }
+        | kor_hir::HirExprKind::FieldAccess { base, .. } => expr_has_loop(lowerer, *base),
+        kor_hir::HirExprKind::ArrayLit(items) => any(items),
+        kor_hir::HirExprKind::ArrayRepeat { value, count } => {
+            expr_has_loop(lowerer, *value) || expr_has_loop(lowerer, *count)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn lower_early_return(
@@ -703,27 +862,7 @@ fn lower_loop_body(lowerer: &mut Lowerer<'_>, body: &HirBlock) -> Result<(), Low
             let _ = lowerer.lower_block(&single)?;
             continue;
         }
-        let broken = load_slot(lowerer, &context.break_slot)?;
-        let continued = load_slot(lowerer, &context.continue_slot)?;
-        let bool_ty = lowerer.builder.ty_bool();
-        let total = lowerer
-            .builder
-            .emit_op(KirOp::AddWrap(continued, broken), vec![bool_ty])
-            .map_err(build_error)?[0];
-        let false_value = lowerer
-            .builder
-            .emit_const_bool(false)
-            .map_err(build_error)?;
-        let run = lowerer
-            .builder
-            .emit_op(KirOp::CmpEq(total, false_value), vec![bool_ty])
-            .map_err(build_error)?[0];
-        let run = if let Some(early) = lowerer.early_return.clone() {
-            let returned = load_slot(lowerer, &early.flag)?;
-            and_not(lowerer, run, returned)?
-        } else {
-            run
-        };
+        let run = run_condition(lowerer)?;
 
         let branch_state = state_value(lowerer)?;
         let slots = capture_slots(lowerer);
