@@ -36,7 +36,10 @@ func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
                 print(" byte=")
                 const firstTok = node.firstTok
                 if firstTok < tree.tokens.len() {
-                    printI32(tree.tokens.asSlice()[firstTok].start.toI32())
+                    const et = tree.tokens.asSlice()[firstTok]
+                    printI32(et.start.toI32())
+                    print(" text=")
+                    print(src[et.start..et.start + et.len])
                 } else {
                     printI32(-1)
                 }
@@ -110,6 +113,69 @@ func runWs(path: Str): i32 ! Alloc + Fs + FsErr + Io {
 func kriOf(src: Str, inout interner: Interner): HirModule ! Alloc {
     let tree = parseFile(src, inout interner)
     return lowerToHir(src, move tree, inout interner)
+}
+
+// Read-only node counter over the pre-order CST (no fake `inout`).
+func countKind(tree: SyntaxTree, kind: NodeKind): i32 {
+    const nodes = tree.nodes.asSlice()
+    let count: i32 = 0
+    for i in 0..nodes.len {
+        if nodes[i].kind == kind {
+            count += 1
+        }
+    }
+    return count
+}
+
+// Barrier-2 proofs: private field types and method bodies stay out of
+// kriHash, exported field types move it.
+func checkBarrier2(inout interner: Interner): i32 ! Alloc {
+    const base = "export struct Box {\n    export id: i32\n    private cache: i32\n    export func get(): i32 { return this.id }\n}\n"
+    const shifted = "export struct Box {\n    export id: i32\n    private cache: u64\n    export func get(): i32 { const x = this.id; return x }\n}\n"
+    const widened = "export struct Box {\n    export id: u64\n    private cache: i32\n    export func get(): i32 { return this.id }\n}\n"
+
+    const hirA = kriOf(base, inout interner)
+    const kriA = hirA.kriHash
+    const itemA = hirA.itemHash
+    (move hirA).free()
+    const hirB = kriOf(shifted, inout interner)
+    const kriB = hirB.kriHash
+    const itemB = hirB.itemHash
+    (move hirB).free()
+    const hirC = kriOf(widened, inout interner)
+    const kriC = hirC.kriHash
+    (move hirC).free()
+
+    if kriA != kriB {
+        return 1
+    }
+    if itemA == itemB {
+        return 2
+    }
+    if kriA == kriC {
+        return 3
+    }
+    return 0
+}
+
+// The pre-order parser must emit real structural nodes, not balanced skips.
+func checkSampleNodes(inout interner: Interner): i32 ! Alloc {
+    const sample = "struct P {\n    a: i32\n    b: i32\n}\nfunc f(x: i32, y: i32): i32 {\n    return x + y\n}\n"
+    let tree = parseFile(sample, inout interner)
+    defer { (move tree).free() }
+    if tree.errorCount != 0 {
+        return 1
+    }
+    if countKind(tree, NodeKind.FieldDecl) < 1 {
+        return 2
+    }
+    if countKind(tree, NodeKind.Param) < 2 {
+        return 3
+    }
+    if countKind(tree, NodeKind.ReturnStmt) < 1 {
+        return 4
+    }
+    return 0
 }
 
 func checkKriHashes(inout interner: Interner): i32 ! Alloc + Io {
@@ -304,6 +370,14 @@ func selftest(): i32 ! Alloc + Io {
     const rkri = checkKriHashes(inout interner)
     if rkri != 0 {
         return 70 + rkri
+    }
+    const rbar = checkBarrier2(inout interner)
+    if rbar != 0 {
+        return 72 + rbar
+    }
+    const rnodes = checkSampleNodes(inout interner)
+    if rnodes != 0 {
+        return 76 + rnodes
     }
     const rws = checkWorkspace()
     if rws != 0 {
