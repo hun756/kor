@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use kor_codegen_cranelift::{CodegenError, compile_jit, emit_object};
-use kor_kir::{CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, Omega};
+use kor_kir::{CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega};
 
 fn finish_lambda(mut builder: KirBuilder, name: &str, sig: KirTypeId, root: KirRegionId) -> Omega {
     let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
@@ -1351,4 +1351,406 @@ fn jit_subslice_bounds_and_empty() {
     assert_eq!(module.call_i32_0("case_0").unwrap(), 3);
     assert_eq!(module.call_i32_0("case_1").unwrap(), 3);
     assert_eq!(module.call_i32_0("case_2").unwrap(), 0);
+}
+
+fn bool_score(
+    builder: &mut KirBuilder,
+    condition: KirValId,
+    when_true: i128,
+    i32_ty: KirTypeId,
+) -> KirValId {
+    let then_region = builder.begin_region(vec![]).unwrap();
+    let true_value = builder.emit_const_int(i32_ty, when_true).unwrap();
+    builder
+        .finish_region(then_region, vec![true_value])
+        .unwrap();
+    let else_region = builder.begin_region(vec![]).unwrap();
+    let false_value = builder.emit_const_int(i32_ty, 0).unwrap();
+    builder
+        .finish_region(else_region, vec![false_value])
+        .unwrap();
+    builder
+        .emit_gamma(
+            condition,
+            vec![],
+            vec![then_region, else_region],
+            vec![i32_ty],
+        )
+        .unwrap()[0]
+}
+
+fn slice_params_module() -> Omega {
+    let mut builder = KirBuilder::new("slice_params");
+    let u8_ty = builder.ty_u8();
+    let bool_ty = builder.ty_bool();
+    let i32_ty = builder.ty_i32();
+    let u64_ty = builder.ty(KirType::U64);
+    let usize_ty = builder.ty(KirType::Usize);
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let ro_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+
+    let a = builder.alloc_value(slice_ty);
+    let b = builder.alloc_value(slice_ty);
+    let eq_root = builder.begin_region(vec![a, b]).unwrap();
+    let a_len = builder.emit_op(KirOp::SliceLen(a), vec![usize_ty]).unwrap()[0];
+    let b_len = builder.emit_op(KirOp::SliceLen(b), vec![usize_ty]).unwrap()[0];
+    let eq = builder
+        .emit_op(KirOp::CmpEq(a_len, b_len), vec![bool_ty])
+        .unwrap()[0];
+    builder.finish_region(eq_root, vec![eq]).unwrap();
+    let eq_sig = builder.ty_fn_sig(vec![slice_ty, slice_ty], vec![bool_ty]);
+    let eq_draft = builder.begin_lambda("eq_slices", eq_sig, CallingConv::Kor);
+    let eq_lambda = builder.finish_lambda(eq_draft, eq_root);
+
+    let s = builder.alloc_value(slice_ty);
+    let hash_root = builder.begin_region(vec![s]).unwrap();
+    let len = builder.emit_op(KirOp::SliceLen(s), vec![usize_ty]).unwrap()[0];
+    let len64 = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: len,
+                dst_ty: u64_ty,
+            },
+            vec![u64_ty],
+        )
+        .unwrap()[0];
+    let prime = builder.emit_const_int(u64_ty, 1099511628211).unwrap();
+    let mixed = builder
+        .emit_op(KirOp::MulWrap(len64, prime), vec![u64_ty])
+        .unwrap()[0];
+    let salt = builder.emit_const_int(u64_ty, 0xF00D).unwrap();
+    let hashed = builder
+        .emit_op(KirOp::BitXor(mixed, salt), vec![u64_ty])
+        .unwrap()[0];
+    builder.finish_region(hash_root, vec![hashed]).unwrap();
+    let hash_sig = builder.ty_fn_sig(vec![slice_ty], vec![u64_ty]);
+    let hash_draft = builder.begin_lambda("hash_slice", hash_sig, CallingConv::Kor);
+    let hash_lambda = builder.finish_lambda(hash_draft, hash_root);
+
+    let loop_s = builder.alloc_value(slice_ty);
+    let loop_root = builder.begin_region(vec![loop_s]).unwrap();
+    let zero = builder.emit_const_int(i32_ty, 0).unwrap();
+    let four = builder.emit_const_int(i32_ty, 4).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    let body_s = builder.alloc_value(slice_ty);
+    let body_n = builder.alloc_value(i32_ty);
+    let body_acc = builder.alloc_value(i32_ty);
+    let body = builder
+        .begin_region(vec![body_s, body_n, body_acc])
+        .unwrap();
+    let condition = builder
+        .emit_op(KirOp::CmpSgt(body_n, zero), vec![bool_ty])
+        .unwrap()[0];
+    let then_s = builder.alloc_value(slice_ty);
+    let then_n = builder.alloc_value(i32_ty);
+    let then_acc = builder.alloc_value(i32_ty);
+    let then_region = builder
+        .begin_region(vec![then_s, then_n, then_acc])
+        .unwrap();
+    let then_len = builder
+        .emit_op(KirOp::SliceLen(then_s), vec![usize_ty])
+        .unwrap()[0];
+    let then_len_i32 = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: then_len,
+                dst_ty: i32_ty,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    let acc_next = builder
+        .emit_op(KirOp::AddWrap(then_acc, then_len_i32), vec![i32_ty])
+        .unwrap()[0];
+    let n_next = builder
+        .emit_op(KirOp::SubWrap(then_n, one), vec![i32_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(then_region, vec![then_s, n_next, acc_next])
+        .unwrap();
+    let else_s = builder.alloc_value(slice_ty);
+    let else_n = builder.alloc_value(i32_ty);
+    let else_acc = builder.alloc_value(i32_ty);
+    let else_region = builder
+        .begin_region(vec![else_s, else_n, else_acc])
+        .unwrap();
+    builder
+        .finish_region(else_region, vec![else_s, else_n, else_acc])
+        .unwrap();
+    let gamma = builder
+        .emit_gamma(
+            condition,
+            vec![body_s, body_n, body_acc],
+            vec![then_region, else_region],
+            vec![slice_ty, i32_ty, i32_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(body, vec![gamma[0], gamma[1], gamma[2], condition])
+        .unwrap();
+    let theta = builder
+        .emit_theta(
+            vec![loop_s, four, zero],
+            body,
+            3,
+            vec![slice_ty, i32_ty, i32_ty],
+        )
+        .unwrap();
+    builder.finish_region(loop_root, vec![theta[2]]).unwrap();
+    let loop_sig = builder.ty_fn_sig(vec![slice_ty], vec![i32_ty]);
+    let loop_draft = builder.begin_lambda("loop_slice", loop_sig, CallingConv::Kor);
+    let loop_lambda = builder.finish_lambda(loop_draft, loop_root);
+
+    let delta = builder.add_delta("__kor_slice_params", b"KOR!".to_vec());
+    let wrap_root = builder.begin_region(vec![]).unwrap();
+    let data = builder
+        .emit_op(KirOp::GlobalDataAddr { delta }, vec![ro_ptr_ty])
+        .unwrap()[0];
+    let len_four = builder.emit_const_int(usize_ty, 4).unwrap();
+    let len_two = builder.emit_const_int(usize_ty, 2).unwrap();
+    let first = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: data,
+                len: len_four,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    let second = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: data,
+                len: len_four,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    let shorter = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: data,
+                len: len_two,
+                slice_ty,
+            },
+            vec![slice_ty],
+        )
+        .unwrap()[0];
+    let same = builder
+        .emit_call(eq_lambda, vec![first, second], vec![bool_ty])
+        .unwrap()[0];
+    let different = builder
+        .emit_call(eq_lambda, vec![first, shorter], vec![bool_ty])
+        .unwrap()[0];
+    let hash = builder
+        .emit_call(hash_lambda, vec![first], vec![u64_ty])
+        .unwrap()[0];
+    let looped = builder
+        .emit_call(loop_lambda, vec![first], vec![i32_ty])
+        .unwrap()[0];
+    let same_i32 = bool_score(&mut builder, same, 10000, i32_ty);
+    let different_i32 = bool_score(&mut builder, different, 1000, i32_ty);
+    let hash_i32 = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: hash,
+                dst_ty: i32_ty,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    let mask = builder.emit_const_int(i32_ty, 255).unwrap();
+    let hash_low = builder
+        .emit_op(KirOp::BitAnd(hash_i32, mask), vec![i32_ty])
+        .unwrap()[0];
+    let same_score = same_i32;
+    let different_score = different_i32;
+    let ten = builder.emit_const_int(i32_ty, 10).unwrap();
+    let loop_score = builder
+        .emit_op(KirOp::MulWrap(looped, ten), vec![i32_ty])
+        .unwrap()[0];
+    let partial = builder
+        .emit_op(KirOp::AddWrap(same_score, different_score), vec![i32_ty])
+        .unwrap()[0];
+    let partial = builder
+        .emit_op(KirOp::AddWrap(partial, loop_score), vec![i32_ty])
+        .unwrap()[0];
+    let total = builder
+        .emit_op(KirOp::AddWrap(partial, hash_low), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(wrap_root, vec![total]).unwrap();
+    let wrap_sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    finish_lambda(builder, "slice_stats", wrap_sig, wrap_root)
+}
+
+#[test]
+fn jit_multi_slice_params_returning_scalars() {
+    let module = compile_jit(&slice_params_module()).unwrap();
+    let hash_low = ((4u64.wrapping_mul(1099511628211) ^ 0xF00D) as u32 & 0xFF) as i32;
+    assert_eq!(
+        module.call_i32_0("slice_stats").unwrap(),
+        10000 + 160 + hash_low
+    );
+}
+
+fn state_machine_module() -> Omega {
+    let mut builder = KirBuilder::new("state_machine");
+    let i32_ty = builder.ty_i32();
+    let bool_ty = builder.ty_bool();
+    let state_ty = builder.ty_state_mem();
+    let ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+
+    let seed = builder.alloc_value(i32_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![seed, memory]).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: i32_ty }, vec![ptr_ty])
+        .unwrap()[0];
+    let seeded = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr: slot,
+                value: seed,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let zero = builder.emit_const_int(i32_ty, 0).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    let eight = builder.emit_const_int(i32_ty, 8).unwrap();
+    let three = builder.emit_const_int(i32_ty, 3).unwrap();
+    let thousand = builder.emit_const_int(i32_ty, 1000).unwrap();
+
+    let body_state = builder.alloc_value(state_ty);
+    let body_i = builder.alloc_value(i32_ty);
+    let body_acc = builder.alloc_value(i32_ty);
+    let body = builder
+        .begin_region(vec![body_state, body_i, body_acc])
+        .unwrap();
+    let condition = builder
+        .emit_op(KirOp::CmpSlt(body_i, eight), vec![bool_ty])
+        .unwrap()[0];
+
+    let then_state = builder.alloc_value(state_ty);
+    let then_i = builder.alloc_value(i32_ty);
+    let then_acc = builder.alloc_value(i32_ty);
+    let then_region = builder
+        .begin_region(vec![then_state, then_i, then_acc])
+        .unwrap();
+    let bumped = builder
+        .emit_op(KirOp::AddWrap(then_acc, then_i), vec![i32_ty])
+        .unwrap()[0];
+    let stored = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: then_state,
+                ptr: slot,
+                value: bumped,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: stored,
+                ptr: slot,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    let at_break = builder
+        .emit_op(KirOp::CmpEq(then_i, three), vec![bool_ty])
+        .unwrap()[0];
+    let inner_then_state = builder.alloc_value(state_ty);
+    let inner_then_i = builder.alloc_value(i32_ty);
+    let inner_then_acc = builder.alloc_value(i32_ty);
+    let inner_then = builder
+        .begin_region(vec![inner_then_state, inner_then_i, inner_then_acc])
+        .unwrap();
+    let _ = inner_then_i;
+    let bonus = builder
+        .emit_op(KirOp::AddWrap(loaded[0], thousand), vec![i32_ty])
+        .unwrap()[0];
+    builder
+        .finish_region(inner_then, vec![inner_then_state, eight, bonus])
+        .unwrap();
+    let inner_else_state = builder.alloc_value(state_ty);
+    let inner_else_i = builder.alloc_value(i32_ty);
+    let inner_else_acc = builder.alloc_value(i32_ty);
+    let inner_else = builder
+        .begin_region(vec![inner_else_state, inner_else_i, inner_else_acc])
+        .unwrap();
+    let stepped = builder
+        .emit_op(KirOp::AddWrap(inner_else_i, one), vec![i32_ty])
+        .unwrap()[0];
+    let _ = inner_else_acc;
+    builder
+        .finish_region(inner_else, vec![inner_else_state, stepped, loaded[0]])
+        .unwrap();
+    let inner = builder
+        .emit_gamma(
+            at_break,
+            vec![loaded[1], then_i, then_acc],
+            vec![inner_then, inner_else],
+            vec![state_ty, i32_ty, i32_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(then_region, vec![inner[0], inner[1], inner[2]])
+        .unwrap();
+
+    let else_state = builder.alloc_value(state_ty);
+    let else_i = builder.alloc_value(i32_ty);
+    let else_acc = builder.alloc_value(i32_ty);
+    let else_region = builder
+        .begin_region(vec![else_state, else_i, else_acc])
+        .unwrap();
+    builder
+        .finish_region(else_region, vec![else_state, else_i, else_acc])
+        .unwrap();
+
+    let gamma = builder
+        .emit_gamma(
+            condition,
+            vec![body_state, body_i, body_acc],
+            vec![then_region, else_region],
+            vec![state_ty, i32_ty, i32_ty],
+        )
+        .unwrap();
+    builder
+        .finish_region(body, vec![gamma[0], gamma[1], gamma[2], condition])
+        .unwrap();
+    let theta = builder
+        .emit_theta(
+            vec![seeded, zero, zero],
+            body,
+            3,
+            vec![state_ty, i32_ty, i32_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(theta[0]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![theta[2]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, state_ty], vec![i32_ty]);
+    finish_lambda(builder, "machine", sig, root)
+}
+
+#[test]
+fn jit_deep_nested_gamma_theta_state_machine() {
+    let module = compile_jit(&state_machine_module()).unwrap();
+    assert_eq!(module.call_i32("machine", 0).unwrap(), 1006);
 }
