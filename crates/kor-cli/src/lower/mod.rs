@@ -289,7 +289,12 @@ pub fn lower_workspace_to_kir<'a>(
     verify_module(&omega, u64::MAX).map_err(|errors| {
         let detail = errors
             .iter()
-            .map(|error| error.message.as_str())
+            .map(|error| {
+                format!(
+                    "{} (region={:?}, node={:?})",
+                    error.message, error.region, error.node
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ");
         LowerError::new(format!(
