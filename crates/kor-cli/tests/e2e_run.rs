@@ -1445,3 +1445,70 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let _ = std::fs::remove_file(&exe);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
 }
+
+#[test]
+fn runs_nested_guard_blocks_fixture() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 58"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn builds_nested_guard_blocks_executable() {
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-nested-guard{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(58), "{run:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_nested_guard_blocks() {
+    let path = temp_kbc("nested-guard");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn kor1_parser_stays_skip_balanced_free() {
+    let root = kor1_root();
+    let source = std::fs::read_to_string(root.join("kor1/syntax/parser.kr")).unwrap();
+    assert!(
+        !source.contains("skipBalanced"),
+        "kor1/syntax/parser.kr must not contain skipBalanced"
+    );
+}
