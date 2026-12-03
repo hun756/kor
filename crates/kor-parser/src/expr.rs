@@ -45,7 +45,28 @@ impl Parser<'_> {
                 self.bump();
                 let saved = self.stop_at_newline;
                 self.stop_at_newline = false;
-                self.expression(0, false);
+                let index_checkpoint = self.builder.checkpoint();
+                if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
+                    let inclusive = self.peek() == SyntaxKind::DotDotEq;
+                    self.builder.start_node(SyntaxKind::RangeExpr.into());
+                    self.bump();
+                    if self.peek() != SyntaxKind::RBracket {
+                        self.expression(0, false);
+                    }
+                    self.builder.finish_node();
+                    let _ = inclusive;
+                } else {
+                    self.expression(46, false);
+                    if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
+                        self.builder
+                            .start_node_at(index_checkpoint, SyntaxKind::RangeExpr.into());
+                        self.bump();
+                        if self.peek() != SyntaxKind::RBracket {
+                            self.expression(0, false);
+                        }
+                        self.builder.finish_node();
+                    }
+                }
                 self.stop_at_newline = saved;
                 self.expect(SyntaxKind::RBracket);
                 self.builder.finish_node();
@@ -335,11 +356,33 @@ impl Parser<'_> {
 
     fn parse_switch_arm(&mut self) {
         self.builder.start_node(SyntaxKind::SwitchArm.into());
-        self.parse_switch_pattern();
+        self.parse_pattern();
+        self.consume_trivia();
+        while self.peek() == SyntaxKind::Comma {
+            self.bump();
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::FatArrow {
+                break;
+            }
+            self.parse_pattern();
+            self.consume_trivia();
+        }
         self.expect(SyntaxKind::FatArrow);
         let saved = self.stop_at_newline;
         self.stop_at_newline = true;
-        self.expression(0, true);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_block();
+        } else if self.peek() == SyntaxKind::Return {
+            self.builder.start_node(SyntaxKind::Block.into());
+            self.builder.start_node(SyntaxKind::ReturnStmt.into());
+            self.bump();
+            self.expression(0, true);
+            self.builder.finish_node();
+            self.builder.finish_node();
+        } else {
+            self.expression(0, true);
+        }
         self.stop_at_newline = saved;
         self.consume_trivia();
         if self.peek() == SyntaxKind::Comma {
@@ -348,31 +391,49 @@ impl Parser<'_> {
         self.builder.finish_node();
     }
 
-    fn parse_switch_pattern(&mut self) {
+    fn parse_pattern(&mut self) {
         self.consume_trivia();
         let checkpoint = self.builder.checkpoint();
         match self.peek() {
             SyntaxKind::Dot => {
+                self.builder.start_node(SyntaxKind::VariantPattern.into());
+                self.builder.start_node(SyntaxKind::DotVariant.into());
                 self.bump();
                 self.expect(SyntaxKind::Ident);
-                self.finish_variant_pattern(checkpoint, SyntaxKind::DotVariant);
+                self.builder.finish_node();
+                self.parse_variant_bindings();
+                self.builder.finish_node();
             }
-            SyntaxKind::Minus | SyntaxKind::Plus => {
+            SyntaxKind::Ident if self.current().text == "_" => {
+                self.builder.start_node(SyntaxKind::WildcardPattern.into());
                 self.bump();
-                let literal = self.builder.checkpoint();
-                self.expect(SyntaxKind::IntNumber);
-                self.builder
-                    .start_node_at(literal, SyntaxKind::Literal.into());
-                self.builder.finish_node();
-                self.builder
-                    .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
                 self.builder.finish_node();
             }
-            SyntaxKind::IntNumber
-            | SyntaxKind::FloatNumber
+            SyntaxKind::Ident => {
+                self.parse_qual_ident();
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::LParen {
+                    self.builder
+                        .start_node_at(checkpoint, SyntaxKind::VariantPattern.into());
+                    self.parse_variant_bindings();
+                    self.builder.finish_node();
+                } else {
+                    self.builder
+                        .start_node_at(checkpoint, SyntaxKind::IdentPattern.into());
+                    self.builder.finish_node();
+                }
+            }
+            SyntaxKind::Minus => {
+                self.parse_pattern_bound();
+                self.finish_range_or_literal(checkpoint);
+            }
+            SyntaxKind::IntNumber | SyntaxKind::ByteLit => {
+                self.parse_pattern_bound();
+                self.finish_range_or_literal(checkpoint);
+            }
+            SyntaxKind::FloatNumber
             | SyntaxKind::DecNumber
             | SyntaxKind::String
-            | SyntaxKind::ByteLit
             | SyntaxKind::True
             | SyntaxKind::False
             | SyntaxKind::Null
@@ -381,10 +442,9 @@ impl Parser<'_> {
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::Literal.into());
                 self.builder.finish_node();
-            }
-            SyntaxKind::Ident => {
-                self.parse_qual_ident();
-                self.finish_variant_pattern(checkpoint, SyntaxKind::QualIdent);
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::LiteralPattern.into());
+                self.builder.finish_node();
             }
             _ => {
                 self.error_here(DiagCode::MissingExpression, "expected switch pattern");
@@ -393,16 +453,40 @@ impl Parser<'_> {
         }
     }
 
-    /// Wraps `path(bindings, ..)` into a VariantPattern when a payload follows.
-    fn finish_variant_pattern(&mut self, checkpoint: kor_syntax::Checkpoint, plain: SyntaxKind) {
-        self.builder.start_node_at(checkpoint, plain.into());
-        self.builder.finish_node();
+    fn finish_range_or_literal(&mut self, checkpoint: kor_syntax::Checkpoint) {
         self.consume_trivia();
+        if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
+            self.builder
+                .start_node_at(checkpoint, SyntaxKind::RangePattern.into());
+            self.bump();
+            self.consume_trivia();
+            self.parse_pattern_bound();
+            self.builder.finish_node();
+        } else {
+            self.builder
+                .start_node_at(checkpoint, SyntaxKind::LiteralPattern.into());
+            self.builder.finish_node();
+        }
+    }
+
+    fn parse_pattern_bound(&mut self) {
+        self.builder.start_node(SyntaxKind::PatternBound.into());
+        if self.peek() == SyntaxKind::Minus {
+            self.bump();
+        }
+        if matches!(self.peek(), SyntaxKind::IntNumber | SyntaxKind::ByteLit) {
+            self.bump();
+        } else {
+            self.error_here(DiagCode::MissingExpression, "expected range bound");
+            self.builder.token(SyntaxKind::Missing.into(), "");
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_variant_bindings(&mut self) {
         if self.peek() != SyntaxKind::LParen {
             return;
         }
-        self.builder
-            .start_node_at(checkpoint, SyntaxKind::VariantPattern.into());
         self.bump();
         while !matches!(self.peek(), SyntaxKind::RParen | SyntaxKind::Eof) {
             let before = self.position;
@@ -421,7 +505,6 @@ impl Parser<'_> {
             }
         }
         self.expect(SyntaxKind::RParen);
-        self.builder.finish_node();
     }
 
     fn looks_like_type_arg_list(&self, allow_struct_lit: bool) -> bool {
@@ -562,13 +645,16 @@ impl Parser<'_> {
     }
 
     fn parse_field_init(&mut self) {
-        self.builder.start_node(SyntaxKind::FieldInit.into());
+        self.builder.start_node(SyntaxKind::StructFieldInit.into());
         self.expect(SyntaxKind::Ident);
-        self.expect(SyntaxKind::Colon);
-        let saved = self.stop_at_newline;
-        self.stop_at_newline = false;
-        self.expression(0, true);
-        self.stop_at_newline = saved;
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Colon {
+            self.bump();
+            let saved = self.stop_at_newline;
+            self.stop_at_newline = false;
+            self.expression(0, true);
+            self.stop_at_newline = saved;
+        }
         self.builder.finish_node();
     }
 
