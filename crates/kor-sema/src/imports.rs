@@ -538,6 +538,16 @@ impl Checker<'_> {
                 origin_module: Some(module.typed.module_path.clone().unwrap_or_default()),
             });
         };
+        let origin_module = info
+            .origin_module
+            .clone()
+            .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default());
+        if let Some((existing, _)) = self.enums.iter().find(|(_, candidate)| {
+            candidate.name == info.name && candidate.origin_module.as_ref() == Some(&origin_module)
+        }) {
+            remap.enums.insert(target, existing);
+            return existing;
+        }
         let variants = info
             .variants
             .iter()
