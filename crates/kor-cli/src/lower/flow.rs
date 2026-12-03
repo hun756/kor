@@ -197,13 +197,70 @@ pub(super) fn lower_scope(
                     let value = lower_expr(lowerer, expr)?;
                     if start + 1 == stmts.len() {
                         run_exit_hooks(lowerer, false)?;
-                        finish_return_value(lowerer, value)
+                        let value_is_void = lowerer
+                            .builder
+                            .value_type(value)
+                            .and_then(|ty| lowerer.builder.type_at(ty))
+                            .is_some_and(|ty| matches!(ty, kor_kir::KirType::Void));
+                        if value_is_void && lowerer.function_ret != MonoTy::Void {
+                            // Unreachable tail after a fully-returning construct:
+                            // still produce a correctly typed placeholder value.
+                            let fallback = default_return_value(lowerer)?;
+                            finish_return_value(lowerer, fallback)
+                        } else {
+                            finish_return_value(lowerer, value)
+                        }
                     } else {
                         lower_scope(lowerer, stmts, start + 1, base)
                     }
                 }
             }
         }
+    }
+}
+
+fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
+    let ret = lowerer.function_ret.clone();
+    match &ret {
+        MonoTy::Void => void(lowerer),
+        MonoTy::Bool => lowerer.builder.emit_const_bool(false).map_err(build_error),
+        MonoTy::I8
+        | MonoTy::I16
+        | MonoTy::I32
+        | MonoTy::I64
+        | MonoTy::U8
+        | MonoTy::U16
+        | MonoTy::U32
+        | MonoTy::U64
+        | MonoTy::Isize
+        | MonoTy::Usize => {
+            let ty = super::expr::mono_kir(lowerer, &ret)?;
+            lowerer.builder.emit_const_int(ty, 0).map_err(build_error)
+        }
+        MonoTy::Ptr { .. } => {
+            let ptr_ty = super::expr::mono_kir(lowerer, &ret)?;
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::PtrNull { ptr_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0])
+        }
+        _ if super::types::monoty_is_aggregate_like(lowerer.arena, &ret) => {
+            let struct_ty = super::types::kir_inline_aggregate_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &ret,
+            )?;
+            let ptr_ty = lowerer.builder.ty(kor_kir::KirType::Ptr {
+                pointee: struct_ty,
+                mutable: true,
+            });
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::StackSlot { elem_ty: struct_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0])
+        }
+        _ => void(lowerer),
     }
 }
 
@@ -431,7 +488,13 @@ fn result_info(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<FallibleInf
             .plans
             .get(&(None, callee))
             .and_then(|plan| plan.fallible)
-            .ok_or_else(|| LowerError::new("call does not produce a result value")),
+            .ok_or_else(|| {
+                LowerError::new(format!(
+                    "call does not produce a result value: `{}` in `{}`",
+                    lowerer.interner.resolve(callee, |text| text.to_string()),
+                    lowerer.current_function
+                ))
+            }),
         Some(HirExprKind::MethodCall {
             receiver, method, ..
         }) => super::expr::resolve_value_method_plan(lowerer, receiver, method)?
@@ -697,6 +760,20 @@ fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
         Some(HirExprKind::Throw(_)) => true,
         Some(HirExprKind::Block(block) | HirExprKind::RawBlock(block)) => {
             block_returns(lowerer, block)
+        }
+        Some(HirExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        }) => {
+            if !block_returns(lowerer, then_block) {
+                return false;
+            }
+            match else_branch {
+                Some(kor_hir::HirElse::Block(block)) => block_returns(lowerer, block),
+                Some(kor_hir::HirElse::If(inner)) => expr_returns(lowerer, *inner),
+                None => false,
+            }
         }
         Some(HirExprKind::Switch { arms, .. }) => {
             arms.iter().all(|arm| arm_returns(lowerer, arm.body))
