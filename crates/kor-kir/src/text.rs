@@ -372,6 +372,27 @@ fn write_op(output: &mut String, node: &KirNode) {
                 len.raw_u32()
             )
         }
+        KirOp::SliceBoundsCheck {
+            start,
+            end,
+            len,
+            inclusive,
+            state,
+        } => {
+            let name = if *inclusive {
+                "slice.bounds.check.incl"
+            } else {
+                "slice.bounds.check"
+            };
+            write!(
+                output,
+                "{name} @v{}, @v{}, @v{}, @v{}",
+                start.raw_u32(),
+                end.raw_u32(),
+                len.raw_u32(),
+                state.raw_u32()
+            )
+        }
         KirOp::SliceMake { ptr, len, slice_ty } => write!(
             output,
             "slice.make @v{}, @v{} : @t{}",

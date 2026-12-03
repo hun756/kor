@@ -84,6 +84,7 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::BitNot(_) => 71,
         KirOp::ShlExact(..) => 72,
         KirOp::ShrExact(..) => 73,
+        KirOp::SliceBoundsCheck { .. } => 74,
     };
     write_u8(output, tag);
     match op {
@@ -233,6 +234,19 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::BoundsCheck { index, len } => {
             write_u32(output, index.raw_u32());
             write_u32(output, len.raw_u32());
+        }
+        KirOp::SliceBoundsCheck {
+            start,
+            end,
+            len,
+            inclusive,
+            state,
+        } => {
+            write_u32(output, start.raw_u32());
+            write_u32(output, end.raw_u32());
+            write_u32(output, len.raw_u32());
+            write_u8(output, u8::from(*inclusive));
+            write_u32(output, state.raw_u32());
         }
         KirOp::SliceMake { ptr, len, slice_ty } => {
             write_u32(output, ptr.raw_u32());
@@ -421,6 +435,13 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         71 => KirOp::BitNot(read_idx(reader)?),
         72 => KirOp::ShlExact(read_idx(reader)?, read_idx(reader)?),
         73 => KirOp::ShrExact(read_idx(reader)?, read_idx(reader)?),
+        74 => KirOp::SliceBoundsCheck {
+            start: read_idx(reader)?,
+            end: read_idx(reader)?,
+            len: read_idx(reader)?,
+            inclusive: reader.u8()? != 0,
+            state: read_idx(reader)?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }

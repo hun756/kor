@@ -130,6 +130,20 @@ fn kbc_round_trips_array_and_slice_operations() {
         )
         .unwrap();
     let len = builder.emit_const_int(usize_ty, 4).unwrap();
+    let state_ty = builder.ty_state_mem();
+    let state = builder.alloc_value(state_ty);
+    let checked = builder
+        .emit_op(
+            KirOp::SliceBoundsCheck {
+                start: index,
+                end: len,
+                len,
+                inclusive: false,
+                state,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
     let slice = builder
         .emit_op(
             KirOp::SliceMake {
@@ -140,6 +154,9 @@ fn kbc_round_trips_array_and_slice_operations() {
             vec![slice_ty],
         )
         .unwrap()[0];
+    builder
+        .emit_op(KirOp::Consume(checked), Vec::new())
+        .unwrap();
     builder
         .emit_op(KirOp::SlicePtr(slice), vec![slice_ptr_ty])
         .unwrap();

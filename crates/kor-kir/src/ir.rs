@@ -198,6 +198,13 @@ pub enum KirOp {
         index: KirValId,
         len: KirValId,
     },
+    SliceBoundsCheck {
+        start: KirValId,
+        end: KirValId,
+        len: KirValId,
+        inclusive: bool,
+        state: KirValId,
+    },
     SliceMake {
         ptr: KirValId,
         len: KirValId,
@@ -287,6 +294,13 @@ impl KirOp {
                 base_ptr, index, ..
             } => vec![*base_ptr, *index],
             Self::BoundsCheck { index, len } => vec![*index, *len],
+            Self::SliceBoundsCheck {
+                start,
+                end,
+                len,
+                state,
+                ..
+            } => vec![*start, *end, *len, *state],
             Self::SliceMake { ptr, len, .. } => vec![*ptr, *len],
             Self::SlicePtr(value) | Self::SliceLen(value) => vec![*value],
             Self::FAdd(a, b)
