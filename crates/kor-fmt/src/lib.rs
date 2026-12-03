@@ -366,7 +366,7 @@ impl<'a> Formatter<'a> {
         if matches!(
             kind,
             SyntaxKind::Bang | SyntaxKind::Tilde | SyntaxKind::Minus
-        ) && in_kind(token, SyntaxKind::PrefixExpr)
+        ) && (in_kind(token, SyntaxKind::PrefixExpr) || in_kind(token, SyntaxKind::PatternBound))
         {
             return !matches!(
                 previous,
@@ -399,7 +399,7 @@ impl<'a> Formatter<'a> {
         if matches!(
             previous,
             SyntaxKind::Bang | SyntaxKind::Tilde | SyntaxKind::Minus
-        ) && in_kind(token, SyntaxKind::PrefixExpr)
+        ) && (in_kind(token, SyntaxKind::PrefixExpr) || in_kind(token, SyntaxKind::PatternBound))
         {
             return false;
         }
