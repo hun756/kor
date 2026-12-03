@@ -41,6 +41,47 @@ impl Checker<'_> {
             }
             HirExprKind::ByteLit(_) => Ty::U8,
             HirExprKind::BoolLit(_) => Ty::Bool,
+            HirExprKind::DotVariant(name) => {
+                if expected_ctx.is_none()
+                    && let Some((enum_id, _)) = self.variant_calls.get(&expr_id).copied()
+                {
+                    return Ty::Enum(enum_id);
+                }
+                let Some(Ty::Enum(enum_id)) = expected_ctx.as_ref() else {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "dot variant requires an expected enum type, found {expected_ctx:?}"
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                let Some(info) = self.enums.get(*enum_id).cloned() else {
+                    return Ty::Error;
+                };
+                let Some(index) = info
+                    .variants
+                    .iter()
+                    .position(|variant| variant.name == *name)
+                else {
+                    self.error(
+                        DiagCode::UndefinedSymbol,
+                        expr.span,
+                        format!(
+                            "enum `{}` has no variant `{}`",
+                            self.resolve(info.name),
+                            self.resolve(*name)
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                self.variant_calls.insert(
+                    expr_id,
+                    (*enum_id, u32::try_from(index).unwrap_or(u32::MAX)),
+                );
+                Ty::Enum(*enum_id)
+            }
             HirExprKind::FloatLit(_) => expected
                 .as_ref()
                 .and_then(|ty| match ty {
@@ -793,6 +834,25 @@ impl Checker<'_> {
             return Ty::Void;
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            let lhs_dot = matches!(
+                self.hir.exprs.get(lhs).map(|expr| &expr.kind),
+                Some(HirExprKind::DotVariant(_))
+            );
+            let rhs_dot = matches!(
+                self.hir.exprs.get(rhs).map(|expr| &expr.kind),
+                Some(HirExprKind::DotVariant(_))
+            );
+            if lhs_dot || rhs_dot {
+                let (other, dot) = if lhs_dot { (rhs, lhs) } else { (lhs, rhs) };
+                let other_ty = self.check_expr(other, None, locals);
+                let dot_ty = self.check_expr(dot, Some(other_ty.clone()), locals);
+                if dot_ty != Ty::Error && other_ty != Ty::Error {
+                    self.require_type(dot_ty, other_ty, dot);
+                }
+                return Ty::Bool;
+            }
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
             let lhs_null = self.is_null_expr(lhs);
             let rhs_null = self.is_null_expr(rhs);
             if lhs_null != rhs_null {
@@ -1388,8 +1448,8 @@ impl Checker<'_> {
     fn check_subslice(
         &mut self,
         base: HirExprId,
-        start: HirExprId,
-        end: HirExprId,
+        start: Option<HirExprId>,
+        end: Option<HirExprId>,
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
@@ -1408,10 +1468,14 @@ impl Checker<'_> {
                 return Ty::Error;
             }
         };
-        let start_ty = self.check_expr(start, Some(Ty::Usize), locals);
-        self.require_type(start_ty, Ty::Usize, start);
-        let end_ty = self.check_expr(end, Some(Ty::Usize), locals);
-        self.require_type(end_ty, Ty::Usize, end);
+        if let Some(start) = start {
+            let start_ty = self.check_expr(start, Some(Ty::Usize), locals);
+            self.require_type(start_ty, Ty::Usize, start);
+        }
+        if let Some(end) = end {
+            let end_ty = self.check_expr(end, Some(Ty::Usize), locals);
+            self.require_type(end_ty, Ty::Usize, end);
+        }
         Ty::Slice {
             elem: Box::new(elem),
             mutable: false,

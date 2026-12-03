@@ -590,12 +590,29 @@ impl Checker<'_> {
                         "`this` must not be used as a whole value inside an inout(...) method",
                     );
                 }
-            } else if self.this_projection_violation(path) {
-                self.error(
-                    DiagCode::FieldProjectionViolation,
-                    span,
-                    "field is outside the declared inout(...) projection",
-                );
+            } else {
+                if matches!(
+                    mode,
+                    ReceiverMode::Inout | ReceiverMode::InoutFields(_) | ReceiverMode::Move
+                ) && let Some(local) = locals.get(&path.root)
+                    && !local.mutable
+                {
+                    self.error(
+                        DiagCode::AssignToImmutable,
+                        span,
+                        format!(
+                            "cannot mutate a field of immutable input `{}`",
+                            self.resolve(path.root)
+                        ),
+                    );
+                }
+                if self.this_projection_violation(path) {
+                    self.error(
+                        DiagCode::FieldProjectionViolation,
+                        span,
+                        "field is outside the declared inout(...) projection",
+                    );
+                }
             }
         }
 

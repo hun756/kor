@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirExprId, HirExprKind, HirSwitchArm, HirSwitchPattern};
+use kor_hir::{HirExprId, HirExprKind, HirPattern, HirSwitchArm};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState};
@@ -55,93 +55,157 @@ impl Checker<'_> {
             }
             let mut arm_locals = locals.clone();
             let mut bindings = Vec::new();
-            match &arm.pattern {
-                HirSwitchPattern::Wildcard => {
-                    if wildcard_at.is_none() {
-                        wildcard_at = Some(index);
+            if arm.patterns.len() > 1
+                && arm.patterns.iter().any(|pattern| {
+                    matches!(pattern, HirPattern::Variant { bindings, .. } if !bindings.is_empty())
+                })
+            {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    arm.span,
+                    "multi-pattern switch arms cannot bind payloads",
+                );
+            }
+            for pattern in &arm.patterns {
+                match pattern {
+                    HirPattern::Wildcard(_) => {
+                        if wildcard_at.is_none() {
+                            wildcard_at = Some(index);
+                        }
                     }
-                }
-                HirSwitchPattern::DotVariant {
-                    variant,
-                    bindings: pattern_bindings,
-                } => {
-                    bindings = self.check_variant_pattern(
-                        &scrutinee_ty,
-                        None,
-                        *variant,
-                        pattern_bindings.as_deref(),
-                        arm.span,
-                        explicit_move,
-                        &mut covered,
-                        &mut arm_locals,
-                    );
-                }
-                HirSwitchPattern::EnumVariant {
-                    enum_name,
-                    variant,
-                    bindings: pattern_bindings,
-                } => match &scrutinee_ty {
-                    Ty::Enum(id) => {
-                        let matches_enum = self
-                            .enums
-                            .get(*id)
-                            .is_some_and(|info| info.name == *enum_name);
-                        if matches_enum {
-                            bindings = self.check_variant_pattern(
-                                &scrutinee_ty,
-                                Some(*enum_name),
-                                *variant,
-                                pattern_bindings.as_deref(),
-                                arm.span,
-                                explicit_move,
-                                &mut covered,
-                                &mut arm_locals,
-                            );
+                    HirPattern::IntLit(value, _) => {
+                        if scrutinee_ty.is_integer() {
+                            if !covered.insert(SwitchKey::Int(*value)) {
+                                self.error(
+                                    DiagCode::UnreachableSwitchArm,
+                                    arm.span,
+                                    "switch arm repeats an already covered integer pattern",
+                                );
+                            }
                         } else {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "integer pattern requires an integer scrutinee",
+                            );
+                        }
+                    }
+                    HirPattern::ByteLit(value, _) => {
+                        if scrutinee_ty == Ty::U8 {
+                            if !covered.insert(SwitchKey::Int(i128::from(*value))) {
+                                self.error(
+                                    DiagCode::UnreachableSwitchArm,
+                                    arm.span,
+                                    "switch arm repeats an already covered byte pattern",
+                                );
+                            }
+                        } else {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "byte pattern requires a u8 scrutinee",
+                            );
+                        }
+                    }
+                    HirPattern::BoolLit(value, _) => {
+                        if scrutinee_ty == Ty::Bool {
+                            if !covered.insert(SwitchKey::Bool(*value)) {
+                                self.error(
+                                    DiagCode::UnreachableSwitchArm,
+                                    arm.span,
+                                    "switch arm repeats an already covered bool pattern",
+                                );
+                            }
+                        } else {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "bool pattern requires a bool scrutinee",
+                            );
+                        }
+                    }
+                    HirPattern::StrLit(_, _) => {
+                        if !matches!(&scrutinee_ty, Ty::Slice { elem, .. } if **elem == Ty::U8) {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "string pattern requires a u8 slice scrutinee",
+                            );
+                        }
+                    }
+                    HirPattern::Range {
+                        start,
+                        end,
+                        inclusive,
+                        is_byte,
+                        ..
+                    } => {
+                        if !scrutinee_ty.is_integer() {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "range pattern requires an integer scrutinee",
+                            );
+                        } else if *is_byte && scrutinee_ty != Ty::U8 {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "byte range pattern requires a u8 scrutinee",
+                            );
+                        }
+                        let empty = if *inclusive {
+                            start > end
+                        } else {
+                            start >= end
+                        };
+                        if empty {
+                            self.error(
+                                DiagCode::TypeMismatch,
+                                arm.span,
+                                "range pattern is empty or inverted",
+                            );
+                        }
+                    }
+                    HirPattern::Variant {
+                        enum_name,
+                        variant,
+                        bindings: pattern_bindings,
+                        ..
+                    } => {
+                        if let Some(enum_name) = enum_name
+                            && !matches!(scrutinee_ty, Ty::Enum(id) if self
+                                .enums
+                                .get(id)
+                                .is_some_and(|info| info.name == *enum_name))
+                        {
                             self.error(
                                 DiagCode::TypeMismatch,
                                 arm.span,
                                 "pattern enum does not match the scrutinee",
                             );
-                        }
-                    }
-                    _ => self.error(
-                        DiagCode::TypeMismatch,
-                        arm.span,
-                        "enum pattern requires an enum scrutinee",
-                    ),
-                },
-                HirSwitchPattern::BoolLit(value) => {
-                    if scrutinee_ty == Ty::Bool {
-                        if !covered.insert(SwitchKey::Bool(*value)) {
-                            self.error(
-                                DiagCode::UnreachableSwitchArm,
+                        } else {
+                            bindings = self.check_variant_pattern(
+                                &scrutinee_ty,
+                                *enum_name,
+                                *variant,
+                                Some(pattern_bindings.as_slice()),
                                 arm.span,
-                                "switch arm repeats an already covered bool pattern",
+                                explicit_move,
+                                &mut covered,
+                                &mut arm_locals,
                             );
                         }
-                    } else {
-                        self.error(
-                            DiagCode::TypeMismatch,
-                            arm.span,
-                            "bool pattern requires a bool scrutinee",
-                        );
                     }
-                }
-                HirSwitchPattern::IntLit(value) => {
-                    if scrutinee_ty.is_integer() {
-                        if !covered.insert(SwitchKey::Int(*value)) {
-                            self.error(
-                                DiagCode::UnreachableSwitchArm,
-                                arm.span,
-                                "switch arm repeats an already covered integer pattern",
-                            );
-                        }
-                    } else {
-                        self.error(
-                            DiagCode::TypeMismatch,
+                    HirPattern::Ident(name, _) => {
+                        bindings = self.check_variant_pattern(
+                            &scrutinee_ty,
+                            None,
+                            *name,
+                            Some(&[]),
                             arm.span,
-                            "integer pattern requires an integer scrutinee",
+                            explicit_move,
+                            &mut covered,
+                            &mut arm_locals,
                         );
                     }
                 }
@@ -187,6 +251,21 @@ impl Checker<'_> {
                 }
             }
             Ty::Error => {}
+            Ty::Slice { elem, .. } => {
+                if **elem != Ty::U8 {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "switch requires an enum, bool, integer or u8 slice scrutinee",
+                    );
+                } else if wildcard_at.is_none() {
+                    self.error(
+                        DiagCode::NonExhaustiveSwitch,
+                        span,
+                        "string switch requires a wildcard arm",
+                    );
+                }
+            }
             other if other.is_integer() => {
                 if wildcard_at.is_none() {
                     self.error(

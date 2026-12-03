@@ -573,17 +573,17 @@ impl Checker<'_> {
         let mut locals = std::mem::take(&mut self.current);
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
         let this_symbol = self.interner.intern("this");
-        let inout_params = function
+        let borrowed_params = function
             .params
             .iter()
-            .filter(|param| param.mode == ParamMode::Inout)
+            .filter(|param| param.mode != ParamMode::Move)
             .map(|param| param.name)
             .collect::<BTreeSet<_>>();
         for (name, local) in &locals {
             if *name == this_symbol && function.receiver_mode != Some(kor_hir::ReceiverMode::Move) {
                 continue;
             }
-            if inout_params.contains(name) {
+            if borrowed_params.contains(name) {
                 continue;
             }
             let consumed = matches!(local.state, OwnershipState::Moved(_))
