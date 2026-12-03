@@ -371,12 +371,11 @@ pub(super) fn lower_expr(
             let (value, _) = lowerer.lower_block(&block)?;
             Ok(value)
         }
-        HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => {
-            Err(LowerError::new(format!(
-                "try/throw/catch must be lowered in flow position (in `{}`)",
-                lowerer.current_function
-            )))
-        }
+        HirExprKind::Catch { expr, fallback } => lower_catch_value(lowerer, expr, fallback),
+        HirExprKind::Try(_) | HirExprKind::Throw(_) => Err(LowerError::new(format!(
+            "try/throw must be lowered in flow position (in `{}`)",
+            lowerer.current_function
+        ))),
         HirExprKind::StringLit { text, bytes } => lower_string_lit(lowerer, text, &bytes),
         HirExprKind::Missing => void(lowerer),
     }
@@ -1196,6 +1195,55 @@ fn emit_option_agg_call_into(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("aggregate option call produced no flag"))
+}
+
+fn lower_catch_value(
+    lowerer: &mut Lowerer<'_>,
+    inner: HirExprId,
+    fallback: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let info = super::flow::result_info(lowerer, inner)?;
+    let result = lower_expr(lowerer, inner)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let is_ok = lowerer
+        .builder
+        .emit_op(KirOp::ResultIsOk(result), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let ok_value = lowerer
+        .builder
+        .emit_op(KirOp::ResultUnwrapOk(result), vec![info.ok_ty])
+        .map_err(build_error)?[0];
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![ok_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let fallback_value = lower_expr(lowerer, fallback)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![fallback_value, else_state])
+        .map_err(build_error)?;
+
+    super::control::emit_gamma_typed(
+        lowerer,
+        is_ok,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        info.ok_ty,
+    )
 }
 
 fn lower_coalesce(
