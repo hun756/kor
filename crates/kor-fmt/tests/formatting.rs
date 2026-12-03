@@ -91,3 +91,13 @@ fn unit_exponents_stay_tight() {
     let output = format("module app.main\nexport unit Accel = Meter / Second ^ 2\n");
     assert!(output.contains("Second^2"), "{output}");
 }
+
+#[test]
+fn subslices_format_without_range_spacing() {
+    let source = "export func f(s:u8[],arr:i32[4]){\nconst a=s[0..4]\nconst b=arr[1..=3]\nconst c=s[start..start+len]\n}\n";
+    let output = format(source);
+    assert!(output.contains("s[0..4]"), "{output}");
+    assert!(output.contains("arr[1..=3]"), "{output}");
+    assert!(output.contains("s[start..start + len]"), "{output}");
+    assert_eq!(format(&output), output);
+}
