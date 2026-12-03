@@ -290,9 +290,17 @@ pub fn lower_workspace_to_kir<'a>(
         let detail = errors
             .iter()
             .map(|error| {
+                let mut owner = "?";
+                if let Some(region) = error.region {
+                    for (_id, lambda) in omega.lambdas.iter() {
+                        if lambda.root_region.into_usize() <= region.into_usize() {
+                            owner = lambda.name.as_str();
+                        }
+                    }
+                }
                 format!(
-                    "{} (region={:?}, node={:?})",
-                    error.message, error.region, error.node
+                    "{} [{}] (region={:?}, node={:?})",
+                    error.message, owner, error.region, error.node
                 )
             })
             .collect::<Vec<_>>()

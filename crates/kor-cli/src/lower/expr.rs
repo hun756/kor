@@ -370,9 +370,12 @@ pub(super) fn lower_expr(
             let (value, _) = lowerer.lower_block(&block)?;
             Ok(value)
         }
-        HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => Err(
-            LowerError::new("try/throw/catch must be lowered in flow position"),
-        ),
+        HirExprKind::Try(_) | HirExprKind::Throw(_) | HirExprKind::Catch { .. } => {
+            Err(LowerError::new(format!(
+                "try/throw/catch must be lowered in flow position (in `{}`)",
+                lowerer.current_function
+            )))
+        }
         HirExprKind::StringLit { text, bytes } => lower_string_lit(lowerer, text, &bytes),
         HirExprKind::Missing => void(lowerer),
     }
@@ -1006,7 +1009,37 @@ pub(super) fn lower_option_agg_into(
             }
             let (plan, args, receiver_ptr) = option_agg_call_plan(lowerer, expr, &node)?;
             if plan.option_sret.is_none() {
-                return Err(LowerError::new("call does not return an aggregate option"));
+                if plan.ret == inner {
+                    // Implicit lift: `V` returned where `V?` is expected. Lower the
+                    // call directly so the payload is not wrapped into an option.
+                    let value = match &node.kind {
+                        HirExprKind::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                            ..
+                        } => lower_method_call(lowerer, expr, *receiver, *method, args)?,
+                        HirExprKind::Call { callee, args, .. } => {
+                            lower_call(lowerer, expr, *callee, args)?
+                        }
+                        _ => lower_expr(lowerer, expr)?,
+                    };
+                    copy_aggregate(lowerer, dst, value, &inner, true, true)?;
+                    return lowerer.builder.emit_const_bool(true).map_err(build_error);
+                }
+                let label = match &node.kind {
+                    HirExprKind::MethodCall { method, .. } => {
+                        lowerer.interner.resolve(*method, str::to_string)
+                    }
+                    HirExprKind::Call { callee, .. } => {
+                        lowerer.interner.resolve(*callee, str::to_string)
+                    }
+                    _ => "?".to_string(),
+                };
+                return Err(LowerError::new(format!(
+                    "call does not return an aggregate option: `{label}` ret={:?} in `{}`",
+                    plan.ret, lowerer.current_function
+                )));
             }
             emit_option_agg_call_into(lowerer, &plan, &args, receiver_ptr, dst)
         }
@@ -1685,7 +1718,14 @@ fn fill_struct_fields(
                 },
                 vec![field_ptr_ty],
             )
-            .map_err(build_error)?;
+            .map_err(|error| {
+                LowerError::new(format!(
+                    "struct field `{}` of {:?}: {error:?} in `{}`",
+                    resolve(lowerer.interner, *field_name),
+                    mono,
+                    lowerer.current_function
+                ))
+            })?;
         let pointer = pointers
             .first()
             .copied()
@@ -1807,11 +1847,12 @@ fn lower_place_ptr(
     };
     match node.kind {
         HirExprKind::LocalRef(name) => {
-            let slot = lowerer
-                .env
-                .get(&name)
-                .cloned()
-                .ok_or_else(|| LowerError::new("place local is unbound"))?;
+            let slot = lowerer.env.get(&name).cloned().ok_or_else(|| {
+                LowerError::new(format!(
+                    "place local is unbound: `{}`",
+                    lowerer.interner.resolve(name, |text| text.to_string())
+                ))
+            })?;
             Ok((slot.ptr, slot.ty))
         }
         HirExprKind::This => {
