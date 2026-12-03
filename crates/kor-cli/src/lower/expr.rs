@@ -17,8 +17,8 @@ use super::memory::{
 use super::mono::{MonoArg, MonoCallKey, MonoTy};
 use super::types::{
     build_error, kir_field_from_mono, kir_scalar_from_mono, kir_struct_from_mono,
-    kir_type_from_mono, kir_union_from_mono, mono_size_align, monoty_is_aggregate_like, resolve,
-    tagged_enum_info,
+    kir_type_from_mono, kir_union_from_mono, mono_size_align, mono_substituted,
+    monoty_is_aggregate_like, resolve, tagged_enum_info,
 };
 use super::{FuncPlan, LowerError, Lowerer};
 
@@ -824,19 +824,57 @@ fn call_returns_optional(lowerer: &Lowerer<'_>, callee: SymId) -> bool {
 fn method_returns_optional(lowerer: &Lowerer<'_>, receiver: HirExprId, method: SymId) -> bool {
     let target = strip_move(lowerer, receiver);
     let receiver_ty = lowerer.expr_ty(target);
-    let plan = match &receiver_ty {
-        MonoTy::Aggregate(gid) => lowerer
-            .mono
-            .concrete_method_lambdas
-            .get(&(*gid, method))
-            .map(|entry| entry.plan.clone())
-            .or_else(|| {
-                let owner = lowerer.arena.type_info(*gid)?.name;
-                lowerer.plans.get(&(Some(owner), method)).cloned()
-            }),
-        _ => None,
-    };
-    plan.is_none_or(|plan| plan.fallible.is_none() && matches!(plan.ret, MonoTy::Option(_)))
+    match &receiver_ty {
+        MonoTy::Aggregate(gid) => {
+            if let Some(entry) = lowerer.mono.concrete_method_lambdas.get(&(*gid, method)) {
+                return entry.plan.fallible.is_none()
+                    && matches!(entry.plan.ret, MonoTy::Option(_));
+            }
+            let Some(owner) = lowerer.arena.type_info(*gid).map(|info| info.name) else {
+                return false;
+            };
+            match lowerer.plans.get(&(Some(owner), method)) {
+                Some(plan) => plan.fallible.is_none() && matches!(plan.ret, MonoTy::Option(_)),
+                None => false,
+            }
+        }
+        MonoTy::GenericApp { base, args } => {
+            let Some(info) = lowerer.arena.type_info(*base) else {
+                return false;
+            };
+            let Some(method_info) = info.methods.get(&method) else {
+                return false;
+            };
+            let key = MonoCallKey {
+                module_idx: method_info.owner_module_idx,
+                func_id: method_info.func_id,
+                subst: args.clone(),
+            };
+            if let Some(entry) = lowerer.mono.mono_lambdas.get(&key) {
+                return entry.plan.fallible.is_none()
+                    && matches!(entry.plan.ret, MonoTy::Option(_));
+            }
+            let Some(module) = lowerer.modules.get(method_info.owner_module_idx) else {
+                return false;
+            };
+            let Some(function) = module
+                .typed
+                .functions
+                .iter()
+                .find(|function| function.func == method_info.func_id)
+            else {
+                return false;
+            };
+            let ret = mono_substituted(
+                lowerer.arena,
+                method_info.owner_module_idx,
+                args,
+                &function.signature.ret,
+            );
+            function.signature.error_effects.is_empty() && matches!(ret, MonoTy::Option(_))
+        }
+        _ => false,
+    }
 }
 
 fn wrap_optional_value(
