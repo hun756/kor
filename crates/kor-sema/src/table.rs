@@ -198,8 +198,8 @@ pub(crate) fn ty_from_summary_generics(
     let Some(summary) = summary else {
         return Ty::Error;
     };
+    let symbol = interner.intern(summary.name.trim());
     if summary.array_len.is_none() && summary.slice.is_none() && !summary.pointer {
-        let symbol = interner.intern(summary.name.trim());
         if let Some(binding) = generics.get(&symbol) {
             let ty = match binding {
                 GenericBinding::Type(ty) => ty.clone(),
@@ -221,7 +221,12 @@ pub(crate) fn ty_from_summary_generics(
             return ty;
         }
     }
-    let base = alias_target(&summary.name, aliases, module_aliases, interner)
+    let generic_base = generics.get(&symbol).and_then(|binding| match binding {
+        GenericBinding::Type(ty) => Some(ty.clone()),
+        GenericBinding::Const { .. } => None,
+    });
+    let base = generic_base
+        .or_else(|| alias_target(&summary.name, aliases, module_aliases, interner))
         .unwrap_or_else(|| ty_from_name(&summary.name, type_ids, enum_ids, interner));
     if !summary.type_args.is_empty()
         && let Ty::Aggregate(base_id) = base

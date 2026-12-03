@@ -9,7 +9,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
 use kor_kir::Omega;
 
-use crate::lower::{declare_lambdas, lower_module};
+use crate::lower::{declare_lambdas, lower_module, verify_lowered};
 use crate::{CodegenError, host_isa};
 
 /// A finalized in-memory module. Keep it alive while calling its functions.
@@ -66,6 +66,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     let mut module = JITModule::new(builder);
     let func_ids = declare_lambdas(&mut module, omega)?;
     let lowered = lower_module(&mut module, omega, &func_ids)?;
+    verify_lowered(omega, &lowered, module.isa())?;
     for function in lowered {
         let index = function.lambda.into_usize();
         let func_id = *func_ids.get(index).ok_or_else(|| {

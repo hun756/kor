@@ -166,6 +166,33 @@ pub(super) fn lower_scope(
                 {
                     lower_if_return_flow(lowerer, cond, &then_block, stmts, start + 1, base)
                 }
+                Some(HirExprKind::IfConst {
+                    name,
+                    value,
+                    then_block,
+                    else_branch: None,
+                }) if start + 1 < stmts.len()
+                    && lowerer.loop_stack.is_empty()
+                    && block_returns(lowerer, &then_block) =>
+                {
+                    let condition = super::expr::bind_if_const_payload(lowerer, name, value)?;
+                    let false_value = lowerer
+                        .builder
+                        .emit_const_bool(false)
+                        .map_err(build_error)?;
+                    let bool_ty = lowerer.builder.ty_bool();
+                    let negated = lowerer
+                        .builder
+                        .emit_op(KirOp::CmpEq(condition, false_value), vec![bool_ty])
+                        .map_err(build_error)?[0];
+                    lower_guard_condition(lowerer, negated, &then_block, stmts, start + 1, base)
+                }
+                Some(HirExprKind::Switch { scrutinee, arms })
+                    if lowerer.loop_stack.is_empty()
+                        && arms.iter().all(|arm| arm_returns(lowerer, arm.body)) =>
+                {
+                    super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+                }
                 _ => {
                     let value = lower_expr(lowerer, expr)?;
                     if start + 1 == stmts.len() {
@@ -660,12 +687,26 @@ fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
     };
     match &stmt.kind {
         HirStmtKind::Return { .. } => true,
-        HirStmtKind::Expr { expr } => matches!(
-            lowerer.hir.exprs.get(*expr).map(|node| &node.kind),
-            Some(HirExprKind::Throw(_))
-        ),
+        HirStmtKind::Expr { expr } => expr_returns(lowerer, *expr),
         _ => false,
     }
+}
+
+fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::Throw(_)) => true,
+        Some(HirExprKind::Block(block) | HirExprKind::RawBlock(block)) => {
+            block_returns(lowerer, block)
+        }
+        Some(HirExprKind::Switch { arms, .. }) => {
+            arms.iter().all(|arm| arm_returns(lowerer, arm.body))
+        }
+        _ => false,
+    }
+}
+
+fn arm_returns(lowerer: &Lowerer<'_>, body: HirExprId) -> bool {
+    expr_returns(lowerer, body)
 }
 
 fn lower_guard_condition(

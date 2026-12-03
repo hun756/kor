@@ -11,7 +11,12 @@ use super::{LocalSlot, LowerError, Lowerer, OptionSlot, SliceSlot};
 
 pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<LocalSlot, LowerError> {
     if let MonoTy::Option(inner) = ty {
-        let val_kir = kir_value_kir(lowerer, inner)?;
+        let val_kir = super::types::kir_field_from_mono(
+            &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
+            inner,
+        )?;
         let bool_ty = lowerer.builder.ty_bool();
         let flag_ptr_ty = lowerer.builder.ty(KirType::Ptr {
             pointee: bool_ty,
@@ -39,7 +44,12 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<Local
         });
     }
     if let MonoTy::Slice { elem, mutable } = ty {
-        let elem_kir = kir_value_kir(lowerer, elem)?;
+        let elem_kir = super::types::kir_field_from_mono(
+            &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
+            elem,
+        )?;
         let ptr_value_kir = lowerer.builder.ty(KirType::Ptr {
             pointee: elem_kir,
             mutable: *mutable,
@@ -75,7 +85,8 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<Local
             }),
         });
     }
-    let elem_ty = kir_value_kir(lowerer, ty)?;
+    let elem_ty =
+        super::types::kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)?;
     let ptr_ty = lowerer.builder.ty(KirType::Ptr {
         pointee: elem_ty,
         mutable: true,
@@ -272,6 +283,33 @@ pub(super) fn load(
     ptr: KirValId,
     ty: MonoTy,
 ) -> Result<KirValId, LowerError> {
+    if super::types::monoty_is_aggregate(&ty) {
+        let inline_ty = super::types::kir_inline_aggregate_from_mono(
+            &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
+            &ty,
+        )?;
+        let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: inline_ty,
+            mutable: true,
+        });
+        let dest = lowerer
+            .builder
+            .emit_op(KirOp::StackSlot { elem_ty: inline_ty }, vec![dest_ptr_ty])
+            .map_err(build_error)?[0];
+        let src_mutable = lowerer
+            .builder
+            .value_type(ptr)
+            .and_then(|ty| lowerer.builder.type_at(ty))
+            .and_then(|ty| match ty {
+                KirType::Ptr { mutable, .. } => Some(*mutable),
+                _ => None,
+            })
+            .unwrap_or(true);
+        copy_aggregate(lowerer, dest, ptr, &ty, true, src_mutable)?;
+        return Ok(dest);
+    }
     let ty_id = kir_value_kir(lowerer, &ty)?;
     let results = lowerer
         .builder

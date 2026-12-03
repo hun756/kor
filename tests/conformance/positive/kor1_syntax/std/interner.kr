@@ -1,15 +1,131 @@
 @profile(.native)
 module std.interner
 
-import sys.rt { Str }
+import std.list { List }
+import std.str { Str, hashRange }
 
-export func intern(id: u32): u32 {
-    return id
+export struct InternEntry {
+    export start: usize
+    export len: usize
 }
 
-export func resolve(id: u32): Str {
-    const _ = id
-    return "func"
+func zeroBuckets(cap: usize): List<u32> ! Alloc {
+    let buckets = List<u32>.withCapacity(cap)
+    for i in 0..cap {
+        buckets.push(0)
+    }
+    return move buckets
 }
 
-export func len(): usize => 20
+export linear class Interner {
+    private bytes: List<u8>
+    private entries: List<InternEntry>
+    private buckets: List<u32>
+
+    export static func new(): Interner ! Alloc {
+        return Interner {
+            bytes: List<u8>.withCapacity(64),
+            entries: List<InternEntry>.withCapacity(16),
+            buckets: zeroBuckets(16)
+        }
+    }
+
+    export func len(): usize => this.entries.len()
+
+    export inout func intern(s: Str): u32 ! Alloc {
+        const found = this.find(s)
+        if found != 0 {
+            return found - 1
+        }
+        if (this.entries.len() + 1) * 10 > this.buckets.len() * 7 {
+            this.rehash(this.buckets.len() * 2)
+        }
+        const entry = InternEntry { start: this.bytes.len(), len: s.len }
+        for i in 0..s.len {
+            this.bytes.push(s[i])
+        }
+        this.entries.push(entry)
+        const id = this.entries.len()
+        const h = hashRange(s, 0, s.len)
+        const slot = this.probe((h % this.buckets.len().toU64()).toUsize())
+        const _ = this.buckets.set(slot, id.toU32())
+        return id.toU32() - 1
+    }
+
+    export func resolve(id: u32): Str {
+        const idx = id.toUsize()
+        if idx >= this.entries.len() {
+            return ""
+        }
+        const entry = this.entries.at(idx)
+        const base = this.bytes.asSlice()
+        return base[entry.start..entry.start + entry.len]
+    }
+
+    func find(s: Str): u32 {
+        const h = hashRange(s, 0, s.len)
+        let slot = (h % this.buckets.len().toU64()).toUsize()
+        let probes: usize = 0
+        while probes < this.buckets.len() {
+            const bucket = this.buckets.at(slot)
+            if bucket == 0 {
+                return 0
+            }
+            const entry = this.entries.at(bucket.toUsize() - 1)
+            const base = this.bytes.asSlice()
+            const candidate = base[entry.start..entry.start + entry.len]
+            if candidate.len == s.len {
+                let same = true
+                for i in 0..s.len {
+                    if candidate[i] != s[i] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return bucket
+                }
+            }
+            slot = (slot + 1) % this.buckets.len()
+            probes += 1
+        }
+        return 0
+    }
+
+    func probe(start: usize): usize {
+        let slot = start
+        let probes: usize = 0
+        while probes <= this.buckets.len() {
+            if this.buckets.at(slot) == 0 {
+                return slot
+            }
+            slot = (slot + 1) % this.buckets.len()
+            probes += 1
+        }
+        return start
+    }
+
+    export inout func rehash(newCap: usize) ! Alloc {
+        let next = zeroBuckets(newCap)
+        for i in 0..this.entries.len() {
+            const entry = this.entries.at(i)
+            const base = this.bytes.asSlice()
+            const text = base[entry.start..entry.start + entry.len]
+            const h = hashRange(text, 0, text.len)
+            let slot = (h % next.len().toU64()).toUsize()
+            while next.at(slot) != 0 {
+                slot = (slot + 1) % next.len()
+            }
+            const _ = next.set(slot, (i + 1).toU32())
+        }
+        (move this.buckets).free()
+        this.buckets = move next
+    }
+
+    export move func free() {
+        (move this.bytes).free()
+        (move this.entries).free()
+        (move this.buckets).free()
+        consume(move this)
+    }
+}

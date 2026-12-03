@@ -6,7 +6,7 @@ use kor_kir::Omega;
 
 use crate::CodegenError;
 use crate::host_isa;
-use crate::lower::{declare_lambdas, lower_module};
+use crate::lower::{declare_lambdas, lower_module, verify_lowered};
 
 pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
     let isa = host_isa()?;
@@ -15,6 +15,7 @@ pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
     let mut module = ObjectModule::new(builder);
     let func_ids = declare_lambdas(&mut module, omega)?;
     let lowered = lower_module(&mut module, omega, &func_ids)?;
+    verify_lowered(omega, &lowered, module.isa())?;
     for function in lowered {
         let index = function.lambda.into_usize();
         let func_id = *func_ids.get(index).ok_or_else(|| {

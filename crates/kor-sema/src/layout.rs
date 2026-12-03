@@ -218,6 +218,47 @@ fn primitive_of_summary(summary: &TypeRefSummary) -> Ty {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Recomputes every local type's fields once imported types are present in
+/// `ids`. Field types that name an imported aggregate resolve through the
+/// `ids` fallback in `resolve_named_type` instead of degrading to `Ty::Error`.
+pub(crate) fn refresh_type_fields(
+    hir: &HirModule,
+    types: &mut Arena<TypeInfo>,
+    ids: &BTreeMap<SymId, TypeId>,
+    enums: &Arena<EnumInfo>,
+    enum_ids: &BTreeMap<SymId, EnumId>,
+    meta: &BTreeMap<SymId, ConstVal>,
+    interner: &Interner,
+    file: FileId,
+    aliases: &BTreeMap<SymId, Ty>,
+) {
+    let decls = hir
+        .types
+        .iter()
+        .map(|(_, decl)| (decl.name, decl.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut states = BTreeMap::new();
+    let mut diagnostics = DiagnosticBag::default();
+    for (_, decl) in hir.types.iter() {
+        visit_type(
+            decl.name,
+            &decls,
+            hir,
+            ids,
+            types,
+            enums,
+            enum_ids,
+            meta,
+            &mut states,
+            interner,
+            file,
+            &mut diagnostics,
+            aliases,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_field_type(
     summary: &TypeRefSummary,
     decls: &BTreeMap<SymId, HirTypeDecl>,
@@ -407,6 +448,9 @@ fn resolve_named_type(
             .copied()
             .map(Ty::Aggregate)
             .unwrap_or(Ty::Error);
+    }
+    if let Some(imported) = ids.get(&symbol).copied() {
+        return Ty::Aggregate(imported);
     }
     if let Some(enum_id) = enum_ids.get(&symbol).copied() {
         return Ty::Enum(enum_id);

@@ -794,20 +794,40 @@ fn builds_standalone_kor1_syntax_and_parses_files() {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    for input in [
-        fixture("factorial_while.kr"),
-        fixture("bitwise_and_bytes.kr"),
-        fixture("kor_lex_tool/lex/scanner.kr"),
+    for (input, min_tokens, min_nodes, min_interned) in [
+        (fixture("factorial_while.kr"), 40, 8, 6),
+        (fixture("bitwise_and_bytes.kr"), 100, 15, 10),
+        (fixture("kor_lex_tool/lex/scanner.kr"), 150, 20, 15),
+        (fixture("kor1_syntax/syntax/lexer.kr"), 150, 20, 15),
     ] {
         let run = Command::new(&exe).arg(&input).output().unwrap();
         assert_eq!(run.status.code(), Some(0), "{run:?}");
         let stdout = String::from_utf8_lossy(&run.stdout);
-        assert!(stdout.contains("KOR1_FILE_OK"), "{run:?}");
-        assert_eq!(
-            stdout.split_whitespace().last(),
-            Some("0"),
-            "expected errorCount 0: {run:?}"
+        let mut parts = stdout.split_whitespace();
+        assert_eq!(parts.next(), Some("KOR1_FILE_OK"), "{run:?}");
+        let numbers = parts
+            .map(|part| part.parse::<i32>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(numbers.len(), 4, "{run:?}");
+        assert!(
+            numbers[0] >= min_tokens,
+            "tokens {} < {}: {run:?}",
+            numbers[0],
+            min_tokens
         );
+        assert!(
+            numbers[1] >= min_nodes,
+            "nodes {} < {}: {run:?}",
+            numbers[1],
+            min_nodes
+        );
+        assert!(
+            numbers[2] >= min_interned,
+            "interned {} < {}: {run:?}",
+            numbers[2],
+            min_interned
+        );
+        assert_eq!(numbers[3], 0, "errorCount: {run:?}");
     }
     let missing = Command::new(&exe)
         .arg("definitely_missing_file_xyz.kr")
@@ -815,6 +835,136 @@ fn builds_standalone_kor1_syntax_and_parses_files() {
         .unwrap();
     let _ = std::fs::remove_file(&exe);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+}
+
+#[test]
+fn runs_slice_params_and_hash_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("slice_params_and_hash.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 63"),
+        "{output:?}"
+    );
+    let path = temp_kbc("slice-params");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("slice_params_and_hash.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn runs_cross_module_nested_agg_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("cross_module_nested_agg/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("result = 67"), "{output:?}");
+    let path = temp_kbc("nested-agg");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("cross_module_nested_agg/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-nested-agg{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("cross_module_nested_agg/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(67), "{run:?}");
+}
+
+#[test]
+fn runs_large_state_machine_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("large_state_machine.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 1467"),
+        "{output:?}"
+    );
+    let path = temp_kbc("state-machine");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("large_state_machine.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-state-machine{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("large_state_machine.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(1467), "{run:?}");
 }
 
 #[test]
