@@ -19,6 +19,14 @@ pub(super) fn lower_scope(
 ) -> Result<KirValId, LowerError> {
     let Some(stmt_id) = stmts.get(start).copied() else {
         run_hooks(lowerer, base, false)?;
+        if lowerer.function_ret != MonoTy::Void
+            && lowerer.fallible.is_some_and(|info| !info.ok_is_void)
+        {
+            // The tail is only reached after an early return; still produce a
+            // correctly typed placeholder so the ResultOk node verifies.
+            let fallback = default_return_value(lowerer)?;
+            return finish_ok(lowerer, Some(fallback));
+        }
         return finish_ok(lowerer, None);
     };
     let Some(stmt) = lowerer.hir.stmts.get(stmt_id).cloned() else {
@@ -503,6 +511,35 @@ pub(super) fn lower_throw_expr(
     }
 }
 
+/// Lowers a `throw` that sits inside a nested block. The error payload is also
+/// recorded in the function-level exit slot so an enclosing statement gamma
+/// that discards branch values cannot lose the divergence.
+pub(super) fn lower_nested_throw(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+) -> Result<(KirValId, KirValId), LowerError> {
+    match lowerer.hir.exprs.get(expr).map(|node| node.kind.clone()) {
+        Some(HirExprKind::Throw(inner)) => {
+            super::control::ensure_result_exit(lowerer)?;
+            let err_value = lower_expr(lowerer, inner)?;
+            run_exit_hooks(lowerer, true)?;
+            if let Some(exit) = lowerer.result_exit.clone() {
+                super::memory::store(lowerer, exit.err_slot.ptr, err_value)?;
+                let set = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+                store(lowerer, exit.flag.ptr, set)?;
+            }
+            let result = finish_err(lowerer, err_value)?;
+            Ok((result, state_value(lowerer)?))
+        }
+        Some(HirExprKind::Block(block)) => {
+            let base = lowerer.defers.len();
+            let value = lower_scope(lowerer, &block.stmts, 0, base)?;
+            Ok((value, state_value(lowerer)?))
+        }
+        _ => Err(LowerError::new("diverging arm is not lowered")),
+    }
+}
+
 pub(super) fn lower_break(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
     let context = lowerer
         .loop_stack
@@ -523,7 +560,10 @@ pub(super) fn lower_continue(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError
     store(lowerer, context.continue_slot.ptr, flag)
 }
 
-fn result_info(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<FallibleInfo, LowerError> {
+pub(super) fn result_info(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+) -> Result<FallibleInfo, LowerError> {
     match lowerer.hir.exprs.get(expr).map(|node| node.kind.clone()) {
         Some(HirExprKind::Call { callee, .. }) => lowerer
             .plans
@@ -548,7 +588,58 @@ fn result_info(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<FallibleInf
     }
 }
 
-pub(super) fn lower_guard_const_in_block(
+/// Nested-block guard restructure: the remaining statements of the block run
+/// only on the true path, the else block (which must diverge) runs on the
+/// false path. Both arms yield void; guards are statements, not values.
+pub(super) fn lower_guard_block(
+    lowerer: &mut Lowerer<'_>,
+    condition: KirValId,
+    else_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<(KirValId, KirValId), LowerError> {
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let _ = lowerer.lower_block_stmts(stmts, next, base)?;
+    let then_value = void(lowerer)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let _ = lowerer.lower_block(else_block)?;
+    let else_value = void(lowerer)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    let value = super::control::emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        lowerer.void_ty,
+    )?;
+    Ok((value, state_value(lowerer)?))
+}
+
+/// Trailing `guard const` in a block: the payload binding must escape the
+/// statement so per-statement block walkers (loop bodies) can keep lowering
+/// the remaining statements with the binding live and run-gated.
+pub(super) fn lower_guard_const_bind_here(
     lowerer: &mut Lowerer<'_>,
     name: SymId,
     value: HirExprId,
@@ -611,6 +702,147 @@ pub(super) fn lower_guard_const_in_block(
     )?;
     lowerer.env.insert(name, slot);
     Ok(())
+}
+
+pub(super) fn lower_guard_const_block(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    value: HirExprId,
+    else_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<(KirValId, KirValId), LowerError> {
+    if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
+        return lower_guard_const_block_agg(
+            lowerer, name, value, else_block, stmts, next, base, &inner,
+        );
+    }
+    let opt_value = lower_expr(lowerer, value)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let condition = lowerer
+        .builder
+        .emit_op(KirOp::OptionIsSome(opt_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let inner = match lowerer.expr_ty(value) {
+        MonoTy::Option(inner) => *inner,
+        _ => MonoTy::Never,
+    };
+    let slot = alloc_slot(lowerer, &inner)?;
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let inner_ty = super::types::kir_type_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &inner,
+    )?;
+    let payload = lowerer
+        .builder
+        .emit_op(KirOp::OptionUnwrap(opt_value), vec![inner_ty])
+        .map_err(build_error)?[0];
+    super::memory::store_slot(lowerer, &slot, payload)?;
+    lowerer.env.insert(name, slot);
+    let _ = lowerer.lower_block_stmts(stmts, next, base)?;
+    let then_value = void(lowerer)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let _ = lowerer.lower_block(else_block)?;
+    let else_value = void(lowerer)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    let value = super::control::emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        lowerer.void_ty,
+    )?;
+    Ok((value, state_value(lowerer)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_guard_const_block_agg(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    value: HirExprId,
+    else_block: &HirBlock,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+    inner: &MonoTy,
+) -> Result<(KirValId, KirValId), LowerError> {
+    let option_slot = super::expr::alloc_option_agg_slot(lowerer, inner)?;
+    let option = option_slot
+        .option
+        .clone()
+        .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+    let condition = super::expr::lower_option_agg_into(lowerer, option.val_ptr, value)?;
+    let payload_slot = super::LocalSlot {
+        ptr: option.val_ptr,
+        ty: inner.clone(),
+        ptr_ty: lowerer.builder.ty(kor_kir::KirType::Ptr {
+            pointee: option.val_kir,
+            mutable: true,
+        }),
+        aggregate: true,
+        mutable: true,
+        option: None,
+        slice: None,
+    };
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    lowerer.env.insert(name, payload_slot);
+    let _ = lowerer.lower_block_stmts(stmts, next, base)?;
+    let then_value = void(lowerer)?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let _ = lowerer.lower_block(else_block)?;
+    let else_value = void(lowerer)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    let value = super::control::emit_gamma_typed(
+        lowerer,
+        condition,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        lowerer.void_ty,
+    )?;
+    Ok((value, state_value(lowerer)?))
 }
 
 fn lower_guard_const_flow(

@@ -328,6 +328,30 @@ pub(super) fn load(
         .ok_or_else(|| LowerError::new("memory load produced no value"))
 }
 
+/// Raw KIR-typed load for slots whose element type is only known as a
+/// `KirTypeId` (error payloads recorded by the nested-throw exit slot).
+pub(super) fn load_kir(
+    lowerer: &mut Lowerer<'_>,
+    ptr: KirValId,
+    ty: KirTypeId,
+) -> Result<KirValId, LowerError> {
+    let results = lowerer
+        .builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: state_value(lowerer)?,
+                ptr,
+            },
+            vec![ty, lowerer.state_ty],
+        )
+        .map_err(build_error)?;
+    lowerer.state = results.get(1).copied();
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("memory load produced no value"))
+}
+
 pub(super) fn alloc_kir_slot(
     lowerer: &mut Lowerer<'_>,
     elem_ty: KirTypeId,

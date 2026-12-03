@@ -127,6 +127,14 @@ struct EarlyReturn {
     flag: LocalSlot,
 }
 
+/// Function-level slot for a `throw` that happened inside a nested block and
+/// would otherwise be lost when a statement gamma discards branch values.
+#[derive(Debug, Clone)]
+struct ResultExit {
+    err_slot: LocalSlot,
+    flag: LocalSlot,
+}
+
 type BranchSave = (BTreeMap<SymId, LocalSlot>, Option<KirValId>);
 type BranchStart = (KirRegionId, Vec<KirValId>, BranchSave);
 
@@ -194,6 +202,7 @@ pub fn lower_workspace_to_kir<'a>(
         loop_stack: Vec::new(),
         fallible: None,
         early_return: None,
+        result_exit: None,
         function_result_ty: void_ty,
         function_ret: MonoTy::Void,
         function_sret: None,
@@ -437,6 +446,7 @@ struct Lowerer<'a> {
     loop_stack: Vec<LoopContext>,
     fallible: Option<FallibleInfo>,
     early_return: Option<EarlyReturn>,
+    result_exit: Option<ResultExit>,
     function_result_ty: KirTypeId,
     function_ret: MonoTy,
     function_sret: Option<KirValId>,
@@ -521,6 +531,7 @@ impl Lowerer<'_> {
         self.defers.clear();
         self.fallible = plan.fallible;
         self.early_return = None;
+        self.result_exit = None;
         self.function_ret = plan.ret.clone();
         self.function_sret = sret_index.map(|index| root_values[index]);
         self.function_sret_option = plan.option_sret.is_some();
@@ -600,6 +611,9 @@ impl Lowerer<'_> {
         if needs_slots {
             control::ensure_early_return(self)?;
         }
+        if self.fallible.is_some() {
+            control::ensure_result_exit(self)?;
+        }
         let mut result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
         if self.early_return.is_some()
             && !self.function_has_loop
@@ -613,6 +627,7 @@ impl Lowerer<'_> {
             result_value = flow::default_return_value(self)?;
         }
         let result_value = control::select_early_return(self, result_value)?;
+        let result_value = control::select_result_exit(self, result_value)?;
         let state = state_value(self)?;
         self.builder
             .finish_region(root, vec![result_value, state])
@@ -622,9 +637,20 @@ impl Lowerer<'_> {
     }
 
     fn lower_block(&mut self, block: &HirBlock) -> Result<(KirValId, KirValId), LowerError> {
+        self.lower_block_stmts(&block.stmts, 0, self.defers.len())
+    }
+
+    fn lower_block_stmts(
+        &mut self,
+        stmts: &[kor_hir::HirStmtId],
+        start: usize,
+        base: usize,
+    ) -> Result<(KirValId, KirValId), LowerError> {
         let mut last = void(self)?;
-        for stmt_id in &block.stmts {
-            let Some(stmt) = self.hir.stmts.get(*stmt_id).cloned() else {
+        let mut index = start;
+        while index < stmts.len() {
+            let Some(stmt) = self.hir.stmts.get(stmts[index]).cloned() else {
+                index += 1;
                 continue;
             };
             match stmt.kind {
@@ -656,6 +682,7 @@ impl Lowerer<'_> {
                         expr::lower_option_agg_into(self, option.val_ptr, init)?;
                         self.env.insert(name, slot);
                         last = void(self)?;
+                        index += 1;
                         continue;
                     }
                     if self.early_return.is_some() {
@@ -775,6 +802,7 @@ impl Lowerer<'_> {
                         self.env.insert(name, slot);
                         last = void(self)?;
                     }
+                    index += 1;
                 }
                 HirStmtKind::Return { value } => {
                     if self.function_sret_option {
@@ -786,10 +814,12 @@ impl Lowerer<'_> {
                             return Ok((flag, state_value(self)?));
                         }
                     }
+                    if value.is_none() && self.early_return.is_some() {
+                        control::mark_void_return(self)?;
+                        return Ok((void(self)?, state_value(self)?));
+                    }
                     if let Some(value) = value
                         && self.early_return.is_some()
-                        && (control::early_return_active(self)
-                            || (!self.function_has_loop && self.function_sret.is_none()))
                     {
                         control::lower_early_return(self, value)?;
                         return Ok((void(self)?, state_value(self)?));
@@ -806,25 +836,65 @@ impl Lowerer<'_> {
                         self.hir.exprs.get(expr).map(|node| &node.kind),
                         Some(HirExprKind::Throw(_))
                     ) {
-                        let value = flow::lower_throw_expr(self, expr)?;
-                        return Ok((value, state_value(self)?));
+                        return flow::lower_nested_throw(self, expr);
+                    }
+                    if (self.early_return.is_some() || self.result_exit.is_some())
+                        && index + 1 < stmts.len()
+                    {
+                        let run = control::run_condition(self)?;
+                        let branch_state = state_value(self)?;
+                        let slots = control::capture_slots(self);
+                        let saved_defers = self.defers.clone();
+                        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+                        let value = expr::lower_expr(self, expr)?;
+                        let then_value = void(self)?;
+                        let _ = value;
+                        let then_state = state_value(self)?;
+                        control::restore_branch(self, saved);
+                        self.defers = saved_defers.clone();
+                        self.builder
+                            .finish_region(then_region, vec![then_value, then_state])
+                            .map_err(build_error)?;
+                        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
+                        let else_value = void(self)?;
+                        let else_state = state_value(self)?;
+                        control::restore_branch(self, saved);
+                        self.defers = saved_defers;
+                        self.builder
+                            .finish_region(else_region, vec![else_value, else_state])
+                            .map_err(build_error)?;
+                        last = control::emit_gamma_typed(
+                            self,
+                            run,
+                            branch_state,
+                            &slots,
+                            vec![then_region, else_region],
+                            self.void_ty,
+                        )?;
+                        index += 1;
+                        continue;
                     }
                     last = expr::lower_expr(self, expr)?;
+                    index += 1;
                 }
                 HirStmtKind::Defer { kind, body, .. } => {
                     self.defers.push(DeferHook { kind, body });
                     last = void(self)?;
+                    index += 1;
                 }
                 HirStmtKind::MetaConst { .. } => {
                     last = void(self)?;
+                    index += 1;
                 }
                 HirStmtKind::Break { .. } => {
                     flow::lower_break(self)?;
                     last = void(self)?;
+                    index += 1;
                 }
                 HirStmtKind::Continue { .. } => {
                     flow::lower_continue(self)?;
                     last = void(self)?;
+                    index += 1;
                 }
                 HirStmtKind::GuardConst {
                     name,
@@ -832,13 +902,34 @@ impl Lowerer<'_> {
                     else_block,
                     ..
                 } => {
-                    flow::lower_guard_const_in_block(self, name, value, &else_block)?;
-                    last = void(self)?;
+                    if index + 1 >= stmts.len() {
+                        flow::lower_guard_const_bind_here(self, name, value, &else_block)?;
+                        last = void(self)?;
+                        index += 1;
+                        continue;
+                    }
+                    return flow::lower_guard_const_block(
+                        self,
+                        name,
+                        value,
+                        &else_block,
+                        stmts,
+                        index + 1,
+                        base,
+                    );
                 }
-                HirStmtKind::Guard { .. } => {
-                    return Err(LowerError::new(
-                        "guard is not lowered inside an expression block",
-                    ));
+                HirStmtKind::Guard {
+                    cond, else_block, ..
+                } => {
+                    let condition = expr::lower_expr(self, cond)?;
+                    return flow::lower_guard_block(
+                        self,
+                        condition,
+                        &else_block,
+                        stmts,
+                        index + 1,
+                        base,
+                    );
                 }
             }
         }

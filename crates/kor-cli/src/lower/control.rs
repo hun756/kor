@@ -2,23 +2,26 @@
 
 use kor_base::SymId;
 use kor_hir::{HirBlock, HirExprId};
-use kor_kir::{KirOp, KirRegionId, KirTypeId, KirValId};
+use kor_kir::{KirOp, KirRegionId, KirType, KirTypeId, KirValId};
 
 use super::expr::lower_expr;
 use super::memory::{alloc_slot, load_slot, state_value, store, store_slot, void};
 use super::mono::MonoTy;
 use super::types::build_error;
-use super::{BranchStart, EarlyReturn, LocalSlot, LoopContext, LowerError, Lowerer};
+use super::{BranchStart, EarlyReturn, LocalSlot, LoopContext, LowerError, Lowerer, ResultExit};
 
 pub(super) fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
     if lowerer.early_return.is_some() {
         return Ok(());
     }
     let ret_ty = lowerer.function_ret.clone();
-    if matches!(ret_ty, MonoTy::Void | MonoTy::Never) {
-        return Ok(());
-    }
-    let value_slot = alloc_slot(lowerer, &ret_ty)?;
+    // Void functions still need the flag: a bare `return` inside a loop must
+    // gate the remaining statements. The value slot is a dummy in that case.
+    let value_slot = if matches!(ret_ty, MonoTy::Void | MonoTy::Never) {
+        alloc_slot(lowerer, &MonoTy::Bool)?
+    } else {
+        alloc_slot(lowerer, &ret_ty)?
+    };
     let flag = alloc_slot(lowerer, &MonoTy::Bool)?;
     let cleared = lowerer
         .builder
@@ -31,6 +34,105 @@ pub(super) fn ensure_early_return(lowerer: &mut Lowerer<'_>) -> Result<(), Lower
 
 pub(super) fn early_return_active(lowerer: &Lowerer<'_>) -> bool {
     lowerer.early_return.is_some() && !lowerer.loop_stack.is_empty()
+}
+
+/// Allocates the function-level exit slot used by nested `throw` statements.
+/// The slot lives in the function root region so any branch can record the
+/// error payload and flag without dominance problems.
+pub(super) fn ensure_result_exit(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
+    if lowerer.result_exit.is_some() {
+        return Ok(());
+    }
+    let Some(info) = lowerer.fallible else {
+        return Ok(());
+    };
+    let err_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: info.err_ty,
+        mutable: true,
+    });
+    let err_ptr = super::memory::alloc_kir_slot(lowerer, info.err_ty, err_ptr_ty)?;
+    let err_slot = LocalSlot {
+        ptr: err_ptr,
+        ty: MonoTy::Never,
+        ptr_ty: err_ptr_ty,
+        aggregate: false,
+        mutable: true,
+        option: None,
+        slice: None,
+    };
+    let flag = alloc_slot(lowerer, &MonoTy::Bool)?;
+    let cleared = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    store(lowerer, flag.ptr, cleared)?;
+    lowerer.result_exit = Some(ResultExit { err_slot, flag });
+    Ok(())
+}
+
+/// Replaces the normal function result with the recorded nested-throw result
+/// when the exit flag is set.
+pub(super) fn select_result_exit(
+    lowerer: &mut Lowerer<'_>,
+    normal: KirValId,
+) -> Result<KirValId, LowerError> {
+    let Some(exit) = lowerer.result_exit.clone() else {
+        return Ok(normal);
+    };
+    let Some(info) = lowerer.fallible else {
+        return Ok(normal);
+    };
+    let errored = load_slot(lowerer, &exit.flag)?;
+    let stored = super::memory::load_kir(lowerer, exit.err_slot.ptr, info.err_ty)?;
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let results = lowerer
+        .builder
+        .emit_op(
+            KirOp::ResultErr {
+                err_val: stored,
+                result_ty: info.result_ty,
+            },
+            vec![info.result_ty],
+        )
+        .map_err(build_error)?;
+    let err_result = results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("result exit produced no value"))?;
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer
+        .builder
+        .finish_region(then_region, vec![err_result, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer
+        .builder
+        .finish_region(else_region, vec![normal, else_state])
+        .map_err(build_error)?;
+
+    let mut inputs = vec![branch_state];
+    inputs.extend(slots.iter().map(|(_, slot)| slot.ptr));
+    let results = lowerer
+        .builder
+        .emit_gamma(
+            errored,
+            inputs,
+            vec![then_region, else_region],
+            vec![info.result_ty, lowerer.state_ty],
+        )
+        .map_err(build_error)?;
+    lowerer.state = results.get(1).copied();
+    results
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("result exit produced no value"))
 }
 
 /// Condition that is true only while the current region should keep running:
@@ -68,6 +170,10 @@ pub(super) fn run_condition(lowerer: &mut Lowerer<'_>) -> Result<KirValId, Lower
             .builder
             .emit_op(KirOp::CmpEq(total, false_value), vec![bool_ty])
             .map_err(build_error)?[0];
+    }
+    if let Some(exit) = lowerer.result_exit.clone() {
+        let errored = load_slot(lowerer, &exit.flag)?;
+        run = and_not(lowerer, run, errored)?;
     }
     Ok(run)
 }
@@ -381,6 +487,16 @@ pub(super) fn lower_early_return(
     Ok(())
 }
 
+/// Bare `return` in a void function: record the flag so gated statements stop.
+pub(super) fn mark_void_return(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
+    let Some(early) = lowerer.early_return.clone() else {
+        return Ok(());
+    };
+    super::flow::emit_hooks_range(lowerer, 0, false)?;
+    let true_value = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+    store(lowerer, early.flag.ptr, true_value)
+}
+
 fn with_early_guard(
     lowerer: &mut Lowerer<'_>,
     condition: KirValId,
@@ -404,8 +520,12 @@ pub(super) fn select_early_return(
     let slots = capture_slots(lowerer);
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let raw = load_slot(lowerer, &early.value_slot)?;
-    let returned = super::flow::finish_return_value(lowerer, raw)?;
+    let returned = if matches!(lowerer.function_ret, MonoTy::Void | MonoTy::Never) {
+        void(lowerer)?
+    } else {
+        let raw = load_slot(lowerer, &early.value_slot)?;
+        super::flow::finish_return_value(lowerer, raw)?
+    };
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer
@@ -1158,8 +1278,12 @@ pub(super) fn lower_guarded_return(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let stored = load_slot(lowerer, &early.value_slot)?;
-    let early_value = super::flow::finish_return_value(lowerer, stored)?;
+    let early_value = if matches!(lowerer.function_ret, MonoTy::Void | MonoTy::Never) {
+        void(lowerer)?
+    } else {
+        let stored = load_slot(lowerer, &early.value_slot)?;
+        super::flow::finish_return_value(lowerer, stored)?
+    };
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer
