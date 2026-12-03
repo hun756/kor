@@ -324,6 +324,12 @@ impl Checker<'_> {
             HirExprKind::Index { base, index } => {
                 self.check_index(*base, *index, expr.span, locals)
             }
+            HirExprKind::SubSlice {
+                base,
+                start,
+                end,
+                inclusive: _,
+            } => self.check_subslice(*base, *start, *end, expr.span, locals),
             HirExprKind::Range { .. } => {
                 self.error(
                     DiagCode::TypeMismatch,
@@ -1376,6 +1382,39 @@ impl Checker<'_> {
         Ty::Array {
             elem: Box::new(value_ty),
             len: count_len,
+        }
+    }
+
+    fn check_subslice(
+        &mut self,
+        base: HirExprId,
+        start: HirExprId,
+        end: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let base_ty = self.check_expr(base, None, locals);
+        if base_ty == Ty::Error {
+            return Ty::Error;
+        }
+        let elem = match base_ty {
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => *elem,
+            _ => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "cannot take a subslice of a value that is not an array or slice",
+                );
+                return Ty::Error;
+            }
+        };
+        let start_ty = self.check_expr(start, Some(Ty::Usize), locals);
+        self.require_type(start_ty, Ty::Usize, start);
+        let end_ty = self.check_expr(end, Some(Ty::Usize), locals);
+        self.require_type(end_ty, Ty::Usize, end);
+        Ty::Slice {
+            elem: Box::new(elem),
+            mutable: false,
         }
     }
 

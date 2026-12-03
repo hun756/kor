@@ -93,6 +93,7 @@ impl Checker<'_> {
                     None
                 }
             }
+            HirExprKind::SubSlice { base, .. } => self.expr_provenance(*base),
             HirExprKind::StructLit { fields, .. } => {
                 let mut owners = BTreeSet::new();
                 let mut saw_local = false;
