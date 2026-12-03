@@ -193,6 +193,36 @@ impl FunctionLowerer<'_, '_, '_> {
                     terminated: false,
                 })
             }
+            KirOp::SliceBoundsCheck {
+                start,
+                end,
+                len,
+                inclusive,
+                state,
+            } => {
+                let _ = state;
+                let start = self.eval_operand(*start)?;
+                let end = self.eval_operand(*end)?;
+                let len = self.eval_operand(*len)?;
+                let bad_order = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, start, end);
+                let end_cc = if *inclusive {
+                    IntCC::UnsignedGreaterThanOrEqual
+                } else {
+                    IntCC::UnsignedGreaterThan
+                };
+                let bad_end = self.builder.ins().icmp(end_cc, end, len);
+                let out_of_bounds = self.builder.ins().bor(bad_order, bad_end);
+                self.builder
+                    .ins()
+                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                Ok(NodeOutcome {
+                    values: vec![LoweredVal::Void; results.len()],
+                    terminated: false,
+                })
+            }
             KirOp::SliceMake { ptr, len, .. } => {
                 let _ = self.single_result(results)?;
                 let ptr = self.eval_operand(*ptr)?;
