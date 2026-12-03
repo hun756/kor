@@ -1,0 +1,339 @@
+@profile(.native)
+module syntax.lexer
+
+import std.str { Str }
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { TokKind, Token }
+
+func isSpace(c: u8): bool => c == b' ' || c == b'\t'
+func isNewline(c: u8): bool => c == b'\n' || c == b'\r'
+func isDigit(c: u8): bool => c >= b'0' && c <= b'9'
+func isLower(c: u8): bool => c >= b'a' && c <= b'z'
+func isUpper(c: u8): bool => c >= b'A' && c <= b'Z'
+func isHex(c: u8): bool => isDigit(c) || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
+func isIdentStart(c: u8): bool => isLower(c) || isUpper(c) || c == b'_'
+func isIdentContinue(c: u8): bool => isIdentStart(c) || isDigit(c)
+
+export func textIs(src: Str, start: usize, len: usize, lit: Str): bool {
+    if len != lit.len {
+        return false
+    }
+    for i in 0..len {
+        if src[start + i] != lit[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func isKeyword(src: Str, start: usize, len: usize): bool {
+    const c = src[start]
+    if c == b'a' {
+        return textIs(src, start, len, "as") || textIs(src, start, len, "affine")
+    }
+    if c == b'b' {
+        return textIs(src, start, len, "break")
+    }
+    if c == b'c' {
+        return textIs(src, start, len, "class")
+            || textIs(src, start, len, "const")
+            || textIs(src, start, len, "continue")
+            || textIs(src, start, len, "catch")
+    }
+    if c == b'd' {
+        return textIs(src, start, len, "defer") || textIs(src, start, len, "delta")
+    }
+    if c == b'e' {
+        return textIs(src, start, len, "else")
+            || textIs(src, start, len, "enum")
+            || textIs(src, start, len, "errdefer")
+            || textIs(src, start, len, "export")
+            || textIs(src, start, len, "extern")
+    }
+    if c == b'f' {
+        return textIs(src, start, len, "false")
+            || textIs(src, start, len, "for")
+            || textIs(src, start, len, "func")
+    }
+    if c == b'g' {
+        return textIs(src, start, len, "guard")
+    }
+    if c == b'i' {
+        return textIs(src, start, len, "if")
+            || textIs(src, start, len, "import")
+            || textIs(src, start, len, "in")
+            || textIs(src, start, len, "inout")
+            || textIs(src, start, len, "interface")
+    }
+    if c == b'l' {
+        return textIs(src, start, len, "let") || textIs(src, start, len, "linear")
+    }
+    if c == b'm' {
+        return textIs(src, start, len, "meta")
+            || textIs(src, start, len, "module")
+            || textIs(src, start, len, "move")
+    }
+    if c == b'n' {
+        return textIs(src, start, len, "null")
+    }
+    if c == b'o' {
+        return textIs(src, start, len, "okdefer")
+    }
+    if c == b'p' {
+        return textIs(src, start, len, "private")
+    }
+    if c == b'r' {
+        return textIs(src, start, len, "raw") || textIs(src, start, len, "return")
+    }
+    if c == b's' {
+        return textIs(src, start, len, "struct") || textIs(src, start, len, "switch")
+    }
+    if c == b't' {
+        return textIs(src, start, len, "true")
+            || textIs(src, start, len, "type")
+            || textIs(src, start, len, "throw")
+            || textIs(src, start, len, "try")
+    }
+    if c == b'u' {
+        return textIs(src, start, len, "unit")
+    }
+    if c == b'w' {
+        return textIs(src, start, len, "while")
+    }
+    return false
+}
+
+func isPunctByte(c: u8): bool {
+    if c == b'(' || c == b')' || c == b'{' || c == b'}' {
+        return true
+    }
+    if c == b'[' || c == b']' || c == b'<' || c == b'>' {
+        return true
+    }
+    if c == b'+' || c == b'-' || c == b'*' || c == b'/' || c == b'%' {
+        return true
+    }
+    if c == b'^' || c == b'&' || c == b'|' || c == b'~' || c == b'!' {
+        return true
+    }
+    if c == b'=' || c == b'.' || c == b',' || c == b':' || c == b';' {
+        return true
+    }
+    if c == b'?' || c == b'@' || c == b'#' || c == b'_' || c == b'$' {
+        return true
+    }
+    return false
+}
+
+func twoCharOp(a: u8, b: u8): bool {
+    if a == b'=' && (b == b'>' || b == b'=') {
+        return true
+    }
+    if a == b'!' && b == b'=' {
+        return true
+    }
+    if a == b'<' && (b == b'=' || b == b'<' || b == b'-') {
+        return true
+    }
+    if a == b'>' && (b == b'=' || b == b'>' || b == b'-') {
+        return true
+    }
+    if a == b'&' && (b == b'&' || b == b'=') {
+        return true
+    }
+    if a == b'|' && (b == b'|' || b == b'=') {
+        return true
+    }
+    if a == b'+' && (b == b'%' || b == b'|' || b == b'?' || b == b'=') {
+        return true
+    }
+    if a == b'-' && (b == b'%' || b == b'|' || b == b'?' || b == b'=' || b == b'>') {
+        return true
+    }
+    if a == b'*' && (b == b'%' || b == b'|' || b == b'?' || b == b'=') {
+        return true
+    }
+    if a == b'/' && (b == b'?' || b == b'=') {
+        return true
+    }
+    if a == b'%' && b == b'=' {
+        return true
+    }
+    if a == b'^' && b == b'=' {
+        return true
+    }
+    if a == b':' && b == b':' {
+        return true
+    }
+    if a == b'.' && b == b'.' {
+        return true
+    }
+    if a == b'?' && b == b'?' {
+        return true
+    }
+    return false
+}
+
+func punctLen(src: Str, i: usize): usize {
+    if i + 2 < src.len
+        && src[i] == b'.'
+        && src[i + 1] == b'.'
+        && src[i + 2] == b'='
+    {
+        return 3
+    }
+    if i + 2 < src.len
+        && src[i] == b'<'
+        && src[i + 1] == b'<'
+        && src[i + 2] == b'='
+    {
+        return 3
+    }
+    if i + 2 < src.len
+        && src[i] == b'>'
+        && src[i + 1] == b'>'
+        && src[i + 2] == b'='
+    {
+        return 3
+    }
+    if i + 1 < src.len && twoCharOp(src[i], src[i + 1]) {
+        return 2
+    }
+    return 1
+}
+
+func pushToken(
+    inout out: List<Token>,
+    kind: TokKind,
+    start: usize,
+    len: usize,
+    sym: u32
+) ! Alloc {
+    out.push(Token { kind: kind, start: start, len: len, sym: sym })
+}
+
+func isDocStart(src: Str, i: usize): bool {
+    return i + 2 < src.len && src[i] == b'/' && src[i + 1] == b'/' && src[i + 2] == b'/'
+}
+
+export func lexLossless(src: Str, inout interner: Interner, inout out: List<Token>) ! Alloc {
+    let i: usize = 0
+    while i < src.len {
+        const c = src[i]
+        if isSpace(c) {
+            const start = i
+            while i < src.len && isSpace(src[i]) {
+                i += 1
+            }
+            pushToken(inout out, TokKind.Whitespace, start, i - start, 0)
+        } else if isNewline(c) {
+            const start = i
+            while i < src.len && isNewline(src[i]) {
+                i += 1
+            }
+            pushToken(inout out, TokKind.Newline, start, i - start, 0)
+        } else if c == b'/' && i + 1 < src.len && src[i + 1] == b'/' {
+            const start = i
+            const doc = isDocStart(src, i)
+            while i < src.len && isNewline(src[i]) == false {
+                i += 1
+            }
+            if doc {
+                pushToken(inout out, TokKind.DocComment, start, i - start, 0)
+            } else {
+                pushToken(inout out, TokKind.LineComment, start, i - start, 0)
+            }
+        } else if c == b'/' && i + 1 < src.len && src[i + 1] == b'*' {
+            const start = i
+            i += 2
+            let depth: i32 = 1
+            while i < src.len && depth > 0 {
+                if src[i] == b'/' && i + 1 < src.len && src[i + 1] == b'*' {
+                    depth += 1
+                    i += 2
+                } else if src[i] == b'*' && i + 1 < src.len && src[i + 1] == b'/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            pushToken(inout out, TokKind.BlockComment, start, i - start, 0)
+        } else if c == b'"' {
+            const start = i
+            i += 1
+            while i < src.len {
+                if src[i] == b'\\' && i + 1 < src.len {
+                    i += 2
+                } else if src[i] == b'"' {
+                    i += 1
+                    break
+                } else if isNewline(src[i]) {
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            pushToken(inout out, TokKind.StringLit, start, i - start, 0)
+        } else if c == b'b' && i + 1 < src.len && src[i + 1] == b'\'' {
+            const start = i
+            i += 2
+            while i < src.len {
+                if src[i] == b'\\' && i + 1 < src.len {
+                    i += 2
+                } else if src[i] == b'\'' {
+                    i += 1
+                    break
+                } else if isNewline(src[i]) {
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            pushToken(inout out, TokKind.ByteLit, start, i - start, 0)
+        } else if isDigit(c) {
+            const start = i
+            if c == b'0' && i + 1 < src.len && (src[i + 1] == b'x' || src[i + 1] == b'X') {
+                i += 2
+                while i < src.len && isHex(src[i]) {
+                    i += 1
+                }
+                pushToken(inout out, TokKind.IntLit, start, i - start, 0)
+            } else {
+                while i < src.len && isDigit(src[i]) {
+                    i += 1
+                }
+                if i + 1 < src.len && src[i] == b'.' && isDigit(src[i + 1]) {
+                    i += 1
+                    while i < src.len && isDigit(src[i]) {
+                        i += 1
+                    }
+                    pushToken(inout out, TokKind.FloatLit, start, i - start, 0)
+                } else {
+                    pushToken(inout out, TokKind.IntLit, start, i - start, 0)
+                }
+            }
+        } else if isIdentStart(c) {
+            const start = i
+            while i < src.len && isIdentContinue(src[i]) {
+                i += 1
+            }
+            const sym = interner.intern(src[start..i])
+            if isKeyword(src, start, i - start) {
+                pushToken(inout out, TokKind.Keyword, start, i - start, sym)
+            } else {
+                pushToken(inout out, TokKind.Ident, start, i - start, sym)
+            }
+        } else if isPunctByte(c) {
+            const start = i
+            const len = punctLen(src, i)
+            i += len
+            pushToken(inout out, TokKind.Punct, start, len, 0)
+        } else {
+            const start = i
+            i += 1
+            pushToken(inout out, TokKind.Error, start, 1, 0)
+        }
+    }
+}
