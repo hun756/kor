@@ -38,7 +38,7 @@ pub(super) fn lower_scope(
                     lowerer.mono_ty_of(&local)
                 })
                 .unwrap_or_else(|| lowerer.expr_ty(init));
-            if let Some(inner) = super::expr::option_agg_inner(&binding_ty) {
+            if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &binding_ty) {
                 let slot = super::expr::alloc_option_agg_slot(lowerer, &inner)?;
                 let option = slot
                     .option
@@ -78,7 +78,9 @@ pub(super) fn lower_scope(
         }
         HirStmtKind::Return { value } => {
             if let Some(value) = value
-                && super::control::early_return_active(lowerer)
+                && lowerer.early_return.is_some()
+                && (super::control::early_return_active(lowerer)
+                    || (!lowerer.function_has_loop && lowerer.function_sret.is_none()))
             {
                 super::control::lower_early_return(lowerer, value)?;
                 return lower_scope(lowerer, stmts, start + 1, base);
@@ -185,7 +187,15 @@ pub(super) fn lower_scope(
                         .builder
                         .emit_op(KirOp::CmpEq(condition, false_value), vec![bool_ty])
                         .map_err(build_error)?[0];
-                    lower_guard_condition(lowerer, negated, &then_block, stmts, start + 1, base)
+                    lower_guard_condition(
+                        lowerer,
+                        negated,
+                        &then_block,
+                        stmts,
+                        start + 1,
+                        base,
+                        None,
+                    )
                 }
                 Some(HirExprKind::Switch { scrutinee, arms })
                     if lowerer.loop_stack.is_empty()
@@ -210,6 +220,30 @@ pub(super) fn lower_scope(
                         } else {
                             finish_return_value(lowerer, value)
                         }
+                    } else if lowerer.early_return.is_some()
+                        && !lowerer.function_has_loop
+                        && start + 1 < stmts.len()
+                        && super::control::expr_contains_mixed_switch(lowerer, expr)
+                    {
+                        let run = super::control::run_condition(lowerer)?;
+                        let empty = HirBlock {
+                            span: lowerer
+                                .hir
+                                .exprs
+                                .get(expr)
+                                .map(|node| node.span)
+                                .unwrap_or(kor_base::TextSpan { start: 0, end: 0 }),
+                            stmts: Vec::new(),
+                        };
+                        lower_guard_condition(
+                            lowerer,
+                            run,
+                            &empty,
+                            stmts,
+                            start + 1,
+                            base,
+                            Some(lowerer.void_ty),
+                        )
                     } else {
                         lower_scope(lowerer, stmts, start + 1, base)
                     }
@@ -219,7 +253,7 @@ pub(super) fn lower_scope(
     }
 }
 
-fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
+pub(super) fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
     let ret = lowerer.function_ret.clone();
     match &ret {
         MonoTy::Void => void(lowerer),
@@ -236,6 +270,13 @@ fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerErro
         | MonoTy::Usize => {
             let ty = super::expr::mono_kir(lowerer, &ret)?;
             lowerer.builder.emit_const_int(ty, 0).map_err(build_error)
+        }
+        MonoTy::Option(_) => {
+            let opt_ty = super::expr::mono_kir(lowerer, &ret)?;
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
+                .map_err(build_error)?[0])
         }
         MonoTy::Ptr { .. } => {
             let ptr_ty = super::expr::mono_kir(lowerer, &ret)?;
@@ -581,7 +622,7 @@ fn lower_guard_const_flow(
     next: usize,
     base: usize,
 ) -> Result<KirValId, LowerError> {
-    if let Some(inner) = super::expr::option_agg_inner(&lowerer.expr_ty(value)) {
+    if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
         return lower_guard_const_agg(lowerer, name, value, else_block, stmts, next, base, &inner);
     }
     let opt_value = lower_expr(lowerer, value)?;
@@ -716,7 +757,7 @@ fn lower_guard(
     base: usize,
 ) -> Result<KirValId, LowerError> {
     let condition = lower_expr(lowerer, cond)?;
-    lower_guard_condition(lowerer, condition, else_block, stmts, next, base)
+    lower_guard_condition(lowerer, condition, else_block, stmts, next, base, None)
 }
 
 fn lower_if_return_flow(
@@ -737,10 +778,10 @@ fn lower_if_return_flow(
         .builder
         .emit_op(KirOp::CmpEq(condition, false_value), vec![bool_ty])
         .map_err(build_error)?[0];
-    lower_guard_condition(lowerer, negated, then_block, stmts, next, base)
+    lower_guard_condition(lowerer, negated, then_block, stmts, next, base, None)
 }
 
-fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
+pub(super) fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
     let Some(stmt) = block
         .stmts
         .last()
@@ -755,7 +796,7 @@ fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
     }
 }
 
-fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+pub(super) fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
     match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
         Some(HirExprKind::Throw(_)) => true,
         Some(HirExprKind::Block(block) | HirExprKind::RawBlock(block)) => {
@@ -782,7 +823,7 @@ fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
     }
 }
 
-fn arm_returns(lowerer: &Lowerer<'_>, body: HirExprId) -> bool {
+pub(super) fn arm_returns(lowerer: &Lowerer<'_>, body: HirExprId) -> bool {
     expr_returns(lowerer, body)
 }
 
@@ -793,6 +834,7 @@ fn lower_guard_condition(
     stmts: &[kor_hir::HirStmtId],
     next: usize,
     base: usize,
+    forced_ty: Option<kor_kir::KirTypeId>,
 ) -> Result<KirValId, LowerError> {
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
@@ -820,6 +862,16 @@ fn lower_guard_condition(
         .finish_region(else_region, vec![else_value, else_state])
         .map_err(build_error)?;
 
+    if let Some(ty) = forced_ty {
+        return super::control::emit_gamma_typed(
+            lowerer,
+            condition,
+            branch_state,
+            &slots,
+            vec![then_region, else_region],
+            ty,
+        );
+    }
     emit_gamma_flow(
         lowerer,
         condition,

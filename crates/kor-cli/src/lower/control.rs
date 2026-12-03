@@ -76,53 +76,48 @@ pub(super) fn run_condition(lowerer: &mut Lowerer<'_>) -> Result<KirValId, Lower
 /// slots, so those are allocated in the function root region where their
 /// addresses dominate every branch and loop that reads or writes them.
 pub(super) fn body_has_loop(lowerer: &Lowerer<'_>, body: &HirBlock) -> bool {
-    block_has_loop(lowerer, body)
+    block_has_loop(lowerer, body, true)
 }
 
-fn block_has_loop(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
-    block.stmts.iter().any(|stmt| stmt_has_loop(lowerer, *stmt))
+/// True only when the body contains a real loop construct. Mixed-return
+/// switches also need early-return slots, but they do not change return
+/// lowering semantics the way loops do.
+pub(super) fn body_has_real_loop(lowerer: &Lowerer<'_>, body: &HirBlock) -> bool {
+    block_has_loop(lowerer, body, false)
 }
 
-fn stmt_has_loop(lowerer: &Lowerer<'_>, stmt_id: kor_hir::HirStmtId) -> bool {
-    let Some(stmt) = lowerer.hir.stmts.get(stmt_id) else {
-        return false;
-    };
-    match &stmt.kind {
-        kor_hir::HirStmtKind::Return { .. }
-        | kor_hir::HirStmtKind::Break { .. }
-        | kor_hir::HirStmtKind::Continue { .. } => false,
-        kor_hir::HirStmtKind::Guard {
-            cond, else_block, ..
-        } => expr_has_loop(lowerer, *cond) || block_has_loop(lowerer, else_block),
-        kor_hir::HirStmtKind::GuardConst {
-            value, else_block, ..
-        } => expr_has_loop(lowerer, *value) || block_has_loop(lowerer, else_block),
-        kor_hir::HirStmtKind::Binding { init, .. } => expr_has_loop(lowerer, *init),
-        kor_hir::HirStmtKind::MetaConst { value, .. } => expr_has_loop(lowerer, *value),
-        kor_hir::HirStmtKind::Defer { body, .. } => expr_has_loop(lowerer, *body),
-        kor_hir::HirStmtKind::Expr { expr } => expr_has_loop(lowerer, *expr),
-    }
-}
-
-fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId) -> bool {
+pub(super) fn expr_contains_mixed_switch(lowerer: &Lowerer<'_>, expr_id: HirExprId) -> bool {
     let Some(expr) = lowerer.hir.exprs.get(expr_id) else {
         return false;
     };
-    let any = |ids: &[HirExprId]| ids.iter().any(|id| expr_has_loop(lowerer, *id));
     match &expr.kind {
-        kor_hir::HirExprKind::While { .. }
-        | kor_hir::HirExprKind::For { .. }
-        | kor_hir::HirExprKind::Loop { .. } => true,
+        kor_hir::HirExprKind::Switch { scrutinee, arms } => {
+            let any_returns = arms
+                .iter()
+                .any(|arm| super::flow::arm_returns(lowerer, arm.body));
+            let all_returns = arms
+                .iter()
+                .all(|arm| super::flow::arm_returns(lowerer, arm.body));
+            (any_returns && !all_returns)
+                || expr_contains_mixed_switch(lowerer, *scrutinee)
+                || arms
+                    .iter()
+                    .any(|arm| expr_contains_mixed_switch(lowerer, arm.body))
+        }
         kor_hir::HirExprKind::If {
             cond,
             then_block,
             else_branch,
         } => {
-            expr_has_loop(lowerer, *cond)
-                || block_has_loop(lowerer, then_block)
+            expr_contains_mixed_switch(lowerer, *cond)
+                || block_contains_mixed_switch(lowerer, then_block)
                 || match else_branch {
-                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block),
-                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner),
+                    Some(kor_hir::HirElse::Block(block)) => {
+                        block_contains_mixed_switch(lowerer, block)
+                    }
+                    Some(kor_hir::HirElse::If(inner)) => {
+                        expr_contains_mixed_switch(lowerer, *inner)
+                    }
                     None => false,
                 }
         }
@@ -132,61 +127,240 @@ fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId) -> bool {
             else_branch,
             ..
         } => {
-            expr_has_loop(lowerer, *value)
-                || block_has_loop(lowerer, then_block)
+            expr_contains_mixed_switch(lowerer, *value)
+                || block_contains_mixed_switch(lowerer, then_block)
                 || match else_branch {
-                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block),
-                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner),
+                    Some(kor_hir::HirElse::Block(block)) => {
+                        block_contains_mixed_switch(lowerer, block)
+                    }
+                    Some(kor_hir::HirElse::If(inner)) => {
+                        expr_contains_mixed_switch(lowerer, *inner)
+                    }
                     None => false,
                 }
         }
-        kor_hir::HirExprKind::RawBlock(block) | kor_hir::HirExprKind::Block(block) => {
-            block_has_loop(lowerer, block)
+        kor_hir::HirExprKind::Block(block) | kor_hir::HirExprKind::RawBlock(block) => {
+            block_contains_mixed_switch(lowerer, block)
         }
-        kor_hir::HirExprKind::Switch { scrutinee, arms } => {
-            expr_has_loop(lowerer, *scrutinee)
-                || arms.iter().any(|arm| expr_has_loop(lowerer, arm.body))
+        kor_hir::HirExprKind::While { cond, body } => {
+            expr_contains_mixed_switch(lowerer, *cond) || block_contains_mixed_switch(lowerer, body)
         }
-        kor_hir::HirExprKind::Unary { operand, .. } => expr_has_loop(lowerer, *operand),
-        kor_hir::HirExprKind::Binary { lhs, rhs, .. } => {
-            expr_has_loop(lowerer, *lhs) || expr_has_loop(lowerer, *rhs)
+        kor_hir::HirExprKind::Loop { body } => block_contains_mixed_switch(lowerer, body),
+        kor_hir::HirExprKind::For { iterable, body, .. } => {
+            expr_contains_mixed_switch(lowerer, *iterable)
+                || block_contains_mixed_switch(lowerer, body)
         }
-        kor_hir::HirExprKind::Call { args, .. } => any(args),
+        kor_hir::HirExprKind::Binary { lhs, rhs, .. }
+        | kor_hir::HirExprKind::Coalesce { lhs, rhs } => {
+            expr_contains_mixed_switch(lowerer, *lhs) || expr_contains_mixed_switch(lowerer, *rhs)
+        }
+        kor_hir::HirExprKind::Unary { operand, .. } => {
+            expr_contains_mixed_switch(lowerer, *operand)
+        }
+        kor_hir::HirExprKind::Call { args, .. } => args
+            .iter()
+            .any(|arg| expr_contains_mixed_switch(lowerer, *arg)),
         kor_hir::HirExprKind::MethodCall { receiver, args, .. } => {
-            expr_has_loop(lowerer, *receiver) || any(args)
+            expr_contains_mixed_switch(lowerer, *receiver)
+                || args
+                    .iter()
+                    .any(|arg| expr_contains_mixed_switch(lowerer, *arg))
         }
         kor_hir::HirExprKind::Index { base, index } => {
-            expr_has_loop(lowerer, *base) || expr_has_loop(lowerer, *index)
+            expr_contains_mixed_switch(lowerer, *base)
+                || expr_contains_mixed_switch(lowerer, *index)
         }
         kor_hir::HirExprKind::SubSlice {
             base, start, end, ..
         } => {
-            expr_has_loop(lowerer, *base)
-                || expr_has_loop(lowerer, *start)
-                || expr_has_loop(lowerer, *end)
+            expr_contains_mixed_switch(lowerer, *base)
+                || start.is_some_and(|start| expr_contains_mixed_switch(lowerer, start))
+                || end.is_some_and(|end| expr_contains_mixed_switch(lowerer, end))
         }
         kor_hir::HirExprKind::Range { start, end, .. } => {
-            expr_has_loop(lowerer, *start) || expr_has_loop(lowerer, *end)
-        }
-        kor_hir::HirExprKind::Coalesce { lhs, rhs } => {
-            expr_has_loop(lowerer, *lhs) || expr_has_loop(lowerer, *rhs)
+            expr_contains_mixed_switch(lowerer, *start) || expr_contains_mixed_switch(lowerer, *end)
         }
         kor_hir::HirExprKind::Deref(inner)
         | kor_hir::HirExprKind::Move(inner)
         | kor_hir::HirExprKind::Inout(inner)
         | kor_hir::HirExprKind::Try(inner)
-        | kor_hir::HirExprKind::Throw(inner) => expr_has_loop(lowerer, *inner),
+        | kor_hir::HirExprKind::Throw(inner) => expr_contains_mixed_switch(lowerer, *inner),
         kor_hir::HirExprKind::Catch { expr, fallback } => {
-            expr_has_loop(lowerer, *expr) || expr_has_loop(lowerer, *fallback)
+            expr_contains_mixed_switch(lowerer, *expr)
+                || expr_contains_mixed_switch(lowerer, *fallback)
         }
         kor_hir::HirExprKind::StructLit { fields, .. } => fields
             .iter()
-            .any(|(_, value)| expr_has_loop(lowerer, *value)),
+            .any(|(_, value)| expr_contains_mixed_switch(lowerer, *value)),
         kor_hir::HirExprKind::TypeInst { base, .. }
-        | kor_hir::HirExprKind::FieldAccess { base, .. } => expr_has_loop(lowerer, *base),
+        | kor_hir::HirExprKind::FieldAccess { base, .. } => {
+            expr_contains_mixed_switch(lowerer, *base)
+        }
+        kor_hir::HirExprKind::ArrayLit(items) => items
+            .iter()
+            .any(|item| expr_contains_mixed_switch(lowerer, *item)),
+        kor_hir::HirExprKind::ArrayRepeat { value, count } => {
+            expr_contains_mixed_switch(lowerer, *value)
+                || expr_contains_mixed_switch(lowerer, *count)
+        }
+        _ => false,
+    }
+}
+
+fn block_contains_mixed_switch(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
+    block.stmts.iter().any(|stmt| {
+        let Some(stmt) = lowerer.hir.stmts.get(*stmt) else {
+            return false;
+        };
+        match &stmt.kind {
+            kor_hir::HirStmtKind::Guard {
+                cond, else_block, ..
+            } => {
+                expr_contains_mixed_switch(lowerer, *cond)
+                    || block_contains_mixed_switch(lowerer, else_block)
+            }
+            kor_hir::HirStmtKind::GuardConst {
+                value, else_block, ..
+            } => {
+                expr_contains_mixed_switch(lowerer, *value)
+                    || block_contains_mixed_switch(lowerer, else_block)
+            }
+            kor_hir::HirStmtKind::Binding { init, .. } => {
+                expr_contains_mixed_switch(lowerer, *init)
+            }
+            kor_hir::HirStmtKind::MetaConst { value, .. } => {
+                expr_contains_mixed_switch(lowerer, *value)
+            }
+            kor_hir::HirStmtKind::Defer { body, .. } => expr_contains_mixed_switch(lowerer, *body),
+            kor_hir::HirStmtKind::Expr { expr } => expr_contains_mixed_switch(lowerer, *expr),
+            kor_hir::HirStmtKind::Return { value } => {
+                value.is_some_and(|value| expr_contains_mixed_switch(lowerer, value))
+            }
+            kor_hir::HirStmtKind::Break { .. } | kor_hir::HirStmtKind::Continue { .. } => false,
+        }
+    })
+}
+
+fn block_has_loop(lowerer: &Lowerer<'_>, block: &HirBlock, mixed: bool) -> bool {
+    block
+        .stmts
+        .iter()
+        .any(|stmt| stmt_has_loop(lowerer, *stmt, mixed))
+}
+
+fn stmt_has_loop(lowerer: &Lowerer<'_>, stmt_id: kor_hir::HirStmtId, mixed: bool) -> bool {
+    let Some(stmt) = lowerer.hir.stmts.get(stmt_id) else {
+        return false;
+    };
+    match &stmt.kind {
+        kor_hir::HirStmtKind::Return { .. }
+        | kor_hir::HirStmtKind::Break { .. }
+        | kor_hir::HirStmtKind::Continue { .. } => false,
+        kor_hir::HirStmtKind::Guard {
+            cond, else_block, ..
+        } => expr_has_loop(lowerer, *cond, mixed) || block_has_loop(lowerer, else_block, mixed),
+        kor_hir::HirStmtKind::GuardConst {
+            value, else_block, ..
+        } => expr_has_loop(lowerer, *value, mixed) || block_has_loop(lowerer, else_block, mixed),
+        kor_hir::HirStmtKind::Binding { init, .. } => expr_has_loop(lowerer, *init, mixed),
+        kor_hir::HirStmtKind::MetaConst { value, .. } => expr_has_loop(lowerer, *value, mixed),
+        kor_hir::HirStmtKind::Defer { body, .. } => expr_has_loop(lowerer, *body, mixed),
+        kor_hir::HirStmtKind::Expr { expr } => expr_has_loop(lowerer, *expr, mixed),
+    }
+}
+
+fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId, mixed: bool) -> bool {
+    let Some(expr) = lowerer.hir.exprs.get(expr_id) else {
+        return false;
+    };
+    let any = |ids: &[HirExprId]| ids.iter().any(|id| expr_has_loop(lowerer, *id, mixed));
+    match &expr.kind {
+        kor_hir::HirExprKind::While { .. }
+        | kor_hir::HirExprKind::For { .. }
+        | kor_hir::HirExprKind::Loop { .. } => true,
+        kor_hir::HirExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_loop(lowerer, *cond, mixed)
+                || block_has_loop(lowerer, then_block, mixed)
+                || match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block, mixed),
+                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner, mixed),
+                    None => false,
+                }
+        }
+        kor_hir::HirExprKind::IfConst {
+            value,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_has_loop(lowerer, *value, mixed)
+                || block_has_loop(lowerer, then_block, mixed)
+                || match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => block_has_loop(lowerer, block, mixed),
+                    Some(kor_hir::HirElse::If(inner)) => expr_has_loop(lowerer, *inner, mixed),
+                    None => false,
+                }
+        }
+        kor_hir::HirExprKind::RawBlock(block) | kor_hir::HirExprKind::Block(block) => {
+            block_has_loop(lowerer, block, mixed)
+        }
+        kor_hir::HirExprKind::Switch { scrutinee, arms } => {
+            let any_returns = arms
+                .iter()
+                .any(|arm| super::flow::arm_returns(lowerer, arm.body));
+            let all_returns = arms
+                .iter()
+                .all(|arm| super::flow::arm_returns(lowerer, arm.body));
+            (mixed && any_returns && !all_returns)
+                || expr_has_loop(lowerer, *scrutinee, mixed)
+                || arms
+                    .iter()
+                    .any(|arm| expr_has_loop(lowerer, arm.body, mixed))
+        }
+        kor_hir::HirExprKind::Unary { operand, .. } => expr_has_loop(lowerer, *operand, mixed),
+        kor_hir::HirExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_loop(lowerer, *lhs, mixed) || expr_has_loop(lowerer, *rhs, mixed)
+        }
+        kor_hir::HirExprKind::Call { args, .. } => any(args),
+        kor_hir::HirExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_loop(lowerer, *receiver, mixed) || any(args)
+        }
+        kor_hir::HirExprKind::Index { base, index } => {
+            expr_has_loop(lowerer, *base, mixed) || expr_has_loop(lowerer, *index, mixed)
+        }
+        kor_hir::HirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            expr_has_loop(lowerer, *base, mixed)
+                || start.is_some_and(|start| expr_has_loop(lowerer, start, mixed))
+                || end.is_some_and(|end| expr_has_loop(lowerer, end, mixed))
+        }
+        kor_hir::HirExprKind::Range { start, end, .. } => {
+            expr_has_loop(lowerer, *start, mixed) || expr_has_loop(lowerer, *end, mixed)
+        }
+        kor_hir::HirExprKind::Coalesce { lhs, rhs } => {
+            expr_has_loop(lowerer, *lhs, mixed) || expr_has_loop(lowerer, *rhs, mixed)
+        }
+        kor_hir::HirExprKind::Deref(inner)
+        | kor_hir::HirExprKind::Move(inner)
+        | kor_hir::HirExprKind::Inout(inner)
+        | kor_hir::HirExprKind::Try(inner)
+        | kor_hir::HirExprKind::Throw(inner) => expr_has_loop(lowerer, *inner, mixed),
+        kor_hir::HirExprKind::Catch { expr, fallback } => {
+            expr_has_loop(lowerer, *expr, mixed) || expr_has_loop(lowerer, *fallback, mixed)
+        }
+        kor_hir::HirExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| expr_has_loop(lowerer, *value, mixed)),
+        kor_hir::HirExprKind::TypeInst { base, .. }
+        | kor_hir::HirExprKind::FieldAccess { base, .. } => expr_has_loop(lowerer, *base, mixed),
         kor_hir::HirExprKind::ArrayLit(items) => any(items),
         kor_hir::HirExprKind::ArrayRepeat { value, count } => {
-            expr_has_loop(lowerer, *value) || expr_has_loop(lowerer, *count)
+            expr_has_loop(lowerer, *value, mixed) || expr_has_loop(lowerer, *count, mixed)
         }
         _ => false,
     }

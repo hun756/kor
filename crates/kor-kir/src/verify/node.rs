@@ -1136,7 +1136,16 @@ pub(super) fn check_node(
             if !result_matches(omega, results, &[inner], region, node_id, errors) {
                 errors.push(node_error(
                     DiagCode::KirPortTypeMismatch,
-                    "OptionUnwrap result type mismatch",
+                    format!(
+                        "OptionUnwrap result type mismatch (expected {:?}, got {:?})",
+                        omega.types.get(inner),
+                        results
+                            .iter()
+                            .map(|value| omega
+                                .value_type(*value)
+                                .and_then(|ty| omega.types.get(ty)))
+                            .collect::<Vec<_>>()
+                    ),
                     region,
                     node_id,
                 ));

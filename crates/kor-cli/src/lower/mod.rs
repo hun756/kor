@@ -201,6 +201,7 @@ pub fn lower_workspace_to_kir<'a>(
         function_option_inner: None,
         suppress_option_lift: false,
         this_mutable: false,
+        function_has_loop: false,
         state: None,
         void_value: None,
         extern_kir: BTreeMap::new(),
@@ -443,6 +444,7 @@ struct Lowerer<'a> {
     function_option_inner: Option<MonoTy>,
     suppress_option_lift: bool,
     this_mutable: bool,
+    function_has_loop: bool,
     state: Option<KirValId>,
     void_value: Option<KirValId>,
     extern_kir: BTreeMap<String, KirExternId>,
@@ -593,10 +595,23 @@ impl Lowerer<'_> {
             self.env.insert(param.name, slot);
         }
 
-        if control::body_has_loop(self, &function.body) {
+        let needs_slots = control::body_has_loop(self, &function.body);
+        self.function_has_loop = control::body_has_real_loop(self, &function.body);
+        if needs_slots {
             control::ensure_early_return(self)?;
         }
-        let result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
+        let mut result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
+        if self.early_return.is_some()
+            && !self.function_has_loop
+            && self.function_ret != MonoTy::Void
+            && self
+                .builder
+                .value_type(result_value)
+                .and_then(|ty| self.builder.type_at(ty))
+                .is_some_and(|ty| matches!(ty, kor_kir::KirType::Void))
+        {
+            result_value = flow::default_return_value(self)?;
+        }
         let result_value = control::select_early_return(self, result_value)?;
         let state = state_value(self)?;
         self.builder
@@ -632,7 +647,7 @@ impl Lowerer<'_> {
                             self.mono_ty_of(&local)
                         })
                         .unwrap_or(init_ty);
-                    if let Some(inner) = expr::option_agg_inner(&binding_ty) {
+                    if let Some(inner) = expr::option_agg_inner(self.arena, &binding_ty) {
                         let slot = expr::alloc_option_agg_slot(self, &inner)?;
                         let option = slot
                             .option
@@ -771,8 +786,10 @@ impl Lowerer<'_> {
                             return Ok((flag, state_value(self)?));
                         }
                     }
-                    if control::early_return_active(self)
-                        && let Some(value) = value
+                    if let Some(value) = value
+                        && self.early_return.is_some()
+                        && (control::early_return_active(self)
+                            || (!self.function_has_loop && self.function_sret.is_none()))
                     {
                         control::lower_early_return(self, value)?;
                         return Ok((void(self)?, state_value(self)?));

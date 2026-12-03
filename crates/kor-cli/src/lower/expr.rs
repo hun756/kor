@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use kor_base::SymId;
-use kor_hir::{BinaryOp, HirExprId, HirExprKind, HirSwitchArm, HirSwitchPattern, UnaryOp};
+use kor_hir::{BinaryOp, HirExprId, HirExprKind, HirPattern, HirSwitchArm, UnaryOp};
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
 use super::control::{
@@ -264,6 +264,7 @@ pub(super) fn lower_expr(
         HirExprKind::TypeInst { base, .. } => lower_expr(lowerer, base),
         HirExprKind::Move(inner) => lower_expr(lowerer, inner),
         HirExprKind::Inout(inner) => lower_expr(lowerer, inner),
+        HirExprKind::DotVariant(_) => lower_dot_variant(lowerer, expr),
         HirExprKind::StructLit {
             type_name, fields, ..
         } => lower_struct_lit(lowerer, expr, type_name, &fields),
@@ -527,8 +528,8 @@ fn write_array_elements(
 fn lower_subslice(
     lowerer: &mut Lowerer<'_>,
     base: HirExprId,
-    start: HirExprId,
-    end: HirExprId,
+    start: Option<HirExprId>,
+    end: Option<HirExprId>,
     inclusive: bool,
 ) -> Result<KirValId, LowerError> {
     let base_ty = lowerer.expr_ty(base);
@@ -570,8 +571,17 @@ fn lower_subslice(
         }
         _ => return Err(LowerError::new("subslice base is not an array or slice")),
     };
-    let start_value = lower_expr(lowerer, start)?;
-    let end_value = lower_expr(lowerer, end)?;
+    let start_value = match start {
+        Some(start) => lower_expr(lowerer, start)?,
+        None => lowerer
+            .builder
+            .emit_const_int(usize_ty, 0)
+            .map_err(build_error)?,
+    };
+    let end_value = match end {
+        Some(end) => lower_expr(lowerer, end)?,
+        None => len_value,
+    };
     let state = state_value(lowerer)?;
     let checked_state = lowerer
         .builder
@@ -723,8 +733,8 @@ fn lower_binary_as(
     ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-        let lhs_opt = option_agg_inner(&lowerer.expr_ty(lhs));
-        let rhs_opt = option_agg_inner(&lowerer.expr_ty(rhs));
+        let lhs_opt = option_agg_inner(lowerer.arena, &lowerer.expr_ty(lhs));
+        let rhs_opt = option_agg_inner(lowerer.arena, &lowerer.expr_ty(rhs));
         let target = lhs_opt
             .as_ref()
             .filter(|_| is_null_expr(lowerer, rhs))
@@ -953,18 +963,23 @@ fn lower_lifted_scalar(
         .ok_or_else(|| LowerError::new("option lift produced no value"))
 }
 
-pub(super) fn option_agg_inner(ty: &MonoTy) -> Option<MonoTy> {
+pub(super) fn option_agg_inner(
+    arena: &super::mono::GlobalTypeArena,
+    ty: &MonoTy,
+) -> Option<MonoTy> {
     match ty {
-        MonoTy::Option(inner) if monoty_is_aggregate_like_ty(inner) => Some((**inner).clone()),
+        MonoTy::Option(inner) if monoty_is_aggregate_like_ty(arena, inner) => {
+            Some((**inner).clone())
+        }
         _ => None,
     }
 }
 
-pub(super) fn monoty_is_aggregate_like_ty(ty: &MonoTy) -> bool {
-    matches!(
-        ty,
-        MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } | MonoTy::Enum(_) | MonoTy::Array { .. }
-    )
+pub(super) fn monoty_is_aggregate_like_ty(
+    arena: &super::mono::GlobalTypeArena,
+    ty: &MonoTy,
+) -> bool {
+    super::types::monoty_is_aggregate_like(arena, ty) || matches!(ty, MonoTy::Array { .. })
 }
 
 pub(super) fn alloc_option_agg_slot(
@@ -1015,7 +1030,7 @@ pub(super) fn lower_option_agg_into(
         .get(expr)
         .cloned()
         .ok_or_else(|| LowerError::new("option aggregate expression is missing"))?;
-    let inner = option_agg_inner(&lowerer.expr_ty(expr))
+    let inner = option_agg_inner(lowerer.arena, &lowerer.expr_ty(expr))
         .ok_or_else(|| LowerError::new("expression is not an aggregate option"))?;
     match node.kind {
         HirExprKind::Null => lowerer.builder.emit_const_bool(false).map_err(build_error),
@@ -1026,7 +1041,9 @@ pub(super) fn lower_option_agg_into(
                 .cloned()
                 .ok_or_else(|| LowerError::new("option binding is unbound"))?;
             let Some(option) = slot.option else {
-                return Err(LowerError::new("binding is not an aggregate option"));
+                // Implicit lift: a plain `V` local used where `V?` is expected.
+                copy_aggregate(lowerer, dst, slot.ptr, &inner, true, true)?;
+                return lowerer.builder.emit_const_bool(true).map_err(build_error);
             };
             let flag = load(lowerer, option.flag_ptr, MonoTy::Bool)?;
             copy_aggregate(lowerer, dst, option.val_ptr, &inner, true, true)?;
@@ -1187,7 +1204,7 @@ fn lower_coalesce(
     rhs: HirExprId,
     ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    if let Some(inner) = option_agg_inner(&lowerer.expr_ty(lhs)) {
+    if let Some(inner) = option_agg_inner(lowerer.arena, &lowerer.expr_ty(lhs)) {
         return lower_coalesce_agg(lowerer, lhs, rhs, &inner);
     }
     let lhs_value = lower_expr(lowerer, lhs)?;
@@ -1304,7 +1321,7 @@ pub(super) fn bind_if_const_payload(
     name: SymId,
     value: HirExprId,
 ) -> Result<KirValId, LowerError> {
-    if let Some(inner) = option_agg_inner(&lowerer.expr_ty(value)) {
+    if let Some(inner) = option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
         let option_slot = alloc_option_agg_slot(lowerer, &inner)?;
         let option = option_slot
             .option
@@ -1355,7 +1372,7 @@ fn lower_if_const(
     else_branch: Option<&kor_hir::HirElse>,
     expr_ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    if let Some(inner) = option_agg_inner(&lowerer.expr_ty(value)) {
+    if let Some(inner) = option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
         return lower_if_const_agg(
             lowerer,
             name,
@@ -1618,6 +1635,34 @@ fn lower_const_value(
             "const generic parameter is not resolved at runtime",
         )),
     }
+}
+
+fn lower_dot_variant(lowerer: &mut Lowerer<'_>, expr: HirExprId) -> Result<KirValId, LowerError> {
+    let (enum_id, variant_index) = lowerer
+        .typed
+        .variant_calls
+        .get(&expr)
+        .copied()
+        .ok_or_else(|| LowerError::new("dot variant has no resolved enum"))?;
+    let info = lowerer
+        .typed
+        .enums
+        .get(enum_id)
+        .cloned()
+        .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
+    if info.is_tagged_union() {
+        return lower_tagged_variant(lowerer, enum_id, variant_index as usize, &[]);
+    }
+    let global = lowerer
+        .arena
+        .mono_enum(lowerer.module_idx, enum_id.into_usize())
+        .ok_or_else(|| LowerError::new("enum has no global identity"))?;
+    let mono = MonoTy::Enum(global);
+    let ty_id = kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+    lowerer
+        .builder
+        .emit_const_int(ty_id, variant_index as i128)
+        .map_err(build_error)
 }
 
 fn lower_tagged_variant(
@@ -2041,7 +2086,7 @@ fn lower_binary(
         let rhs_null = is_null_expr(lowerer, rhs);
         if lhs_null != rhs_null {
             let optional = if lhs_null { rhs } else { lhs };
-            if let Some(inner) = option_agg_inner(&lowerer.expr_ty(optional)) {
+            if let Some(inner) = option_agg_inner(lowerer.arena, &lowerer.expr_ty(optional)) {
                 let payload_ty = super::types::kir_inline_aggregate_from_mono(
                     &mut lowerer.builder,
                     lowerer.arena,
@@ -3060,58 +3105,40 @@ fn lower_switch_from(
     let arm = arms
         .get(index)
         .ok_or_else(|| LowerError::new("switch arm index is out of bounds"))?;
+    let single = if arm.patterns.len() == 1 {
+        arm.patterns.first()
+    } else {
+        None
+    };
     if index + 1 == arms.len() {
-        if let Some(info) = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned()
-            && let HirSwitchPattern::DotVariant { variant, bindings }
-            | HirSwitchPattern::EnumVariant {
-                variant, bindings, ..
-            } = &arm.pattern
-            && let Some(bindings) = bindings
+        if let Some(HirPattern::Variant {
+            variant, bindings, ..
+        }) = single
+            && !bindings.is_empty()
+            && let Some(info) = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned()
             && let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
         {
             bind_variant_fields(lowerer, scrutinee_value, &info, variant_index, bindings)?;
         }
         return lower_arm_value(lowerer, arm.body, as_return);
     }
-    if matches!(&arm.pattern, HirSwitchPattern::Wildcard) {
+    if matches!(single, Some(HirPattern::Wildcard(_))) {
         return lower_arm_value(lowerer, arm.body, as_return);
     }
-    let tagged = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned();
-    let mut tagged_arm: Option<(usize, Option<Vec<Option<SymId>>>)> = None;
-    let condition = if let Some(info) = &tagged {
-        match &arm.pattern {
-            HirSwitchPattern::DotVariant { variant, bindings }
-            | HirSwitchPattern::EnumVariant {
-                variant, bindings, ..
-            } => {
-                let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
-                else {
-                    return Err(LowerError::new("unknown enum variant in switch pattern"));
-                };
-                tagged_arm = Some((variant_index, bindings.clone()));
-                tagged_condition(lowerer, scrutinee_value, info, variant_index)?
-            }
-            _ => {
-                return Err(LowerError::new(
-                    "tagged union switch requires variant patterns",
-                ));
-            }
-        }
-    } else {
-        let pattern = pattern_condition(lowerer, &arm.pattern, scrutinee_ty)?;
-        let bool_ty = lowerer.builder.ty_bool();
-        lowerer
-            .builder
-            .emit_op(KirOp::CmpEq(scrutinee_value, pattern), vec![bool_ty])
-            .map_err(build_error)?[0]
-    };
+    let condition = arm_condition(lowerer, scrutinee_value, scrutinee_ty, &arm.patterns)?;
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
     let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    if let (Some(info), Some((variant_index, Some(bindings)))) = (&tagged, &tagged_arm) {
-        bind_variant_fields(lowerer, scrutinee_value, info, *variant_index, bindings)?;
+    if let Some(HirPattern::Variant {
+        variant, bindings, ..
+    }) = single
+        && !bindings.is_empty()
+        && let Some(info) = tagged_enum_info(lowerer.arena, scrutinee_ty).cloned()
+        && let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
+    {
+        bind_variant_fields(lowerer, scrutinee_value, &info, variant_index, bindings)?;
     }
     let then_value = lower_arm_value(lowerer, arm.body, as_return)?;
     let then_state = state_value(lowerer)?;
@@ -3279,41 +3306,230 @@ fn lower_arm_return(lowerer: &mut Lowerer<'_>, body: HirExprId) -> Result<KirVal
     }
 }
 
-fn pattern_condition(
+fn arm_condition(
     lowerer: &mut Lowerer<'_>,
-    pattern: &HirSwitchPattern,
+    scrutinee_value: KirValId,
     scrutinee_ty: &MonoTy,
+    patterns: &[HirPattern],
 ) -> Result<KirValId, LowerError> {
-    match pattern {
-        HirSwitchPattern::Wildcard => lowerer.builder.emit_const_bool(true).map_err(build_error),
-        HirSwitchPattern::BoolLit(value) => {
-            lowerer.builder.emit_const_bool(*value).map_err(build_error)
-        }
-        HirSwitchPattern::IntLit(value) => {
-            let ty_id = kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty);
-            lowerer
+    let bool_ty = lowerer.builder.ty_bool();
+    let mut accumulator: Option<KirValId> = None;
+    for pattern in patterns {
+        let condition = match pattern {
+            HirPattern::Wildcard(_) => {
+                lowerer.builder.emit_const_bool(true).map_err(build_error)?
+            }
+            HirPattern::IntLit(value, _) => {
+                let ty_id = kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty);
+                let constant = lowerer
+                    .builder
+                    .emit_const_int(ty_id, *value)
+                    .map_err(build_error)?;
+                lowerer
+                    .builder
+                    .emit_op(KirOp::CmpEq(scrutinee_value, constant), vec![bool_ty])
+                    .map_err(build_error)?[0]
+            }
+            HirPattern::ByteLit(value, _) => {
+                let ty_id = lowerer.builder.ty_u8();
+                let constant = lowerer
+                    .builder
+                    .emit_const_int(ty_id, i128::from(*value))
+                    .map_err(build_error)?;
+                lowerer
+                    .builder
+                    .emit_op(KirOp::CmpEq(scrutinee_value, constant), vec![bool_ty])
+                    .map_err(build_error)?[0]
+            }
+            HirPattern::BoolLit(value, _) => {
+                let constant = lowerer
+                    .builder
+                    .emit_const_bool(*value)
+                    .map_err(build_error)?;
+                lowerer
+                    .builder
+                    .emit_op(KirOp::CmpEq(scrutinee_value, constant), vec![bool_ty])
+                    .map_err(build_error)?[0]
+            }
+            HirPattern::StrLit(text, _) => str_eq_lit(lowerer, scrutinee_value, text.as_bytes())?,
+            HirPattern::Range {
+                start,
+                end,
+                inclusive,
+                is_byte,
+                ..
+            } => {
+                let ty_id = if *is_byte {
+                    lowerer.builder.ty_u8()
+                } else {
+                    kir_scalar_from_mono(&mut lowerer.builder, scrutinee_ty)
+                };
+                let start_const = lowerer
+                    .builder
+                    .emit_const_int(ty_id, *start)
+                    .map_err(build_error)?;
+                let end_const = lowerer
+                    .builder
+                    .emit_const_int(ty_id, *end)
+                    .map_err(build_error)?;
+                let ge = lowerer
+                    .builder
+                    .emit_op(KirOp::CmpSge(scrutinee_value, start_const), vec![bool_ty])
+                    .map_err(build_error)?[0];
+                let bound = if *inclusive {
+                    lowerer
+                        .builder
+                        .emit_op(KirOp::CmpSle(scrutinee_value, end_const), vec![bool_ty])
+                        .map_err(build_error)?[0]
+                } else {
+                    lowerer
+                        .builder
+                        .emit_op(KirOp::CmpSlt(scrutinee_value, end_const), vec![bool_ty])
+                        .map_err(build_error)?[0]
+                };
+                lowerer
+                    .builder
+                    .emit_op(KirOp::BitAnd(ge, bound), vec![bool_ty])
+                    .map_err(build_error)?[0]
+            }
+            HirPattern::Variant { variant, .. } | HirPattern::Ident(variant, _) => {
+                let MonoTy::Enum(id) = scrutinee_ty else {
+                    return Err(LowerError::new(
+                        "tagged union switch requires variant patterns",
+                    ));
+                };
+                let info = lowerer
+                    .arena
+                    .enum_info(*id)
+                    .cloned()
+                    .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
+                let Some(variant_index) = info.variants.iter().position(|item| item.0 == *variant)
+                else {
+                    return Err(LowerError::new("unknown enum variant in switch pattern"));
+                };
+                if info.is_tagged_union {
+                    tagged_condition(lowerer, scrutinee_value, &info, variant_index)?
+                } else {
+                    let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
+                    let constant = lowerer
+                        .builder
+                        .emit_const_int(ty_id, variant_index as i128)
+                        .map_err(build_error)?;
+                    lowerer
+                        .builder
+                        .emit_op(KirOp::CmpEq(scrutinee_value, constant), vec![bool_ty])
+                        .map_err(build_error)?[0]
+                }
+            }
+        };
+        accumulator = Some(match accumulator {
+            None => condition,
+            Some(previous) => lowerer
                 .builder
-                .emit_const_int(ty_id, *value)
-                .map_err(build_error)
-        }
-        HirSwitchPattern::DotVariant { variant, .. }
-        | HirSwitchPattern::EnumVariant { variant, .. } => {
-            let MonoTy::Enum(enum_id) = scrutinee_ty else {
-                return Err(LowerError::new("enum pattern requires an enum scrutinee"));
-            };
-            let info = lowerer
-                .arena
-                .enum_info(*enum_id)
-                .cloned()
-                .ok_or_else(|| LowerError::new("enum declaration is missing"))?;
-            let Some(index) = info.variants.iter().position(|item| item.0 == *variant) else {
-                return Err(LowerError::new("unknown enum variant in switch pattern"));
-            };
-            let ty_id = kir_scalar_from_mono(&mut lowerer.builder, &info.backing_ty);
-            lowerer
-                .builder
-                .emit_const_int(ty_id, index as i128)
-                .map_err(build_error)
-        }
+                .emit_op(KirOp::BitOr(previous, condition), vec![bool_ty])
+                .map_err(build_error)?[0],
+        });
     }
+    match accumulator {
+        Some(value) => Ok(value),
+        None => lowerer.builder.emit_const_bool(true).map_err(build_error),
+    }
+}
+
+fn str_eq_lit(
+    lowerer: &mut Lowerer<'_>,
+    slice_value: KirValId,
+    lit: &[u8],
+) -> Result<KirValId, LowerError> {
+    let bool_ty = lowerer.builder.ty_bool();
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let length = lowerer
+        .builder
+        .emit_op(KirOp::SliceLen(slice_value), vec![usize_ty])
+        .map_err(build_error)?[0];
+    let expected = lowerer
+        .builder
+        .emit_const_int(usize_ty, lit.len() as i128)
+        .map_err(build_error)?;
+    let len_ok = lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(length, expected), vec![bool_ty])
+        .map_err(build_error)?[0];
+    if lit.is_empty() {
+        return Ok(len_ok);
+    }
+    let elem_ty = lowerer.builder.ty_u8();
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: elem_ty,
+        mutable: false,
+    });
+    let base = lowerer
+        .builder
+        .emit_op(KirOp::SlicePtr(slice_value), vec![ptr_ty])
+        .map_err(build_error)?[0];
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let mut acc = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+    for (index, byte) in lit.iter().enumerate() {
+        let index_value = lowerer
+            .builder
+            .emit_const_int(usize_ty, index as i128)
+            .map_err(build_error)?;
+        let pointer = lowerer
+            .builder
+            .emit_op(
+                KirOp::ElemPtr {
+                    base_ptr: base,
+                    index: index_value,
+                    elem_stride: 1,
+                },
+                vec![ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        let loaded = load(lowerer, pointer, MonoTy::U8)?;
+        let expected_byte = lowerer
+            .builder
+            .emit_const_int(elem_ty, i128::from(*byte))
+            .map_err(build_error)?;
+        let equal = lowerer
+            .builder
+            .emit_op(KirOp::CmpEq(loaded, expected_byte), vec![bool_ty])
+            .map_err(build_error)?[0];
+        acc = lowerer
+            .builder
+            .emit_op(KirOp::BitAnd(acc, equal), vec![bool_ty])
+            .map_err(build_error)?[0];
+    }
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![acc, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let miss = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![miss, else_state])
+        .map_err(build_error)?;
+
+    emit_gamma_typed(
+        lowerer,
+        len_ok,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        bool_ty,
+    )
 }
