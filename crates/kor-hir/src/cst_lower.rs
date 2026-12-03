@@ -10,7 +10,7 @@ use crate::hir::{
     BinaryOp, DeferKind, HirBlock, HirElse, HirEnumDecl, HirEnumVariant, HirExpr, HirExprId,
     HirExprKind, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId, HirGenericParam,
     HirGenericParamKind, HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirModule,
-    HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirSwitchPattern, HirTypeAliasDecl, HirTypeDecl,
+    HirPattern, HirStmt, HirStmtId, HirStmtKind, HirSwitchArm, HirTypeAliasDecl, HirTypeDecl,
     UnaryOp,
 };
 use crate::item::{
@@ -1172,13 +1172,16 @@ impl HirLowerer<'_> {
                 })
                 .unwrap_or_else(|| self.interner.intern("<missing>"));
             let fields = struct_lit
-                .field_inits()
+                .struct_field_inits()
                 .filter_map(|field| {
                     let name = self.interner.intern(field.name()?.text());
-                    let value = field
-                        .value()
-                        .map(|expression| self.lower_expr(&expression))
-                        .unwrap_or_else(|| self.lower_missing(span));
+                    let value = match field.value() {
+                        Some(expression) => self.lower_expr(&expression),
+                        None => self.module.exprs.alloc(HirExpr {
+                            span,
+                            kind: HirExprKind::LocalRef(name),
+                        }),
+                    };
                     Some((name, value))
                 })
                 .collect();
@@ -1338,16 +1341,22 @@ impl HirLowerer<'_> {
                 .index()
                 .and_then(|expression| expression.range_expr())
             {
+                let op_start = range.op().map(|token| token.text_range().start());
+                let first_start = range
+                    .start()
+                    .map(|expression| expression.syntax().text_range().start());
+                let open_start =
+                    matches!((op_start, first_start), (Some(op), Some(first)) if first > op);
+                let start_expr = if open_start { None } else { range.start() };
+                let end_expr = if open_start {
+                    range.start()
+                } else {
+                    range.end()
+                };
                 HirExprKind::SubSlice {
                     base,
-                    start: range
-                        .start()
-                        .map(|expression| self.lower_expr(&expression))
-                        .unwrap_or_else(|| self.lower_missing(span)),
-                    end: range
-                        .end()
-                        .map(|expression| self.lower_expr(&expression))
-                        .unwrap_or_else(|| self.lower_missing(span)),
+                    start: start_expr.map(|expression| self.lower_expr(&expression)),
+                    end: end_expr.map(|expression| self.lower_expr(&expression)),
                     inclusive: range.op().map(|token| token.kind()) == Some(SyntaxKind::DotDotEq),
                 }
             } else {
@@ -1381,6 +1390,12 @@ impl HirLowerer<'_> {
                     .base()
                     .map(|expression| self.lower_expr(&expression))
                     .unwrap_or_else(|| self.lower_missing(span)),
+            )
+        } else if let Some(dot) = expression.dot_variant() {
+            HirExprKind::DotVariant(
+                dot.name()
+                    .map(|token| self.interner.intern(token.text()))
+                    .unwrap_or_else(|| self.interner.intern("<missing>")),
             )
         } else {
             HirExprKind::Missing
@@ -1450,10 +1465,10 @@ impl HirLowerer<'_> {
 
     fn lower_switch_arm(&mut self, arm: &ast::SwitchArm) -> HirSwitchArm {
         let span = span_of(arm.syntax());
-        let pattern = arm
-            .pattern()
-            .map(|pattern| self.lower_switch_pattern(&pattern))
-            .unwrap_or(HirSwitchPattern::Wildcard);
+        let patterns = arm
+            .patterns()
+            .map(|pattern| self.lower_pattern(&pattern))
+            .collect::<Vec<_>>();
         let body = arm
             .syntax()
             .children()
@@ -1462,13 +1477,34 @@ impl HirLowerer<'_> {
             .map(|expression| self.lower_expr(&expression))
             .unwrap_or_else(|| self.lower_missing(span));
         HirSwitchArm {
-            pattern,
+            patterns,
             body,
             span,
         }
     }
 
-    fn lower_switch_pattern(&mut self, pattern: &ast::SwitchPattern) -> HirSwitchPattern {
+    fn lower_pattern(&mut self, pattern: &ast::Pattern) -> HirPattern {
+        let span = span_of(pattern.syntax());
+        if pattern.wildcard_pattern().is_some() {
+            return HirPattern::Wildcard(span);
+        }
+        if let Some(range) = pattern.range_pattern() {
+            let (start, _) = range
+                .start()
+                .map(|bound| self.pattern_bound_value(&bound))
+                .unwrap_or((0, false));
+            let (end, end_byte) = range
+                .end()
+                .map(|bound| self.pattern_bound_value(&bound))
+                .unwrap_or((0, false));
+            return HirPattern::Range {
+                start,
+                end,
+                inclusive: range.op().map(|token| token.kind()) == Some(SyntaxKind::DotDotEq),
+                is_byte: end_byte,
+                span,
+            };
+        }
         if let Some(variant) = pattern.variant_pattern() {
             let bindings = variant
                 .pattern_bindings()
@@ -1486,9 +1522,11 @@ impl HirLowerer<'_> {
                 .and_then(|path| ast::DotVariant::cast(path.clone()))
                 && let Some(name) = dot.name()
             {
-                return HirSwitchPattern::DotVariant {
+                return HirPattern::Variant {
+                    enum_name: None,
                     variant: self.interner.intern(name.text()),
-                    bindings: Some(bindings),
+                    bindings,
+                    span,
                 };
             }
             if let Some(qual) = path
@@ -1496,36 +1534,55 @@ impl HirLowerer<'_> {
                 .and_then(|path| ast::QualIdent::cast(path.clone()))
             {
                 let text = qual.syntax().text().to_string();
-                let parts = text
-                    .split('.')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>();
-                if let [enum_name, variant] = parts.as_slice() {
-                    return HirSwitchPattern::EnumVariant {
-                        enum_name: self.interner.intern(enum_name),
-                        variant: self.interner.intern(variant),
-                        bindings: Some(bindings),
-                    };
-                }
-                if let [name] = parts.as_slice() {
-                    return HirSwitchPattern::DotVariant {
-                        variant: self.interner.intern(name),
-                        bindings: Some(bindings),
+                if let Some((enum_name, variant)) = text.split_once('.') {
+                    return HirPattern::Variant {
+                        enum_name: Some(self.interner.intern(enum_name.trim())),
+                        variant: self.interner.intern(variant.trim()),
+                        bindings,
+                        span,
                     };
                 }
             }
-            return HirSwitchPattern::Wildcard;
+            return HirPattern::Wildcard(span);
         }
-        if let Some(variant) = pattern.dot_variant()
-            && let Some(name) = variant.name()
-        {
-            return HirSwitchPattern::DotVariant {
-                variant: self.interner.intern(name.text()),
-                bindings: None,
-            };
+        if let Some(literal_pattern) = pattern.literal_pattern() {
+            if let Some(bound) = literal_pattern
+                .syntax()
+                .children()
+                .find_map(ast::PatternBound::cast)
+            {
+                let (value, is_byte) = self.pattern_bound_value(&bound);
+                return if is_byte {
+                    HirPattern::ByteLit(value as u8, span)
+                } else {
+                    HirPattern::IntLit(value, span)
+                };
+            }
+            if let Some(literal) = literal_pattern.literal() {
+                if literal.true_().is_some() {
+                    return HirPattern::BoolLit(true, span);
+                }
+                if literal.false_().is_some() {
+                    return HirPattern::BoolLit(false, span);
+                }
+                if let Some(token) = literal.int_number() {
+                    return HirPattern::IntLit(parse_int(token.text()).unwrap_or(0), span);
+                }
+                if let Some(token) = literal.byte_lit() {
+                    return HirPattern::ByteLit(parse_byte_literal(token.text()), span);
+                }
+                if let Some(token) = literal.string() {
+                    let text = token.text();
+                    let inner = text
+                        .strip_prefix('"')
+                        .and_then(|text| text.strip_suffix('"'))
+                        .unwrap_or(text);
+                    return HirPattern::StrLit(inner.to_string(), span);
+                }
+            }
+            return HirPattern::Wildcard(span);
         }
-        if let Some(qual) = pattern.qual_ident() {
+        if let Some(qual) = pattern.ident_pattern().and_then(|ident| ident.qual_ident()) {
             let text = qual.syntax().text().to_string();
             let parts = text
                 .split('.')
@@ -1533,46 +1590,30 @@ impl HirLowerer<'_> {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>();
             return match parts.as_slice() {
-                ["_"] => HirSwitchPattern::Wildcard,
-                [name] => HirSwitchPattern::DotVariant {
-                    variant: self.interner.intern(name),
-                    bindings: None,
-                },
-                [enum_name, variant] => HirSwitchPattern::EnumVariant {
-                    enum_name: self.interner.intern(enum_name),
+                [name] => HirPattern::Ident(self.interner.intern(name), span),
+                [enum_name, variant] => HirPattern::Variant {
+                    enum_name: Some(self.interner.intern(enum_name)),
                     variant: self.interner.intern(variant),
-                    bindings: None,
+                    bindings: Vec::new(),
+                    span,
                 },
-                _ => HirSwitchPattern::Wildcard,
+                _ => HirPattern::Wildcard(span),
             };
         }
-        if let Some(literal) = pattern.literal() {
-            if literal.true_().is_some() {
-                return HirSwitchPattern::BoolLit(true);
-            }
-            if literal.false_().is_some() {
-                return HirSwitchPattern::BoolLit(false);
-            }
-            if let Some(token) = literal.int_number() {
-                return HirSwitchPattern::IntLit(parse_int(token.text()).unwrap_or(0));
-            }
-            if let Some(token) = literal.byte_lit() {
-                return HirSwitchPattern::IntLit(i128::from(parse_byte_literal(token.text())));
-            }
-        }
-        if let Some(prefix) = pattern.prefix_expr()
-            && let Some(literal) = prefix.operand().and_then(|operand| operand.literal())
-            && let Some(token) = literal.int_number()
-        {
+        HirPattern::Wildcard(span)
+    }
+
+    fn pattern_bound_value(&mut self, bound: &ast::PatternBound) -> (i128, bool) {
+        let negative = bound.minus().is_some();
+        if let Some(token) = bound.int_number() {
             let magnitude = parse_int(token.text()).unwrap_or(0);
-            let signed = if prefix.op().map(|token| token.kind()) == Some(SyntaxKind::Minus) {
-                -magnitude
-            } else {
-                magnitude
-            };
-            return HirSwitchPattern::IntLit(signed);
+            return (if negative { -magnitude } else { magnitude }, false);
         }
-        HirSwitchPattern::Wildcard
+        if let Some(token) = bound.byte_lit() {
+            let value = i128::from(parse_byte_literal(token.text()));
+            return (if negative { -value } else { value }, true);
+        }
+        (0, false)
     }
 
     fn lower_literal(&mut self, literal: &ast::Literal, span: TextSpan) -> HirExprKind {

@@ -74,8 +74,8 @@ pub enum HirExprKind {
     },
     SubSlice {
         base: HirExprId,
-        start: HirExprId,
-        end: HirExprId,
+        start: Option<HirExprId>,
+        end: Option<HirExprId>,
         inclusive: bool,
     },
     Range {
@@ -96,6 +96,7 @@ pub enum HirExprKind {
     Deref(HirExprId),
     Move(HirExprId),
     Inout(HirExprId),
+    DotVariant(SymId),
     StructLit {
         type_name: SymId,
         type_args: Vec<HirGenericArg>,
@@ -186,25 +187,32 @@ pub enum HirElse {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirSwitchArm {
-    pub pattern: HirSwitchPattern,
+    pub patterns: Vec<HirPattern>,
     pub body: HirExprId,
     pub span: TextSpan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HirSwitchPattern {
-    Wildcard,
-    DotVariant {
-        variant: SymId,
-        bindings: Option<Vec<Option<SymId>>>,
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirPattern {
+    Wildcard(TextSpan),
+    IntLit(i128, TextSpan),
+    ByteLit(u8, TextSpan),
+    BoolLit(bool, TextSpan),
+    StrLit(String, TextSpan),
+    Range {
+        start: i128,
+        end: i128,
+        inclusive: bool,
+        is_byte: bool,
+        span: TextSpan,
     },
-    EnumVariant {
-        enum_name: SymId,
+    Variant {
+        enum_name: Option<SymId>,
         variant: SymId,
-        bindings: Option<Vec<Option<SymId>>>,
+        bindings: Vec<Option<SymId>>,
+        span: TextSpan,
     },
-    BoolLit(bool),
-    IntLit(i128),
+    Ident(SymId, TextSpan),
 }
 
 #[derive(Debug, Clone, PartialEq)]
