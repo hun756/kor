@@ -1433,7 +1433,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(1), Some(&"7"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"18"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"22"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"10"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1577,7 +1577,7 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    assert_eq!(tokens.get(1), Some(&"18"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"22"), "{stdout}");
     assert!(
         tokens
             .get(2)
