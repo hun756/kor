@@ -1,6 +1,7 @@
 //! Enum and type table construction from HIR summaries.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use kor_base::{Arena, FileId, Interner, SymId};
 use kor_diag::{DiagCode, DiagnosticBag};
@@ -8,6 +9,69 @@ use kor_hir::{ArrayLenSummary, HirGenericArg, HirModule, TypeRefSummary};
 
 use crate::layout::{self, GenericBinding, TypeId, align_up};
 use crate::ty::{ArrayLen, ConstVal, EnumId, EnumInfo, EnumVariantInfo, GenericArgVal, Ty};
+
+/// An empty type-id table, for resolution passes that predate type construction.
+pub(crate) static NO_TYPE_IDS: LazyLock<BTreeMap<SymId, TypeId>> = LazyLock::new(BTreeMap::new);
+/// An empty enum-id table, for resolution passes that predate enum construction.
+pub(crate) static NO_ENUM_IDS: LazyLock<BTreeMap<SymId, EnumId>> = LazyLock::new(BTreeMap::new);
+/// An empty unit table, for resolutions where dimensional units are not in scope.
+pub(crate) static NO_UNITS: LazyLock<BTreeMap<String, Ty>> = LazyLock::new(BTreeMap::new);
+/// An empty meta-const table.
+pub(crate) static NO_META: LazyLock<BTreeMap<SymId, ConstVal>> = LazyLock::new(BTreeMap::new);
+/// An empty generic-binding table, i.e. a resolution outside any generic context.
+pub(crate) static NO_GENERICS: LazyLock<BTreeMap<SymId, GenericBinding>> =
+    LazyLock::new(BTreeMap::new);
+/// An empty alias table.
+pub(crate) static NO_ALIASES: LazyLock<BTreeMap<SymId, Ty>> = LazyLock::new(BTreeMap::new);
+/// An empty imported-alias table.
+pub(crate) static NO_MODULE_ALIASES: LazyLock<BTreeMap<(SymId, SymId), Ty>> =
+    LazyLock::new(BTreeMap::new);
+
+/// The symbol tables a type reference resolves against.
+///
+/// Every field is a read-only lookup shared by the whole table-building phase.
+/// Bundling them keeps the resolution helpers narrow and makes it impossible to
+/// pass the tables in the wrong order.
+pub(crate) struct TypeResolveCtx<'a> {
+    pub(crate) type_ids: &'a BTreeMap<SymId, TypeId>,
+    pub(crate) enum_ids: &'a BTreeMap<SymId, EnumId>,
+    pub(crate) interner: &'a Interner,
+    pub(crate) units: &'a BTreeMap<String, Ty>,
+    pub(crate) meta: &'a BTreeMap<SymId, ConstVal>,
+    pub(crate) aliases: &'a BTreeMap<SymId, Ty>,
+    pub(crate) module_aliases: &'a BTreeMap<(SymId, SymId), Ty>,
+}
+
+impl<'a> TypeResolveCtx<'a> {
+    /// A context whose tables are all empty; real fields are layered on with
+    /// functional-update syntax at the call site.
+    pub(crate) fn bare(interner: &'a Interner) -> TypeResolveCtx<'a> {
+        TypeResolveCtx {
+            type_ids: &NO_TYPE_IDS,
+            enum_ids: &NO_ENUM_IDS,
+            interner,
+            units: &NO_UNITS,
+            meta: &NO_META,
+            aliases: &NO_ALIASES,
+            module_aliases: &NO_MODULE_ALIASES,
+        }
+    }
+
+    /// Resolves `summary` with no generic bindings in scope.
+    pub(crate) fn resolve(&self, summary: Option<&TypeRefSummary>) -> Ty {
+        ty_from_summary(self, summary, &NO_GENERICS)
+    }
+}
+
+/// Inputs for [`fill_enum_table`]: the declarations plus the tables variant
+/// payloads resolve against.
+pub(crate) struct EnumTableCtx<'a> {
+    pub(crate) hir: &'a HirModule,
+    pub(crate) ids: &'a BTreeMap<SymId, EnumId>,
+    pub(crate) types: &'a Arena<layout::TypeInfo>,
+    pub(crate) resolve: TypeResolveCtx<'a>,
+    pub(crate) file: FileId,
+}
 
 /// Creates the enum arena with ids before any type resolution happens.
 pub(crate) fn build_enum_ids(hir: &HirModule) -> (Arena<EnumInfo>, BTreeMap<SymId, EnumId>) {
@@ -43,43 +107,24 @@ pub(crate) fn build_enum_ids(hir: &HirModule) -> (Arena<EnumInfo>, BTreeMap<SymI
 }
 
 /// Resolves variant payloads and computes scalar or tagged-union layouts.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_enum_table(
-    hir: &HirModule,
+    tables: &EnumTableCtx<'_>,
     enums: &mut Arena<EnumInfo>,
-    ids: &BTreeMap<SymId, EnumId>,
-    types: &Arena<layout::TypeInfo>,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    interner: &Interner,
-    file: FileId,
     diagnostics: &mut DiagnosticBag,
 ) {
-    for (_, decl) in hir.enums.iter() {
-        let Some(&id) = ids.get(&decl.name) else {
+    for (_, decl) in tables.hir.enums.iter() {
+        let Some(&id) = tables.ids.get(&decl.name) else {
             continue;
         };
-        let generics = BTreeMap::new();
         let mut variants = Vec::with_capacity(decl.variants.len());
         for variant in &decl.variants {
             let mut fields = Vec::with_capacity(variant.fields.len());
             for summary in &variant.fields {
-                let ty = ty_from_summary_generics(
-                    Some(summary),
-                    type_ids,
-                    ids,
-                    interner,
-                    units,
-                    meta,
-                    &generics,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                );
+                let ty = tables.resolve.resolve(Some(summary));
                 if ty == Ty::Enum(id) {
                     diagnostics.error(
                         DiagCode::CyclicDefinition,
-                        file,
+                        tables.file,
                         variant.span.start,
                         variant.span.end,
                         "cyclic enum payload value type",
@@ -96,7 +141,7 @@ pub(crate) fn fill_enum_table(
             });
         }
         let backing = enums[id].backing.clone();
-        let (tag_size, tag_align) = layout::ty_size_align(&backing, types, enums);
+        let (tag_size, tag_align) = layout::ty_size_align(&backing, tables.types, enums);
         let tagged = variants.iter().any(|variant| !variant.fields.is_empty());
         let mut payload_offset = None;
         let mut variant_offsets = Vec::new();
@@ -105,7 +150,7 @@ pub(crate) fn fill_enum_table(
             let mut max_size = 0u32;
             let mut field_layouts = Vec::with_capacity(variants.len());
             for variant in &variants {
-                let layout = layout::layout_ty_list(&variant.fields, types, enums);
+                let layout = layout::layout_ty_list(&variant.fields, tables.types, enums);
                 max_align = max_align.max(layout.align);
                 max_size = max_size.max(layout.size);
                 field_layouts.push(layout);
@@ -137,68 +182,19 @@ pub(crate) fn fill_enum_table(
     }
 }
 
-pub(crate) fn ty_from_summary_with(
+/// Resolves one type reference summary against the tables in `ctx`.
+///
+/// `generics` shadows the named tables so a generic parameter wins over a type,
+/// enum or unit with the same spelling.
+pub(crate) fn ty_from_summary(
+    ctx: &TypeResolveCtx<'_>,
     summary: Option<&TypeRefSummary>,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
-) -> Ty {
-    ty_from_summary_generics(
-        summary,
-        type_ids,
-        enum_ids,
-        interner,
-        units,
-        meta,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ty_from_summary_aliased(
-    summary: Option<&TypeRefSummary>,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
     generics: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
-    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
-) -> Ty {
-    ty_from_summary_generics(
-        summary,
-        type_ids,
-        enum_ids,
-        interner,
-        units,
-        meta,
-        generics,
-        aliases,
-        module_aliases,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn ty_from_summary_generics(
-    summary: Option<&TypeRefSummary>,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    generics: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
-    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
 ) -> Ty {
     let Some(summary) = summary else {
         return Ty::Error;
     };
-    let symbol = interner.intern(summary.name.trim());
+    let symbol = ctx.interner.intern(summary.name.trim());
     if summary.array_len.is_none() && summary.slice.is_none() && !summary.pointer {
         if let Some(binding) = generics.get(&symbol) {
             let ty = match binding {
@@ -212,7 +208,7 @@ pub(crate) fn ty_from_summary_generics(
             };
         }
         if summary.type_args.is_empty()
-            && let Some(unit) = units.get(summary.name.trim())
+            && let Some(unit) = ctx.units.get(summary.name.trim())
         {
             let mut ty = unit.clone();
             if summary.optional {
@@ -226,27 +222,15 @@ pub(crate) fn ty_from_summary_generics(
         GenericBinding::Const { .. } => None,
     });
     let base = generic_base
-        .or_else(|| alias_target(&summary.name, aliases, module_aliases, interner))
-        .unwrap_or_else(|| ty_from_name(&summary.name, type_ids, enum_ids, interner));
+        .or_else(|| alias_target(&summary.name, ctx.aliases, ctx.module_aliases, ctx.interner))
+        .unwrap_or_else(|| ty_from_name(&summary.name, ctx.type_ids, ctx.enum_ids, ctx.interner));
     if !summary.type_args.is_empty()
         && let Ty::Aggregate(base_id) = base
     {
         let args = summary
             .type_args
             .iter()
-            .map(|arg| {
-                generic_arg_value(
-                    arg,
-                    type_ids,
-                    enum_ids,
-                    interner,
-                    units,
-                    meta,
-                    generics,
-                    aliases,
-                    module_aliases,
-                )
-            })
+            .map(|arg| generic_arg_value(ctx, arg, generics))
             .collect::<Vec<_>>();
         return Ty::GenericApp {
             base: base_id,
@@ -256,7 +240,7 @@ pub(crate) fn ty_from_summary_generics(
     let mut ty = if let Some(len) = &summary.array_len {
         Ty::Array {
             elem: Box::new(base),
-            len: eval_array_len(len, interner, generics, meta),
+            len: eval_array_len(len, ctx.interner, generics, ctx.meta),
         }
     } else if let Some(mutable) = summary.slice {
         Ty::Slice {
@@ -278,40 +262,23 @@ pub(crate) fn ty_from_summary_generics(
     ty
 }
 
-#[allow(clippy::too_many_arguments)]
 fn generic_arg_value(
+    ctx: &TypeResolveCtx<'_>,
     arg: &HirGenericArg,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
     generics: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
-    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
 ) -> GenericArgVal {
     match arg {
         HirGenericArg::Int(value) => GenericArgVal::Const(ConstVal::Int(*value)),
         HirGenericArg::Bool(value) => GenericArgVal::Const(ConstVal::Bool(*value)),
         HirGenericArg::Type(inner) => {
-            let symbol = interner.intern(inner.name.trim());
+            let symbol = ctx.interner.intern(inner.name.trim());
             if let Some(GenericBinding::Const { index, .. }) = generics.get(&symbol) {
                 return GenericArgVal::Const(ConstVal::Param(*index));
             }
-            if let Some(value) = meta.get(&symbol) {
+            if let Some(value) = ctx.meta.get(&symbol) {
                 return GenericArgVal::Const(value.clone());
             }
-            GenericArgVal::Ty(ty_from_summary_generics(
-                Some(inner),
-                type_ids,
-                enum_ids,
-                interner,
-                units,
-                meta,
-                generics,
-                aliases,
-                module_aliases,
-            ))
+            GenericArgVal::Ty(ty_from_summary(ctx, Some(inner), generics))
         }
     }
 }

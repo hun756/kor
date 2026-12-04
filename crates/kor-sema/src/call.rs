@@ -10,30 +10,51 @@ use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState, PlaceSegment};
 use crate::ty::{FunctionInfo, GenericArgVal, GenericParamInfo, Ty};
 
+/// One call site: the expression it belongs to, its operands, its explicit
+/// type arguments, and the span every diagnostic reported at the site uses.
+pub(crate) struct CallSite<'a> {
+    pub(crate) expr_id: HirExprId,
+    pub(crate) span: TextSpan,
+    pub(crate) args: &'a [HirExprId],
+    pub(crate) type_args: &'a [HirGenericArg],
+}
+
+impl<'a> CallSite<'a> {
+    pub(crate) fn new(
+        expr_id: HirExprId,
+        span: TextSpan,
+        args: &'a [HirExprId],
+        type_args: &'a [HirGenericArg],
+    ) -> CallSite<'a> {
+        CallSite {
+            expr_id,
+            span,
+            args,
+            type_args,
+        }
+    }
+}
+
 impl Checker<'_> {
     pub(crate) fn check_call(
         &mut self,
         callee: SymId,
-        type_args: &[HirGenericArg],
-        args: &[HirExprId],
-        expr_id: HirExprId,
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
-        if let Some(ty) = self.check_intrinsic_call(callee, type_args, args, expr_id, span, locals)
-        {
+        if let Some(ty) = self.check_intrinsic_call(callee, site, locals) {
             return ty;
         }
         if self.resolve(callee) == "consume" {
-            if args.len() != 1 {
+            if site.args.len() != 1 {
                 self.error(
                     DiagCode::TypeMismatch,
-                    span,
+                    site.span,
                     "consume expects exactly one move argument",
                 );
                 return Ty::Void;
             }
-            let arg = args[0];
+            let arg = site.args[0];
             let is_move = self
                 .hir
                 .exprs
@@ -42,7 +63,7 @@ impl Checker<'_> {
             if !is_move {
                 self.error(
                     DiagCode::ImplicitCopyOfMoveOnly,
-                    span,
+                    site.span,
                     "consume requires an explicit move",
                 );
             }
@@ -51,10 +72,10 @@ impl Checker<'_> {
         }
         let unit_name = self.resolve(callee);
         if let Some(unit_ty) = self.units.get(&unit_name).cloned() {
-            if args.len() != 1 {
+            if site.args.len() != 1 {
                 self.error(
                     DiagCode::TypeMismatch,
-                    span,
+                    site.span,
                     "unit constructor expects exactly one scalar argument",
                 );
                 return Ty::Error;
@@ -63,14 +84,14 @@ impl Checker<'_> {
                 Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => (**backing).clone(),
                 _ => return Ty::Error,
             };
-            let actual = self.check_expr(args[0], Some(backing.clone()), locals);
-            self.require_type(actual, backing, args[0]);
+            let actual = self.check_expr(site.args[0], Some(backing.clone()), locals);
+            self.require_type(actual, backing, site.args[0]);
             return unit_ty;
         }
         let Some(info) = self.functions.get(&callee).cloned() else {
             self.error(
                 DiagCode::UndefinedSymbol,
-                span,
+                site.span,
                 format!("undefined function `{}`", self.resolve(callee)),
             );
             return Ty::Error;
@@ -78,19 +99,19 @@ impl Checker<'_> {
         if self.current_func == Some(callee) && self.profiles.contains(PROFILE_GPU) {
             self.error(
                 DiagCode::ProfileConstructForbidden,
-                span,
+                site.span,
                 "gpu profile forbids direct recursion",
             );
         }
         if (info.is_extern || info.is_raw) && !self.in_raw_context {
             self.error(
                 DiagCode::RawOperationRequiresRawContext,
-                span,
+                site.span,
                 format!("calling `{}` requires a raw context", self.resolve(callee)),
             );
         }
         if !info.generic_params.is_empty() {
-            let concrete = self.resolve_generic_args(&info, type_args, args, span, locals);
+            let concrete = self.resolve_generic_args(&info, site, locals);
             let bounds = info
                 .generic_params
                 .iter()
@@ -101,29 +122,30 @@ impl Checker<'_> {
                 .collect::<Vec<_>>();
             for (arg, bound) in concrete.iter().zip(bounds.iter()) {
                 if let GenericArgVal::Ty(ty) = arg {
-                    self.check_bounds(ty, bound, span);
+                    self.check_bounds(ty, bound, site.span);
                 }
             }
-            self.instantiated_calls.insert(expr_id, concrete.clone());
+            self.instantiated_calls
+                .insert(site.expr_id, concrete.clone());
             let substituted = info.substituted(&concrete);
-            self.check_signature(&substituted, args, span, locals);
+            self.check_signature(&substituted, site, locals);
             return substituted.ret;
         }
-        self.check_signature(&info, args, span, locals);
+        self.check_signature(&info, site, locals);
         info.ret
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_intrinsic_call(
         &mut self,
         callee: SymId,
-        type_args: &[HirGenericArg],
-        args: &[HirExprId],
-        expr_id: HirExprId,
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Option<Ty> {
         let name = self.resolve(callee);
+        let expr_id = site.expr_id;
+        let span = site.span;
+        let type_args = site.type_args;
+        let args = site.args;
         match name.as_str() {
             "sizeOf" | "alignOf" => {
                 let Some(inner) = self.intrinsic_type_arg(type_args, span) else {
@@ -324,17 +346,14 @@ impl Checker<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_method_call(
         &mut self,
         receiver: HirExprId,
         method: SymId,
-        _type_args: &[HirGenericArg],
-        args: &[HirExprId],
-        expr_id: HirExprId,
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let span = site.span;
         let hir = self.hir;
         let receiver_expr = hir.exprs.get(receiver);
         let explicit_move =
@@ -388,7 +407,7 @@ impl Checker<'_> {
             && self.enum_ids.contains_key(name)
             && !locals.contains_key(name)
         {
-            return self.check_variant_construct(*name, method, args, expr_id, span, locals);
+            return self.check_variant_construct(*name, method, site, locals);
         }
         let static_inst = match receiver_expr.map(|expr| &expr.kind) {
             Some(HirExprKind::TypeInst { base, type_args }) => {
@@ -402,9 +421,8 @@ impl Checker<'_> {
             _ => None,
         };
         if !explicit_move && let Some((name, inst_args)) = static_inst {
-            return self.check_static_method_generic(
-                name, &inst_args, method, args, receiver, span, locals,
-            );
+            return self
+                .check_static_method_generic(name, &inst_args, method, receiver, site, locals);
         }
         if !explicit_move
             && let Some(HirExprKind::LocalRef(name)) = receiver_expr.map(|expr| &expr.kind)
@@ -423,7 +441,7 @@ impl Checker<'_> {
                 return Ty::Error;
             };
             let info = self.imported_check_info(&function);
-            self.check_signature(&info, args, span, locals);
+            self.check_signature(&info, site, locals);
             return info.ret;
         }
         if !explicit_move
@@ -431,7 +449,7 @@ impl Checker<'_> {
             && self.type_ids.contains_key(name)
             && !locals.contains_key(name)
         {
-            return self.check_static_method_call(*name, method, args, span, locals);
+            return self.check_static_method_call(*name, method, site, locals);
         }
 
         let receiver_ty = self.check_expr(target, None, locals);
@@ -455,7 +473,7 @@ impl Checker<'_> {
                         receiver_mode: required.receiver_mode.clone(),
                         generic_params: Vec::new(),
                     };
-                    self.check_signature(&info, args, span, locals);
+                    self.check_signature(&info, site, locals);
                     return info.ret;
                 }
             }
@@ -489,7 +507,7 @@ impl Checker<'_> {
             }
             let substituted = info.substituted(concrete);
             let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
-            self.check_receiver_mode(mode, target, explicit_move, args, span, locals);
+            self.check_receiver_mode(mode, target, explicit_move, site, locals);
             if info.receiver_mode == Some(ReceiverMode::Static) {
                 self.error(
                     DiagCode::TypeMismatch,
@@ -498,7 +516,7 @@ impl Checker<'_> {
                 );
                 return Ty::Error;
             }
-            self.check_signature(&substituted, args, span, locals);
+            self.check_signature(&substituted, site, locals);
             return substituted.ret;
         }
         let Some(owner) = self.type_info(&receiver_ty).map(|info| info.name) else {
@@ -535,7 +553,7 @@ impl Checker<'_> {
             return Ty::Error;
         }
         let mode = info.receiver_mode.clone().unwrap_or(ReceiverMode::In);
-        self.check_receiver_mode(mode, target, explicit_move, args, span, locals);
+        self.check_receiver_mode(mode, target, explicit_move, site, locals);
 
         if info.receiver_mode == Some(ReceiverMode::Static) {
             self.error(
@@ -545,7 +563,7 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        self.check_signature(&info, args, span, locals);
+        self.check_signature(&info, site, locals);
         info.ret
     }
 
@@ -554,10 +572,11 @@ impl Checker<'_> {
         mode: ReceiverMode,
         target: HirExprId,
         explicit_move: bool,
-        args: &[HirExprId],
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) {
+        let args = site.args;
+        let span = site.span;
         let receiver_path = self.place_path(target);
 
         if let Some(path) = &receiver_path {
@@ -660,16 +679,16 @@ impl Checker<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_variant_construct(
         &mut self,
         enum_name: SymId,
         variant: SymId,
-        args: &[HirExprId],
-        expr_id: HirExprId,
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let args = site.args;
+        let expr_id = site.expr_id;
+        let span = site.span;
         let Some(enum_id) = self.enum_ids.get(&enum_name).copied() else {
             return Ty::Error;
         };
@@ -711,17 +730,16 @@ impl Checker<'_> {
         Ty::Enum(enum_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_static_method_generic(
         &mut self,
         type_name: SymId,
         type_args: &[HirGenericArg],
         method: SymId,
-        args: &[HirExprId],
         receiver: HirExprId,
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let span = site.span;
         let Some(type_id) = self.type_ids.get(&type_name).copied() else {
             return Ty::Error;
         };
@@ -760,7 +778,7 @@ impl Checker<'_> {
             return Ty::Error;
         };
         let substituted = method_info.substituted(&concrete);
-        self.check_signature(&substituted, args, span, locals);
+        self.check_signature(&substituted, site, locals);
         substituted.ret
     }
 
@@ -768,10 +786,10 @@ impl Checker<'_> {
         &mut self,
         type_name: SymId,
         method: SymId,
-        args: &[HirExprId],
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let span = site.span;
         let Some(info) = self.methods.get(&(type_name, method)).cloned() else {
             self.error(
                 DiagCode::UndefinedSymbol,
@@ -803,17 +821,18 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
-        self.check_signature(&info, args, span, locals);
+        self.check_signature(&info, site, locals);
         info.ret
     }
 
     fn check_signature(
         &mut self,
         info: &FunctionInfo,
-        args: &[HirExprId],
-        span: TextSpan,
+        site: &CallSite<'_>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) {
+        let args = site.args;
+        let span = site.span;
         if !info.error_effects.is_empty() {
             self.observed_errors
                 .extend(info.error_effects.iter().copied());
