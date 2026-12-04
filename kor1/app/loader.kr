@@ -1,0 +1,265 @@
+@profile(.native)
+module app.loader
+
+import sys.rt { Str }
+import sys.fs { ByteBuf, FsErr, fileExists, readFile }
+import std.list { List }
+import std.interner { Interner }
+import std.map { SymMap }
+import std.str { StrBuf }
+import syntax.kind { Token }
+import syntax.tree { SyntaxTree, verifyLossless }
+import syntax.parser { parseFile }
+import hir.types { HirModule }
+import hir.lower { lowerToHir }
+import ws.manifest { WsManifest, parseWorkspace }
+import sema.check { SemaProgram, ingestModule, checkWorkspace }
+import sema.diag { SemaDiag }
+
+export linear class CheckResult {
+    export diags: List<SemaDiag>
+    export moduleCount: i32
+    export itemCount: i32
+    export importCount: i32
+    export parseFailed: bool
+    export entryMissing: bool
+
+    export move func free() {
+        (move this.diags).free()
+        consume(move this)
+    }
+}
+
+// Missing files and unexpected read errors both produce an empty buffer; the
+// loader treats an empty buffer as "nothing to load".
+func readIfExists(path: Str): ByteBuf ! Alloc + Fs {
+    if fileExists(path) == false {
+        return ByteBuf.withLen(0)
+    }
+    return readFile(path) catch ByteBuf.withLen(0)
+}
+
+// Parses one source, ingests it into the program and enqueues its imports.
+// Returns 0 on success, 1 on parse errors, 2 on lossless failure.
+export func loadSourceText(
+    inout prog: SemaProgram,
+    src: Str,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>
+): i32 ! Alloc {
+    let tree = parseFile(src, inout interner)
+    const lossless = verifyLossless(src, tree)
+    if lossless {
+        const parseErrors = tree.errorCount
+        let toks = List<Token>.withCapacity(256)
+        const tt = tree.tokens.asSlice()
+        let ti: usize = 0
+        while ti < tt.len {
+            toks.push(tt[ti])
+            ti += 1
+        }
+        const hir = lowerToHir(src, move tree, inout interner)
+        const _own = seen.insert(hir.moduleSym, 1)
+        let k: usize = 0
+        while k < hir.imports.len() {
+            const target = hir.imports.asSlice()[k].modulePathSym
+            if seen.insert(target, 1) == true {
+                pending.push(target)
+            }
+            k += 1
+        }
+        ingestModule(inout prog, src, toks.asSlice(), move hir, inout interner)
+        (move toks).free()
+        if parseErrors > 0 {
+            return 1
+        }
+        return 0
+    } else {
+        (move tree).free()
+        return 2
+    }
+}
+
+func dirOf(path: Str): Str {
+    let cut = path.len
+    while cut > 0 {
+        cut -= 1
+        const c = path[cut]
+        if c == b'/' || c == b'\\' {
+            return path[..cut]
+        }
+    }
+    return ""
+}
+
+func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Fs + Alloc {
+    let end = entryPath.len
+    while end > 0 {
+        end -= 1
+        const c = entryPath[end]
+        if c == b'/' || c == b'\\' {
+            break
+        }
+    }
+    loop {
+        const dir = entryPath[..end]
+        if dir.len > 0 {
+            let probe = StrBuf.new()
+            probe.pushStr(dir)
+            probe.pushStr("/kor.ws")
+            const ok = fileExists(probe.asStr())
+            (move probe).free()
+            if ok {
+                root.pushStr(dir)
+                return true
+            }
+        } else if fileExists("kor.ws") {
+            return true
+        }
+        if end == 0 {
+            break
+        }
+        end -= 1
+        while end > 0 {
+            const ch = entryPath[end]
+            if ch == b'/' || ch == b'\\' {
+                break
+            }
+            end -= 1
+        }
+    }
+    return false
+}
+
+func buildRel(modPath: Str, inout rel: StrBuf) ! Alloc {
+    for i in 0..modPath.len {
+        const c = modPath[i]
+        if c == b'.' {
+            rel.pushByte(b'/')
+        } else {
+            rel.pushByte(c)
+        }
+    }
+}
+
+// Tries `<root>/<rel><suffix>`; returns 0/1/2 like loadSourceText, -1 if the
+// candidate file does not exist.
+func loadCandidate(
+    root: Str,
+    rel: Str,
+    suffix: Str,
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>
+): i32 ! Alloc + Fs {
+    if root.len == 0 {
+        return -1
+    }
+    let path = StrBuf.new()
+    defer { (move path).free() }
+    path.pushStr(root)
+    path.pushByte(b'/')
+    path.pushStr(rel)
+    path.pushStr(suffix)
+    if fileExists(path.asStr()) == false {
+        return -1
+    }
+    const data = readIfExists(path.asStr())
+    const code = loadSourceText(inout prog, data.asSlice(), inout interner, inout pending, inout seen)
+    (move data).free()
+    return code
+}
+
+func tryLoadModule(
+    wsRoot: Str,
+    entryDir: Str,
+    modPath: Str,
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>
+): i32 ! Alloc + Fs {
+    let rel = StrBuf.new()
+    defer { (move rel).free() }
+    buildRel(modPath, inout rel)
+    const relStr = rel.asStr()
+    const c1 = loadCandidate(wsRoot, relStr, ".kr", inout prog, inout interner, inout pending, inout seen)
+    if c1 != -1 {
+        return c1
+    }
+    if entryDir.len > 0 && entryDir.len != wsRoot.len {
+        const c2 = loadCandidate(entryDir, relStr, ".kr", inout prog, inout interner, inout pending, inout seen)
+        if c2 != -1 {
+            return c2
+        }
+    }
+    return loadCandidate(wsRoot, relStr, "/mod.kr", inout prog, inout interner, inout pending, inout seen)
+}
+
+func loadManifest(root: Str, inout interner: Interner): WsManifest ! Alloc + Fs {
+    if root.len == 0 {
+        return parseWorkspace("", inout interner)
+    }
+    let path = StrBuf.new()
+    defer { (move path).free() }
+    path.pushStr(root)
+    path.pushStr("/kor.ws")
+    const data = readIfExists(path.asStr())
+    let ws = parseWorkspace(data.asSlice(), inout interner)
+    (move data).free()
+    return move ws
+}
+
+export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs {
+    let result = CheckResult {
+        diags: List<SemaDiag>.withCapacity(8),
+        moduleCount: 0,
+        itemCount: 0,
+        importCount: 0,
+        parseFailed: false,
+        entryMissing: false
+    }
+    const exists = fileExists(entryPath)
+    let rootBuf = StrBuf.new()
+    defer { (move rootBuf).free() }
+    const found = findWorkspaceRoot(entryPath, inout rootBuf)
+    const root = rootBuf.asStr()
+    const hasWs = found
+    const entryDir = dirOf(entryPath)
+    let ws = loadManifest(root, inout interner)
+    defer { (move ws).free() }
+    let prog = SemaProgram.new()
+    defer { (move prog).free() }
+    let pending = List<u32>.withCapacity(8)
+    defer { (move pending).free() }
+    let seen = SymMap<u32>.new()
+    defer { (move seen).free() }
+    if exists {
+        const entry = readIfExists(entryPath)
+        const entryCode = loadSourceText(inout prog, entry.asSlice(), inout interner, inout pending, inout seen)
+        (move entry).free()
+        if entryCode != 0 {
+            result.parseFailed = true
+        }
+        let qi: usize = 0
+        while qi < pending.len() {
+            const modSym = pending.asSlice()[qi]
+            qi += 1
+            const modPath = interner.resolve(modSym)
+            const code = tryLoadModule(root, entryDir, modPath, inout prog, inout interner, inout pending, inout seen)
+            if code == 1 || code == 2 {
+                result.parseFailed = true
+            }
+        }
+    } else {
+        result.entryMissing = true
+    }
+    let diags = checkWorkspace(inout prog, ws, hasWs, inout interner)
+    result.moduleCount = prog.modules.len().toI32()
+    result.itemCount = prog.items.len().toI32()
+    result.importCount = prog.imports.len().toI32()
+    result.diags = move diags
+    return result
+}

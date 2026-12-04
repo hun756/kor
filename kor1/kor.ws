@@ -23,7 +23,13 @@ workspace "kor1" {
         allow = ["std", "syntax"]
         ceilings = ["-Io", "-Fs"]
     }
+    layer sema {
+        modules = ["sema.diag", "sema.effects", "sema.check"]
+        allow = ["std", "syntax", "hir", "ws"]
+        ceilings = ["-Io", "-Fs"]
+    }
     layer app {
-        allow = ["sys", "std", "syntax", "hir", "ws"]
+        modules = ["app.loader", "app.main"]
+        allow = ["sys", "std", "syntax", "hir", "ws", "sema"]
     }
 }

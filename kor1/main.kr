@@ -13,6 +13,9 @@ import syntax.tree { SyntaxTree, verifyLossless }
 import hir.types { HirItem, HirItemKind, HirModule, Visibility }
 import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, parseWorkspace }
+import sema.diag { DiagKind, SemaDiag, diagCode }
+import sema.check { SemaProgram, checkWorkspace }
+import app.loader { CheckResult, loadSourceText, runAndCheck }
 
 func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
     const buf = try readFile(path)
@@ -293,6 +296,8 @@ func checkSymMaps(): i32 ! Alloc {
             kind: HirItemKind.Func,
             vis: Visibility.Export,
             nameSym: k,
+            ownerIdx: 0xFFFFFFFF,
+            effects: 0,
             sigStartTok: k.toUsize(),
             sigEndTok: k.toUsize() + 1,
             bodyStartTok: k.toUsize() + 2,
@@ -320,7 +325,7 @@ func checkSymMaps(): i32 ! Alloc {
     return 0
 }
 
-func checkWorkspace(): i32 ! Alloc {
+func checkWorkspaceManifest(): i32 ! Alloc {
     let interner = Interner.new()
     defer { (move interner).free() }
     const wsSrc = "workspace \"demo\" {\n    layer a {\n        modules = [\"a.one\", \"a.two\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"b.one\"]\n        allow = [\"a\"]\n        ceilings = [\"-Io\"]\n    }\n    layer c {\n        modules = []\n        allow = [\"a\", \"b\"]\n    }\n}\n"
@@ -356,6 +361,158 @@ func checkRecovery(): i32 ! Alloc {
     return 0
 }
 
+func runCheck(path: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const result = runAndCheck(path, inout interner)
+    defer { (move result).free() }
+    if result.entryMissing {
+        println("KOR1_CHECK_ENTRY_MISSING")
+        return 1
+    }
+    if result.parseFailed {
+        println("KOR1_CHECK_PARSE_FAIL")
+        return 1
+    }
+    if result.diags.len() == 0 {
+        print("KOR1_CHECK_OK ")
+        printI32(result.moduleCount)
+        print(" ")
+        printI32(result.itemCount)
+        print(" ")
+        printI32(result.importCount)
+        print(" ")
+        printI32(0)
+        println("")
+        return 0
+    }
+    let i: usize = 0
+    while i < result.diags.len() {
+        const d = result.diags.asSlice()[i]
+        print("KOR1_DIAG ")
+        print(diagCode(d.kind))
+        print(" ")
+        print(interner.resolve(d.modSym))
+        print(" ")
+        if d.subjectSym != 0 {
+            print(interner.resolve(d.subjectSym))
+        } else {
+            print("-")
+        }
+        println("")
+        i += 1
+    }
+    print("KOR1_CHECK_FAIL ")
+    printI32(result.diags.len().toI32())
+    println("")
+    return 1
+}
+
+func countDiag(diags: List<SemaDiag>, kind: DiagKind): i32 {
+    let count: i32 = 0
+    for i in 0..diags.len() {
+        if diags.asSlice()[i].kind == kind {
+            count += 1
+        }
+    }
+    return count
+}
+
+// In-memory checkWorkspace proofs: clean workspace plus E0561/E0570/E0572.
+func checkSema(inout interner: Interner): i32 ! Alloc {
+    // 1) valid two-module workspace
+    const wsOk = "workspace \"t\" {\n    layer core {\n        modules = [\"m.one\", \"m.two\"]\n        allow = []\n        ceilings = [\"-Io\", \"-Fs\"]\n    }\n}\n"
+    const oneOk = "module m.one\nexport func ping(): i32 => 1\n"
+    const twoOk = "module m.two\nimport m.one { ping }\nexport func pong(): i32 => ping()\n"
+    let ws = parseWorkspace(wsOk, inout interner)
+    let prog = SemaProgram.new()
+    let pending = List<u32>.withCapacity(4)
+    let seen = SymMap<u32>.new()
+    const e1 = loadSourceText(inout prog, oneOk, inout interner, inout pending, inout seen)
+    const e2 = loadSourceText(inout prog, twoOk, inout interner, inout pending, inout seen)
+    let fail: i32 = 0
+    if e1 != 0 || e2 != 0 {
+        fail = 1
+    }
+    if fail == 0 {
+        let dOk = checkWorkspace(inout prog, ws, true, inout interner)
+        if dOk.len() != 0 {
+            fail = 2
+        }
+        (move dOk).free()
+    }
+    (move prog).free()
+    (move pending).free()
+    (move seen).free()
+    (move ws).free()
+    if fail != 0 {
+        return fail
+    }
+
+    // 2) E0561: importing a private symbol
+    const wsPriv = "workspace \"t\" {\n    layer core {\n        modules = [\"m.pone\", \"m.ptwo\"]\n        allow = []\n    }\n}\n"
+    const onePriv = "module m.pone\nprivate func secret(): i32 => 7\nexport func open(): i32 => 7\n"
+    const twoPriv = "module m.ptwo\nimport m.pone { secret }\nexport func use(): i32 => secret()\n"
+    let ws2 = parseWorkspace(wsPriv, inout interner)
+    let prog2 = SemaProgram.new()
+    let pending2 = List<u32>.withCapacity(4)
+    let seen2 = SymMap<u32>.new()
+    const _a = loadSourceText(inout prog2, onePriv, inout interner, inout pending2, inout seen2)
+    const _b = loadSourceText(inout prog2, twoPriv, inout interner, inout pending2, inout seen2)
+    let dPriv = checkWorkspace(inout prog2, ws2, true, inout interner)
+    const privHits = countDiag(dPriv, DiagKind.PrivateImport)
+    (move dPriv).free()
+    (move prog2).free()
+    (move pending2).free()
+    (move seen2).free()
+    (move ws2).free()
+    if privHits != 1 {
+        return 3
+    }
+
+    // 3) E0570: import across layers without an allow edge
+    const wsLayer = "workspace \"t\" {\n    layer a {\n        modules = [\"l.a\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"l.b\"]\n        allow = []\n    }\n}\n"
+    const srcA = "module l.a\nexport func fa(): i32 => 1\n"
+    const srcB = "module l.b\nimport l.a { fa }\nexport func fb(): i32 => fa()\n"
+    let ws3 = parseWorkspace(wsLayer, inout interner)
+    let prog3 = SemaProgram.new()
+    let pending3 = List<u32>.withCapacity(4)
+    let seen3 = SymMap<u32>.new()
+    const _c = loadSourceText(inout prog3, srcA, inout interner, inout pending3, inout seen3)
+    const _d = loadSourceText(inout prog3, srcB, inout interner, inout pending3, inout seen3)
+    let dLayer = checkWorkspace(inout prog3, ws3, true, inout interner)
+    const layerHits = countDiag(dLayer, DiagKind.LayerViolation)
+    (move dLayer).free()
+    (move prog3).free()
+    (move pending3).free()
+    (move seen3).free()
+    (move ws3).free()
+    if layerHits != 1 {
+        return 4
+    }
+
+    // 4) E0572: -Io layer reaches an Io extern through a raw { } call
+    const wsCeil = "workspace \"t\" {\n    layer give {\n        modules = [\"e.give\"]\n        allow = []\n    }\n    layer take {\n        modules = [\"e.take\"]\n        allow = [\"give\"]\n        ceilings = [\"-Io\"]\n    }\n}\n"
+    const srcGive = "module e.give\nexport raw extern \"C\" func extWrite(p: u8*, n: usize): i32 ! Io\n"
+    const srcTake = "module e.take\nimport e.give { extWrite }\nfunc t2(): i32 => raw { extWrite(0, 0) }\n"
+    let ws4 = parseWorkspace(wsCeil, inout interner)
+    let prog4 = SemaProgram.new()
+    let pending4 = List<u32>.withCapacity(4)
+    let seen4 = SymMap<u32>.new()
+    const _e = loadSourceText(inout prog4, srcGive, inout interner, inout pending4, inout seen4)
+    const _f = loadSourceText(inout prog4, srcTake, inout interner, inout pending4, inout seen4)
+    let dCeil = checkWorkspace(inout prog4, ws4, true, inout interner)
+    const ceilHits = countDiag(dCeil, DiagKind.CeilingViolation)
+    (move dCeil).free()
+    (move prog4).free()
+    (move pending4).free()
+    (move seen4).free()
+    (move ws4).free()
+    if ceilHits < 1 {
+        return 5
+    }
+    return 0
+}
 func selftest(): i32 ! Alloc + Io {
     const rip = checkInterner()
     if rip != 0 {
@@ -379,7 +536,11 @@ func selftest(): i32 ! Alloc + Io {
     if rnodes != 0 {
         return 76 + rnodes
     }
-    const rws = checkWorkspace()
+    const rsema = checkSema(inout interner)
+    if rsema != 0 {
+        return 90 + rsema
+    }
+    const rws = checkWorkspaceManifest()
     if rws != 0 {
         return 80 + rws
     }
@@ -403,6 +564,9 @@ export func main(args: Str[]): i32 ! Alloc + Fs + Io {
     }
     if strEq(args[1], "ws") {
         return runWs(args[2]) catch 1
+    }
+    if strEq(args[1], "check") {
+        return runCheck(args[2])
     }
     return 1
 }
