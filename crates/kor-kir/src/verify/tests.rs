@@ -327,3 +327,52 @@ fn accepts_consumed_linear_value() {
     builder.finish_lambda(lambda, region);
     assert!(verify_module(&builder.finish(), u64::MAX).is_ok());
 }
+
+fn slice_bounds_module(state_is_mem: bool) -> Omega {
+    let mut builder = KirBuilder::new("slice-bounds");
+    let usize_ty = builder.ty(crate::types::KirType::Usize);
+    let mem_ty = builder.ty_state_mem();
+    let state_ty = if state_is_mem {
+        mem_ty
+    } else {
+        builder.ty_i32()
+    };
+    let start = builder.alloc_value(usize_ty);
+    let end = builder.alloc_value(usize_ty);
+    let len = builder.alloc_value(usize_ty);
+    let state = builder.alloc_value(state_ty);
+    let region = builder.begin_region(vec![start, end, len, state]).unwrap();
+    let next_state = builder
+        .emit_op(
+            KirOp::SliceBoundsCheck {
+                start,
+                end,
+                len,
+                inclusive: true,
+                state,
+            },
+            vec![mem_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![next_state]).unwrap();
+    let sig = builder.ty_fn_sig(vec![usize_ty, usize_ty, usize_ty, state_ty], vec![mem_ty]);
+    let lambda = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_slice_bounds_check_over_mem_state() {
+    assert!(verify_module(&slice_bounds_module(true), u64::MAX).is_ok());
+}
+
+#[test]
+fn rejects_slice_bounds_check_with_non_mem_state_with_k0110() {
+    let errors = verify_module(&slice_bounds_module(false), u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch
+                && error.message.starts_with("SliceBoundsCheck"))
+    );
+}
