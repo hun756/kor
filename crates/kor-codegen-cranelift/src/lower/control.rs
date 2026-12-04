@@ -1,6 +1,6 @@
-//! Gamma/Theta region control flow and cross-lambda calls.
+//! Gamma/Theta region control flow.
 
-use kor_kir::{KirLambdaId, KirRegionId, KirValId};
+use kor_kir::{KirRegionId, KirValId};
 
 use cranelift_codegen::ir::InstBuilder;
 
@@ -217,44 +217,6 @@ impl FunctionLowerer<'_, '_, '_> {
         if next != exit_params.len() {
             return Err(CodegenError::UnsupportedOp(
                 "Theta result parameter arity mismatch".into(),
-            ));
-        }
-        Ok(NodeOutcome {
-            values,
-            terminated: false,
-        })
-    }
-
-    pub(super) fn lower_call(
-        &mut self,
-        callee: KirLambdaId,
-        args: &[KirValId],
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
-            CodegenError::UnsupportedOp("call target is not declared in this module".into())
-        })?;
-        let mut call_args = Vec::new();
-        for arg in args {
-            let lowered = self.value(*arg)?;
-            call_args.extend(self.abi_flatten(*arg, lowered)?);
-        }
-        let call = self.builder.ins().call(func_ref, &call_args);
-        let call_results = self.builder.inst_results(call).to_vec();
-        let mut values = Vec::with_capacity(results.len());
-        let mut next = 0usize;
-        for result in results {
-            let components = self.abi_component_types(*result)?;
-            let end = next + components.len();
-            let slice = call_results
-                .get(next..end)
-                .ok_or_else(|| CodegenError::UnsupportedOp("call result arity mismatch".into()))?;
-            values.push(self.abi_unpack(*result, slice)?);
-            next = end;
-        }
-        if next != call_results.len() {
-            return Err(CodegenError::UnsupportedOp(
-                "call result arity mismatch".into(),
             ));
         }
         Ok(NodeOutcome {

@@ -1,4 +1,4 @@
-//! Scalar arithmetic, comparisons, and Result construction.
+//! Constants, integer and float arithmetic, comparisons, and casts.
 
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
@@ -6,8 +6,9 @@ use cranelift_codegen::ir::{InstBuilder, TrapCode, Type, Value, condcodes::IntCC
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
+use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
 
-use super::{FunctionLowerer, LoweredVal, NodeOutcome};
+use super::{single_lowered, single_scalar};
 
 #[derive(Copy, Clone)]
 enum SaturatingOp {
@@ -16,7 +17,7 @@ enum SaturatingOp {
 }
 
 impl FunctionLowerer<'_, '_, '_> {
-    pub(super) fn lower_op(
+    pub(super) fn lower_arith(
         &mut self,
         op: &KirOp,
         results: &[KirValId],
@@ -84,169 +85,7 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::CmpSle(a, b)
             | KirOp::CmpSgt(a, b)
             | KirOp::CmpSge(a, b) => self.lower_comparison(op, *a, *b, results),
-            KirOp::Gamma {
-                cond,
-                inputs,
-                branches,
-            } => self.lower_gamma(*cond, inputs, branches, results),
-            KirOp::Theta {
-                init_args,
-                body,
-                continue_cond_idx,
-            } => self.lower_theta(init_args, *body, *continue_cond_idx, results),
-            KirOp::Call { callee, args } => self.lower_call(*callee, args, results),
-            KirOp::StackSlot { elem_ty } => self.lower_stack_slot(*elem_ty, results),
-            KirOp::FieldPtr {
-                base_ptr,
-                byte_offset,
-                ..
-            } => self.lower_field_ptr(*base_ptr, *byte_offset, results),
-            KirOp::TagPtr { base_ptr } => self.lower_tag_ptr(*base_ptr, results),
-            KirOp::VariantFieldPtr {
-                base_ptr,
-                byte_offset,
-                ..
-            } => self.lower_variant_field_ptr(*base_ptr, *byte_offset, results),
-            KirOp::ExternCall { callee, args } => self.lower_extern_call(*callee, args, results),
-            KirOp::GlobalDataAddr { delta } => self.lower_global_data(*delta, results),
-            KirOp::PtrNull { ptr_ty } => self.lower_ptr_null(*ptr_ty, results),
-            KirOp::PtrIsNull(value) => self.lower_ptr_is_null(*value, results),
-            KirOp::PtrCast { ptr, .. } => {
-                let _ = self.single_result(results)?;
-                Ok(single_lowered(self.value(*ptr)?))
-            }
             KirOp::IntCast { val, dst_ty } => self.lower_int_cast(*val, *dst_ty, results),
-            KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
-            KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
-            KirOp::Consume(value) => {
-                let _ = self.value(*value)?;
-                Ok(NodeOutcome {
-                    values: vec![LoweredVal::Void; results.len()],
-                    terminated: false,
-                })
-            }
-            KirOp::OpaqueBarrier(value) => {
-                let _ = self.single_result(results)?;
-                Ok(single_lowered(self.value(*value)?))
-            }
-            KirOp::ResultOk { ok_val, result_ty } => {
-                self.lower_result_ok(*ok_val, *result_ty, results)
-            }
-            KirOp::ResultErr { err_val, result_ty } => {
-                self.lower_result_err(*err_val, *result_ty, results)
-            }
-            KirOp::ResultIsOk(value) => {
-                let _ = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Result { is_ok, .. } => Ok(single_scalar(is_ok)),
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "ResultIsOk operand is not a result value".into(),
-                    )),
-                }
-            }
-            KirOp::ResultUnwrapOk(value) => {
-                let result = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Result { ok_val, .. } => {
-                        Ok(single_lowered(self.scalar_or_void(result, ok_val)?))
-                    }
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "ResultUnwrapOk operand is not a result value".into(),
-                    )),
-                }
-            }
-            KirOp::ResultUnwrapErr(value) => {
-                let result = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Result { err_val, .. } => {
-                        Ok(single_lowered(self.scalar_or_void(result, Some(err_val))?))
-                    }
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "ResultUnwrapErr operand is not a result value".into(),
-                    )),
-                }
-            }
-            KirOp::ElemPtr {
-                base_ptr,
-                index,
-                elem_stride,
-            } => {
-                let _ = self.single_result(results)?;
-                let base = self.eval_operand(*base_ptr)?;
-                let index = self.eval_operand(*index)?;
-                let offset = self.builder.ins().imul_imm(index, i64::from(*elem_stride));
-                let ptr = self.builder.ins().iadd(base, offset);
-                Ok(single_scalar(ptr))
-            }
-            KirOp::BoundsCheck { index, len } => {
-                let index = self.eval_operand(*index)?;
-                let len = self.eval_operand(*len)?;
-                let out_of_bounds =
-                    self.builder
-                        .ins()
-                        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
-                self.builder
-                    .ins()
-                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
-                Ok(NodeOutcome {
-                    values: vec![LoweredVal::Void; results.len()],
-                    terminated: false,
-                })
-            }
-            KirOp::SliceBoundsCheck {
-                start,
-                end,
-                len,
-                inclusive,
-                state,
-            } => {
-                let _ = state;
-                let start = self.eval_operand(*start)?;
-                let end = self.eval_operand(*end)?;
-                let len = self.eval_operand(*len)?;
-                let bad_order = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThan, start, end);
-                let end_cc = if *inclusive {
-                    IntCC::UnsignedGreaterThanOrEqual
-                } else {
-                    IntCC::UnsignedGreaterThan
-                };
-                let bad_end = self.builder.ins().icmp(end_cc, end, len);
-                let out_of_bounds = self.builder.ins().bor(bad_order, bad_end);
-                self.builder
-                    .ins()
-                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
-                Ok(NodeOutcome {
-                    values: vec![LoweredVal::Void; results.len()],
-                    terminated: false,
-                })
-            }
-            KirOp::SliceMake { ptr, len, .. } => {
-                let _ = self.single_result(results)?;
-                let ptr = self.eval_operand(*ptr)?;
-                let len = self.eval_operand(*len)?;
-                Ok(single_lowered(LoweredVal::Slice { ptr, len }))
-            }
-            KirOp::SlicePtr(value) => {
-                let _ = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Slice { ptr, .. } => Ok(single_scalar(ptr)),
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "SlicePtr operand is not a slice".into(),
-                    )),
-                }
-            }
-            KirOp::SliceLen(value) => {
-                let _ = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Slice { len, .. } => Ok(single_scalar(len)),
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "SliceLen operand is not a slice".into(),
-                    )),
-                }
-            }
             KirOp::FloatToI32Sat(value) => {
                 let _ = self.single_result(results)?;
                 let value = self.eval_operand(*value)?;
@@ -270,63 +109,9 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::FCmpGe(a, b) => {
                 self.lower_float_cmp(*a, *b, FloatCC::GreaterThanOrEqual, results)
             }
-            KirOp::Trap { code } => {
-                let trap_code = u8::try_from(*code)
-                    .ok()
-                    .and_then(TrapCode::user)
-                    .unwrap_or(TrapCode::INTEGER_OVERFLOW);
-                self.builder.ins().trap(trap_code);
-                Ok(NodeOutcome {
-                    values: vec![LoweredVal::Void; results.len()],
-                    terminated: true,
-                })
-            }
-            KirOp::OptionSome { val, opt_ty } => {
-                let _ = opt_ty;
-                let _ = self.single_result(results)?;
-                let payload = self.eval_operand(*val)?;
-                let is_some = self.builder.ins().iconst(types::I8, 1);
-                Ok(single_lowered(LoweredVal::Option {
-                    is_some,
-                    val: payload,
-                }))
-            }
-            KirOp::OptionNone { opt_ty } => {
-                let _ = self.single_result(results)?;
-                let Some(KirType::Option(inner)) = self.omega.types.get(*opt_ty) else {
-                    return Err(CodegenError::UnsupportedOp(
-                        "OptionNone type is not an option".into(),
-                    ));
-                };
-                let inner = *inner;
-                let inner_ty = self.omega.types.get(inner).cloned().ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Option payload type is missing".into())
-                })?;
-                let clif = self.clif_type_id(inner)?.ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
-                })?;
-                let is_some = self.builder.ins().iconst(types::I8, 0);
-                let val = self.zero_value(&inner_ty, clif)?;
-                Ok(single_lowered(LoweredVal::Option { is_some, val }))
-            }
-            KirOp::OptionIsSome(value) => {
-                let _ = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Option { is_some, .. } => Ok(single_scalar(is_some)),
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "OptionIsSome operand is not an option".into(),
-                    )),
-                }
-            }
-            KirOp::OptionUnwrap(value) => {
-                let _ = self.single_result(results)?;
-                match self.value(*value)? {
-                    LoweredVal::Option { val, .. } => Ok(single_scalar(val)),
-                    _ => Err(CodegenError::UnsupportedOp(
-                        "OptionUnwrap operand is not an option".into(),
-                    )),
-                }
-            }
+            _ => Err(CodegenError::UnsupportedOp(
+                "operation outside the arithmetic family passed to arithmetic lowering".into(),
+            )),
         }
     }
 
@@ -503,34 +288,6 @@ impl FunctionLowerer<'_, '_, '_> {
             ));
         };
         Ok(single_lowered(LoweredVal::Option { is_some, val }))
-    }
-
-    fn zero_value(&mut self, ty: &KirType, clif: Type) -> Result<Value, CodegenError> {
-        match ty {
-            KirType::F32 => Ok(self.builder.ins().f32const(Ieee32::with_bits(0))),
-            KirType::F64 => Ok(self.builder.ins().f64const(Ieee64::with_bits(0))),
-            KirType::Bool
-            | KirType::I8
-            | KirType::I16
-            | KirType::I32
-            | KirType::I64
-            | KirType::U8
-            | KirType::U16
-            | KirType::U32
-            | KirType::U64
-            | KirType::Isize
-            | KirType::Usize => Ok(self.builder.ins().iconst(clif, 0)),
-            KirType::Ptr { .. } => Ok(self.builder.ins().iconst(clif, 0)),
-            KirType::Linear(inner) => {
-                let inner_ty = self.omega.types.get(*inner).cloned().ok_or_else(|| {
-                    CodegenError::UnsupportedOp("linear payload type is missing".into())
-                })?;
-                self.zero_value(&inner_ty, clif)
-            }
-            _ => Err(CodegenError::UnsupportedOp(format!(
-                "zero value is not defined for {ty:?}"
-            ))),
-        }
     }
 
     fn lower_div_exact(
@@ -749,152 +506,6 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(value))
     }
 
-    fn lower_result_ok(
-        &mut self,
-        ok_val: Option<KirValId>,
-        result_ty: KirTypeId,
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let _ = self.single_result(results)?;
-        let Some(KirType::Result { ok, err }) = self.omega.types.get(result_ty).cloned() else {
-            return Err(CodegenError::UnsupportedOp(
-                "ResultOk result type is not a result".into(),
-            ));
-        };
-        let _ = ok;
-        let is_ok = self.builder.ins().iconst(types::I8, 1);
-        let ok_value = match ok_val {
-            Some(value) => Some(self.eval_operand(value)?),
-            None => None,
-        };
-        let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
-            CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
-        })?;
-        let err_val = self.builder.ins().iconst(err_ty, 0);
-        Ok(single_lowered(LoweredVal::Result {
-            is_ok,
-            ok_val: ok_value,
-            err_val,
-        }))
-    }
-
-    fn lower_result_err(
-        &mut self,
-        err_val: KirValId,
-        result_ty: KirTypeId,
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let _ = self.single_result(results)?;
-        let Some(KirType::Result { ok, .. }) = self.omega.types.get(result_ty).cloned() else {
-            return Err(CodegenError::UnsupportedOp(
-                "ResultErr result type is not a result".into(),
-            ));
-        };
-        let is_ok = self.builder.ins().iconst(types::I8, 0);
-        let ok_value = match self.clif_type_id(ok)? {
-            Some(ok_ty) => Some(self.builder.ins().iconst(ok_ty, 0)),
-            None => None,
-        };
-        let err_runtime = self.eval_operand(err_val)?;
-        Ok(single_lowered(LoweredVal::Result {
-            is_ok,
-            ok_val: ok_value,
-            err_val: err_runtime,
-        }))
-    }
-    fn lower_float_binary(
-        &mut self,
-        lhs: KirValId,
-        rhs: KirValId,
-        mnemonic: &str,
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let _ = self.single_result(results)?;
-        let lhs = self.eval_operand(lhs)?;
-        let rhs = self.eval_operand(rhs)?;
-        let value = match mnemonic {
-            "fadd" => self.builder.ins().fadd(lhs, rhs),
-            "fsub" => self.builder.ins().fsub(lhs, rhs),
-            "fmul" => self.builder.ins().fmul(lhs, rhs),
-            _ => self.builder.ins().fdiv(lhs, rhs),
-        };
-        Ok(single_scalar(value))
-    }
-
-    fn lower_float_cmp(
-        &mut self,
-        lhs: KirValId,
-        rhs: KirValId,
-        condition: FloatCC,
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let _ = self.single_result(results)?;
-        let lhs = self.eval_operand(lhs)?;
-        let rhs = self.eval_operand(rhs)?;
-        let value = self.builder.ins().fcmp(condition, lhs, rhs);
-        Ok(single_scalar(value))
-    }
-
-    fn lower_extern_call(
-        &mut self,
-        callee: kor_kir::KirExternId,
-        args: &[KirValId],
-        results: &[KirValId],
-    ) -> Result<NodeOutcome, CodegenError> {
-        let extern_func = self
-            .omega
-            .externs
-            .get(callee)
-            .ok_or_else(|| CodegenError::UnsupportedOp("unknown extern callee".into()))?;
-        let Some(KirType::FnSig {
-            params,
-            results: sig_results,
-        }) = self.omega.types.get(extern_func.sig)
-        else {
-            return Err(CodegenError::UnsupportedOp(
-                "extern callee has no signature".into(),
-            ));
-        };
-        let func_ref = *self
-            .extern_refs
-            .get(&callee)
-            .ok_or_else(|| CodegenError::UnsupportedOp("missing extern func ref".into()))?;
-        let mut call_args = Vec::new();
-        let mut state_arg = None;
-        for (arg, param) in args.iter().zip(params.iter()) {
-            if matches!(self.omega.types.get(*param), Some(KirType::State(_))) {
-                state_arg = Some(self.value(*arg)?);
-            } else {
-                call_args.push(self.eval_operand(*arg)?);
-            }
-        }
-        let call = self.builder.ins().call(func_ref, &call_args);
-        let returned = self.builder.inst_results(call).to_vec();
-        let mut returned = returned.into_iter();
-        let mut values = Vec::with_capacity(sig_results.len());
-        for result in sig_results {
-            match self.omega.types.get(*result) {
-                Some(KirType::State(_)) => values.push(state_arg.unwrap_or(LoweredVal::Void)),
-                Some(KirType::Void) => values.push(LoweredVal::Void),
-                _ => {
-                    let value = returned.next().ok_or_else(|| {
-                        CodegenError::UnsupportedOp("extern call returned too few values".into())
-                    })?;
-                    values.push(LoweredVal::Scalar(value));
-                }
-            }
-        }
-        if values.len() != results.len() {
-            return Err(CodegenError::UnsupportedOp(
-                "extern call result arity mismatch".into(),
-            ));
-        }
-        Ok(NodeOutcome {
-            values,
-            terminated: false,
-        })
-    }
-
     fn lower_int_cast(
         &mut self,
         val: KirValId,
@@ -926,16 +537,38 @@ impl FunctionLowerer<'_, '_, '_> {
         };
         Ok(single_scalar(value))
     }
-}
 
-fn single_scalar(value: Value) -> NodeOutcome {
-    single_lowered(LoweredVal::Scalar(value))
-}
+    fn lower_float_binary(
+        &mut self,
+        lhs: KirValId,
+        rhs: KirValId,
+        mnemonic: &str,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let lhs = self.eval_operand(lhs)?;
+        let rhs = self.eval_operand(rhs)?;
+        let value = match mnemonic {
+            "fadd" => self.builder.ins().fadd(lhs, rhs),
+            "fsub" => self.builder.ins().fsub(lhs, rhs),
+            "fmul" => self.builder.ins().fmul(lhs, rhs),
+            _ => self.builder.ins().fdiv(lhs, rhs),
+        };
+        Ok(single_scalar(value))
+    }
 
-fn single_lowered(value: LoweredVal) -> NodeOutcome {
-    NodeOutcome {
-        values: vec![value],
-        terminated: false,
+    fn lower_float_cmp(
+        &mut self,
+        lhs: KirValId,
+        rhs: KirValId,
+        condition: FloatCC,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let lhs = self.eval_operand(lhs)?;
+        let rhs = self.eval_operand(rhs)?;
+        let value = self.builder.ins().fcmp(condition, lhs, rhs);
+        Ok(single_scalar(value))
     }
 }
 

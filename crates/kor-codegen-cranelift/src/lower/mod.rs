@@ -16,7 +16,6 @@ use crate::CodegenError;
 
 mod abi;
 mod control;
-mod memory;
 mod ops;
 mod signature;
 
