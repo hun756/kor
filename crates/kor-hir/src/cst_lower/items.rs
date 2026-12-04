@@ -1,0 +1,498 @@
+//! Top-level declaration lowering: structs, classes, enums, interfaces,
+//! functions, externs, aliases, units and their signatures.
+
+use kor_base::{Interner, SymId};
+use kor_syntax::{AstNode, ast};
+
+use crate::hir::{
+    HirBlock, HirEnumDecl, HirEnumVariant, HirExternFuncDecl, HirFieldDecl, HirFunc, HirFuncId,
+    HirInterfaceDecl, HirInterfaceMethod, HirMetaConstDecl, HirStmt, HirStmtKind, HirTypeAliasDecl,
+    HirTypeDecl,
+};
+use crate::item::{
+    EnumDeclSummary, EnumVariantSummary, ExternFuncItem, FieldDeclSummary, FuncSigItem,
+    InterfaceDeclSummary, MetaConstSummary, ParamSig, ProfileSet, ReceiverMode, TypeAliasItem,
+    TypeDeclKind, TypeDeclSummary, UnitDeclSummary, UnitExprSummary, Visibility,
+};
+
+use super::types::{type_ref_summary, unit_factors};
+use super::{HirLowerer, effect_row, intern_name, param_mode, profile_of, span_of, visibility_of};
+
+pub(super) fn lower_unit_decl(decl: &ast::UnitDecl, interner: &Interner) -> UnitDeclSummary {
+    let name = intern_name(interner, decl.name());
+    let backing = decl.backing().map(|ty| type_ref_summary(Some(&ty)));
+    let expr = decl.expr().map(|expr| UnitExprSummary {
+        factors: unit_factors(&expr, interner),
+    });
+    UnitDeclSummary {
+        name,
+        visibility: visibility_of(decl.visibility()),
+        affine: false,
+        backing,
+        expr,
+        delta_unit: None,
+        span: span_of(decl.syntax()),
+    }
+}
+
+pub(super) fn lower_affine_unit_decl(
+    decl: &ast::AffineUnitDecl,
+    interner: &Interner,
+) -> UnitDeclSummary {
+    UnitDeclSummary {
+        name: intern_name(interner, decl.name()),
+        visibility: visibility_of(decl.visibility()),
+        affine: true,
+        backing: decl.backing().map(|ty| type_ref_summary(Some(&ty))),
+        expr: None,
+        delta_unit: decl
+            .delta_unit()
+            .map(|path| path.syntax().text().to_string().trim().to_string()),
+        span: span_of(decl.syntax()),
+    }
+}
+
+impl HirLowerer<'_> {
+    pub(super) fn lower_struct_decl(
+        &mut self,
+        decl: &ast::StructDecl,
+        module_profiles: ProfileSet,
+    ) -> TypeDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(decl.generic_param_list());
+        let conforms_to = self.conformance(decl.conformance_list());
+        let conform_flat = conforms_to.iter().flatten().copied().collect::<Vec<_>>();
+        let fields = decl
+            .field_decls()
+            .map(|field| self.lower_field_decl(&field))
+            .collect::<Vec<_>>();
+        let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
+        let summary = TypeDeclSummary {
+            name,
+            kind: TypeDeclKind::Struct,
+            visibility,
+            generic_params,
+            conforms_to: conform_flat,
+            fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
+            span,
+        };
+        self.module.types.alloc(HirTypeDecl {
+            name,
+            kind: TypeDeclKind::Struct,
+            visibility,
+            generic_params: hir_generic_params,
+            conforms_to,
+            fields: fields.into_iter().map(|(_, field)| field).collect(),
+            methods: methods.into_iter().map(|(_, id)| id).collect(),
+            span,
+        });
+        summary
+    }
+
+    pub(super) fn lower_class_decl(
+        &mut self,
+        kind: TypeDeclKind,
+        decl: &ast::ClassDecl,
+        module_profiles: ProfileSet,
+    ) -> TypeDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(decl.generic_param_list());
+        let conforms_to = self.conformance(decl.conformance_list());
+        let conform_flat = conforms_to.iter().flatten().copied().collect::<Vec<_>>();
+        let fields = decl
+            .field_decls()
+            .map(|field| self.lower_field_decl(&field))
+            .collect::<Vec<_>>();
+        let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
+        let summary = TypeDeclSummary {
+            name,
+            kind,
+            visibility,
+            generic_params,
+            conforms_to: conform_flat,
+            fields: fields.iter().map(|(summary, _)| summary.clone()).collect(),
+            methods: methods.iter().map(|(summary, _)| summary.clone()).collect(),
+            span,
+        };
+        self.module.types.alloc(HirTypeDecl {
+            name,
+            kind,
+            visibility,
+            generic_params: hir_generic_params,
+            conforms_to,
+            fields: fields.into_iter().map(|(_, field)| field).collect(),
+            methods: methods.into_iter().map(|(_, id)| id).collect(),
+            span,
+        });
+        summary
+    }
+
+    fn lower_methods(
+        &mut self,
+        decls: impl Iterator<Item = ast::FuncDecl>,
+        owner: SymId,
+        module_profiles: ProfileSet,
+    ) -> Vec<(FuncSigItem, HirFuncId)> {
+        decls
+            .map(|func| {
+                let receiver_mode = self.receiver_mode_of(&func);
+                let (summary, hir) =
+                    self.lower_func(&func, module_profiles, Some(owner), Some(receiver_mode));
+                let id = self.module.functions.alloc(hir);
+                (summary, id)
+            })
+            .collect()
+    }
+
+    fn receiver_mode_of(&self, func: &ast::FuncDecl) -> ReceiverMode {
+        if let Some(projection) = func.field_projs().next() {
+            let fields = projection
+                .idents()
+                .map(|token| self.interner.intern(token.text()))
+                .collect();
+            return ReceiverMode::InoutFields(fields);
+        }
+        if func.move_s().next().is_some() {
+            return ReceiverMode::Move;
+        }
+        if func.static_s().next().is_some() {
+            return ReceiverMode::Static;
+        }
+        if func.inouts().next().is_some() {
+            return ReceiverMode::Inout;
+        }
+        ReceiverMode::In
+    }
+
+    pub(super) fn lower_interface_decl(
+        &mut self,
+        decl: &ast::InterfaceDecl,
+    ) -> InterfaceDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let methods = decl
+            .interface_methods()
+            .map(|method| self.lower_interface_method(&method))
+            .collect::<Vec<_>>();
+        self.module.interfaces.alloc(HirInterfaceDecl {
+            name,
+            visibility,
+            methods: methods.iter().map(|(_, hir)| hir.clone()).collect(),
+            span,
+        });
+        InterfaceDeclSummary {
+            name,
+            visibility,
+            methods: methods.into_iter().map(|(summary, _)| summary).collect(),
+            span,
+        }
+    }
+
+    fn lower_interface_method(
+        &mut self,
+        method: &ast::InterfaceMethod,
+    ) -> (FuncSigItem, HirInterfaceMethod) {
+        let span = span_of(method.syntax());
+        let name = self.name_of(method.name());
+        let params = method
+            .param_list()
+            .map(|list| self.params_of(list))
+            .unwrap_or_default();
+        let ret_ty = method
+            .return_type()
+            .and_then(|return_type| return_type.ty())
+            .map(|ty| type_ref_summary(Some(&ty)));
+        let effects = method
+            .effect_clause()
+            .map(|clause| effect_row(&clause, self.interner))
+            .unwrap_or_default();
+        let receiver_mode = self.interface_receiver_mode(method);
+        let summary = FuncSigItem {
+            name,
+            visibility: Visibility::Internal,
+            generic_params: Vec::new(),
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effects.clone(),
+            is_raw: method.raws().next().is_some(),
+            profiles: ProfileSet::default(),
+            owner_type: None,
+            receiver_mode: Some(receiver_mode.clone()),
+            span,
+        };
+        (
+            summary,
+            HirInterfaceMethod {
+                name,
+                receiver_mode: Some(receiver_mode),
+                params,
+                ret_ty,
+                effects,
+                span,
+            },
+        )
+    }
+
+    pub(super) fn params_of(&mut self, list: ast::ParamList) -> Vec<ParamSig> {
+        list.params()
+            .map(|param| ParamSig {
+                name: self.name_of(param.name()),
+                mode: param_mode(&param),
+                ty: self.type_ref(param.ty().as_ref()),
+            })
+            .collect()
+    }
+
+    fn interface_receiver_mode(&self, method: &ast::InterfaceMethod) -> ReceiverMode {
+        if let Some(projection) = method.field_projs().next() {
+            let fields = projection
+                .idents()
+                .map(|token| self.interner.intern(token.text()))
+                .collect();
+            return ReceiverMode::InoutFields(fields);
+        }
+        if method.move_s().next().is_some() {
+            return ReceiverMode::Move;
+        }
+        if method.static_s().next().is_some() {
+            return ReceiverMode::Static;
+        }
+        if method.inouts().next().is_some() {
+            return ReceiverMode::Inout;
+        }
+        ReceiverMode::In
+    }
+
+    pub(super) fn lower_enum_decl(&mut self, decl: &ast::EnumDecl) -> EnumDeclSummary {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let backing_ty = decl.backing().as_ref().map(|ty| self.type_ref(Some(ty)));
+        let mut summaries = Vec::new();
+        let mut hirs = Vec::new();
+        for variant in decl.enum_variants() {
+            let Some(token) = variant.name() else {
+                continue;
+            };
+            let variant_name = self.interner.intern(token.text());
+            let fields = variant
+                .variant_payload()
+                .map(|payload| {
+                    payload
+                        .type_refs()
+                        .map(|ty| self.type_ref(Some(&ty)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            summaries.push(EnumVariantSummary {
+                name: variant_name,
+                fields: fields.clone(),
+            });
+            hirs.push(HirEnumVariant {
+                name: variant_name,
+                fields,
+                span: span_of(variant.syntax()),
+            });
+        }
+        self.module.enums.alloc(HirEnumDecl {
+            name,
+            visibility,
+            backing_ty: backing_ty.clone(),
+            variants: hirs,
+            span,
+        });
+        EnumDeclSummary {
+            name,
+            visibility,
+            backing_ty,
+            variants: summaries,
+            span,
+        }
+    }
+
+    pub(super) fn lower_meta_const_decl(&mut self, decl: &ast::MetaConstDecl) -> MetaConstSummary {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let ty = self.type_ref(decl.ty().as_ref());
+        let value = self.expr_or_missing(decl.value(), span);
+        let value_text = decl
+            .value()
+            .map(|expression| expression.syntax().text().to_string().trim().to_string())
+            .unwrap_or_default();
+        self.module.meta_consts.alloc(HirMetaConstDecl {
+            name,
+            visibility,
+            ty: ty.clone(),
+            value,
+            span,
+        });
+        MetaConstSummary {
+            name,
+            visibility,
+            ty,
+            value_text,
+        }
+    }
+
+    fn lower_field_decl(&mut self, field: &ast::FieldDecl) -> (FieldDeclSummary, HirFieldDecl) {
+        let visibility = visibility_of(field.visibility());
+        let name = self.name_of(field.name());
+        let ty = self.type_ref(field.ty().as_ref());
+        (
+            FieldDeclSummary {
+                visibility,
+                name,
+                ty: ty.clone(),
+            },
+            HirFieldDecl {
+                name,
+                ty,
+                visibility,
+            },
+        )
+    }
+
+    pub(super) fn lower_extern(&mut self, decl: &ast::ExternFuncDecl) -> ExternFuncItem {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let abi = decl
+            .abi()
+            .map(|token| token.text().trim_matches('"').to_string())
+            .unwrap_or_default();
+        let params = decl
+            .param_list()
+            .map(|list| self.params_of(list))
+            .unwrap_or_default();
+        let ret_ty = decl
+            .return_type()
+            .and_then(|return_type| return_type.ty())
+            .map(|ty| self.type_ref(Some(&ty)));
+        let effects = decl
+            .effect_clause()
+            .map(|clause| effect_row(&clause, self.interner))
+            .unwrap_or_default();
+        let abi_symbol = self.interner.intern(&abi);
+        self.module.extern_funcs.alloc(HirExternFuncDecl {
+            name,
+            visibility,
+            abi: abi_symbol,
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effects.clone(),
+            span,
+        });
+        ExternFuncItem {
+            name,
+            visibility,
+            abi,
+            params,
+            ret_ty,
+            effects,
+            span,
+        }
+    }
+
+    pub(super) fn lower_type_alias(&mut self, decl: &ast::TypeAliasDecl) -> TypeAliasItem {
+        let span = span_of(decl.syntax());
+        let name = self.name_of(decl.name());
+        let visibility = visibility_of(decl.visibility());
+        let target = decl
+            .target()
+            .map(|ty| self.type_ref(Some(&ty)))
+            .unwrap_or_else(|| type_ref_summary(None));
+        self.module.type_aliases.alloc(HirTypeAliasDecl {
+            name,
+            visibility,
+            target: target.clone(),
+            span,
+        });
+        TypeAliasItem {
+            name,
+            visibility,
+            target,
+            span,
+        }
+    }
+
+    pub(super) fn lower_func(
+        &mut self,
+        func: &ast::FuncDecl,
+        module_profiles: ProfileSet,
+        owner_type: Option<SymId>,
+        receiver_mode: Option<ReceiverMode>,
+    ) -> (FuncSigItem, HirFunc) {
+        let span = span_of(func.syntax());
+        let name = self.name_of(func.name());
+        let visibility = visibility_of(func.visibility());
+        let (generic_params, hir_generic_params) = self.generic_params(func.generic_param_list());
+        let is_raw = func.raws().next().is_some();
+        let profiles = profile_of(func.attrs(), module_profiles);
+        let params = func
+            .param_list()
+            .map(|list| self.params_of(list))
+            .unwrap_or_default();
+        let ret_ty = func
+            .return_type()
+            .and_then(|return_type| return_type.ty())
+            .map(|ty| self.type_ref(Some(&ty)));
+        let effects = func
+            .effect_clause()
+            .map(|clause| effect_row(&clause, self.interner))
+            .unwrap_or_default();
+        let body = if let Some(body) = func.body() {
+            self.lower_block(&body)
+        } else if let Some(arrow) = func.arrow_body() {
+            let expression = self.expr_or_missing(arrow.expr(), span);
+            let statement = self.module.stmts.alloc(HirStmt {
+                span,
+                kind: HirStmtKind::Expr { expr: expression },
+            });
+            HirBlock {
+                span,
+                stmts: vec![statement],
+            }
+        } else {
+            HirBlock {
+                span,
+                stmts: Vec::new(),
+            }
+        };
+
+        let summary = FuncSigItem {
+            name,
+            visibility,
+            generic_params,
+            params: params.clone(),
+            ret_ty: ret_ty.clone(),
+            effects: effects.clone(),
+            is_raw,
+            profiles,
+            owner_type,
+            receiver_mode: receiver_mode.clone(),
+            span,
+        };
+        let hir = HirFunc {
+            name,
+            generic_params: hir_generic_params,
+            params,
+            ret_ty,
+            effects,
+            is_raw,
+            visibility,
+            profiles,
+            owner_type,
+            receiver_mode,
+            body,
+            span,
+        };
+        (summary, hir)
+    }
+}
