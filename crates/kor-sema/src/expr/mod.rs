@@ -107,7 +107,7 @@ impl Checker<'_> {
             ),
             HirExprKind::This => self.check_this(span, locals),
             HirExprKind::Switch { scrutinee, arms } => {
-                self.check_switch(*scrutinee, arms, span, locals)
+                self.check_switch(*scrutinee, arms, span, expected_ctx.clone(), locals)
             }
             HirExprKind::Move(inner) => self.check_move_expr(*inner, span, locals),
             HirExprKind::Inout(inner) => self.check_expr(*inner, None, locals),

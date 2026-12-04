@@ -1,11 +1,11 @@
 //! Control flow and effect-flow expressions: blocks, branches, loops, `try`,
 //! `throw`, `catch`, and optional unwrapping.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::{SymId, TextSpan};
 use kor_diag::DiagCode;
-use kor_hir::{HirBlock, HirElse, HirExprId, HirExprKind};
+use kor_hir::{HirBlock, HirElse, HirExprId, HirExprKind, HirStmtKind};
 
 use crate::Checker;
 use crate::ownership::{LocalInfo, OwnershipState};
@@ -109,8 +109,8 @@ impl Checker<'_> {
             );
         }
         let mut then_locals = locals.clone();
-        let then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
-        let (else_ty, else_locals) = match else_branch {
+        let mut then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
+        let (mut else_ty, mut else_locals) = match else_branch {
             Some(HirElse::Block(block)) => {
                 let mut else_locals = locals.clone();
                 let else_ty = self.check_block(block, expected.clone(), &mut else_locals);
@@ -123,8 +123,61 @@ impl Checker<'_> {
             }
             None => (Ty::Void, locals.clone()),
         };
+        if expected.is_none() && then_ty != else_ty {
+            let then_literal = self.block_int_literal(then_block);
+            let else_literal = match else_branch {
+                Some(HirElse::Block(block)) => self.block_int_literal(block),
+                _ => None,
+            };
+            if let Some(coerced) = self.coerce_int_literal(then_literal, &else_ty, &mut then_locals)
+            {
+                then_ty = coerced;
+            } else if let Some(coerced) =
+                self.coerce_int_literal(else_literal, &then_ty, &mut else_locals)
+            {
+                else_ty = coerced;
+            }
+        }
         self.merge_linear_branches(locals, &then_locals, &else_locals, span);
         self.unify_branches(then_ty, else_ty, span)
+    }
+
+    /// Returns the block's tail expression when it is a bare integer literal,
+    /// which carries no type of its own until an expectation gives it one.
+    fn block_int_literal(&self, block: &HirBlock) -> Option<HirExprId> {
+        let last = *block.stmts.last()?;
+        let stmt = self.hir.stmts.get(last)?;
+        let HirStmtKind::Expr { expr } = stmt.kind else {
+            return None;
+        };
+        matches!(
+            self.hir.exprs.get(expr).map(|node| &node.kind),
+            Some(HirExprKind::IntLit(_))
+        )
+        .then_some(expr)
+    }
+
+    /// Adopts a sibling branch's concrete integer type for a bare literal whose
+    /// value fits it, so `if c { someU32 } else { 0 }` needs no explicit
+    /// conversion. A literal that does not fit keeps its default type and the
+    /// usual branch mismatch diagnostic fires.
+    fn coerce_int_literal(
+        &mut self,
+        literal: Option<HirExprId>,
+        sibling: &Ty,
+        branch_locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let literal = literal?;
+        let value = match self.hir.exprs.get(literal).map(|node| &node.kind) {
+            Some(HirExprKind::IntLit(value)) => *value,
+            _ => return None,
+        };
+        let (low, high) = sibling.int_range()?;
+        if value < low || value > high {
+            return None;
+        }
+        let coerced = self.check_expr(literal, Some(sibling.clone()), branch_locals);
+        (coerced == *sibling).then_some(coerced)
     }
 
     pub(super) fn check_while(
@@ -201,6 +254,7 @@ impl Checker<'_> {
                 mutable: false,
                 state: OwnershipState::Live,
                 provenance: None,
+                moved_fields: BTreeSet::new(),
             },
         );
         self.loop_depth += 1;
@@ -237,6 +291,7 @@ impl Checker<'_> {
                 mutable: false,
                 state: OwnershipState::Live,
                 provenance: None,
+                moved_fields: BTreeSet::new(),
             },
         );
         let then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);

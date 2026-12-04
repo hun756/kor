@@ -383,7 +383,10 @@ pub(super) fn copy_aggregate(
         return copy_tagged_union(lowerer, dest, src, &info, dest_mutable, src_mutable);
     }
     let Some(fields) = arena.concrete_fields(ty) else {
-        return Err(LowerError::new("aggregate copy requires an aggregate type"));
+        return Err(LowerError::new(format!(
+            "aggregate copy requires an aggregate type: {ty:?} in `{}`",
+            lowerer.current_function
+        )));
     };
     let layout = arena.layout_of(ty)?;
     for (index, (_, field_ty)) in fields.iter().enumerate() {

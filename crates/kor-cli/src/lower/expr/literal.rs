@@ -75,7 +75,16 @@ pub(super) fn lower_int_lit(
     value: i128,
     ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
-    let ty_id = mono_kir(lowerer, ty)?;
+    // Sema gives every integer literal a concrete width (`U8`, `U32`, `Usize`,
+    // `I64`, …) and the constant must be emitted at exactly that width, or the
+    // Cranelift operand types disagree with the operation they feed. Only a
+    // literal whose type sema never resolved falls back, and it falls back to a
+    // representable integer rather than the void-shaped mapping `Never` has.
+    let ty = match ty {
+        MonoTy::Void | MonoTy::Never => MonoTy::I32,
+        other => other.clone(),
+    };
+    let ty_id = mono_kir(lowerer, &ty)?;
     lowerer
         .builder
         .emit_const_int(ty_id, value)

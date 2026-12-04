@@ -51,7 +51,7 @@ impl Checker<'_> {
         span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
-        if let Some(ty) = self.check_assign_op(op, lhs, rhs, locals) {
+        if let Some(ty) = self.check_assign_op(op, lhs, rhs, span, locals) {
             return ty;
         }
         if let Some(ty) = self.check_bitwise_assign_op(op, lhs, rhs, span, locals) {
@@ -86,6 +86,7 @@ impl Checker<'_> {
         op: BinaryOp,
         lhs: HirExprId,
         rhs: HirExprId,
+        span: TextSpan,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Option<Ty> {
         if !matches!(
@@ -105,6 +106,9 @@ impl Checker<'_> {
             let _ = self.check_expr(lhs, None, locals);
         }
         let lhs_ty = self.check_assignment_target(lhs, locals);
+        if op == BinaryOp::Assign {
+            self.check_linear_field_overwrite(lhs, span, locals);
+        }
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
         self.require_type(rhs_ty, lhs_ty, rhs);
         Some(Ty::Void)

@@ -503,7 +503,10 @@ pub(crate) fn lower_place_ptr(
         HirExprKind::FieldAccess { base, field } => lower_field_ptr(lowerer, base, field),
         HirExprKind::Index { base, index } => lower_index_ptr(lowerer, base, index),
         HirExprKind::Inout(inner) | HirExprKind::Move(inner) => lower_place_ptr(lowerer, inner),
-        _ => Err(LowerError::new("expression is not an addressable place")),
+        _ => Err(LowerError::new(format!(
+            "expression is not an addressable place: {:?} in `{}`",
+            node.kind, lowerer.current_function
+        ))),
     }
 }
 

@@ -469,6 +469,238 @@ fn expr_has_loop(lowerer: &Lowerer<'_>, expr_id: HirExprId, mixed: bool) -> bool
     }
 }
 
+/// True when a nested block can leave the function or the loop while more code
+/// is still emitted after it.
+///
+/// The block walker (`lower_block_stmts`) keeps no notion of "this statement
+/// ended the function": its tail value is simply the last statement's value,
+/// and an `if` used as a statement hands its branch gamma a value that the
+/// enclosing region throws away. So a `return` that sits inside an `if` arm, an
+/// `else` arm, a `switch` arm or a bare block is silently dropped unless the
+/// root early-return value and flag slots exist to carry it out. Loops already
+/// force those slots through [`body_has_loop`]; this scan covers the loop-free
+/// shapes, which otherwise miscompile to whichever statement comes last.
+pub(super) fn body_has_nested_early_return(lowerer: &Lowerer<'_>, body: &HirBlock) -> bool {
+    block_needs_early_return(lowerer, body, true)
+}
+
+fn block_needs_early_return(lowerer: &Lowerer<'_>, block: &HirBlock, at_tail: bool) -> bool {
+    let last_index = block.stmts.len().saturating_sub(1);
+    for (index, stmt_id) in block.stmts.iter().enumerate() {
+        let Some(stmt) = lowerer.hir.stmts.get(*stmt_id) else {
+            continue;
+        };
+        let is_last = index == last_index;
+        match &stmt.kind {
+            kor_hir::HirStmtKind::Return { value } => {
+                if !is_last || !at_tail {
+                    return true;
+                }
+                if value.is_some_and(|value| expr_needs_early_return(lowerer, value, false)) {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::Break { .. } | kor_hir::HirStmtKind::Continue { .. } => {
+                if !is_last || !at_tail {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::Guard {
+                cond, else_block, ..
+            }
+            | kor_hir::HirStmtKind::GuardConst {
+                value: cond,
+                else_block,
+                ..
+            } => {
+                if expr_needs_early_return(lowerer, *cond, false)
+                    || block_needs_early_return(lowerer, else_block, false)
+                {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::Binding { init, .. } => {
+                if expr_needs_early_return(lowerer, *init, false) {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::MetaConst { value, .. }
+            | kor_hir::HirStmtKind::Defer { body: value, .. } => {
+                if expr_needs_early_return(lowerer, *value, false) {
+                    return true;
+                }
+            }
+            kor_hir::HirStmtKind::Expr { expr } => {
+                if expr_needs_early_return(lowerer, *expr, is_last && at_tail) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn expr_needs_early_return(lowerer: &Lowerer<'_>, expr_id: HirExprId, at_tail: bool) -> bool {
+    let Some(expr) = lowerer.hir.exprs.get(expr_id) else {
+        return false;
+    };
+    let any = |ids: &[HirExprId]| {
+        ids.iter()
+            .any(|id| expr_needs_early_return(lowerer, *id, false))
+    };
+    match &expr.kind {
+        kor_hir::HirExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        }
+        | kor_hir::HirExprKind::IfConst {
+            value: cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            expr_needs_early_return(lowerer, *cond, false)
+                || block_needs_early_return(lowerer, then_block, at_tail)
+                || match else_branch {
+                    Some(kor_hir::HirElse::Block(block)) => {
+                        block_needs_early_return(lowerer, block, at_tail)
+                    }
+                    Some(kor_hir::HirElse::If(inner)) => {
+                        expr_needs_early_return(lowerer, *inner, at_tail)
+                    }
+                    None => false,
+                }
+        }
+        kor_hir::HirExprKind::Block(block) | kor_hir::HirExprKind::RawBlock(block) => {
+            block_needs_early_return(lowerer, block, at_tail)
+        }
+        kor_hir::HirExprKind::Switch { scrutinee, arms } => {
+            expr_needs_early_return(lowerer, *scrutinee, false)
+                || arms
+                    .iter()
+                    .any(|arm| block_needs_early_return_expr(lowerer, arm.body))
+        }
+        kor_hir::HirExprKind::While { cond, body } => {
+            expr_needs_early_return(lowerer, *cond, false)
+                || block_needs_early_return(lowerer, body, false)
+        }
+        kor_hir::HirExprKind::Loop { body } => block_needs_early_return(lowerer, body, false),
+        kor_hir::HirExprKind::For { iterable, body, .. } => {
+            expr_needs_early_return(lowerer, *iterable, false)
+                || block_needs_early_return(lowerer, body, false)
+        }
+        kor_hir::HirExprKind::Binary { lhs, rhs, .. }
+        | kor_hir::HirExprKind::Coalesce { lhs, rhs }
+        | kor_hir::HirExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            expr_needs_early_return(lowerer, *lhs, false)
+                || expr_needs_early_return(lowerer, *rhs, false)
+        }
+        kor_hir::HirExprKind::Unary { operand, .. }
+        | kor_hir::HirExprKind::Deref(operand)
+        | kor_hir::HirExprKind::Move(operand)
+        | kor_hir::HirExprKind::Inout(operand)
+        | kor_hir::HirExprKind::Try(operand)
+        | kor_hir::HirExprKind::Throw(operand)
+        | kor_hir::HirExprKind::TypeInst { base: operand, .. }
+        | kor_hir::HirExprKind::FieldAccess { base: operand, .. } => {
+            expr_needs_early_return(lowerer, *operand, false)
+        }
+        kor_hir::HirExprKind::Call { args, .. } => any(args),
+        kor_hir::HirExprKind::MethodCall { receiver, args, .. } => {
+            expr_needs_early_return(lowerer, *receiver, false) || any(args)
+        }
+        kor_hir::HirExprKind::Index { base, index } => {
+            expr_needs_early_return(lowerer, *base, false)
+                || expr_needs_early_return(lowerer, *index, false)
+        }
+        kor_hir::HirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            expr_needs_early_return(lowerer, *base, false)
+                || start.is_some_and(|start| expr_needs_early_return(lowerer, start, false))
+                || end.is_some_and(|end| expr_needs_early_return(lowerer, end, false))
+        }
+        kor_hir::HirExprKind::Catch { expr, fallback } => {
+            expr_needs_early_return(lowerer, *expr, false)
+                || expr_needs_early_return(lowerer, *fallback, false)
+        }
+        kor_hir::HirExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| expr_needs_early_return(lowerer, *value, false)),
+        kor_hir::HirExprKind::ArrayLit(items) => any(items),
+        kor_hir::HirExprKind::ArrayRepeat { value, count } => {
+            expr_needs_early_return(lowerer, *value, false)
+                || expr_needs_early_return(lowerer, *count, false)
+        }
+        _ => false,
+    }
+}
+
+/// A `switch` arm body is an expression, but its statements live in a block, so
+/// the scan has to step through that block on the arm's behalf.
+fn block_needs_early_return_expr(lowerer: &Lowerer<'_>, body: HirExprId) -> bool {
+    match lowerer.hir.exprs.get(body).map(|node| &node.kind) {
+        Some(kor_hir::HirExprKind::Block(block) | kor_hir::HirExprKind::RawBlock(block)) => {
+            block_needs_early_return(lowerer, block, false)
+        }
+        _ => expr_needs_early_return(lowerer, body, false),
+    }
+}
+
+/// Records an early `return` only while the region is still live.
+///
+/// Without the gate a second `return` later in the same block overwrites the
+/// value the first one recorded, which is how a nested `if .. return` ends up
+/// silently losing to the statement that follows it.
+pub(super) fn guarded_early_return(
+    lowerer: &mut Lowerer<'_>,
+    value: Option<HirExprId>,
+) -> Result<(), LowerError> {
+    let run = run_condition(lowerer)?;
+    let branch_state = state_value(lowerer)?;
+    let slots = capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    match value {
+        Some(value) => lower_early_return(lowerer, value)?,
+        None => mark_void_return(lowerer)?,
+    }
+    let then_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    let then_value = void(lowerer)?;
+    lowerer
+        .builder
+        .finish_region(then_region, vec![then_value, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
+    let else_state = state_value(lowerer)?;
+    restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    let else_value = void(lowerer)?;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![else_value, else_state])
+        .map_err(build_error)?;
+
+    emit_gamma_typed(
+        lowerer,
+        run,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        lowerer.void_ty,
+    )?;
+    Ok(())
+}
+
 pub(super) fn lower_early_return(
     lowerer: &mut Lowerer<'_>,
     value: kor_hir::HirExprId,
@@ -565,18 +797,17 @@ pub(super) fn lower_if(
 ) -> Result<KirValId, LowerError> {
     let condition = lower_expr(lowerer, cond)?;
     let value_ty = lowerer.expr_ty(expr);
-    let want_value = !matches!(value_ty, MonoTy::Void | MonoTy::Never);
     let branch_state = state_value(lowerer)?;
     let slots = capture_slots(lowerer);
-    let then_region = lower_if_branch(lowerer, Some(then_block), &slots, want_value)?;
+    let then_region = lower_if_branch(lowerer, Some(then_block), &slots, &value_ty)?;
     let else_region = match else_branch {
         Some(kor_hir::HirElse::Block(block)) => {
-            lower_if_branch(lowerer, Some(block), &slots, want_value)?
+            lower_if_branch(lowerer, Some(block), &slots, &value_ty)?
         }
         Some(kor_hir::HirElse::If(if_expr)) => {
-            lower_else_if_branch(lowerer, *if_expr, &slots, want_value)?
+            lower_else_if_branch(lowerer, *if_expr, &slots, &value_ty)?
         }
-        None => lower_if_branch(lowerer, None, &slots, want_value)?,
+        None => lower_if_branch(lowerer, None, &slots, &value_ty)?,
     };
     let mut inputs = vec![branch_state];
     for (_, slot) in &slots {
@@ -608,11 +839,12 @@ fn lower_if_branch(
     lowerer: &mut Lowerer<'_>,
     block: Option<&HirBlock>,
     slots: &[(SymId, LocalSlot)],
-    want_value: bool,
+    value_ty: &MonoTy,
 ) -> Result<KirRegionId, LowerError> {
+    let want_value = !matches!(value_ty, MonoTy::Void | MonoTy::Never);
     let (region, params, saved) = begin_branch(lowerer, slots)?;
     let value = if let Some(block) = block {
-        let (value, _) = lowerer.lower_block(block)?;
+        let (value, _) = lowerer.lower_block_scoped(block)?;
         if want_value { value } else { void(lowerer)? }
     } else {
         void(lowerer)?
@@ -631,8 +863,9 @@ fn lower_else_if_branch(
     lowerer: &mut Lowerer<'_>,
     if_expr: HirExprId,
     slots: &[(SymId, LocalSlot)],
-    want_value: bool,
+    value_ty: &MonoTy,
 ) -> Result<KirRegionId, LowerError> {
+    let want_value = !matches!(value_ty, MonoTy::Void | MonoTy::Never);
     let (region, params, saved) = begin_branch(lowerer, slots)?;
     let value = lower_expr(lowerer, if_expr)?;
     let value = if want_value { value } else { void(lowerer)? };

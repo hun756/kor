@@ -45,6 +45,7 @@ impl Checker<'_> {
         scrutinee: HirExprId,
         arms: &[HirSwitchArm],
         span: TextSpan,
+        expected: Option<Ty>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let explicit_move = matches!(
@@ -54,13 +55,13 @@ impl Checker<'_> {
         let scrutinee_ty = self.check_expr(scrutinee, None, locals);
         if scrutinee_ty == Ty::Error {
             for arm in arms {
-                let _ = self.check_expr(arm.body, None, locals);
+                let _ = self.check_expr(arm.body, expected.clone(), locals);
             }
             return Ty::Error;
         }
         let scan = self.scan_switch_patterns(&scrutinee_ty, arms, explicit_move, &*locals);
         self.check_switch_coverage(&scrutinee_ty, &scan, span);
-        self.check_switch_arms(arms, scan.plans, span, locals)
+        self.check_switch_arms(arms, scan.plans, span, expected, locals)
     }
 
     /// Validates every arm's patterns, collecting coverage and per-arm locals.
@@ -351,19 +352,24 @@ impl Checker<'_> {
     }
 
     /// Checks every arm body, unifies their types, and merges linear ownership.
+    ///
+    /// The caller's expected type reaches each arm body so that bare integer
+    /// literals adopt it instead of falling back to the default `i32`.
     fn check_switch_arms(
         &mut self,
         arms: &[HirSwitchArm],
         plans: Vec<ArmPlan>,
         span: TextSpan,
+        expected: Option<Ty>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let mut common: Option<Ty> = None;
         let mut first_states: Option<BTreeMap<SymId, LocalInfo>> = None;
+        let mut common_moves: Option<BTreeMap<SymId, BTreeSet<SymId>>> = None;
         let mut symmetry_reported = BTreeSet::new();
         for (arm, plan) in arms.iter().zip(plans) {
             let mut arm_locals = plan.locals;
-            let arm_ty = self.check_expr(arm.body, None, &mut arm_locals);
+            let arm_ty = self.check_expr(arm.body, expected.clone(), &mut arm_locals);
             self.check_linear_payloads(&plan.bindings, &arm_locals, arm.span);
             common = Some(match common {
                 None => arm_ty.clone(),
@@ -372,6 +378,25 @@ impl Checker<'_> {
             if arm_ty == Ty::Never {
                 continue;
             }
+            // A field only counts as moved once every arm moved it, mirroring
+            // the branch rule in `merge_linear_branches`.
+            common_moves = Some(match common_moves {
+                None => arm_locals
+                    .iter()
+                    .map(|(name, local)| (*name, local.moved_fields.clone()))
+                    .collect(),
+                Some(previous) => previous
+                    .into_iter()
+                    .filter_map(|(name, moved)| {
+                        arm_locals.get(&name).map(|local| {
+                            (
+                                name,
+                                moved.intersection(&local.moved_fields).copied().collect(),
+                            )
+                        })
+                    })
+                    .collect(),
+            });
             if first_states.is_none() {
                 first_states = Some(arm_locals);
                 continue;
@@ -388,6 +413,13 @@ impl Checker<'_> {
         }
         if let Some(first) = &first_states {
             self.propagate_linear_moves(locals, first, span);
+        }
+        if let Some(moves) = &common_moves {
+            for (name, local) in locals.iter_mut() {
+                if let Some(moved) = moves.get(name) {
+                    local.moved_fields.clone_from(moved);
+                }
+            }
         }
         common.unwrap_or(Ty::Void)
     }
@@ -561,6 +593,7 @@ impl Checker<'_> {
                             mutable: false,
                             state: OwnershipState::Live,
                             provenance: None,
+                            moved_fields: BTreeSet::new(),
                         },
                     );
                     bound.push((name, field_ty.clone()));

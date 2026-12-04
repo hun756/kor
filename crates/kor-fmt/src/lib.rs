@@ -554,3 +554,43 @@ fn next_code_token(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FormatOptions, format_source};
+
+    fn formatted(source: &str) -> Option<String> {
+        format_source(source, &FormatOptions::default()).ok()
+    }
+
+    #[test]
+    fn unary_bang_in_a_condition_is_formattable_and_keeps_zero_space() {
+        let source = "func f(x: bool, arr: bool[], n: i32) {\nif !x{\nreturn\n}\nlet y=!!x\nlet z=!arr[n]\nwhile !y{break}\n}\n";
+        let output = formatted(source);
+        assert!(output.is_some(), "formatter must accept unary `!` forms");
+        let text = output.unwrap_or_default();
+        assert!(text.contains("if !x {"), "{text}");
+        assert!(text.contains("let y = !!x"), "{text}");
+        assert!(text.contains("let z = !arr[n]"), "{text}");
+        assert!(text.contains("while !y {"), "{text}");
+        assert!(!text.contains("! x"), "{text}");
+        assert_eq!(
+            formatted(&text).unwrap_or_default(),
+            text,
+            "second pass must be a no-op"
+        );
+    }
+
+    #[test]
+    fn unary_bang_and_effect_clause_keep_their_spaces() {
+        let source = "export func f(flag: bool): bool ! Alloc {\nconst b = !flag\nreturn !b\n}\n";
+        let text = formatted(source).unwrap_or_default();
+        assert!(
+            !text.is_empty(),
+            "signature with an effect clause must format"
+        );
+        assert!(text.contains("): bool ! Alloc {"), "{text}");
+        assert!(text.contains("const b = !flag"), "{text}");
+        assert!(text.contains("return !b"), "{text}");
+    }
+}

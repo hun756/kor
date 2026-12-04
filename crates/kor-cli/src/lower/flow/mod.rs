@@ -7,8 +7,7 @@ use kor_base::SymId;
 use kor_hir::{HirBlock, HirExprId, HirExprKind, HirStmtKind, TypeRefSummary};
 use kor_kir::{KirOp, KirValId};
 
-use self::defer::run_hooks;
-pub(super) use self::defer::{emit_hooks_range, run_exit_hooks};
+pub(super) use self::defer::{emit_hooks_range, run_defer_scope, run_exit_hooks};
 pub(super) use self::errors::{
     GuardConst, finish_return_value, lower_guard_block, lower_guard_const_bind_here,
     lower_guard_const_block, lower_nested_throw, lower_throw_expr, result_info,
@@ -81,13 +80,15 @@ pub(super) fn lower_scope(
 /// Runs out the statement window: unwind the defers this scope introduced and
 /// wrap the value the function is expected to yield.
 fn lower_scope_tail(lowerer: &mut Lowerer<'_>, base: usize) -> Result<KirValId, LowerError> {
-    run_hooks(lowerer, base, false)?;
-    if lowerer.function_ret != MonoTy::Void && lowerer.fallible.is_some_and(|info| !info.ok_is_void)
+    run_defer_scope(lowerer, base)?;
+    if lowerer.function_ret != MonoTy::Void
+        && (lowerer.fallible.is_some_and(|info| !info.ok_is_void)
+            || (lowerer.early_return.is_some() && lowerer.function_sret.is_none()))
     {
         // The tail is only reached after an early return; still produce a
-        // correctly typed placeholder so the ResultOk node verifies.
+        // correctly typed placeholder so the enclosing Gamma / ResultOk verifies.
         let fallback = default_return_value(lowerer)?;
-        return finish_ok(lowerer, Some(fallback));
+        return finish_return_value(lowerer, fallback);
     }
     finish_ok(lowerer, None)
 }
@@ -158,10 +159,19 @@ fn scope_return(
     next: usize,
     base: usize,
 ) -> Result<KirValId, LowerError> {
+    // An option-of-aggregate result is written through the `%sret` destination
+    // by the option-lowering path, which is the only one that knows how to pack
+    // the flag and the payload. Recording it in a plain early-return slot would
+    // hand `copy_aggregate` an `Option<Aggregate>` it cannot lay out, so the
+    // destination path keeps priority over the slot machinery.
+    if let Some(value) = value
+        && lowerer.function_sret_option
+    {
+        return scope_return_expr(lowerer, value);
+    }
     if let Some(value) = value
         && lowerer.early_return.is_some()
-        && (super::control::early_return_active(lowerer)
-            || (!lowerer.function_has_loop && lowerer.function_sret.is_none()))
+        && super::control::early_return_active(lowerer)
     {
         super::control::lower_early_return(lowerer, value)?;
         return lower_scope(lowerer, stmts, next, base);
@@ -316,19 +326,21 @@ fn scope_mixed_switch_gate(
             .unwrap_or(kor_base::TextSpan { start: 0, end: 0 }),
         stmts: Vec::new(),
     };
-    lower_guard_condition(
-        lowerer,
-        run,
-        &empty,
-        stmts,
-        next,
-        base,
-        Some(lowerer.void_ty),
-    )
+    lower_guard_condition(lowerer, run, &empty, stmts, next, base, None)
 }
 
 pub(super) fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
-    let ret = lowerer.function_ret.clone();
+    default_value_of(lowerer, &lowerer.function_ret.clone())
+}
+
+/// A zero-shaped value of `ty`, for the paths that structurally cannot produce
+/// one: an unreachable tail, or a branch arm that left through an early return
+/// while its Gamma still expects a value of the arm type.
+pub(in crate::lower) fn default_value_of(
+    lowerer: &mut Lowerer<'_>,
+    ty: &MonoTy,
+) -> Result<KirValId, LowerError> {
+    let ret = ty.clone();
     match &ret {
         MonoTy::Void => void(lowerer),
         MonoTy::Bool => lowerer.builder.emit_const_bool(false).map_err(build_error),
@@ -357,6 +369,57 @@ pub(super) fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId
             Ok(lowerer
                 .builder
                 .emit_op(KirOp::PtrNull { ptr_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0])
+        }
+        MonoTy::F32 => {
+            let f32_ty = lowerer.builder.ty(kor_kir::KirType::F32);
+            lowerer
+                .builder
+                .emit_const_float(f32_ty, 0)
+                .map_err(build_error)
+        }
+        MonoTy::F64 => {
+            let f64_ty = lowerer.builder.ty(kor_kir::KirType::F64);
+            lowerer
+                .builder
+                .emit_const_float(f64_ty, 0)
+                .map_err(build_error)
+        }
+        MonoTy::Enum(_) if !super::types::monoty_is_aggregate_like(lowerer.arena, &ret) => {
+            let ty = super::expr::mono_kir(lowerer, &ret)?;
+            lowerer.builder.emit_const_int(ty, 0).map_err(build_error)
+        }
+        MonoTy::Slice { elem, mutable } => {
+            let elem_kir = super::types::kir_field_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                elem,
+            )?;
+            let ptr_ty = lowerer.builder.ty(kor_kir::KirType::Ptr {
+                pointee: elem_kir,
+                mutable: *mutable,
+            });
+            let null_ptr = lowerer
+                .builder
+                .emit_op(KirOp::PtrNull { ptr_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0];
+            let usize_ty = lowerer.builder.ty(kor_kir::KirType::Usize);
+            let zero_len = lowerer
+                .builder
+                .emit_const_int(usize_ty, 0)
+                .map_err(build_error)?;
+            let slice_ty = super::expr::mono_kir(lowerer, &ret)?;
+            Ok(lowerer
+                .builder
+                .emit_op(
+                    KirOp::SliceMake {
+                        ptr: null_ptr,
+                        len: zero_len,
+                        slice_ty,
+                    },
+                    vec![slice_ty],
+                )
                 .map_err(build_error)?[0])
         }
         _ if super::types::monoty_is_aggregate_like(lowerer.arena, &ret) => {

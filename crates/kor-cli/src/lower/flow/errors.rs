@@ -215,7 +215,7 @@ pub(in crate::lower) fn lower_guard_block(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let _ = lowerer.lower_block(else_block)?;
+    let _ = lowerer.lower_block_scoped(else_block)?;
     let else_value = void(lowerer)?;
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -282,7 +282,7 @@ pub(in crate::lower) fn lower_guard_const_bind_here(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let _ = lowerer.lower_block(else_block)?;
+    let _ = lowerer.lower_block_scoped(else_block)?;
     let else_value = void(lowerer)?;
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -373,7 +373,7 @@ pub(in crate::lower) fn lower_guard_const_block(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let _ = lowerer.lower_block(else_block)?;
+    let _ = lowerer.lower_block_scoped(else_block)?;
     let else_value = void(lowerer)?;
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
@@ -443,7 +443,7 @@ fn lower_guard_const_block_agg(
         .map_err(build_error)?;
 
     let (else_region, _params, saved) = begin_branch(lowerer, &slots)?;
-    let _ = lowerer.lower_block(else_block)?;
+    let _ = lowerer.lower_block_scoped(else_block)?;
     let else_value = void(lowerer)?;
     let else_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);

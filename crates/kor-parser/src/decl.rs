@@ -201,7 +201,7 @@ impl Parser<'_> {
             self.parse_return_type();
         }
         self.consume_trivia();
-        if self.peek() == SyntaxKind::Bang {
+        if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
         self.finish_statement();
@@ -435,7 +435,7 @@ impl Parser<'_> {
             self.parse_return_type();
         }
         self.consume_trivia();
-        if self.peek() == SyntaxKind::Bang {
+        if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
         self.finish_statement();
@@ -822,7 +822,7 @@ impl Parser<'_> {
             self.parse_return_type();
         }
         self.consume_trivia();
-        if self.peek() == SyntaxKind::Bang {
+        if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
         self.consume_trivia();
@@ -922,6 +922,12 @@ impl Parser<'_> {
         self.builder.start_node(SyntaxKind::EffectAtom.into());
         self.parse_qual_ident();
         self.builder.finish_node();
+    }
+
+    /// A signature `!` is an effect clause only when it is followed by an
+    /// effect name; otherwise `!` starts an expression and must not be eaten.
+    fn looks_like_effect_clause(&self) -> bool {
+        self.peek() == SyntaxKind::Bang && self.peek_significant(1) == Some(SyntaxKind::Ident)
     }
 
     pub(super) fn parse_type_ref(&mut self) {

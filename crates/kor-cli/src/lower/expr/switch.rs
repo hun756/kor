@@ -82,10 +82,10 @@ fn lower_switch_from(
         {
             bind_variant_fields(lowerer, scrutinee_value, &info, variant_index, bindings)?;
         }
-        return lower_arm_value(lowerer, arm.body, as_return);
+        return lower_arm_value(lowerer, arm.body, value_ty, as_return);
     }
     if matches!(single, Some(HirPattern::Wildcard(_))) {
-        return lower_arm_value(lowerer, arm.body, as_return);
+        return lower_arm_value(lowerer, arm.body, value_ty, as_return);
     }
     let condition = arm_condition(lowerer, scrutinee_value, scrutinee_ty, &arm.patterns)?;
     let branch_state = state_value(lowerer)?;
@@ -102,7 +102,7 @@ fn lower_switch_from(
     {
         bind_variant_fields(lowerer, scrutinee_value, &info, variant_index, bindings)?;
     }
-    let then_value = lower_arm_value(lowerer, arm.body, as_return)?;
+    let then_value = lower_arm_value(lowerer, arm.body, value_ty, as_return)?;
     let then_state = state_value(lowerer)?;
     restore_branch(lowerer, saved);
     lowerer.defers = saved_defers.clone();
@@ -250,12 +250,32 @@ fn bind_variant_fields(
 fn lower_arm_value(
     lowerer: &mut Lowerer<'_>,
     body: HirExprId,
+    value_ty: KirTypeId,
     as_return: bool,
 ) -> Result<KirValId, LowerError> {
     if as_return {
-        lower_arm_return(lowerer, body)
+        return lower_arm_return(lowerer, body);
+    }
+    // A block-bodied arm owns its defer scope: the hooks it registers have to
+    // run while its bindings are still bound, not after the arm closed.
+    let value = if let Some(block) = arm_block_body(lowerer, body) {
+        let (value, _) = lowerer.lower_block_scoped(&block)?;
+        value
     } else {
-        lower_expr(lowerer, body)
+        lower_expr(lowerer, body)?
+    };
+    if value_ty == lowerer.void_ty {
+        return void(lowerer);
+    }
+    Ok(value)
+}
+
+fn arm_block_body(lowerer: &Lowerer<'_>, body: HirExprId) -> Option<kor_hir::HirBlock> {
+    match lowerer.hir.exprs.get(body).map(|node| &node.kind) {
+        Some(kor_hir::HirExprKind::Block(block) | kor_hir::HirExprKind::RawBlock(block)) => {
+            Some(block.clone())
+        }
+        _ => None,
     }
 }
 
