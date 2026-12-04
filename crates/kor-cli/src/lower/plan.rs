@@ -21,15 +21,11 @@ use super::{FallibleInfo, FuncPlan, LowerError, PlanKey, SretPlan, WorkspaceModu
 ///
 /// Generic free functions and methods of generic types are skipped; their
 /// bodies are instantiated on demand through [`ensure_mono_lambda`].
-#[allow(clippy::too_many_arguments)]
 pub(super) fn reserve_plans(
-    builder: &mut KirBuilder,
-    arena: &GlobalTypeArena,
-    mono: &mut MonoRuntime,
+    ctx: &mut PlanCtx<'_>,
     typed: &TypedModule,
     module_idx: usize,
     interner: &Interner,
-    state_ty: KirTypeId,
     prefix: &str,
 ) -> Result<BTreeMap<PlanKey, FuncPlan>, LowerError> {
     let mut plans = BTreeMap::new();
@@ -40,7 +36,7 @@ pub(super) fn reserve_plans(
         let owner_slot = match function.owner_type {
             Some(owner) => match typed.types.iter().find(|(_, info)| info.name == owner) {
                 Some((slot, _)) => {
-                    if arena.generic_param_count(module_idx, slot.into_usize()) > 0 {
+                    if ctx.arena.generic_param_count(module_idx, slot.into_usize()) > 0 {
                         continue;
                     }
                     Some((owner, slot))
@@ -50,24 +46,24 @@ pub(super) fn reserve_plans(
             None => None,
         };
         let shape = plan_shape(
-            builder,
-            arena,
-            mono,
+            ctx,
             module_idx,
-            state_ty,
             &function.signature,
             function.owner_type,
             function.receiver_mode.clone(),
             &[],
         )?;
         let name = lambda_name(interner, prefix, function.owner_type, function.name);
-        let lambda = builder.reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
+        let lambda = ctx
+            .builder
+            .reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
         let plan = shape.into_plan(&function.signature, lambda);
         if let Some((_owner, slot)) = owner_slot
-            && let Some(gid) = arena.local_type_global(module_idx, slot.into_usize())
+            && let Some(gid) = ctx.arena.local_type_global(module_idx, slot.into_usize())
         {
             let entry = MonoLambdaPlan { plan: plan.clone() };
-            mono.concrete_method_lambdas
+            ctx.mono
+                .concrete_method_lambdas
                 .insert((gid, function.name), entry);
         }
         plans.insert((function.owner_type, function.name), plan);
@@ -76,29 +72,15 @@ pub(super) fn reserve_plans(
 }
 
 /// Reuses a lambda reserved by another module with this module's type arena.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_for_import(
-    builder: &mut KirBuilder,
-    arena: &GlobalTypeArena,
-    mono: &mut MonoRuntime,
+    ctx: &mut PlanCtx<'_>,
     module_idx: usize,
-    state_ty: KirTypeId,
     signature: &FunctionSignature,
     owner: Option<SymId>,
     receiver_mode: Option<ReceiverMode>,
     lambda: KirLambdaId,
 ) -> Result<FuncPlan, LowerError> {
-    let shape = plan_shape(
-        builder,
-        arena,
-        mono,
-        module_idx,
-        state_ty,
-        signature,
-        owner,
-        receiver_mode,
-        &[],
-    )?;
+    let shape = plan_shape(ctx, module_idx, signature, owner, receiver_mode, &[])?;
     Ok(shape.into_plan(signature, lambda))
 }
 
@@ -106,17 +88,13 @@ pub(super) fn plan_for_import(
 ///
 /// The plan is cached in `mono.mono_lambdas` and the body is scheduled on the
 /// worklist for lowering in its defining module.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ensure_mono_lambda(
-    builder: &mut KirBuilder,
-    arena: &GlobalTypeArena,
-    mono: &mut MonoRuntime,
+    ctx: &mut PlanCtx<'_>,
     modules: &[WorkspaceModule<'_>],
     interner: &Interner,
-    state_ty: KirTypeId,
     key: &MonoCallKey,
 ) -> Result<MonoLambdaPlan, LowerError> {
-    if let Some(plan) = mono.mono_lambdas.get(key) {
+    if let Some(plan) = ctx.mono.mono_lambdas.get(key) {
         return Ok(plan.clone());
     }
     let module = modules
@@ -133,7 +111,7 @@ pub(super) fn ensure_mono_lambda(
     let args = key
         .subst
         .iter()
-        .map(|arg| mangle_mono_arg(arg, arena))
+        .map(|arg| mangle_mono_arg(arg, ctx.arena))
         .collect::<Vec<_>>()
         .join("_");
     let name = match function.owner_type {
@@ -148,21 +126,20 @@ pub(super) fn ensure_mono_lambda(
         ),
     };
     let shape = plan_shape(
-        builder,
-        arena,
-        mono,
+        ctx,
         key.module_idx,
-        state_ty,
         &function.signature,
         function.owner_type,
         function.receiver_mode.clone(),
         &key.subst,
     )?;
-    let lambda = builder.reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
+    let lambda = ctx
+        .builder
+        .reserve_lambda(name, shape.kir_signature, CallingConv::Kor);
     let plan = shape.into_plan(&function.signature, lambda);
     let entry = MonoLambdaPlan { plan: plan.clone() };
-    mono.mono_lambdas.insert(key.clone(), entry.clone());
-    mono.worklist.enqueue(key.clone());
+    ctx.mono.mono_lambdas.insert(key.clone(), entry.clone());
+    ctx.mono.worklist.enqueue(key.clone());
     Ok(entry)
 }
 
@@ -206,13 +183,9 @@ impl PlanShape {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_shape(
-    builder: &mut KirBuilder,
-    arena: &GlobalTypeArena,
-    mono: &mut MonoRuntime,
+    ctx: &mut PlanCtx<'_>,
     module_idx: usize,
-    state_ty: KirTypeId,
     signature: &FunctionSignature,
     owner: Option<SymId>,
     receiver_mode: Option<ReceiverMode>,
@@ -221,27 +194,35 @@ fn plan_shape(
     let mut params = Vec::with_capacity(signature.params.len());
     let mut param_types = Vec::with_capacity(signature.params.len());
     for (ty, mode) in signature.params.iter().zip(&signature.param_modes) {
-        let mono_ty = mono_substituted(arena, module_idx, subst, ty);
-        param_types.push(kir_param_from_mono(builder, arena, mono, &mono_ty, *mode)?);
+        let mono_ty = mono_substituted(ctx.arena, module_idx, subst, ty);
+        param_types.push(kir_param_from_mono(
+            ctx.builder,
+            ctx.arena,
+            ctx.mono,
+            &mono_ty,
+            *mode,
+        )?);
         params.push(mono_ty);
     }
-    let ret = mono_substituted(arena, module_idx, subst, &signature.ret);
+    let ret = mono_substituted(ctx.arena, module_idx, subst, &signature.ret);
     let option_sret = match &ret {
-        MonoTy::Option(inner) if super::types::monoty_is_aggregate_like(arena, inner) => {
+        MonoTy::Option(inner) if super::types::monoty_is_aggregate_like(ctx.arena, inner) => {
             Some((**inner).clone())
         }
         _ => None,
     };
     let sret = if let Some(inner) = &option_sret {
-        let struct_ty = super::types::kir_inline_aggregate_from_mono(builder, arena, mono, inner)?;
-        let ptr_ty = builder.ty(KirType::Ptr {
+        let struct_ty =
+            super::types::kir_inline_aggregate_from_mono(ctx.builder, ctx.arena, ctx.mono, inner)?;
+        let ptr_ty = ctx.builder.ty(KirType::Ptr {
             pointee: struct_ty,
             mutable: true,
         });
         Some(SretPlan { struct_ty, ptr_ty })
-    } else if super::types::monoty_is_aggregate_like(arena, &ret) {
-        let struct_ty = super::types::kir_inline_aggregate_from_mono(builder, arena, mono, &ret)?;
-        let ptr_ty = builder.ty(KirType::Ptr {
+    } else if super::types::monoty_is_aggregate_like(ctx.arena, &ret) {
+        let struct_ty =
+            super::types::kir_inline_aggregate_from_mono(ctx.builder, ctx.arena, ctx.mono, &ret)?;
+        let ptr_ty = ctx.builder.ty(KirType::Ptr {
             pointee: struct_ty,
             mutable: true,
         });
@@ -250,13 +231,13 @@ fn plan_shape(
         None
     };
     let value_ret = if option_sret.is_some() {
-        builder.ty_bool()
+        ctx.builder.ty_bool()
     } else {
-        kir_type_from_mono(builder, arena, mono, &ret)?
+        kir_type_from_mono(ctx.builder, ctx.arena, ctx.mono, &ret)?
     };
     let (receiver, receiver_ty, this_ty) = match (owner, receiver_mode) {
         (Some(owner), Some(mode)) if mode != ReceiverMode::Static => {
-            let receiver_mono = match arena.type_global_of(module_idx, owner) {
+            let receiver_mono = match ctx.arena.type_global_of(module_idx, owner) {
                 Some(gid) if subst.is_empty() => MonoTy::Aggregate(gid),
                 Some(gid) => MonoTy::GenericApp {
                     base: gid,
@@ -265,8 +246,9 @@ fn plan_shape(
                 None => MonoTy::Never,
             };
             let this_ty = if super::types::monoty_is_aggregate(&receiver_mono) {
-                let struct_ty = kir_struct_from_mono(builder, arena, mono, &receiver_mono)?;
-                Some(builder.ty(KirType::Ptr {
+                let struct_ty =
+                    kir_struct_from_mono(ctx.builder, ctx.arena, ctx.mono, &receiver_mono)?;
+                Some(ctx.builder.ty(KirType::Ptr {
                     pointee: struct_ty,
                     mutable: !matches!(mode, ReceiverMode::In),
                 }))
@@ -279,13 +261,14 @@ fn plan_shape(
     };
     let fallible = match signature.error_effects.first() {
         Some(enum_id) => {
-            let err_mono = arena
+            let err_mono = ctx
+                .arena
                 .mono_enum(module_idx, enum_id.into_usize())
                 .map(MonoTy::Enum)
                 .unwrap_or(MonoTy::U8);
-            let err_ty = kir_scalar_backing(builder, arena, &err_mono);
+            let err_ty = kir_scalar_backing(ctx.builder, ctx.arena, &err_mono);
             let ok_ty = sret.map(|plan| plan.ptr_ty).unwrap_or(value_ret);
-            let result_ty = builder.ty(KirType::Result {
+            let result_ty = ctx.builder.ty(KirType::Result {
                 ok: ok_ty,
                 err: err_ty,
             });
@@ -300,8 +283,8 @@ fn plan_shape(
     };
     let signature_ret = match fallible {
         Some(info) => info.result_ty,
-        None if option_sret.is_some() => builder.ty_bool(),
-        None if sret.is_some() => builder.ty_void(),
+        None if option_sret.is_some() => ctx.builder.ty_bool(),
+        None if sret.is_some() => ctx.builder.ty_void(),
         None => value_ret,
     };
     let mut signature_params = Vec::new();
@@ -312,8 +295,10 @@ fn plan_shape(
         signature_params.push(this_ty);
     }
     signature_params.extend(param_types);
-    signature_params.push(state_ty);
-    let kir_signature = builder.ty_fn_sig(signature_params, vec![signature_ret, state_ty]);
+    signature_params.push(ctx.state_ty);
+    let kir_signature = ctx
+        .builder
+        .ty_fn_sig(signature_params, vec![signature_ret, ctx.state_ty]);
     Ok(PlanShape {
         kir_signature,
         params,
@@ -336,4 +321,14 @@ fn kir_scalar_backing(builder: &mut KirBuilder, arena: &GlobalTypeArena, ty: &Mo
         other => other.clone(),
     };
     kir_scalar_from_mono(builder, &backing)
+}
+
+/// Inputs shared by every plan reservation: the builder being filled, the
+/// workspace type arena, the mono runtime and the state type threaded through
+/// each KIR signature.
+pub(super) struct PlanCtx<'a> {
+    pub(super) builder: &'a mut KirBuilder,
+    pub(super) arena: &'a GlobalTypeArena,
+    pub(super) mono: &'a mut MonoRuntime,
+    pub(super) state_ty: KirTypeId,
 }

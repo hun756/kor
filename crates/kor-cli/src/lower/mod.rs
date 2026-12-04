@@ -26,7 +26,7 @@ use kor_kir::{
 use kor_sema::{Ty, TypedModule};
 
 use memory::{alloc_slot, state_value, store_slot, void};
-use mono::{MonoRuntime, MonoTy};
+use mono::MonoTy;
 use types::{build_error, mono_of, mono_substituted};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,23 +228,17 @@ pub fn lower_workspace_to_kir<'a>(
         } else {
             format!("{}__", module.name.replace('.', "_"))
         };
-        let mut plans = plan::reserve_plans(
-            &mut lowerer.builder,
-            lowerer.arena,
-            lowerer.mono,
-            module.typed,
-            module_idx,
-            interner,
+        let mut ctx = plan::PlanCtx {
+            builder: &mut lowerer.builder,
+            arena: lowerer.arena,
+            mono: &mut *lowerer.mono,
             state_ty,
-            &prefix,
-        )?;
+        };
+        let mut plans = plan::reserve_plans(&mut ctx, module.typed, module_idx, interner, &prefix)?;
         plans.extend(seed_import_plans(
-            &mut lowerer.builder,
-            lowerer.arena,
-            lowerer.mono,
+            &mut ctx,
             module.typed,
             module_idx,
-            state_ty,
             &module_plans,
         )?);
         lowerer.plans = plans;
@@ -337,14 +331,10 @@ fn reset_function_state(lowerer: &mut Lowerer<'_>) {
     lowerer.void_value = None;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn seed_import_plans(
-    builder: &mut KirBuilder,
-    arena: &mono::GlobalTypeArena,
-    mono: &mut MonoRuntime,
+    ctx: &mut plan::PlanCtx<'_>,
     typed: &TypedModule,
     module_idx: usize,
-    state_ty: KirTypeId,
     module_plans: &BTreeMap<String, BTreeMap<PlanKey, FuncPlan>>,
 ) -> Result<BTreeMap<PlanKey, FuncPlan>, LowerError> {
     let mut plans = BTreeMap::new();
@@ -359,11 +349,8 @@ fn seed_import_plans(
             continue;
         };
         let plan = plan::plan_for_import(
-            builder,
-            arena,
-            mono,
+            ctx,
             module_idx,
-            state_ty,
             &function.signature,
             None,
             function.receiver_mode.clone(),
@@ -379,7 +366,9 @@ fn seed_import_plans(
             .types
             .iter()
             .find(|(_, info)| info.name == *owner)
-            .is_some_and(|(slot, _)| arena.generic_param_count(module_idx, slot.into_usize()) > 0);
+            .is_some_and(|(slot, _)| {
+                ctx.arena.generic_param_count(module_idx, slot.into_usize()) > 0
+            });
         if owner_is_generic {
             continue;
         }
@@ -390,11 +379,8 @@ fn seed_import_plans(
             continue;
         };
         let plan = plan::plan_for_import(
-            builder,
-            arena,
-            mono,
+            ctx,
             module_idx,
-            state_ty,
             &function.signature,
             Some(*owner),
             function.receiver_mode.clone(),
@@ -413,11 +399,8 @@ fn seed_import_plans(
             continue;
         };
         let plan = plan::plan_for_import(
-            builder,
-            arena,
-            mono,
+            ctx,
             module_idx,
-            state_ty,
             &function.signature,
             None,
             function.receiver_mode.clone(),
@@ -487,15 +470,13 @@ impl Lowerer<'_> {
         &mut self,
         key: &mono::MonoCallKey,
     ) -> Result<mono::MonoLambdaPlan, LowerError> {
-        plan::ensure_mono_lambda(
-            &mut self.builder,
-            self.arena,
-            self.mono,
-            self.modules,
-            self.interner,
-            self.state_ty,
-            key,
-        )
+        let mut ctx = plan::PlanCtx {
+            builder: &mut self.builder,
+            arena: self.arena,
+            mono: &mut *self.mono,
+            state_ty: self.state_ty,
+        };
+        plan::ensure_mono_lambda(&mut ctx, self.modules, self.interner, key)
     }
 
     fn lower_function(
@@ -910,12 +891,14 @@ impl Lowerer<'_> {
                     }
                     return flow::lower_guard_const_block(
                         self,
-                        name,
-                        value,
-                        &else_block,
-                        stmts,
-                        index + 1,
-                        base,
+                        &flow::GuardConst {
+                            name,
+                            value,
+                            else_block: &else_block,
+                            stmts,
+                            next: index + 1,
+                            base,
+                        },
                     );
                 }
                 HirStmtKind::Guard {

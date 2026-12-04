@@ -534,7 +534,6 @@ fn copy_array(
 /// Copies the tag and every variant payload unconditionally. Inactive payload
 /// bytes are copied as well; a tag-driven Gamma copy is the intended refinement
 /// for wide unions or payloads that overlap distinct representations.
-#[allow(clippy::too_many_arguments)]
 fn copy_tagged_union(
     lowerer: &mut Lowerer<'_>,
     dest: KirValId,

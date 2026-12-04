@@ -142,7 +142,17 @@ pub(super) fn lower_scope(
             value,
             else_block,
             ..
-        } => lower_guard_const_flow(lowerer, name, value, &else_block, stmts, start + 1, base),
+        } => lower_guard_const_flow(
+            lowerer,
+            &GuardConst {
+                name,
+                value,
+                else_block: &else_block,
+                stmts,
+                next: start + 1,
+                base,
+            },
+        ),
         HirStmtKind::Break { .. } => {
             lower_break(lowerer)?;
             lower_scope(lowerer, stmts, start + 1, base)
@@ -704,19 +714,33 @@ pub(super) fn lower_guard_const_bind_here(
     Ok(())
 }
 
+/// One `if const name = value` guard: the binding, its fallback block and the
+/// statement window the branch body continues into.
+#[derive(Clone, Copy)]
+pub(super) struct GuardConst<'a> {
+    pub(super) name: SymId,
+    pub(super) value: HirExprId,
+    pub(super) else_block: &'a HirBlock,
+    pub(super) stmts: &'a [kor_hir::HirStmtId],
+    pub(super) next: usize,
+    pub(super) base: usize,
+}
+
 pub(super) fn lower_guard_const_block(
     lowerer: &mut Lowerer<'_>,
-    name: SymId,
-    value: HirExprId,
-    else_block: &HirBlock,
-    stmts: &[kor_hir::HirStmtId],
-    next: usize,
-    base: usize,
+    guard: &GuardConst<'_>,
 ) -> Result<(KirValId, KirValId), LowerError> {
+    let GuardConst {
+        name,
+        value,
+        else_block,
+        stmts,
+        next,
+        base,
+    } = *guard;
+
     if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
-        return lower_guard_const_block_agg(
-            lowerer, name, value, else_block, stmts, next, base, &inner,
-        );
+        return lower_guard_const_block_agg(lowerer, guard, &inner);
     }
     let opt_value = lower_expr(lowerer, value)?;
     let bool_ty = lowerer.builder.ty_bool();
@@ -778,17 +802,20 @@ pub(super) fn lower_guard_const_block(
     Ok((value, state_value(lowerer)?))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_guard_const_block_agg(
     lowerer: &mut Lowerer<'_>,
-    name: SymId,
-    value: HirExprId,
-    else_block: &HirBlock,
-    stmts: &[kor_hir::HirStmtId],
-    next: usize,
-    base: usize,
+    guard: &GuardConst<'_>,
     inner: &MonoTy,
 ) -> Result<(KirValId, KirValId), LowerError> {
+    let GuardConst {
+        name,
+        value,
+        else_block,
+        stmts,
+        next,
+        base,
+    } = *guard;
+
     let option_slot = super::expr::alloc_option_agg_slot(lowerer, inner)?;
     let option = option_slot
         .option
@@ -847,15 +874,19 @@ fn lower_guard_const_block_agg(
 
 fn lower_guard_const_flow(
     lowerer: &mut Lowerer<'_>,
-    name: SymId,
-    value: HirExprId,
-    else_block: &HirBlock,
-    stmts: &[kor_hir::HirStmtId],
-    next: usize,
-    base: usize,
+    guard: &GuardConst<'_>,
 ) -> Result<KirValId, LowerError> {
+    let GuardConst {
+        name,
+        value,
+        else_block,
+        stmts,
+        next,
+        base,
+    } = *guard;
+
     if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &lowerer.expr_ty(value)) {
-        return lower_guard_const_agg(lowerer, name, value, else_block, stmts, next, base, &inner);
+        return lower_guard_const_agg(lowerer, guard, &inner);
     }
     let opt_value = lower_expr(lowerer, value)?;
     let bool_ty = lowerer.builder.ty_bool();
@@ -915,17 +946,20 @@ fn lower_guard_const_flow(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_guard_const_agg(
     lowerer: &mut Lowerer<'_>,
-    name: SymId,
-    value: HirExprId,
-    else_block: &HirBlock,
-    stmts: &[kor_hir::HirStmtId],
-    next: usize,
-    base: usize,
+    guard: &GuardConst<'_>,
     inner: &MonoTy,
 ) -> Result<KirValId, LowerError> {
+    let GuardConst {
+        name,
+        value,
+        else_block,
+        stmts,
+        next,
+        base,
+    } = *guard;
+
     let option_slot = super::expr::alloc_option_agg_slot(lowerer, inner)?;
     let option = option_slot
         .option
