@@ -1,0 +1,590 @@
+@profile(.native)
+module sema.check
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.interner { Interner }
+import std.map { SymMap }
+import syntax.kind { TokKind, Token }
+import hir.types { HirItemKind, HirModule, Visibility }
+import sema.effects { ceilingBit }
+import sema.diag { DiagKind, SemaDiag }
+import ws.manifest { WsManifest }
+
+meta const NONE_ITEM: u32 = 0xFFFFFFFF
+
+export struct ModMeta {
+    export modSym: u32
+    export layerIdx: i32
+    export itemStart: usize
+    export itemCount: usize
+    export importStart: usize
+    export importCount: usize
+    export duplicateCount: i32
+}
+
+export struct SemaItem {
+    export modIdx: u32
+    export kind: HirItemKind
+    export vis: Visibility
+    export nameSym: u32
+    export ownerItemIdx: u32
+    export declaredEff: u32
+    export transEff: u32
+    export tokStart: usize
+}
+
+export struct SemaImport {
+    export fromModIdx: u32
+    export targetModSym: u32
+    export targetModIdx: i32
+    export aliasSym: u32
+    export selStart: usize
+    export selCount: usize
+    export tokStart: usize
+}
+
+export struct CallSite {
+    export callerItemIdx: u32
+    export qualifierSym: u32
+    export calleeSym: u32
+    export tokStart: usize
+}
+
+export linear class SemaProgram {
+    export modules: List<ModMeta>
+    export items: List<SemaItem>
+    export imports: List<SemaImport>
+    export selectors: List<u32>
+    export calls: List<CallSite>
+    export modBySym: SymMap<u32>
+
+    export static func new(): SemaProgram ! Alloc {
+        return SemaProgram {
+            modules: List<ModMeta>.withCapacity(8),
+            items: List<SemaItem>.withCapacity(32),
+            imports: List<SemaImport>.withCapacity(8),
+            selectors: List<u32>.withCapacity(8),
+            calls: List<CallSite>.withCapacity(16),
+            modBySym: SymMap<u32>.new()
+        }
+    }
+
+    export move func free() {
+        (move this.modules).free()
+        (move this.items).free()
+        (move this.imports).free()
+        (move this.selectors).free()
+        (move this.calls).free()
+        (move this.modBySym).free()
+        consume(move this)
+    }
+}
+
+func isTrivia(k: TokKind): bool => switch k {
+    .Whitespace, .Newline, .LineComment, .DocComment, .BlockComment => true
+    _ => false
+}
+
+func isContainerKind(k: HirItemKind): bool => switch k {
+    .Struct, .Class, .LinearClass => true
+    _ => false
+}
+
+func tokIs(src: Str, toks: Token[], i: usize, lit: Str): bool {
+    if i >= toks.len { return false }
+    const t = toks[i]
+    return strEq(src[t.start..t.start + t.len], lit)
+}
+
+func nextSig(toks: Token[], from: usize): usize {
+    let i = from
+    while i < toks.len && isTrivia(toks[i].kind) { i += 1 }
+    return i
+}
+
+func prevSig(toks: Token[], from: usize): usize {
+    let i = from
+    while i > 0 {
+        i -= 1
+        if isTrivia(toks[i].kind) == false { return i }
+    }
+    return toks.len
+}
+
+func skipGenericArgs(src: Str, toks: Token[], openAngle: usize): usize {
+    let depth: i32 = 1
+    let k = openAngle + 1
+    while k < toks.len && depth > 0 {
+        if tokIs(src, toks, k, "<") { depth += 1 }
+        else if tokIs(src, toks, k, ">") { depth -= 1 }
+        k += 1
+    }
+    return k
+}
+
+func scanQualifierBefore(src: Str, toks: Token[], identIdx: usize): u32 {
+    const dot = prevSig(toks, identIdx)
+    if tokIs(src, toks, dot, ".") == false { return 0 }
+    const lhs = prevSig(toks, dot)
+    if lhs >= toks.len { return 0 }
+    if toks[lhs].kind == .Ident { return toks[lhs].sym }
+
+    if tokIs(src, toks, lhs, ">") {
+        let depth: i32 = 1
+        let r = lhs
+        while r > 0 && depth > 0 {
+            r -= 1
+            if tokIs(src, toks, r, ">") { depth += 1 }
+            else if tokIs(src, toks, r, "<") { depth -= 1 }
+        }
+        const before = prevSig(toks, r)
+        if before < toks.len && toks[before].kind == .Ident {
+            return toks[before].sym
+        }
+    }
+    return 0
+}
+
+// Walks raw token ranges so calls inside `raw { ... }` blocks are never missed.
+func scanCalls(
+    src: Str,
+    toks: Token[],
+    callerItemIdx: u32,
+    from: usize,
+    to: usize,
+    inout calls: List<CallSite>
+) ! Alloc {
+    const stop = if to > toks.len { toks.len } else { to }
+    for i in from..stop {
+        const t = toks[i]
+        if t.kind != .Ident { continue }
+
+        const next = nextSig(toks, i + 1)
+        let isCall = tokIs(src, toks, next, "(")
+        if isCall == false && tokIs(src, toks, next, "<") {
+            const after = nextSig(toks, skipGenericArgs(src, toks, next))
+            isCall = tokIs(src, toks, after, "(")
+        }
+        if isCall {
+            const qualifierSym = scanQualifierBefore(src, toks, i)
+            calls.push(CallSite { callerItemIdx, qualifierSym, calleeSym: t.sym, tokStart: t.start })
+        }
+    }
+}
+
+// Borrows `hir` read-only — caller retains ownership and frees via `defer`.
+export func ingestModule(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    hir: HirModule
+) ! Alloc {
+    const modIdx = prog.modules.len().toU32()
+    const _ = prog.modBySym.insert(hir.moduleSym, modIdx)
+
+    const importBase = prog.imports.len()
+    const hirImps = hir.imports.asSlice()
+    const hirSels = hir.importSelectors.asSlice()
+    for i in 0..hirImps.len {
+        const imp = hirImps[i]
+        const selStart = prog.selectors.len()
+        for s in 0..imp.selCount {
+            prog.selectors.push(hirSels[imp.selStart + s])
+        }
+        prog.imports.push(SemaImport {
+            fromModIdx: modIdx,
+            targetModSym: imp.modulePathSym,
+            targetModIdx: -1,
+            aliasSym: imp.aliasSym,
+            selStart,
+            selCount: imp.selCount,
+            tokStart: 0
+        })
+    }
+
+    const itemBase = prog.items.len()
+    const hirItems = hir.items.asSlice()
+    for k in 0..hirItems.len {
+        const it = hirItems[k]
+        const ownerItemIdx = if it.ownerIdx != NONE_ITEM {
+            (itemBase + it.ownerIdx.toUsize()).toU32()
+        } else {
+            NONE_ITEM
+        }
+        const tokStart: usize = if it.sigStartTok < toks.len { toks[it.sigStartTok].start } else { 0 }
+
+        prog.items.push(SemaItem {
+            modIdx,
+            kind: it.kind,
+            vis: it.vis,
+            nameSym: it.nameSym,
+            ownerItemIdx,
+            declaredEff: it.effects,
+            transEff: it.effects,
+            tokStart
+        })
+        if it.kind == .Func || it.kind == .ExternFunc {
+            const callerIdx = prog.items.len().toU32() - 1
+            scanCalls(src, toks, callerIdx, it.bodyStartTok, it.bodyEndTok, inout prog.calls)
+        }
+    }
+
+    prog.modules.push(ModMeta {
+        modSym: hir.moduleSym,
+        layerIdx: -1,
+        itemStart: itemBase,
+        itemCount: hirItems.len,
+        importStart: importBase,
+        importCount: hirImps.len,
+        duplicateCount: hir.duplicateCount
+    })
+}
+
+func findTopItem(prog: SemaProgram, start: usize, count: usize, nameSym: u32): u32 {
+    const items = prog.items.asSlice()
+    const end = if start + count > items.len { items.len } else { start + count }
+    for i in start..end {
+        if items[i].ownerItemIdx == NONE_ITEM && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func findLocalTopItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    return findTopItem(prog, mm.itemStart, mm.itemCount, nameSym)
+}
+
+func findMethodOf(prog: SemaProgram, typeItemIdx: u32, nameSym: u32): u32 {
+    if typeItemIdx == NONE_ITEM { return NONE_ITEM }
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        if items[i].ownerItemIdx == typeItemIdx && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func layerAllows(ws: WsManifest, fromLayer: usize, targetNameSym: u32): bool {
+    const layer = ws.layers.asSlice()[fromLayer]
+    const allows = ws.allows.asSlice()
+    for i in 0..layer.allowCount {
+        if allows[layer.allowStart + i] == targetNameSym { return true }
+    }
+    return false
+}
+
+func selectorsContain(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
+    const sels = prog.selectors.asSlice()
+    for i in 0..imp.selCount {
+        if sels[imp.selStart + i] == sym { return true }
+    }
+    return false
+}
+
+func importedTargetHasType(prog: SemaProgram, callerMod: u32, targetModIdx: u32, nameSym: u32): bool {
+    const mm = prog.modules.asSlice()[callerMod.toUsize()]
+    const imps = prog.imports.asSlice()
+    for i in 0..mm.importCount {
+        const imp = imps[mm.importStart + i]
+        if imp.targetModIdx == targetModIdx.toI32() {
+            if imp.selCount == 0 || selectorsContain(prog, imp, nameSym) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func mapLayersAndCeilings(
+    inout prog: SemaProgram,
+    ws: WsManifest,
+    inout interner: Interner,
+    inout layerCeil: List<u32>
+) ! Alloc {
+    let modToLayer = SymMap<u32>.new()
+    defer { (move modToLayer).free() }
+
+    const layers = ws.layers.asSlice()
+    const wsCeils = ws.ceilings.asSlice()
+    const wsMods = ws.modules.asSlice()
+    for li in 0..layers.len {
+        const l = layers[li]
+        let mask: u32 = 0
+        for ci in 0..l.ceilCount {
+            mask = mask | ceilingBit(interner.resolve(wsCeils[l.ceilStart + ci]))
+        }
+        layerCeil.push(mask)
+        for mi in 0..l.modCount {
+            const _ = modToLayer.insert(wsMods[l.modStart + mi], li.toU32())
+        }
+    }
+
+    for mi in 0..prog.modules.len() {
+        const m = prog.modules.asSlice()[mi]
+        const layerIdx = if const found = modToLayer.get(m.modSym) { found.toI32() } else { -1 }
+        const _ = prog.modules.set(mi, ModMeta {
+            modSym: m.modSym,
+            layerIdx,
+            itemStart: m.itemStart,
+            itemCount: m.itemCount,
+            importStart: m.importStart,
+            importCount: m.importCount,
+            duplicateCount: m.duplicateCount
+        })
+    }
+}
+
+func checkDuplicates(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const mods = prog.modules.asSlice()
+    const items = prog.items.asSlice()
+    for mIdx in 0..mods.len {
+        const mm = mods[mIdx]
+        let dup = mm.duplicateCount > 0
+        let seen = SymMap<u32>.new()
+        const end = if mm.itemStart + mm.itemCount > items.len { items.len } else { mm.itemStart + mm.itemCount }
+        for si in mm.itemStart..end {
+            if items[si].ownerItemIdx == NONE_ITEM && seen.insert(items[si].nameSym, 1) == false {
+                dup = true
+            }
+        }
+        (move seen).free()
+        if dup {
+            diags.push(SemaDiag { kind: .DuplicateSymbol, modSym: mm.modSym, subjectSym: 0, tokStart: 0 })
+        }
+    }
+}
+
+func resolveImportsAndWalls(
+    inout prog: SemaProgram,
+    ws: WsManifest,
+    hasWs: bool,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    for idx in 0..prog.imports.len() {
+        const imp = prog.imports.asSlice()[idx]
+        const fromMeta = prog.modules.asSlice()[imp.fromModIdx.toUsize()]
+        const targetIdx = if const found = prog.modBySym.get(imp.targetModSym) { found.toI32() } else { -1 }
+
+        const _ = prog.imports.set(idx, SemaImport {
+            fromModIdx: imp.fromModIdx,
+            targetModSym: imp.targetModSym,
+            targetModIdx: targetIdx,
+            aliasSym: imp.aliasSym,
+            selStart: imp.selStart,
+            selCount: imp.selCount,
+            tokStart: imp.tokStart
+        })
+
+        if targetIdx < 0 {
+            diags.push(SemaDiag {
+                kind: .UnresolvedModule,
+                modSym: fromMeta.modSym,
+                subjectSym: imp.targetModSym,
+                tokStart: imp.tokStart
+            })
+            continue
+        }
+
+        const toMeta = prog.modules.asSlice()[targetIdx.toUsize()]
+        if hasWs && fromMeta.layerIdx >= 0 && toMeta.layerIdx >= 0 && fromMeta.layerIdx != toMeta.layerIdx {
+            const targetLayerName = ws.layers.asSlice()[toMeta.layerIdx.toUsize()].nameSym
+            if layerAllows(ws, fromMeta.layerIdx.toUsize(), targetLayerName) == false {
+                diags.push(SemaDiag {
+                    kind: .LayerViolation,
+                    modSym: fromMeta.modSym,
+                    subjectSym: imp.targetModSym,
+                    tokStart: imp.tokStart
+                })
+            }
+        }
+
+        const sels = prog.selectors.asSlice()
+        for s in 0..imp.selCount {
+            const selSym = sels[imp.selStart + s]
+            const hit = findTopItem(prog, toMeta.itemStart, toMeta.itemCount, selSym)
+            if hit == NONE_ITEM {
+                diags.push(SemaDiag {
+                    kind: .UnresolvedImport,
+                    modSym: fromMeta.modSym,
+                    subjectSym: selSym,
+                    tokStart: imp.tokStart
+                })
+            } else if prog.items.asSlice()[hit.toUsize()].vis == .Private {
+                diags.push(SemaDiag {
+                    kind: .PrivateImport,
+                    modSym: fromMeta.modSym,
+                    subjectSym: selSym,
+                    tokStart: imp.tokStart
+                })
+            }
+        }
+    }
+}
+
+func dfsCycle(prog: SemaProgram, modIdx: u32, inout colors: List<u8>, inout diags: List<SemaDiag>) ! Alloc {
+    const _a = colors.set(modIdx.toUsize(), 1)
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    for i in 0..mm.importCount {
+        const imp = prog.imports.asSlice()[mm.importStart + i]
+        if imp.targetModIdx < 0 { continue }
+        const target = imp.targetModIdx.toU32()
+        const color = colors.asSlice()[target.toUsize()]
+        if color == 1 {
+            diags.push(SemaDiag {
+                kind: .CyclicImport,
+                modSym: mm.modSym,
+                subjectSym: imp.targetModSym,
+                tokStart: imp.tokStart
+            })
+        } else if color == 0 {
+            dfsCycle(prog, target, inout colors, inout diags)
+        }
+    }
+    const _b = colors.set(modIdx.toUsize(), 2)
+}
+
+func checkImportCycles(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    let colors = List<u8>.withCapacity(prog.modules.len())
+    defer { (move colors).free() }
+    for i in 0..prog.modules.len() { colors.push(0) }
+    for m in 0..prog.modules.len() {
+        if colors.asSlice()[m] == 0 {
+            dfsCycle(prog, m.toU32(), inout colors, inout diags)
+        }
+    }
+}
+
+func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
+    let gain: u32 = 0
+    const mm = prog.modules.asSlice()[callerMod.toUsize()]
+    const imps = prog.imports.asSlice()
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+
+    if cs.qualifierSym == 0 {
+        const local = findLocalTopItem(prog, callerMod, cs.calleeSym)
+        if local != NONE_ITEM { gain = gain | items[local.toUsize()].transEff }
+        for i in 0..mm.importCount {
+            const imp = imps[mm.importStart + i]
+            if imp.selCount > 0 && imp.targetModIdx >= 0 && selectorsContain(prog, imp, cs.calleeSym) {
+                const tm = mods[imp.targetModIdx.toUsize()]
+                const hit = findTopItem(prog, tm.itemStart, tm.itemCount, cs.calleeSym)
+                if hit != NONE_ITEM { gain = gain | items[hit.toUsize()].transEff }
+            }
+        }
+        return gain
+    }
+
+    // 1. Module alias call: alias.fn(...)
+    for i in 0..mm.importCount {
+        const imp = imps[mm.importStart + i]
+        if imp.aliasSym == cs.qualifierSym && imp.targetModIdx >= 0 {
+            const tm = mods[imp.targetModIdx.toUsize()]
+            const hit = findTopItem(prog, tm.itemStart, tm.itemCount, cs.calleeSym)
+            if hit != NONE_ITEM && items[hit.toUsize()].vis == .Export {
+                gain = gain | items[hit.toUsize()].transEff
+            }
+        }
+    }
+
+    // 2. Type-qualified static/method call: Type.method(...)
+    const localType = findLocalTopItem(prog, callerMod, cs.qualifierSym)
+    if localType != NONE_ITEM && isContainerKind(items[localType.toUsize()].kind) {
+        const m = findMethodOf(prog, localType, cs.calleeSym)
+        if m != NONE_ITEM { gain = gain | items[m.toUsize()].transEff }
+    }
+    for i in 0..mm.importCount {
+        const imp = imps[mm.importStart + i]
+        if imp.targetModIdx < 0 { continue }
+        const tm = mods[imp.targetModIdx.toUsize()]
+        const t = findTopItem(prog, tm.itemStart, tm.itemCount, cs.qualifierSym)
+        if t != NONE_ITEM && isContainerKind(items[t.toUsize()].kind) {
+            const m = findMethodOf(prog, t, cs.calleeSym)
+            if m != NONE_ITEM { gain = gain | items[m.toUsize()].transEff }
+        }
+    }
+
+    // 3. Receiver variable method call: obj.method(...) — propagates full transitive effects.
+    for i in 0..items.len {
+        const it = items[i]
+        if it.ownerItemIdx == NONE_ITEM || it.nameSym != cs.calleeSym || it.kind != .Func { continue }
+        const owner = items[it.ownerItemIdx.toUsize()]
+        if isContainerKind(owner.kind) == false { continue }
+        if owner.modIdx == callerMod || importedTargetHasType(prog, callerMod, owner.modIdx, owner.nameSym) {
+            gain = gain | it.transEff
+        }
+    }
+    return gain
+}
+
+func propagateAndCheckCeilings(
+    inout prog: SemaProgram,
+    layerCeil: u32[],
+    hasWs: bool,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let changed = true
+    while changed {
+        changed = false
+        for ci in 0..prog.calls.len() {
+            const cs = prog.calls.asSlice()[ci]
+            const callerIdx = cs.callerItemIdx.toUsize()
+            const caller = prog.items.asSlice()[callerIdx]
+            const gain = resolveCallGain(prog, caller.modIdx, cs)
+            const nextEff = caller.transEff | gain
+            if nextEff != caller.transEff {
+                const _ = prog.items.set(callerIdx, SemaItem {
+                    modIdx: caller.modIdx,
+                    kind: caller.kind,
+                    vis: caller.vis,
+                    nameSym: caller.nameSym,
+                    ownerItemIdx: caller.ownerItemIdx,
+                    declaredEff: caller.declaredEff,
+                    transEff: nextEff,
+                    tokStart: caller.tokStart
+                })
+                changed = true
+            }
+        }
+    }
+
+    if hasWs == false { return }
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        const mm = mods[it.modIdx.toUsize()]
+        if mm.layerIdx >= 0 && (it.transEff & layerCeil[mm.layerIdx.toUsize()]) != 0 {
+            diags.push(SemaDiag {
+                kind: .CeilingViolation,
+                modSym: mm.modSym,
+                subjectSym: it.nameSym,
+                tokStart: it.tokStart
+            })
+        }
+    }
+}
+
+export func checkWorkspace(
+    inout prog: SemaProgram,
+    ws: WsManifest,
+    hasWs: bool,
+    inout interner: Interner
+): List<SemaDiag> ! Alloc {
+    let diags = List<SemaDiag>.withCapacity(8)
+    let layerCeil = List<u32>.withCapacity(8)
+    defer { (move layerCeil).free() }
+
+    if hasWs {
+        mapLayersAndCeilings(inout prog, ws, inout interner, inout layerCeil)
+    }
+    checkDuplicates(prog, inout diags)
+    resolveImportsAndWalls(inout prog, ws, hasWs, inout diags)
+    checkImportCycles(prog, inout diags)
+    propagateAndCheckCeilings(inout prog, layerCeil.asSlice(), hasWs, inout diags)
+    return move diags
+}

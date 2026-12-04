@@ -1,16 +1,131 @@
-//! Stack slots and memory access lowering.
+//! Stack slots, memory access, pointer arithmetic, and slice/bounds checks.
 
 use cranelift_codegen::ir::{
-    InstBuilder, MemFlags, StackSlotData, StackSlotKind, Value, condcodes::IntCC,
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode, condcodes::IntCC,
 };
-use kor_kir::{KirType, KirTypeId, KirValId};
+use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
+use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
 
-use super::{FunctionLowerer, LoweredVal, NodeOutcome};
+use super::{single_lowered, single_scalar};
 
 impl FunctionLowerer<'_, '_, '_> {
-    pub(super) fn lower_stack_slot(
+    pub(super) fn lower_mem(
+        &mut self,
+        op: &KirOp,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        match op {
+            KirOp::StackSlot { elem_ty } => self.lower_stack_slot(*elem_ty, results),
+            KirOp::FieldPtr {
+                base_ptr,
+                byte_offset,
+                ..
+            } => self.lower_field_ptr(*base_ptr, *byte_offset, results),
+            KirOp::TagPtr { base_ptr } => self.lower_tag_ptr(*base_ptr, results),
+            KirOp::VariantFieldPtr {
+                base_ptr,
+                byte_offset,
+                ..
+            } => self.lower_variant_field_ptr(*base_ptr, *byte_offset, results),
+            KirOp::GlobalDataAddr { delta } => self.lower_global_data(*delta, results),
+            KirOp::PtrNull { ptr_ty } => self.lower_ptr_null(*ptr_ty, results),
+            KirOp::PtrIsNull(value) => self.lower_ptr_is_null(*value, results),
+            KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
+            KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
+            KirOp::PtrCast { ptr, .. } => {
+                let _ = self.single_result(results)?;
+                Ok(single_lowered(self.value(*ptr)?))
+            }
+            KirOp::ElemPtr {
+                base_ptr,
+                index,
+                elem_stride,
+            } => {
+                let _ = self.single_result(results)?;
+                let base = self.eval_operand(*base_ptr)?;
+                let index = self.eval_operand(*index)?;
+                let offset = self.builder.ins().imul_imm(index, i64::from(*elem_stride));
+                let ptr = self.builder.ins().iadd(base, offset);
+                Ok(single_scalar(ptr))
+            }
+            KirOp::BoundsCheck { index, len } => {
+                let index = self.eval_operand(*index)?;
+                let len = self.eval_operand(*len)?;
+                let out_of_bounds =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+                self.builder
+                    .ins()
+                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                Ok(NodeOutcome {
+                    values: vec![LoweredVal::Void; results.len()],
+                    terminated: false,
+                })
+            }
+            KirOp::SliceBoundsCheck {
+                start,
+                end,
+                len,
+                inclusive,
+                state,
+            } => {
+                let _ = state;
+                let start = self.eval_operand(*start)?;
+                let end = self.eval_operand(*end)?;
+                let len = self.eval_operand(*len)?;
+                let bad_order = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, start, end);
+                let end_cc = if *inclusive {
+                    IntCC::UnsignedGreaterThanOrEqual
+                } else {
+                    IntCC::UnsignedGreaterThan
+                };
+                let bad_end = self.builder.ins().icmp(end_cc, end, len);
+                let out_of_bounds = self.builder.ins().bor(bad_order, bad_end);
+                self.builder
+                    .ins()
+                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                Ok(NodeOutcome {
+                    values: vec![LoweredVal::Void; results.len()],
+                    terminated: false,
+                })
+            }
+            KirOp::SliceMake { ptr, len, .. } => {
+                let _ = self.single_result(results)?;
+                let ptr = self.eval_operand(*ptr)?;
+                let len = self.eval_operand(*len)?;
+                Ok(single_lowered(LoweredVal::Slice { ptr, len }))
+            }
+            KirOp::SlicePtr(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Slice { ptr, .. } => Ok(single_scalar(ptr)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "SlicePtr operand is not a slice".into(),
+                    )),
+                }
+            }
+            KirOp::SliceLen(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Slice { len, .. } => Ok(single_scalar(len)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "SliceLen operand is not a slice".into(),
+                    )),
+                }
+            }
+            _ => Err(CodegenError::UnsupportedOp(
+                "operation outside the memory family passed to memory lowering".into(),
+            )),
+        }
+    }
+
+    fn lower_stack_slot(
         &mut self,
         elem_ty: KirTypeId,
         results: &[KirValId],
@@ -54,7 +169,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(address))
     }
 
-    pub(super) fn lower_field_ptr(
+    fn lower_field_ptr(
         &mut self,
         base_ptr: KirValId,
         byte_offset: u32,
@@ -64,7 +179,7 @@ impl FunctionLowerer<'_, '_, '_> {
         self.lower_address_offset(base_ptr, byte_offset)
     }
 
-    pub(super) fn lower_tag_ptr(
+    fn lower_tag_ptr(
         &mut self,
         base_ptr: KirValId,
         results: &[KirValId],
@@ -73,7 +188,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(self.eval_operand(base_ptr)?))
     }
 
-    pub(super) fn lower_variant_field_ptr(
+    fn lower_variant_field_ptr(
         &mut self,
         base_ptr: KirValId,
         byte_offset: u32,
@@ -97,7 +212,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(address))
     }
 
-    pub(super) fn lower_global_data(
+    fn lower_global_data(
         &mut self,
         delta: kor_kir::KirDeltaId,
         results: &[KirValId],
@@ -111,7 +226,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(address))
     }
 
-    pub(super) fn lower_ptr_null(
+    fn lower_ptr_null(
         &mut self,
         _ptr_ty: KirTypeId,
         results: &[KirValId],
@@ -121,7 +236,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(value))
     }
 
-    pub(super) fn lower_ptr_is_null(
+    fn lower_ptr_is_null(
         &mut self,
         value: KirValId,
         results: &[KirValId],
@@ -132,7 +247,7 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(single_scalar(is_null))
     }
 
-    pub(super) fn lower_load(
+    fn lower_load(
         &mut self,
         mem: KirValId,
         ptr: KirValId,
@@ -184,7 +299,7 @@ impl FunctionLowerer<'_, '_, '_> {
         })
     }
 
-    pub(super) fn lower_store(
+    fn lower_store(
         &mut self,
         mem: KirValId,
         ptr: KirValId,
@@ -212,12 +327,5 @@ impl FunctionLowerer<'_, '_, '_> {
             values: vec![LoweredVal::Void; results.len()],
             terminated: false,
         })
-    }
-}
-
-fn single_scalar(value: Value) -> NodeOutcome {
-    NodeOutcome {
-        values: vec![LoweredVal::Scalar(value)],
-        terminated: false,
     }
 }

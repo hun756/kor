@@ -45,6 +45,63 @@ enum VisitState {
     Done,
 }
 
+/// The read-only inputs shared by type-table construction and refresh.
+pub(crate) struct LayoutInputs<'a> {
+    pub(crate) hir: &'a HirModule,
+    pub(crate) ids: &'a BTreeMap<SymId, TypeId>,
+    pub(crate) enums: &'a Arena<EnumInfo>,
+    pub(crate) enum_ids: &'a BTreeMap<SymId, EnumId>,
+    pub(crate) meta: &'a BTreeMap<SymId, ConstVal>,
+    pub(crate) interner: &'a Interner,
+    pub(crate) file: FileId,
+    pub(crate) aliases: &'a BTreeMap<SymId, Ty>,
+}
+
+/// Everything the cyclic-type walk reads and writes while resolving a field.
+///
+/// The walk threads the same values through four mutually recursive helpers;
+/// owning them here keeps each helper to the arguments it actually varies.
+struct TypeVisitCtx<'a> {
+    hir: &'a HirModule,
+    decls: &'a BTreeMap<SymId, HirTypeDecl>,
+    ids: &'a BTreeMap<SymId, TypeId>,
+    types: &'a mut Arena<TypeInfo>,
+    enums: &'a Arena<EnumInfo>,
+    enum_ids: &'a BTreeMap<SymId, EnumId>,
+    meta: &'a BTreeMap<SymId, ConstVal>,
+    states: &'a mut BTreeMap<SymId, VisitState>,
+    interner: &'a Interner,
+    file: FileId,
+    diagnostics: &'a mut DiagnosticBag,
+    aliases: &'a BTreeMap<SymId, Ty>,
+}
+
+impl<'a> TypeVisitCtx<'a> {
+    /// Layers the mutable walk state over the shared read-only inputs.
+    fn new(
+        inputs: &LayoutInputs<'a>,
+        decls: &'a BTreeMap<SymId, HirTypeDecl>,
+        types: &'a mut Arena<TypeInfo>,
+        states: &'a mut BTreeMap<SymId, VisitState>,
+        diagnostics: &'a mut DiagnosticBag,
+    ) -> TypeVisitCtx<'a> {
+        TypeVisitCtx {
+            hir: inputs.hir,
+            decls,
+            ids: inputs.ids,
+            types,
+            enums: inputs.enums,
+            enum_ids: inputs.enum_ids,
+            meta: inputs.meta,
+            states,
+            interner: inputs.interner,
+            file: inputs.file,
+            diagnostics,
+            aliases: inputs.aliases,
+        }
+    }
+}
+
 pub fn build_type_table(
     hir: &HirModule,
     enums: &Arena<EnumInfo>,
@@ -92,54 +149,37 @@ pub fn build_type_table(
 
     let mut states = BTreeMap::new();
     let mut diagnostics = DiagnosticBag::default();
+    let inputs = LayoutInputs {
+        hir,
+        ids: &ids,
+        enums,
+        enum_ids,
+        meta,
+        interner,
+        file,
+        aliases,
+    };
+    let mut ctx = TypeVisitCtx::new(&inputs, &decls, &mut types, &mut states, &mut diagnostics);
     for (_, decl) in hir.types.iter() {
-        visit_type(
-            decl.name,
-            &decls,
-            hir,
-            &ids,
-            &mut types,
-            enums,
-            enum_ids,
-            meta,
-            &mut states,
-            interner,
-            file,
-            &mut diagnostics,
-            aliases,
-        );
+        visit_type(&mut ctx, decl.name);
     }
     (types, ids, diagnostics)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn visit_type(
-    name: SymId,
-    decls: &BTreeMap<SymId, HirTypeDecl>,
-    hir: &HirModule,
-    ids: &BTreeMap<SymId, TypeId>,
-    types: &mut Arena<TypeInfo>,
-    enums: &Arena<EnumInfo>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    states: &mut BTreeMap<SymId, VisitState>,
-    interner: &Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
-    aliases: &BTreeMap<SymId, Ty>,
-) -> Ty {
-    if states.get(&name) == Some(&VisitState::Done) {
-        return ids
+fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
+    if ctx.states.get(&name) == Some(&VisitState::Done) {
+        return ctx
+            .ids
             .get(&name)
             .copied()
             .map(Ty::Aggregate)
             .unwrap_or(Ty::Error);
     }
-    if states.get(&name) == Some(&VisitState::Visiting) {
-        if let Some(decl) = decls.get(&name) {
-            diagnostics.error(
+    if ctx.states.get(&name) == Some(&VisitState::Visiting) {
+        if let Some(decl) = ctx.decls.get(&name) {
+            ctx.diagnostics.error(
                 DiagCode::CyclicDefinition,
-                file,
+                ctx.file,
                 decl.span.start,
                 decl.span.end,
                 "cyclic aggregate value type",
@@ -147,40 +187,26 @@ fn visit_type(
         }
         return Ty::Error;
     }
-    states.insert(name, VisitState::Visiting);
-    let Some(decl) = decls.get(&name).cloned() else {
-        states.insert(name, VisitState::Done);
+    ctx.states.insert(name, VisitState::Visiting);
+    let Some(decl) = ctx.decls.get(&name).cloned() else {
+        ctx.states.insert(name, VisitState::Done);
         return Ty::Error;
     };
-    let generic = generic_bindings(&decl.generic_params, meta);
+    let generic = generic_bindings(&decl.generic_params, ctx.meta);
     let mut fields = Vec::with_capacity(decl.fields.len());
     for field in &decl.fields {
-        let ty = resolve_field_type(
-            &field.ty,
-            decls,
-            hir,
-            ids,
-            types,
-            enums,
-            enum_ids,
-            meta,
-            states,
-            interner,
-            file,
-            diagnostics,
-            &generic,
-            aliases,
-        );
+        let ty = resolve_field_type(ctx, &field.ty, &generic);
         fields.push((field.name, ty));
     }
-    let layout = layout_fields(&fields, types, enums);
-    if let Some(id) = ids.get(&name).copied() {
-        let slot = &mut types[id];
+    let layout = layout_fields(&fields, ctx.types, ctx.enums);
+    if let Some(id) = ctx.ids.get(&name).copied() {
+        let slot = &mut ctx.types[id];
         slot.fields = fields;
         slot.layout = layout;
     }
-    states.insert(name, VisitState::Done);
-    ids.get(&name)
+    ctx.states.insert(name, VisitState::Done);
+    ctx.ids
+        .get(&name)
         .copied()
         .map(Ty::Aggregate)
         .unwrap_or(Ty::Error)
@@ -217,109 +243,41 @@ fn primitive_of_summary(summary: &TypeRefSummary) -> Ty {
     primitive_type(&summary.name).unwrap_or(Ty::Error)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Recomputes every local type's fields once imported types are present in
 /// `ids`. Field types that name an imported aggregate resolve through the
 /// `ids` fallback in `resolve_named_type` instead of degrading to `Ty::Error`.
-pub(crate) fn refresh_type_fields(
-    hir: &HirModule,
-    types: &mut Arena<TypeInfo>,
-    ids: &BTreeMap<SymId, TypeId>,
-    enums: &Arena<EnumInfo>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    interner: &Interner,
-    file: FileId,
-    aliases: &BTreeMap<SymId, Ty>,
-) {
-    let decls = hir
+pub(crate) fn refresh_type_fields(inputs: &LayoutInputs<'_>, types: &mut Arena<TypeInfo>) {
+    let decls = inputs
+        .hir
         .types
         .iter()
         .map(|(_, decl)| (decl.name, decl.clone()))
         .collect::<BTreeMap<_, _>>();
     let mut states = BTreeMap::new();
     let mut diagnostics = DiagnosticBag::default();
-    for (_, decl) in hir.types.iter() {
-        visit_type(
-            decl.name,
-            &decls,
-            hir,
-            ids,
-            types,
-            enums,
-            enum_ids,
-            meta,
-            &mut states,
-            interner,
-            file,
-            &mut diagnostics,
-            aliases,
-        );
+    let mut ctx = TypeVisitCtx::new(inputs, &decls, types, &mut states, &mut diagnostics);
+    for (_, decl) in inputs.hir.types.iter() {
+        visit_type(&mut ctx, decl.name);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_field_type(
+    ctx: &mut TypeVisitCtx<'_>,
     summary: &TypeRefSummary,
-    decls: &BTreeMap<SymId, HirTypeDecl>,
-    hir: &HirModule,
-    ids: &BTreeMap<SymId, TypeId>,
-    types: &mut Arena<TypeInfo>,
-    enums: &Arena<EnumInfo>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    states: &mut BTreeMap<SymId, VisitState>,
-    interner: &Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
 ) -> Ty {
-    let base = aliases
-        .get(&interner.intern(summary.name.trim()))
+    let base = ctx
+        .aliases
+        .get(&ctx.interner.intern(summary.name.trim()))
         .cloned()
-        .unwrap_or_else(|| {
-            resolve_named_type(
-                &summary.name,
-                decls,
-                hir,
-                ids,
-                types,
-                enums,
-                enum_ids,
-                meta,
-                states,
-                interner,
-                file,
-                diagnostics,
-                generic,
-                aliases,
-            )
-        });
+        .unwrap_or_else(|| resolve_named_type(ctx, &summary.name, generic));
     if !summary.type_args.is_empty()
         && let Ty::Aggregate(base_id) = base
     {
         let args = summary
             .type_args
             .iter()
-            .map(|arg| {
-                resolve_generic_arg(
-                    arg,
-                    decls,
-                    hir,
-                    ids,
-                    types,
-                    enums,
-                    enum_ids,
-                    meta,
-                    states,
-                    interner,
-                    file,
-                    diagnostics,
-                    generic,
-                    aliases,
-                )
-            })
+            .map(|arg| resolve_generic_arg(ctx, arg, generic))
             .collect::<Vec<_>>();
         return Ty::GenericApp {
             base: base_id,
@@ -327,7 +285,7 @@ fn resolve_field_type(
         };
     }
     let mut ty = if let Some(len) = &summary.array_len {
-        let len = resolve_array_len(len, hir, generic, meta);
+        let len = resolve_array_len(len, ctx.hir, generic, ctx.meta);
         Ty::Array {
             elem: Box::new(base),
             len,
@@ -352,107 +310,55 @@ fn resolve_field_type(
     ty
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_generic_arg(
+    ctx: &mut TypeVisitCtx<'_>,
     arg: &HirGenericArg,
-    decls: &BTreeMap<SymId, HirTypeDecl>,
-    hir: &HirModule,
-    ids: &BTreeMap<SymId, TypeId>,
-    types: &mut Arena<TypeInfo>,
-    enums: &Arena<EnumInfo>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    states: &mut BTreeMap<SymId, VisitState>,
-    interner: &Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
 ) -> GenericArgVal {
     match arg {
         HirGenericArg::Int(value) => GenericArgVal::Const(ConstVal::Int(*value)),
         HirGenericArg::Bool(value) => GenericArgVal::Const(ConstVal::Bool(*value)),
         HirGenericArg::Type(inner) => {
-            let symbol = interner.intern(inner.name.trim());
+            let symbol = ctx.interner.intern(inner.name.trim());
             if let Some(GenericBinding::Const { index, .. }) = generic.get(&symbol) {
                 return GenericArgVal::Const(ConstVal::Param(*index));
             }
-            if let Some(value) = meta.get(&symbol) {
+            if let Some(value) = ctx.meta.get(&symbol) {
                 return GenericArgVal::Const(value.clone());
             }
-            GenericArgVal::Ty(resolve_field_type(
-                inner,
-                decls,
-                hir,
-                ids,
-                types,
-                enums,
-                enum_ids,
-                meta,
-                states,
-                interner,
-                file,
-                diagnostics,
-                generic,
-                aliases,
-            ))
+            GenericArgVal::Ty(resolve_field_type(ctx, inner, generic))
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_named_type(
+    ctx: &mut TypeVisitCtx<'_>,
     name: &str,
-    decls: &BTreeMap<SymId, HirTypeDecl>,
-    hir: &HirModule,
-    ids: &BTreeMap<SymId, TypeId>,
-    types: &mut Arena<TypeInfo>,
-    enums: &Arena<EnumInfo>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    states: &mut BTreeMap<SymId, VisitState>,
-    interner: &Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
     generic: &BTreeMap<SymId, GenericBinding>,
-    aliases: &BTreeMap<SymId, Ty>,
 ) -> Ty {
     if let Some(primitive) = primitive_type(name) {
         return primitive;
     }
-    let symbol = interner.intern(name.trim());
+    let symbol = ctx.interner.intern(name.trim());
     if let Some(binding) = generic.get(&symbol) {
         return match binding {
             GenericBinding::Type(ty) => ty.clone(),
             GenericBinding::Const { .. } => Ty::Error,
         };
     }
-    if decls.contains_key(&symbol) {
-        visit_type(
-            symbol,
-            decls,
-            hir,
-            ids,
-            types,
-            enums,
-            enum_ids,
-            meta,
-            states,
-            interner,
-            file,
-            diagnostics,
-            aliases,
-        );
-        return ids
+    if ctx.decls.contains_key(&symbol) {
+        visit_type(ctx, symbol);
+        return ctx
+            .ids
             .get(&symbol)
             .copied()
             .map(Ty::Aggregate)
             .unwrap_or(Ty::Error);
     }
-    if let Some(imported) = ids.get(&symbol).copied() {
+    if let Some(imported) = ctx.ids.get(&symbol).copied() {
         return Ty::Aggregate(imported);
     }
-    if let Some(enum_id) = enum_ids.get(&symbol).copied() {
+    if let Some(enum_id) = ctx.enum_ids.get(&symbol).copied() {
         return Ty::Enum(enum_id);
     }
     Ty::Error

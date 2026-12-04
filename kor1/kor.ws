@@ -1,0 +1,35 @@
+workspace "kor1" {
+    layer sys {
+        modules = ["sys.rt", "sys.fs"]
+        allow = []
+    }
+    layer std {
+        modules = ["std.list", "std.str", "std.interner", "std.map"]
+        allow = ["sys"]
+        ceilings = ["-Io", "-Fs"]
+    }
+    layer syntax {
+        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser"]
+        allow = ["std"]
+        ceilings = ["-Io", "-Fs"]
+    }
+    layer hir {
+        modules = ["hir.types", "hir.lower"]
+        allow = ["std", "syntax"]
+        ceilings = ["-Io", "-Fs"]
+    }
+    layer ws {
+        modules = ["ws.manifest"]
+        allow = ["std", "syntax"]
+        ceilings = ["-Io", "-Fs"]
+    }
+    layer sema {
+        modules = ["sema.diag", "sema.effects", "sema.check"]
+        allow = ["std", "syntax", "hir", "ws"]
+        ceilings = ["-Io", "-Fs"]
+    }
+    layer app {
+        modules = ["app.loader", "app.main"]
+        allow = ["sys", "std", "syntax", "hir", "ws", "sema"]
+    }
+}

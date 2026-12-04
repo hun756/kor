@@ -177,7 +177,7 @@ pub enum SyntaxKind {
     EnumVariant = 163,
     VariantPayload = 164,
     StructLitExpr = 165,
-    FieldInit = 166,
+    StructFieldInit = 166,
     Block = 167,
     ArrowBody = 168,
     Param = 169,
@@ -218,10 +218,15 @@ pub enum SyntaxKind {
     ArgList = 204,
     ElseBranch = 205,
     SwitchArm = 206,
-    SwitchPattern = 207,
-    VariantPattern = 208,
-    PatternBinding = 209,
-    Eof = 210,
+    Pattern = 207,
+    WildcardPattern = 208,
+    RangePattern = 209,
+    VariantPattern = 210,
+    LiteralPattern = 211,
+    IdentPattern = 212,
+    PatternBound = 213,
+    PatternBinding = 214,
+    Eof = 215,
 }
 
 #[rustfmt::skip]
@@ -407,7 +412,7 @@ impl rowan::Language for KorLanguage {
             163 => SyntaxKind::EnumVariant,
             164 => SyntaxKind::VariantPayload,
             165 => SyntaxKind::StructLitExpr,
-            166 => SyntaxKind::FieldInit,
+            166 => SyntaxKind::StructFieldInit,
             167 => SyntaxKind::Block,
             168 => SyntaxKind::ArrowBody,
             169 => SyntaxKind::Param,
@@ -448,10 +453,15 @@ impl rowan::Language for KorLanguage {
             204 => SyntaxKind::ArgList,
             205 => SyntaxKind::ElseBranch,
             206 => SyntaxKind::SwitchArm,
-            207 => SyntaxKind::SwitchPattern,
-            208 => SyntaxKind::VariantPattern,
-            209 => SyntaxKind::PatternBinding,
-            210 => SyntaxKind::Eof,
+            207 => SyntaxKind::Pattern,
+            208 => SyntaxKind::WildcardPattern,
+            209 => SyntaxKind::RangePattern,
+            210 => SyntaxKind::VariantPattern,
+            211 => SyntaxKind::LiteralPattern,
+            212 => SyntaxKind::IdentPattern,
+            213 => SyntaxKind::PatternBound,
+            214 => SyntaxKind::PatternBinding,
+            215 => SyntaxKind::Eof,
             _ => SyntaxKind::Error,
         }
     }
@@ -3171,8 +3181,8 @@ impl StructLitExpr {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::LBrace))
     }
 
-    pub fn field_inits(&self) -> impl Iterator<Item = FieldInit> + '_ {
-        self.syntax.children().filter_map(FieldInit::cast)
+    pub fn struct_field_inits(&self) -> impl Iterator<Item = StructFieldInit> + '_ {
+        self.syntax.children().filter_map(StructFieldInit::cast)
     }
 
     pub fn commas(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
@@ -3187,22 +3197,22 @@ impl StructLitExpr {
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FieldInit {
+pub struct StructFieldInit {
     syntax: SyntaxNode<KorLanguage>,
 }
 
 #[rustfmt::skip]
-impl std::ops::Deref for FieldInit {
+impl std::ops::Deref for StructFieldInit {
     type Target = SyntaxNode<KorLanguage>;
     fn deref(&self) -> &Self::Target { &self.syntax }
 }
 
 #[rustfmt::skip]
-impl rowan::ast::AstNode for FieldInit {
+impl rowan::ast::AstNode for StructFieldInit {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::FieldInit)
+        matches!(kind, SyntaxKind::StructFieldInit)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -3217,7 +3227,7 @@ impl rowan::ast::AstNode for FieldInit {
 }
 
 #[rustfmt::skip]
-impl FieldInit {
+impl StructFieldInit {
     pub fn name(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Ident))
     }
@@ -5096,42 +5106,46 @@ impl rowan::ast::AstNode for SwitchArm {
 
 #[rustfmt::skip]
 impl SwitchArm {
-    pub fn pattern(&self) -> Option<SwitchPattern> {
-        self.syntax.children().find_map(SwitchPattern::cast)
+    pub fn patterns(&self) -> impl Iterator<Item = Pattern> + '_ {
+        self.syntax.children().filter_map(Pattern::cast)
+    }
+
+    pub fn commas(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Comma))
     }
 
     pub fn fat_arrow(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::FatArrow))
     }
 
-    pub fn body(&self) -> Option<Expr> {
-        self.syntax.children().find_map(Expr::cast)
+    pub fn block(&self) -> Option<Block> {
+        self.syntax.children().find_map(Block::cast)
     }
 
-    pub fn comma(&self) -> Option<SyntaxToken<KorLanguage>> {
-        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Comma))
+    pub fn expr(&self) -> Option<Expr> {
+        self.syntax.children().find_map(Expr::cast)
     }
 
 }
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SwitchPattern {
+pub struct Pattern {
     syntax: SyntaxNode<KorLanguage>,
 }
 
 #[rustfmt::skip]
-impl std::ops::Deref for SwitchPattern {
+impl std::ops::Deref for Pattern {
     type Target = SyntaxNode<KorLanguage>;
     fn deref(&self) -> &Self::Target { &self.syntax }
 }
 
 #[rustfmt::skip]
-impl rowan::ast::AstNode for SwitchPattern {
+impl rowan::ast::AstNode for Pattern {
     type Language = KorLanguage;
 
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::VariantPattern | SyntaxKind::DotVariant | SyntaxKind::QualIdent | SyntaxKind::Literal | SyntaxKind::PrefixExpr)
+        matches!(kind, SyntaxKind::WildcardPattern | SyntaxKind::RangePattern | SyntaxKind::VariantPattern | SyntaxKind::LiteralPattern | SyntaxKind::IdentPattern)
     }
 
     fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
@@ -5146,16 +5160,102 @@ impl rowan::ast::AstNode for SwitchPattern {
 }
 
 #[rustfmt::skip]
-impl SwitchPattern {
+impl Pattern {
+    pub fn wildcard_pattern(&self) -> Option<WildcardPattern> { WildcardPattern::cast(self.syntax.clone()) }
+
+    pub fn range_pattern(&self) -> Option<RangePattern> { RangePattern::cast(self.syntax.clone()) }
+
     pub fn variant_pattern(&self) -> Option<VariantPattern> { VariantPattern::cast(self.syntax.clone()) }
 
-    pub fn dot_variant(&self) -> Option<DotVariant> { DotVariant::cast(self.syntax.clone()) }
+    pub fn literal_pattern(&self) -> Option<LiteralPattern> { LiteralPattern::cast(self.syntax.clone()) }
 
-    pub fn qual_ident(&self) -> Option<QualIdent> { QualIdent::cast(self.syntax.clone()) }
+    pub fn ident_pattern(&self) -> Option<IdentPattern> { IdentPattern::cast(self.syntax.clone()) }
 
-    pub fn literal(&self) -> Option<Literal> { Literal::cast(self.syntax.clone()) }
+}
 
-    pub fn prefix_expr(&self) -> Option<PrefixExpr> { PrefixExpr::cast(self.syntax.clone()) }
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WildcardPattern {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for WildcardPattern {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for WildcardPattern {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::WildcardPattern)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl WildcardPattern {
+    pub fn ident(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Ident))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangePattern {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for RangePattern {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for RangePattern {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::RangePattern)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl RangePattern {
+    pub fn start(&self) -> Option<PatternBound> {
+        self.syntax.children().find_map(PatternBound::cast)
+    }
+
+    pub fn op(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::DotDot | SyntaxKind::DotDotEq))
+    }
+
+    pub fn end(&self) -> Option<PatternBound> {
+        self.syntax.children().filter_map(PatternBound::cast).nth(1)
+    }
 
 }
 
@@ -5210,6 +5310,131 @@ impl VariantPattern {
 
     pub fn r_paren(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RParen))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LiteralPattern {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for LiteralPattern {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for LiteralPattern {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::LiteralPattern)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl LiteralPattern {
+    pub fn literal(&self) -> Option<Literal> {
+        self.syntax.children().find_map(Literal::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdentPattern {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for IdentPattern {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for IdentPattern {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::IdentPattern)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl IdentPattern {
+    pub fn qual_ident(&self) -> Option<QualIdent> {
+        self.syntax.children().find_map(QualIdent::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PatternBound {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for PatternBound {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for PatternBound {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::PatternBound)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl PatternBound {
+    pub fn minus(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Minus))
+    }
+
+    pub fn int_number(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::IntNumber))
+    }
+
+    pub fn byte_lit(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::ByteLit))
     }
 
 }

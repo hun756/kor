@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn fixture(name: &str) -> PathBuf {
@@ -1301,4 +1301,401 @@ fn fmt_check_and_write_recurse_through_directories() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
     assert!(check_again.status.success(), "{check_again:?}");
+}
+
+fn kor1_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn temp_exe(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("kor-e2e-{}-{label}.exe", std::process::id()))
+}
+
+fn collect_kr_files(directory: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_kr_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "kr") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn runs_kor1_selftest_on_the_host() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("KOR1_SELFTEST_OK"), "{output:?}");
+    assert!(stdout.contains("result = 42"), "{output:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_kor1_workspace() {
+    let path = temp_kbc("kor1-workspace");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
+    let exe = temp_exe("kor1");
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let selftest = Command::new(&exe).output().unwrap();
+    assert_eq!(selftest.status.code(), Some(42), "{selftest:?}");
+    assert!(
+        String::from_utf8_lossy(&selftest.stdout).contains("KOR1_SELFTEST_OK"),
+        "{selftest:?}"
+    );
+
+    let root = kor1_root();
+    let mut files = Vec::new();
+    collect_kr_files(&root.join("kor1"), &mut files);
+    collect_kr_files(&root.join("tests/conformance/positive"), &mut files);
+    assert!(files.len() >= 40, "corpus is unexpectedly small");
+    for path in &files {
+        let output = Command::new(&exe).arg("parse").arg(path).output().unwrap();
+        assert!(output.status.success(), "{}: {output:?}", path.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(tokens.first(), Some(&"KOR1_PARSE_OK"), "{}", path.display());
+        assert_eq!(
+            tokens.last(),
+            Some(&"0"),
+            "{} has parse errors: {stdout}",
+            path.display()
+        );
+    }
+
+    for hir_path in [
+        root.join("kor1/syntax/parser.kr"),
+        root.join("tests/conformance/positive/units_physics/phys/units.kr"),
+    ] {
+        let output = Command::new(&exe)
+            .arg("hir")
+            .arg(&hir_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {output:?}",
+            hir_path.display()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(tokens.first(), Some(&"KOR1_HIR_OK"), "{stdout}");
+        let items = tokens.get(1).and_then(|value| value.parse::<i64>().ok());
+        let exports = tokens.get(2).and_then(|value| value.parse::<i64>().ok());
+        assert!(items.is_some_and(|value| value > 0), "{stdout}");
+        assert!(exports.is_some_and(|value| value > 0), "{stdout}");
+        assert_eq!(tokens.get(4), Some(&"0"), "{stdout}");
+    }
+
+    let ws = Command::new(&exe)
+        .arg("ws")
+        .arg(root.join("kor1/kor.ws"))
+        .output()
+        .unwrap();
+    assert!(ws.status.success(), "{ws:?}");
+    let ws_stdout = String::from_utf8_lossy(&ws.stdout);
+    let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"7"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"22"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"10"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
+
+    let missing = Command::new(&exe)
+        .arg("parse")
+        .arg(root.join("kor1/does_not_exist.kr"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+}
+
+#[test]
+fn runs_nested_guard_blocks_fixture() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("result = 58"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn builds_nested_guard_blocks_executable() {
+    let exe = std::env::temp_dir().join(format!(
+        "kor-e2e-{}-nested-guard{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(run.status.code(), Some(58), "{run:?}");
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_nested_guard_blocks() {
+    let path = temp_kbc("nested-guard");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(fixture("nested_guard_blocks.kr"))
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+}
+
+#[test]
+fn kor1_parser_stays_skip_balanced_free() {
+    let root = kor1_root();
+    let source = std::fs::read_to_string(root.join("kor1/syntax/parser.kr")).unwrap();
+    assert!(
+        !source.contains("skipBalanced"),
+        "kor1/syntax/parser.kr must not contain skipBalanced"
+    );
+}
+
+fn kor1_stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn write_workspace(root: &Path, manifest: &str, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("kor.ws"), manifest).unwrap();
+    for (relative, content) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+// Copied fixtures keep their directory tree; `#compile_fail(...)` headers are
+// consumed by the Rust conformance runner, so strip them like it does.
+fn copy_sanitized(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_sanitized(&path, &target);
+        } else if path.extension().is_some_and(|extension| extension == "kr") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let sanitized = text
+                .lines()
+                .filter(|line| !line.starts_with("#compile_fail("))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&target, sanitized + "\n").unwrap();
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn checks_workspaces_with_kor1_sema() {
+    let exe = temp_exe("kor1-sema");
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let root = kor1_root();
+
+    // The kor1 tree itself: every module loads and no diagnostic fires.
+    let check = Command::new(&exe)
+        .arg("check")
+        .arg(root.join("kor1/main.kr"))
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let stdout = kor1_stdout(&check);
+    let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"22"), "{stdout}");
+    assert!(
+        tokens
+            .get(2)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 200),
+        "{stdout}"
+    );
+    assert!(
+        tokens
+            .get(3)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 60),
+        "{stdout}"
+    );
+    assert_eq!(tokens.get(4), Some(&"0"), "{stdout}");
+
+    // Multi-module conformance programs pass the same way.
+    for relative in [
+        "tests/conformance/positive/units_physics/main.kr",
+        "tests/conformance/positive/generics_and_interfaces/main.kr",
+        "tests/conformance/positive/kor_lex_tool/main.kr",
+    ] {
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(root.join(relative))
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{relative}: {check:?}");
+        let stdout = kor1_stdout(&check);
+        assert!(stdout.starts_with("KOR1_CHECK_OK"), "{relative}: {stdout}");
+    }
+
+    // Checked-in negatives: missing module, private import, cycle, raw bypass.
+    for (name, diag) in [
+        (
+            "missing_module",
+            "KOR1_DIAG E0560 app.missing nonexistent.pkg",
+        ),
+        (
+            "private_import",
+            "KOR1_DIAG E0561 app.private_import hidden",
+        ),
+        ("cyclic_import", "KOR1_DIAG E0562 b.mod_b a.mod_a"),
+        ("raw_cannot_bypass_ceiling", "KOR1_DIAG E0572 col.bad sneak"),
+    ] {
+        let source = root.join("tests/conformance/compile_fail").join(name);
+        let temp = std::env::temp_dir().join(format!("kor-e2e-{}-cf-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        copy_sanitized(&source, &temp);
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(temp.join("main.kr"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
+        assert_eq!(check.status.code(), Some(1), "{name}: {check:?}");
+        let stdout = kor1_stdout(&check);
+        assert_eq!(stdout.lines().next(), Some(diag), "{name}: {stdout}");
+        assert!(
+            stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
+            "{name}: {stdout}"
+        );
+    }
+
+    // A layer wall needs exact module names, so build the workspace in temp.
+    let wall = std::env::temp_dir().join(format!("kor-e2e-{}-layer-wall", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wall);
+    write_workspace(
+        &wall,
+        "workspace \"wall\" {\n    layer core {\n        modules = [\"core.leaf\"]\n        allow = []\n    }\n    layer app {\n        modules = [\"app.main\"]\n        allow = []\n    }\n}\n",
+        &[
+            (
+                "main.kr",
+                "@profile(.native)\nmodule app.main\n\nimport core.leaf { leafValue }\n\nexport func main(): i32 {\n    return leafValue()\n}\n",
+            ),
+            (
+                "core/leaf.kr",
+                "@profile(.native)\nmodule core.leaf\n\nexport func leafValue(): i32 => 41\n",
+            ),
+        ],
+    );
+    let check = Command::new(&exe)
+        .arg("check")
+        .arg(wall.join("main.kr"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&wall);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let stdout = kor1_stdout(&check);
+    assert_eq!(
+        stdout.lines().next(),
+        Some("KOR1_DIAG E0570 app.main core.leaf"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
+        "{stdout}"
+    );
+
+    // A missing entry file is reported separately from parse failures.
+    let missing = Command::new(&exe)
+        .arg("check")
+        .arg(root.join("kor1/does_not_exist.kr"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert_eq!(kor1_stdout(&missing).trim(), "KOR1_CHECK_ENTRY_MISSING");
+
+    // A file that does not parse is refused instead of silently passing.
+    let broken = std::env::temp_dir().join(format!("kor-e2e-{}-broken.kr", std::process::id()));
+    std::fs::write(&broken, "func ( { @").unwrap();
+    let broken_check = Command::new(&exe)
+        .arg("check")
+        .arg(&broken)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&broken);
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(broken_check.status.code(), Some(1), "{broken_check:?}");
+    assert_eq!(kor1_stdout(&broken_check).trim(), "KOR1_CHECK_PARSE_FAIL");
 }

@@ -27,7 +27,19 @@ pub(super) fn mono_substituted(
     subst: &[super::mono::MonoArg],
     ty: &Ty,
 ) -> MonoTy {
-    super::mono::substitute_mono_ty(&arena.mono_of(module_idx, ty), subst)
+    let base = arena.mono_of(module_idx, ty);
+    if !subst.is_empty()
+        && let MonoTy::Aggregate(gid) = base
+        && arena
+            .type_info(gid)
+            .is_some_and(|info| info.generic_param_count > 0)
+    {
+        return MonoTy::GenericApp {
+            base: gid,
+            args: subst.to_vec(),
+        };
+    }
+    super::mono::substitute_mono_ty(&base, subst)
 }
 
 pub(super) fn ty_from_summary(
@@ -36,6 +48,7 @@ pub(super) fn ty_from_summary(
     interner: &kor_base::Interner,
 ) -> Ty {
     let base = alias_target(typed, interner, summary.name.trim())
+        .or_else(|| resolve_named_ty(typed, interner, summary.name.trim()))
         .unwrap_or_else(|| ty_from_name(&summary.name));
     let mut ty = if let Some(len) = &summary.array_len {
         let len = match len {
@@ -103,6 +116,28 @@ fn alias_target(
     }
 }
 
+fn resolve_named_ty(
+    typed: &kor_sema::TypedModule,
+    interner: &kor_base::Interner,
+    name: &str,
+) -> Option<Ty> {
+    if let Some((slot, _)) = typed
+        .types
+        .iter()
+        .find(|(_, info)| interner.resolve(info.name, str::to_string) == name)
+    {
+        return kor_base::Idx::from_usize(slot.into_usize()).map(Ty::Aggregate);
+    }
+    if let Some((id, _)) = typed
+        .enums
+        .iter()
+        .find(|(_, info)| interner.resolve(info.name, str::to_string) == name)
+    {
+        return kor_base::Idx::from_usize(id.into_usize()).map(Ty::Enum);
+    }
+    None
+}
+
 fn ty_from_name(name: &str) -> Ty {
     match name.trim() {
         "void" => Ty::Void,
@@ -164,7 +199,7 @@ pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> Kir
         MonoTy::Usize => KirType::Usize,
         MonoTy::F32 => KirType::F32,
         MonoTy::F64 => KirType::F64,
-        MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::I32,
+        MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::U8,
         MonoTy::GenericApp { .. } => KirType::I32,
         MonoTy::Array { .. } | MonoTy::Slice { .. } => KirType::I32,
         MonoTy::Option(inner) => KirType::Option(kir_scalar_from_mono(builder, inner)),
@@ -336,7 +371,7 @@ pub(super) fn kir_struct_from_mono(
     let layout = arena.layout_of(ty)?;
     let fields = arena
         .concrete_fields(ty)
-        .ok_or_else(|| LowerError::new("aggregate type has no field layout"))?;
+        .ok_or_else(|| LowerError::new(format!("aggregate type has no field layout: {ty:?}")))?;
     let mut field_tys = Vec::with_capacity(fields.len());
     for (_, field) in &fields {
         field_tys.push(kir_field_from_mono(builder, arena, mono, field)?);

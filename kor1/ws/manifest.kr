@@ -1,0 +1,231 @@
+@profile(.native)
+module ws.manifest
+
+import std.str { Str }
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { TokKind, Token }
+import syntax.lexer { lexLossless, textIs }
+
+export struct WsLayer {
+    export nameSym: u32
+    export modStart: usize
+    export modCount: usize
+    export allowStart: usize
+    export allowCount: usize
+    export ceilStart: usize
+    export ceilCount: usize
+}
+
+export linear class WsManifest {
+    export workspaceNameSym: u32
+    export layers: List<WsLayer>
+    export modules: List<u32>
+    export allows: List<u32>
+    export ceilings: List<u32>
+    export errorCount: i32
+
+    export move func free() {
+        (move this.layers).free()
+        (move this.modules).free()
+        (move this.allows).free()
+        (move this.ceilings).free()
+        consume(move this)
+    }
+}
+
+func isWsTrivia(k: TokKind): bool {
+    return k == TokKind.Whitespace
+        || k == TokKind.Newline
+        || k == TokKind.LineComment
+        || k == TokKind.DocComment
+        || k == TokKind.BlockComment
+}
+
+func wsSkip(toks: Token[], inout pos: usize) {
+    while pos < toks.len && isWsTrivia(toks[pos].kind) {
+        pos += 1
+    }
+}
+
+func wsTokIs(src: Str, toks: Token[], i: usize, lit: Str): bool {
+    if i >= toks.len {
+        return false
+    }
+    const t = toks[i]
+    return textIs(src, t.start, t.len, lit)
+}
+
+func internString(src: Str, toks: Token[], i: usize, inout interner: Interner): u32 ! Alloc {
+    const t = toks[i]
+    if t.kind != TokKind.StringLit || t.len < 2 {
+        return 0
+    }
+    return interner.intern(src[t.start + 1..t.start + t.len - 1])
+}
+
+func internToken(src: Str, toks: Token[], i: usize, inout interner: Interner): u32 ! Alloc {
+    const t = toks[i]
+    return interner.intern(src[t.start..t.start + t.len])
+}
+
+func readSymList(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout out: List<u32>,
+    inout interner: Interner,
+    inout errors: i32
+): usize ! Alloc {
+    let count: usize = 0
+    wsSkip(toks, inout pos)
+    if wsTokIs(src, toks, pos, "[") == false {
+        errors += 1
+        return 0
+    }
+    pos += 1
+    while pos < toks.len {
+        wsSkip(toks, inout pos)
+        if pos >= toks.len {
+            errors += 1
+            break
+        }
+        if wsTokIs(src, toks, pos, "]") {
+            pos += 1
+            break
+        }
+        const t = toks[pos]
+        if t.kind == TokKind.StringLit {
+            out.push(internString(src, toks, pos, inout interner))
+            count += 1
+            pos += 1
+        } else if t.kind == TokKind.Ident || t.kind == TokKind.Keyword {
+            out.push(internToken(src, toks, pos, inout interner))
+            count += 1
+            pos += 1
+        } else if wsTokIs(src, toks, pos, ",") {
+            pos += 1
+        } else {
+            errors += 1
+            pos += 1
+        }
+    }
+    return count
+}
+
+func expectWs(src: Str, toks: Token[], inout pos: usize, lit: Str, inout errors: i32) {
+    wsSkip(toks, inout pos)
+    if wsTokIs(src, toks, pos, lit) {
+        pos += 1
+    } else {
+        errors += 1
+    }
+}
+
+export func parseWorkspace(src: Str, inout interner: Interner): WsManifest ! Alloc {
+    let tokens = List<Token>.withCapacity(64)
+    lexLossless(src, inout interner, inout tokens)
+    const toks = tokens.asSlice()
+    let layers = List<WsLayer>.withCapacity(8)
+    let modules = List<u32>.withCapacity(16)
+    let allows = List<u32>.withCapacity(8)
+    let ceilings = List<u32>.withCapacity(8)
+    let errors: i32 = 0
+    let pos: usize = 0
+    let workspaceNameSym: u32 = 0
+
+    wsSkip(toks, inout pos)
+    if wsTokIs(src, toks, pos, "workspace") {
+        pos += 1
+    } else {
+        errors += 1
+    }
+    wsSkip(toks, inout pos)
+    if pos < toks.len && toks[pos].kind == TokKind.StringLit {
+        workspaceNameSym = internString(src, toks, pos, inout interner)
+        pos += 1
+    } else {
+        errors += 1
+    }
+    expectWs(src, toks, inout pos, "{", inout errors)
+
+    while pos < toks.len {
+        wsSkip(toks, inout pos)
+        if pos >= toks.len {
+            errors += 1
+            break
+        }
+        if wsTokIs(src, toks, pos, "}") {
+            pos += 1
+            break
+        }
+        if wsTokIs(src, toks, pos, "layer") == false {
+            errors += 1
+            pos += 1
+            continue
+        }
+        pos += 1
+        wsSkip(toks, inout pos)
+        let nameSym: u32 = 0
+        if pos < toks.len && toks[pos].kind == TokKind.Ident {
+            nameSym = internToken(src, toks, pos, inout interner)
+            pos += 1
+        } else {
+            errors += 1
+        }
+        expectWs(src, toks, inout pos, "{", inout errors)
+        const modStart = modules.len()
+        const allowStart = allows.len()
+        const ceilStart = ceilings.len()
+        let modCount: usize = 0
+        let allowCount: usize = 0
+        let ceilCount: usize = 0
+        while pos < toks.len {
+            wsSkip(toks, inout pos)
+            if pos >= toks.len {
+                errors += 1
+                break
+            }
+            if wsTokIs(src, toks, pos, "}") {
+                pos += 1
+                break
+            }
+            if wsTokIs(src, toks, pos, "modules") {
+                pos += 1
+                expectWs(src, toks, inout pos, "=", inout errors)
+                modCount = readSymList(src, toks, inout pos, inout modules, inout interner, inout errors)
+            } else if wsTokIs(src, toks, pos, "allow") {
+                pos += 1
+                expectWs(src, toks, inout pos, "=", inout errors)
+                allowCount = readSymList(src, toks, inout pos, inout allows, inout interner, inout errors)
+            } else if wsTokIs(src, toks, pos, "ceilings") {
+                pos += 1
+                expectWs(src, toks, inout pos, "=", inout errors)
+                ceilCount = readSymList(src, toks, inout pos, inout ceilings, inout interner, inout errors)
+            } else {
+                errors += 1
+                pos += 1
+            }
+        }
+        layers.push(
+            WsLayer {
+                nameSym: nameSym,
+                modStart: modStart,
+                modCount: modCount,
+                allowStart: allowStart,
+                allowCount: allowCount,
+                ceilStart: ceilStart,
+                ceilCount: ceilCount
+            }
+        )
+    }
+    (move tokens).free()
+    return WsManifest {
+        workspaceNameSym: workspaceNameSym,
+        layers: move layers,
+        modules: move modules,
+        allows: move allows,
+        ceilings: move ceilings,
+        errorCount: errors
+    }
+}

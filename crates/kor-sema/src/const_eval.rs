@@ -100,6 +100,17 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Result<ConstVal, D
     }
 }
 
+/// The state threaded through one dependency-ordered meta-const pass.
+struct MetaEvalCtx<'a> {
+    decls: &'a BTreeMap<SymId, kor_hir::HirMetaConstDecl>,
+    hir: &'a HirModule,
+    values: &'a mut BTreeMap<SymId, ConstVal>,
+    visiting: &'a mut BTreeSet<SymId>,
+    interner: &'a kor_base::Interner,
+    file: FileId,
+    diagnostics: &'a mut DiagnosticBag,
+}
+
 /// Evaluates the module-level `meta const` declarations in dependency order.
 ///
 /// Imported values are visible; cycles report E0180, non-constant
@@ -118,102 +129,83 @@ pub(crate) fn collect_meta_consts(
     let mut values = imported.clone();
     let mut visiting = BTreeSet::new();
     let names = decls.keys().copied().collect::<Vec<_>>();
+    let mut ctx = MetaEvalCtx {
+        decls: &decls,
+        hir,
+        values: &mut values,
+        visiting: &mut visiting,
+        interner,
+        file,
+        diagnostics,
+    };
     for name in names {
-        resolve_meta(
-            name,
-            &decls,
-            hir,
-            &mut values,
-            &mut visiting,
-            interner,
-            file,
-            diagnostics,
-        );
+        resolve_meta(&mut ctx, name);
     }
     values
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_meta(
-    name: SymId,
-    decls: &BTreeMap<SymId, kor_hir::HirMetaConstDecl>,
-    hir: &HirModule,
-    values: &mut BTreeMap<SymId, ConstVal>,
-    visiting: &mut BTreeSet<SymId>,
-    interner: &kor_base::Interner,
-    file: FileId,
-    diagnostics: &mut DiagnosticBag,
-) -> Option<ConstVal> {
-    if let Some(value) = values.get(&name) {
+fn resolve_meta(ctx: &mut MetaEvalCtx<'_>, name: SymId) -> Option<ConstVal> {
+    if let Some(value) = ctx.values.get(&name) {
         return Some(value.clone());
     }
-    let decl = decls.get(&name)?;
-    if !visiting.insert(name) {
-        diagnostics.error(
+    let decl = ctx.decls.get(&name)?;
+    if !ctx.visiting.insert(name) {
+        ctx.diagnostics.error(
             DiagCode::CyclicDefinition,
-            file,
+            ctx.file,
             decl.span.start,
             decl.span.end,
             format!(
                 "cyclic meta const `{}`",
-                interner.resolve(name, str::to_string)
+                ctx.interner.resolve(name, str::to_string)
             ),
         );
-        values.insert(name, ConstVal::Int(0));
+        ctx.values.insert(name, ConstVal::Int(0));
         return None;
     }
     let mut referenced = BTreeSet::new();
-    collect_refs(hir, decl.value, &mut referenced);
+    collect_refs(ctx.hir, decl.value, &mut referenced);
     for symbol in referenced {
-        if decls.contains_key(&symbol) {
-            resolve_meta(
-                symbol,
-                decls,
-                hir,
-                values,
-                visiting,
-                interner,
-                file,
-                diagnostics,
-            );
+        if ctx.decls.contains_key(&symbol) {
+            resolve_meta(ctx, symbol);
         }
     }
-    visiting.remove(&name);
+    ctx.visiting.remove(&name);
     let env = ConstEnv {
-        meta: values,
+        meta: ctx.values,
         consts: &BTreeMap::new(),
     };
-    match eval_const_expr(hir, decl.value, &env) {
+    match eval_const_expr(ctx.hir, decl.value, &env) {
         Ok(ConstVal::Param(_)) => {
-            diagnostics.error(
+            ctx.diagnostics.error(
                 DiagCode::NonConstantMetaExpr,
-                file,
+                ctx.file,
                 decl.span.start,
                 decl.span.end,
                 format!(
                     "meta const `{}` depends on a generic parameter",
-                    interner.resolve(name, str::to_string)
+                    ctx.interner.resolve(name, str::to_string)
                 ),
             );
-            values.insert(name, ConstVal::Int(0));
+            ctx.values.insert(name, ConstVal::Int(0));
             None
         }
         Ok(value) => {
-            values.insert(name, value.clone());
+            ctx.values.insert(name, value.clone());
             Some(value)
         }
         Err(code) => {
-            diagnostics.error(
+            ctx.diagnostics.error(
                 code,
-                file,
+                ctx.file,
                 decl.span.start,
                 decl.span.end,
                 format!(
                     "cannot evaluate meta const `{}`",
-                    interner.resolve(name, str::to_string)
+                    ctx.interner.resolve(name, str::to_string)
                 ),
             );
-            values.insert(name, ConstVal::Int(0));
+            ctx.values.insert(name, ConstVal::Int(0));
             None
         }
     }

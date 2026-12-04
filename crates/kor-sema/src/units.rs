@@ -6,7 +6,7 @@ use kor_base::{Interner, SymId};
 use kor_hir::{ItemTree, TypeRefSummary};
 
 use crate::layout::TypeId;
-use crate::table::ty_from_summary_with;
+use crate::table::TypeResolveCtx;
 use crate::ty::{ConstVal, EnumId, Ty, normalize_dims};
 
 pub(crate) fn build_unit_table(
@@ -93,14 +93,13 @@ fn backing_ty(
     meta: &BTreeMap<SymId, ConstVal>,
     interner: &Interner,
 ) -> Ty {
-    let ty = ty_from_summary_with(
-        summary,
+    let ctx = TypeResolveCtx {
         type_ids,
         enum_ids,
-        interner,
-        &BTreeMap::new(),
         meta,
-    );
+        ..TypeResolveCtx::bare(interner)
+    };
+    let ty = ctx.resolve(summary);
     if matches!(ty, Ty::F32 | Ty::F64) {
         ty
     } else {

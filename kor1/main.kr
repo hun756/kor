@@ -1,0 +1,402 @@
+@profile(.native)
+module app.main
+
+import sys.rt { Str, print, println, printI32 }
+import sys.fs { ByteBuf, FsErr, readFile }
+import std.list { List }
+import std.interner { Interner }
+import std.str { strEq }
+import std.map { SymMap }
+import syntax.kind { NodeKind }
+import syntax.parser { parseFile }
+import syntax.tree { SyntaxTree, verifyLossless }
+import hir.types { HirItem, HirModule }
+import hir.lower { lowerToHir }
+import ws.manifest { WsManifest, parseWorkspace }
+import sema.diag { DiagKind, SemaDiag, diagCode }
+import sema.check { SemaProgram, checkWorkspace }
+import app.loader { CheckResult, loadSourceText, runAndCheck }
+
+func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
+    const buf = try readFile(path)
+    defer { (move buf).free() }
+    const src = buf.asSlice()
+
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const tree = parseFile(src, inout interner)
+    defer { (move tree).free() }
+
+    if verifyLossless(src, tree) == false { return 2 }
+
+    if tree.errorCount > 0 {
+        const nodes = tree.nodes.asSlice()
+        const toks = tree.tokens.asSlice()
+        let shown: i32 = 0
+        for k in 0..nodes.len {
+            if shown >= 8 { break }
+            const node = nodes[k]
+            if node.kind != .ErrorNode { continue }
+            print("KOR1_ERROR_AT tot=")
+            printI32(node.firstTok.toI32())
+            print(" byte=")
+            if node.firstTok < toks.len {
+                const et = toks[node.firstTok]
+                printI32(et.start.toI32())
+                print(" text=")
+                print(src[et.start..et.start + et.len])
+            } else {
+                printI32(-1)
+            }
+            println("")
+            shown += 1
+        }
+    }
+
+    print("KOR1_PARSE_OK ")
+    printI32(tree.tokens.len().toI32())
+    print(" ")
+    printI32(tree.nodes.len().toI32())
+    print(" ")
+    printI32(interner.len().toI32())
+    print(" ")
+    printI32(tree.errorCount)
+    println("")
+    return 0
+}
+
+func runHir(path: Str): i32 ! Alloc + Fs + FsErr + Io {
+    const buf = try readFile(path)
+    defer { (move buf).free() }
+    const src = buf.asSlice()
+
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const tree = parseFile(src, inout interner)
+    defer { (move tree).free() }
+
+    if verifyLossless(src, tree) == false { return 2 }
+
+    const hir = lowerToHir(src, tree, inout interner)
+    defer { (move hir).free() }
+
+    print("KOR1_HIR_OK ")
+    printI32(hir.items.len().toI32())
+    print(" ")
+    printI32(hir.exportCount)
+    print(" ")
+    printI32(hir.imports.len().toI32())
+    print(" ")
+    printI32(hir.duplicateCount)
+    print(" ")
+    printI32((hir.kriHash & 0xFFFFFFFF).toI32())
+    println("")
+    return 0
+}
+
+func runWs(path: Str): i32 ! Alloc + Fs + FsErr + Io {
+    const buf = try readFile(path)
+    defer { (move buf).free() }
+
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const manifest = parseWorkspace(buf.asSlice(), inout interner)
+    defer { (move manifest).free() }
+
+    print("KOR1_WS_OK ")
+    printI32(manifest.layers.len().toI32())
+    print(" ")
+    printI32(manifest.modules.len().toI32())
+    print(" ")
+    printI32(manifest.ceilings.len().toI32())
+    print(" ")
+    printI32(manifest.errorCount)
+    println("")
+    return 0
+}
+
+func runCheck(path: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const result = runAndCheck(path, inout interner)
+    defer { (move result).free() }
+
+    if result.entryMissing {
+        println("KOR1_CHECK_ENTRY_MISSING")
+        return 1
+    }
+    if result.parseFailed {
+        println("KOR1_CHECK_PARSE_FAIL")
+        return 1
+    }
+    if result.diags.len() == 0 {
+        print("KOR1_CHECK_OK ")
+        printI32(result.moduleCount)
+        print(" ")
+        printI32(result.itemCount)
+        print(" ")
+        printI32(result.importCount)
+        print(" ")
+        printI32(0)
+        println("")
+        return 0
+    }
+
+    const diags = result.diags.asSlice()
+    for i in 0..diags.len {
+        const d = diags[i]
+        print("KOR1_DIAG ")
+        print(diagCode(d.kind))
+        print(" ")
+        print(interner.resolve(d.modSym))
+        print(" ")
+        print(if d.subjectSym != 0 { interner.resolve(d.subjectSym) } else { "-" })
+        println("")
+    }
+    print("KOR1_CHECK_FAIL ")
+    printI32(diags.len.toI32())
+    println("")
+    return 1
+}
+
+// ---- Self-Test Suite ----
+
+func hirOf(src: Str, inout interner: Interner): HirModule ! Alloc {
+    const tree = parseFile(src, inout interner)
+    defer { (move tree).free() }
+    return lowerToHir(src, tree, inout interner)
+}
+
+func countKind(tree: SyntaxTree, kind: NodeKind): i32 {
+    const nodes = tree.nodes.asSlice()
+    let count: i32 = 0
+    for i in 0..nodes.len {
+        if nodes[i].kind == kind { count += 1 }
+    }
+    return count
+}
+
+func countDiag(diags: List<SemaDiag>, kind: DiagKind): i32 {
+    const sl = diags.asSlice()
+    let count: i32 = 0
+    for i in 0..sl.len {
+        if sl[i].kind == kind { count += 1 }
+    }
+    return count
+}
+
+func checkHashTriple(base: Str, bodyOnly: Str, sigChanged: Str, inout interner: Interner): i32 ! Alloc {
+    const a = hirOf(base, inout interner)
+    defer { (move a).free() }
+    const b = hirOf(bodyOnly, inout interner)
+    defer { (move b).free() }
+    const c = hirOf(sigChanged, inout interner)
+    defer { (move c).free() }
+
+    if a.kriHash != b.kriHash { return 1 }
+    if a.itemHash == b.itemHash { return 2 }
+    if a.kriHash == c.kriHash { return 3 }
+    return 0
+}
+
+func checkBarrier2(inout interner: Interner): i32 ! Alloc {
+    const base = "export struct Box {\n    export id: i32\n    private cache: i32\n    export func get(): i32 { return this.id }\n}\n"
+    const shifted = "export struct Box {\n    export id: i32\n    private cache: u64\n    export func get(): i32 { const x = this.id; return x }\n}\n"
+    const widened = "export struct Box {\n    export id: u64\n    private cache: i32\n    export func get(): i32 { return this.id }\n}\n"
+    return checkHashTriple(base, shifted, widened, inout interner)
+}
+
+func checkKriHashes(inout interner: Interner): i32 ! Alloc {
+    const srcA = "module probe.a\nexport func add(a: i32, b: i32): i32 { return a + b }\nprivate func helper(): i32 { return 1 }\n"
+    const srcB = "module probe.a\nexport func add(a: i32, b: i32): i32 { const t = a + b; return t }\nprivate func helper(): i32 { return 99 }\n"
+    const srcC = "module probe.a\nexport func add(a: i32, b: i32, c: i32): i32 { return a + b + c }\nprivate func helper(): i32 { return 1 }\n"
+    return checkHashTriple(srcA, srcB, srcC, inout interner)
+}
+
+func checkSampleNodes(inout interner: Interner): i32 ! Alloc {
+    const sample = "struct P {\n    a: i32\n    b: i32\n}\nfunc f(x: i32, y: i32): i32 {\n    return x + y\n}\n"
+    const tree = parseFile(sample, inout interner)
+    defer { (move tree).free() }
+    if tree.errorCount != 0 { return 1 }
+    if countKind(tree, .FieldDecl) < 1 { return 2 }
+    if countKind(tree, .Param) < 2 { return 3 }
+    if countKind(tree, .ReturnStmt) < 1 { return 4 }
+    return 0
+}
+
+func checkInterner(): i32 ! Alloc {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const words: Str[20] = [
+        "alpha", "beta", "gamma", "delta", "epsilon",
+        "zeta", "eta", "theta", "iota", "kappa",
+        "lambda", "mu", "nu", "xi", "omicron",
+        "pi", "rho", "sigma", "tau", "upsilon"
+    ]
+    let firstId: u32 = 0
+    let lastId: u32 = 0
+    for i in 0..20 {
+        const id = interner.intern(words[i.toUsize()])
+        if i == 0 { firstId = id }
+        if i == 19 { lastId = id }
+    }
+    if interner.intern("upsilon") != lastId { return 1 }
+    if firstId == lastId { return 2 }
+    if interner.len() != 20 { return 3 }
+    if strEq(interner.resolve(lastId), "upsilon") == false { return 4 }
+    if strEq(interner.resolve(firstId), "alpha") == false { return 5 }
+    return 0
+}
+
+func checkSymMaps(): i32 ! Alloc {
+    let ints = SymMap<i32>.new()
+    defer { (move ints).free() }
+    for i in 0..20 {
+        if ints.insert(i.toU32(), i.toI32() * 3) == false { return 1 }
+    }
+    if ints.len() != 20 { return 2 }
+    if ints.insert(7, 99) { return 3 }
+    guard const got = ints.get(7) else { return 4 }
+    if got != 99 { return 5 }
+    if const _ = ints.get(1000) { return 6 }
+    if ints.contains(19) == false { return 7 }
+
+    let items = SymMap<HirItem>.new()
+    defer { (move items).free() }
+    for k in 0..20 {
+        const item = HirItem {
+            kind: .Func,
+            vis: .Export,
+            nameSym: k.toU32(),
+            ownerIdx: 0xFFFFFFFF,
+            effects: 0,
+            sigStartTok: k.toUsize(),
+            sigEndTok: k.toUsize() + 1,
+            bodyStartTok: k.toUsize() + 2,
+            bodyEndTok: k.toUsize() + 3,
+            nodeIdx: k.toU32() + 100
+        }
+        if items.insert(k.toU32(), item) == false { return 8 }
+    }
+    if items.len() != 20 { return 9 }
+    guard const found = items.get(13) else { return 10 }
+    if found.nameSym != 13 || found.sigEndTok != 14 { return 11 }
+    return 0
+}
+
+func checkWorkspaceManifest(): i32 ! Alloc {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const wsSrc = "workspace \"demo\" {\n    layer a {\n        modules = [\"a.one\", \"a.two\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"b.one\"]\n        allow = [\"a\"]\n        ceilings = [\"-Io\"]\n    }\n    layer c {\n        modules = []\n        allow = [\"a\", \"b\"]\n    }\n}\n"
+    const manifest = parseWorkspace(wsSrc, inout interner)
+    defer { (move manifest).free() }
+    if manifest.layers.len() != 3 { return 1 }
+    if manifest.modules.len() != 3 { return 2 }
+    if manifest.ceilings.len() != 1 { return 3 }
+    if manifest.errorCount != 0 { return 4 }
+    return 0
+}
+
+func checkRecovery(): i32 ! Alloc {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+    const broken = "func ( { @"
+    const tree = parseFile(broken, inout interner)
+    defer { (move tree).free() }
+    if tree.errorCount <= 0 { return 1 }
+    if verifyLossless(broken, tree) == false { return 2 }
+    return 0
+}
+
+func runSemaCase(
+    wsSrc: Str,
+    srcA: Str,
+    srcB: Str,
+    countAll: bool,
+    target: DiagKind,
+    inout interner: Interner
+): i32 ! Alloc {
+    const ws = parseWorkspace(wsSrc, inout interner)
+    defer { (move ws).free() }
+    let prog = SemaProgram.new()
+    defer { (move prog).free() }
+    let pending = List<u32>.withCapacity(4)
+    defer { (move pending).free() }
+    let seen = SymMap<u32>.new()
+    defer { (move seen).free() }
+
+    if loadSourceText(inout prog, srcA, inout interner, inout pending, inout seen) != 0 { return -1 }
+    if loadSourceText(inout prog, srcB, inout interner, inout pending, inout seen) != 0 { return -2 }
+
+    const diags = checkWorkspace(inout prog, ws, true, inout interner)
+    defer { (move diags).free() }
+    return if countAll { diags.len().toI32() } else { countDiag(diags, target) }
+}
+
+func checkSema(inout interner: Interner): i32 ! Alloc {
+    // 1. Clean 2-module workspace
+    const ok = runSemaCase(
+        "workspace \"t\" {\n    layer core {\n        modules = [\"m.one\", \"m.two\"]\n        allow = []\n        ceilings = [\"-Io\", \"-Fs\"]\n    }\n}\n",
+        "module m.one\nexport func ping(): i32 => 1\n",
+        "module m.two\nimport m.one { ping }\nexport func pong(): i32 => ping()\n",
+        true, .PrivateImport, inout interner
+    )
+    if ok != 0 { return 1 }
+
+    // 2. E0561: importing a private symbol
+    const priv = runSemaCase(
+        "workspace \"t\" {\n    layer core {\n        modules = [\"m.pone\", \"m.ptwo\"]\n        allow = []\n    }\n}\n",
+        "module m.pone\nprivate func secret(): i32 => 7\nexport func open(): i32 => 7\n",
+        "module m.ptwo\nimport m.pone { secret }\nexport func use(): i32 => secret()\n",
+        false, .PrivateImport, inout interner
+    )
+    if priv != 1 { return 2 }
+
+    // 3. E0570: cross-layer import without allow
+    const layer = runSemaCase(
+        "workspace \"t\" {\n    layer a {\n        modules = [\"l.a\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"l.b\"]\n        allow = []\n    }\n}\n",
+        "module l.a\nexport func fa(): i32 => 1\n",
+        "module l.b\nimport l.a { fa }\nexport func fb(): i32 => fa()\n",
+        false, .LayerViolation, inout interner
+    )
+    if layer != 1 { return 3 }
+
+    // 4. E0572: -Io layer reaching an Io extern through `raw { }`
+    const ceil = runSemaCase(
+        "workspace \"t\" {\n    layer give {\n        modules = [\"e.give\"]\n        allow = []\n    }\n    layer take {\n        modules = [\"e.take\"]\n        allow = [\"give\"]\n        ceilings = [\"-Io\"]\n    }\n}\n",
+        "module e.give\nexport raw extern \"C\" func extWrite(p: u8*, n: usize): i32 ! Io\n",
+        "module e.take\nimport e.give { extWrite }\nfunc t2(): i32 => raw { extWrite(0, 0) }\n",
+        false, .CeilingViolation, inout interner
+    )
+    if ceil < 1 { return 4 }
+
+    return 0
+}
+
+func selftest(): i32 ! Alloc + Io {
+    let interner = Interner.new()
+    defer { (move interner).free() }
+
+    if checkInterner() != 0 { return 51 }
+    if checkSymMaps() != 0 { return 61 }
+    if checkKriHashes(inout interner) != 0 { return 70 }
+    if checkBarrier2(inout interner) != 0 { return 72 }
+    if checkSampleNodes(inout interner) != 0 { return 76 }
+    if checkWorkspaceManifest() != 0 { return 80 }
+    if checkRecovery() != 0 { return 85 }
+    if checkSema(inout interner) != 0 { return 90 }
+
+    println("KOR1_SELFTEST_OK")
+    return 42
+}
+
+export func main(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len < 3 { return selftest() }
+    switch args[1] {
+        "parse" => return runParse(args[2]) catch 1
+        "hir" => return runHir(args[2]) catch 1
+        "ws" => return runWs(args[2]) catch 1
+        "check" => return runCheck(args[2])
+        _ => return 1
+    }
+}

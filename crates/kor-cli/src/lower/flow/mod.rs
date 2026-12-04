@@ -1,0 +1,509 @@
+//! Control-flow-aware statement lowering: the scope walker and its tail.
+
+mod defer;
+mod errors;
+
+use kor_base::SymId;
+use kor_hir::{HirBlock, HirExprId, HirExprKind, HirStmtKind, TypeRefSummary};
+use kor_kir::{KirOp, KirValId};
+
+use self::defer::run_hooks;
+pub(super) use self::defer::{emit_hooks_range, run_exit_hooks};
+pub(super) use self::errors::{
+    GuardConst, finish_return_value, lower_guard_block, lower_guard_const_bind_here,
+    lower_guard_const_block, lower_nested_throw, lower_throw_expr, result_info,
+};
+use self::errors::{
+    finish_ok, lower_catch_flow, lower_catch_return, lower_guard, lower_guard_condition,
+    lower_guard_const_flow, lower_if_return_flow, lower_throw, lower_try_flow, lower_try_return,
+    negated_condition,
+};
+use super::expr::lower_expr;
+use super::memory::{alloc_slot, store, void};
+use super::mono::MonoTy;
+use super::types::build_error;
+use super::{DeferHook, LowerError, Lowerer};
+
+pub(super) fn lower_scope(
+    lowerer: &mut Lowerer<'_>,
+    stmts: &[kor_hir::HirStmtId],
+    start: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    let Some(stmt_id) = stmts.get(start).copied() else {
+        return lower_scope_tail(lowerer, base);
+    };
+    let Some(stmt) = lowerer.hir.stmts.get(stmt_id).cloned() else {
+        return lower_scope(lowerer, stmts, start + 1, base);
+    };
+    let next = start + 1;
+    match stmt.kind {
+        HirStmtKind::Binding { name, init, ty, .. } => {
+            scope_binding(lowerer, name, init, ty, stmts, next, base)
+        }
+        HirStmtKind::Return { value } => scope_return(lowerer, value, stmts, next, base),
+        HirStmtKind::Guard {
+            cond, else_block, ..
+        } => lower_guard(lowerer, cond, &else_block, stmts, next, base),
+        HirStmtKind::GuardConst {
+            name,
+            value,
+            else_block,
+            ..
+        } => lower_guard_const_flow(
+            lowerer,
+            &GuardConst {
+                name,
+                value,
+                else_block: &else_block,
+                stmts,
+                next,
+                base,
+            },
+        ),
+        HirStmtKind::Break { .. } => {
+            lower_break(lowerer)?;
+            lower_scope(lowerer, stmts, next, base)
+        }
+        HirStmtKind::Continue { .. } => {
+            lower_continue(lowerer)?;
+            lower_scope(lowerer, stmts, next, base)
+        }
+        HirStmtKind::Defer { kind, body, .. } => {
+            lowerer.defers.push(DeferHook { kind, body });
+            lower_scope(lowerer, stmts, next, base)
+        }
+        HirStmtKind::MetaConst { .. } => lower_scope(lowerer, stmts, next, base),
+        HirStmtKind::Expr { expr } => scope_expr_stmt(lowerer, expr, stmts, next, base),
+    }
+}
+
+/// Runs out the statement window: unwind the defers this scope introduced and
+/// wrap the value the function is expected to yield.
+fn lower_scope_tail(lowerer: &mut Lowerer<'_>, base: usize) -> Result<KirValId, LowerError> {
+    run_hooks(lowerer, base, false)?;
+    if lowerer.function_ret != MonoTy::Void && lowerer.fallible.is_some_and(|info| !info.ok_is_void)
+    {
+        // The tail is only reached after an early return; still produce a
+        // correctly typed placeholder so the ResultOk node verifies.
+        let fallback = default_return_value(lowerer)?;
+        return finish_ok(lowerer, Some(fallback));
+    }
+    finish_ok(lowerer, None)
+}
+
+/// A `let` statement: aggregate-option slots, flow-aware `try`/`catch`
+/// bindings and plain value bindings each take their own path.
+fn scope_binding(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    init: HirExprId,
+    ty: Option<TypeRefSummary>,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    let binding_ty = ty
+        .as_ref()
+        .map(|summary| {
+            let local = super::types::binding_ty_from_summary(
+                summary,
+                &lowerer.typed.units,
+                lowerer.typed,
+                lowerer.interner,
+            );
+            lowerer.mono_ty_of(&local)
+        })
+        .unwrap_or_else(|| lowerer.expr_ty(init));
+    if let Some(inner) = super::expr::option_agg_inner(lowerer.arena, &binding_ty) {
+        let slot = super::expr::alloc_option_agg_slot(lowerer, &inner)?;
+        let option = slot
+            .option
+            .clone()
+            .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+        super::expr::lower_option_agg_into(lowerer, option.val_ptr, init)?;
+        lowerer.env.insert(name, slot);
+        return lower_scope(lowerer, stmts, next, base);
+    }
+    match lowerer.hir.exprs.get(init).map(|expr| expr.kind.clone()) {
+        Some(HirExprKind::Try(inner)) => {
+            lower_try_flow(lowerer, Some((name, binding_ty)), inner, stmts, next, base)
+        }
+        Some(HirExprKind::Catch {
+            expr: inner,
+            fallback,
+        }) => lower_catch_flow(
+            lowerer,
+            Some((name, binding_ty)),
+            inner,
+            fallback,
+            stmts,
+            next,
+            base,
+        ),
+        _ => {
+            let value = lower_expr(lowerer, init)?;
+            bind_value(lowerer, name, binding_ty, value)?;
+            lower_scope(lowerer, stmts, next, base)
+        }
+    }
+}
+
+/// A `return` statement: early-return recording wins over the value paths,
+/// then the operand decides whether it diverges through try/catch/throw.
+fn scope_return(
+    lowerer: &mut Lowerer<'_>,
+    value: Option<HirExprId>,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    if let Some(value) = value
+        && lowerer.early_return.is_some()
+        && (super::control::early_return_active(lowerer)
+            || (!lowerer.function_has_loop && lowerer.function_sret.is_none()))
+    {
+        super::control::lower_early_return(lowerer, value)?;
+        return lower_scope(lowerer, stmts, next, base);
+    }
+    if lowerer.early_return.is_some() && lowerer.loop_stack.is_empty() {
+        return super::control::lower_guarded_return(lowerer, value);
+    }
+    match value {
+        Some(value) => scope_return_expr(lowerer, value),
+        None => {
+            run_exit_hooks(lowerer, false)?;
+            finish_ok(lowerer, None)
+        }
+    }
+}
+
+fn scope_return_expr(lowerer: &mut Lowerer<'_>, value: HirExprId) -> Result<KirValId, LowerError> {
+    if lowerer.function_sret_option {
+        let sret = lowerer
+            .function_sret
+            .ok_or_else(|| LowerError::new("option sret is missing"))?;
+        let flag = super::expr::lower_option_agg_into(lowerer, sret, value)?;
+        run_exit_hooks(lowerer, false)?;
+        return Ok(flag);
+    }
+    match lowerer.hir.exprs.get(value).map(|expr| expr.kind.clone()) {
+        Some(HirExprKind::Switch { scrutinee, arms })
+            if lowerer.fallible.is_some()
+                && arms
+                    .iter()
+                    .any(|arm| lowerer.expr_ty(arm.body) == MonoTy::Never) =>
+        {
+            super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+        }
+        Some(HirExprKind::Try(inner)) => lower_try_return(lowerer, inner),
+        Some(HirExprKind::Catch {
+            expr: inner,
+            fallback,
+        }) => lower_catch_return(lowerer, inner, fallback),
+        Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+        _ => {
+            let value = prelower_return_operand(lowerer, value)?;
+            run_exit_hooks(lowerer, false)?;
+            finish_return_value(lowerer, value)
+        }
+    }
+}
+
+/// An expression statement, routed to the flow-aware lowering for the
+/// constructs that can diverge or propagate a result.
+fn scope_expr_stmt(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    match lowerer.hir.exprs.get(expr).map(|expr| expr.kind.clone()) {
+        Some(HirExprKind::Try(inner)) => lower_try_flow(lowerer, None, inner, stmts, next, base),
+        Some(HirExprKind::Catch {
+            expr: inner,
+            fallback,
+        }) => lower_catch_flow(lowerer, None, inner, fallback, stmts, next, base),
+        Some(HirExprKind::Throw(inner)) => lower_throw(lowerer, inner),
+        Some(HirExprKind::If {
+            cond,
+            then_block,
+            else_branch: None,
+        }) if next < stmts.len()
+            && lowerer.loop_stack.is_empty()
+            && block_returns(lowerer, &then_block) =>
+        {
+            lower_if_return_flow(lowerer, cond, &then_block, stmts, next, base)
+        }
+        Some(HirExprKind::IfConst {
+            name,
+            value,
+            then_block,
+            else_branch: None,
+        }) if next < stmts.len()
+            && lowerer.loop_stack.is_empty()
+            && block_returns(lowerer, &then_block) =>
+        {
+            let condition = super::expr::bind_if_const_payload(lowerer, name, value)?;
+            let negated = negated_condition(lowerer, condition)?;
+            lower_guard_condition(lowerer, negated, &then_block, stmts, next, base, None)
+        }
+        Some(HirExprKind::Switch { scrutinee, arms })
+            if lowerer.loop_stack.is_empty()
+                && arms.iter().all(|arm| arm_returns(lowerer, arm.body)) =>
+        {
+            super::expr::lower_switch_return(lowerer, scrutinee, &arms)
+        }
+        _ => scope_expr_value(lowerer, expr, stmts, next, base),
+    }
+}
+
+/// Plain expression statement: finish the scope when it is the tail, gate the
+/// rest when it mixes returning and non-returning switch arms, else continue.
+fn scope_expr_value(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    let value = lower_expr(lowerer, expr)?;
+    if next == stmts.len() {
+        return scope_finish_value(lowerer, value);
+    }
+    if lowerer.early_return.is_some()
+        && !lowerer.function_has_loop
+        && next < stmts.len()
+        && super::control::expr_contains_mixed_switch(lowerer, expr)
+    {
+        return scope_mixed_switch_gate(lowerer, expr, stmts, next, base);
+    }
+    lower_scope(lowerer, stmts, next, base)
+}
+
+fn scope_finish_value(lowerer: &mut Lowerer<'_>, value: KirValId) -> Result<KirValId, LowerError> {
+    run_exit_hooks(lowerer, false)?;
+    let value_is_void = lowerer
+        .builder
+        .value_type(value)
+        .and_then(|ty| lowerer.builder.type_at(ty))
+        .is_some_and(|ty| matches!(ty, kor_kir::KirType::Void));
+    if value_is_void && lowerer.function_ret != MonoTy::Void {
+        // Unreachable tail after a fully-returning construct:
+        // still produce a correctly typed placeholder value.
+        let fallback = default_return_value(lowerer)?;
+        finish_return_value(lowerer, fallback)
+    } else {
+        finish_return_value(lowerer, value)
+    }
+}
+
+fn scope_mixed_switch_gate(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    stmts: &[kor_hir::HirStmtId],
+    next: usize,
+    base: usize,
+) -> Result<KirValId, LowerError> {
+    let run = super::control::run_condition(lowerer)?;
+    let empty = HirBlock {
+        span: lowerer
+            .hir
+            .exprs
+            .get(expr)
+            .map(|node| node.span)
+            .unwrap_or(kor_base::TextSpan { start: 0, end: 0 }),
+        stmts: Vec::new(),
+    };
+    lower_guard_condition(
+        lowerer,
+        run,
+        &empty,
+        stmts,
+        next,
+        base,
+        Some(lowerer.void_ty),
+    )
+}
+
+pub(super) fn default_return_value(lowerer: &mut Lowerer<'_>) -> Result<KirValId, LowerError> {
+    let ret = lowerer.function_ret.clone();
+    match &ret {
+        MonoTy::Void => void(lowerer),
+        MonoTy::Bool => lowerer.builder.emit_const_bool(false).map_err(build_error),
+        MonoTy::I8
+        | MonoTy::I16
+        | MonoTy::I32
+        | MonoTy::I64
+        | MonoTy::U8
+        | MonoTy::U16
+        | MonoTy::U32
+        | MonoTy::U64
+        | MonoTy::Isize
+        | MonoTy::Usize => {
+            let ty = super::expr::mono_kir(lowerer, &ret)?;
+            lowerer.builder.emit_const_int(ty, 0).map_err(build_error)
+        }
+        MonoTy::Option(_) => {
+            let opt_ty = super::expr::mono_kir(lowerer, &ret)?;
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
+                .map_err(build_error)?[0])
+        }
+        MonoTy::Ptr { .. } => {
+            let ptr_ty = super::expr::mono_kir(lowerer, &ret)?;
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::PtrNull { ptr_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0])
+        }
+        _ if super::types::monoty_is_aggregate_like(lowerer.arena, &ret) => {
+            let struct_ty = super::types::kir_inline_aggregate_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &ret,
+            )?;
+            let ptr_ty = lowerer.builder.ty(kor_kir::KirType::Ptr {
+                pointee: struct_ty,
+                mutable: true,
+            });
+            Ok(lowerer
+                .builder
+                .emit_op(KirOp::StackSlot { elem_ty: struct_ty }, vec![ptr_ty])
+                .map_err(build_error)?[0])
+        }
+        _ => void(lowerer),
+    }
+}
+
+fn prelower_return_operand(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let sret = lowerer.function_sret;
+    let is_struct_lit = matches!(
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind),
+        Some(HirExprKind::StructLit { .. })
+    );
+    if let (Some(sret), true) = (sret, is_struct_lit) {
+        super::expr::lower_struct_into_sret(lowerer, sret, expr)?;
+        return Ok(sret);
+    }
+    lower_expr(lowerer, expr)
+}
+
+pub(super) fn bind_value(
+    lowerer: &mut Lowerer<'_>,
+    name: SymId,
+    ty: MonoTy,
+    value: KirValId,
+) -> Result<(), LowerError> {
+    let slot = if super::types::monoty_is_aggregate_like(lowerer.arena, &ty)
+        || matches!(ty, MonoTy::Array { .. })
+    {
+        let ptr_ty = match &ty {
+            MonoTy::Array { .. } => {
+                let array_ty = super::types::kir_type_from_mono(
+                    &mut lowerer.builder,
+                    lowerer.arena,
+                    lowerer.mono,
+                    &ty,
+                )?;
+                lowerer.builder.ty(kor_kir::KirType::Ptr {
+                    pointee: array_ty,
+                    mutable: true,
+                })
+            }
+            _ => super::types::kir_type_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &ty,
+            )?,
+        };
+        super::LocalSlot {
+            ptr: value,
+            ptr_ty,
+            ty,
+            aggregate: true,
+            mutable: true,
+            option: None,
+            slice: None,
+        }
+    } else {
+        let slot = alloc_slot(lowerer, &ty)?;
+        super::memory::store_slot(lowerer, &slot, value)?;
+        slot
+    };
+    lowerer.env.insert(name, slot);
+    Ok(())
+}
+
+pub(super) fn lower_break(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
+    let context = lowerer
+        .loop_stack
+        .last()
+        .cloned()
+        .ok_or_else(|| LowerError::new("break outside a lowered loop"))?;
+    let flag = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+    store(lowerer, context.break_slot.ptr, flag)
+}
+
+pub(super) fn lower_continue(lowerer: &mut Lowerer<'_>) -> Result<(), LowerError> {
+    let context = lowerer
+        .loop_stack
+        .last()
+        .cloned()
+        .ok_or_else(|| LowerError::new("continue outside a lowered loop"))?;
+    let flag = lowerer.builder.emit_const_bool(true).map_err(build_error)?;
+    store(lowerer, context.continue_slot.ptr, flag)
+}
+
+pub(super) fn block_returns(lowerer: &Lowerer<'_>, block: &HirBlock) -> bool {
+    let Some(stmt) = block
+        .stmts
+        .last()
+        .and_then(|stmt| lowerer.hir.stmts.get(*stmt))
+    else {
+        return false;
+    };
+    match &stmt.kind {
+        HirStmtKind::Return { .. } => true,
+        HirStmtKind::Expr { expr } => expr_returns(lowerer, *expr),
+        _ => false,
+    }
+}
+
+pub(super) fn expr_returns(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
+    match lowerer.hir.exprs.get(expr).map(|node| &node.kind) {
+        Some(HirExprKind::Throw(_)) => true,
+        Some(HirExprKind::Block(block) | HirExprKind::RawBlock(block)) => {
+            block_returns(lowerer, block)
+        }
+        Some(HirExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        }) => {
+            if !block_returns(lowerer, then_block) {
+                return false;
+            }
+            match else_branch {
+                Some(kor_hir::HirElse::Block(block)) => block_returns(lowerer, block),
+                Some(kor_hir::HirElse::If(inner)) => expr_returns(lowerer, *inner),
+                None => false,
+            }
+        }
+        Some(HirExprKind::Switch { arms, .. }) => {
+            arms.iter().all(|arm| arm_returns(lowerer, arm.body))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn arm_returns(lowerer: &Lowerer<'_>, body: HirExprId) -> bool {
+    expr_returns(lowerer, body)
+}

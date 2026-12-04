@@ -81,12 +81,8 @@ fn switch_payload_bindings_lower_to_hir() {
     let HirExprKind::Switch { arms, .. } = &module.exprs[value].kind else {
         panic!("expected a switch expression");
     };
-    let HirSwitchPattern::DotVariant {
-        bindings: Some(bindings),
-        ..
-    } = &arms[1].pattern
-    else {
-        panic!("expected payload bindings, found {:?}", arms[1].pattern);
+    let HirPattern::Variant { bindings, .. } = &arms[1].patterns[0] else {
+        panic!("expected payload bindings, found {:?}", arms[1].patterns);
     };
     assert_eq!(bindings.len(), 1);
     assert!(bindings[0].is_some());

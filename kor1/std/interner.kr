@@ -1,0 +1,115 @@
+@profile(.native)
+module std.interner
+
+import std.list { List }
+import std.str { Str, strEq, hashFnv1a }
+
+export struct InternEntry {
+    export start: usize
+    export len: usize
+}
+
+func zeroBuckets(cap: usize): List<u32> ! Alloc {
+    let buckets = List<u32>.withCapacity(cap)
+    for i in 0..cap {
+        buckets.push(0)
+    }
+    return move buckets
+}
+
+export linear class Interner {
+    private bytes: List<u8>
+    private entries: List<InternEntry>
+    private buckets: List<u32>
+
+    export static func new(): Interner ! Alloc {
+        return Interner {
+            bytes: List<u8>.withCapacity(256),
+            entries: List<InternEntry>.withCapacity(16),
+            buckets: zeroBuckets(16)
+        }
+    }
+
+    export func len(): usize => this.entries.len()
+
+    export func resolve(id: u32): Str {
+        const idx = id.toUsize()
+        const entries = this.entries.asSlice()
+        if idx >= entries.len {
+            return ""
+        }
+        const e = entries[idx]
+        return this.bytes.asSlice()[e.start..e.start + e.len]
+    }
+
+    export inout func intern(s: Str): u32 ! Alloc {
+        const found = this.find(s)
+        if found != 0 {
+            return found - 1
+        }
+        if (this.entries.len() + 1) * 10 >= this.buckets.len() * 7 {
+            this.rehash(this.buckets.len() * 2)
+        }
+        const start = this.bytes.len()
+        for i in 0..s.len {
+            this.bytes.push(s[i])
+        }
+        this.entries.push(InternEntry { start, len: s.len })
+        const tag = this.entries.len().toU32()
+        const slot = this.findEmptySlot(hashFnv1a(s))
+        const _ = this.buckets.set(slot, tag)
+        return tag - 1
+    }
+
+    func find(s: Str): u32 {
+        const buckets = this.buckets.asSlice()
+        const entries = this.entries.asSlice()
+        const bytes = this.bytes.asSlice()
+        let slot = (hashFnv1a(s) % buckets.len.toU64()).toUsize()
+        for i in 0..buckets.len {
+            const tag = buckets[slot]
+            if tag == 0 {
+                return 0
+            }
+            const e = entries[tag.toUsize() - 1]
+            if strEq(bytes[e.start..e.start + e.len], s) {
+                return tag
+            }
+            slot = (slot + 1) % buckets.len
+        }
+        return 0
+    }
+
+    func findEmptySlot(hash: u64): usize {
+        const buckets = this.buckets.asSlice()
+        let slot = (hash % buckets.len.toU64()).toUsize()
+        while buckets[slot] != 0 {
+            slot = (slot + 1) % buckets.len
+        }
+        return slot
+    }
+
+    inout func rehash(newCap: usize) ! Alloc {
+        let next = zeroBuckets(newCap)
+        const entries = this.entries.asSlice()
+        const bytes = this.bytes.asSlice()
+        for i in 0..entries.len {
+            const e = entries[i]
+            const h = hashFnv1a(bytes[e.start..e.start + e.len])
+            let slot = (h % newCap.toU64()).toUsize()
+            while next.asSlice()[slot] != 0 {
+                slot = (slot + 1) % newCap
+            }
+            const _ = next.set(slot, (i + 1).toU32())
+        }
+        (move this.buckets).free()
+        this.buckets = move next
+    }
+
+    export move func free() {
+        (move this.bytes).free()
+        (move this.entries).free()
+        (move this.buckets).free()
+        consume(move this)
+    }
+}

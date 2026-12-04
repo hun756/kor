@@ -37,7 +37,7 @@ use kor_hir::{
 };
 use layout::{GenericBinding, TypeId, TypeInfo, build_type_table};
 use ownership::{LocalInfo, OwnershipState, SliceProvenance};
-use table::{build_enum_ids, fill_enum_table, ty_from_summary_aliased, ty_from_summary_generics};
+use table::{TypeResolveCtx, build_enum_ids, fill_enum_table};
 use ty::{FunctionInfo, MetaConstValue};
 
 pub use imports::{ImportedKind, ImportedModule, ImportedModuleEnv, ImportedSelector};
@@ -96,23 +96,33 @@ pub fn check_module_with_imports(
     let units = units::build_unit_table(item_tree, &type_ids, &enum_ids, &meta_values, interner);
     let interfaces = build_interface_table(
         hir,
-        &type_ids,
-        &enum_ids,
-        interner,
-        &units,
-        &meta_values,
-        &type_aliases,
+        &TypeResolveCtx {
+            type_ids: &type_ids,
+            enum_ids: &enum_ids,
+            interner,
+            units: &units,
+            meta: &meta_values,
+            aliases: &type_aliases,
+            module_aliases: &table::NO_MODULE_ALIASES,
+        },
     );
     fill_enum_table(
-        hir,
+        &table::EnumTableCtx {
+            hir,
+            ids: &enum_ids,
+            types: &types,
+            resolve: TypeResolveCtx {
+                type_ids: &type_ids,
+                enum_ids: &enum_ids,
+                interner,
+                units: &units,
+                meta: &meta_values,
+                aliases: &table::NO_ALIASES,
+                module_aliases: &table::NO_MODULE_ALIASES,
+            },
+            file,
+        },
         &mut enums,
-        &enum_ids,
-        &types,
-        &type_ids,
-        &units,
-        &meta_values,
-        interner,
-        file,
         &mut diagnostics,
     );
     let mut meta_consts = BTreeMap::new();
@@ -194,47 +204,47 @@ pub fn check_module_with_imports(
     };
     checker.merge_imports(imports);
     layout::refresh_type_fields(
-        checker.hir,
+        &layout::LayoutInputs {
+            hir: checker.hir,
+            ids: &checker.type_ids,
+            enums: &checker.enums,
+            enum_ids: &checker.enum_ids,
+            meta: &checker.meta_values,
+            interner: checker.interner,
+            file: checker.file,
+            aliases: &checker.type_aliases,
+        },
         &mut checker.types,
-        &checker.type_ids,
-        &checker.enums,
-        &checker.enum_ids,
-        &checker.meta_values,
-        checker.interner,
-        checker.file,
-        &checker.type_aliases,
     );
+    let function_ctx = TypeResolveCtx {
+        type_ids: &checker.type_ids,
+        enum_ids: &checker.enum_ids,
+        interner,
+        units: &checker.units,
+        meta: &checker.meta_values,
+        aliases: &checker.type_aliases,
+        module_aliases: &checker.module_type_aliases,
+    };
     for function in &item_tree.functions {
-        let info = function_info(
-            function,
-            &[],
-            &checker.type_ids,
-            &checker.enum_ids,
-            interner,
-            &checker.units,
-            &checker.meta_values,
-            &checker.type_aliases,
-            &checker.module_type_aliases,
-        );
+        let info = function_info(function, &[], &function_ctx);
         checker.functions.insert(function.name, info);
     }
     for extern_func in &item_tree.extern_funcs {
         checker.register_extern(extern_func);
     }
+    let method_ctx = TypeResolveCtx {
+        type_ids: &checker.type_ids,
+        enum_ids: &checker.enum_ids,
+        interner,
+        units: &checker.units,
+        meta: &checker.meta_values,
+        aliases: &checker.type_aliases,
+        module_aliases: &checker.module_type_aliases,
+    };
     for item in &item_tree.types {
         let owner_generics = item.generic_params.clone();
         for method in &item.methods {
-            let info = function_info(
-                method,
-                &owner_generics,
-                &checker.type_ids,
-                &checker.enum_ids,
-                interner,
-                &checker.units,
-                &checker.meta_values,
-                &checker.type_aliases,
-                &checker.module_type_aliases,
-            );
+            let info = function_info(method, &owner_generics, &method_ctx);
             checker.methods.insert((item.name, method.name), info);
         }
     }
@@ -573,17 +583,17 @@ impl Checker<'_> {
         let mut locals = std::mem::take(&mut self.current);
         let _ = self.check_block(&function.body, Some(info.ret.clone()), &mut locals);
         let this_symbol = self.interner.intern("this");
-        let inout_params = function
+        let borrowed_params = function
             .params
             .iter()
-            .filter(|param| param.mode == ParamMode::Inout)
+            .filter(|param| param.mode != ParamMode::Move)
             .map(|param| param.name)
             .collect::<BTreeSet<_>>();
         for (name, local) in &locals {
             if *name == this_symbol && function.receiver_mode != Some(kor_hir::ReceiverMode::Move) {
                 continue;
             }
-            if inout_params.contains(name) {
+            if borrowed_params.contains(name) {
                 continue;
             }
             let consumed = matches!(local.state, OwnershipState::Moved(_))
@@ -715,17 +725,16 @@ impl Checker<'_> {
     }
 
     pub(crate) fn ty_from_summary(&self, summary: Option<&TypeRefSummary>) -> Ty {
-        ty_from_summary_aliased(
-            summary,
-            &self.type_ids,
-            &self.enum_ids,
-            self.interner,
-            &self.units,
-            &self.meta_values,
-            &self.current_generics,
-            &self.type_aliases,
-            &self.module_type_aliases,
-        )
+        let ctx = TypeResolveCtx {
+            type_ids: &self.type_ids,
+            enum_ids: &self.enum_ids,
+            interner: self.interner,
+            units: &self.units,
+            meta: &self.meta_values,
+            aliases: &self.type_aliases,
+            module_aliases: &self.module_type_aliases,
+        };
+        table::ty_from_summary(&ctx, summary, &self.current_generics)
     }
 
     fn effects_contain(&self, name: &str) -> bool {
@@ -772,16 +781,13 @@ fn collect_type_aliases(
             if !alias_deps_resolved(&decl.target, &known, &resolved, interner) {
                 continue;
             }
-            let ty = ty_from_summary_aliased(
+            let ty = table::ty_from_summary(
+                &TypeResolveCtx {
+                    aliases: &resolved,
+                    ..TypeResolveCtx::bare(interner)
+                },
                 Some(&decl.target),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                interner,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &resolved,
-                &BTreeMap::new(),
+                &table::NO_GENERICS,
             );
             resolved.insert(decl.name, ty);
             progress = true;
@@ -821,17 +827,10 @@ fn alias_deps_resolved(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn function_info(
     function: &FuncSigItem,
     owner_generics: &[GenericParamSummary],
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    aliases: &BTreeMap<SymId, Ty>,
-    module_aliases: &BTreeMap<(SymId, SymId), Ty>,
+    ctx: &TypeResolveCtx<'_>,
 ) -> FunctionInfo {
     let mut generic_params = Vec::new();
     let mut bindings = BTreeMap::new();
@@ -870,29 +869,17 @@ fn function_info(
         .effects
         .allowed
         .iter()
-        .filter(|symbol| enum_ids.contains_key(symbol))
+        .filter(|symbol| ctx.enum_ids.contains_key(symbol))
         .copied()
         .collect::<BTreeSet<_>>();
     let error_effects = error_symbols
         .iter()
-        .filter_map(|symbol| enum_ids.get(symbol).copied())
+        .filter_map(|symbol| ctx.enum_ids.get(symbol).copied())
         .collect::<Vec<_>>();
     let mut params = function
         .params
         .iter()
-        .map(|param| {
-            ty_from_summary_generics(
-                Some(&param.ty),
-                type_ids,
-                enum_ids,
-                interner,
-                units,
-                meta,
-                &bindings,
-                aliases,
-                module_aliases,
-            )
-        })
+        .map(|param| table::ty_from_summary(ctx, Some(&param.ty), &bindings))
         .collect::<Vec<_>>();
     for (ty, param) in params.iter_mut().zip(&function.params) {
         if param.mode == ParamMode::Inout
@@ -909,19 +896,7 @@ fn function_info(
         ret: function
             .ret_ty
             .as_ref()
-            .map(|ty| {
-                ty_from_summary_generics(
-                    Some(ty),
-                    type_ids,
-                    enum_ids,
-                    interner,
-                    units,
-                    meta,
-                    &bindings,
-                    aliases,
-                    module_aliases,
-                )
-            })
+            .map(|ty| table::ty_from_summary(ctx, Some(ty), &bindings))
             .unwrap_or(Ty::Void),
         allowed: function.effects.allowed.clone(),
         forbidden: function.effects.forbidden.clone(),
@@ -935,12 +910,7 @@ fn function_info(
 
 fn build_interface_table(
     hir: &HirModule,
-    type_ids: &BTreeMap<SymId, TypeId>,
-    enum_ids: &BTreeMap<SymId, EnumId>,
-    interner: &Interner,
-    units: &BTreeMap<String, Ty>,
-    meta: &BTreeMap<SymId, ConstVal>,
-    aliases: &BTreeMap<SymId, Ty>,
+    ctx: &TypeResolveCtx<'_>,
 ) -> BTreeMap<SymId, InterfaceInfo> {
     let mut interfaces = BTreeMap::new();
     for (_, decl) in hir.interfaces.iter() {
@@ -954,37 +924,13 @@ fn build_interface_table(
                     params: method
                         .params
                         .iter()
-                        .map(|param| {
-                            ty_from_summary_aliased(
-                                Some(&param.ty),
-                                type_ids,
-                                enum_ids,
-                                interner,
-                                units,
-                                meta,
-                                &BTreeMap::new(),
-                                aliases,
-                                &BTreeMap::new(),
-                            )
-                        })
+                        .map(|param| ctx.resolve(Some(&param.ty)))
                         .collect(),
                     param_modes: method.params.iter().map(|param| param.mode).collect(),
                     ret: method
                         .ret_ty
                         .as_ref()
-                        .map(|ty| {
-                            ty_from_summary_aliased(
-                                Some(ty),
-                                type_ids,
-                                enum_ids,
-                                interner,
-                                units,
-                                meta,
-                                &BTreeMap::new(),
-                                aliases,
-                                &BTreeMap::new(),
-                            )
-                        })
+                        .map(|ty| ctx.resolve(Some(ty)))
                         .unwrap_or(Ty::Void),
                     allowed_effects: method.effects.allowed.clone(),
                     forbidden_effects: method.effects.forbidden.clone(),

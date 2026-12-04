@@ -98,11 +98,12 @@ impl Checker<'_> {
     pub(crate) fn resolve_generic_args(
         &mut self,
         info: &crate::ty::FunctionInfo,
-        explicit: &[kor_hir::HirGenericArg],
-        args: &[kor_hir::HirExprId],
-        span: TextSpan,
+        site: &crate::call::CallSite<'_>,
         locals: &mut BTreeMap<SymId, crate::ownership::LocalInfo>,
     ) -> Vec<crate::ty::GenericArgVal> {
+        let explicit = site.type_args;
+        let args = site.args;
+        let span = site.span;
         let count = info.generic_params.len();
         if !explicit.is_empty() {
             if explicit.len() != count {

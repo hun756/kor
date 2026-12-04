@@ -1,0 +1,160 @@
+//! Aggregate construction and projection: Option and Result values.
+
+use cranelift_codegen::ir::{InstBuilder, types};
+use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
+
+use crate::CodegenError;
+use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
+
+use super::{single_lowered, single_scalar};
+
+impl FunctionLowerer<'_, '_, '_> {
+    pub(super) fn lower_agg(
+        &mut self,
+        op: &KirOp,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        match op {
+            KirOp::ResultOk { ok_val, result_ty } => {
+                self.lower_result_ok(*ok_val, *result_ty, results)
+            }
+            KirOp::ResultErr { err_val, result_ty } => {
+                self.lower_result_err(*err_val, *result_ty, results)
+            }
+            KirOp::ResultIsOk(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { is_ok, .. } => Ok(single_scalar(is_ok)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultIsOk operand is not a result value".into(),
+                    )),
+                }
+            }
+            KirOp::ResultUnwrapOk(value) => {
+                let result = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { ok_val, .. } => {
+                        Ok(single_lowered(self.scalar_or_void(result, ok_val)?))
+                    }
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultUnwrapOk operand is not a result value".into(),
+                    )),
+                }
+            }
+            KirOp::ResultUnwrapErr(value) => {
+                let result = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Result { err_val, .. } => {
+                        Ok(single_lowered(self.scalar_or_void(result, Some(err_val))?))
+                    }
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "ResultUnwrapErr operand is not a result value".into(),
+                    )),
+                }
+            }
+            KirOp::OptionSome { val, opt_ty } => {
+                let _ = opt_ty;
+                let _ = self.single_result(results)?;
+                let payload = self.eval_operand(*val)?;
+                let is_some = self.builder.ins().iconst(types::I8, 1);
+                Ok(single_lowered(LoweredVal::Option {
+                    is_some,
+                    val: payload,
+                }))
+            }
+            KirOp::OptionNone { opt_ty } => {
+                let _ = self.single_result(results)?;
+                let Some(KirType::Option(inner)) = self.omega.types.get(*opt_ty) else {
+                    return Err(CodegenError::UnsupportedOp(
+                        "OptionNone type is not an option".into(),
+                    ));
+                };
+                let inner = *inner;
+                let inner_ty = self.omega.types.get(inner).cloned().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload type is missing".into())
+                })?;
+                let clif = self.clif_type_id(inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                let is_some = self.builder.ins().iconst(types::I8, 0);
+                let val = self.zero_value(&inner_ty, clif)?;
+                Ok(single_lowered(LoweredVal::Option { is_some, val }))
+            }
+            KirOp::OptionIsSome(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Option { is_some, .. } => Ok(single_scalar(is_some)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "OptionIsSome operand is not an option".into(),
+                    )),
+                }
+            }
+            KirOp::OptionUnwrap(value) => {
+                let _ = self.single_result(results)?;
+                match self.value(*value)? {
+                    LoweredVal::Option { val, .. } => Ok(single_scalar(val)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "OptionUnwrap operand is not an option".into(),
+                    )),
+                }
+            }
+            _ => Err(CodegenError::UnsupportedOp(
+                "operation outside the aggregate family passed to aggregate lowering".into(),
+            )),
+        }
+    }
+
+    fn lower_result_ok(
+        &mut self,
+        ok_val: Option<KirValId>,
+        result_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let Some(KirType::Result { ok, err }) = self.omega.types.get(result_ty).cloned() else {
+            return Err(CodegenError::UnsupportedOp(
+                "ResultOk result type is not a result".into(),
+            ));
+        };
+        let _ = ok;
+        let is_ok = self.builder.ins().iconst(types::I8, 1);
+        let ok_value = match ok_val {
+            Some(value) => Some(self.eval_operand(value)?),
+            None => None,
+        };
+        let err_ty = self.clif_type_id(err)?.ok_or_else(|| {
+            CodegenError::UnsupportedOp("Result error type is not a runtime type".into())
+        })?;
+        let err_val = self.builder.ins().iconst(err_ty, 0);
+        Ok(single_lowered(LoweredVal::Result {
+            is_ok,
+            ok_val: ok_value,
+            err_val,
+        }))
+    }
+
+    fn lower_result_err(
+        &mut self,
+        err_val: KirValId,
+        result_ty: KirTypeId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let Some(KirType::Result { ok, .. }) = self.omega.types.get(result_ty).cloned() else {
+            return Err(CodegenError::UnsupportedOp(
+                "ResultErr result type is not a result".into(),
+            ));
+        };
+        let is_ok = self.builder.ins().iconst(types::I8, 0);
+        let ok_value = match self.clif_type_id(ok)? {
+            Some(ok_ty) => Some(self.builder.ins().iconst(ok_ty, 0)),
+            None => None,
+        };
+        let err_runtime = self.eval_operand(err_val)?;
+        Ok(single_lowered(LoweredVal::Result {
+            is_ok,
+            ok_val: ok_value,
+            err_val: err_runtime,
+        }))
+    }
+}

@@ -77,20 +77,23 @@ fn parses_move_method_call_and_switch_losslessly() {
     assert_eq!(arms.len(), 3);
     assert!(
         arms[0]
-            .pattern()
-            .and_then(|pattern| pattern.literal())
+            .patterns()
+            .next()
+            .and_then(|pattern| pattern.literal_pattern())
             .is_some()
     );
     assert!(
         arms[1]
-            .pattern()
-            .and_then(|pattern| pattern.prefix_expr())
+            .patterns()
+            .next()
+            .and_then(|pattern| pattern.literal_pattern())
             .is_some()
     );
     assert!(
         arms[2]
-            .pattern()
-            .and_then(|pattern| pattern.qual_ident())
+            .patterns()
+            .next()
+            .and_then(|pattern| pattern.wildcard_pattern())
             .is_some()
     );
 }
@@ -745,9 +748,21 @@ fn switch_variant_patterns_parse_losslessly() {
         .switch_expr()
         .unwrap();
     let arms = switch.switch_arms().collect::<Vec<_>>();
-    let variant = arms[0].pattern().unwrap().variant_pattern().unwrap();
+    let variant = arms[0]
+        .patterns()
+        .next()
+        .unwrap()
+        .variant_pattern()
+        .unwrap();
     assert_eq!(variant.pattern_bindings().count(), 2);
-    assert!(arms[2].pattern().unwrap().dot_variant().is_some());
+    assert!(
+        arms[2]
+            .patterns()
+            .next()
+            .unwrap()
+            .variant_pattern()
+            .is_some()
+    );
 }
 
 #[test]

@@ -4,7 +4,13 @@
 //! structure and linear consumption. This module keeps the entry point and the
 //! shared type helpers.
 
+mod ctx;
 mod node;
+mod ops_agg;
+mod ops_arith;
+mod ops_call;
+mod ops_cf;
+mod ops_mem;
 mod region;
 
 #[cfg(test)]
