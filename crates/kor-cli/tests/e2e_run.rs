@@ -1699,3 +1699,147 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(broken_check.status.code(), Some(1), "{broken_check:?}");
     assert_eq!(kor1_stdout(&broken_check).trim(), "KOR1_CHECK_PARSE_FAIL");
 }
+
+fn host_exe(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "kor-e2e-{}-{label}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
+fn remove_exe_debuginfo(exe: &Path) {
+    if let Some(stem) = exe.file_stem() {
+        let mut parent = exe.parent().unwrap_or(Path::new("")).to_path_buf();
+        parent.push(stem);
+        parent.set_extension("pdb");
+        let _ = std::fs::remove_file(&parent);
+    }
+    let _ = std::fs::remove_file(exe);
+}
+
+fn runs_on_host(source: &Path, expected: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(expected),
+        "{output:?}"
+    );
+}
+
+fn builds_executable_returning(source: &Path, label: &str, expected: i32) {
+    let exe = host_exe(label);
+    remove_exe_debuginfo(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(&exe).output().unwrap();
+    remove_exe_debuginfo(&exe);
+    assert_eq!(run.status.code(), Some(expected), "{run:?}");
+}
+
+fn emits_and_verifies_kbc(source: &Path, label: &str) {
+    let path = temp_kbc(label);
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(source)
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(
+        String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"),
+        "{verify:?}"
+    );
+}
+
+#[test]
+fn runs_unary_not_and_coercion_on_the_host() {
+    runs_on_host(&fixture("unary_not_and_coercion.kr"), "result = 61");
+}
+
+#[test]
+fn builds_unary_not_and_coercion_executable() {
+    builds_executable_returning(&fixture("unary_not_and_coercion.kr"), "unary-not", 61);
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_unary_not_and_coercion() {
+    emits_and_verifies_kbc(&fixture("unary_not_and_coercion.kr"), "unary-not");
+}
+
+#[test]
+fn runs_nested_if_early_return_on_the_host() {
+    runs_on_host(&fixture("nested_if_early_return.kr"), "result = 244");
+}
+
+#[test]
+fn builds_nested_if_early_return_executable() {
+    builds_executable_returning(&fixture("nested_if_early_return.kr"), "nested-if", 244);
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_nested_if_early_return() {
+    emits_and_verifies_kbc(&fixture("nested_if_early_return.kr"), "nested-if");
+}
+
+#[test]
+fn runs_defer_in_loop_if_on_the_host() {
+    runs_on_host(&fixture("defer_in_loop_if.kr"), "result = 152");
+}
+
+#[test]
+fn builds_defer_in_loop_if_executable() {
+    builds_executable_returning(&fixture("defer_in_loop_if.kr"), "defer-loop-if", 152);
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_defer_in_loop_if() {
+    emits_and_verifies_kbc(&fixture("defer_in_loop_if.kr"), "defer-loop-if");
+}
+
+#[test]
+fn runs_transitive_method_resolution_on_the_host() {
+    runs_on_host(
+        &fixture("transitive_method_resolution/main.kr"),
+        "result = 42",
+    );
+}
+
+#[test]
+fn builds_transitive_method_resolution_executable() {
+    builds_executable_returning(
+        &fixture("transitive_method_resolution/main.kr"),
+        "transitive-method",
+        42,
+    );
+}
+
+#[test]
+fn emits_and_verifies_kbc_for_transitive_method_resolution() {
+    emits_and_verifies_kbc(
+        &fixture("transitive_method_resolution/main.kr"),
+        "transitive-method",
+    );
+}
