@@ -29,6 +29,9 @@ pub(crate) struct LocalInfo {
     pub(crate) mutable: bool,
     pub(crate) state: OwnershipState,
     pub(crate) provenance: Option<SliceProvenance>,
+    /// Direct fields that were explicitly moved out of this place. Re-assigning
+    /// one of them refills the hole instead of leaking a still-live value.
+    pub(crate) moved_fields: BTreeSet<SymId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +174,9 @@ impl Checker<'_> {
                 );
                 return;
             }
+            if let Some(PlaceSegment::Field(field)) = path.segments.first() {
+                local.moved_fields.insert(*field);
+            }
             local.state = OwnershipState::Moved(span);
         }
     }
@@ -277,6 +283,16 @@ impl Checker<'_> {
         span: TextSpan,
     ) {
         for (name, local) in parent.iter_mut() {
+            // A field only counts as moved once every branch moved it; a
+            // conditional move leaves the other path holding a live value.
+            if let (Some(then), Some(alt)) = (then_locals.get(name), else_locals.get(name)) {
+                local.moved_fields = then
+                    .moved_fields
+                    .iter()
+                    .filter(|field| alt.moved_fields.contains(field))
+                    .copied()
+                    .collect();
+            }
             if !self.is_linear_ty(&local.ty) {
                 continue;
             }
@@ -301,6 +317,49 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Reports or refills `base.field = rhs` where the field holds a linear
+    /// value.
+    ///
+    /// Overwriting a live linear field strands the value it still owns, so the
+    /// assignment is only sound once that field has been explicitly moved out
+    /// on the current path — the `(move this.buckets).free(); this.buckets =
+    /// move next` refill. A refill clears the field back to live.
+    pub(crate) fn check_linear_field_overwrite(
+        &mut self,
+        target: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) {
+        let Some(path) = self.place_path(target) else {
+            return;
+        };
+        if path.segments.len() != 1 {
+            return;
+        }
+        let Some(PlaceSegment::Field(field)) = path.segments.first().copied() else {
+            return;
+        };
+        let Some(field_ty) = self.path_type(&path, locals) else {
+            return;
+        };
+        if !self.is_linear_ty(&field_ty) {
+            return;
+        }
+        let root = path.root;
+        let Some(local) = locals.get_mut(&root) else {
+            return;
+        };
+        if local.moved_fields.remove(&field) {
+            return;
+        }
+        let name = format!("{}.{}", self.resolve(root), self.resolve(field));
+        self.error(
+            DiagCode::UnconsumedLinearResource,
+            span,
+            format!("linear field `{name}` is overwritten while still live"),
+        );
     }
 
     pub(crate) fn type_info(&self, ty: &Ty) -> Option<&TypeInfo> {

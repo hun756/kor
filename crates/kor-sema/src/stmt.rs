@@ -1,6 +1,6 @@
 //! Statement and block checking, including guard and defer rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kor_base::SymId;
 use kor_diag::DiagCode;
@@ -56,6 +56,7 @@ impl Checker<'_> {
                         mutable: *is_mut,
                         state: OwnershipState::Live,
                         provenance: self.expr_provenance(*init),
+                        moved_fields: BTreeSet::new(),
                     },
                 );
                 Ty::Void
@@ -208,6 +209,7 @@ impl Checker<'_> {
                             mutable: false,
                             state: OwnershipState::Live,
                             provenance: None,
+                            moved_fields: BTreeSet::new(),
                         },
                     );
                 }
