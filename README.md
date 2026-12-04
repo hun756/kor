@@ -45,7 +45,7 @@ Implemented:
   formatting
 - 126 conformance fixtures (33 positive, 93 compile-fail) across 168 `.kr`
   files, driven by `cargo xtask conformance`
-- `kor1/`: 18 KOR modules in 7 layers (`sys`, `std`, `syntax`, `hir`, `ws`,
+- `kor1/`: 22 KOR modules in 7 layers (`sys`, `std`, `syntax`, `hir`, `ws`,
   `sema`, `app`) declared in `kor1/kor.ws`, with a `selftest()` entry point
 
 Specification:
