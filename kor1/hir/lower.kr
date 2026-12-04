@@ -12,6 +12,61 @@ import hir.types { HirImport, HirItem, HirItemKind, HirModule, Visibility }
 
 meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
 meta const FNV_PRIME: u64 = 0x100000001B3
+meta const NONE_ITEM: u32 = 0xFFFFFFFF
+
+// Same seven effect bits as sema.effects (layers forbid hir -> sema).
+meta const HIR_EFF_NONE: u32 = 0
+meta const HIR_EFF_ALLOC: u32 = 1
+meta const HIR_EFF_IO: u32 = 2
+meta const HIR_EFF_FS: u32 = 4
+meta const HIR_EFF_NET: u32 = 8
+meta const HIR_EFF_CLOCK: u32 = 16
+meta const HIR_EFF_RAND: u32 = 32
+meta const HIR_EFF_THREAD: u32 = 64
+
+func effectBitLocal(name: Str): u32 => switch name {
+    "Alloc" => HIR_EFF_ALLOC
+    "Io" => HIR_EFF_IO
+    "Fs" => HIR_EFF_FS
+    "Net" => HIR_EFF_NET
+    "Clock" => HIR_EFF_CLOCK
+    "Rand" => HIR_EFF_RAND
+    "Thread" => HIR_EFF_THREAD
+    _ => HIR_EFF_NONE
+}
+
+func scanEffects(src: Str, toks: Token[], from: usize, to: usize): u32 {
+    let stop = to
+    if stop > toks.len {
+        stop = toks.len
+    }
+    let i = from
+    while i < stop {
+        if tokTextIs(src, toks, i, "!") {
+            break
+        }
+        i += 1
+    }
+    if i >= stop {
+        return 0
+    }
+    let bits: u32 = 0
+    i += 1
+    while i < stop && i < toks.len {
+        const t = toks[i]
+        if isHirTrivia(t.kind) || tokTextIs(src, toks, i, "+") || tokTextIs(src, toks, i, "-") {
+            i += 1
+            continue
+        }
+        if t.kind == TokKind.Ident || t.kind == TokKind.Keyword {
+            bits = bits | effectBitLocal(src[t.start..t.start + t.len])
+            i += 1
+            continue
+        }
+        break
+    }
+    return bits
+}
 
 func kindByte(k: TokKind): u8 {
     if k == TokKind.Ident {
@@ -362,7 +417,8 @@ func importOf(
     toks: Token[],
     n: SyntaxNode,
     nodeIdx: usize,
-    inout interner: Interner
+    inout interner: Interner,
+    inout selectors: List<u32>
 ): HirImport ! Alloc {
     let i = n.firstTok
     const end = n.firstTok + n.tokCount
@@ -374,7 +430,9 @@ func importOf(
     let pathStart: usize = 0
     let pathEnd: usize = 0
     let aliasSym: u32 = 0
-    let selectorCount: u32 = 0
+    let lastSegSym: u32 = 0
+    const selStart = selectors.len()
+    let selCount: usize = 0
     let in_sel = false
     while i < end && i < toks.len && toks[i].kind != TokKind.Newline {
         if tokTextIs(src, toks, i, "{") {
@@ -383,15 +441,18 @@ func importOf(
             in_sel = false
         } else if in_sel {
             if toks[i].kind == TokKind.Ident || toks[i].kind == TokKind.Keyword {
-                selectorCount += 1
+                selectors.push(interner.intern(src[toks[i].start..toks[i].start + toks[i].len]))
+                selCount += 1
             }
         } else if tokTextIs(src, toks, i, "as") {
+            i += 1
             skipHirTrivia(toks, inout i)
             if i < toks.len && toks[i].kind == TokKind.Ident {
                 aliasSym = interner.intern(src[toks[i].start..toks[i].start + toks[i].len])
             }
         } else if toks[i].kind == TokKind.Ident || toks[i].kind == TokKind.Punct {
             if toks[i].kind == TokKind.Ident {
+                lastSegSym = interner.intern(src[toks[i].start..toks[i].start + toks[i].len])
                 if pathStart == 0 {
                     pathStart = toks[i].start
                 }
@@ -406,11 +467,55 @@ func importOf(
     if pathEnd > pathStart {
         modulePathSym = interner.intern(src[pathStart..pathEnd])
     }
+    if aliasSym == 0 {
+        aliasSym = lastSegSym
+    }
     return HirImport {
         modulePathSym: modulePathSym,
         aliasSym: aliasSym,
-        selectorCount: selectorCount,
+        selStart: selStart,
+        selCount: selCount,
         nodeIdx: nodeIdx.toU32()
+    }
+}
+
+func pushMethodItems(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    ownerNodeIdx: usize,
+    ownerItemIdx: u32,
+    inout items: List<HirItem>,
+    inout interner: Interner
+) ! Alloc {
+    const n = nodes[ownerNodeIdx]
+    const end = nodeEnd(n)
+    let i = ownerNodeIdx + 1
+    while i < nodes.len && nodes[i].firstTok < end {
+        const c = nodes[i]
+        if c.parent == ownerNodeIdx.toU32() && c.kind == NodeKind.FuncDecl {
+            const sigEnd = sigEndOf(src, toks, nodes, i, c)
+            const bodyStart = bodyStartOf(src, toks, nodes, i, c, sigEnd)
+            let bodyEnd = bodyEndOf(src, toks, nodes, i, c, bodyStart)
+            if bodyEnd > toks.len {
+                bodyEnd = toks.len
+            }
+            items.push(
+                HirItem {
+                    kind: HirItemKind.Func,
+                    vis: visibilityOf(src, toks, c),
+                    nameSym: nameSymOf(src, toks, c, inout interner),
+                    ownerIdx: ownerItemIdx,
+                    effects: scanEffects(src, toks, c.firstTok, sigEnd),
+                    sigStartTok: c.firstTok,
+                    sigEndTok: sigEnd,
+                    bodyStartTok: bodyStart,
+                    bodyEndTok: bodyEnd,
+                    nodeIdx: i.toU32()
+                }
+            )
+        }
+        i += 1
     }
 }
 
@@ -500,6 +605,7 @@ export func lowerToHir(
     const toks = tree.tokens.asSlice()
     const nodes = tree.nodes.asSlice()
     let imports = List<HirImport>.withCapacity(8)
+    let importSelectors = List<u32>.withCapacity(16)
     let items = List<HirItem>.withCapacity(16)
     let names = SymMap<u32>.new()
     defer { (move names).free() }
@@ -517,7 +623,7 @@ export func lowerToHir(
                 moduleSym = moduleSymOf(src, toks, n, inout interner)
                 itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
             } else if n.kind == NodeKind.ImportDecl {
-                const imp = importOf(src, toks, n, idx, inout interner)
+                const imp = importOf(src, toks, n, idx, inout interner, inout importSelectors)
                 imports.push(imp)
                 itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
             } else if isDeclNode(n.kind) {
@@ -530,10 +636,16 @@ export func lowerToHir(
                 }
                 const vis = visibilityOf(src, toks, n)
                 const nameSym = nameSymOf(src, toks, n, inout interner)
+                let fx: u32 = 0
+                if kind == HirItemKind.Func || kind == HirItemKind.ExternFunc {
+                    fx = scanEffects(src, toks, n.firstTok, sigEnd)
+                }
                 const item = HirItem {
                     kind: kind,
                     vis: vis,
                     nameSym: nameSym,
+                    ownerIdx: NONE_ITEM,
+                    effects: fx,
                     sigStartTok: n.firstTok,
                     sigEndTok: sigEnd,
                     bodyStartTok: bodyStart,
@@ -548,6 +660,16 @@ export func lowerToHir(
                 if names.insert(nameSym, 1) == false {
                     duplicateCount += 1
                 }
+                if kind == HirItemKind.Struct
+                    || kind == HirItemKind.Class
+                    || kind == HirItemKind.LinearClass
+                    || kind == HirItemKind.Interface
+                {
+                    const ownerItemIdx = items.len().toU32() - 1
+                    pushMethodItems(
+                        src, toks, nodes, idx, ownerItemIdx, inout items, inout interner
+                    )
+                }
                 itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
             }
         }
@@ -558,6 +680,7 @@ export func lowerToHir(
     return HirModule {
         moduleSym: moduleSym,
         imports: move imports,
+        importSelectors: move importSelectors,
         items: move items,
         exportCount: exportCount,
         duplicateCount: duplicateCount,
