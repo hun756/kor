@@ -1432,9 +1432,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(1), Some(&"6"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"13"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(3), Some(&"8"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"7"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"18"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"10"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
     let missing = Command::new(&exe)
@@ -1511,4 +1511,156 @@ fn kor1_parser_stays_skip_balanced_free() {
         !source.contains("skipBalanced"),
         "kor1/syntax/parser.kr must not contain skipBalanced"
     );
+}
+
+fn kor1_stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn write_workspace(root: &Path, manifest: &str, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("kor.ws"), manifest).unwrap();
+    for (relative, content) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn checks_workspaces_with_kor1_sema() {
+    let exe = temp_exe("kor1-sema");
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let root = kor1_root();
+
+    // The kor1 tree itself: every module loads and no diagnostic fires.
+    let check = Command::new(&exe)
+        .arg("check")
+        .arg(root.join("kor1/main.kr"))
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let stdout = kor1_stdout(&check);
+    let tokens = stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"18"), "{stdout}");
+    assert!(
+        tokens
+            .get(2)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 200),
+        "{stdout}"
+    );
+    assert!(
+        tokens
+            .get(3)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 60),
+        "{stdout}"
+    );
+    assert_eq!(tokens.get(4), Some(&"0"), "{stdout}");
+
+    // Multi-module conformance programs pass the same way.
+    for relative in [
+        "tests/conformance/positive/units_physics/main.kr",
+        "tests/conformance/positive/generics_and_interfaces/main.kr",
+        "tests/conformance/positive/kor_lex_tool/main.kr",
+    ] {
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(root.join(relative))
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{relative}: {check:?}");
+        let stdout = kor1_stdout(&check);
+        assert!(stdout.starts_with("KOR1_CHECK_OK"), "{relative}: {stdout}");
+    }
+
+    // Checked-in negatives: missing module, private import, cycle, raw bypass.
+    for (relative, diag) in [
+        (
+            "tests/conformance/compile_fail/missing_module/main.kr",
+            "KOR1_DIAG E0560 app.missing nonexistent.pkg",
+        ),
+        (
+            "tests/conformance/compile_fail/private_import/main.kr",
+            "KOR1_DIAG E0561 app.private_import hidden",
+        ),
+        (
+            "tests/conformance/compile_fail/cyclic_import/main.kr",
+            "KOR1_DIAG E0562 b.mod_b a.mod_a",
+        ),
+        (
+            "tests/conformance/compile_fail/raw_cannot_bypass_ceiling/main.kr",
+            "KOR1_DIAG E0572 col.bad sneak",
+        ),
+    ] {
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(root.join(relative))
+            .output()
+            .unwrap();
+        assert_eq!(check.status.code(), Some(1), "{relative}: {check:?}");
+        let stdout = kor1_stdout(&check);
+        assert_eq!(stdout.lines().next(), Some(diag), "{relative}: {stdout}");
+        assert!(
+            stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
+            "{relative}: {stdout}"
+        );
+    }
+
+    // A layer wall needs exact module names, so build the workspace in temp.
+    let wall = std::env::temp_dir().join(format!("kor-e2e-{}-layer-wall", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wall);
+    write_workspace(
+        &wall,
+        "workspace \"wall\" {\n    layer core {\n        modules = [\"core.leaf\"]\n        allow = []\n    }\n    layer app {\n        modules = [\"app.main\"]\n        allow = []\n    }\n}\n",
+        &[
+            (
+                "main.kr",
+                "@profile(.native)\nmodule app.main\n\nimport core.leaf { leafValue }\n\nexport func main(): i32 {\n    return leafValue()\n}\n",
+            ),
+            (
+                "core/leaf.kr",
+                "@profile(.native)\nmodule core.leaf\n\nexport func leafValue(): i32 => 41\n",
+            ),
+        ],
+    );
+    let check = Command::new(&exe)
+        .arg("check")
+        .arg(wall.join("main.kr"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&wall);
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    let stdout = kor1_stdout(&check);
+    assert_eq!(
+        stdout.lines().next(),
+        Some("KOR1_DIAG E0570 app.main core.leaf"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
+        "{stdout}"
+    );
+
+    // A missing entry file is reported separately from parse failures.
+    let missing = Command::new(&exe)
+        .arg("check")
+        .arg(root.join("kor1/does_not_exist.kr"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert_eq!(kor1_stdout(&missing).trim(), "KOR1_CHECK_ENTRY_MISSING");
 }
