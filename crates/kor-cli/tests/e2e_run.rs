@@ -1529,6 +1529,30 @@ fn write_workspace(root: &Path, manifest: &str, files: &[(&str, &str)]) {
     }
 }
 
+// Copied fixtures keep their directory tree; `#compile_fail(...)` headers are
+// consumed by the Rust conformance runner, so strip them like it does.
+fn copy_sanitized(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_sanitized(&path, &target);
+        } else if path.extension().is_some_and(|extension| extension == "kr") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let sanitized = text
+                .lines()
+                .filter(|line| !line.starts_with("#compile_fail("))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&target, sanitized + "\n").unwrap();
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn checks_workspaces_with_kor1_sema() {
     let exe = temp_exe("kor1-sema");
@@ -1587,35 +1611,34 @@ fn checks_workspaces_with_kor1_sema() {
     }
 
     // Checked-in negatives: missing module, private import, cycle, raw bypass.
-    for (relative, diag) in [
+    for (name, diag) in [
         (
-            "tests/conformance/compile_fail/missing_module/main.kr",
+            "missing_module",
             "KOR1_DIAG E0560 app.missing nonexistent.pkg",
         ),
         (
-            "tests/conformance/compile_fail/private_import/main.kr",
+            "private_import",
             "KOR1_DIAG E0561 app.private_import hidden",
         ),
-        (
-            "tests/conformance/compile_fail/cyclic_import/main.kr",
-            "KOR1_DIAG E0562 b.mod_b a.mod_a",
-        ),
-        (
-            "tests/conformance/compile_fail/raw_cannot_bypass_ceiling/main.kr",
-            "KOR1_DIAG E0572 col.bad sneak",
-        ),
+        ("cyclic_import", "KOR1_DIAG E0562 b.mod_b a.mod_a"),
+        ("raw_cannot_bypass_ceiling", "KOR1_DIAG E0572 col.bad sneak"),
     ] {
+        let source = root.join("tests/conformance/compile_fail").join(name);
+        let temp = std::env::temp_dir().join(format!("kor-e2e-{}-cf-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        copy_sanitized(&source, &temp);
         let check = Command::new(&exe)
             .arg("check")
-            .arg(root.join(relative))
+            .arg(temp.join("main.kr"))
             .output()
             .unwrap();
-        assert_eq!(check.status.code(), Some(1), "{relative}: {check:?}");
+        let _ = std::fs::remove_dir_all(&temp);
+        assert_eq!(check.status.code(), Some(1), "{name}: {check:?}");
         let stdout = kor1_stdout(&check);
-        assert_eq!(stdout.lines().next(), Some(diag), "{relative}: {stdout}");
+        assert_eq!(stdout.lines().next(), Some(diag), "{name}: {stdout}");
         assert!(
             stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
-            "{relative}: {stdout}"
+            "{name}: {stdout}"
         );
     }
 
@@ -1660,7 +1683,19 @@ fn checks_workspaces_with_kor1_sema() {
         .arg(root.join("kor1/does_not_exist.kr"))
         .output()
         .unwrap();
-    let _ = std::fs::remove_file(&exe);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
     assert_eq!(kor1_stdout(&missing).trim(), "KOR1_CHECK_ENTRY_MISSING");
+
+    // A file that does not parse is refused instead of silently passing.
+    let broken = std::env::temp_dir().join(format!("kor-e2e-{}-broken.kr", std::process::id()));
+    std::fs::write(&broken, "func ( { @").unwrap();
+    let broken_check = Command::new(&exe)
+        .arg("check")
+        .arg(&broken)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&broken);
+    let _ = std::fs::remove_file(&exe);
+    assert_eq!(broken_check.status.code(), Some(1), "{broken_check:?}");
+    assert_eq!(kor1_stdout(&broken_check).trim(), "KOR1_CHECK_PARSE_FAIL");
 }
