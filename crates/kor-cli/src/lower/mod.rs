@@ -634,248 +634,27 @@ impl Lowerer<'_> {
                 index += 1;
                 continue;
             };
-            match stmt.kind {
+            let step = match stmt.kind {
                 HirStmtKind::Binding {
                     is_mut: _,
                     name,
                     ty,
                     init,
-                } => {
-                    let init_ty = self.expr_ty(init);
-                    let binding_ty = ty
-                        .as_ref()
-                        .map(|summary| {
-                            let local = types::binding_ty_from_summary(
-                                summary,
-                                &self.typed.units,
-                                self.typed,
-                                self.interner,
-                            );
-                            self.mono_ty_of(&local)
-                        })
-                        .unwrap_or(init_ty);
-                    if let Some(inner) = expr::option_agg_inner(self.arena, &binding_ty) {
-                        let slot = expr::alloc_option_agg_slot(self, &inner)?;
-                        let option = slot
-                            .option
-                            .clone()
-                            .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
-                        expr::lower_option_agg_into(self, option.val_ptr, init)?;
-                        self.env.insert(name, slot);
-                        last = void(self)?;
-                        index += 1;
-                        continue;
-                    }
-                    if self.early_return.is_some() {
-                        let aggregate = types::monoty_is_aggregate_like(self.arena, &binding_ty)
-                            || matches!(binding_ty, MonoTy::Array { .. });
-                        let run = control::run_condition(self)?;
-                        let slot = if aggregate {
-                            let elem_ty = if matches!(binding_ty, MonoTy::Array { .. }) {
-                                types::kir_type_from_mono(
-                                    &mut self.builder,
-                                    self.arena,
-                                    self.mono,
-                                    &binding_ty,
-                                )?
-                            } else {
-                                types::kir_struct_from_mono(
-                                    &mut self.builder,
-                                    self.arena,
-                                    self.mono,
-                                    &binding_ty,
-                                )?
-                            };
-                            let ptr_ty = self.builder.ty(KirType::Ptr {
-                                pointee: elem_ty,
-                                mutable: true,
-                            });
-                            let dst = self
-                                .builder
-                                .emit_op(KirOp::StackSlot { elem_ty }, vec![ptr_ty])
-                                .map_err(build_error)?[0];
-                            LocalSlot {
-                                ptr: dst,
-                                ptr_ty,
-                                ty: binding_ty.clone(),
-                                aggregate: true,
-                                mutable: true,
-                                option: None,
-                                slice: None,
-                            }
-                        } else {
-                            alloc_slot(self, &binding_ty)?
-                        };
-                        let slots = control::capture_slots(self);
-                        let saved_defers = self.defers.clone();
-                        let branch_state = state_value(self)?;
-                        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
-                        let value = expr::lower_expr(self, init)?;
-                        if aggregate {
-                            memory::copy_aggregate(self, slot.ptr, value, &binding_ty, true, true)?;
-                        } else {
-                            store_slot(self, &slot, value)?;
-                        }
-                        let then_state = state_value(self)?;
-                        control::restore_branch(self, saved);
-                        self.defers = saved_defers.clone();
-                        let then_void = void(self)?;
-                        self.builder
-                            .finish_region(then_region, vec![then_void, then_state])
-                            .map_err(build_error)?;
-                        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
-                        let else_state = state_value(self)?;
-                        control::restore_branch(self, saved);
-                        self.defers = saved_defers;
-                        let else_void = void(self)?;
-                        self.builder
-                            .finish_region(else_region, vec![else_void, else_state])
-                            .map_err(build_error)?;
-                        control::emit_gamma_typed(
-                            self,
-                            run,
-                            branch_state,
-                            &slots,
-                            vec![then_region, else_region],
-                            self.void_ty,
-                        )?;
-                        self.env.insert(name, slot);
-                        last = void(self)?;
-                    } else {
-                        let value = expr::lower_expr(self, init)?;
-                        let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
-                            || matches!(binding_ty, MonoTy::Array { .. })
-                        {
-                            let ptr_ty = match &binding_ty {
-                                MonoTy::Array { .. } => {
-                                    let array_ty = types::kir_type_from_mono(
-                                        &mut self.builder,
-                                        self.arena,
-                                        self.mono,
-                                        &binding_ty,
-                                    )?;
-                                    self.builder.ty(KirType::Ptr {
-                                        pointee: array_ty,
-                                        mutable: true,
-                                    })
-                                }
-                                _ => types::kir_type_from_mono(
-                                    &mut self.builder,
-                                    self.arena,
-                                    self.mono,
-                                    &binding_ty,
-                                )?,
-                            };
-                            LocalSlot {
-                                ptr: value,
-                                ptr_ty,
-                                ty: binding_ty,
-                                aggregate: true,
-                                mutable: true,
-                                option: None,
-                                slice: None,
-                            }
-                        } else {
-                            let slot = alloc_slot(self, &binding_ty)?;
-                            store_slot(self, &slot, value)?;
-                            slot
-                        };
-                        self.env.insert(name, slot);
-                        last = void(self)?;
-                    }
-                    index += 1;
-                }
-                HirStmtKind::Return { value } => {
-                    if self.function_sret_option {
-                        let sret = self
-                            .function_sret
-                            .ok_or_else(|| LowerError::new("option sret is missing"))?;
-                        if let Some(value) = value {
-                            let flag = expr::lower_option_agg_into(self, sret, value)?;
-                            return Ok((flag, state_value(self)?));
-                        }
-                    }
-                    if value.is_none() && self.early_return.is_some() {
-                        control::mark_void_return(self)?;
-                        return Ok((void(self)?, state_value(self)?));
-                    }
-                    if let Some(value) = value
-                        && self.early_return.is_some()
-                    {
-                        control::lower_early_return(self, value)?;
-                        return Ok((void(self)?, state_value(self)?));
-                    }
-                    let value = match value {
-                        Some(value) => expr::lower_expr(self, value)?,
-                        None => void(self)?,
-                    };
-                    let returned = flow::finish_return_value(self, value)?;
-                    return Ok((returned, state_value(self)?));
-                }
-                HirStmtKind::Expr { expr } => {
-                    if matches!(
-                        self.hir.exprs.get(expr).map(|node| &node.kind),
-                        Some(HirExprKind::Throw(_))
-                    ) {
-                        return flow::lower_nested_throw(self, expr);
-                    }
-                    if (self.early_return.is_some() || self.result_exit.is_some())
-                        && index + 1 < stmts.len()
-                    {
-                        let run = control::run_condition(self)?;
-                        let branch_state = state_value(self)?;
-                        let slots = control::capture_slots(self);
-                        let saved_defers = self.defers.clone();
-                        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
-                        let value = expr::lower_expr(self, expr)?;
-                        let then_value = void(self)?;
-                        let _ = value;
-                        let then_state = state_value(self)?;
-                        control::restore_branch(self, saved);
-                        self.defers = saved_defers.clone();
-                        self.builder
-                            .finish_region(then_region, vec![then_value, then_state])
-                            .map_err(build_error)?;
-                        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
-                        let else_value = void(self)?;
-                        let else_state = state_value(self)?;
-                        control::restore_branch(self, saved);
-                        self.defers = saved_defers;
-                        self.builder
-                            .finish_region(else_region, vec![else_value, else_state])
-                            .map_err(build_error)?;
-                        last = control::emit_gamma_typed(
-                            self,
-                            run,
-                            branch_state,
-                            &slots,
-                            vec![then_region, else_region],
-                            self.void_ty,
-                        )?;
-                        index += 1;
-                        continue;
-                    }
-                    last = expr::lower_expr(self, expr)?;
-                    index += 1;
-                }
+                } => self.block_binding(name, init, ty)?,
+                HirStmtKind::Return { value } => self.block_return(value)?,
+                HirStmtKind::Expr { expr } => self.block_expr(expr, stmts, index)?,
                 HirStmtKind::Defer { kind, body, .. } => {
                     self.defers.push(DeferHook { kind, body });
-                    last = void(self)?;
-                    index += 1;
+                    StmtStep::Next(void(self)?)
                 }
-                HirStmtKind::MetaConst { .. } => {
-                    last = void(self)?;
-                    index += 1;
-                }
+                HirStmtKind::MetaConst { .. } => StmtStep::Next(void(self)?),
                 HirStmtKind::Break { .. } => {
                     flow::lower_break(self)?;
-                    last = void(self)?;
-                    index += 1;
+                    StmtStep::Next(void(self)?)
                 }
                 HirStmtKind::Continue { .. } => {
                     flow::lower_continue(self)?;
-                    last = void(self)?;
-                    index += 1;
+                    StmtStep::Next(void(self)?)
                 }
                 HirStmtKind::GuardConst {
                     name,
@@ -885,37 +664,311 @@ impl Lowerer<'_> {
                 } => {
                     if index + 1 >= stmts.len() {
                         flow::lower_guard_const_bind_here(self, name, value, &else_block)?;
-                        last = void(self)?;
-                        index += 1;
-                        continue;
+                        StmtStep::Next(void(self)?)
+                    } else {
+                        let (value, state) = flow::lower_guard_const_block(
+                            self,
+                            &flow::GuardConst {
+                                name,
+                                value,
+                                else_block: &else_block,
+                                stmts,
+                                next: index + 1,
+                                base,
+                            },
+                        )?;
+                        StmtStep::Done(value, state)
                     }
-                    return flow::lower_guard_const_block(
-                        self,
-                        &flow::GuardConst {
-                            name,
-                            value,
-                            else_block: &else_block,
-                            stmts,
-                            next: index + 1,
-                            base,
-                        },
-                    );
                 }
                 HirStmtKind::Guard {
                     cond, else_block, ..
                 } => {
                     let condition = expr::lower_expr(self, cond)?;
-                    return flow::lower_guard_block(
+                    let (value, state) = flow::lower_guard_block(
                         self,
                         condition,
                         &else_block,
                         stmts,
                         index + 1,
                         base,
-                    );
+                    )?;
+                    StmtStep::Done(value, state)
                 }
+            };
+            match step {
+                StmtStep::Next(value) => {
+                    last = value;
+                    index += 1;
+                }
+                StmtStep::Done(value, state) => return Ok((value, state)),
             }
         }
         Ok((last, state_value(self)?))
     }
+
+    /// A `let` statement: aggregate-option slots take the place-forming path,
+    /// otherwise an active early-return gate wraps the initializer in a gamma.
+    fn block_binding(
+        &mut self,
+        name: SymId,
+        init: HirExprId,
+        ty: Option<kor_hir::TypeRefSummary>,
+    ) -> Result<StmtStep, LowerError> {
+        let init_ty = self.expr_ty(init);
+        let binding_ty = ty
+            .as_ref()
+            .map(|summary| {
+                let local = types::binding_ty_from_summary(
+                    summary,
+                    &self.typed.units,
+                    self.typed,
+                    self.interner,
+                );
+                self.mono_ty_of(&local)
+            })
+            .unwrap_or(init_ty);
+        if let Some(inner) = expr::option_agg_inner(self.arena, &binding_ty) {
+            let slot = expr::alloc_option_agg_slot(self, &inner)?;
+            let option = slot
+                .option
+                .clone()
+                .ok_or_else(|| LowerError::new("aggregate option slot is missing"))?;
+            expr::lower_option_agg_into(self, option.val_ptr, init)?;
+            self.env.insert(name, slot);
+            return Ok(StmtStep::Next(void(self)?));
+        }
+        if self.early_return.is_some() {
+            let aggregate = types::monoty_is_aggregate_like(self.arena, &binding_ty)
+                || matches!(binding_ty, MonoTy::Array { .. });
+            return self.block_gated_binding(name, init, binding_ty, aggregate);
+        }
+        self.block_plain_binding(name, init, binding_ty)
+    }
+
+    /// Binding under an early-return gate: the initializer runs only while the
+    /// region is still live, so the slot must survive both branches.
+    fn block_gated_binding(
+        &mut self,
+        name: SymId,
+        init: HirExprId,
+        binding_ty: MonoTy,
+        aggregate: bool,
+    ) -> Result<StmtStep, LowerError> {
+        let run = control::run_condition(self)?;
+        let slot = self.gated_binding_slot(&binding_ty, aggregate)?;
+        let slots = control::capture_slots(self);
+        let saved_defers = self.defers.clone();
+        let branch_state = state_value(self)?;
+        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let value = expr::lower_expr(self, init)?;
+        if aggregate {
+            memory::copy_aggregate(self, slot.ptr, value, &binding_ty, true, true)?;
+        } else {
+            store_slot(self, &slot, value)?;
+        }
+        let then_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers.clone();
+        let then_void = void(self)?;
+        self.builder
+            .finish_region(then_region, vec![then_void, then_state])
+            .map_err(build_error)?;
+        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let else_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers;
+        let else_void = void(self)?;
+        self.builder
+            .finish_region(else_region, vec![else_void, else_state])
+            .map_err(build_error)?;
+        control::emit_gamma_typed(
+            self,
+            run,
+            branch_state,
+            &slots,
+            vec![then_region, else_region],
+            self.void_ty,
+        )?;
+        self.env.insert(name, slot);
+        Ok(StmtStep::Next(void(self)?))
+    }
+
+    /// The destination slot for a gated binding: aggregates get a stack slot in
+    /// the enclosing region, scalars get an ordinary local slot.
+    fn gated_binding_slot(
+        &mut self,
+        binding_ty: &MonoTy,
+        aggregate: bool,
+    ) -> Result<LocalSlot, LowerError> {
+        if !aggregate {
+            return alloc_slot(self, binding_ty);
+        }
+        let elem_ty = if matches!(binding_ty, MonoTy::Array { .. }) {
+            types::kir_type_from_mono(&mut self.builder, self.arena, self.mono, binding_ty)?
+        } else {
+            types::kir_struct_from_mono(&mut self.builder, self.arena, self.mono, binding_ty)?
+        };
+        let ptr_ty = self.builder.ty(KirType::Ptr {
+            pointee: elem_ty,
+            mutable: true,
+        });
+        let dst = self
+            .builder
+            .emit_op(KirOp::StackSlot { elem_ty }, vec![ptr_ty])
+            .map_err(build_error)?[0];
+        Ok(LocalSlot {
+            ptr: dst,
+            ptr_ty,
+            ty: binding_ty.clone(),
+            aggregate: true,
+            mutable: true,
+            option: None,
+            slice: None,
+        })
+    }
+
+    /// Ungated binding: aggregates keep the pointer the initializer produced,
+    /// scalars are stored into a fresh slot.
+    fn block_plain_binding(
+        &mut self,
+        name: SymId,
+        init: HirExprId,
+        binding_ty: MonoTy,
+    ) -> Result<StmtStep, LowerError> {
+        let value = expr::lower_expr(self, init)?;
+        let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
+            || matches!(binding_ty, MonoTy::Array { .. })
+        {
+            let ptr_ty = match &binding_ty {
+                MonoTy::Array { .. } => {
+                    let array_ty = types::kir_type_from_mono(
+                        &mut self.builder,
+                        self.arena,
+                        self.mono,
+                        &binding_ty,
+                    )?;
+                    self.builder.ty(KirType::Ptr {
+                        pointee: array_ty,
+                        mutable: true,
+                    })
+                }
+                _ => types::kir_type_from_mono(
+                    &mut self.builder,
+                    self.arena,
+                    self.mono,
+                    &binding_ty,
+                )?,
+            };
+            LocalSlot {
+                ptr: value,
+                ptr_ty,
+                ty: binding_ty,
+                aggregate: true,
+                mutable: true,
+                option: None,
+                slice: None,
+            }
+        } else {
+            let slot = alloc_slot(self, &binding_ty)?;
+            store_slot(self, &slot, value)?;
+            slot
+        };
+        self.env.insert(name, slot);
+        Ok(StmtStep::Next(void(self)?))
+    }
+
+    /// A `return` statement: always leaves the block.
+    fn block_return(&mut self, value: Option<HirExprId>) -> Result<StmtStep, LowerError> {
+        if self.function_sret_option {
+            let sret = self
+                .function_sret
+                .ok_or_else(|| LowerError::new("option sret is missing"))?;
+            if let Some(value) = value {
+                let flag = expr::lower_option_agg_into(self, sret, value)?;
+                return Ok(StmtStep::Done(flag, state_value(self)?));
+            }
+        }
+        if value.is_none() && self.early_return.is_some() {
+            control::mark_void_return(self)?;
+            return Ok(StmtStep::Done(void(self)?, state_value(self)?));
+        }
+        if let Some(value) = value
+            && self.early_return.is_some()
+        {
+            control::lower_early_return(self, value)?;
+            return Ok(StmtStep::Done(void(self)?, state_value(self)?));
+        }
+        let value = match value {
+            Some(value) => expr::lower_expr(self, value)?,
+            None => void(self)?,
+        };
+        let returned = flow::finish_return_value(self, value)?;
+        Ok(StmtStep::Done(returned, state_value(self)?))
+    }
+
+    /// An expression statement. A `throw` leaves the block through the
+    /// function-level exit slot; other expressions only need gating when more
+    /// statements follow.
+    fn block_expr(
+        &mut self,
+        expr_id: HirExprId,
+        stmts: &[kor_hir::HirStmtId],
+        index: usize,
+    ) -> Result<StmtStep, LowerError> {
+        if matches!(
+            self.hir.exprs.get(expr_id).map(|node| &node.kind),
+            Some(HirExprKind::Throw(_))
+        ) {
+            let (value, state) = flow::lower_nested_throw(self, expr_id)?;
+            return Ok(StmtStep::Done(value, state));
+        }
+        if (self.early_return.is_some() || self.result_exit.is_some()) && index + 1 < stmts.len() {
+            let last = self.block_gated_expr(expr_id)?;
+            return Ok(StmtStep::Next(last));
+        }
+        let value = expr::lower_expr(self, expr_id)?;
+        Ok(StmtStep::Next(value))
+    }
+
+    /// Runs the expression only while the region is still live, discarding its
+    /// value so the following statements see a void tail.
+    fn block_gated_expr(&mut self, expr_id: HirExprId) -> Result<KirValId, LowerError> {
+        let run = control::run_condition(self)?;
+        let branch_state = state_value(self)?;
+        let slots = control::capture_slots(self);
+        let saved_defers = self.defers.clone();
+        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let value = expr::lower_expr(self, expr_id)?;
+        let then_value = void(self)?;
+        let _ = value;
+        let then_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![then_value, then_state])
+            .map_err(build_error)?;
+        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let else_value = void(self)?;
+        let else_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![else_value, else_state])
+            .map_err(build_error)?;
+        control::emit_gamma_typed(
+            self,
+            run,
+            branch_state,
+            &slots,
+            vec![then_region, else_region],
+            self.void_ty,
+        )
+    }
+}
+
+/// Outcome of lowering one statement of a block: either keep walking with a new
+/// tail value, or leave the block with a finished (value, state) pair.
+enum StmtStep {
+    Next(KirValId),
+    Done(KirValId, KirValId),
 }
