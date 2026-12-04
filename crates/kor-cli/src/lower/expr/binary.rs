@@ -1,8 +1,7 @@
 //! Unary, binary, logical, comparison, checked and float lowering.
 
-use super::aggregate::{
-    lower_field_access, lower_option_agg_into, lower_place_ptr, option_agg_inner,
-};
+use super::aggregate::{lower_field_access, lower_place_ptr};
+use super::option::{lower_option_agg_into, option_agg_inner};
 use super::{lower_expr, mono_kir};
 use crate::lower::control::{begin_branch, capture_slots, emit_gamma_typed, restore_branch};
 use crate::lower::memory::{alloc_kir_slot, load, load_slot, state_value, store, store_slot, void};

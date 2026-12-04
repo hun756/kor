@@ -1,12 +1,9 @@
 //! Expression lowering: entry dispatch and option-lifting glue.
 
-pub(super) use self::aggregate::{
-    alloc_option_agg_slot, bind_if_const_payload, lower_option_agg_into, lower_struct_into_sret,
-    option_agg_inner,
-};
+pub(super) use self::aggregate::lower_struct_into_sret;
 use self::aggregate::{
-    lower_catch_value, lower_coalesce, lower_deref, lower_dot_variant, lower_field_access_expr,
-    lower_if_const, lower_local_ref, lower_struct_lit,
+    lower_catch_value, lower_deref, lower_dot_variant, lower_field_access_expr, lower_local_ref,
+    lower_struct_lit,
 };
 use self::binary::{lower_binary, lower_unary, try_lower_scalar_lift};
 pub(super) use self::calls::resolve_value_method_plan;
@@ -14,6 +11,10 @@ use self::calls::{call_returns_optional, lower_call, lower_method_call, method_r
 use self::literal::{
     lower_bool_lit, lower_byte_lit, lower_float_lit, lower_int_lit, lower_string_lit,
 };
+pub(super) use self::option::{
+    alloc_option_agg_slot, bind_if_const_payload, lower_option_agg_into, option_agg_inner,
+};
+use self::option::{lower_coalesce, lower_if_const};
 use self::slices::{
     lower_array_lit, lower_array_repeat, lower_index, lower_repeat_count, lower_subslice,
 };
@@ -32,6 +33,7 @@ mod binary;
 mod calls;
 mod intrinsics;
 mod literal;
+mod option;
 mod slices;
 mod switch;
 
