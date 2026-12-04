@@ -538,6 +538,7 @@ impl Checker<'_> {
                     mutable: writable,
                     state: OwnershipState::Live,
                     provenance: matches!(ty, Ty::Slice { .. }).then_some(SliceProvenance::Param),
+                    moved_fields: BTreeSet::new(),
                 },
             );
         }
@@ -553,6 +554,7 @@ impl Checker<'_> {
                     mutable: !matches!(mode, ReceiverMode::In),
                     state: OwnershipState::Live,
                     provenance: Some(SliceProvenance::Param),
+                    moved_fields: BTreeSet::new(),
                 },
             );
             if let ReceiverMode::InoutFields(fields) = mode {

@@ -66,6 +66,18 @@ struct Remap {
     enums: BTreeMap<EnumId, EnumId>,
 }
 
+/// One method summary of a type that is only reachable transitively, i.e. a
+/// type the importing module can hold a value of but has never named.
+struct MethodSummary {
+    symbol: QualifiedSymbol,
+    owner: Option<SymId>,
+    generic_params: Vec<GenericParamInfo>,
+    receiver_mode: Option<ReceiverMode>,
+    is_raw: bool,
+    is_extern: bool,
+    signature: FunctionSignature,
+}
+
 impl Checker<'_> {
     pub(crate) fn merge_imports(&mut self, imports: &ImportedModuleEnv) {
         for module in &imports.modules {
@@ -484,34 +496,140 @@ impl Checker<'_> {
             .origin_module
             .clone()
             .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default());
-        if let Some((existing, _)) = self.types.iter().find(|(_, candidate)| {
+        let local = if let Some((existing, _)) = self.types.iter().find(|(_, candidate)| {
             candidate.name == info.name
                 && candidate.kind == info.kind
                 && candidate.origin_module.as_ref() == Some(&origin_module)
         }) {
             remap.types.insert(target, existing);
-            return existing;
-        }
-        let local = self.types.alloc(TypeInfo {
-            name: alias.unwrap_or(info.name),
-            kind: info.kind,
-            generic_params: info.generic_params.clone(),
-            fields: Vec::new(),
-            origin_module: Some(
-                info.origin_module
-                    .clone()
-                    .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default()),
-            ),
-            layout: info.layout.clone(),
-        });
-        remap.types.insert(target, local);
-        let fields = info
-            .fields
-            .iter()
-            .map(|(name, ty)| (*name, self.import_ty(remap, module, ty)))
-            .collect::<Vec<_>>();
-        self.types[local].fields = fields;
+            existing
+        } else {
+            let local = self.types.alloc(TypeInfo {
+                name: alias.unwrap_or(info.name),
+                kind: info.kind,
+                generic_params: info.generic_params.clone(),
+                fields: Vec::new(),
+                origin_module: Some(
+                    info.origin_module
+                        .clone()
+                        .unwrap_or_else(|| module.typed.module_path.clone().unwrap_or_default()),
+                ),
+                layout: info.layout.clone(),
+            });
+            remap.types.insert(target, local);
+            let fields = info
+                .fields
+                .iter()
+                .map(|(name, ty)| (*name, self.import_ty(remap, module, ty)))
+                .collect::<Vec<_>>();
+            self.types[local].fields = fields;
+            local
+        };
+        self.register_foreign_methods(module, &info, local, remap);
         local
+    }
+
+    /// Makes a transitively imported type callable without naming it.
+    ///
+    /// `import_type` clones a foreign [`TypeInfo`] whenever it appears in an
+    /// imported signature or in another type's fields, which gives the caller a
+    /// value it can hold but not a single method it can invoke. The type's
+    /// method summaries are registered here under the clone's own name; the
+    /// name is deliberately kept out of [`Checker::type_ids`] so writing the
+    /// type name in the importing module still requires an explicit import.
+    fn register_foreign_methods(
+        &mut self,
+        module: &ImportedModule,
+        info: &TypeInfo,
+        local: TypeId,
+        remap: &mut Remap,
+    ) {
+        let Some(owner) = self.types.get(local).map(|entry| entry.name) else {
+            return;
+        };
+        // A locally declared or explicitly imported type already owns this
+        // name; its methods were registered with the caller's own visibility.
+        if self.type_ids.contains_key(&owner) {
+            return;
+        }
+        self.external_types.insert(local);
+        for decl in &module.item_tree.types {
+            if decl.name != info.name {
+                continue;
+            }
+            for field in &decl.fields {
+                if field.visibility != Visibility::Export {
+                    self.external_private_fields.insert((owner, field.name));
+                }
+            }
+            for method in &decl.methods {
+                if method.visibility != Visibility::Export {
+                    self.external_private_methods.insert((owner, method.name));
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        for function in module
+            .typed
+            .functions
+            .iter()
+            .filter(|function| function.owner_type == Some(info.name))
+        {
+            candidates.push(MethodSummary {
+                symbol: QualifiedSymbol {
+                    module: module.path.clone(),
+                    name: function.name,
+                },
+                owner: Some(info.name),
+                generic_params: function.generic_params.clone(),
+                receiver_mode: function.receiver_mode.clone(),
+                is_raw: function.is_raw,
+                is_extern: function.is_extern,
+                signature: function.signature.clone(),
+            });
+        }
+        for (_, function) in module
+            .typed
+            .imported_methods
+            .iter()
+            .filter(|((method_owner, _), _)| *method_owner == info.name)
+        {
+            candidates.push(MethodSummary {
+                symbol: function.symbol.clone(),
+                owner: function.owner,
+                generic_params: function.generic_params.clone(),
+                receiver_mode: function.receiver_mode.clone(),
+                is_raw: function.is_raw,
+                is_extern: function.is_extern,
+                signature: function.signature.clone(),
+            });
+        }
+        candidates.sort_by_key(|summary| summary.symbol.name);
+        for summary in candidates {
+            let name = summary.symbol.name;
+            let signature = self.import_signature(remap, module, &summary.signature);
+            let method_info = self.imported_info(
+                module,
+                &signature,
+                summary.receiver_mode.clone(),
+                &summary.generic_params,
+                summary.is_raw,
+                summary.is_extern,
+            );
+            self.methods.insert((owner, name), method_info);
+            self.imported_methods.insert(
+                (owner, name),
+                ImportedFunction {
+                    symbol: summary.symbol,
+                    owner: summary.owner,
+                    generic_params: summary.generic_params,
+                    signature,
+                    receiver_mode: summary.receiver_mode,
+                    is_raw: summary.is_raw,
+                    is_extern: summary.is_extern,
+                },
+            );
+        }
     }
 
     fn import_enum(
