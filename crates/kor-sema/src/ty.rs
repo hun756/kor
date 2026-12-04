@@ -294,6 +294,22 @@ impl Ty {
         )
     }
 
+    /// The value range an integer type admits, `None` for everything else.
+    /// `isize`/`usize` are 64-bit, matching the 8-byte layout in `layout.rs`.
+    pub fn int_range(&self) -> Option<(i128, i128)> {
+        match self {
+            Self::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+            Self::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+            Self::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+            Self::I64 | Self::Isize => Some((i64::MIN as i128, i64::MAX as i128)),
+            Self::U8 => Some((0, u8::MAX as i128)),
+            Self::U16 => Some((0, u16::MAX as i128)),
+            Self::U32 => Some((0, u32::MAX as i128)),
+            Self::U64 | Self::Usize => Some((0, u64::MAX as i128)),
+            _ => None,
+        }
+    }
+
     pub fn is_float(&self) -> bool {
         matches!(self, Self::F32 | Self::F64)
     }
