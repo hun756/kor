@@ -117,16 +117,19 @@ impl Parser<'_> {
         self.consume_trivia();
         let checkpoint = self.builder.checkpoint();
         match self.peek() {
+            // The struct-literal shield must survive the prefix operators: a
+            // condition parses with `allow_struct_lit == false`, so `if !x {}`
+            // keeps `{}` as the body instead of reading `x {}` as a literal.
             SyntaxKind::Minus | SyntaxKind::Bang => {
                 self.bump();
-                self.expression(90, true);
+                self.expression(90, allow_struct_lit);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Tilde => {
                 self.bump();
-                self.expression(80, true);
+                self.expression(80, allow_struct_lit);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::PrefixExpr.into());
                 self.builder.finish_node();
@@ -141,7 +144,7 @@ impl Parser<'_> {
             SyntaxKind::Throw => {
                 self.builder.start_node(SyntaxKind::ThrowExpr.into());
                 self.bump();
-                self.expression(15, true);
+                self.expression(15, allow_struct_lit);
                 self.builder.finish_node();
             }
             SyntaxKind::IntNumber

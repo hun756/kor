@@ -1013,3 +1013,431 @@ fn parses_subslice_ranges_inside_index_expressions_losslessly() {
     assert_eq!(ranges[1].op().unwrap().kind(), SyntaxKind::DotDotEq);
     assert!(ranges[2].start().unwrap().binary_expr().is_some());
 }
+
+fn parse_clean(source: &str) -> ast::SourceFile {
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source, "CST must round-trip losslessly");
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    ast::SourceFile::cast(root).unwrap()
+}
+
+#[test]
+fn unary_bang_in_if_condition_stays_prefix_and_keeps_block_as_body() {
+    let source = "func f(x: bool) {\n  if !x { return }\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let if_expr = func
+        .body()
+        .unwrap()
+        .stmts()
+        .find_map(|statement| statement.expr_stmt())
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    let prefix = if_expr.cond().unwrap().prefix_expr().unwrap();
+    assert_eq!(prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    let operand = prefix.operand().unwrap();
+    assert!(operand.ident_ref().is_some());
+    assert!(operand.struct_lit_expr().is_none());
+    assert_eq!(operand.to_string(), "x");
+    let then_branch = if_expr.then_branch().unwrap();
+    assert_eq!(then_branch.stmts().count(), 1);
+    assert!(then_branch.stmts().next().unwrap().return_stmt().is_some());
+}
+
+#[test]
+fn unary_bang_in_else_if_and_while_and_for_conditions() {
+    let source = "func f(x: bool, y: bool, done: bool, xs: bool[]) {\n  if x {\n  } else if !y { return }\n  while !done { break }\n  for i in !xs { continue }\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let if_expr = stmts[0]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    let else_if = if_expr.else_branch().unwrap().if_expr().unwrap();
+    let prefix = else_if.cond().unwrap().prefix_expr().unwrap();
+    assert_eq!(prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(prefix.operand().unwrap().to_string(), "y");
+    assert_eq!(else_if.then_branch().unwrap().stmts().count(), 1);
+
+    let while_expr = stmts[1]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.while_expr())
+        .unwrap();
+    let while_prefix = while_expr.cond().unwrap().prefix_expr().unwrap();
+    assert_eq!(while_prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(while_prefix.operand().unwrap().to_string(), "done");
+    assert_eq!(while_expr.body().unwrap().stmts().count(), 1);
+
+    let for_expr = stmts[2]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.for_expr())
+        .unwrap();
+    let for_prefix = for_expr.iterable().unwrap().prefix_expr().unwrap();
+    assert_eq!(for_prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(for_prefix.operand().unwrap().to_string(), "xs");
+    assert_eq!(for_expr.body().unwrap().stmts().count(), 1);
+}
+
+#[test]
+fn unary_bang_guard_condition_keeps_else_block() {
+    let source = "func f(x: bool) {\n  guard !x else { return }\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let guard = func
+        .body()
+        .unwrap()
+        .stmts()
+        .find_map(|statement| statement.guard_stmt())
+        .unwrap();
+    let prefix = guard.cond().unwrap().prefix_expr().unwrap();
+    assert_eq!(prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(prefix.operand().unwrap().to_string(), "x");
+    assert_eq!(guard.else_block().unwrap().stmts().count(), 1);
+}
+
+#[test]
+fn unary_bang_binds_tighter_than_logical_and_or() {
+    let source = "func f(a: bool, b: bool, x: bool, y: bool) {\n  let c = !a && !b\n  if !x || !y { return }\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let binary = stmts[0]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.binary_expr())
+        .unwrap();
+    assert_eq!(binary.op().unwrap().kind(), SyntaxKind::AmpAmp);
+    let left = binary.left().unwrap().prefix_expr().unwrap();
+    let right = binary.right().unwrap().prefix_expr().unwrap();
+    assert_eq!(left.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(left.operand().unwrap().to_string(), "a");
+    assert_eq!(right.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(right.operand().unwrap().to_string(), "b");
+
+    let if_expr = stmts[1]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    let cond = if_expr.cond().unwrap().binary_expr().unwrap();
+    assert_eq!(cond.op().unwrap().kind(), SyntaxKind::PipePipe);
+    assert!(cond.left().unwrap().prefix_expr().is_some());
+    assert!(cond.right().unwrap().prefix_expr().is_some());
+    assert_eq!(if_expr.then_branch().unwrap().stmts().count(), 1);
+}
+
+#[test]
+fn unary_bang_operand_takes_index_call_and_literal() {
+    let source = "func f(arr: i32[], i: i32, x: bool) {\n  let d = !arr[i]\n  let e = !foo(x)\n  let h = !false\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let index = stmts[0]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .and_then(|prefix| prefix.operand())
+        .and_then(|operand| operand.index_expr())
+        .unwrap();
+    assert_eq!(index.base().unwrap().to_string(), "arr");
+    assert_eq!(index.index().unwrap().to_string(), "i");
+
+    let call = stmts[1]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .and_then(|prefix| prefix.operand())
+        .and_then(|operand| operand.call_expr())
+        .unwrap();
+    assert_eq!(call.callee().unwrap().to_string(), "foo");
+    assert_eq!(call.arg_list().unwrap().exprs().count(), 1);
+
+    let literal = stmts[2]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .and_then(|prefix| prefix.operand())
+        .and_then(|operand| operand.literal())
+        .unwrap();
+    assert_eq!(literal.to_string(), "false");
+}
+
+#[test]
+fn repeated_bang_prefixes_nest_one_operand_deep() {
+    let source = "func f(x: bool) {\n  let g = !!x\n  let h = !!!x\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let outer = stmts[0]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .unwrap();
+    assert_eq!(outer.op().unwrap().kind(), SyntaxKind::Bang);
+    let inner = outer.operand().unwrap().prefix_expr().unwrap();
+    assert_eq!(inner.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(inner.operand().unwrap().to_string(), "x");
+    let triple = stmts[1]
+        .let_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .and_then(|prefix| prefix.operand())
+        .and_then(|operand| operand.prefix_expr())
+        .and_then(|prefix| prefix.operand())
+        .and_then(|operand| operand.prefix_expr())
+        .unwrap();
+    assert_eq!(triple.operand().unwrap().to_string(), "x");
+}
+
+#[test]
+fn unary_bang_in_const_and_return_positions() {
+    let source = "func f(flag: bool): bool {\n  const b = !flag\n  return !flag\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let const_operand = stmts[0]
+        .const_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .unwrap();
+    assert_eq!(const_operand.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(const_operand.operand().unwrap().to_string(), "flag");
+    let return_operand = stmts[1]
+        .return_stmt()
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .unwrap();
+    assert_eq!(return_operand.op().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(return_operand.operand().unwrap().to_string(), "flag");
+}
+
+#[test]
+fn minus_and_tilde_prefix_operators_keep_block_as_body() {
+    let source = "func f(x: i32, v: i32, y: bool) {\n  if -x { return }\n  if ~v { return }\n  if -x && !y { return }\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let stmts = func.body().unwrap().stmts().collect::<Vec<_>>();
+    let negated = stmts[0]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    assert_eq!(
+        negated
+            .cond()
+            .unwrap()
+            .prefix_expr()
+            .unwrap()
+            .op()
+            .unwrap()
+            .kind(),
+        SyntaxKind::Minus
+    );
+    assert_eq!(negated.then_branch().unwrap().stmts().count(), 1);
+    let bitnot = stmts[1]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    assert_eq!(
+        bitnot
+            .cond()
+            .unwrap()
+            .prefix_expr()
+            .unwrap()
+            .op()
+            .unwrap()
+            .kind(),
+        SyntaxKind::Tilde
+    );
+    assert_eq!(bitnot.then_branch().unwrap().stmts().count(), 1);
+    let mixed = stmts[2]
+        .expr_stmt()
+        .and_then(|statement| statement.expr())
+        .and_then(|expression| expression.if_expr())
+        .unwrap();
+    let cond = mixed.cond().unwrap().binary_expr().unwrap();
+    assert_eq!(cond.op().unwrap().kind(), SyntaxKind::AmpAmp);
+    assert_eq!(
+        cond.left()
+            .unwrap()
+            .prefix_expr()
+            .unwrap()
+            .op()
+            .unwrap()
+            .kind(),
+        SyntaxKind::Minus
+    );
+    assert_eq!(
+        cond.right()
+            .unwrap()
+            .prefix_expr()
+            .unwrap()
+            .op()
+            .unwrap()
+            .kind(),
+        SyntaxKind::Bang
+    );
+    assert_eq!(mixed.then_branch().unwrap().stmts().count(), 1);
+}
+
+#[test]
+fn struct_literal_after_unary_operator_still_parses_in_value_position() {
+    let source = "func f() {\n  let m = !Foo { a: 1 }\n  let n = -Foo { a: 1 }\n  let o = [Foo { a: 1 }]\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let operands = func
+        .body()
+        .unwrap()
+        .stmts()
+        .filter_map(|statement| statement.let_stmt())
+        .filter_map(|statement| statement.value())
+        .filter_map(|expression| expression.prefix_expr())
+        .filter_map(|prefix| prefix.operand())
+        .collect::<Vec<_>>();
+    assert_eq!(operands.len(), 2);
+    for operand in &operands {
+        assert!(
+            operand.struct_lit_expr().is_some(),
+            "value position must keep the struct literal: {operand:?}"
+        );
+    }
+    let array = func
+        .body()
+        .unwrap()
+        .stmts()
+        .filter_map(|statement| statement.let_stmt())
+        .filter_map(|statement| statement.value())
+        .filter_map(|expression| expression.array_lit_expr())
+        .next()
+        .unwrap();
+    assert!(
+        array
+            .exprs()
+            .next()
+            .and_then(|element| element.struct_lit_expr())
+            .is_some()
+    );
+}
+
+#[test]
+fn effect_clause_and_unary_bang_coexist_in_one_function() {
+    let source = "export func f(): bool ! Alloc { return !false }\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let clause = func.effect_clause().unwrap();
+    assert_eq!(clause.bang().unwrap().kind(), SyntaxKind::Bang);
+    let atoms = clause.effect_atoms().collect::<Vec<_>>();
+    assert_eq!(atoms.len(), 1);
+    assert_eq!(atoms[0].to_string().trim(), "Alloc");
+    let prefix = func
+        .body()
+        .unwrap()
+        .stmts()
+        .find_map(|statement| statement.return_stmt())
+        .and_then(|statement| statement.value())
+        .and_then(|expression| expression.prefix_expr())
+        .unwrap();
+    assert_eq!(prefix.op().unwrap().kind(), SyntaxKind::Bang);
+    assert!(prefix.operand().unwrap().literal().is_some());
+}
+
+#[test]
+fn effect_clause_and_unary_bang_coexist_in_extern_and_interface_signatures() {
+    let source = "raw extern func read(p: ptr): i32 ! Io;\ninterface Reader {\n  func get(x: bool): bool ! Io\n}\nfunc use_it(x: bool): bool ! Io { return !x }\n";
+    let file = parse_clean(source);
+    let externs = file
+        .items()
+        .filter_map(|item| item.extern_func_decl())
+        .collect::<Vec<_>>();
+    assert_eq!(externs.len(), 1);
+    assert_eq!(
+        externs[0]
+            .effect_clause()
+            .map(|clause| clause.effect_atoms().count()),
+        Some(1)
+    );
+    let method = file
+        .items()
+        .find_map(|item| item.interface_decl())
+        .unwrap()
+        .interface_methods()
+        .next()
+        .unwrap();
+    assert_eq!(
+        method
+            .effect_clause()
+            .map(|clause| clause.effect_atoms().count()),
+        Some(1)
+    );
+    let func = file
+        .items()
+        .filter_map(|item| item.func_decl())
+        .find(|decl| decl.name().is_some_and(|name| name.text() == "use_it"))
+        .unwrap();
+    assert!(func.effect_clause().is_some());
+    assert!(
+        func.body()
+            .unwrap()
+            .stmts()
+            .find_map(|statement| statement.return_stmt())
+            .and_then(|statement| statement.value())
+            .and_then(|expression| expression.prefix_expr())
+            .is_some()
+    );
+}
+
+#[test]
+fn signature_bang_without_a_name_is_not_consumed_as_an_effect_clause() {
+    let named = "func a(): bool !Alloc { }\n";
+    let file = parse_clean(named);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    assert!(func.effect_clause().is_some());
+
+    let unnamed = "func b(): bool !(Alloc) { }\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(unnamed, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), unnamed);
+    let func = ast::SourceFile::cast(root)
+        .unwrap()
+        .items()
+        .find_map(|item| item.func_decl())
+        .unwrap();
+    assert!(
+        func.effect_clause().is_none(),
+        "a `!` that opens an expression must not be recorded as an effect clause"
+    );
+    assert!(
+        diagnostics.has_errors(),
+        "the malformed signature must still be reported"
+    );
+}
+
+#[test]
+fn lossless_cst_over_every_unary_bang_form() {
+    let source = "export func flags(a: bool, b: bool, arr: bool[], n: i32, done: bool): bool ! Alloc - Blocking {\n  const negated = !a\n  const both = !a && !b\n  const element = !arr[n]\n  const call = !ready(n)\n  const twice = !!a\n  if !done { return negated }\n  while !done { break }\n  for row in !arr { continue }\n  guard !both else { return call }\n  return !twice\n}\n";
+    let file = parse_clean(source);
+    let func = file.items().find_map(|item| item.func_decl()).unwrap();
+    let clause = func.effect_clause().unwrap();
+    assert_eq!(clause.bang().unwrap().kind(), SyntaxKind::Bang);
+    assert_eq!(clause.effect_atoms().count(), 2);
+    let body = func.body().unwrap();
+    assert_eq!(body.stmts().count(), 10);
+    for statement in body.stmts() {
+        if let Some(let_stmt) = statement.let_stmt() {
+            assert!(
+                let_stmt
+                    .value()
+                    .and_then(|value| value.prefix_expr())
+                    .is_some(),
+                "{let_stmt:?}"
+            );
+        }
+    }
+}
