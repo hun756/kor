@@ -587,7 +587,12 @@ impl Lowerer<'_> {
             self.env.insert(param.name, slot);
         }
 
-        let needs_slots = control::body_has_loop(self, &function.body);
+        // Option-of-aggregate results are delivered by packing straight into the
+        // `%sret` destination, which has no slot representation the early-return
+        // value slot could round-trip; those bodies keep their existing path.
+        let needs_slots = control::body_has_loop(self, &function.body)
+            || (!self.function_sret_option
+                && control::body_has_nested_early_return(self, &function.body));
         self.function_has_loop = control::body_has_real_loop(self, &function.body);
         if needs_slots {
             control::ensure_early_return(self)?;
@@ -596,8 +601,13 @@ impl Lowerer<'_> {
             control::ensure_result_exit(self)?;
         }
         let mut result_value = flow::lower_scope(self, &function.body.stmts, 0, 0)?;
+        // An `%sret` function already delivers its payload through the destination
+        // pointer and declares a void region result, so its tail must stay void;
+        // substituting a default aggregate here would make the tail disagree with
+        // `function_result_ty` and break the early-return Gamma.
         if self.early_return.is_some()
             && !self.function_has_loop
+            && self.function_sret.is_none()
             && self.function_ret != MonoTy::Void
             && self
                 .builder
@@ -619,6 +629,17 @@ impl Lowerer<'_> {
 
     fn lower_block(&mut self, block: &HirBlock) -> Result<(KirValId, KirValId), LowerError> {
         self.lower_block_stmts(&block.stmts, 0, self.defers.len())
+    }
+
+    /// Lowers a block that owns its own defer scope: an `if` arm, an `else`
+    /// arm or a `switch` arm. The hooks the block registers run before its
+    /// Gamma region closes, while the bindings the hook bodies read are still
+    /// live, instead of escaping to an enclosing scope where they are not.
+    fn lower_block_scoped(&mut self, block: &HirBlock) -> Result<(KirValId, KirValId), LowerError> {
+        let base = self.defers.len();
+        let (value, _) = self.lower_block_stmts(&block.stmts, 0, base)?;
+        flow::run_defer_scope(self, base)?;
+        Ok((value, state_value(self)?))
     }
 
     fn lower_block_stmts(
@@ -888,14 +909,8 @@ impl Lowerer<'_> {
                 return Ok(StmtStep::Done(flag, state_value(self)?));
             }
         }
-        if value.is_none() && self.early_return.is_some() {
-            control::mark_void_return(self)?;
-            return Ok(StmtStep::Done(void(self)?, state_value(self)?));
-        }
-        if let Some(value) = value
-            && self.early_return.is_some()
-        {
-            control::lower_early_return(self, value)?;
+        if self.early_return.is_some() {
+            control::guarded_early_return(self, value)?;
             return Ok(StmtStep::Done(void(self)?, state_value(self)?));
         }
         let value = match value {
@@ -922,12 +937,68 @@ impl Lowerer<'_> {
             let (value, state) = flow::lower_nested_throw(self, expr_id)?;
             return Ok(StmtStep::Done(value, state));
         }
-        if (self.early_return.is_some() || self.result_exit.is_some()) && index + 1 < stmts.len() {
-            let last = self.block_gated_expr(expr_id)?;
+        if self.early_return.is_some() || self.result_exit.is_some() {
+            if index + 1 < stmts.len() {
+                let last = self.block_gated_expr(expr_id)?;
+                return Ok(StmtStep::Next(last));
+            }
+            let last = self.block_gated_expr_value(expr_id)?;
             return Ok(StmtStep::Next(last));
         }
         let value = expr::lower_expr(self, expr_id)?;
         Ok(StmtStep::Next(value))
+    }
+
+    /// Runs the final expression of a block only while the region is still live,
+    /// keeping its value type for the block tail. A block that already recorded
+    /// an early return must not let its last statement run either, but the tail
+    /// still has to match the type the enclosing Gamma declared, so the skipped
+    /// path yields a placeholder instead of void.
+    fn block_gated_expr_value(&mut self, expr_id: HirExprId) -> Result<KirValId, LowerError> {
+        let value_ty = self.expr_ty(expr_id);
+        if matches!(value_ty, MonoTy::Void | MonoTy::Never) {
+            return self.block_gated_expr(expr_id);
+        }
+        let run = control::run_condition(self)?;
+        let branch_state = state_value(self)?;
+        let slots = control::capture_slots(self);
+        let saved_defers = self.defers.clone();
+        let kir_ty = expr::mono_kir(self, &value_ty)?;
+
+        let (then_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let value = expr::lower_expr(self, expr_id)?;
+        let then_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers.clone();
+        self.builder
+            .finish_region(then_region, vec![value, then_state])
+            .map_err(build_error)?;
+
+        let (else_region, _params, saved) = control::begin_branch(self, &slots)?;
+        let fallback = flow::default_value_of(self, &value_ty)?;
+        let else_state = state_value(self)?;
+        control::restore_branch(self, saved);
+        self.defers = saved_defers;
+        self.builder
+            .finish_region(else_region, vec![fallback, else_state])
+            .map_err(build_error)?;
+
+        let mut inputs = vec![branch_state];
+        inputs.extend(slots.iter().map(|(_, slot)| slot.ptr));
+        let results = self
+            .builder
+            .emit_gamma(
+                run,
+                inputs,
+                vec![then_region, else_region],
+                vec![kir_ty, self.state_ty],
+            )
+            .map_err(build_error)?;
+        self.state = results.get(1).copied();
+        results
+            .first()
+            .copied()
+            .ok_or_else(|| LowerError::new("gated tail expression produced no value"))
     }
 
     /// Runs the expression only while the region is still live, discarding its
