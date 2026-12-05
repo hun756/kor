@@ -1432,9 +1432,11 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(1), Some(&"7"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"24"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(3), Some(&"10"), "{ws_stdout}");
+    // Eight layers since the `kir` layer joined; twelve ceilings are the six
+    // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
+    assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"29"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
     let missing = Command::new(&exe)
@@ -1580,7 +1582,9 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    assert_eq!(tokens.get(1), Some(&"24"), "{stdout}");
+    // `moduleCount` is the transitively loaded set, not the manifest size: the five
+    // `kir` modules reach it only through `app.main`'s import list.
+    assert_eq!(tokens.get(1), Some(&"29"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -1891,4 +1895,416 @@ fn emits_and_verifies_kbc_for_transitive_method_resolution() {
         &fixture("transitive_method_resolution/main.kr"),
         "transitive-method",
     );
+}
+
+// Stage-0 bridge coverage: `kor ir emit` -> `ir verify` -> `ir run` -> `ir build`.
+// The `ir run` half is asserted both against a literal expectation and against the
+// `kor run` output for the same source, so a JIT-only or bridge-only regression
+// turns red. `ir verify` prints the artifact's own blake3 prefix, which is not
+// pinned here on purpose: it moves whenever the fixture changes.
+#[test]
+fn runs_and_builds_verified_kbc_via_kor_ir_subcommands() {
+    fn result_line(bytes: &[u8]) -> Option<String> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .find(|line| line.starts_with("result = "))
+            .map(str::to_owned)
+    }
+
+    let source = fixture("factorial_while.kr");
+    let path = temp_kbc("ir-bridge");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(&source)
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    assert!(String::from_utf8_lossy(&emit.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(
+        String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"),
+        "{verify:?}"
+    );
+
+    let host_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(host_run.status.success(), "{host_run:?}");
+    let ir_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(ir_run.status.success(), "{ir_run:?}");
+    let ir_result = result_line(&ir_run.stdout);
+    assert_eq!(ir_result.as_deref(), Some("result = 720"), "{ir_run:?}");
+    assert_eq!(
+        ir_result,
+        result_line(&host_run.stdout),
+        "kor ir run diverged from kor run"
+    );
+
+    let exe = host_exe("ir-bridge");
+    remove_exe_debuginfo(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let native = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    remove_exe_debuginfo(&exe);
+    assert_eq!(native.status.code(), Some(720), "{native:?}");
+}
+
+// ---------------------------------------------------------------- Sprint 22A · Stage-0 Q5
+
+/// Writes an inline program next to the other temp artifacts so a regression can
+/// be pinned without adding a file to the shared conformance corpus.
+fn temp_source(label: &str, body: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("kor-e2e-{}-{label}.kr", std::process::id()));
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.flush().unwrap();
+    path
+}
+
+fn emit(source: &Path, out: &Path) -> std::process::Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(source)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(out);
+    output
+}
+
+fn reported_result(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find(|line| line.starts_with("result = "))
+        .map(str::to_owned)
+}
+
+/// Stage-0 bug: a record field whose declaration is followed by a comment lost
+/// its type annotation, because `parse_qual_ident` claimed the trailing trivia
+/// and the node text then carried the comment into the type name. The field
+/// interned as `void`, the struct shrank by one field, and every store into it
+/// failed Q5 verification with `MemStore type mismatch`.
+///
+/// The expectation is two-sided: `ir emit` only goes green once the field keeps
+/// its `u32`, and the value pins the layout, so a field that silently moved to a
+/// different offset turns red even if the emit step passed.
+#[test]
+fn keeps_record_field_types_across_trailing_and_leading_comments() {
+    let source = temp_source(
+        "commented-fields",
+        r#"@profile(.native)
+module q5.commented_fields
+
+export struct Triple {
+    export a: u32 // trailing comment after a scalar field
+    export b: u32
+    /// doc comment before the next field
+    export c: u32
+}
+
+export func total(t: Triple): u32 {
+    let acc = t.a // comment after a field read
+    acc += t.b
+    acc += t.c
+    return acc
+}
+
+export func main(): u32 {
+    const t = Triple { a: 10, b: 20, c: 4 }
+    return total(t)
+}
+"#,
+    );
+    let kbc = temp_kbc("commented-fields");
+    let emitted = emit(&source, &kbc);
+    assert!(
+        emitted.status.success(),
+        "ir emit failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+
+    let run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&source);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        reported_result(&run.stdout).as_deref(),
+        Some("result = 34"),
+        "{run:?}"
+    );
+}
+
+/// Stage-0 bug: binding an aggregate local to a read-only place (`let cur = p`
+/// where `p` is an `in` parameter) aliased the borrowed pointer while declaring
+/// the slot exclusive. A `while` loop carrying that binding then fed a `ptr.ro`
+/// initial value to a Theta parameter sized `ptr.rw`, which Q5 rejected with
+/// `value type mismatch`. The binding now owns a private copy.
+///
+/// The count is asserted, not just the exit status: an implementation that
+/// skipped the copy step entirely would emit a valid graph and still be wrong,
+/// so the loop trip count has to land on the copied value.
+#[test]
+fn verifies_aggregate_binding_carried_through_a_loop() {
+    let source = temp_source(
+        "borrowed-carried",
+        r#"@profile(.native)
+module q5.borrowed_carried
+
+export struct Pair {
+    export lo: i32
+    export hi: i32
+}
+
+export func climb(p: Pair, steps: i32): i32 {
+    let cur = p
+    let i = 0
+    while i < steps {
+        if cur.lo >= 8 {
+            break
+        }
+        cur = Pair { lo: cur.lo + 1, hi: cur.hi }
+        i += 1
+    }
+    return cur.lo + i
+}
+
+export func main(): i32 {
+    return climb(Pair { lo: 1, hi: 7 }, 10)
+}
+"#,
+    );
+    let kbc = temp_kbc("borrowed-carried");
+    let emitted = emit(&source, &kbc);
+    assert!(
+        emitted.status.success(),
+        "ir emit failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+
+    let run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&source);
+    assert!(run.status.success(), "{run:?}");
+    // cur.lo walks 1..8 over 7 iterations, then breaks with i = 7.
+    assert_eq!(
+        reported_result(&run.stdout).as_deref(),
+        Some("result = 15"),
+        "{run:?}"
+    );
+}
+
+/// Stage-0 bridge for the Sprint 22A scalar suite: `ir emit` -> `ir verify` ->
+/// `ir run` -> `ir build` -> native exit code. Every construct the fixture uses
+/// (recursion, byte/int switch ranges, inclusive `for`, guard, wrapping `+%`,
+/// short-circuit division guard) has to survive all four steps with the same
+/// value, so this is the reference the Stage-1 self-hosting run is measured
+/// against.
+#[test]
+fn bridges_stage1_kir_scalar_suite_via_kor_ir_subcommands() {
+    let source = fixture("stage1_kir_scalar_suite.kr");
+    let path = temp_kbc("stage1-scalar");
+    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("emit")
+        .arg(&source)
+        .arg("--out")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    assert!(String::from_utf8_lossy(&emit.stdout).contains("omega \"program\""));
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(
+        String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"),
+        "{verify:?}"
+    );
+
+    let host_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(host_run.status.success(), "{host_run:?}");
+    let ir_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("run")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(ir_run.status.success(), "{ir_run:?}");
+    let ir_result = reported_result(&ir_run.stdout);
+    assert_eq!(ir_result.as_deref(), Some("result = 197"), "{ir_run:?}");
+    assert_eq!(
+        ir_result,
+        reported_result(&host_run.stdout),
+        "kor ir run diverged from kor run"
+    );
+
+    let exe = host_exe("stage1-scalar");
+    remove_exe_debuginfo(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("build")
+        .arg(&path)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let native = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&path);
+    remove_exe_debuginfo(&exe);
+    assert_eq!(native.status.code(), Some(197), "{native:?}");
+}
+
+// ---------------------------------------------------------------- Sprint 22A · Stage-1
+
+/// The full self-hosting chain: kor1 lowers a `.kr` program to KBC2 by itself,
+/// and the Rust toolchain only verifies, JITs and links the artifact kor1 wrote.
+/// All five steps are asserted separately on purpose. A lowering gap that drops
+/// an item out of the module still produces a *verifiable* graph whose `main`
+/// returns a wrong constant, so `ir verify` alone proves nothing; the JIT value
+/// and the native exit code are what pin the semantics, and the `kor run`
+/// cross-check keeps the expectation honest.
+///
+/// The program list is limited to fixtures inside the Stage-1 lowering domain:
+/// scalar-typed functions with `in`-mode parameters, int/bool/range/wildcard
+/// switch patterns and no `defer`/`throw`/`raw`/aggregate values. Fixtures that
+/// lean on enums, optionals or slices (switch_exhaustive, unary_not_and_coercion,
+/// loop_break_continue, large_state_machine) are deliberately absent:
+/// `kir/lower.kr` drops items whose signature is outside the scalar domain and
+/// `kir/ctrl.kr` turns a never-matching arm into a constant-false condition, so
+/// those programs would emit valid graphs with wrong values.
+#[test]
+fn emits_and_runs_stage1_kir_programs() {
+    let kor1 = temp_exe("kor1-emit");
+    let _ = std::fs::remove_file(&kor1);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&kor1)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    for (name, expected) in [
+        ("stage1_kir_scalar_suite.kr", 197_i32),
+        ("factorial_while.kr", 720),
+        ("nested_if_early_return.kr", 244),
+        ("arithmetic_modes.kr", 43),
+    ] {
+        let source = fixture(name);
+        let label = name.trim_end_matches(".kr");
+        let kbc = temp_kbc(label);
+        let exe = host_exe(label);
+        remove_exe_debuginfo(&exe);
+
+        let emit = Command::new(&kor1)
+            .arg("emit")
+            .arg(&source)
+            .arg("-o")
+            .arg(&kbc)
+            .output()
+            .unwrap();
+        assert!(emit.status.success(), "{name}: {emit:?}");
+        assert!(
+            kor1_stdout(&emit).contains("KOR1_EMIT_OK"),
+            "{name}: {emit:?}"
+        );
+
+        let verify = Command::new(env!("CARGO_BIN_EXE_kor"))
+            .arg("ir")
+            .arg("verify")
+            .arg(&kbc)
+            .output()
+            .unwrap();
+        assert!(verify.status.success(), "{name}: {verify:?}");
+        assert!(
+            String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"),
+            "{name}: {verify:?}"
+        );
+
+        let reference = Command::new(env!("CARGO_BIN_EXE_kor"))
+            .arg("run")
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{name}: {reference:?}");
+        let expected_line = format!("result = {expected}");
+        assert_eq!(
+            reported_result(&reference.stdout).as_deref(),
+            Some(expected_line.as_str()),
+            "{name}: stale Stage-0 expectation"
+        );
+
+        let ir_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+            .arg("ir")
+            .arg("run")
+            .arg(&kbc)
+            .output()
+            .unwrap();
+        assert!(ir_run.status.success(), "{name}: {ir_run:?}");
+        assert_eq!(
+            reported_result(&ir_run.stdout).as_deref(),
+            Some(expected_line.as_str()),
+            "{name}: kor1 emit produced the wrong value"
+        );
+
+        let native_build = Command::new(env!("CARGO_BIN_EXE_kor"))
+            .arg("ir")
+            .arg("build")
+            .arg(&kbc)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(native_build.status.success(), "{name}: {native_build:?}");
+        let native = Command::new(&exe).output().unwrap();
+        let _ = std::fs::remove_file(&kbc);
+        remove_exe_debuginfo(&exe);
+        assert_eq!(native.status.code(), Some(expected), "{name}: {native:?}");
+    }
+
+    let _ = std::fs::remove_file(&kor1);
 }
