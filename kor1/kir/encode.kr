@@ -1,0 +1,836 @@
+// KBC2 encoder for the kor1 IR model. Byte layout is fixed by
+// crates/kor-kir/src/kbc/{codec,types,ops,mod}.rs: every field is fixed-width
+// little-endian, the container is a 64-byte header plus a 24-byte-per-entry
+// section table, and the header carries a BLAKE3-256 digest of every byte from
+// offset 64 to the end. decode_kbc rejects any deviation.
+@profile(.native)
+module kir.encode
+
+import std.list { List }
+import std.str { Str }
+import std.interner { Interner }
+import kir.types { KirModule, KirNodeRec, KirTypeRec, KIR_ABI_VERSION, KIR_EDITION }
+
+export meta const KBC_MAGIC_0: u32 = 0x4B
+
+export meta const KBC_MAGIC_1: u32 = 0x42
+
+export meta const KBC_MAGIC_2: u32 = 0x43
+
+export meta const KBC_MAGIC_3: u32 = 0x32
+
+export meta const KBC_HEADER_SIZE: usize = 64
+
+export meta const KBC_SECTION_ENTRY_SIZE: usize = 24
+
+export meta const KBC_HEADER_FLAGS: u32 = 1
+
+export meta const KBC_SECTION_CAP_MANIFEST: u32 = 0x01
+
+export meta const KBC_SECTION_RVSDG_CODE_BODY: u32 = 0x04
+
+export meta const KBC_SECTION_PROOF_CERTS: u32 = 0x07
+
+export meta const KBC_SECTION_RODATA_AND_VTABLES: u32 = 0x08
+
+export meta const KBC_CAP_MANIFEST_LEN: usize = 8
+
+export meta const KBC_PROOF_CERTS_LEN: usize = 24
+
+export meta const KBC_ALIGN: usize = 8
+
+meta const B3_CHUNK_START: u32 = 1
+
+meta const B3_CHUNK_END: u32 = 2
+
+meta const B3_PARENT: u32 = 4
+
+meta const B3_ROOT: u32 = 8
+
+meta const B3_BLOCK_LEN: usize = 64
+
+meta const B3_CHUNK_LEN: usize = 1024
+
+meta const B3_IV0: u32 = 0x6A09E667
+
+meta const B3_IV1: u32 = 0xBB67AE85
+
+meta const B3_IV2: u32 = 0x3C6EF372
+
+meta const B3_IV3: u32 = 0xA54FF53A
+
+meta const B3_IV4: u32 = 0x510E527F
+
+meta const B3_IV5: u32 = 0x9B05688C
+
+meta const B3_IV6: u32 = 0x1F83D9AB
+
+meta const B3_IV7: u32 = 0x5BE0CD19 // Widened inputs keep call sites free of narrowing casts. KBC2 has no varint and
+
+// no unaligned field, so this writer deliberately offers nothing else: a
+// variable-length encoding here would decode as garbage in kor_kir::codec.
+export linear class ByteBufWriter {
+    private bytes: List<u8>
+    export static func new(): ByteBufWriter ! Alloc {
+        return ByteBufWriter { bytes: List<u8>.withCapacity(64) }
+    }
+    export static func withCapacity(cap: usize): ByteBufWriter ! Alloc {
+        return ByteBufWriter { bytes: List<u8>.withCapacity(cap) }
+    }
+    export func len(): usize => this.bytes.len()
+    export func at(i: usize): u8 => this.bytes.asSlice()[i]
+    export inout func writeU8(v: u32) ! Alloc {
+        this.bytes.push((v & 0xFF).toU8())
+    }
+    export inout func writeU16Le(v: u32) ! Alloc {
+        this.writeU8(v)
+        this.writeU8(v >> 8)
+    }
+    export inout func writeU32Le(v: u32) ! Alloc {
+        this.writeU8(v)
+        this.writeU8(v >> 8)
+        this.writeU8(v >> 16)
+        this.writeU8(v >> 24)
+    }
+    export inout func writeU64Le(v: u64) ! Alloc {
+        const lo = (v & 0xFFFFFFFF).toU32()
+        const hi = (v >> 32).toU32()
+        this.writeU32Le(lo)
+        this.writeU32Le(hi)
+    }
+    // ConstInt is i128 on the wire. Holding it as a lo/hi u64 pair is already
+    // two's complement, so writing both halves LE reproduces
+    // i128::to_le_bytes byte for byte.
+    export inout func writeI128Le(lo: u64, hi: u64) ! Alloc {
+        this.writeU64Le(lo)
+        this.writeU64Le(hi)
+    }
+    export inout func writeBytes(src: Str) ! Alloc {
+        for i in 0..src.len {
+            this.writeU8(src[i].toU32())
+        }
+    }
+    // u32 length prefix then that many u32 entries, matching write_id_list,
+    // write_node_id_list and read_type_ids.
+    export inout func writeIdList(src: List<u32>, start: u32, count: u32) ! Alloc {
+        this.writeU32Le(count)
+        const sl = src.asSlice()
+        const base = start.toUsize()
+        for i in 0..count.toUsize() {
+            this.writeU32Le(sl[base + i.toUsize()])
+        }
+    }
+    export inout func writeString(sym: u32, interner: Interner) ! Alloc {
+        const s = interner.resolve(sym)
+        this.writeU32Le(s.len.toU32())
+        this.writeBytes(s)
+    }
+    export move func free() {
+        (move this.bytes).free()
+        consume(move this)
+    }
+}
+func align8(v: usize): usize {
+    const rounded = v + (KBC_ALIGN - 1)
+    return rounded - (rounded % KBC_ALIGN)
+}
+
+// ---- BLAKE3-256 over a List<u8> range -------------------------------------
+// Transliterated from blake3 1.8.8 (portable.rs compress_pre, lib.rs
+// ChunkState/Output). The 7x16 MSG_SCHEDULE table is applied as an in-place
+// message permutation driven by the schedule-1 indices, which is equivalent and
+// needs one 16-entry table instead of 112.
+//
+// The working set lives in a reusable scratch of List<u32> buffers and chaining
+// values move as the plain record B3Cv. Fixed-size arrays are deliberately never
+// passed to or returned from a function here: the Stage-0 Q5 bridge mis-lowers
+// those and the KIR is rejected with "ElemPtr base must be a pointer". Array
+// locals are legal, but a scratch reused across the blocks of a chunk allocates
+// once per hash instead of copying sixteen words per call.
+export struct B3Cv {
+    export w0: u32
+    export w1: u32
+    export w2: u32
+    export w3: u32
+    export w4: u32
+    export w5: u32
+    export w6: u32
+    export w7: u32
+}
+
+export linear class B3Scratch {
+    export s: List<u32>
+    export m: List<u32>
+    export t: List<u32>
+    export static func new(): B3Scratch ! Alloc {
+        return B3Scratch { s: zeroWords(16), m: zeroWords(16), t: zeroWords(16) }
+    }
+    export move func free() {
+        (move this.s).free()
+        (move this.m).free()
+        (move this.t).free()
+        consume(move this)
+    }
+}
+
+func zeroWords(n: usize): List<u32> ! Alloc {
+    let v = List<u32>.withCapacity(n)
+    for i in 0..n {
+        v.push(0)
+    }
+    return move v
+}
+
+func ivCv(): B3Cv {
+    return B3Cv { w0: B3_IV0, w1: B3_IV1, w2: B3_IV2, w3: B3_IV3, w4: B3_IV4, w5: B3_IV5, w6: B3_IV6, w7: B3_IV7 }
+}
+
+func setCv(inout sc: B3Scratch, cv: B3Cv) {
+    const _ = sc.s.set(0, cv.w0)
+    const _ = sc.s.set(1, cv.w1)
+    const _ = sc.s.set(2, cv.w2)
+    const _ = sc.s.set(3, cv.w3)
+    const _ = sc.s.set(4, cv.w4)
+    const _ = sc.s.set(5, cv.w5)
+    const _ = sc.s.set(6, cv.w6)
+    const _ = sc.s.set(7, cv.w7)
+}
+
+func cvOf(sc: B3Scratch): B3Cv {
+    const sl = sc.s.asSlice()
+    return B3Cv { w0: sl[0] ^ sl[8], w1: sl[1] ^ sl[9], w2: sl[2] ^ sl[10], w3: sl[3] ^ sl[11], w4: sl[4] ^ sl[12], w5: sl[5] ^ sl[13], w6: sl[6] ^ sl[14], w7: sl[7] ^ sl[15] }
+}
+
+func b3Rotr(x: u32, n: u32): u32 {
+    if n == 0 {
+        return x
+    }
+    const width: u32 = 32
+    return (x >> n) | (x << (width - n))
+}
+
+// Half-round over the scratch state. Slots are sequenced through locals so each
+// one sees exactly the value compress_pre would have given it.
+func b3G(inout sc: B3Scratch, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    const sl = sc.s.asSlice()
+    let sa = sl[a] +% sl[b] +% x
+    const _ = sc.s.set(a, sa)
+    let sd = b3Rotr(sl[d] ^ sa, 16)
+    const _ = sc.s.set(d, sd)
+    let sx = sl[c] +% sd
+    const _ = sc.s.set(c, sx)
+    let sb = b3Rotr(sl[b] ^ sx, 12)
+    const _ = sc.s.set(b, sb)
+    sa = sa +% sb +% y
+    const _ = sc.s.set(a, sa)
+    sd = b3Rotr(sd ^ sa, 8)
+    const _ = sc.s.set(d, sd)
+    sx = sx +% sd
+    const _ = sc.s.set(c, sx)
+    sb = b3Rotr(sb ^ sx, 7)
+    const _ = sc.s.set(b, sb)
+}
+
+func b3Round(inout sc: B3Scratch) {
+    const mm = sc.m.asSlice()
+    b3G(inout sc, 0, 4, 8, 12, mm[0], mm[1])
+    b3G(inout sc, 1, 5, 9, 13, mm[2], mm[3])
+    b3G(inout sc, 2, 6, 10, 14, mm[4], mm[5])
+    b3G(inout sc, 3, 7, 11, 15, mm[6], mm[7])
+    b3G(inout sc, 0, 5, 10, 15, mm[8], mm[9])
+    b3G(inout sc, 1, 6, 11, 12, mm[10], mm[11])
+    b3G(inout sc, 2, 7, 8, 13, mm[12], mm[13])
+    b3G(inout sc, 3, 4, 9, 14, mm[14], mm[15])
+}
+
+func b3PermIdx(i: u32): u32 => switch i {
+    0 => 2
+    1 => 6
+    2 => 3
+    3 => 10
+    4 => 7
+    5 => 0
+    6 => 4
+    7 => 13
+    8 => 1
+    9 => 11
+    10 => 12
+    11 => 5
+    12 => 9
+    13 => 14
+    14 => 15
+    _ => 8
+}
+
+func b3Permute(inout sc: B3Scratch) {
+    const mm = sc.m.asSlice()
+    const words: usize = 16
+    for i in 0..words {
+        const _ = sc.t.set(i, mm[b3PermIdx(i.toU32()).toUsize()])
+    }
+    const tt = sc.t.asSlice()
+    for i in 0..words {
+        const _ = sc.m.set(i, tt[i])
+    }
+}
+
+// Reads `avail` bytes (at most 64) as 16 little-endian words, zero-padding the
+// tail exactly like ChunkState.buf does.
+func b3Words(inout sc: B3Scratch, bytes: List<u8>, base: usize, avail: usize) {
+    const sl = bytes.asSlice()
+    const words: usize = 16
+    const lanes: usize = 4
+    for i in 0..words {
+        let v: u32 = 0
+        for j in 0..lanes {
+            const off = i * 4 + j
+            if off < avail {
+                const sh = j.toU32() * 8
+                v = v | sl[base + off].toU32() << sh
+            }
+        }
+        const _ = sc.m.set(i, v)
+    }
+}
+
+func b3Compress(inout sc: B3Scratch, cv: B3Cv, blockLen: u32, counter: u64, flags: u32): B3Cv {
+    setCv(inout sc, cv)
+    const _ = sc.s.set(8, B3_IV0)
+    const _ = sc.s.set(9, B3_IV1)
+    const _ = sc.s.set(10, B3_IV2)
+    const _ = sc.s.set(11, B3_IV3)
+    const _ = sc.s.set(12, (counter & 0xFFFFFFFF).toU32())
+    const _ = sc.s.set(13, (counter >> 32).toU32())
+    const _ = sc.s.set(14, blockLen)
+    const _ = sc.s.set(15, flags)
+    const rounds: usize = 7
+    for r in 0..rounds {
+        b3Round(inout sc)
+        if r != 6 {
+            b3Permute(inout sc)
+        }
+    }
+    return cvOf(sc)
+}
+
+// Every block of a chunk is compressed with the same chunk counter, as
+// ChunkState.update does; blocksCompressed only decides CHUNK_START. The block
+// handed to the last compression is the buffered tail, never an extra empty
+// block, which is what keeps lengths that are exact multiples of 64 correct.
+func b3Chunk(inout sc: B3Scratch, bytes: List<u8>, base: usize, len: usize, chunkCounter: u64, root: bool): B3Cv {
+    let cv = ivCv()
+    let pos: usize = 0
+    let blocksCompressed: u32 = 0
+    while len - pos > B3_BLOCK_LEN {
+        b3Words(inout sc, bytes, base + pos, B3_BLOCK_LEN)
+        const startFlag: u32 = if blocksCompressed == 0 {
+            B3_CHUNK_START
+        } else {
+            0
+        }
+        cv = b3Compress(inout sc, cv, B3_BLOCK_LEN.toU32(), chunkCounter, startFlag)
+        blocksCompressed += 1
+        pos += B3_BLOCK_LEN
+    }
+    const tail = len - pos
+    b3Words(inout sc, bytes, base + pos, tail)
+    const headFlag: u32 = if blocksCompressed == 0 {
+        B3_CHUNK_START
+    } else {
+        0
+    }
+    let flags: u32 = headFlag | B3_CHUNK_END
+    if root {
+        flags = flags | B3_ROOT
+    }
+    return b3Compress(inout sc, cv, tail.toU32(), chunkCounter, flags)
+}
+
+func setMsgCv(inout sc: B3Scratch, cv: B3Cv, at: usize) {
+    const _ = sc.m.set(at + 0, cv.w0)
+    const _ = sc.m.set(at + 1, cv.w1)
+    const _ = sc.m.set(at + 2, cv.w2)
+    const _ = sc.m.set(at + 3, cv.w3)
+    const _ = sc.m.set(at + 4, cv.w4)
+    const _ = sc.m.set(at + 5, cv.w5)
+    const _ = sc.m.set(at + 6, cv.w6)
+    const _ = sc.m.set(at + 7, cv.w7)
+}
+
+func b3Parent(inout sc: B3Scratch, left: B3Cv, right: B3Cv, root: bool): B3Cv {
+    setMsgCv(inout sc, left, 0)
+    setMsgCv(inout sc, right, 8)
+    let flags: u32 = B3_PARENT
+    if root {
+        flags = flags | B3_ROOT
+    }
+    // Parent nodes always use counter 0 and a full 64-byte block.
+    return b3Compress(inout sc, ivCv(), B3_BLOCK_LEN.toU32(), 0, flags)
+}
+// ((len + 1) / 2).next_power_of_two(), in bytes. Matches blake3's
+// hazmat::left_subtree_len, so the split is always a multiple of CHUNK_LEN and
+// strictly below len once len exceeds CHUNK_LEN.
+func b3LeftSubtreeLen(len: usize): usize {
+    const half = (len + 1) / 2
+    let p: usize = 1
+    while p < half {
+        p = p * 2
+    }
+    return p
+}
+
+func b3Tree(inout sc: B3Scratch, bytes: List<u8>, base: usize, len: usize, chunkCounter: u64, root: bool): B3Cv {
+    if len <= B3_CHUNK_LEN {
+        return b3Chunk(inout sc, bytes, base, len, chunkCounter, root)
+    }
+    const split = b3LeftSubtreeLen(len)
+    const left = b3Tree(inout sc, bytes, base, split, chunkCounter, false)
+    const rightChunks = (split / B3_CHUNK_LEN).toU64()
+    const right = b3Tree(inout sc, bytes, base + split, len - split, chunkCounter + rightChunks, false)
+    return b3Parent(inout sc, left, right, root)
+}
+
+func b3Hash(bytes: List<u8>, base: usize, len: usize, inout out: B3Cv) ! Alloc {
+    let sc = B3Scratch.new()
+    defer {
+        (move sc).free()
+    }
+    out = b3Tree(inout sc, bytes, base, len, 0, true)
+}
+
+// ---- in-place patching of the assembled container --------------------------
+func putU8At(inout bytes: List<u8>, at: usize, v: u32) {
+    const _ = bytes.set(at, (v & 0xFF).toU8())
+}
+
+func putU16At(inout bytes: List<u8>, at: usize, v: u32) {
+    putU8At(inout bytes, at, v)
+    putU8At(inout bytes, at + 1, v >> 8)
+}
+
+func putU32At(inout bytes: List<u8>, at: usize, v: u32) {
+    putU8At(inout bytes, at, v)
+    putU8At(inout bytes, at + 1, v >> 8)
+    putU8At(inout bytes, at + 2, v >> 16)
+    putU8At(inout bytes, at + 3, v >> 24)
+}
+
+func putU64At(inout bytes: List<u8>, at: usize, v: u64) {
+    const lo = (v & 0xFFFFFFFF).toU32()
+    const hi = (v >> 32).toU32()
+    putU32At(inout bytes, at, lo)
+    putU32At(inout bytes, at + 4, hi)
+}
+
+func copyWriter(inout dst: List<u8>, at: usize, src: ByteBufWriter) {
+    const n = src.len()
+    for i in 0..n {
+        putU8At(inout dst, at + i, src.at(i).toU32())
+    }
+}
+
+func putCvAt(inout bytes: List<u8>, at: usize, cv: B3Cv) {
+    putU32At(inout bytes, at, cv.w0)
+    putU32At(inout bytes, at + 4, cv.w1)
+    putU32At(inout bytes, at + 8, cv.w2)
+    putU32At(inout bytes, at + 12, cv.w3)
+    putU32At(inout bytes, at + 16, cv.w4)
+    putU32At(inout bytes, at + 20, cv.w5)
+    putU32At(inout bytes, at + 24, cv.w6)
+    putU32At(inout bytes, at + 28, cv.w7)
+}
+
+func putSectionEntry(inout bytes: List<u8>, at: usize, id: u32, offset: usize, length: usize) {
+    putU32At(inout bytes, at, id)
+    putU32At(inout bytes, at + 4, 0)
+    putU64At(inout bytes, at + 8, offset.toU64())
+    putU64At(inout bytes, at + 16, length.toU64())
+}
+
+// ---- payload encoders ------------------------------------------------------
+// Arm numbers are the KTY_* tags from kir.types. Tags 0..13 are the scalars and
+// carry no payload, so they fall through the default arm.
+func writeType(inout w: ByteBufWriter, t: KirTypeRec, m: KirModule, interner: Interner) ! Alloc {
+    w.writeU8(t.tag)
+    switch t.tag {
+        14 => {
+            w.writeU32Le(t.a)
+            w.writeU8(t.b)
+        }
+        15,
+        20 => {
+            w.writeU32Le(t.a)
+        }
+        16 => {
+            w.writeU8(t.b)
+            if t.b == 3 {
+                w.writeU32Le(t.c)
+            }
+        }
+        17 => {
+            w.writeU32Le(t.a)
+            w.writeU32Le(t.b)
+        }
+        18 => {
+            w.writeIdList(m.typeAux, t.listAStart, t.listACount)
+            w.writeIdList(m.typeAux, t.listBStart, t.listBCount)
+        }
+        19 => {
+            w.writeString(t.nameSym, interner)
+            w.writeIdList(m.typeAux, t.listAStart, t.listACount)
+            w.writeU32Le(t.c)
+            w.writeU32Le(t.d)
+            w.writeIdList(m.typeAux, t.listBStart, t.listBCount)
+        }
+        21 => {
+            w.writeU32Le(t.a)
+            w.writeU64Le(t.w)
+            w.writeU32Le(t.c)
+            w.writeU32Le(t.d)
+        }
+        22 => {
+            w.writeU32Le(t.a)
+            w.writeU8(t.b)
+        }
+        23 => {
+            w.writeString(t.nameSym, interner)
+            w.writeU32Le(t.a)
+            w.writeU32Le(t.listCCount)
+            const variants = m.variants.asSlice()
+            const vBase = t.listCStart.toUsize()
+            for i in 0..t.listCCount.toUsize() {
+                const v = variants[vBase + i]
+                w.writeIdList(m.typeAux, v.fieldsStart, v.fieldsCount)
+                w.writeIdList(m.typeAux, v.offsetsStart, v.offsetsCount)
+            }
+            w.writeU32Le(t.c)
+            w.writeU32Le(t.d)
+        }
+        _ => {}
+    }
+}
+
+// Arm numbers are the KOP_* tags from kir.types (0..74); payload order mirrors
+// the second `match op` in crates/kor-kir/src/kbc/ops.rs write_op. The
+// two-operand arm is every arithmetic/bitwise/compare/cast variant that stores
+// exactly two value ids; the single-operand arm is every variant storing one.
+func writeOp(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
+    w.writeU8(n.op)
+    switch n.op {
+        0 => {
+            w.writeU32Le(n.v1)
+            w.writeI128Le(n.lo, n.hi)
+        }
+        1 => {
+            w.writeU8(if n.flag {
+                1
+            } else {
+                0
+            })
+        }
+        2 => {
+            w.writeU32Le(n.v1)
+            w.writeU64Le(n.lo)
+        }
+        18 => {
+            w.writeU32Le(n.v1)
+            w.writeIdList(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeIdList(m.nodeOperands, n.list2Start, n.list2Count)
+        }
+        19 => {
+            w.writeIdList(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.imm1)
+        }
+        20,
+        62 => {
+            w.writeU32Le(n.v1)
+            w.writeIdList(m.nodeOperands, n.list1Start, n.list1Count)
+        }
+        26 => {
+            w.writeU16Le(n.imm1)
+        }
+        27 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.imm1)
+            w.writeU32Le(n.imm2)
+        }
+        43 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.v2)
+            w.writeU32Le(n.imm1)
+        }
+        23,
+        45 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.v2)
+            w.writeU32Le(n.v3)
+        }
+        30 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.v2)
+        }
+        61 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.imm1)
+            w.writeU32Le(n.imm2)
+            w.writeU32Le(n.imm3)
+        }
+        74 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.v2)
+            w.writeU32Le(n.v3)
+            w.writeU8(if n.flag {
+                1
+            } else {
+                0
+            })
+            w.writeU32Le(n.v4)
+        }
+        21,
+        24,
+        25,
+        32,
+        33,
+        34,
+        36,
+        37,
+        38,
+        46,
+        47,
+        52,
+        59,
+        60,
+        63,
+        64,
+        65,
+        71 => {
+            w.writeU32Le(n.v1)
+        }
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        22,
+        28,
+        29,
+        31,
+        35,
+        39,
+        40,
+        41,
+        42,
+        44,
+        48,
+        49,
+        50,
+        51,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        66,
+        67,
+        68,
+        69,
+        70,
+        72,
+        73 => {
+            w.writeU32Le(n.v1)
+            w.writeU32Le(n.v2)
+        }
+        _ => {}
+    }
+}
+
+func encodeOmega(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Alloc {
+    w.writeString(m.nameSym, interner)
+    w.writeU16Le(m.abiVersion)
+    w.writeU16Le(m.edition)
+    w.writeU32Le(m.profileMask)
+    w.writeU32Le(m.dialectMask)
+    w.writeU64Le(m.capMask)
+    w.writeU32Le(m.typeCount().toU32())
+    const types = m.types.asSlice()
+    for i in 0..m.typeCount() {
+        writeType(inout w, types[i], m, interner)
+    }
+    w.writeU32Le(m.valueCount().toU32())
+    const values = m.values.asSlice()
+    for i in 0..m.valueCount() {
+        w.writeU32Le(values[i].ty)
+        w.writeU32Le(values[i].producer)
+    }
+    w.writeU32Le(m.nodeCount().toU32())
+    const nodes = m.nodes.asSlice()
+    for i in 0..m.nodeCount() {
+        const node = nodes[i]
+        writeOp(inout w, node, m)
+        w.writeIdList(m.nodeResults, node.resultStart, node.resultCount)
+    }
+    w.writeU32Le(m.regionCount().toU32())
+    const regions = m.regions.asSlice()
+    for i in 0..m.regionCount() {
+        const r = regions[i]
+        w.writeIdList(m.regionParams, r.paramStart, r.paramCount)
+        w.writeIdList(m.regionNodes, r.nodeStart, r.nodeCount)
+        w.writeIdList(m.regionResults, r.resultStart, r.resultCount)
+    }
+    w.writeU32Le(m.lambdaCount().toU32())
+    const lambdas = m.lambdas.asSlice()
+    for i in 0..m.lambdaCount() {
+        const l = lambdas[i]
+        w.writeString(l.nameSym, interner)
+        w.writeU32Le(l.sig)
+        w.writeU8(l.callingConv)
+        w.writeU32Le(l.rootRegion)
+    }
+    w.writeU32Le(m.externCount().toU32())
+    const externs = m.externs.asSlice()
+    for i in 0..m.externCount() {
+        const e = externs[i]
+        w.writeString(e.nameSym, interner)
+        w.writeU32Le(e.sig)
+        w.writeU8(e.callingConv)
+    }
+    // recGroups is flat: [count, lambda, ..., count, lambda, ...].
+    const groups = m.recGroups.asSlice()
+    const total = m.recGroups.len()
+    let groupCount: u32 = 0
+    let probe: usize = 0
+    while probe < total {
+        groupCount += 1
+        probe = probe + groups[probe].toUsize() + 1
+    }
+    w.writeU32Le(groupCount)
+    let p: usize = 0
+    while p < total {
+        const count = groups[p]
+        w.writeU32Le(count)
+        for k in 0..count.toUsize() {
+            w.writeU32Le(groups[p + k + 1])
+        }
+        p = p + count.toUsize() + 1
+    }
+}
+func encodeDeltas(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Alloc {
+    w.writeU32Le(m.deltaCount().toU32())
+    const deltas = m.deltas.asSlice()
+    const blob = m.deltaBytes.asSlice()
+    for i in 0..m.deltaCount() {
+        const d = deltas[i]
+        w.writeString(d.nameSym, interner)
+        w.writeU32Le(d.byteCount)
+        const base = d.byteStart.toUsize()
+        for k in 0..d.byteCount.toUsize() {
+            w.writeU8(blob[base + k].toU32())
+        }
+    }
+}
+
+// Assembles CAP_MANIFEST, RVSDG_CODE_BODY, PROOF_CERTS and - only when the
+// module carries data - RODATA_AND_VTABLES, then stamps the header.
+// Note this encodes without emit_kbc's verify_module pre-pass: kor1 has no
+// K0xxx verifier yet, so a caller shipping these bytes still has to prove the
+// module verifies, and that m.capMask stays within allowedCapMask (decode
+// accepts any value there, verify_module does not).
+export func encodeKbc2(m: KirModule, interner: Interner, allowedCapMask: u64): List<u8> ! Alloc {
+    let cap = ByteBufWriter.withCapacity(KBC_CAP_MANIFEST_LEN)
+    defer {
+        (move cap).free()
+    }
+    cap.writeU64Le(allowedCapMask)
+    let body = ByteBufWriter.withCapacity(256)
+    defer {
+        (move body).free()
+    }
+    encodeOmega(inout body, m, interner)
+    let proof = ByteBufWriter.withCapacity(KBC_PROOF_CERTS_LEN)
+    defer {
+        (move proof).free()
+    }
+    proof.writeU32Le(m.lambdaCount().toU32())
+    proof.writeU32Le(m.valueCount().toU32())
+    proof.writeU32Le(m.nodeCount().toU32())
+    proof.writeU32Le(m.regionCount().toU32())
+    proof.writeU64Le(m.capMask)
+    let rodata = ByteBufWriter.new()
+    defer {
+        (move rodata).free()
+    }
+    const hasDeltas = m.deltaCount() > 0
+    if hasDeltas {
+        encodeDeltas(inout rodata, m, interner)
+    }
+    let sectionCount: usize = if hasDeltas {
+        4
+    } else {
+        3
+    }
+    const tableOff = KBC_HEADER_SIZE
+    const tableLen = KBC_SECTION_ENTRY_SIZE * sectionCount
+    let cursor = align8(tableOff + tableLen)
+    const capOff = cursor
+    cursor += cap.len()
+    const bodyOff = align8(cursor)
+    cursor = bodyOff + body.len()
+    const proofOff = align8(cursor)
+    cursor = proofOff + proof.len()
+    let rodataOff: usize = 0
+    if hasDeltas {
+        rodataOff = align8(cursor)
+        cursor = rodataOff + rodata.len()
+    }
+    const total = align8(cursor)
+    let bytes = List<u8>.withCapacity(total)
+    for i in 0..total {
+        bytes.push(0)
+    }
+    let entry = tableOff
+    putSectionEntry(inout bytes, entry, KBC_SECTION_CAP_MANIFEST, capOff, cap.len())
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(inout bytes, entry, KBC_SECTION_RVSDG_CODE_BODY, bodyOff, body.len())
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(inout bytes, entry, KBC_SECTION_PROOF_CERTS, proofOff, proof.len())
+    if hasDeltas {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(inout bytes, entry, KBC_SECTION_RODATA_AND_VTABLES, rodataOff, rodata.len())
+    }
+    copyWriter(inout bytes, capOff, cap)
+    copyWriter(inout bytes, bodyOff, body)
+    copyWriter(inout bytes, proofOff, proof)
+    if hasDeltas {
+        copyWriter(inout bytes, rodataOff, rodata)
+    }
+    // Header last: the digest covers the section table, the payloads and the
+    // alignment padding, i.e. everything from byte 64 to the end. The header
+    // carries the format constants, not the module's copy of them.
+    let digest = B3Cv { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 }
+    b3Hash(bytes, KBC_HEADER_SIZE, total - KBC_HEADER_SIZE, inout digest)
+    putU8At(inout bytes, 0, KBC_MAGIC_0)
+    putU8At(inout bytes, 1, KBC_MAGIC_1)
+    putU8At(inout bytes, 2, KBC_MAGIC_2)
+    putU8At(inout bytes, 3, KBC_MAGIC_3)
+    putU16At(inout bytes, 4, KIR_ABI_VERSION)
+    putU16At(inout bytes, 6, KIR_EDITION)
+    putU32At(inout bytes, 8, m.profileMask)
+    putU32At(inout bytes, 12, m.dialectMask)
+    putU32At(inout bytes, 16, KBC_HEADER_FLAGS)
+    putU32At(inout bytes, 20, sectionCount.toU32())
+    putU64At(inout bytes, 24, tableOff.toU64())
+    putCvAt(inout bytes, 32, digest)
+    return move bytes
+}

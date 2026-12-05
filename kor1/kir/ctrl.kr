@@ -1,0 +1,1554 @@
+// CST walk for the kor1 lowering: expressions, statements and every control-flow
+// form, built on the primitives in kir.expr.
+//
+// Expression and statement lowering live together here on purpose. Block
+// expressions (`if`/`switch` used as a value) make the two mutually recursive, and
+// kor1's own import-cycle check (sema.check::checkImportCycles) rejects splitting
+// them across modules, so kir.expr carries IR construction and this module carries
+// the whole read-a-KOR-body walk.
+@profile(.native)
+module kir.ctrl
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { SyntaxNode, Token }
+import syntax.parser_core { binPrec, hasNewlineBetween, isRightAssoc, prevSig, skipInline, skipTrivia, tokIs, tokText, tryGenericArgs }
+import kir.expr { EVal, LCtx, NO_ITEM, NO_SLOT, NO_TY, NO_VAL, allocSlotIdx, badE, bindFind, bindPush, bindRestore, bindScope, beginStateRegion, binOp, bitNotOp, boolAnd, boolAndNot, boolNot, boolOf, boolOr, boundE, callRet, castTag, lambdaSigOf, sigResult, coerce, cmpOp, constBool, constInt, curBrk, curCont, endRegion, findFuncItem, gammaBool, gammaTy, boolLitE, gammaVoid, initSlotFalse, intLitE, isIntTy, lambdaOf, loadSlotIdx, loopPop, loopPush, loopTop, namedE, negHi, negLo, paramCountOf, paramTyOf, primTag, retOf, scalarOf, setResults2, shiftOp, elemTy, slotP, storeSlotIdx, thetaState, tokByte, tokMagnitude, i32Of, u8Of, valE, valOf, voidOf, zeroOf, LIT_INT, LIT_NONE }
+import kir.types { KirModule, KOP_ADD_EXACT, KOP_ADD_SAT, KOP_ADD_WRAP, KOP_BIT_AND, KOP_BIT_OR, KOP_BIT_XOR, KOP_CMP_EQ, KOP_CMP_NE, KOP_CMP_SGE, KOP_CMP_SGT, KOP_CMP_SLE, KOP_CMP_SLT, KOP_DIV_EXACT, KOP_MUL_EXACT, KOP_MUL_SAT, KOP_MUL_WRAP, KOP_REM_EXACT, KOP_SHL_EXACT, KOP_SHR_EXACT, KOP_SUB_EXACT, KOP_SUB_SAT, KOP_SUB_WRAP }
+
+meta const NO_OP: u32 = 0xFFFFFFFF
+
+meta const PAT_NONE: u32 = 0
+
+meta const PAT_WILD: u32 = 1
+
+meta const PAT_INT: u32 = 2
+
+meta const PAT_BOOL: u32 = 3
+
+meta const PAT_RANGE: u32 = 4
+
+struct Pat {
+    kind: u32
+    lo: u64
+    hi: u64
+    top: u64
+    topHi: u64
+    incl: bool
+}
+
+struct Arm {
+    patStart: u32
+    patCount: u32
+    bodyStart: usize
+    bodyEnd: usize
+}
+
+// ------------------------------------------------------------------ token helpers
+func isRangeOp(text: Str): bool ! Alloc => strEq(text, "..") || strEq(text, "..=")
+
+func isAssignOp(op: Str): bool ! Alloc => switch op {
+    "=" => true
+    "+=" => true
+    "-=" => true
+    "*=" => true
+    "/=" => true
+    "%=" => true
+    "&=" => true
+    "|=" => true
+    "^=" => true
+    "<<=" => true
+    ">>=" => true
+    _ => false
+}
+
+func isCmpOp(op: Str): bool ! Alloc => switch op {
+    "==" => true
+    "!=" => true
+    "<" => true
+    "<=" => true
+    ">" => true
+    ">=" => true
+    _ => false
+}
+
+func isShiftOp(op: Str): bool ! Alloc => strEq(op, "<<") || strEq(op, ">>") // Stage-0 maps the plain arithmetic spellings onto the trapping Exact ops and the
+
+// +%/+| suffixes onto Wrap/Sat, so the same table is reproduced here.
+func arithId(op: Str): u32 ! Alloc => switch op {
+    "+" => KOP_ADD_EXACT
+    "-" => KOP_SUB_EXACT
+    "*" => KOP_MUL_EXACT
+    "/" => KOP_DIV_EXACT
+    "%" => KOP_REM_EXACT
+    "+%" => KOP_ADD_WRAP
+    "-%" => KOP_SUB_WRAP
+    "*%" => KOP_MUL_WRAP
+    "+|" => KOP_ADD_SAT
+    "-|" => KOP_SUB_SAT
+    "*|" => KOP_MUL_SAT
+    "&" => KOP_BIT_AND
+    "|" => KOP_BIT_OR
+    "^" => KOP_BIT_XOR
+    _ => NO_OP
+}
+
+func shiftId(op: Str): u32 ! Alloc => switch op {
+    "<<" => KOP_SHL_EXACT
+    ">>" => KOP_SHR_EXACT
+    _ => NO_OP
+}
+
+func cmpId(op: Str): u32 ! Alloc => switch op {
+    "==" => KOP_CMP_EQ
+    "!=" => KOP_CMP_NE
+    "<" => KOP_CMP_SLT
+    "<=" => KOP_CMP_SLE
+    ">" => KOP_CMP_SGT
+    ">=" => KOP_CMP_SGE
+    _ => NO_OP
+}
+
+func assignId(op: Str): u32 ! Alloc => switch op {
+    "+=" => KOP_ADD_EXACT
+    "-=" => KOP_SUB_EXACT
+    "*=" => KOP_MUL_EXACT
+    "/=" => KOP_DIV_EXACT
+    "%=" => KOP_REM_EXACT
+    "&=" => KOP_BIT_AND
+    "|=" => KOP_BIT_OR
+    "^=" => KOP_BIT_XOR
+    "<<=" => KOP_SHL_EXACT
+    ">>=" => KOP_SHR_EXACT
+    _ => NO_OP
+}
+
+func skipBraces(c: LCtx, inout pos: usize) ! Alloc {
+    let depth: i32 = 0
+    while pos < c.toks.len {
+        if tokIs(c.src, c.toks, pos, "{") {
+            depth += 1
+        } else if tokIs(c.src, c.toks, pos, "}") {
+            depth -= 1
+            if depth == 0 {
+                pos += 1
+                return
+            }
+        }
+        pos += 1
+    }
+}
+
+func delimDepth(c: LCtx, i: usize): i32 ! Alloc {
+    if i >= c.toks.len {
+        return 0
+    }
+    const t = c.toks[i]
+    if t.kind !=.Punct {
+        return 0
+    }
+    return switch tokText(c.src, t) {
+        "(" => 1
+        "[" => 1
+        "{" => 1
+        ")" => -1
+        "]" => -1
+        "}" => -1
+        _ => 0
+    }
+}
+
+// End of a switch arm body, found without lowering it: a brace run, or everything
+// up to the newline / closing brace at bracket depth zero.
+func armBodyEnd(c: LCtx, from: usize, stop: usize): usize ! Alloc {
+    if from >= stop {
+        return from
+    }
+    if tokIs(c.src, c.toks, from, "{") {
+        let pos = from
+        skipBraces(c, inout pos)
+        return pos
+    }
+    let depth: i32 = 0
+    let i = from
+    while i < stop && i < c.toks.len {
+        const d = delimDepth(c, i)
+        if d == 0 && c.toks[i].kind ==.Newline && depth == 0 {
+            return i
+        }
+        if d < 0 && depth == 0 {
+            return i
+        }
+        depth += d
+        if depth < 0 {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func typeRefEnd(c: LCtx, from: usize): usize ! Alloc {
+    let i: usize = 0
+    while i < c.nodes.len {
+        const n = c.nodes[i]
+        if n.firstTok > from {
+            break
+        }
+        if n.kind ==.TypeRef && n.firstTok == from {
+            return n.firstTok + n.tokCount
+        }
+        i += 1
+    }
+    return from + 1
+}
+
+// ------------------------------------------------------------------ int literals
+func emitIntLit(inout m: KirModule, inout c: LCtx, lo: u64, hi: u64, want: u32): EVal ! Alloc {
+    let ty = want
+    if ty == NO_TY || !isIntTy(inout m, ty) {
+        ty = i32Of(c)
+    }
+    return intLitE(ty, constInt(inout m, inout c, ty, lo, hi), lo, hi)
+}
+
+// ------------------------------------------------------------------ expression walk
+func lowerExpr(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, minPrec: i32, want: u32, exprPos: bool): EVal ! Alloc {
+    skipTrivia(c.toks, inout pos)
+    let e = lowerPrimary(inout m, inout c, inout interner, inout pos, want, exprPos)
+    e = lowerPostfix(inout m, inout c, inout interner, e, inout pos, want)
+    return lowerBinaryTail(inout m, inout c, inout interner, e, inout pos, minPrec)
+}
+
+func lowerPrimary(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, want: u32, exprPos: bool): EVal ! Alloc {
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok {
+        return badE()
+    }
+    const t = c.toks[pos]
+    if t.kind ==.IntLit {
+        const mag = tokMagnitude(c, pos)
+        pos += 1
+        return emitIntLit(inout m, inout c, mag, 0, want)
+    }
+    if t.kind ==.ByteLit {
+        const bv = tokByte(c, pos)
+        pos += 1
+        let ty = want
+        if ty == NO_TY || !isIntTy(inout m, ty) {
+            ty = u8Of(c)
+        }
+        return intLitE(ty, constInt(inout m, inout c, ty, bv, 0), bv, 0)
+    }
+    if t.kind ==.FloatLit || t.kind ==.StringLit {
+        pos += 1
+        return badE()
+    }
+    if tokIs(c.src, c.toks, pos, "true") {
+        pos += 1
+        return boolLitE(constBool(inout m, inout c, true), true)
+    }
+    if tokIs(c.src, c.toks, pos, "false") {
+        pos += 1
+        return boolLitE(constBool(inout m, inout c, false), false)
+    }
+    if tokIs(c.src, c.toks, pos, "(") {
+        pos += 1
+        const inner = lowerExpr(inout m, inout c, inout interner, inout pos, 1, want, true)
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, ")") {
+            pos += 1
+        }
+        return inner
+    }
+    if tokIs(c.src, c.toks, pos, "if") {
+        return lowerIfForm(inout m, inout c, inout interner, inout pos, want, true)
+    }
+    if tokIs(c.src, c.toks, pos, "switch") {
+        return lowerSwitchForm(inout m, inout c, inout interner, inout pos, want, true)
+    }
+    if tokIs(c.src, c.toks, pos, "-") || tokIs(c.src, c.toks, pos, "!") || tokIs(c.src, c.toks, pos, "~") {
+        return lowerUnary(inout m, inout c, inout interner, inout pos, want)
+    }
+    if tokIs(c.src, c.toks, pos, "move") || tokIs(c.src, c.toks, pos, "inout") || tokIs(c.src, c.toks, pos, "in") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        return lowerExpr(inout m, inout c, inout interner, inout pos, 15, want, exprPos)
+    }
+    if tokIs(c.src, c.toks, pos, "try") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        return lowerExpr(inout m, inout c, inout interner, inout pos, 15, want, exprPos)
+    }
+    if tokIs(c.src, c.toks, pos, "raw") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
+            skipBraces(c, inout pos)
+        }
+        return badE()
+    }
+    if tokIs(c.src, c.toks, pos, "[") {
+        pos = skipBracketed(c, pos)
+        return badE()
+    }
+    if t.kind ==.Ident || t.kind ==.Keyword {
+        const sym = t.sym
+        pos += 1
+        const slot = bindFind(c, sym)
+        if slot != NO_SLOT {
+            return boundE(elemTy(c, slot), loadSlotIdx(inout m, inout c, slot), sym)
+        }
+        return namedE(sym)
+    }
+    pos += 1
+    return badE()
+}
+
+func skipBracketed(c: LCtx, from: usize): usize ! Alloc {
+    let depth: i32 = 0
+    let pos = from
+    while pos < c.toks.len && pos < c.endTok {
+        depth += delimDepth(c, pos)
+        pos += 1
+        if depth <= 0 {
+            break
+        }
+    }
+    return pos
+}
+
+func lowerUnary(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, want: u32): EVal ! Alloc {
+    const op = tokText(c.src, c.toks[pos])
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    const rhs = lowerExpr(inout m, inout c, inout interner, inout pos, 15, want, true)
+    if strEq(op, "!") {
+        const b = coerce(inout m, inout c, rhs, boolOf(c))
+        return valE(boolOf(c), boolNot(inout m, inout c, b))
+    }
+    if rhs.lit == LIT_INT {
+        const nlo = negLo(rhs.lo)
+        const nhi = negHi(rhs.lo, rhs.hi)
+        return intLitE(rhs.ty, constInt(inout m, inout c, rhs.ty, nlo, nhi), nlo, nhi)
+    }
+    if rhs.v == NO_VAL || rhs.ty == NO_TY {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if strEq(op, "-") {
+        // Stage-0 lowers unary minus as a wrapping subtract from zero.
+        const zero = constInt(inout m, inout c, rhs.ty, 0, 0)
+        return valE(rhs.ty, binOp(inout m, inout c, KOP_SUB_WRAP, zero, rhs.v, rhs.ty))
+    }
+    if !isIntTy(inout m, rhs.ty) {
+        return valE(rhs.ty, rhs.v)
+    }
+    return valE(rhs.ty, bitNotOp(inout m, inout c, rhs.v, rhs.ty))
+}
+func withMember(e: EVal, member: u32): EVal => EVal { v: e.v, ty: e.ty, sym: e.sym, member: member, lit: e.lit, lo: e.lo, hi: e.hi }
+
+func lowerPostfix(inout m: KirModule, inout c: LCtx, inout interner: Interner, e: EVal, inout pos: usize, want: u32): EVal ! Alloc {
+    let cur = e
+    let lastTok = prevSig(c.toks, pos)
+    while pos < c.toks.len && pos < c.endTok {
+        if tokIs(c.src, c.toks, pos, "<") && tryGenericArgs(c.src, c.toks, inout pos) {
+            lastTok = prevSig(c.toks, pos)
+            continue
+        }
+        let next = pos
+        skipTrivia(c.toks, inout next)
+        if next >= c.toks.len || next >= c.endTok {
+            break
+        }
+        if tokIs(c.src, c.toks, next, "(") {
+            if hasNewlineBetween(c.toks, lastTok + 1, next) {
+                break
+            }
+            cur = lowerCall(inout m, inout c, inout interner, cur, inout pos, next, want)
+            lastTok = prevSig(c.toks, pos)
+            continue
+        }
+        if tokIs(c.src, c.toks, next, ".") {
+            pos = next + 1
+            skipTrivia(c.toks, inout pos)
+            if pos < c.toks.len && pos < c.endTok {
+                const mt = c.toks[pos]
+                if mt.kind ==.Ident || mt.kind ==.Keyword || mt.kind ==.IntLit {
+                    cur.member = mt.sym
+                }
+                pos += 1
+            }
+            if pos < c.toks.len && tokIs(c.src, c.toks, pos, ".*") {
+                pos += 1
+            }
+            lastTok = prevSig(c.toks, pos)
+            continue
+        }
+        if tokIs(c.src, c.toks, next, "[") {
+            pos = skipBracketed(c, next)
+            cur = badE()
+            lastTok = prevSig(c.toks, pos)
+            continue
+        }
+        break
+    }
+    return cur
+}
+
+// ------------------------------------------------------------------ calls and casts
+func lowerCall(inout m: KirModule, inout c: LCtx, inout interner: Interner, callee: EVal, inout pos: usize, at: usize, want: u32): EVal ! Alloc {
+    if callee.member != 0 {
+        const tag = castTag(interner.resolve(callee.member))
+        if tag != NO_TY {
+            const target = scalarOf(c, tag)
+            pos = skipCallArgs(c, at)
+            return valE(target, coerce(inout m, inout c, callee, target))
+        }
+        // A method or static call has no Kir receiver shape in this domain.
+        pos = skipCallArgs(c, at)
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    let item = NO_ITEM
+    if callee.sym != 0 {
+        item = findFuncItem(c, callee.sym)
+    }
+    const wantLambda = if item != NO_ITEM {
+        lambdaOf(c, item)
+    } else {
+        NO_VAL
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    pos = collectArgs(inout m, inout c, inout interner, item, at, inout vals) // An unregistered callee, or an arity the signature does not declare, would
+    // fail the Call arity check, so only the call is dropped and a typed zero
+    // takes its place.
+    if wantLambda == NO_VAL || vals.len() != paramCountOf(c, item) {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    // Derive the return port from the callee's interned FnSig so the Call node's
+    // results are exactly the ones verify_module compares against its signature;
+    // fall back to the registration table only if that read yields nothing.
+    const lamSig = lambdaSigOf(inout m, wantLambda)
+    let retTy = sigResult(inout m, lamSig, 0)
+    if retTy == NO_TY {
+        retTy = retOf(c, item)
+    }
+    if retTy == NO_TY {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    vals.push(c.state)
+    const n = callRet(inout m, inout c, wantLambda, vals, retTy)
+    c.state = valOf(inout m, n, 1)
+    if retTy == voidOf(c) || retTy == NO_TY {
+        return valE(voidOf(c), c.voidVal)
+    }
+    return valE(retTy, valOf(inout m, n, 0))
+}
+func skipCallArgs(c: LCtx, at: usize): usize ! Alloc {
+    let depth: i32 = 1
+    let pos = at + 1
+    while pos < c.toks.len && depth > 0 {
+        const d = delimDepth(c, pos)
+        depth += d
+        if depth > 0 {
+            pos += 1
+        }
+    }
+    if pos < c.toks.len {
+        pos += 1
+    }
+    return pos
+}
+
+func collectArgs(inout m: KirModule, inout c: LCtx, inout interner: Interner, item: u32, at: usize, inout vals: List<u32>): usize ! Alloc {
+    let pos = skipCallArgs(c, at)
+    pos = at + 1
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, ")") {
+        pos += 1
+        return pos
+    }
+    loop {
+        const hintTy = paramTyOf(c, item, vals.len())
+        const a = lowerExpr(inout m, inout c, inout interner, inout pos, 1, hintTy, true)
+        vals.push(coerce(inout m, inout c, a, hintTy))
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, ",") {
+            pos += 1
+            skipTrivia(c.toks, inout pos)
+            continue
+        }
+        break
+    }
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, ")") {
+        pos += 1
+    }
+    return pos
+}
+
+// ------------------------------------------------------------------ binary chain
+func lowerBinaryTail(inout m: KirModule, inout c: LCtx, inout interner: Interner, lhs: EVal, inout pos: usize, minPrec: i32): EVal ! Alloc {
+    let acc = lhs
+    let lastTok = prevSig(c.toks, pos)
+    while pos < c.toks.len && pos < c.endTok {
+        let next = pos
+        skipTrivia(c.toks, inout next)
+        if next >= c.toks.len || next >= c.endTok {
+            break
+        }
+        const op = tokText(c.src, c.toks[next])
+        const prec = binPrec(op)
+        if prec < 0 || prec < minPrec {
+            break
+        }
+        if strEq(op, "-") && hasNewlineBetween(c.toks, lastTok + 1, next) {
+            break
+        }
+        // A range only appears in a `for` header, which reads it itself.
+        if isRangeOp(op) {
+            break
+        }
+        if strEq(op, "&&") || strEq(op, "||") {
+            pos = next + 1
+            skipTrivia(c.toks, inout pos)
+            acc = lowerLogic(inout m, inout c, inout interner, acc, strEq(op, "&&"), prec, inout pos)
+            lastTok = prevSig(c.toks, pos)
+            continue
+        }
+        pos = next + 1
+        skipTrivia(c.toks, inout pos)
+        const nextMin: i32 = if isRightAssoc(op) {
+            prec
+        } else {
+            prec + 1
+        }
+        const rhs = lowerExpr(inout m, inout c, inout interner, inout pos, nextMin, operandHint(acc), false)
+        acc = applyBinary(inout m, inout c, acc, op, rhs)
+        lastTok = prevSig(c.toks, pos)
+    }
+    return acc
+}
+// The context type a partially parsed operand should materialise at: a literal
+// adopts the type of the side that already has one.
+func operandHint(lhs: EVal): u32 ! Alloc {
+    if lhs.ty != NO_TY {
+        return lhs.ty
+    }
+    return NO_TY
+}
+
+func unifyOperands(lhs: EVal, rhs: EVal): u32 ! Alloc {
+    if lhs.lit == LIT_NONE && lhs.ty != NO_TY {
+        return lhs.ty
+    }
+    if rhs.lit == LIT_NONE && rhs.ty != NO_TY {
+        return rhs.ty
+    }
+    if lhs.ty != NO_TY {
+        return lhs.ty
+    }
+    return rhs.ty
+}
+
+func applyBinary(inout m: KirModule, inout c: LCtx, lhs: EVal, op: Str, rhs: EVal): EVal ! Alloc {
+    if isAssignOp(op) {
+        lowerAssign(inout m, inout c, lhs, op, rhs)
+        return badE()
+    }
+    // An operand pair with no agreed type would leave the emitter without a
+    // result type, and Stage-0 has no "unknown" port: fall back to i32 so the
+    // operation is still well-typed IR.
+    let ty = unifyOperands(lhs, rhs)
+    if ty == NO_TY {
+        ty = i32Of(c)
+    }
+    if isCmpOp(op) {
+        const co = cmpId(op)
+        if co == NO_OP {
+            return valE(ty, coerce(inout m, inout c, lhs, ty))
+        }
+        const a = coerce(inout m, inout c, lhs, ty)
+        const b = coerce(inout m, inout c, rhs, ty)
+        return valE(boolOf(c), cmpOp(inout m, inout c, co, a, b))
+    }
+    const so = shiftId(op)
+    if so != NO_OP {
+        const a = coerce(inout m, inout c, lhs, ty)
+        const sh = coerce(inout m, inout c, rhs, ty)
+        return valE(ty, shiftOp(inout m, inout c, so, a, sh, ty))
+    }
+    const ao = arithId(op)
+    if ao == NO_OP {
+        return valE(ty, coerce(inout m, inout c, lhs, ty))
+    }
+    const a = coerce(inout m, inout c, lhs, ty)
+    const b = coerce(inout m, inout c, rhs, ty)
+    return valE(ty, binOp(inout m, inout c, ao, a, b, ty))
+}
+// Short-circuit logical operators. The right-hand side is lowered inside the
+// Gamma branch its own condition selects, so `d != 0 && (100 / d) > 1` never
+// evaluates the division once the left-hand side is false.
+func lowerLogic(inout m: KirModule, inout c: LCtx, inout interner: Interner, lhs: EVal, isAnd: bool, prec: i32, inout pos: usize): EVal ! Alloc {
+    const a = coerce(inout m, inout c, lhs, boolOf(c))
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExpr(inout m, inout c, inout interner, inout pos, prec + 1, boolOf(c), true)
+    const b = coerce(inout m, inout c, rhs, boolOf(c))
+    setResults2(inout m, thenReg, b, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const fill = constBool(inout m, inout c, !isAnd)
+    setResults2(inout m, elseReg, fill, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaBool(inout m, inout c, a, st0, thenReg, elseReg)
+    c.state = valOf(inout m, n, 1)
+    return valE(boolOf(c), valOf(inout m, n, 0))
+}
+
+func lowerAssign(inout m: KirModule, inout c: LCtx, lhs: EVal, op: Str, rhs: EVal) ! Alloc {
+    let slot = NO_SLOT
+    if lhs.sym != 0 {
+        slot = bindFind(c, lhs.sym)
+    }
+    if slot == NO_SLOT && lhs.member != 0 {
+        slot = bindFind(c, lhs.member)
+    }
+    if slot == NO_SLOT {
+        return
+    }
+    const ty = elemTy(c, slot)
+    if ty == NO_TY {
+        return
+    }
+    if strEq(op, "=") {
+        storeSlotIdx(inout m, inout c, slot, coerce(inout m, inout c, rhs, ty))
+        return
+    }
+    const o = assignId(op)
+    if o == NO_OP {
+        return
+    }
+    const old = loadSlotIdx(inout m, inout c, slot)
+    const b = coerce(inout m, inout c, rhs, ty)
+    let res = old
+    if strEq(op, "<<=") || strEq(op, ">>=") {
+        res = shiftOp(inout m, inout c, o, old, b, ty)
+    } else {
+        res = binOp(inout m, inout c, o, old, b, ty)
+    }
+    storeSlotIdx(inout m, inout c, slot, res)
+}
+
+// ------------------------------------------------------------------ early-return machinery
+export func ensureRetFlag(inout m: KirModule, inout c: LCtx) ! Alloc {
+    if c.retFlag != NO_SLOT {
+        return
+    }
+    c.retFlag = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    initSlotFalse(inout m, inout c, retFlag(c))
+}
+
+func ensureRetValue(inout m: KirModule, inout c: LCtx) ! Alloc {
+    if c.retVal != NO_SLOT {
+        return
+    }
+    if c.fnRetTy == NO_TY || c.fnRetTy == voidOf(c) {
+        return
+    }
+    c.retVal = allocSlotIdx(inout m, inout c, 0, fnRet(c))
+}
+
+// True while statements have to be gated: a loop is open, or a flag slot exists
+// that some branch could have set.
+func needGuard(c: LCtx): bool ! Alloc => loopTop(c) > 0 || c.retFlag != NO_SLOT
+
+func runCondition(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
+    let run = constBool(inout m, inout c, true)
+    if loopTop(c) > 0 {
+        const broken = loadSlotIdx(inout m, inout c, curBrk(c))
+        const continued = loadSlotIdx(inout m, inout c, curCont(c))
+        run = boolAnd(inout m, inout c, boolNot(inout m, inout c, broken), boolNot(inout m, inout c, continued))
+    }
+    if c.retFlag != NO_SLOT {
+        const returned = loadSlotIdx(inout m, inout c, retFlag(c))
+        run = boolAndNot(inout m, inout c, run, returned)
+    }
+    return run
+}
+
+// ------------------------------------------------------------------ statements
+func lowerGuardedStmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    if !needGuard(c) {
+        return lowerStmt(inout m, inout c, inout interner, inout pos)
+    }
+    const run = runCondition(inout m, inout c)
+    const st0 = c.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    const inner = lowerStmt(inout m, inout c, inout interner, inout pos) // A gated statement still yields the enclosing block's tail value, so the Gamma
+    // has to carry it out. Forcing the void shape here made
+    // `let v = if cond { e1 } else { e2 }` read back a typed zero instead of e1.
+    let valTy = NO_TY
+    if inner.v != NO_VAL && inner.ty != NO_TY && inner.ty != voidOf(c) {
+        valTy = inner.ty
+    }
+    const thenV = if valTy != NO_TY {
+        inner.v
+    } else {
+        c.voidVal
+    }
+    const keepTop = bindScope(c)
+    setResults2(inout m, thenReg, thenV, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const elseV = if valTy != NO_TY {
+        zeroOf(inout m, inout c, valTy)
+    } else {
+        c.voidVal
+    }
+    setResults2(inout m, elseReg, elseV, c.state)
+    endRegion(inout c)
+    bindRestore(inout c, keepTop)
+    c.state = st0
+    if valTy == NO_TY {
+        const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
+        c.state = valOf(inout m, nv, 1)
+        return badE()
+    }
+    const n = gammaTy(inout m, inout c, run, st0, thenReg, elseReg, valTy)
+    c.state = valOf(inout m, n, 1)
+    return valE(valTy, valOf(inout m, n, 0))
+}
+func lowerBlock(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    const scope = bindScope(c)
+    pos += 1
+    let tail = badE()
+    while pos < c.toks.len && pos <= c.endTok {
+        skipTrivia(c.toks, inout pos)
+        if pos >= c.toks.len || pos > c.endTok {
+            break
+        }
+        if tokIs(c.src, c.toks, pos, "}") {
+            pos += 1
+            break
+        }
+        const before = pos
+        tail = lowerGuardedStmt(inout m, inout c, inout interner, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, ";") {
+            pos += 1
+        }
+        if pos == before {
+            pos += 1
+        }
+    }
+    bindRestore(inout c, scope)
+    return tail
+}
+
+func lowerStmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok {
+        return badE()
+    }
+    if tokIs(c.src, c.toks, pos, "{") {
+        const _ = lowerBlock(inout m, inout c, inout interner, inout pos)
+        return badE()
+    }
+    if tokIs(c.src, c.toks, pos, "let") || tokIs(c.src, c.toks, pos, "const") {
+        return lowerVar(inout m, inout c, inout interner, inout pos)
+    }
+    if tokIs(c.src, c.toks, pos, "return") {
+        return lowerReturn(inout m, inout c, inout interner, inout pos)
+    }
+    if tokIs(c.src, c.toks, pos, "break") || tokIs(c.src, c.toks, pos, "continue") {
+        return lowerEscape(inout m, inout c, inout pos, tokIs(c.src, c.toks, pos, "break"))
+    }
+    if tokIs(c.src, c.toks, pos, "guard") {
+        return lowerGuard(inout m, inout c, inout interner, inout pos)
+    }
+    if tokIs(c.src, c.toks, pos, "while") {
+        return lowerWhile(inout m, inout c, inout interner, inout pos, false)
+    }
+    if tokIs(c.src, c.toks, pos, "loop") {
+        return lowerWhile(inout m, inout c, inout interner, inout pos, true)
+    }
+    if tokIs(c.src, c.toks, pos, "for") {
+        return lowerFor(inout m, inout c, inout interner, inout pos)
+    }
+    if tokIs(c.src, c.toks, pos, "if") {
+        return lowerIfForm(inout m, inout c, inout interner, inout pos, NO_TY, false)
+    }
+    if tokIs(c.src, c.toks, pos, "switch") {
+        return lowerSwitchForm(inout m, inout c, inout interner, inout pos, NO_TY, false)
+    }
+    if tokIs(c.src, c.toks, pos, "defer") || tokIs(c.src, c.toks, pos, "errdefer") || tokIs(c.src, c.toks, pos, "okdefer") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
+            skipBraces(c, inout pos)
+        }
+        return badE()
+    }
+    if tokIs(c.src, c.toks, pos, "throw") || tokIs(c.src, c.toks, pos, ";") {
+        pos += 1
+        return badE()
+    }
+    return lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, false)
+}
+
+func lowerEscape(inout m: KirModule, inout c: LCtx, inout pos: usize, isBreak: bool): EVal ! Alloc {
+    pos += 1
+    skipInline(c.toks, inout pos)
+    if loopTop(c) == 0 {
+        return badE()
+    }
+    const slot = if isBreak {
+        curBrk(c)
+    } else {
+        curCont(c)
+    }
+    storeSlotIdx(inout m, inout c, slot, constBool(inout m, inout c, true))
+    return badE()
+}
+
+func lowerVar(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok {
+        return badE()
+    }
+    const nameSym = c.toks[pos].sym
+    pos += 1
+    let annTy = NO_TY
+    let probe = pos
+    skipTrivia(c.toks, inout probe)
+    if probe < c.toks.len && probe < c.endTok && tokIs(c.src, c.toks, probe, ":") {
+        let after = probe + 1
+        skipTrivia(c.toks, inout after)
+        if after < c.toks.len && after < c.endTok {
+            const end = typeRefEnd(c, after) // A single-token TypeRef is the only shape a scalar annotation has.
+            if end == after + 1 {
+                annTy = scalarOf(c, primTag(tokText(c.src, c.toks[after])))
+            }
+            pos = if end > after + 1 {
+                end
+            } else {
+                after + 1
+            }
+        }
+    }
+    let init = badE()
+    probe = pos
+    skipTrivia(c.toks, inout probe)
+    if probe < c.toks.len && probe < c.endTok && tokIs(c.src, c.toks, probe, "=") {
+        pos = probe + 1
+        skipTrivia(c.toks, inout pos)
+        init = lowerExpr(inout m, inout c, inout interner, inout pos, 1, annTy, true)
+    }
+    let ty = annTy
+    if ty == NO_TY {
+        ty = init.ty
+    }
+    if ty == NO_TY {
+        return badE()
+    }
+    const slot = allocSlotIdx(inout m, inout c, nameSym, ty)
+    let stored = coerce(inout m, inout c, init, ty)
+    if stored == NO_VAL {
+        stored = zeroOf(inout m, inout c, ty)
+    }
+    storeSlotIdx(inout m, inout c, slot, stored)
+    bindPush(inout c, nameSym, slot)
+    return badE()
+}
+
+func lowerReturn(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    pos += 1
+    const kwEnd = pos
+    skipInline(c.toks, inout pos)
+    let hasVal = false
+    if pos < c.toks.len && pos < c.endTok && !hasNewlineBetween(c.toks, kwEnd, pos) && c.toks[pos].kind !=.Newline && !tokIs(c.src, c.toks, pos, "}") && !tokIs(c.src, c.toks, pos, ";") {
+        hasVal = true
+    }
+    if hasVal && c.fnRetTy != NO_TY && c.fnRetTy != voidOf(c) {
+        ensureRetValue(inout m, inout c)
+        const v = lowerExpr(inout m, inout c, inout interner, inout pos, 1, fnRet(c), true)
+        const rt = fnRet(c)
+        const stored = coerce(inout m, inout c, v, rt)
+        storeSlotIdx(inout m, inout c, retVal(c), stored)
+    } else if hasVal {
+        const _ = lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, true)
+    }
+    ensureRetFlag(inout m, inout c)
+    const on = constBool(inout m, inout c, true)
+    storeSlotIdx(inout m, inout c, retFlag(c), on)
+    return badE()
+}
+
+// ------------------------------------------------------------------ if
+// One Gamma per `if`. The statement form yields only the state thread; the value
+// form also yields the merged value, so both shapes share this implementation and
+// an `else if` chain is simply a nested Gamma in the not-taken branch.
+func lowerIfForm(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, want: u32, exprPos: bool): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "const") {
+        return skipBindingForm(inout m, inout c, inout interner, inout pos)
+    }
+    const condE = lowerExpr(inout m, inout c, inout interner, inout pos, 1, boolOf(c), true)
+    const cond = coerce(inout m, inout c, condE, boolOf(c))
+    const st0 = c.state
+    const scope = bindScope(c)
+    let resTy = NO_TY
+    if exprPos {
+        resTy = if want != NO_TY {
+            want
+        } else {
+            NO_TY
+        }
+    }
+    skipTrivia(c.toks, inout pos)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let t1 = badE()
+    if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
+        t1 = lowerBlock(inout m, inout c, inout interner, inout pos)
+    } else {
+        t1 = lowerStmt(inout m, inout c, inout interner, inout pos)
+    }
+    let outTy = voidOf(c)
+    if exprPos {
+        if resTy == NO_TY {
+            resTy = if t1.ty != NO_TY {
+                t1.ty
+            } else {
+                i32Of(c)
+            }
+        }
+        outTy = resTy
+    }
+    const thenV = if exprPos {
+        coerce(inout m, inout c, t1, resTy)
+    } else {
+        c.voidVal
+    }
+    setResults2(inout m, thenReg, thenV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    let alt = pos
+    skipTrivia(c.toks, inout alt)
+    const elseReg = beginStateRegion(inout m, inout c)
+    if alt < c.toks.len && alt <= c.endTok && tokIs(c.src, c.toks, alt, "else") {
+        pos = alt + 1
+        skipTrivia(c.toks, inout pos)
+        let t2 = badE()
+        if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "if") {
+            t2 = lowerIfForm(inout m, inout c, inout interner, inout pos, resTy, exprPos)
+        } else if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "{") {
+            t2 = lowerBlock(inout m, inout c, inout interner, inout pos)
+        } else {
+            t2 = lowerStmt(inout m, inout c, inout interner, inout pos)
+        }
+        const elseV = if exprPos {
+            coerce(inout m, inout c, t2, resTy)
+        } else {
+            c.voidVal
+        }
+        setResults2(inout m, elseReg, elseV, c.state)
+    } else {
+        setResults2(inout m, elseReg, zeroOf(inout m, inout c, outTy), c.state)
+    }
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
+    c.state = valOf(inout m, n, 1)
+    if !exprPos {
+        return badE()
+    }
+    return valE(resTy, valOf(inout m, n, 0))
+}
+
+func skipBindingForm(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && pos < c.endTok {
+        pos += 1
+    }
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, "=") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        const _ = lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, true)
+    }
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, "else") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
+            skipBraces(c, inout pos)
+        }
+    }
+    return badE()
+}
+
+// ------------------------------------------------------------------ guard
+func lowerGuard(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    let cond = constBool(inout m, inout c, true)
+    if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "const") {
+        // `guard const` unwraps an Option, which has no scalar Kir shape: the
+        // guard is taken as satisfied so the fall-through path stays intact.
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && pos < c.endTok {
+            pos += 1
+        }
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && tokIs(c.src, c.toks, pos, "=") {
+            pos += 1
+            skipTrivia(c.toks, inout pos)
+            const _ = lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, true)
+        }
+        cond = constBool(inout m, inout c, false)
+    } else {
+        const condE = lowerExpr(inout m, inout c, inout interner, inout pos, 1, boolOf(c), true)
+        cond = coerce(inout m, inout c, condE, boolOf(c))
+    }
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos > c.endTok || !tokIs(c.src, c.toks, pos, "else") {
+        return badE()
+    }
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    const notCond = boolNot(inout m, inout c, cond)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
+        const _ = lowerBlock(inout m, inout c, inout interner, inout pos)
+    } else {
+        const _ = lowerStmt(inout m, inout c, inout interner, inout pos)
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaVoid(inout m, inout c, notCond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, n, 1)
+    return badE()
+}
+// ------------------------------------------------------------------ loops
+func clearFlags(inout m: KirModule, inout c: LCtx, brk: u32, cont: u32) ! Alloc {
+    const off = constBool(inout m, inout c, false)
+    storeSlotIdx(inout m, inout c, brk, off)
+    storeSlotIdx(inout m, inout c, cont, off)
+}
+
+func runLoopBody(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, brk: u32, cont: u32) ! Alloc {
+    const scope = bindScope(c)
+    loopPush(inout c, brk, cont)
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
+        const _ = lowerBlock(inout m, inout c, inout interner, inout pos)
+    } else {
+        const _ = lowerStmt(inout m, inout c, inout interner, inout pos)
+    }
+    loopPop(inout c)
+    bindRestore(inout c, scope)
+}
+
+// Theta tail: body results are [state, continue] with the Bool at index 1, so the
+// Theta carries only the state token and its init/result arities agree.
+func loopContinue(inout m: KirModule, inout c: LCtx, brk: u32, keep: u32): u32 ! Alloc {
+    const broken = loadSlotIdx(inout m, inout c, brk)
+    let next = boolNot(inout m, inout c, broken)
+    if keep != NO_VAL {
+        next = boolAnd(inout m, inout c, next, keep)
+    }
+    if c.retFlag != NO_SLOT {
+        const returned = loadSlotIdx(inout m, inout c, retFlag(c))
+        next = boolAndNot(inout m, inout c, next, returned)
+    }
+    return next
+}
+
+func lowerWhile(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, bareLoop: bool): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    ensureRetFlag(inout m, inout c)
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    clearFlags(inout m, inout c, brk, cont)
+    const baseState = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    if bareLoop {
+        runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont)
+        const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
+        setResults2(inout m, bodyReg, c.state, bareNext)
+    } else {
+        const condE = lowerExpr(inout m, inout c, inout interner, inout pos, 1, boolOf(c), true)
+        const cond = coerce(inout m, inout c, condE, boolOf(c))
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        const whileNext = loopContinue(inout m, inout c, brk, cond)
+        setResults2(inout m, bodyReg, c.state, whileNext)
+    }
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    return badE()
+}
+
+func lowerFor(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    let nameSym: u32 = 0
+    if pos < c.toks.len && pos < c.endTok && c.toks[pos].kind ==.Ident {
+        nameSym = c.toks[pos].sym
+        pos += 1
+    }
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "in") {
+        pos += 1
+    }
+    skipTrivia(c.toks, inout pos)
+    const start = lowerExpr(inout m, inout c, inout interner, inout pos, 3, NO_TY, true)
+    skipTrivia(c.toks, inout pos)
+    let incl = false
+    if pos < c.toks.len && pos < c.endTok && isRangeOp(tokText(c.src, c.toks[pos])) {
+        incl = strEq(tokText(c.src, c.toks[pos]), "..=")
+        pos += 1
+    }
+    skipTrivia(c.toks, inout pos)
+    const endE = lowerExpr(inout m, inout c, inout interner, inout pos, 3, operandHint(start), true)
+    let loopTy = NO_TY
+    if start.lit != LIT_NONE && endE.ty != NO_TY {
+        loopTy = endE.ty
+    } else if start.ty != NO_TY {
+        loopTy = start.ty
+    } else {
+        loopTy = endE.ty
+    }
+    if loopTy == NO_TY || !isIntTy(inout m, loopTy) {
+        loopTy = i32Of(c)
+    }
+    const startV = coerce(inout m, inout c, start, loopTy)
+    const endV = coerce(inout m, inout c, endE, loopTy)
+    skipTrivia(c.toks, inout pos)
+    ensureRetFlag(inout m, inout c)
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cur = allocSlotIdx(inout m, inout c, 0, loopTy)
+    const bind = allocSlotIdx(inout m, inout c, nameSym, loopTy)
+    storeSlotIdx(inout m, inout c, cur, startV)
+    storeSlotIdx(inout m, inout c, bind, startV)
+    clearFlags(inout m, inout c, brk, cont)
+    const baseState = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    const scope = bindScope(c)
+    if nameSym != 0 {
+        bindPush(inout c, nameSym, bind)
+    }
+    // The cursor is separate from the binding, so writing to the loop variable
+    // inside the body cannot corrupt the iteration bounds.
+    const curV = loadSlotIdx(inout m, inout c, cur)
+    const cond = cmpOp(inout m, inout c, if incl {
+        KOP_CMP_SLE
+    } else {
+        KOP_CMP_SLT
+    }, curV, endV)
+    storeSlotIdx(inout m, inout c, bind, curV)
+    const st0 = c.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+    let next = loopContinue(inout m, inout c, brk, cond)
+    if incl {
+        // An inclusive bound runs its last value once and then stops, which also
+        // keeps a cursor sitting on the type maximum from wrapping back in range.
+        next = boolAnd(inout m, inout c, next, cmpOp(inout m, inout c, KOP_CMP_NE, curV, endV))
+    }
+    const one = constInt(inout m, inout c, loopTy, 1, 0)
+    storeSlotIdx(inout m, inout c, cur, binOp(inout m, inout c, KOP_ADD_WRAP, curV, one, loopTy))
+    setResults2(inout m, bodyReg, c.state, next)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    return badE()
+}
+// ------------------------------------------------------------------ switch
+func lowerSwitchForm(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, want: u32, exprPos: bool): EVal ! Alloc {
+    pos += 1
+    skipTrivia(c.toks, inout pos)
+    if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "move") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+    }
+    const scrut = lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, true)
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok || !tokIs(c.src, c.toks, pos, "{") {
+        return badE()
+    }
+    pos += 1
+    let pats = List<Pat>.new()
+    defer {
+        (move pats).free()
+    }
+    let arms = List<Arm>.new()
+    defer {
+        (move arms).free()
+    }
+    while pos < c.toks.len && pos < c.endTok {
+        skipTrivia(c.toks, inout pos)
+        if pos >= c.toks.len || pos >= c.endTok {
+            break
+        }
+        if tokIs(c.src, c.toks, pos, "}") {
+            pos += 1
+            break
+        }
+        const patStart = pats.len()
+        pos = collectPatterns(c, pos, c.endTok, inout pats)
+        skipTrivia(c.toks, inout pos)
+        if pos >= c.toks.len || pos >= c.endTok {
+            break
+        }
+        if !tokIs(c.src, c.toks, pos, "=>") {
+            pos += 1
+            continue
+        }
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        const bodyStart = pos
+        const bodyEnd = armBodyEnd(c, pos, c.endTok)
+        arms.push(Arm { patStart: patStart.toU32(), patCount: (pats.len() - patStart).toU32(), bodyStart: bodyStart, bodyEnd: bodyEnd })
+        pos = if bodyEnd > pos {
+            bodyEnd
+        } else {
+            pos + 1
+        }
+    }
+    if arms.len() == 0 {
+        return badE()
+    }
+    let resTy = NO_TY
+    if exprPos {
+        resTy = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+    }
+    const outTy = if exprPos {
+        resTy
+    } else {
+        voidOf(c)
+    }
+    return switchChain(inout m, inout c, inout interner, scrut, arms, pats, 0, resTy, exprPos, outTy)
+}
+
+// Right-nested Gamma chain: arm i runs when one of its patterns matches,
+// otherwise control falls through the not-taken branch to arm i+1.
+func switchChain(inout m: KirModule, inout c: LCtx, inout interner: Interner, scrut: EVal, arms: List<Arm>, pats: List<Pat>, idx: usize, resTy: u32, exprPos: bool, outTy: u32): EVal ! Alloc {
+    const asl = arms.asSlice()
+    if idx >= asl.len {
+        if !exprPos {
+            return badE()
+        }
+        return valE(resTy, zeroOf(inout m, inout c, resTy))
+    }
+    const arm = asl[idx]
+    const cond = patternCond(inout m, inout c, scrut, pats, arm.patStart, arm.patCount)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const armVal = armBody(inout m, inout c, inout interner, arm, resTy, exprPos)
+    const thenV = if exprPos {
+        coerce(inout m, inout c, armVal, resTy)
+    } else {
+        c.voidVal
+    }
+    setResults2(inout m, thenReg, thenV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const rest = switchChain(inout m, inout c, inout interner, scrut, arms, pats, idx + 1, resTy, exprPos, outTy)
+    const elseV = if exprPos {
+        coerce(inout m, inout c, rest, resTy)
+    } else {
+        c.voidVal
+    }
+    setResults2(inout m, elseReg, elseV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
+    c.state = valOf(inout m, n, 1)
+    if !exprPos {
+        return badE()
+    }
+    return valE(resTy, valOf(inout m, n, 0))
+}
+
+func armBody(inout m: KirModule, inout c: LCtx, inout interner: Interner, arm: Arm, resTy: u32, exprPos: bool): EVal ! Alloc {
+    const saved = c.endTok
+    c.endTok = arm.bodyEnd
+    let pos = arm.bodyStart
+    skipTrivia(c.toks, inout pos)
+    let v = badE()
+    if pos < c.toks.len && pos <= arm.bodyEnd && tokIs(c.src, c.toks, pos, "{") {
+        v = lowerBlock(inout m, inout c, inout interner, inout pos)
+    } else if pos < c.toks.len && (tokIs(c.src, c.toks, pos, "return") || tokIs(c.src, c.toks, pos, "break") || tokIs(c.src, c.toks, pos, "continue") || tokIs(c.src, c.toks, pos, "throw")) {
+        v = lowerStmt(inout m, inout c, inout interner, inout pos)
+    } else if exprPos {
+        v = lowerExpr(inout m, inout c, inout interner, inout pos, 1, resTy, true)
+    } else {
+        v = lowerStmt(inout m, inout c, inout interner, inout pos)
+    }
+    c.endTok = saved
+    return v
+}
+
+// One arm's patterns OR-ed together, each reduced to a Bool over the value the
+// scrutinee already holds.
+func patternCond(inout m: KirModule, inout c: LCtx, scrut: EVal, pats: List<Pat>, start: u32, count: u32): u32 ! Alloc {
+    const sl = pats.asSlice()
+    const base = start.toUsize()
+    let any: u32 = NO_VAL
+    for k in 0..count.toUsize() {
+        const p = sl[base + k]
+        let one: u32 = NO_VAL
+        if p.kind == PAT_WILD {
+            one = constBool(inout m, inout c, true)
+        } else if p.kind == PAT_BOOL && scrut.ty == boolOf(c) && p.lo <= 1 {
+            one = cmpOp(inout m, inout c, KOP_CMP_EQ, scrut.v, constBool(inout m, inout c, p.lo != 0))
+        } else if (p.kind == PAT_INT || p.kind == PAT_RANGE) && scrut.v != NO_VAL && isIntTy(inout m, scrut.ty) {
+            one = intPatternCond(inout m, inout c, scrut, p)
+        } else {
+            // Variant, string and binding patterns are outside this domain, and an
+            // arm that can never match keeps the surrounding chain total.
+            one = constBool(inout m, inout c, false)
+        }
+        any = if any == NO_VAL {
+            one
+        } else {
+            boolOr(inout m, inout c, any, one)
+        }
+    }
+    if any == NO_VAL {
+        return constBool(inout m, inout c, false)
+    }
+    return any
+}
+func intPatternCond(inout m: KirModule, inout c: LCtx, scrut: EVal, p: Pat): u32 ! Alloc {
+    if p.kind == PAT_INT {
+        return cmpOp(inout m, inout c, KOP_CMP_EQ, scrut.v, constInt(inout m, inout c, scrut.ty, p.lo, p.hi))
+    }
+    const ge = cmpOp(inout m, inout c, KOP_CMP_SGE, scrut.v, constInt(inout m, inout c, scrut.ty, p.lo, p.hi))
+    const hiOp: u32 = if p.incl {
+        KOP_CMP_SLE
+    } else {
+        KOP_CMP_SLT
+    }
+    const lt = cmpOp(inout m, inout c, hiOp, scrut.v, constInt(inout m, inout c, scrut.ty, p.top, p.topHi))
+    return boolAnd(inout m, inout c, ge, lt)
+}
+
+func collectPatterns(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize ! Alloc {
+    let pos = from
+    let steps: usize = 0
+    while pos < stop && steps < 512 {
+        steps += 1
+        skipTrivia(c.toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(c.src, c.toks, pos, "=>") || tokIs(c.src, c.toks, pos, "}") {
+            return pos
+        }
+        if tokIs(c.src, c.toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        const before = pos
+        pos = onePattern(c, pos, stop, inout pats)
+        if pos <= before {
+            pos = before + 1
+        }
+    }
+    return pos
+}
+
+func onePattern(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize ! Alloc {
+    let pos = from
+    skipTrivia(c.toks, inout pos)
+    if pos >= stop {
+        return pos
+    }
+    const t = c.toks[pos]
+    if t.kind ==.Ident && strEq(tokText(c.src, t), "_") {
+        pats.push(Pat { kind: PAT_WILD, lo: 0, hi: 0, top: 0, topHi: 0, incl: false })
+        return pos + 1
+    }
+    if tokIs(c.src, c.toks, pos, "true") || tokIs(c.src, c.toks, pos, "false") {
+        const on = tokIs(c.src, c.toks, pos, "true")
+        pats.push(Pat { kind: PAT_BOOL, lo: if on {
+            1
+        } else {
+            0
+        }, hi: 0, top: 0, topHi: 0, incl: false })
+        return pos + 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if t.kind ==.IntLit || t.kind ==.ByteLit {
+        lo = if t.kind ==.ByteLit {
+            tokByte(c, pos)
+        } else {
+            tokMagnitude(c, pos)
+        }
+        pos += 1
+    } else if tokIs(c.src, c.toks, pos, "-") {
+        let n = pos + 1
+        skipTrivia(c.toks, inout n)
+        if n >= stop || (c.toks[n].kind !=.IntLit && c.toks[n].kind !=.ByteLit) {
+            return pos + 1
+        }
+        lo = if c.toks[n].kind ==.ByteLit {
+            tokByte(c, n)
+        } else {
+            tokMagnitude(c, n)
+        }
+        hi = negHi(lo, 0)
+        lo = negLo(lo)
+        pos = n + 1
+    } else {
+        pats.push(Pat { kind: PAT_NONE, lo: 0, hi: 0, top: 0, topHi: 0, incl: false })
+        return pos + 1
+    }
+    let after = pos
+    skipTrivia(c.toks, inout after)
+    if after >= stop || !isRangeOp(tokText(c.src, c.toks[after])) {
+        pats.push(Pat { kind: PAT_INT, lo: lo, hi: hi, top: 0, topHi: 0, incl: false })
+        return pos
+    }
+    const inclusive = strEq(tokText(c.src, c.toks[after]), "..=")
+    let b = after + 1
+    skipTrivia(c.toks, inout b)
+    let top: u64 = 0
+    let topHi: u64 = 0
+    if b < stop && (c.toks[b].kind ==.IntLit || c.toks[b].kind ==.ByteLit) {
+        top = if c.toks[b].kind ==.ByteLit {
+            tokByte(c, b)
+        } else {
+            tokMagnitude(c, b)
+        }
+        b += 1
+    } else if b < stop && tokIs(c.src, c.toks, b, "-") {
+        let n = b + 1
+        skipTrivia(c.toks, inout n)
+        if n < stop && (c.toks[n].kind ==.IntLit || c.toks[n].kind ==.ByteLit) {
+            top = if c.toks[n].kind ==.ByteLit {
+                tokByte(c, n)
+            } else {
+                tokMagnitude(c, n)
+            }
+            topHi = negHi(top, 0)
+            top = negLo(top)
+            b = n + 1
+        } else {
+            b = after
+        }
+    } else {
+        b = after
+    }
+    pats.push(Pat { kind: PAT_RANGE, lo: lo, hi: hi, top: top, topHi: topHi, incl: inclusive })
+    return b
+}
+
+export func fnRet(c: LCtx): u32 => c.fnRetTy
+
+export func retFlag(c: LCtx): u32 => c.retFlag
+
+export func retVal(c: LCtx): u32 => c.retVal // ------------------------------------------------------------------ entry points
+
+// Lowers the whole body of one function, block-shaped or `=> expr`.
+export func lowerFuncBody(inout m: KirModule, inout c: LCtx, inout interner: Interner, bodyTok: usize, isArrow: bool, endTok: usize): EVal ! Alloc {
+    const saved = c.endTok
+    c.endTok = endTok
+    let pos = bodyTok
+    let tail = badE()
+    if isArrow {
+        tail = lowerExpr(inout m, inout c, inout interner, inout pos, 1, fnRet(c), true)
+    } else {
+        tail = lowerBlock(inout m, inout c, inout interner, inout pos)
+    }
+    c.endTok = saved
+    return tail
+}
+
+// Root-region tail: the early-return Gamma selects the recorded return value over
+// the fall-through tail whenever a nested `return` fired.
+export func selectEarlyReturn(inout m: KirModule, inout c: LCtx, tail: EVal): u32 ! Alloc {
+    if c.retVal == NO_SLOT {
+        return coerce(inout m, inout c, tail, fnRet(c))
+    }
+    const cond = loadSlotIdx(inout m, inout c, retFlag(c))
+    const st0 = c.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    const rv = loadSlotIdx(inout m, inout c, retVal(c))
+    setResults2(inout m, thenReg, rv, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const tv = coerce(inout m, inout c, tail, fnRet(c))
+    setResults2(inout m, elseReg, tv, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, fnRet(c))
+    c.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
