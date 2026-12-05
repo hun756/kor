@@ -434,10 +434,11 @@ impl<'a> Formatter<'a> {
 
     fn open_brace(&mut self, token: &SyntaxToken<kor_syntax::KorLanguage>) {
         let parent = token.parent().map(|node| node.kind());
-        let inline = matches!(
-            parent,
-            Some(SyntaxKind::StructLitExpr | SyntaxKind::ImportList)
-        );
+        let inline = match parent {
+            Some(SyntaxKind::StructLitExpr) => true,
+            Some(SyntaxKind::ImportList) => import_list_fits_inline(token),
+            _ => false,
+        };
         if !self.out.at_line_start() {
             self.out.space();
         }
@@ -498,6 +499,12 @@ impl<'a> Formatter<'a> {
     }
 
     fn comma_is_inline(&self, token: &SyntaxToken<kor_syntax::KorLanguage>) -> bool {
+        if token
+            .parent()
+            .is_some_and(|node| node.kind() == SyntaxKind::ImportList)
+        {
+            return matches!(self.braces.last(), Some(Brace::Inline));
+        }
         token.parent_ancestors().any(|node| {
             matches!(
                 node.kind(),
@@ -508,7 +515,6 @@ impl<'a> Formatter<'a> {
                     | SyntaxKind::VariantPayload
                     | SyntaxKind::StructLitExpr
                     | SyntaxKind::ArrayLitExpr
-                    | SyntaxKind::ImportList
                     | SyntaxKind::AttrArgs
             )
         })
@@ -517,6 +523,41 @@ impl<'a> Formatter<'a> {
 
 fn node_start(node: &kor_syntax::KorNode) -> u32 {
     node.text_range().start().into()
+}
+
+const IMPORT_INLINE_LIMIT: usize = 90;
+
+fn import_list_fits_inline(lbrace: &SyntaxToken<kor_syntax::KorLanguage>) -> bool {
+    let Some(import_list) = lbrace.parent() else {
+        return true;
+    };
+    let target = import_list
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::ImportDecl)
+        .unwrap_or(import_list);
+    let mut width = 0usize;
+    let mut prev_was_code = false;
+    for tok in target
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+    {
+        match tok.kind() {
+            SyntaxKind::Whitespace | SyntaxKind::Eof => continue,
+            SyntaxKind::LineComment | SyntaxKind::DocComment | SyntaxKind::BlockComment => {
+                return false;
+            }
+            _ => {}
+        }
+        if prev_was_code {
+            width += 1;
+        }
+        width += tok.text().len();
+        if width > IMPORT_INLINE_LIMIT {
+            return false;
+        }
+        prev_was_code = true;
+    }
+    true
 }
 
 fn in_kind(token: &SyntaxToken<kor_syntax::KorLanguage>, kind: SyntaxKind) -> bool {
@@ -592,5 +633,21 @@ mod tests {
         assert!(text.contains("): bool ! Alloc {"), "{text}");
         assert!(text.contains("const b = !flag"), "{text}");
         assert!(text.contains("return !b"), "{text}");
+    }
+
+    #[test]
+    fn long_import_lists_wrap_across_lines_while_short_ones_stay_inline() {
+        let source = "import std.str { Str, strEq }\nimport kir.expr { EVal, LCtx, NO_ITEM, NO_SLOT, NO_TY, NO_VAL, allocSlotIdx, badE, bindFind, bindPush }\n";
+        let text = formatted(source).unwrap_or_default();
+        assert!(text.contains("import std.str { Str, strEq }\n"), "{text}");
+        assert!(
+            text.contains("import kir.expr {\n    EVal,\n    LCtx,\n"),
+            "{text}"
+        );
+        assert_eq!(
+            formatted(&text).unwrap_or_default(),
+            text,
+            "second pass must be a no-op"
+        );
     }
 }
