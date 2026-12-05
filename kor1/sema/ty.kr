@@ -1,0 +1,221 @@
+@profile(.native)
+module sema.ty
+
+import std.str { Str }
+import std.list { List }
+
+export type TyId = u32
+
+export meta const TY_NONE: u32 = 0xFFFFFFFF
+
+export enum TyKind: u8 {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    IntLit,
+    FloatLit,
+    NullLit,
+    Aggregate,
+    Enum,
+    Slice,
+    Array,
+    Ptr,
+    Option,
+    TypeParam,
+    Unknown,
+    Error
+}
+
+export meta const TY_VOID: u32 = 0
+export meta const TY_BOOL: u32 = 1
+export meta const TY_I8: u32 = 2
+export meta const TY_I16: u32 = 3
+export meta const TY_I32: u32 = 4
+export meta const TY_I64: u32 = 5
+export meta const TY_ISIZE: u32 = 6
+export meta const TY_U8: u32 = 7
+export meta const TY_U16: u32 = 8
+export meta const TY_U32: u32 = 9
+export meta const TY_U64: u32 = 10
+export meta const TY_USIZE: u32 = 11
+export meta const TY_F32: u32 = 12
+export meta const TY_F64: u32 = 13
+export meta const TY_INTLIT: u32 = 14
+export meta const TY_FLOATLIT: u32 = 15
+export meta const TY_NULLLIT: u32 = 16
+export meta const TY_UNKNOWN: u32 = 17
+export meta const TY_ERROR: u32 = 18
+
+export struct TyNode {
+    export kind: TyKind
+    export data: u32
+    export inner: TyId
+    export isMut: bool
+}
+
+export func plainTy(k: TyKind): TyNode => TyNode { kind: k, data: 0, inner: TY_NONE, isMut: false }
+
+// Aggregate/Enum/TypeParam carry the declaring symbol in `data` and no element type.
+export func namedTy(k: TyKind, sym: u32): TyNode =>
+    TyNode { kind: k, data: sym, inner: TY_NONE, isMut: false }
+
+// Wrapper nodes keep their element type in `inner`; Array also keeps its length in `data`.
+export func wrappedTy(k: TyKind, inner: TyId, data: u32, isMut: bool): TyNode =>
+    TyNode { kind: k, inner, data, isMut }
+
+func tyNodeEq(a: TyNode, b: TyNode): bool =>
+    a.kind == b.kind && a.data == b.data && a.inner == b.inner && a.isMut == b.isMut
+
+func isLitKind(k: TyKind): bool => switch k {
+    .IntLit, .FloatLit, .NullLit => true
+    _ => false
+}
+
+func seedPrimitives(): List<TyNode> ! Alloc {
+    let nodes = List<TyNode>.withCapacity(32)
+    nodes.push(plainTy(.Void))
+    nodes.push(plainTy(.Bool))
+    nodes.push(plainTy(.I8))
+    nodes.push(plainTy(.I16))
+    nodes.push(plainTy(.I32))
+    nodes.push(plainTy(.I64))
+    nodes.push(plainTy(.Isize))
+    nodes.push(plainTy(.U8))
+    nodes.push(plainTy(.U16))
+    nodes.push(plainTy(.U32))
+    nodes.push(plainTy(.U64))
+    nodes.push(plainTy(.Usize))
+    nodes.push(plainTy(.F32))
+    nodes.push(plainTy(.F64))
+    nodes.push(plainTy(.IntLit))
+    nodes.push(plainTy(.FloatLit))
+    nodes.push(plainTy(.NullLit))
+    nodes.push(plainTy(.Unknown))
+    nodes.push(plainTy(.Error))
+    return move nodes
+}
+
+// Flat arena: node index *is* the TyId, so ids stay POD-comparable and the pool
+// owns every node for the lifetime of the SemaProgram.
+export linear class TyPool {
+    export nodes: List<TyNode>
+
+    export static func new(): TyPool ! Alloc {
+        return TyPool { nodes: seedPrimitives() }
+    }
+
+    export func get(id: TyId): TyNode {
+        const nodes = this.nodes.asSlice()
+        const idx = id.toUsize()
+        if idx >= nodes.len { return plainTy(.Error) }
+        return nodes[idx]
+    }
+
+    export inout func intern(node: TyNode): TyId ! Alloc {
+        const found = this.findMatch(node)
+        if found != TY_NONE { return found }
+        this.nodes.push(node)
+        return (this.nodes.len() - 1).toU32()
+    }
+
+    func findMatch(node: TyNode): TyId {
+        const nodes = this.nodes.asSlice()
+        for i in 0..nodes.len {
+            if tyNodeEq(nodes[i], node) { return i.toU32() }
+        }
+        return TY_NONE
+    }
+
+    export move func free() {
+        (move this.nodes).free()
+        consume(move this)
+    }
+}
+
+export func primitiveTyId(name: Str): TyId => switch name {
+    "void" => TY_VOID
+    "unit" => TY_VOID
+    "bool" => TY_BOOL
+    "i8" => TY_I8
+    "i16" => TY_I16
+    "i32" => TY_I32
+    "i64" => TY_I64
+    "isize" => TY_ISIZE
+    "u8" => TY_U8
+    "u16" => TY_U16
+    "u32" => TY_U32
+    "u64" => TY_U64
+    "usize" => TY_USIZE
+    "f32" => TY_F32
+    "f64" => TY_F64
+    _ => TY_NONE
+}
+
+export func isIntKind(k: TyKind): bool => switch k {
+    .I8, .I16, .I32, .I64, .Isize, .U8, .U16, .U32, .U64, .Usize => true
+    _ => false
+}
+
+export func isFloatKind(k: TyKind): bool => switch k {
+    .F32, .F64 => true
+    _ => false
+}
+
+export func isNumericKind(k: TyKind): bool => isIntKind(k) || isFloatKind(k)
+
+export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
+    if expected == actual { return true }
+    const e = pool.get(expected)
+    const a = pool.get(actual)
+
+    if e.kind == .Error || a.kind == .Error { return true }
+    if e.kind == .Unknown || a.kind == .Unknown { return true }
+    if e.kind == .TypeParam || a.kind == .TypeParam { return true }
+
+    if a.kind == .IntLit && isIntKind(e.kind) { return true }
+    if a.kind == .FloatLit && isFloatKind(e.kind) { return true }
+
+    if e.kind == .Option {
+        if a.kind == .NullLit { return true }
+        if a.kind == .Option { return tyCompatible(pool, e.inner, a.inner) }
+        return tyCompatible(pool, e.inner, actual)
+    }
+
+    if e.kind == .Slice {
+        if e.isMut {
+            return a.kind == .Slice && a.isMut && tyCompatible(pool, e.inner, a.inner)
+        }
+        if a.kind == .Slice || a.kind == .Array { return tyCompatible(pool, e.inner, a.inner) }
+        return false
+    }
+
+    if e.kind == .Ptr {
+        if e.isMut { return a.kind == .Ptr && a.isMut && tyCompatible(pool, e.inner, a.inner) }
+        return a.kind == .Ptr && tyCompatible(pool, e.inner, a.inner)
+    }
+
+    return false
+}
+
+export func unifyBranchTypes(pool: TyPool, a: TyId, b: TyId): TyId {
+    if a == b { return a }
+    const na = pool.get(a)
+    const nb = pool.get(b)
+    if na.kind == .Error || na.kind == .Unknown { return b }
+    if nb.kind == .Error || nb.kind == .Unknown { return a }
+    if isLitKind(na.kind) && tyCompatible(pool, b, a) { return b }
+    if isLitKind(nb.kind) && tyCompatible(pool, a, b) { return a }
+    if tyCompatible(pool, a, b) && tyCompatible(pool, b, a) { return a }
+    return TY_UNKNOWN
+}

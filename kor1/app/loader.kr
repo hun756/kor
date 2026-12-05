@@ -12,6 +12,7 @@ import syntax.parser { parseFile }
 import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, parseWorkspace }
 import sema.check { SemaProgram, ingestModule, checkWorkspace }
+import sema.body { checkModuleBodies }
 import sema.diag { SemaDiag }
 
 export linear class CheckResult {
@@ -24,6 +25,59 @@ export linear class CheckResult {
 
     export move func free() {
         (move this.diags).free()
+        consume(move this)
+    }
+}
+
+// Flat record of every file Pass 1 read, so Pass 2 can re-parse bodies without
+// holding a list of live SyntaxTree values. Paths are concatenated into one
+// buffer and addressed by (offset, length).
+export linear class LoadedFiles {
+    export paths: StrBuf
+    export offsets: List<usize>
+    export lens: List<usize>
+    export modIdxs: List<u32>
+
+    export static func new(): LoadedFiles ! Alloc {
+        return LoadedFiles {
+            paths: StrBuf.new(),
+            offsets: List<usize>.withCapacity(8),
+            lens: List<usize>.withCapacity(8),
+            modIdxs: List<u32>.withCapacity(8)
+        }
+    }
+
+    export func count(): usize => this.offsets.len()
+
+    export inout func add(path: Str, modIdx: u32) ! Alloc {
+        const off = this.paths.len()
+        this.paths.pushStr(path)
+        this.offsets.push(off)
+        this.lens.push(path.len)
+        this.modIdxs.push(modIdx)
+    }
+
+    // Re-reads the buffer every time: `pushStr` may move it.
+    export func pathAt(i: usize): Str {
+        const offs = this.offsets.asSlice()
+        const lens = this.lens.asSlice()
+        if i >= offs.len { return "" }
+        const start = offs[i]
+        const stop = start + lens[i]
+        return this.paths.asStr()[start..stop]
+    }
+
+    export func modAt(i: usize): u32 {
+        const mods = this.modIdxs.asSlice()
+        if i >= mods.len { return 0 }
+        return mods[i]
+    }
+
+    export move func free() {
+        (move this.paths).free()
+        (move this.offsets).free()
+        (move this.lens).free()
+        (move this.modIdxs).free()
         consume(move this)
     }
 }
@@ -122,7 +176,8 @@ func loadCandidate(
     inout prog: SemaProgram,
     inout interner: Interner,
     inout pending: List<u32>,
-    inout seen: SymMap<u32>
+    inout seen: SymMap<u32>,
+    inout files: LoadedFiles
 ): i32 ! Alloc + Fs {
     if root.len == 0 { return -1 }
 
@@ -136,7 +191,27 @@ func loadCandidate(
     if !fileExists(path.asStr()) { return -1 }
     const data = readIfExists(path.asStr())
     defer { (move data).free() }
-    return loadSourceText(inout prog, data.asSlice(), inout interner, inout pending, inout seen)
+    return ingestCandidate(inout prog, data.asSlice(), path.asStr(), inout interner, inout pending, inout seen, inout files)
+}
+
+// One BFS step: read the file, ingest it, and remember where it came from so
+// Pass 2 can find the same source again.
+func ingestCandidate(
+    inout prog: SemaProgram,
+    src: Str,
+    path: Str,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>,
+    inout files: LoadedFiles
+): i32 ! Alloc {
+    const before = prog.modules.len()
+    const code = loadSourceText(inout prog, src, inout interner, inout pending, inout seen)
+    if prog.modules.len() > before {
+        const modIdx = (prog.modules.len() - 1).toU32()
+        files.add(path, modIdx)
+    }
+    return code
 }
 
 func tryLoadModule(
@@ -146,22 +221,23 @@ func tryLoadModule(
     inout prog: SemaProgram,
     inout interner: Interner,
     inout pending: List<u32>,
-    inout seen: SymMap<u32>
+    inout seen: SymMap<u32>,
+    inout files: LoadedFiles
 ): i32 ! Alloc + Fs {
     let rel = StrBuf.new()
     defer { (move rel).free() }
     buildRelPath(modPath, inout rel)
     const relStr = rel.asStr()
 
-    const r1 = loadCandidate(wsRoot, relStr, ".kr", inout prog, inout interner, inout pending, inout seen)
+    const r1 = loadCandidate(wsRoot, relStr, ".kr", inout prog, inout interner, inout pending, inout seen, inout files)
     if r1 != -1 { return r1 }
 
     if entryDir.len > 0 && !strEq(entryDir, wsRoot) {
-        const r2 = loadCandidate(entryDir, relStr, ".kr", inout prog, inout interner, inout pending, inout seen)
+        const r2 = loadCandidate(entryDir, relStr, ".kr", inout prog, inout interner, inout pending, inout seen, inout files)
         if r2 != -1 { return r2 }
     }
 
-    return loadCandidate(wsRoot, relStr, "/mod.kr", inout prog, inout interner, inout pending, inout seen)
+    return loadCandidate(wsRoot, relStr, "/mod.kr", inout prog, inout interner, inout pending, inout seen, inout files)
 }
 
 func loadManifest(root: Str, inout interner: Interner): WsManifest ! Alloc + Fs {
@@ -175,6 +251,27 @@ func loadManifest(root: Str, inout interner: Interner): WsManifest ! Alloc + Fs 
     const data = readIfExists(path.asStr())
     defer { (move data).free() }
     return parseWorkspace(data.asSlice(), inout interner)
+}
+
+// Pass 2 — re-read each recorded file, re-parse it, and run the body checker.
+// Only reached when Pass 1 found nothing, so signature and wall errors are never
+// mixed with body diagnostics.
+func checkLoadedBodies(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    files: LoadedFiles,
+    inout diags: List<SemaDiag>
+) ! Alloc + Fs {
+    const count = files.count()
+    for i in 0..count {
+        const path = files.pathAt(i)
+        const modIdx = files.modAt(i)
+        const data = readIfExists(path)
+        defer { (move data).free() }
+        const tree = parseFile(data.asSlice(), inout interner)
+        defer { (move tree).free() }
+        checkModuleBodies(data.asSlice(), tree, inout prog, modIdx, inout interner, inout diags)
+    }
 }
 
 export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs {
@@ -204,11 +301,13 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
     defer { (move pending).free() }
     let seen = SymMap<u32>.new()
     defer { (move seen).free() }
+    let files = LoadedFiles.new()
+    defer { (move files).free() }
 
     let parseFailed = false
     const entry = readIfExists(entryPath)
     defer { (move entry).free() }
-    if loadSourceText(inout prog, entry.asSlice(), inout interner, inout pending, inout seen) != 0 {
+    if ingestCandidate(inout prog, entry.asSlice(), entryPath, inout interner, inout pending, inout seen, inout files) != 0 {
         parseFailed = true
     }
 
@@ -216,13 +315,16 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
     while qi < pending.len() {
         const modPath = interner.resolve(pending.asSlice()[qi])
         qi += 1
-        const code = tryLoadModule(root, entryDir, modPath, inout prog, inout interner, inout pending, inout seen)
+        const code = tryLoadModule(root, entryDir, modPath, inout prog, inout interner, inout pending, inout seen, inout files)
         if code == 1 || code == 2 {
             parseFailed = true
         }
     }
 
     let diags = checkWorkspace(inout prog, ws, hasWs, inout interner)
+    if !parseFailed && diags.len() == 0 {
+        checkLoadedBodies(inout prog, inout interner, files, inout diags)
+    }
     return CheckResult {
         diags: move diags,
         moduleCount: prog.modules.len().toI32(),
@@ -231,4 +333,28 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         parseFailed,
         entryMissing: false
     }
+}
+
+// Single-module body proof for in-memory sources: no file system access, so a
+// caller can assert on the diagnostics a snippet produces.
+export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDiag> ! Alloc {
+    let prog = SemaProgram.new()
+    defer { (move prog).free() }
+    let pending = List<u32>.withCapacity(4)
+    defer { (move pending).free() }
+    let seen = SymMap<u32>.new()
+    defer { (move seen).free() }
+    const ws = parseWorkspace("", inout interner)
+    defer { (move ws).free() }
+
+    let files = LoadedFiles.new()
+    defer { (move files).free() }
+    const code = ingestCandidate(inout prog, src, "<memory>", inout interner, inout pending, inout seen, inout files)
+    let diags = checkWorkspace(inout prog, ws, false, inout interner)
+    if code == 0 && diags.len() == 0 {
+        const tree = parseFile(src, inout interner)
+        defer { (move tree).free() }
+        checkModuleBodies(src, tree, inout prog, 0, inout interner, inout diags)
+    }
+    return move diags
 }
