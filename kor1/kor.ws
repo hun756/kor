@@ -28,8 +28,13 @@ workspace "kor1" {
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
+    layer kir {
+        modules = ["kir.types", "kir.encode", "kir.expr", "kir.ctrl", "kir.lower"]
+        allow = ["std", "syntax", "hir", "sema"]
+        ceilings = ["-Io", "-Fs"]
+    }
     layer app {
         modules = ["app.loader", "app.main"]
-        allow = ["sys", "std", "syntax", "hir", "ws", "sema"]
+        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "kir"]
     }
 }

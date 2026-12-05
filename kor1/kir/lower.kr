@@ -1,0 +1,368 @@
+// Sema + CST -> KirModule for kor1. Two passes per module: registration first
+// (every supported top-level signature becomes a lambda with a placeholder root
+// region), bodies second, so forward and mutually recursive calls resolve
+// against already-known lambda ids.
+//
+// The lowering covers the scalar type domain: void, bool, the eight fixed-width
+// integers and isize/usize. A signature outside that domain is left out of the
+// module instead of being emitted half-lowered, and a call whose callee did not
+// survive registration collapses to a typed zero so the rest of the body still
+// verifies. KirLambda carries no visibility field on the KBC2 wire, so `export`
+// changes nothing here: every top-level function becomes a module lambda.
+@profile(.native)
+module kir.lower
+
+import std.str { Str }
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { NodeKind }
+import syntax.tree { SyntaxTree }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import hir.types { HirItemKind }
+import sema.check { ParamMode, SemaProgram }
+import kir.expr {
+    LCtx,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL,
+    addLambda,
+    allocSlotIdx,
+    allocVal,
+    assembleRegions,
+    badE,
+    bindPush,
+    beginRegion,
+    coerce,
+    endRegion,
+    initTypes,
+    internFnSig,
+    memStore,
+    attachViews,
+    newCtx,
+    resetFrame,
+    retOf,
+    setItemRet,
+    setResults2,
+    slotP,
+    tyToKir,
+    valE,
+    voidOf
+}
+import kir.ctrl { ensureRetFlag, lowerFuncBody, selectEarlyReturn }
+import kir.types { KirModule }
+
+meta const PROFILE_NATIVE: u32 = 1
+
+meta const ROOT_NODE: u32 = 0
+
+export func lowerProgramToKir(src: Str, tree: SyntaxTree, prog: SemaProgram, modIdx: u32, inout interner: Interner): KirModule ! Alloc {
+    let m = KirModule.new()
+    if modIdx.toUsize() < prog.modules.len() {
+        const toks = tree.tokens.asSlice()
+        const nodes = tree.nodes.asSlice()
+        const items = prog.items.asSlice()
+        const sparams = prog.params.asSlice()
+        const mods = prog.modules.asSlice()
+        const imports = prog.imports.asSlice()
+        const selectors = prog.selectors.asSlice()
+        const tyNodes = prog.pool.nodes.asSlice()
+        let c = newCtx(modIdx, items.len, toks.len)
+        attachViews(inout c, src, toks, nodes, items, sparams, mods, imports, selectors, tyNodes)
+        defer {
+            (move c).free()
+        }
+        m.nameSym = prog.modules.asSlice()[modIdx.toUsize()].modSym
+        m.profileMask = PROFILE_NATIVE
+        initTypes(inout m, inout c)
+        const span = moduleSpan(c, modIdx)
+        registerFunctions(inout m, inout c, span)
+        lowerFunctionBodies(inout m, inout c, inout interner, span)
+        assembleRegions(inout m, inout c)
+    }
+    return move m
+}
+
+struct ItemSpan {
+    export start: usize
+    export end: usize
+}
+
+func moduleSpan(c: LCtx, modIdx: u32): ItemSpan ! Alloc {
+    const mm = c.mods[modIdx.toUsize()]
+    const end = if mm.itemStart + mm.itemCount > c.items.len {
+        c.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    return ItemSpan { start: mm.itemStart, end }
+}
+
+// ------------------------------------------------------------------ pass 1: signatures
+func registerFunctions(inout m: KirModule, inout c: LCtx, span: ItemSpan) ! Alloc {
+    for i in span.start..span.end {
+        const itemIdx = i.toU32()
+        if !isPlainFunc(c, itemIdx) {
+            continue
+        }
+        const li = declareFunction(inout m, inout c, itemIdx)
+        if li == NO_VAL {
+            continue
+        }
+        const _ = c.itemLambda.set(i, li)
+    }
+}
+
+func isPlainFunc(c: LCtx, itemIdx: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    if it.kind != HirItemKind.Func {
+        return false
+    }
+    if it.ownerItemIdx != NO_ITEM {
+        return false
+    }
+    return funcNodeFor(c, it.nameSym) < c.nodes.len
+}
+
+// FnSig = [...params, State(Mem)] -> [return, State(Mem)] — the shape Stage-0
+// plan.rs builds and the Cranelift backend ABI-flattens, where State contributes
+// zero runtime components and a void return keeps its slot.
+//
+// The root region is opened here, together with its parameter values, so the
+// lambda is registered against a region that really exists. Nothing in this
+// module may append to m.regions outside beginRegion: beginRegion is what keeps
+// regCount/regStart/regWrite in step, and assembleRegions indexes them by region
+// id. It is also what `kor ir verify` walks, so a placeholder region would be a
+// dead entry rather than a free reservation.
+func declareFunction(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    const idx = itemIdx.toUsize()
+    const it = c.items[idx]
+    const retTy = tyToKir(c, it.retTy)
+    if retTy == NO_TY {
+        return NO_VAL
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    const pend = paramEnd(c, idx)
+    for j in it.paramStart..pend {
+        const p = c.sparams[j]
+        if p.mode != ParamMode.In {
+            return NO_VAL
+        }
+        const t = tyToKir(c, p.tyId)
+        if t == NO_TY {
+            return NO_VAL
+        }
+        ps.push(t)
+        vals.push(allocVal(inout m, t))
+    }
+    const ks = c.kState
+    ps.push(ks)
+    vals.push(allocVal(inout m, ks))
+    rs.push(retTy)
+    rs.push(ks)
+    const sig = internFnSig(inout m, ps, rs)
+    setItemRet(inout c, itemIdx, retTy)
+    const _ = c.itemSig.set(idx, sig)
+    const root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    return addLambda(inout m, it.nameSym, sig, root)
+}
+
+func paramEnd(c: LCtx, idx: usize): usize ! Alloc {
+    const it = c.items[idx]
+    return if it.paramStart + it.paramCount > c.sparams.len {
+        c.sparams.len
+    } else {
+        it.paramStart + it.paramCount
+    }
+}
+
+// ------------------------------------------------------------------ pass 2: bodies
+func lowerFunctionBodies(inout m: KirModule, inout c: LCtx, inout interner: Interner, span: ItemSpan) ! Alloc {
+    for i in span.start..span.end {
+        const itemIdx = i.toU32()
+        if i >= c.itemLambda.len() {
+            continue
+        }
+        if c.itemLambda.asSlice()[i] == NO_VAL {
+            continue
+        }
+        if c.itemSig.asSlice()[i] == NO_TY {
+            continue
+        }
+        lowerOneFunction(inout m, inout c, inout interner, itemIdx)
+    }
+}
+
+func lowerOneFunction(inout m: KirModule, inout c: LCtx, inout interner: Interner, itemIdx: u32) ! Alloc {
+    const idx = itemIdx.toUsize()
+    const it = c.items[idx]
+    const nodeIdx = funcNodeFor(c, it.nameSym)
+    if nodeIdx >= c.nodes.len {
+        return
+    }
+    const fEnd = c.nodes[nodeIdx].firstTok + c.nodes[nodeIdx].tokCount
+    const retTy = retOf(c, itemIdx)
+    const lam = c.itemLambda.asSlice()[idx]
+    const root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    const rrec = m.regions.asSlice()[root.toUsize()] // The signature's last parameter is the State(Mem) token; the values before it
+    // are the declared parameters, all allocated during registration.
+    const stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    resetFrame(inout c, root, stateParam, retTy, fEnd)
+    bindParams(inout m, inout c, idx, rrec.paramStart) // Only bodies that can actually escape early need the flag: creating it
+    // unconditionally would gate every single statement through a Gamma.
+    if bodyNeedsEscape(c, nodeIdx, fEnd) {
+        ensureRetFlag(inout m, inout c)
+    }
+    let tail = badE()
+    const bodyNode = firstChildBlock(c, nodeIdx)
+    if bodyNode < c.nodes.len {
+        const bodyTok = c.nodes[bodyNode].firstTok
+        tail = lowerFuncBody(inout m, inout c, inout interner, bodyTok, false, fEnd)
+    } else {
+        const eq = arrowTok(c, nodeIdx)
+        if eq < fEnd {
+            tail = lowerFuncBody(inout m, inout c, inout interner, eq + 1, true, fEnd)
+        }
+    }
+    let finalVal = c.voidVal
+    if retTy != NO_TY && retTy != voidOf(c) {
+        finalVal = coerce(inout m, inout c, valE(retTy, selectEarlyReturn(inout m, inout c, tail)), retTy)
+    }
+    setResults2(inout m, root, finalVal, c.state)
+    endRegion(inout c)
+}
+func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Alloc {
+    const it = c.items[idx]
+    const pend = paramEnd(c, idx)
+    let k: usize = 0
+    for j in it.paramStart..pend {
+        const p = c.sparams[j]
+        const ty = tyToKir(c, p.tyId)
+        const slot = allocSlotIdx(inout m, inout c, p.nameSym, ty)
+        if slot != NO_SLOT {
+            // Re-read the parameter window: opening the root region may have
+            // moved the backing buffer.
+            const vals = m.regionParams.asSlice()
+            const pv = vals[(pStart + k.toU32()).toUsize()]
+            const pp = slotP(c, slot)
+            memStore(inout m, inout c, pp, pv)
+            bindPush(inout c, p.nameSym, slot)
+        }
+        k += 1
+    }
+}
+// A depth-zero scan of the function's token span. Any return/break/continue or a
+// loop header forces the root flag slots to exist before the first statement, so
+// the flag is initialised exactly once on the unconditional path.
+func bodyNeedsEscape(c: LCtx, nodeIdx: usize, endTok: usize): bool ! Alloc {
+    let i = c.nodes[nodeIdx].firstTok
+    while i < endTok && i < c.toks.len {
+        const t = c.toks[i]
+        if t.kind ==.Keyword {
+            if switchTok(tokText(c.src, t)) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+func switchTok(w: Str): bool => switch w {
+    "return" => true
+    "break" => true
+    "continue" => true
+    "guard" => true
+    "while" => true
+    "loop" => true
+    "for" => true
+    _ => false
+}
+
+// ------------------------------------------------------------------ CST lookup
+// Top-level FuncDecl nodes hang off the SourceFile node, so a method that shares
+// a name with a free function can never be mistaken for it.
+func funcNodeFor(c: LCtx, nameSym: u32): usize ! Alloc {
+    const nodes = c.nodes
+    for i in 0..nodes.len {
+        const n = nodes[i]
+        if n.kind != NodeKind.FuncDecl {
+            continue
+        }
+        if n.parent != ROOT_NODE {
+            continue
+        }
+        if declNameSym(c, i) == nameSym {
+            return i
+        }
+    }
+    return nodes.len
+}
+
+func declNameSym(c: LCtx, nodeIdx: usize): u32 ! Alloc {
+    const n = c.nodes[nodeIdx]
+    const stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    while i < stop && i < c.toks.len {
+        if tokIs(c.src, c.toks, i, "func") {
+            let j = i + 1
+            skipTrivia(c.toks, inout j)
+            if j < c.toks.len && j < stop {
+                return c.toks[j].sym
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+func firstChildBlock(c: LCtx, parentIdx: usize): usize ! Alloc {
+    const nodes = c.nodes
+    const end = nodes[parentIdx].firstTok + nodes[parentIdx].tokCount
+    let i = parentIdx + 1
+    while i < nodes.len && nodes[i].firstTok < end {
+        if nodes[i].parent == parentIdx.toU32() && nodes[i].kind == NodeKind.Block {
+            return i
+        }
+        i += 1
+    }
+    return nodes.len
+}
+
+// Index of the depth-zero `=>` in an expression-bodied function, else the end.
+func arrowTok(c: LCtx, nodeIdx: usize): usize ! Alloc {
+    const n = c.nodes[nodeIdx]
+    let depth: i32 = 0
+    let i = n.firstTok
+    const stop = n.firstTok + n.tokCount
+    while i < stop && i < c.toks.len {
+        if tokIs(c.src, c.toks, i, "(") || tokIs(c.src, c.toks, i, "[") {
+            depth += 1
+        } else if tokIs(c.src, c.toks, i, ")") || tokIs(c.src, c.toks, i, "]") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(c.src, c.toks, i, "=>") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}

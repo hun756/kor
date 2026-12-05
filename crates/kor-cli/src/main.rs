@@ -9,7 +9,7 @@ use kor_base::FileId;
 use kor_codegen_cranelift::compile_jit_with_args;
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
-use kor_kir::{KbcError, decode_kbc, emit_kbc, emit_text, verify_module};
+use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 
 const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp> ...";
 
@@ -25,6 +25,8 @@ fn main() -> ExitCode {
         println!("  check <file.kr> [--json]");
         println!("  ir emit <file.kr> [--out <file.kbc>]");
         println!("  ir verify <file.kbc>");
+        println!("  ir run <file.kbc> [-- <args...>]");
+        println!("  ir build <file.kbc> [-o <exe>]");
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe>");
@@ -592,8 +594,10 @@ fn run_ir(arguments: &[String]) -> ExitCode {
     match arguments.first().map(String::as_str) {
         Some("verify") => run_ir_verify(&arguments[1..]),
         Some("emit") => run_ir_emit(&arguments[1..]),
+        Some("run") => run_ir_run(&arguments[1..]),
+        Some("build") => run_ir_build(&arguments[1..]),
         _ => {
-            eprintln!("usage: kor ir <emit|verify> ...");
+            eprintln!("usage: kor ir <emit|verify|run|build> ...");
             ExitCode::from(2)
         }
     }
@@ -676,6 +680,113 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
         "OK: KBC2 verified ({} lambdas, blake3:{})",
         summary.lambda_count, prefix
     );
+    ExitCode::SUCCESS
+}
+
+// Stage-0 minimal bridge: `kor1/` cannot emit its own `.kbc` yet, so the Rust
+// sema stays the authoritative producer of KIR and these subcommands consume
+// frozen `.kbc` artifacts instead of re-lowering `.kr` sources. That keeps the
+// decode -> verify -> codegen path under test on a byte-exact IR snapshot, so a
+// codegen regression is attributable to the backend rather than to a frontend change.
+
+fn load_verified_kbc(path: &str) -> Result<Omega, ExitCode> {
+    if !path.ends_with(".kbc") {
+        eprintln!("kor: IR modules must use the .kbc extension: {path}");
+        return Err(ExitCode::from(2));
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("kor: cannot read {path}: {error}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let decoded = match decode_kbc(&bytes) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            render_kbc_error(&error, path);
+            return Err(ExitCode::from(1));
+        }
+    };
+    match verify_module(&decoded.omega, decoded.allowed_cap_mask) {
+        Ok(_) => Ok(decoded.omega),
+        Err(errors) => {
+            let file = SourceFileView::new(FileId(0), path, "");
+            Err(render_kir_errors(&errors, std::slice::from_ref(&file)))
+        }
+    }
+}
+
+fn run_ir_run(arguments: &[String]) -> ExitCode {
+    let split = arguments.iter().position(|argument| argument == "--");
+    let path_arguments = split.map_or(arguments, |index| &arguments[..index]);
+    let Some(path) = source_path(path_arguments) else {
+        eprintln!("usage: kor ir run <file.kbc> [-- <args...>]");
+        return ExitCode::from(2);
+    };
+    let omega = match load_verified_kbc(&path) {
+        Ok(omega) => omega,
+        Err(code) => return code,
+    };
+    let mut program_args = vec![path.clone()];
+    if let Some(index) = split {
+        program_args.extend(arguments[index + 1..].iter().cloned());
+    }
+    let entry_takes_args = link::takes_slice_args(&omega, "main");
+    let jit = match compile_jit_with_args(&omega, program_args.clone()) {
+        Ok(jit) => jit,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = if entry_takes_args {
+        jit.call_main_with_args(&program_args)
+    } else {
+        jit.call_i32_0("main")
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("result = {result}");
+    ExitCode::SUCCESS
+}
+
+fn run_ir_build(arguments: &[String]) -> ExitCode {
+    let Some(path) = source_path(arguments) else {
+        eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
+        return ExitCode::from(2);
+    };
+    let output = arguments
+        .iter()
+        .position(|argument| argument == "-o" || argument == "--out")
+        .and_then(|index| arguments.get(index + 1));
+    let Some(output) = output else {
+        eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
+        return ExitCode::from(2);
+    };
+    let mut omega = match load_verified_kbc(&path) {
+        Ok(omega) => omega,
+        Err(code) => return code,
+    };
+    let entry_ids = omega
+        .lambdas
+        .iter()
+        .filter(|(_, lambda)| lambda.name == "main")
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for id in entry_ids {
+        omega.lambdas[id].name = "kor_entry_main".into();
+    }
+    if let Err(error) = link::build_executable(&omega, Path::new(output)) {
+        eprintln!("kor: {error}");
+        return ExitCode::from(1);
+    }
+    println!("OK: built executable {output}");
     ExitCode::SUCCESS
 }
 

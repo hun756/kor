@@ -144,18 +144,49 @@ impl Parser<'_> {
         }
     }
 
+    /// Position of the next non-trivia token at or after the cursor.
+    fn next_significant(&self) -> Option<usize> {
+        let mut position = self.position;
+        while let Some(token) = self.tokens.get(position) {
+            if !token.kind.is_trivia() {
+                return Some(position);
+            }
+            position += 1;
+        }
+        None
+    }
+
+    fn kind_at(&self, position: usize) -> Option<SyntaxKind> {
+        self.tokens.get(position).map(|token| token.kind)
+    }
+
     fn parse_qual_ident(&mut self) {
         self.builder.start_node(SyntaxKind::QualIdent.into());
         self.expect(SyntaxKind::Ident);
-        loop {
-            self.consume_trivia();
-            if self.peek() == SyntaxKind::Dot && self.peek_significant(1) == Some(SyntaxKind::Ident)
-            {
-                self.bump();
-                self.bump();
-            } else {
+        // The trivia is only claimed when the path really continues. Taking it
+        // first would fold a following comment into QualIdent, and the node's CST
+        // text is what later name lookup reads as the identifier.
+        while let Some(dot) = self.next_significant() {
+            if self.kind_at(dot) != Some(SyntaxKind::Dot) {
                 break;
             }
+            let mut tail = dot + 1;
+            while self
+                .tokens
+                .get(tail)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                tail += 1;
+            }
+            if self.kind_at(tail) != Some(SyntaxKind::Ident) {
+                break;
+            }
+            while self.position < dot {
+                self.bump();
+            }
+            self.bump();
+            self.consume_trivia();
+            self.bump();
         }
         self.builder.finish_node();
     }

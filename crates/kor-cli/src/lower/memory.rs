@@ -110,6 +110,51 @@ pub(super) fn alloc_slot(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<Local
     })
 }
 
+/// Binds an aggregate local to the value its initializer produced.
+///
+/// A fresh aggregate value already owns an exclusive pointer, so the binding can
+/// alias it. A value read out of a read-only place (an `in` parameter, or a
+/// projection reached through one) may not be aliased under an exclusive slot:
+/// the loop machinery sizes a carried binding's Theta parameter from the slot's
+/// declared pointer type, and the Theta would then be handed the read-only
+/// pointer it just promised not to be. Those bindings get a private copy.
+pub(super) fn bind_aggregate_slot(
+    lowerer: &mut Lowerer<'_>,
+    ty: MonoTy,
+    value: KirValId,
+) -> Result<LocalSlot, LowerError> {
+    let borrowed = lowerer.builder.value_type(value).is_some_and(|ty_id| {
+        lowerer
+            .builder
+            .type_at(ty_id)
+            .is_some_and(|ty| matches!(ty, KirType::Ptr { mutable: false, .. }))
+    });
+    if borrowed {
+        let mut slot = alloc_slot(lowerer, &ty)?;
+        copy_aggregate(lowerer, slot.ptr, value, &ty, true, false)?;
+        slot.aggregate = true;
+        return Ok(slot);
+    }
+    let pointee = kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &ty)?;
+    let ptr_ty = if matches!(ty, MonoTy::Array { .. }) {
+        lowerer.builder.ty(KirType::Ptr {
+            pointee,
+            mutable: true,
+        })
+    } else {
+        pointee
+    };
+    Ok(LocalSlot {
+        ptr: value,
+        ptr_ty,
+        ty,
+        aggregate: true,
+        mutable: true,
+        option: None,
+        slice: None,
+    })
+}
+
 fn kir_value_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirTypeId, LowerError> {
     kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
 }
