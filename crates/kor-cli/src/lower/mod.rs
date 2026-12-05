@@ -860,35 +860,7 @@ impl Lowerer<'_> {
         let slot = if types::monoty_is_aggregate_like(self.arena, &binding_ty)
             || matches!(binding_ty, MonoTy::Array { .. })
         {
-            let ptr_ty = match &binding_ty {
-                MonoTy::Array { .. } => {
-                    let array_ty = types::kir_type_from_mono(
-                        &mut self.builder,
-                        self.arena,
-                        self.mono,
-                        &binding_ty,
-                    )?;
-                    self.builder.ty(KirType::Ptr {
-                        pointee: array_ty,
-                        mutable: true,
-                    })
-                }
-                _ => types::kir_type_from_mono(
-                    &mut self.builder,
-                    self.arena,
-                    self.mono,
-                    &binding_ty,
-                )?,
-            };
-            LocalSlot {
-                ptr: value,
-                ptr_ty,
-                ty: binding_ty,
-                aggregate: true,
-                mutable: true,
-                option: None,
-                slice: None,
-            }
+            memory::bind_aggregate_slot(self, binding_ty, value)?
         } else {
             let slot = alloc_slot(self, &binding_ty)?;
             store_slot(self, &slot, value)?;

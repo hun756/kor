@@ -467,35 +467,7 @@ pub(super) fn bind_value(
     let slot = if super::types::monoty_is_aggregate_like(lowerer.arena, &ty)
         || matches!(ty, MonoTy::Array { .. })
     {
-        let ptr_ty = match &ty {
-            MonoTy::Array { .. } => {
-                let array_ty = super::types::kir_type_from_mono(
-                    &mut lowerer.builder,
-                    lowerer.arena,
-                    lowerer.mono,
-                    &ty,
-                )?;
-                lowerer.builder.ty(kor_kir::KirType::Ptr {
-                    pointee: array_ty,
-                    mutable: true,
-                })
-            }
-            _ => super::types::kir_type_from_mono(
-                &mut lowerer.builder,
-                lowerer.arena,
-                lowerer.mono,
-                &ty,
-            )?,
-        };
-        super::LocalSlot {
-            ptr: value,
-            ptr_ty,
-            ty,
-            aggregate: true,
-            mutable: true,
-            option: None,
-            slice: None,
-        }
+        super::memory::bind_aggregate_slot(lowerer, ty, value)?
     } else {
         let slot = alloc_slot(lowerer, &ty)?;
         super::memory::store_slot(lowerer, &slot, value)?;
