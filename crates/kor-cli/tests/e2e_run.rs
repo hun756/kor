@@ -1433,7 +1433,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(1), Some(&"7"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"22"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"24"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"10"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1529,8 +1529,16 @@ fn write_workspace(root: &Path, manifest: &str, files: &[(&str, &str)]) {
     }
 }
 
-// Copied fixtures keep their directory tree; `#compile_fail(...)` headers are
-// consumed by the Rust conformance runner, so strip them like it does.
+// `#compile_fail(...)` is a harness directive, not language syntax: the Rust
+// conformance runner consumes it, so kor1 must never see it either.
+fn strip_harness_directives(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with("#compile_fail("))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Copied fixtures keep their directory tree.
 fn copy_sanitized(source: &Path, destination: &Path) {
     std::fs::create_dir_all(destination).unwrap();
     for entry in std::fs::read_dir(source).unwrap() {
@@ -1541,12 +1549,7 @@ fn copy_sanitized(source: &Path, destination: &Path) {
             copy_sanitized(&path, &target);
         } else if path.extension().is_some_and(|extension| extension == "kr") {
             let text = std::fs::read_to_string(&path).unwrap();
-            let sanitized = text
-                .lines()
-                .filter(|line| !line.starts_with("#compile_fail("))
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&target, sanitized + "\n").unwrap();
+            std::fs::write(&target, strip_harness_directives(&text) + "\n").unwrap();
         } else {
             std::fs::copy(&path, &target).unwrap();
         }
@@ -1577,7 +1580,7 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    assert_eq!(tokens.get(1), Some(&"22"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"24"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -1638,6 +1641,52 @@ fn checks_workspaces_with_kor1_sema() {
         assert_eq!(stdout.lines().next(), Some(diag), "{name}: {stdout}");
         assert!(
             stdout.lines().any(|line| line == "KOR1_CHECK_FAIL 1"),
+            "{name}: {stdout}"
+        );
+    }
+
+    // Sprint 21B body diagnostics, asserted against the real conformance corpus.
+    // Fixtures are checked one at a time, so a single sanitized file is enough.
+    for (name, diag, fails) in [
+        ("unary_not_non_bool", "KOR1_DIAG E0201", 2),
+        ("non_bool_if", "KOR1_DIAG E0402", 1),
+        // `in_param_nested_mut_call` is still accepted by kor1, so the E0311
+        // guard is anchored on a fixture the self-hosted checker does reject.
+        ("assign_const", "KOR1_DIAG E0311", 1),
+        ("use_after_move", "KOR1_DIAG E0301", 1),
+        // `overwrite_live_linear_field` is still accepted too; the linear
+        // consumption rule is asserted through `unconsumed_linear`.
+        ("unconsumed_linear", "KOR1_DIAG E0303", 1),
+        ("escape_local_array_slice", "KOR1_DIAG E0320", 1),
+    ] {
+        let source = root
+            .join("tests/conformance/compile_fail")
+            .join(format!("{name}.kr"));
+        let temp = std::env::temp_dir().join(format!("kor-e2e-{}-body-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let text = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(
+            temp.join(format!("{name}.kr")),
+            strip_harness_directives(&text) + "\n",
+        )
+        .unwrap();
+        let check = Command::new(&exe)
+            .arg("check")
+            .arg(temp.join(format!("{name}.kr")))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
+        assert_eq!(check.status.code(), Some(1), "{name}: {check:?}");
+        let stdout = kor1_stdout(&check);
+        assert!(
+            stdout.lines().any(|line| line.starts_with(diag)),
+            "{name}: expected {diag} in {stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("KOR1_CHECK_FAIL {fails}")),
             "{name}: {stdout}"
         );
     }
