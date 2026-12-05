@@ -2,7 +2,7 @@
 module app.main
 
 import sys.rt { Str, print, println, printI32 }
-import sys.fs { FsErr, readFile }
+import sys.fs { ByteBuf, fileExists, FsErr, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
 import std.str { strEq }
@@ -14,29 +14,47 @@ import hir.types { HirItem, HirModule }
 import hir.lower { lowerToHir }
 import ws.manifest { parseWorkspace }
 import sema.diag { DiagKind, SemaDiag, diagCode }
-import sema.check { SemaProgram, checkWorkspace }
-import app.loader { loadSourceText, runAndCheck, runBodyCheckSingle }
+import sema.check { SemaProgram, ingestModule, checkWorkspace }
+import sema.body { checkModuleBodies }
+import kir.types { KirModule }
+import kir.lower { lowerProgramToKir }
+import kir.encode { encodeKbc2 }
+import app.loader { loadSourceText, runAndCheck, runBodyCheckSingle } // Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
+
+// passes u64::MAX). A pure scalar module carries capMask 0, so verify_module
+// accepts any ceiling; matching u64::MAX keeps kor1 bytes equal to the Rust
+// reference and immune to later capability bits.
+meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
 
 func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
     const buf = try readFile(path)
-    defer { (move buf).free() }
+    defer {
+        (move buf).free()
+    }
     const src = buf.asSlice()
-
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const tree = parseFile(src, inout interner)
-    defer { (move tree).free() }
-
-    if !verifyLossless(src, tree) { return 2 }
-
+    defer {
+        (move tree).free()
+    }
+    if !verifyLossless(src, tree) {
+        return 2
+    }
     if tree.errorCount > 0 {
         const nodes = tree.nodes.asSlice()
         const toks = tree.tokens.asSlice()
         let shown: i32 = 0
         for k in 0..nodes.len {
-            if shown >= 8 { break }
+            if shown >= 8 {
+                break
+            }
             const node = nodes[k]
-            if node.kind != .ErrorNode { continue }
+            if node.kind !=.ErrorNode {
+                continue
+            }
             print("KOR1_ERROR_AT tot=")
             printI32(node.firstTok.toI32())
             print(" byte=")
@@ -52,7 +70,6 @@ func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
             shown += 1
         }
     }
-
     print("KOR1_PARSE_OK ")
     printI32(tree.tokens.len().toI32())
     print(" ")
@@ -67,19 +84,25 @@ func runParse(path: Str): i32 ! Alloc + Fs + FsErr + Io {
 
 func runHir(path: Str): i32 ! Alloc + Fs + FsErr + Io {
     const buf = try readFile(path)
-    defer { (move buf).free() }
+    defer {
+        (move buf).free()
+    }
     const src = buf.asSlice()
-
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const tree = parseFile(src, inout interner)
-    defer { (move tree).free() }
-
-    if !verifyLossless(src, tree) { return 2 }
-
+    defer {
+        (move tree).free()
+    }
+    if !verifyLossless(src, tree) {
+        return 2
+    }
     const hir = lowerToHir(src, tree, inout interner)
-    defer { (move hir).free() }
-
+    defer {
+        (move hir).free()
+    }
     print("KOR1_HIR_OK ")
     printI32(hir.items.len().toI32())
     print(" ")
@@ -96,13 +119,17 @@ func runHir(path: Str): i32 ! Alloc + Fs + FsErr + Io {
 
 func runWs(path: Str): i32 ! Alloc + Fs + FsErr + Io {
     const buf = try readFile(path)
-    defer { (move buf).free() }
-
+    defer {
+        (move buf).free()
+    }
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const manifest = parseWorkspace(buf.asSlice(), inout interner)
-    defer { (move manifest).free() }
-
+    defer {
+        (move manifest).free()
+    }
     print("KOR1_WS_OK ")
     printI32(manifest.layers.len().toI32())
     print(" ")
@@ -117,10 +144,13 @@ func runWs(path: Str): i32 ! Alloc + Fs + FsErr + Io {
 
 func runCheck(path: Str): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const result = runAndCheck(path, inout interner)
-    defer { (move result).free() }
-
+    defer {
+        (move result).free()
+    }
     if result.entryMissing {
         println("KOR1_CHECK_ENTRY_MISSING")
         return 1
@@ -141,7 +171,6 @@ func runCheck(path: Str): i32 ! Alloc + Fs + Io {
         println("")
         return 0
     }
-
     const diags = result.diags.asSlice()
     for i in 0..diags.len {
         const d = diags[i]
@@ -150,7 +179,11 @@ func runCheck(path: Str): i32 ! Alloc + Fs + Io {
         print(" ")
         print(interner.resolve(d.modSym))
         print(" ")
-        print(if d.subjectSym != 0 { interner.resolve(d.subjectSym) } else { "-" })
+        print(if d.subjectSym != 0 {
+            interner.resolve(d.subjectSym)
+        } else {
+            "-"
+        })
         println("")
     }
     print("KOR1_CHECK_FAIL ")
@@ -159,11 +192,97 @@ func runCheck(path: Str): i32 ! Alloc + Fs + Io {
     return 1
 }
 
-// ---- Self-Test Suite ----
+// Single-file KBC2 emit: read -> parse -> sema -> lower -> encode -> write.
+// Runs the same sema pipeline as runBodyCheckSingle but keeps the SyntaxTree
+// alive because lowerProgramToKir reads both the tree and the resolved program.
+func runEmit(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return 1
+    }
+    const buf = readFile(inPath) catch ByteBuf.withLen(0)
+    defer {
+        (move buf).free()
+    }
+    const src = buf.asSlice()
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    const tree = parseFile(src, inout interner)
+    defer {
+        (move tree).free()
+    }
+    if !verifyLossless(src, tree) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    if tree.errorCount > 0 {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    const hir = lowerToHir(src, tree, inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() == 0 {
+        checkModuleBodies(src, tree, inout prog, 0, inout interner, inout diags)
+    }
+    if diags.len() > 0 {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    const kirMod: KirModule = lowerProgramToKir(src, tree, prog, 0, inout interner)
+    defer {
+        (move kirMod).free()
+    }
+    const bytes = encodeKbc2(kirMod, interner, KBC_ALLOW_ALL_CAPS)
+    defer {
+        (move bytes).free()
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(kirMod.lambdas.len().toI32())
+    print(" ")
+    printI32(kirMod.nodes.len().toI32())
+    print(" ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
+}
 
+func runEmitArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len >= 5 && strEq(args[3], "-o") {
+        return runEmit(args[2], args[4])
+    }
+    if args.len >= 4 {
+        return runEmit(args[2], args[3])
+    }
+    return 1
+}
+
+// ---- Self-Test Suite ----
 func hirOf(src: Str, inout interner: Interner): HirModule ! Alloc {
     const tree = parseFile(src, inout interner)
-    defer { (move tree).free() }
+    defer {
+        (move tree).free()
+    }
     return lowerToHir(src, tree, inout interner)
 }
 
@@ -171,7 +290,9 @@ func countKind(tree: SyntaxTree, kind: NodeKind): i32 {
     const nodes = tree.nodes.asSlice()
     let count: i32 = 0
     for i in 0..nodes.len {
-        if nodes[i].kind == kind { count += 1 }
+        if nodes[i].kind == kind {
+            count += 1
+        }
     }
     return count
 }
@@ -180,22 +301,35 @@ func countDiag(diags: List<SemaDiag>, kind: DiagKind): i32 {
     const sl = diags.asSlice()
     let count: i32 = 0
     for i in 0..sl.len {
-        if sl[i].kind == kind { count += 1 }
+        if sl[i].kind == kind {
+            count += 1
+        }
     }
     return count
 }
 
 func checkHashTriple(base: Str, bodyOnly: Str, sigChanged: Str, inout interner: Interner): i32 ! Alloc {
     const a = hirOf(base, inout interner)
-    defer { (move a).free() }
+    defer {
+        (move a).free()
+    }
     const b = hirOf(bodyOnly, inout interner)
-    defer { (move b).free() }
+    defer {
+        (move b).free()
+    }
     const c = hirOf(sigChanged, inout interner)
-    defer { (move c).free() }
-
-    if a.kriHash != b.kriHash { return 1 }
-    if a.itemHash == b.itemHash { return 2 }
-    if a.kriHash == c.kriHash { return 3 }
+    defer {
+        (move c).free()
+    }
+    if a.kriHash != b.kriHash {
+        return 1
+    }
+    if a.itemHash == b.itemHash {
+        return 2
+    }
+    if a.kriHash == c.kriHash {
+        return 3
+    }
     return 0
 }
 
@@ -216,172 +350,223 @@ func checkKriHashes(inout interner: Interner): i32 ! Alloc {
 func checkSampleNodes(inout interner: Interner): i32 ! Alloc {
     const sample = "struct P {\n    a: i32\n    b: i32\n}\nfunc f(x: i32, y: i32): i32 {\n    return x + y\n}\n"
     const tree = parseFile(sample, inout interner)
-    defer { (move tree).free() }
-    if tree.errorCount != 0 { return 1 }
-    if countKind(tree, .FieldDecl) < 1 { return 2 }
-    if countKind(tree, .Param) < 2 { return 3 }
-    if countKind(tree, .ReturnStmt) < 1 { return 4 }
+    defer {
+        (move tree).free()
+    }
+    if tree.errorCount != 0 {
+        return 1
+    }
+    if countKind(tree, .FieldDecl) < 1 {
+        return 2
+    }
+    if countKind(tree, .Param) < 2 {
+        return 3
+    }
+    if countKind(tree, .ReturnStmt) < 1 {
+        return 4
+    }
     return 0
 }
 
 func checkInterner(): i32 ! Alloc {
     let interner = Interner.new()
-    defer { (move interner).free() }
-    const words: Str[20] = [
-        "alpha", "beta", "gamma", "delta", "epsilon",
-        "zeta", "eta", "theta", "iota", "kappa",
-        "lambda", "mu", "nu", "xi", "omicron",
-        "pi", "rho", "sigma", "tau", "upsilon"
-    ]
+    defer {
+        (move interner).free()
+    }
+    const words: Str[20] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon"]
     let firstId: u32 = 0
     let lastId: u32 = 0
     for i in 0..20 {
         const id = interner.intern(words[i.toUsize()])
-        if i == 0 { firstId = id }
-        if i == 19 { lastId = id }
+        if i == 0 {
+            firstId = id
+        }
+        if i == 19 {
+            lastId = id
+        }
     }
-    if interner.intern("upsilon") != lastId { return 1 }
-    if firstId == lastId { return 2 }
-    if interner.len() != 20 { return 3 }
-    if !strEq(interner.resolve(lastId), "upsilon") { return 4 }
-    if !strEq(interner.resolve(firstId), "alpha") { return 5 }
+    if interner.intern("upsilon") != lastId {
+        return 1
+    }
+    if firstId == lastId {
+        return 2
+    }
+    if interner.len() != 20 {
+        return 3
+    }
+    if !strEq(interner.resolve(lastId), "upsilon") {
+        return 4
+    }
+    if !strEq(interner.resolve(firstId), "alpha") {
+        return 5
+    }
     return 0
 }
 
 func checkSymMaps(): i32 ! Alloc {
     let ints = SymMap<i32>.new()
-    defer { (move ints).free() }
+    defer {
+        (move ints).free()
+    }
     for i in 0..20 {
-        if !ints.insert(i.toU32(), i.toI32() * 3) { return 1 }
-    }
-    if ints.len() != 20 { return 2 }
-    if ints.insert(7, 99) { return 3 }
-    guard const got = ints.get(7) else { return 4 }
-    if got != 99 { return 5 }
-    if const _ = ints.get(1000) { return 6 }
-    if !ints.contains(19) { return 7 }
-
-    let items = SymMap<HirItem>.new()
-    defer { (move items).free() }
-    for k in 0..20 {
-        const item = HirItem {
-            kind: .Func,
-            vis: .Export,
-            nameSym: k.toU32(),
-            ownerIdx: 0xFFFFFFFF,
-            effects: 0,
-            sigStartTok: k.toUsize(),
-            sigEndTok: k.toUsize() + 1,
-            bodyStartTok: k.toUsize() + 2,
-            bodyEndTok: k.toUsize() + 3,
-            nodeIdx: k.toU32() + 100
+        if !ints.insert(i.toU32(), i.toI32() * 3) {
+            return 1
         }
-        if !items.insert(k.toU32(), item) { return 8 }
     }
-    if items.len() != 20 { return 9 }
-    guard const found = items.get(13) else { return 10 }
-    if found.nameSym != 13 || found.sigEndTok != 14 { return 11 }
+    if ints.len() != 20 {
+        return 2
+    }
+    if ints.insert(7, 99) {
+        return 3
+    }
+    guard const got = ints.get(7) else {
+        return 4
+    }
+    if got != 99 {
+        return 5
+    }
+    if const _ = ints.get(1000) {
+        return 6
+    }
+    if !ints.contains(19) {
+        return 7
+    }
+    let items = SymMap<HirItem>.new()
+    defer {
+        (move items).free()
+    }
+    for k in 0..20 {
+        const item = HirItem { kind:.Func, vis:.Export, nameSym: k.toU32(), ownerIdx: 0xFFFFFFFF, effects: 0, sigStartTok: k.toUsize(), sigEndTok: k.toUsize() + 1, bodyStartTok: k.toUsize() + 2, bodyEndTok: k.toUsize() + 3, nodeIdx: k.toU32() + 100 }
+        if !items.insert(k.toU32(), item) {
+            return 8
+        }
+    }
+    if items.len() != 20 {
+        return 9
+    }
+    guard const found = items.get(13) else {
+        return 10
+    }
+    if found.nameSym != 13 || found.sigEndTok != 14 {
+        return 11
+    }
     return 0
 }
 
 func checkWorkspaceManifest(): i32 ! Alloc {
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const wsSrc = "workspace \"demo\" {\n    layer a {\n        modules = [\"a.one\", \"a.two\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"b.one\"]\n        allow = [\"a\"]\n        ceilings = [\"-Io\"]\n    }\n    layer c {\n        modules = []\n        allow = [\"a\", \"b\"]\n    }\n}\n"
     const manifest = parseWorkspace(wsSrc, inout interner)
-    defer { (move manifest).free() }
-    if manifest.layers.len() != 3 { return 1 }
-    if manifest.modules.len() != 3 { return 2 }
-    if manifest.ceilings.len() != 1 { return 3 }
-    if manifest.errorCount != 0 { return 4 }
+    defer {
+        (move manifest).free()
+    }
+    if manifest.layers.len() != 3 {
+        return 1
+    }
+    if manifest.modules.len() != 3 {
+        return 2
+    }
+    if manifest.ceilings.len() != 1 {
+        return 3
+    }
+    if manifest.errorCount != 0 {
+        return 4
+    }
     return 0
 }
 
 func checkRecovery(): i32 ! Alloc {
     let interner = Interner.new()
-    defer { (move interner).free() }
+    defer {
+        (move interner).free()
+    }
     const broken = "func ( { @"
     const tree = parseFile(broken, inout interner)
-    defer { (move tree).free() }
-    if tree.errorCount <= 0 { return 1 }
-    if !verifyLossless(broken, tree) { return 2 }
+    defer {
+        (move tree).free()
+    }
+    if tree.errorCount <= 0 {
+        return 1
+    }
+    if !verifyLossless(broken, tree) {
+        return 2
+    }
     return 0
 }
 
-func runSemaCase(
-    wsSrc: Str,
-    srcA: Str,
-    srcB: Str,
-    countAll: bool,
-    target: DiagKind,
-    inout interner: Interner
-): i32 ! Alloc {
+func runSemaCase(wsSrc: Str, srcA: Str, srcB: Str, countAll: bool, target: DiagKind, inout interner: Interner): i32 ! Alloc {
     const ws = parseWorkspace(wsSrc, inout interner)
-    defer { (move ws).free() }
+    defer {
+        (move ws).free()
+    }
     let prog = SemaProgram.new()
-    defer { (move prog).free() }
+    defer {
+        (move prog).free()
+    }
     let pending = List<u32>.withCapacity(4)
-    defer { (move pending).free() }
+    defer {
+        (move pending).free()
+    }
     let seen = SymMap<u32>.new()
-    defer { (move seen).free() }
-
-    if loadSourceText(inout prog, srcA, inout interner, inout pending, inout seen) != 0 { return -1 }
-    if loadSourceText(inout prog, srcB, inout interner, inout pending, inout seen) != 0 { return -2 }
-
+    defer {
+        (move seen).free()
+    }
+    if loadSourceText(inout prog, srcA, inout interner, inout pending, inout seen) != 0 {
+        return -1
+    }
+    if loadSourceText(inout prog, srcB, inout interner, inout pending, inout seen) != 0 {
+        return -2
+    }
     const diags = checkWorkspace(inout prog, ws, true, inout interner)
-    defer { (move diags).free() }
-    return if countAll { diags.len().toI32() } else { countDiag(diags, target) }
+    defer {
+        (move diags).free()
+    }
+    return if countAll {
+        diags.len().toI32()
+    } else {
+        countDiag(diags, target)
+    }
 }
 
 func checkSema(inout interner: Interner): i32 ! Alloc {
     // 1. Clean 2-module workspace
-    const ok = runSemaCase(
-        "workspace \"t\" {\n    layer core {\n        modules = [\"m.one\", \"m.two\"]\n        allow = []\n        ceilings = [\"-Io\", \"-Fs\"]\n    }\n}\n",
-        "module m.one\nexport func ping(): i32 => 1\n",
-        "module m.two\nimport m.one { ping }\nexport func pong(): i32 => ping()\n",
-        true, .PrivateImport, inout interner
-    )
-    if ok != 0 { return 1 }
-
+    const ok = runSemaCase("workspace \"t\" {\n    layer core {\n        modules = [\"m.one\", \"m.two\"]\n        allow = []\n        ceilings = [\"-Io\", \"-Fs\"]\n    }\n}\n", "module m.one\nexport func ping(): i32 => 1\n", "module m.two\nimport m.one { ping }\nexport func pong(): i32 => ping()\n", true, .PrivateImport, inout interner)
+    if ok != 0 {
+        return 1
+    }
     // 2. E0561: importing a private symbol
-    const priv = runSemaCase(
-        "workspace \"t\" {\n    layer core {\n        modules = [\"m.pone\", \"m.ptwo\"]\n        allow = []\n    }\n}\n",
-        "module m.pone\nprivate func secret(): i32 => 7\nexport func open(): i32 => 7\n",
-        "module m.ptwo\nimport m.pone { secret }\nexport func use(): i32 => secret()\n",
-        false, .PrivateImport, inout interner
-    )
-    if priv != 1 { return 2 }
-
+    const priv = runSemaCase("workspace \"t\" {\n    layer core {\n        modules = [\"m.pone\", \"m.ptwo\"]\n        allow = []\n    }\n}\n", "module m.pone\nprivate func secret(): i32 => 7\nexport func open(): i32 => 7\n", "module m.ptwo\nimport m.pone { secret }\nexport func use(): i32 => secret()\n", false, .PrivateImport, inout interner)
+    if priv != 1 {
+        return 2
+    }
     // 3. E0570: cross-layer import without allow
-    const layer = runSemaCase(
-        "workspace \"t\" {\n    layer a {\n        modules = [\"l.a\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"l.b\"]\n        allow = []\n    }\n}\n",
-        "module l.a\nexport func fa(): i32 => 1\n",
-        "module l.b\nimport l.a { fa }\nexport func fb(): i32 => fa()\n",
-        false, .LayerViolation, inout interner
-    )
-    if layer != 1 { return 3 }
-
+    const layer = runSemaCase("workspace \"t\" {\n    layer a {\n        modules = [\"l.a\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"l.b\"]\n        allow = []\n    }\n}\n", "module l.a\nexport func fa(): i32 => 1\n", "module l.b\nimport l.a { fa }\nexport func fb(): i32 => fa()\n", false, .LayerViolation, inout interner)
+    if layer != 1 {
+        return 3
+    }
     // 4. E0572: -Io layer reaching an Io extern through `raw { }`
-    const ceil = runSemaCase(
-        "workspace \"t\" {\n    layer give {\n        modules = [\"e.give\"]\n        allow = []\n    }\n    layer take {\n        modules = [\"e.take\"]\n        allow = [\"give\"]\n        ceilings = [\"-Io\"]\n    }\n}\n",
-        "module e.give\nexport raw extern \"C\" func extWrite(p: u8*, n: usize): i32 ! Io\n",
-        "module e.take\nimport e.give { extWrite }\nfunc t2(): i32 => raw { extWrite(0, 0) }\n",
-        false, .CeilingViolation, inout interner
-    )
-    if ceil < 1 { return 4 }
-
+    const ceil = runSemaCase("workspace \"t\" {\n    layer give {\n        modules = [\"e.give\"]\n        allow = []\n    }\n    layer take {\n        modules = [\"e.take\"]\n        allow = [\"give\"]\n        ceilings = [\"-Io\"]\n    }\n}\n", "module e.give\nexport raw extern \"C\" func extWrite(p: u8*, n: usize): i32 ! Io\n", "module e.take\nimport e.give { extWrite }\nfunc t2(): i32 => raw { extWrite(0, 0) }\n", false, .CeilingViolation, inout interner)
+    if ceil < 1 {
+        return 4
+    }
     return 0
 }
-
 func bodyDiagTotal(src: Str, inout interner: Interner): i32 ! Alloc {
     const diags = runBodyCheckSingle(src, inout interner)
-    defer { (move diags).free() }
+    defer {
+        (move diags).free()
+    }
     return diags.len().toI32()
 }
 
 func bodyDiagKind(src: Str, target: DiagKind, inout interner: Interner): i32 ! Alloc {
     const diags = runBodyCheckSingle(src, inout interner)
-    defer { (move diags).free() }
+    defer {
+        (move diags).free()
+    }
     return countDiag(diags, target)
 }
 
@@ -393,69 +578,189 @@ func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
     const immutSrc = "module b4\nexport func f(in x: i32): i32 {\n    x = 2\n    return x\n}\n"
     const moveSrc = "module b5\nlinear class R {\n    export x: i32\n}\nexport func f(): i32 {\n    let r = R { x: 1 }\n    let a = move r\n    let b = r\n    return 0\n}\n"
     const leakSrc = "module b6\nlinear class R {\n    export x: i32\n}\nexport func f(): i32 {\n    let r = R { x: 1 }\n    return 0\n}\n"
-    const escapeSrc = "module b7\nexport func f(): i32[] {\n    let a: i32[3] = [1, 2, 3]\n    return a[0..2]\n}\n"
-
-    // 1. Control for case 2: the same function head with a bad annotation has to
+    const escapeSrc = "module b7\nexport func f(): i32[] {\n    let a: i32[3] = [1, 2, 3]\n    return a[0..2]\n}\n" // 1. Control for case 2: the same function head with a bad annotation has to
     //    be flagged, otherwise a silent zero below would prove nothing.
-    if bodyDiagTotal(cleanCtl, inout interner) != 1 { return 1 }
-    if bodyDiagKind(cleanCtl, .TypeMismatch, inout interner) != 1 { return 2 }
-
+    if bodyDiagTotal(cleanCtl, inout interner) != 1 {
+        return 1
+    }
+    if bodyDiagKind(cleanCtl, .TypeMismatch, inout interner) != 1 {
+        return 2
+    }
     // 2. Sound body: the checker stays silent.
-    if bodyDiagTotal(cleanSrc, inout interner) != 0 { return 3 }
-
+    if bodyDiagTotal(cleanSrc, inout interner) != 0 {
+        return 3
+    }
     // 3. E0201: a bool binding initialised from an int literal.
-    if bodyDiagTotal(tySrc, inout interner) != 1 { return 4 }
-    if bodyDiagKind(tySrc, .TypeMismatch, inout interner) != 1 { return 5 }
-
+    if bodyDiagTotal(tySrc, inout interner) != 1 {
+        return 4
+    }
+    if bodyDiagKind(tySrc, .TypeMismatch, inout interner) != 1 {
+        return 5
+    }
     // 4. E0402: `if 1` never reaches a bool.
-    if bodyDiagTotal(condSrc, inout interner) != 1 { return 6 }
-    if bodyDiagKind(condSrc, .CondNotBool, inout interner) != 1 { return 7 }
-
+    if bodyDiagTotal(condSrc, inout interner) != 1 {
+        return 6
+    }
+    if bodyDiagKind(condSrc, .CondNotBool, inout interner) != 1 {
+        return 7
+    }
     // 5. E0311: assignment through an `in` parameter.
-    if bodyDiagTotal(immutSrc, inout interner) != 1 { return 8 }
-    if bodyDiagKind(immutSrc, .AssignImmutable, inout interner) != 1 { return 9 }
-
+    if bodyDiagTotal(immutSrc, inout interner) != 1 {
+        return 8
+    }
+    if bodyDiagKind(immutSrc, .AssignImmutable, inout interner) != 1 {
+        return 9
+    }
     // 6. E0301: `r` is read again after being moved. The two values built from
     //    the moved linear binding are themselves unconsumed, so only the target
     //    kind is counted here.
-    if bodyDiagKind(moveSrc, .UseAfterMove, inout interner) != 1 { return 10 }
-
+    if bodyDiagKind(moveSrc, .UseAfterMove, inout interner) != 1 {
+        return 10
+    }
     // 7. E0303: a linear value dropped without being consumed.
-    if bodyDiagTotal(leakSrc, inout interner) != 1 { return 11 }
-    if bodyDiagKind(leakSrc, .LinearLeak, inout interner) != 1 { return 12 }
-
+    if bodyDiagTotal(leakSrc, inout interner) != 1 {
+        return 11
+    }
+    if bodyDiagKind(leakSrc, .LinearLeak, inout interner) != 1 {
+        return 12
+    }
     // 8. E0320: a slice of a local array escaping through `return`.
-    if bodyDiagTotal(escapeSrc, inout interner) != 1 { return 13 }
-    if bodyDiagKind(escapeSrc, .SliceEscape, inout interner) != 1 { return 14 }
-
+    if bodyDiagTotal(escapeSrc, inout interner) != 1 {
+        return 13
+    }
+    if bodyDiagKind(escapeSrc, .SliceEscape, inout interner) != 1 {
+        return 14
+    }
+    return 0
+}
+// End-to-end proof that kor1 lowers a scalar program to KIR and encodes a valid
+// KBC2 container entirely in memory: no file system, so it runs as part of the
+// self-test. Exercises recursion, switch ranges, for/while, and guard/early
+// return through the real lower + encode pipeline.
+func checkKirEmit(inout interner: Interner): i32 ! Alloc {
+    const src = "module kirselftest\nfunc fib(n: i32): i32 {\n    if n <= 1 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfunc classify(n: i32): i32 => switch n {\n    -10..=-1 => 1\n    0 => 2\n    1..5 => 3\n    _ => 5\n}\nfunc sumTo(limit: i32): i32 {\n    let acc: i32 = 0\n    for i in 0..=limit {\n        if i == 3 { continue }\n        if i > 8 { break }\n        acc += i\n    }\n    return acc\n}\nfunc loopGuard(x: i32): i32 {\n    if x > 0 {\n        guard x < 50 else { return 25 }\n        let k: i32 = 0\n        while k < x {\n            if k == 4 { return 14 }\n            k += 1\n        }\n        return k\n    }\n    return 0\n}\nexport func main(): i32 {\n    return fib(10) + classify(-4) + sumTo(12) + loopGuard(10)\n}\n"
+    const tree = parseFile(src, inout interner)
+    defer {
+        (move tree).free()
+    }
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree, inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(src, tree, inout prog, 0, inout interner, inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    const kir: KirModule = lowerProgramToKir(src, tree, prog, 0, inout interner)
+    defer {
+        (move kir).free()
+    }
+    if kir.lambdas.len() < 2 {
+        return 5
+    }
+    if kir.nodes.len() <= 10 {
+        return 6
+    }
+    const bytes = encodeKbc2(kir, interner, KBC_ALLOW_ALL_CAPS)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() <= 16 {
+        return 7
+    }
+    const sl = bytes.asSlice()
+    if sl[0] != b'K' {
+        return 8
+    }
+    if sl[1] != b'B' {
+        return 9
+    }
+    if sl[2] != b'C' {
+        return 10
+    }
+    if sl[3] != b'2' {
+        return 11
+    }
     return 0
 }
 
 func selftest(): i32 ! Alloc + Io {
     let interner = Interner.new()
-    defer { (move interner).free() }
-
-    if checkInterner() != 0 { return 51 }
-    if checkSymMaps() != 0 { return 61 }
-    if checkKriHashes(inout interner) != 0 { return 70 }
-    if checkBarrier2(inout interner) != 0 { return 72 }
-    if checkSampleNodes(inout interner) != 0 { return 76 }
-    if checkWorkspaceManifest() != 0 { return 80 }
-    if checkRecovery() != 0 { return 85 }
-    if checkSema(inout interner) != 0 { return 90 }
-    if checkSemaBodies(inout interner) != 0 { return 95 }
-
+    defer {
+        (move interner).free()
+    }
+    if checkInterner() != 0 {
+        return 51
+    }
+    if checkSymMaps() != 0 {
+        return 61
+    }
+    if checkKriHashes(inout interner) != 0 {
+        return 70
+    }
+    if checkBarrier2(inout interner) != 0 {
+        return 72
+    }
+    if checkSampleNodes(inout interner) != 0 {
+        return 76
+    }
+    if checkWorkspaceManifest() != 0 {
+        return 80
+    }
+    if checkRecovery() != 0 {
+        return 85
+    }
+    if checkSema(inout interner) != 0 {
+        return 90
+    }
+    if checkSemaBodies(inout interner) != 0 {
+        return 95
+    }
+    if checkKirEmit(inout interner) != 0 {
+        return 98
+    }
     println("KOR1_SELFTEST_OK")
     return 42
 }
 
 export func main(args: Str[]): i32 ! Alloc + Fs + Io {
-    if args.len < 3 { return selftest() }
+    if args.len < 3 {
+        return selftest()
+    }
     switch args[1] {
-        "parse" => return runParse(args[2]) catch 1
-        "hir" => return runHir(args[2]) catch 1
-        "ws" => return runWs(args[2]) catch 1
-        "check" => return runCheck(args[2])
-        _ => return 1
+        "parse" =>
+        return runParse(args[2]) catch 1
+        "hir" =>
+        return runHir(args[2]) catch 1
+        "ws" =>
+        return runWs(args[2]) catch 1
+        "check" =>
+        return runCheck(args[2])
+        "emit" =>
+        return runEmitArgs(args)
+        _ =>
+        return 1
     }
 }
