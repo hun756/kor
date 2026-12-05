@@ -59,6 +59,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_file_read_into",
         kor_rt_file_read_into as *const () as *const u8,
     );
+    // Registered ahead of its first `.kr` declaration: `kor1/sys/fs.kr` exposes
+    // only size/read_into today, and the AOT link shim already exports this
+    // symbol, so the JIT must match it to keep both backends interchangeable.
     builder.symbol(
         "kor_rt_file_write",
         kor_rt_file_write as *const () as *const u8,
@@ -234,24 +237,24 @@ unsafe extern "C" fn kor_rt_file_read_into(
 unsafe extern "C" fn kor_rt_file_write(
     path_ptr: *const u8,
     path_len: usize,
-    src: *const u8,
-    len: usize,
-) -> i32 {
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i64 {
     let Some(path) = raw_path(path_ptr, path_len) else {
-        return -2;
+        return -1;
     };
-    let bytes = if len == 0 {
+    let bytes = if data_len == 0 {
         &[][..]
     } else {
-        if src.is_null() {
-            return -2;
+        if data_ptr.is_null() {
+            return -1;
         }
-        // SAFETY: the caller passes a readable buffer of `len` bytes.
-        unsafe { std::slice::from_raw_parts(src, len) }
+        // SAFETY: the caller passes a readable buffer of exactly `data_len` bytes.
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
     };
     match std::fs::write(path, bytes) {
-        Ok(()) => 0,
-        Err(_) => 1,
+        Ok(()) => i64::try_from(data_len).unwrap_or(-1),
+        Err(_) => -1,
     }
 }
 

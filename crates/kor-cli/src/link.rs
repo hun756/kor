@@ -143,23 +143,23 @@ pub extern "C" fn kor_rt_file_read_into(
 pub extern "C" fn kor_rt_file_write(
     path_ptr: *const u8,
     path_len: usize,
-    src: *const u8,
-    len: usize,
-) -> i32 {
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i64 {
     let Some(path) = shim_path(path_ptr, path_len) else {
-        return -2;
+        return -1;
     };
-    let bytes = if len == 0 {
+    let bytes = if data_len == 0 {
         &[][..]
     } else {
-        if src.is_null() {
-            return -2;
+        if data_ptr.is_null() {
+            return -1;
         }
-        unsafe { std::slice::from_raw_parts(src, len) }
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
     };
     match std::fs::write(path, bytes) {
-        Ok(()) => 0,
-        Err(_) => 1,
+        Ok(()) => i64::try_from(data_len).unwrap_or(-1),
+        Err(_) => -1,
     }
 }
 
