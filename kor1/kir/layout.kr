@@ -1,0 +1,459 @@
+// Aggregate layout for the kor1 KIR type arena.
+//
+// Every rule mirrors Stage-0 exactly:
+//   crates/kor-sema/src/layout.rs    ty_size_align_depth / layout_ty_list / align_up
+//   crates/kor-cli/src/lower/mono.rs size_align (the same table over MonoTy)
+// The numbers are not cosmetic. KBC2 carries struct size/align/offsets inside
+// KirType::Struct and an element stride inside KirType::Array, and kor-kir's
+// verifier compares emitted immediates against them: FieldPtr's byte_offset
+// against the struct offsets (verify/ops_agg.rs:34), ElemPtr's elem_stride
+// against the array stride (verify/ops_mem.rs:167). A divergence here is a
+// `kor ir verify` failure in Stage-0, not a silent difference.
+//
+// Result is the one type with no Stage-0 memory layout: sema's Ty has no Result
+// variant at all and Cranelift only expands it into ABI components
+// (lower/abi.rs:20-30 and 121-138; flatten order is is_ok, ok?, err_val).
+// resultLayout packs exactly that component sequence with the struct rule, the
+// only layout derivable from the reference without inventing one.
+//
+// The input domain is the KirTypeRec arena rather than sema's Ty graph because
+// that is what the wire format needs and what the kir layer owns. A scalar
+// enum E: u8 reaches KIR as its backing KTY_U8, so no enum table is needed
+// here; struct, class and linear class all reach it as KTY_STRUCT.
+//
+// The accessors are typeSizeOf/typeAlignOf, not sizeOf/alignOf: check_call tries
+// check_intrinsic_call first (crates/kor-sema/src/call.rs:45) and "sizeOf" /
+// "alignOf" match there by name alone (:150), so an imported free function with
+// either name can never be reached — the call is read as the sizeOf<T>() type
+// intrinsic std.list already uses. Distinct names also let one file need both.
+@profile(.native)
+module kir.layout
+
+import std.list { List }
+import kir.types {
+    KirModule,
+    KirTypeRec,
+    KTY_ARRAY,
+    KTY_BOOL,
+    KTY_F32,
+    KTY_F64,
+    KTY_FNSIG,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_I8,
+    KTY_LINEAR,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SLICE,
+    KTY_STATE,
+    KTY_STRUCT,
+    KTY_TAGGED_UNION,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_U8,
+    KTY_USIZE,
+    KTY_VOID,
+    NONE_INDEX
+}
+
+// U32_MAX is the saturating_add/saturating_mul ceiling Stage-0 uses for every
+// size accumulator. DEPTH_LIMIT is ty_size_align_depth:469-471: past 32 a type
+// degrades to (0, 1) instead of recursing further, kept identical so a cyclic
+// arena behaves the same in both compilers. ARRAY_LEN_CAP is the
+// u32::try_from(len).unwrap_or(u32::MAX) clamp at layout.rs:496. The slice and
+// tag constants name the two-component shapes verify/ops_mem.rs:293-322 projects
+// with SlicePtr/SliceLen rather than by offset.
+meta const U32_MAX: u32 = 0xFFFFFFFF
+
+meta const DEPTH_LIMIT: u32 = 32
+
+meta const ARRAY_LEN_CAP: u64 = 0xFFFFFFFF
+
+meta const SLICE_SIZE: u32 = 16
+
+meta const SLICE_FIELD_COUNT: u32 = 2
+
+meta const SLICE_PTR_OFFSET: u32 = 0
+
+meta const SLICE_LEN_OFFSET: u32 = 8
+
+meta const TAG_OFFSET: u32 = 0
+
+meta const TAG_SIZE: u32 = 1
+
+export struct KirLayout {
+    // fieldCount is the number of addressable sub-slots: struct fields, slice
+    // components, option/result components. For an array it is the element
+    // count, because fieldOffsetOf(array, i) is the ElemPtr address of i.
+    export size: u32
+    export align: u32
+    export fieldCount: u32
+}
+func emptyLayout(): KirLayout {
+    return KirLayout { size: 0, align: 1, fieldCount: 0 }
+}
+
+func pointerLayout(): KirLayout {
+    return KirLayout { size: 8, align: 8, fieldCount: 0 }
+}
+
+func sliceLayout(): KirLayout {
+    return KirLayout { size: SLICE_SIZE, align: 8, fieldCount: SLICE_FIELD_COUNT }
+}
+
+func missingRec(): KirTypeRec {
+    return KirTypeRec { tag: KTY_VOID, a: 0, b: 0, c: 0, d: 0, w: 0, nameSym: 0, listAStart: 0, listACount: 0, listBStart: 0, listBCount: 0, listCStart: 0, listCCount: 0 }
+}
+
+// Stage-0 saturates on every accumulator, so these clamp too rather than
+// wrapping or trapping.
+func addSat(a: u32, b: u32): u32 {
+    if a > U32_MAX - b {
+        return U32_MAX
+    }
+    return a + b
+}
+
+func mulSat(a: u32, b: u32): u32 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > U32_MAX / b {
+        return U32_MAX
+    }
+    return a * b
+}
+
+// align_up(value, align) — align.max(1), then value.saturating_add(align - 1)
+// rounded down to a multiple of align. layout.rs:523-526.
+export func alignUp(value: u32, align: u32): u32 {
+    const a = if align == 0 {
+        1
+    } else {
+        align
+    }
+    const pad = a - 1
+    if value > U32_MAX - pad {
+        return U32_MAX
+    }
+    return (value + pad) / a * a
+}
+
+// An out-of-range arena read yields U32_MAX, which typeLayout resolves to
+// (0, 1) exactly as Stage-0's types.get(*id).unwrap_or((0, 1)) does.
+func auxAt(m: KirModule, start: u32, index: u32): u32 {
+    const aux = m.typeAux.asSlice()
+    const at = start.toUsize() + index.toUsize()
+    if at >= aux.len {
+        return U32_MAX
+    }
+    return aux[at]
+}
+
+func typeRecAt(m: KirModule, id: u32): KirTypeRec {
+    const types = m.types.asSlice()
+    const idx = id.toUsize()
+    if idx >= types.len {
+        return missingRec()
+    }
+    return types[idx]
+}
+
+// The (size, align) pairs of ty_size_align_depth:474-477. KTY_VOID shares the
+// fallthrough with the other zero-runtime tags because Stage-0 also collapses
+// Void, Never and Error to (0, 1); KTY_FNSIG and KTY_STATE are the same case.
+func scalarLayout(tag: u32): KirLayout {
+    if tag == KTY_BOOL || tag == KTY_I8 || tag == KTY_U8 {
+        return KirLayout { size: 1, align: 1, fieldCount: 0 }
+    }
+    if tag == KTY_I16 || tag == KTY_U16 {
+        return KirLayout { size: 2, align: 2, fieldCount: 0 }
+    }
+    if tag == KTY_I32 || tag == KTY_U32 || tag == KTY_F32 {
+        return KirLayout { size: 4, align: 4, fieldCount: 0 }
+    }
+    if tag == KTY_I64 || tag == KTY_U64 || tag == KTY_F64 || tag == KTY_ISIZE || tag == KTY_USIZE {
+        return pointerLayout()
+    }
+    return emptyLayout()
+}
+
+// layout_ty_list:436-457 — sequential packing, each field aligned up, total
+// rounded up to the largest field alignment. An empty field list gives (0, 1),
+// which is Stage-0's answer for an empty struct and is deliberately not
+// special-cased here.
+func fieldsLayout(m: KirModule, start: u32, count: u32, depth: u32): KirLayout {
+    const n = count.toUsize()
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    for i in 0..n {
+        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+        offset = alignUp(offset, f.align)
+        offset = addSat(offset, f.size)
+        if f.align > maxAlign {
+            maxAlign = f.align
+        }
+    }
+    return KirLayout { size: alignUp(offset, maxAlign), align: maxAlign, fieldCount: count }
+}
+
+// The same walk as fieldsLayout, cut short at `index`. NONE_INDEX when the
+// index is out of bounds.
+func fieldOffsetIn(m: KirModule, start: u32, count: u32, index: u32, depth: u32): u32 {
+    if index >= count {
+        return NONE_INDEX
+    }
+    let offset: u32 = 0
+    for i in 0..count.toUsize() {
+        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+        offset = alignUp(offset, f.align)
+        if i == index.toUsize() {
+            return offset
+        }
+        offset = addSat(offset, f.size)
+    }
+    return NONE_INDEX
+}
+
+// Option<T>: one tag byte, the payload at its own alignment, then round the
+// whole thing up. Verbatim layout.rs:486-492.
+func packOption(size: u32, align: u32): KirLayout {
+    const payload = alignUp(TAG_SIZE, align)
+    return KirLayout { size: alignUp(addSat(payload, size), align), align: align, fieldCount: 2 }
+}
+
+func optionLayoutAt(m: KirModule, inner: u32, depth: u32): KirLayout {
+    const l = typeLayout(m, inner, depth + 1)
+    return packOption(l.size, l.align)
+}
+
+// A component contributes nothing when it has neither size nor alignment to
+// give — the KIR stand-in for clif_type_id(ok)?.is_some(), which is what
+// decides the arity in lower/abi.rs:121-124.
+func isZeroSized(l: KirLayout): bool {
+    return l.size == 0 && l.align == 1
+}
+
+export func optionLayout(m: KirModule, inner: u32): KirLayout {
+    return optionLayoutAt(m, inner, 0)
+}
+
+func resultLayoutAt(m: KirModule, ok: u32, err: u32, depth: u32): KirLayout {
+    const okL = typeLayout(m, ok, depth + 1)
+    const errL = typeLayout(m, err, depth + 1)
+    let offset: u32 = TAG_SIZE
+    let maxAlign: u32 = 1
+    if !isZeroSized(okL) {
+        offset = alignUp(offset, okL.align)
+        offset = addSat(offset, okL.size)
+        if okL.align > maxAlign {
+            maxAlign = okL.align
+        }
+    }
+    offset = alignUp(offset, errL.align)
+    offset = addSat(offset, errL.size)
+    if errL.align > maxAlign {
+        maxAlign = errL.align
+    }
+    const components: u32 = if isZeroSized(okL) {
+        2
+    } else {
+        3
+    }
+    return KirLayout { size: alignUp(offset, maxAlign), align: maxAlign, fieldCount: components }
+}
+
+// Result<T, E> as [i8 tag, ok?, err] packed by the struct rule, matching the
+// component order Cranelift's flatten emits.
+export func resultLayout(m: KirModule, ok: u32, err: u32): KirLayout {
+    return resultLayoutAt(m, ok, err, 0)
+}
+
+func typeLayout(m: KirModule, id: u32, depth: u32): KirLayout {
+    if depth > DEPTH_LIMIT {
+        return emptyLayout()
+    }
+    const t = typeRecAt(m, id)
+    if t.tag <= KTY_F64 {
+        return scalarLayout(t.tag)
+    }
+    if t.tag == KTY_PTR {
+        return pointerLayout()
+    }
+    if t.tag == KTY_LINEAR {
+        return typeLayout(m, t.a, depth + 1)
+    }
+    if t.tag == KTY_STATE || t.tag == KTY_FNSIG {
+        return emptyLayout()
+    }
+    if t.tag == KTY_RESULT {
+        return resultLayoutAt(m, t.a, t.b, depth)
+    }
+    if t.tag == KTY_OPTION {
+        return optionLayoutAt(m, t.a, depth)
+    }
+    if t.tag == KTY_ARRAY {
+        return arrayLayout(m, t, depth)
+    }
+    if t.tag == KTY_SLICE {
+        return sliceLayout()
+    }
+    if t.tag == KTY_STRUCT {
+        return fieldsLayout(m, t.listAStart, t.listACount, depth + 1)
+    }
+    if t.tag == KTY_TAGGED_UNION {
+        return KirLayout { size: t.c, align: t.d, fieldCount: t.listCCount }
+    }
+    return emptyLayout()
+}
+
+// T[N] is size(T) * N at align(T) — layout.rs:493-500. The wire's stride field
+// and this element size are the same number by construction
+// (crates/kor-cli/src/lower/types.rs:235-247), and ElemPtr is checked against
+// that stride, so element offsets below reuse it rather than a second rule.
+func arrayLayout(m: KirModule, t: KirTypeRec, depth: u32): KirLayout {
+    const elem = typeLayout(m, t.a, depth + 1)
+    let count: u32 = U32_MAX
+    if t.w <= ARRAY_LEN_CAP {
+        count = t.w.toU32()
+    }
+    return KirLayout { size: mulSat(elem.size, count), align: elem.align, fieldCount: count }
+}
+
+func elemStride(m: KirModule, t: KirTypeRec): u32 {
+    const elem = typeLayout(m, t.a, 1)
+    return elem.size
+}
+
+// ---- public API ------------------------------------------------------------
+export func layoutOf(m: KirModule, id: u32): KirLayout {
+    return typeLayout(m, id, 0)
+}
+
+export func typeSizeOf(m: KirModule, id: u32): u32 {
+    const l = typeLayout(m, id, 0)
+    return l.size
+}
+
+export func typeAlignOf(m: KirModule, id: u32): u32 {
+    const l = typeLayout(m, id, 0)
+    return l.align
+}
+
+export func fieldCountOf(m: KirModule, id: u32): u32 {
+    const l = typeLayout(m, id, 0)
+    return l.fieldCount
+}
+
+// The byte offset a FieldPtr or ElemPtr immediate must carry for `index`, or
+// NONE_INDEX when the type has no such sub-slot.
+export func fieldOffsetOf(m: KirModule, id: u32, index: u32): u32 {
+    const t = typeRecAt(m, id)
+    if t.tag == KTY_STRUCT {
+        return fieldOffsetIn(m, t.listAStart, t.listACount, index, 1)
+    }
+    if t.tag == KTY_ARRAY {
+        return mulSat(elemStride(m, t), index)
+    }
+    if t.tag == KTY_SLICE {
+        return pairOffset(index, SLICE_FIELD_COUNT, SLICE_PTR_OFFSET, SLICE_LEN_OFFSET)
+    }
+    if t.tag == KTY_OPTION {
+        const inner = typeLayout(m, t.a, 1)
+        return pairOffset(index, 2, TAG_OFFSET, alignUp(TAG_SIZE, inner.align))
+    }
+    if t.tag == KTY_RESULT {
+        return resultOffsetOf(m, t, index)
+    }
+    return NONE_INDEX
+}
+
+func pairOffset(index: u32, count: u32, at0: u32, at1: u32): u32 {
+    if index >= count {
+        return NONE_INDEX
+    }
+    if index == 0 {
+        return at0
+    }
+    return at1
+}
+
+func resultOffsetOf(m: KirModule, t: KirTypeRec, index: u32): u32 {
+    const okL = typeLayout(m, t.a, 1)
+    const errL = typeLayout(m, t.b, 1)
+    if index == 0 {
+        return TAG_OFFSET
+    }
+    if isZeroSized(okL) {
+        return pairOffset(index, 2, alignUp(TAG_SIZE, errL.align), NONE_INDEX)
+    }
+    const okAt = alignUp(TAG_SIZE, okL.align)
+    if index == 1 {
+        return okAt
+    }
+    if index == 2 {
+        return alignUp(addSat(okAt, okL.size), errL.align)
+    }
+    return NONE_INDEX
+}
+
+// Appends every sub-slot offset to `out` and returns how many were written. This
+// is the batch form a struct type rec uses to fill listB, which is exactly what
+// verify/ops_agg.rs compares a FieldPtr byte_offset against.
+export func fieldOffsets(m: KirModule, id: u32, inout out: List<u32>): u32 ! Alloc {
+    const t = typeRecAt(m, id)
+    if t.tag == KTY_STRUCT {
+        return appendFieldOffsets(m, t.listAStart, t.listACount, inout out, 1)
+    }
+    if t.tag == KTY_ARRAY {
+        // No offset arena for arrays. Stage-0 indexes them with an ElemPtr that
+        // carries a single stride immediate and verifies against
+        // KirType::Array.stride (verify/ops_mem.rs:165-173), so element i is
+        // fieldOffsetOf(array, i) = i * size(elem) — expanding a declared length
+        // of up to u32::MAX into a list would be a run-away loop, not a layout.
+        return 0
+    }
+    if t.tag == KTY_SLICE {
+        out.push(SLICE_PTR_OFFSET)
+        out.push(SLICE_LEN_OFFSET)
+        return SLICE_FIELD_COUNT
+    }
+    if t.tag == KTY_OPTION {
+        const inner = typeLayout(m, t.a, 1)
+        out.push(TAG_OFFSET)
+        out.push(alignUp(TAG_SIZE, inner.align))
+        return 2
+    }
+    if t.tag == KTY_RESULT {
+        return appendResultOffsets(m, t, inout out)
+    }
+    return 0
+}
+func appendFieldOffsets(m: KirModule, start: u32, count: u32, inout out: List<u32>, depth: u32): u32 ! Alloc {
+    const n = count.toUsize()
+    let offset: u32 = 0
+    for i in 0..n {
+        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+        offset = alignUp(offset, f.align)
+        out.push(offset)
+        offset = addSat(offset, f.size)
+    }
+    return count
+}
+
+func appendResultOffsets(m: KirModule, t: KirTypeRec, inout out: List<u32>): u32 ! Alloc {
+    const okL = typeLayout(m, t.a, 1)
+    const errL = typeLayout(m, t.b, 1)
+    out.push(TAG_OFFSET)
+    if isZeroSized(okL) {
+        out.push(alignUp(TAG_SIZE, errL.align))
+        return 2
+    }
+    const okAt = alignUp(TAG_SIZE, okL.align)
+    out.push(okAt)
+    out.push(alignUp(addSat(okAt, okL.size), errL.align))
+    return 3
+}

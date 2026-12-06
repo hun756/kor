@@ -1,8 +1,8 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str }
-import sys.fs { ByteBuf, fileExists, readFile }
+import sys.rt { Str, print, println, printI32 }
+import sys.fs { ByteBuf, fileExists, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
@@ -14,6 +14,17 @@ import ws.manifest { WsManifest, parseWorkspace }
 import sema.check { SemaProgram, ingestModule, checkWorkspace }
 import sema.body { checkModuleBodies }
 import sema.diag { SemaDiag }
+import kir.types { KirModule }
+import kir.lower { beginWorkspaceKir, lowerWorkspaceModule, finishWorkspaceKir }
+import kir.encode {
+    encodeKbc2
+}
+
+// Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
+// passes u64::MAX). A pure scalar workspace carries capMask 0, so verify_module
+// accepts any ceiling; matching u64::MAX keeps kor1 bytes equal to the Rust
+// reference and immune to later capability bits.
+meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
 
 export linear class CheckResult {
     export diags: List<SemaDiag>
@@ -352,4 +363,123 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
         checkModuleBodies(src, tree, inout prog, 0, inout interner, inout diags)
     }
     return move diags
+}
+
+// Full-workspace KBC2 emit: BFS-load the entry module plus every transitively
+// imported module, prove the whole workspace (parse + sema + bodies) is clean,
+// then fold all modules into one KirModule via the three-step kir.lower
+// workspace API and encode it. No List<SyntaxTree> is ever held: each module is
+// re-read and re-parsed just for its lowering pass and freed before the next, so
+// peak live trees stay at one. Stage 1/2 reuse runAndCheck's ingest/resolve path.
+export func emitWorkspaceFile(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return 1
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let rootBuf = StrBuf.new()
+    defer {
+        (move rootBuf).free()
+    }
+    const hasWs = findWorkspaceRoot(inPath, inout rootBuf)
+    const root = rootBuf.asStr()
+    const entryDir = dirOf(inPath)
+    const ws = loadManifest(root, inout interner)
+    defer {
+        (move ws).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let files = LoadedFiles.new()
+    defer {
+        (move files).free()
+    }
+    let pending = List<u32>.withCapacity(8)
+    defer {
+        (move pending).free()
+    }
+    let seen = SymMap<u32>.new()
+    defer {
+        (move seen).free()
+    }
+    let parseFailed = false
+    const entry = readIfExists(inPath)
+    defer {
+        (move entry).free()
+    }
+    if ingestCandidate(inout prog, entry.asSlice(), inPath, inout interner, inout pending, inout seen, inout files) != 0 {
+        parseFailed = true
+    }
+    let qi: usize = 0
+    while qi < pending.len() {
+        const modPath = interner.resolve(pending.asSlice()[qi])
+        qi += 1
+        const code = tryLoadModule(root, entryDir, modPath, inout prog, inout interner, inout pending, inout seen, inout files)
+        if code == 1 || code == 2 {
+            parseFailed = true
+        }
+    }
+    let diags = checkWorkspace(inout prog, ws, hasWs, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if !parseFailed && diags.len() == 0 {
+        const bodyCount = files.count()
+        for i in 0..bodyCount {
+            const path = files.pathAt(i)
+            const bodyData = readIfExists(path)
+            defer {
+                (move bodyData).free()
+            }
+            const bodyTree = parseFile(bodyData.asSlice(), inout interner)
+            defer {
+                (move bodyTree).free()
+            }
+            checkModuleBodies(bodyData.asSlice(), bodyTree, inout prog, files.modAt(i), inout interner, inout diags)
+        }
+    }
+    if parseFailed || diags.len() > 0 {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    const emitCount = files.count()
+    for i in 0..emitCount {
+        const path = files.pathAt(i)
+        const buf = readFile(path) catch ByteBuf.withLen(0)
+        defer {
+            (move buf).free()
+        }
+        const tree = parseFile(buf.asSlice(), inout interner)
+        defer {
+            (move tree).free()
+        }
+        lowerWorkspaceModule(inout ctx, buf.asSlice(), tree, prog, files.modAt(i), inout interner)
+    }
+    // finishWorkspaceKir consumes ctx by move; Stage-0's defer check re-scans every
+    // linear local at each defer, so a second defer after the move would flag the
+    // now-Moved ctx. Fold kirMod + bytes cleanup into a single defer after ctx.
+    const kirMod: KirModule = finishWorkspaceKir(move ctx)
+    const bytes = encodeKbc2(kirMod, interner, KBC_ALLOW_ALL_CAPS)
+    defer {
+        (move bytes).free()
+        (move kirMod).free()
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(kirMod.lambdas.len().toI32())
+    print(" ")
+    printI32(kirMod.nodes.len().toI32())
+    print(" ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
 }
