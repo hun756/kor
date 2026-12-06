@@ -145,6 +145,12 @@ fn scope_binding(
         _ => {
             let value = lower_expr(lowerer, init)?;
             bind_value(lowerer, name, binding_ty, value)?;
+            if lowerer.early_return.is_some()
+                && next < stmts.len()
+                && super::control::expr_needs_early_return(lowerer, init, false)
+            {
+                return scope_mixed_switch_gate(lowerer, init, stmts, next, base);
+            }
             lower_scope(lowerer, stmts, next, base)
         }
     }
@@ -282,10 +288,13 @@ fn scope_expr_value(
     if next == stmts.len() {
         return scope_finish_value(lowerer, value);
     }
+    let is_loop = matches!(
+        lowerer.hir.exprs.get(expr).map(|node| &node.kind),
+        Some(HirExprKind::While { .. } | HirExprKind::For { .. } | HirExprKind::Loop { .. })
+    );
     if lowerer.early_return.is_some()
-        && !lowerer.function_has_loop
         && next < stmts.len()
-        && super::control::expr_contains_mixed_switch(lowerer, expr)
+        && (is_loop || super::control::expr_needs_early_return(lowerer, expr, false))
     {
         return scope_mixed_switch_gate(lowerer, expr, stmts, next, base);
     }
