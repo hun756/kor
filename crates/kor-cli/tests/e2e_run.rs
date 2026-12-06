@@ -1435,7 +1435,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Eight layers since the `kir` layer joined; twelve ceilings are the six
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
     assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"30"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"31"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1582,9 +1582,9 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    // `moduleCount` is the transitively loaded set, not the manifest size: the six
+    // `moduleCount` is the transitively loaded set, not the manifest size: the seven
     // `kir` modules reach it only through `app.main`'s import list.
-    assert_eq!(tokens.get(1), Some(&"30"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"31"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2308,8 +2308,15 @@ fn emits_and_runs_stage1_kir_programs() {
             172,
             Some("STAGE1_SYS_OK"),
         ),
+        ("stage1_generic_nested_suite.kr", 148, None),
+        ("kor_lex_tool/main.kr", 33, Some("LEX_SAMPLE_OK")),
+        ("kor1/main.kr", 42, Some("KOR1_SELFTEST_OK")),
     ] {
-        let source = fixture(name);
+        let source = if name == "kor1/main.kr" {
+            kor1_root().join(name)
+        } else {
+            fixture(name)
+        };
         let label = name.trim_end_matches(".kr").replace('/', "-");
         let kbc = temp_kbc(&label);
         let exe = host_exe(&label);
@@ -2394,4 +2401,280 @@ fn emits_and_runs_stage1_kir_programs() {
     }
 
     let _ = std::fs::remove_file(&kor1);
+}
+
+#[test]
+fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
+    let kor1_main = kor1_root().join("kor1/main.kr");
+    let kor1_ws = kor1_root().join("kor1/kor.ws");
+
+    let kor1_s1 = host_exe("kor1-s1");
+    let kor1_s2 = host_exe("kor1-s2");
+    let kor1_s3 = host_exe("kor1-s3");
+    let stage2_kbc = temp_kbc("kor1-stage2");
+    let stage3_kbc = temp_kbc("kor1-stage3");
+
+    remove_exe_debuginfo(&kor1_s1);
+    remove_exe_debuginfo(&kor1_s2);
+    remove_exe_debuginfo(&kor1_s3);
+    let _ = std::fs::remove_file(&stage2_kbc);
+    let _ = std::fs::remove_file(&stage3_kbc);
+
+    let build_s1 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&kor1_s1)
+        .output()
+        .unwrap();
+    assert!(build_s1.status.success(), "{build_s1:?}");
+
+    let emit_s2 = Command::new(&kor1_s1)
+        .arg("emit")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&stage2_kbc)
+        .output()
+        .unwrap();
+    assert!(emit_s2.status.success(), "{emit_s2:?}");
+    assert!(
+        kor1_stdout(&emit_s2).contains("KOR1_EMIT_OK"),
+        "{emit_s2:?}"
+    );
+
+    let verify_s2 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&stage2_kbc)
+        .output()
+        .unwrap();
+    assert!(verify_s2.status.success(), "{verify_s2:?}");
+    assert!(
+        String::from_utf8_lossy(&verify_s2.stdout).contains("OK: KBC2 verified"),
+        "{verify_s2:?}"
+    );
+
+    let build_s2 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("build")
+        .arg(&stage2_kbc)
+        .arg("-o")
+        .arg(&kor1_s2)
+        .output()
+        .unwrap();
+    assert!(build_s2.status.success(), "{build_s2:?}");
+
+    let selftest_s2 = Command::new(&kor1_s2).output().unwrap();
+    assert_eq!(selftest_s2.status.code(), Some(42), "{selftest_s2:?}");
+    assert!(
+        kor1_stdout(&selftest_s2).contains("KOR1_SELFTEST_OK"),
+        "{selftest_s2:?}"
+    );
+
+    let ws_s2 = Command::new(&kor1_s2)
+        .arg("ws")
+        .arg(&kor1_ws)
+        .output()
+        .unwrap();
+    assert!(ws_s2.status.success(), "{ws_s2:?}");
+    let ws_stdout = kor1_stdout(&ws_s2);
+    let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"31"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
+
+    let check_s2 = Command::new(&kor1_s2)
+        .arg("check")
+        .arg(&kor1_main)
+        .output()
+        .unwrap();
+    assert_eq!(check_s2.status.code(), Some(0), "{check_s2:?}");
+    let check_stdout = kor1_stdout(&check_s2);
+    let check_tokens = check_stdout.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(
+        check_tokens.first(),
+        Some(&"KOR1_CHECK_OK"),
+        "{check_stdout}"
+    );
+    assert_eq!(check_tokens.get(1), Some(&"31"), "{check_stdout}");
+    assert!(
+        check_tokens
+            .get(2)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 200),
+        "{check_stdout}"
+    );
+    assert!(
+        check_tokens
+            .get(3)
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|value| value > 60),
+        "{check_stdout}"
+    );
+    assert_eq!(check_tokens.get(4), Some(&"0"), "{check_stdout}");
+
+    let emit_s3 = Command::new(&kor1_s2)
+        .arg("emit")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&stage3_kbc)
+        .output()
+        .unwrap();
+    assert!(emit_s3.status.success(), "{emit_s3:?}");
+    assert!(
+        kor1_stdout(&emit_s3).contains("KOR1_EMIT_OK"),
+        "{emit_s3:?}"
+    );
+
+    let stage2_bytes = std::fs::read(&stage2_kbc).unwrap();
+    let stage3_bytes = std::fs::read(&stage3_kbc).unwrap();
+    assert_eq!(
+        stage2_bytes,
+        stage3_bytes,
+        "stage2.kbc ({} bytes) and stage3.kbc ({} bytes) are not bit-identical",
+        stage2_bytes.len(),
+        stage3_bytes.len()
+    );
+
+    let verify_s3 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("verify")
+        .arg(&stage3_kbc)
+        .output()
+        .unwrap();
+    assert!(verify_s3.status.success(), "{verify_s3:?}");
+    assert!(
+        String::from_utf8_lossy(&verify_s3.stdout).contains("OK: KBC2 verified"),
+        "{verify_s3:?}"
+    );
+
+    let build_s3 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("build")
+        .arg(&stage3_kbc)
+        .arg("-o")
+        .arg(&kor1_s3)
+        .output()
+        .unwrap();
+    assert!(build_s3.status.success(), "{build_s3:?}");
+
+    let selftest_s3 = Command::new(&kor1_s3).output().unwrap();
+    assert_eq!(selftest_s3.status.code(), Some(42), "{selftest_s3:?}");
+    assert!(
+        kor1_stdout(&selftest_s3).contains("KOR1_SELFTEST_OK"),
+        "{selftest_s3:?}"
+    );
+
+    remove_exe_debuginfo(&kor1_s1);
+    remove_exe_debuginfo(&kor1_s2);
+    remove_exe_debuginfo(&kor1_s3);
+    let _ = std::fs::remove_file(&stage2_kbc);
+    let _ = std::fs::remove_file(&stage3_kbc);
+}
+
+#[test]
+fn gates_statements_after_if_else_early_return_and_stage1_enum_switch() {
+    let source = temp_source(
+        "if-else-early-return-enum-switch",
+        r#"@profile(.native)
+module q5.early_return_enum_switch
+
+enum K {
+    Func
+    ExternFunc
+    Struct
+    Class
+    Enum
+}
+
+func pushOnFallthrough(kind: i32, flag: bool, inout sum: i32): i32 {
+    let base: i32 = 0
+    if kind == 0 {
+        base = 10
+    } else if kind == 1 {
+        if flag {
+            sum += 100
+            return 1
+        }
+        sum += 200
+        return 2
+    } else {
+        return 3
+    }
+    sum += base + 1
+    return 4
+}
+
+func testEnumSwitch(k: K): i32 {
+    return switch k {
+        K.Enum => 1
+        _ => 2
+    }
+}
+
+export func main(): i32 {
+    let sum: i32 = 0
+    let r1 = pushOnFallthrough(0, true, inout sum)
+    let r2 = pushOnFallthrough(1, true, inout sum)
+    let r3 = pushOnFallthrough(2, false, inout sum)
+    let sw = testEnumSwitch(K.Func) * 10000
+        + testEnumSwitch(K.ExternFunc) * 1000
+        + testEnumSwitch(K.Struct) * 100
+        + testEnumSwitch(K.Class) * 10
+        + testEnumSwitch(K.Enum)
+    return sum + r1 + r2 + r3 + sw
+}
+"#,
+    );
+
+    let stage0 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(stage0.status.success(), "{stage0:?}");
+    assert_eq!(
+        reported_result(&stage0.stdout).as_deref(),
+        Some("result = 22340"),
+        "{stage0:?}"
+    );
+
+    let kor1 = temp_exe("kor1-enum-switch");
+    let _ = std::fs::remove_file(&kor1);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&kor1)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let kbc = temp_kbc("enum-switch");
+    let emit = Command::new(&kor1)
+        .arg("emit")
+        .arg(&source)
+        .arg("-o")
+        .arg(&kbc)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+
+    let ir_run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("run")
+        .arg(&kbc)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&kbc);
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&kor1);
+    assert!(ir_run.status.success(), "{ir_run:?}");
+    assert_eq!(
+        reported_result(&ir_run.stdout).as_deref(),
+        Some("result = 22340"),
+        "{ir_run:?}"
+    );
 }
