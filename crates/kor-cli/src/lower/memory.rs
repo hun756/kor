@@ -180,6 +180,11 @@ pub(super) fn store_slot(
         store(lowerer, slice.len_slot, len)?;
         return Ok(());
     }
+    if super::types::monoty_is_aggregate_like(lowerer.arena, &slot.ty)
+        || matches!(slot.ty, MonoTy::Array { .. })
+    {
+        return copy_aggregate(lowerer, slot.ptr, value, &slot.ty, true, true);
+    }
     store(lowerer, slot.ptr, value)
 }
 
@@ -412,6 +417,18 @@ pub(super) fn alloc_kir_slot(
         .ok_or_else(|| LowerError::new("stack slot produced no pointer"))
 }
 
+pub(super) fn ptr_is_mutable(lowerer: &Lowerer<'_>, ptr: KirValId, fallback: bool) -> bool {
+    lowerer
+        .builder
+        .value_type(ptr)
+        .and_then(|ty| lowerer.builder.type_at(ty))
+        .and_then(|ty| match ty {
+            KirType::Ptr { mutable, .. } => Some(*mutable),
+            _ => None,
+        })
+        .unwrap_or(fallback)
+}
+
 pub(super) fn copy_aggregate(
     lowerer: &mut Lowerer<'_>,
     dest: KirValId,
@@ -420,6 +437,8 @@ pub(super) fn copy_aggregate(
     dest_mutable: bool,
     src_mutable: bool,
 ) -> Result<(), LowerError> {
+    let dest_mutable = ptr_is_mutable(lowerer, dest, dest_mutable);
+    let src_mutable = ptr_is_mutable(lowerer, src, src_mutable);
     let arena = lowerer.arena;
     if matches!(ty, MonoTy::Array { .. }) {
         return copy_array(lowerer, dest, src, ty, dest_mutable, src_mutable);
