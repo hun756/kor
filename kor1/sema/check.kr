@@ -7,7 +7,7 @@ import std.interner { Interner }
 import std.map { SymMap }
 import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
 import hir.types { HirItemKind, HirModule, Visibility }
-import sema.effects { ceilingBit }
+import sema.effects { EFF_NONE, ceilingBit, effectBit }
 import sema.diag { DiagKind, SemaDiag }
 import sema.ty {
     TyId,
@@ -88,6 +88,8 @@ export struct SemaItem {
     export aliasTy: TyId
     export retSpecIdx: u32
     export aliasSpecIdx: u32
+    export errTy: TyId
+    export errSpecIdx: u32
     export genericStart: usize
     export genericCount: usize
 }
@@ -632,6 +634,7 @@ export struct FuncScan {
     export generics: ArenaSpan
     export params: ArenaSpan
     export retSpecIdx: u32
+    export errSpecIdx: u32
 }
 
 func isFuncSigEnd(src: Str, toks: Token[], i: usize): bool {
@@ -691,6 +694,7 @@ func scanFuncSig(src: Str, toks: Token[], from: usize, to: usize, inout prog: Se
     let genSpan = emptySpan()
     let paramSpan = emptySpan()
     let retSpecIdx = NO_SPEC
+    let errSpecIdx = NO_SPEC
     const funcIdx = findKeyword(src, toks, from, stop, "func")
     if funcIdx < stop {
         let k = from
@@ -739,8 +743,41 @@ func scanFuncSig(src: Str, toks: Token[], from: usize, to: usize, inout prog: Se
                 prog.typeSpecs.push(specOfRange(src, toks, tyFrom, tyTo))
             }
         }
+        const bang = findTopLevel(src, toks, cursor, stop, "!")
+        if bang < stop {
+            let ei = bang + 1
+            while ei < stop {
+                if isTrivia(toks[ei].kind) || tokIs(src, toks, ei, "+") {
+                    ei += 1
+                    continue
+                }
+                if tokIs(src, toks, ei, "{") || tokIs(src, toks, ei, "=>") || toks[ei].kind ==.Newline {
+                    break
+                }
+                const eFrom = ei
+                let eTo = eFrom
+                while eTo < stop && !tokIs(src, toks, eTo, "+") && !tokIs(src, toks, eTo, "{") && !tokIs(src, toks, eTo, "=>") && toks[eTo].kind !=.Newline {
+                    eTo += 1
+                }
+                let eTrim = eTo
+                while eTrim > eFrom && isTrivia(toks[eTrim - 1].kind) {
+                    eTrim -= 1
+                }
+                if eTrim <= eFrom {
+                    ei += 1
+                    continue
+                }
+                if eTrim == eFrom + 1 && effectBit(tokText(src, toks[eFrom])) != EFF_NONE {
+                    ei = eTo
+                    continue
+                }
+                errSpecIdx = prog.typeSpecs.len().toU32()
+                prog.typeSpecs.push(specOfRange(src, toks, eFrom, eTrim))
+                break
+            }
+        }
     }
-    return FuncScan { recvMode: mode, isStatic, generics: genSpan, params: paramSpan, retSpecIdx }
+    return FuncScan { recvMode: mode, isStatic, generics: genSpan, params: paramSpan, retSpecIdx, errSpecIdx }
 }
 
 func scanFieldMember(src: Str, toks: Token[], ws: usize, we: usize, inout prog: SemaProgram) ! Alloc {
@@ -828,6 +865,44 @@ func scanContainerFields(src: Str, toks: Token[], bodyStart: usize, inout prog: 
     return ArenaSpan { start, count: prog.fields.len() - start }
 }
 
+func scanEnumVariants(src: Str, toks: Token[], bodyStart: usize, inout prog: SemaProgram): ArenaSpan ! Alloc {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return emptySpan()
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    const start = prog.fields.len()
+    let i = bodyStart + 1
+    let depth: i32 = 0
+    while i < stop {
+        if isTrivia(toks[i].kind) {
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "(") || tokIs(src, toks, i, "{") || tokIs(src, toks, i, "[") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ")") || tokIs(src, toks, i, "}") || tokIs(src, toks, i, "]") {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 0 && (toks[i].kind ==.Ident || toks[i].kind ==.Keyword) {
+            prog.fields.push(SemaField { nameSym: toks[i].sym, vis: Visibility.Export, tyId: TY_UNKNOWN, specIdx: NO_SPEC })
+        }
+        i += 1
+    }
+    return ArenaSpan { start, count: prog.fields.len() - start }
+}
+
 func scanAliasSpec(src: Str, toks: Token[], from: usize, to: usize, inout prog: SemaProgram): u32 ! Alloc {
     const stop = if to > toks.len {
         toks.len
@@ -848,11 +923,13 @@ func scanAliasSpec(src: Str, toks: Token[], from: usize, to: usize, inout prog: 
     return idx
 }
 
-func itemWithTransEff(it: SemaItem, transEff: u32): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy: it.retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy: it.aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount }
+func itemWithTransEff(it: SemaItem, transEff: u32): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy: it.retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy: it.aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, errTy: it.errTy, errSpecIdx: it.errSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount }
 
-func itemWithRetTy(it: SemaItem, retTy: TyId): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff: it.transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy: it.aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount }
+func itemWithRetTy(it: SemaItem, retTy: TyId): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff: it.transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy: it.aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, errTy: it.errTy, errSpecIdx: it.errSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount }
 
-func itemWithAliasTy(it: SemaItem, aliasTy: TyId): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff: it.transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy: it.retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount } // Walks raw token ranges so calls inside `raw { ... }` blocks are never missed.
+func itemWithAliasTy(it: SemaItem, aliasTy: TyId): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff: it.transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy: it.retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, errTy: it.errTy, errSpecIdx: it.errSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount }
+
+func itemWithErrTy(it: SemaItem, errTy: TyId): SemaItem => SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx, declaredEff: it.declaredEff, transEff: it.transEff, tokStart: it.tokStart, recvMode: it.recvMode, isStatic: it.isStatic, retTy: it.retTy, paramStart: it.paramStart, paramCount: it.paramCount, fieldStart: it.fieldStart, fieldCount: it.fieldCount, aliasTy: it.aliasTy, retSpecIdx: it.retSpecIdx, aliasSpecIdx: it.aliasSpecIdx, errTy, errSpecIdx: it.errSpecIdx, genericStart: it.genericStart, genericCount: it.genericCount } // Walks raw token ranges so calls inside `raw { ... }` blocks are never missed.
 
 func scanCalls(src: Str, toks: Token[], callerItemIdx: u32, from: usize, to: usize, inout calls: List<CallSite>) ! Alloc {
     const stop = if to > toks.len {
@@ -913,8 +990,10 @@ export func ingestModule(inout prog: SemaProgram, src: Str, toks: Token[], hir: 
         let paramSpan = emptySpan()
         let fieldSpan = emptySpan()
         let retSpecIdx = NO_SPEC
+        let errSpecIdx = NO_SPEC
         let aliasSpecIdx = NO_SPEC
         let retTy = TY_VOID
+        let errTy = TY_NONE
         let aliasTy = TY_VOID
         if it.kind ==.Func || it.kind ==.ExternFunc {
             const sig = scanFuncSig(src, toks, it.sigStartTok, it.sigEndTok, inout prog)
@@ -923,6 +1002,7 @@ export func ingestModule(inout prog: SemaProgram, src: Str, toks: Token[], hir: 
             genSpan = sig.generics
             paramSpan = sig.params
             retSpecIdx = sig.retSpecIdx
+            errSpecIdx = sig.errSpecIdx
             retTy = if retSpecIdx == NO_SPEC {
                 TY_VOID
             } else {
@@ -939,8 +1019,11 @@ export func ingestModule(inout prog: SemaProgram, src: Str, toks: Token[], hir: 
         } else if isContainerKind(it.kind) {
             genSpan = scanDeclGenerics(src, toks, it.sigStartTok, it.sigEndTok, containerKeyword(it.kind), inout prog)
             fieldSpan = scanContainerFields(src, toks, it.bodyStartTok, inout prog)
+        } else if it.kind ==.Enum {
+            genSpan = scanDeclGenerics(src, toks, it.sigStartTok, it.sigEndTok, "enum", inout prog)
+            fieldSpan = scanEnumVariants(src, toks, it.bodyStartTok, inout prog)
         }
-        prog.items.push(SemaItem { modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx, declaredEff: it.effects, transEff: it.effects, tokStart, recvMode, isStatic, retTy, paramStart: paramSpan.start, paramCount: paramSpan.count, fieldStart: fieldSpan.start, fieldCount: fieldSpan.count, aliasTy, retSpecIdx, aliasSpecIdx, genericStart: genSpan.start, genericCount: genSpan.count })
+        prog.items.push(SemaItem { modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx, declaredEff: it.effects, transEff: it.effects, tokStart, recvMode, isStatic, retTy, paramStart: paramSpan.start, paramCount: paramSpan.count, fieldStart: fieldSpan.start, fieldCount: fieldSpan.count, aliasTy, retSpecIdx, aliasSpecIdx, errTy, errSpecIdx, genericStart: genSpan.start, genericCount: genSpan.count })
         if it.kind ==.Func || it.kind ==.ExternFunc {
             const callerIdx = prog.items.len().toU32() - 1
             scanCalls(src, toks, callerIdx, it.bodyStartTok, it.bodyEndTok, inout prog.calls)
@@ -1491,15 +1574,21 @@ func resolveItemSignatures(inout prog: SemaProgram, idx: usize, inout interner: 
     const owner = ownerSpanOf(prog, it)
     resolveParamsOf(inout prog, it, owner, inout interner)
     resolveFieldsOf(inout prog, it, owner, inout interner)
-    if it.retSpecIdx == NO_SPEC || it.retSpecIdx.toUsize() >= prog.typeSpecs.len() {
-        return
+    if it.retSpecIdx != NO_SPEC && it.retSpecIdx.toUsize() < prog.typeSpecs.len() {
+        const retTy = resolveTypeRefSpec(inout prog, it.modIdx, specAt(prog, it.retSpecIdx), owner.start, owner.count, it.genericStart, it.genericCount, inout interner)
+        const _ = prog.items.set(idx, itemWithRetTy(it, if retTy == TY_NONE {
+            TY_UNKNOWN
+        } else {
+            retTy
+        }))
     }
-    const retTy = resolveTypeRefSpec(inout prog, it.modIdx, specAt(prog, it.retSpecIdx), owner.start, owner.count, it.genericStart, it.genericCount, inout interner)
-    const _ = prog.items.set(idx, itemWithRetTy(it, if retTy == TY_NONE {
-        TY_UNKNOWN
-    } else {
-        retTy
-    }))
+    if it.errSpecIdx != NO_SPEC && it.errSpecIdx.toUsize() < prog.typeSpecs.len() {
+        const cur = prog.items.asSlice()[idx]
+        const ety = resolveTypeRefSpec(inout prog, cur.modIdx, specAt(prog, cur.errSpecIdx), owner.start, owner.count, cur.genericStart, cur.genericCount, inout interner)
+        if ety != TY_NONE && ety != TY_UNKNOWN {
+            const _ = prog.items.set(idx, itemWithErrTy(cur, ety))
+        }
+    }
 }
 
 // Pass 2.5 — every signature in the program becomes a TyId in prog.pool.
