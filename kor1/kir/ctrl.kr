@@ -24,6 +24,8 @@ import syntax.parser_core {
     tokText,
     tryGenericArgs
 }
+import sema.ty { TyId, TY_NONE }
+import kir.mono { NONE_MONO, substTy }
 import kir.expr {
     EVal,
     LCtx,
@@ -72,6 +74,8 @@ import kir.expr {
     elemPtr,
     endRegion,
     ensureErrSlots,
+    ensureMonoFreeFunc,
+    ensureMonoType,
     enumVariantTag,
     externSigOf,
     fieldIndexByName,
@@ -123,6 +127,7 @@ import kir.expr {
     paramIsInout,
     paramTyOf,
     paramValueTyOf,
+    parseTypeArgsFromToks,
     placeE,
     pointeeOf,
     primTag,
@@ -166,6 +171,7 @@ import kir.expr {
     valE,
     valOf,
     valueType,
+    valueTyKir,
     voidOf,
     withMember,
     zeroOf,
@@ -581,7 +587,14 @@ func lowerPrimary(
         pos += 1
         skipTrivia(c.toks, inout pos)
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
-            return lowerBlock(inout m, inout c, inout interner, inout pos)
+            return lowerBlockExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                want,
+                exprPos
+            )
         }
         return badE()
     }
@@ -639,6 +652,8 @@ func lowerPrimary(
         }
         if exprPos {
             let probe = pos
+            let gStart: usize = 0
+            let gEnd: usize = 0
             skipTrivia(c.toks, inout probe)
             if probe < c.toks.len && probe < c.endTok && tokIs(
                 c.src,
@@ -646,7 +661,10 @@ func lowerPrimary(
                 probe,
                 "<"
             ) {
-                const _ = tryGenericArgs(c.src, c.toks, inout probe)
+                gStart = probe + 1
+                if tryGenericArgs(c.src, c.toks, inout probe) {
+                    gEnd = probe - 1
+                }
                 skipTrivia(c.toks, inout probe)
             }
             if probe < c.toks.len && probe < c.endTok && tokIs(
@@ -658,11 +676,49 @@ func lowerPrimary(
                 const ti = findTypeItem(c, sym)
                 if ti != NO_ITEM {
                     pos = probe
-                    return lowerStructLit(
+                    let structTy = NO_TY
+                    if c.items[ti.toUsize()].genericCount > 0 {
+                        if gEnd > gStart {
+                            let gargs = List<TyId>.withCapacity(4)
+                            defer (move gargs).free()
+                            parseTypeArgsFromToks(
+                                inout m,
+                                inout c,
+                                gStart,
+                                gEnd,
+                                inout interner,
+                                inout gargs
+                            )
+                            const monoIdx = ensureMonoType(
+                                inout m,
+                                inout c,
+                                ti,
+                                gargs.asSlice(),
+                                inout interner
+                            )
+                            if monoIdx != NONE_MONO {
+                                structTy = c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+                            }
+                        } else if c.activeSubst.len() > 0 {
+                            const monoIdx = ensureMonoType(
+                                inout m,
+                                inout c,
+                                ti,
+                                c.activeSubst.asSlice(),
+                                inout interner
+                            )
+                            if monoIdx != NONE_MONO {
+                                structTy = c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+                            }
+                        }
+                    } else {
+                        structTy = itemTyKir(inout m, inout c, ti)
+                    }
+                    return lowerStructLitTy(
                         inout m,
                         inout c,
                         inout interner,
-                        ti,
+                        structTy,
                         inout pos
                     )
                 }
@@ -674,14 +730,13 @@ func lowerPrimary(
     return badE()
 }
 
-func lowerStructLit(
+func lowerStructLitTy(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    typeItem: u32,
+    structTy: u32,
     inout pos: usize
 ): EVal ! Alloc {
-    const structTy = itemTyKir(inout m, inout c, typeItem)
     if structTy == NO_TY {
         skipBraces(c, inout pos)
         return badE()
@@ -1012,12 +1067,33 @@ func lowerPostfix(
             }
             let after = pos
             skipTrivia(c.toks, inout after)
-            if after < c.toks.len && after < c.endTok && (tokIs(
+            const isCallAfter = after < c.toks.len && after < c.endTok && tokIs(
                 c.src,
                 c.toks,
                 after,
                 "("
-            ) || tokIs(c.src, c.toks, after, "<")) {
+            )
+            let isGenCallAfter = false
+            if after < c.toks.len && after < c.endTok && tokIs(
+                c.src,
+                c.toks,
+                after,
+                "<"
+            ) {
+                let gp = after
+                if tryGenericArgs(c.src, c.toks, inout gp) {
+                    skipTrivia(c.toks, inout gp)
+                    if gp < c.toks.len && gp < c.endTok && tokIs(
+                        c.src,
+                        c.toks,
+                        gp,
+                        "("
+                    ) {
+                        isGenCallAfter = true
+                    }
+                }
+            }
+            if isCallAfter || isGenCallAfter {
                 cur = withMember(cur, mSym)
                 lastTok = prevSig(c.toks, pos)
                 continue
@@ -1276,7 +1352,8 @@ func lowerIntrinsicCall(
             inout m,
             inout c,
             callee.lo.toUsize(),
-            callee.hi.toUsize()
+            callee.hi.toUsize(),
+            inout interner
         )
     }
     let args = List<EVal>.new()
@@ -1321,10 +1398,11 @@ func lowerIntrinsicCall(
         } else {
             u8Of(c)
         }
-        const isMut = want != NO_TY && typeTagOf(m, want) == KTY_PTR && ptrIsMut(
-            m,
-            want
-        )
+        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            ptrIsMut(m, want)
+        } else {
+            true
+        }
         return valE(
             internPtr(inout m, pt, isMut),
             nullPtr(inout m, inout c, pt, isMut)
@@ -1438,21 +1516,68 @@ func lowerCall(
             return valE(target, coerce(inout m, inout c, callee, target))
         }
         let owner = NO_ITEM
+        let ownerMono = NONE_MONO
         if callee.v == NO_VAL && callee.sym != 0 {
             owner = findTypeItem(c, callee.sym)
+            if owner != NO_ITEM && c.items[owner.toUsize()].genericCount > 0 {
+                if callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    let gargs = List<TyId>.withCapacity(4)
+                    defer (move gargs).free()
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        callee.lo.toUsize(),
+                        callee.hi.toUsize(),
+                        inout interner,
+                        inout gargs
+                    )
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        gargs.asSlice(),
+                        inout interner
+                    )
+                } else if c.activeSubst.len() > 0 {
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        c.activeSubst.asSlice(),
+                        inout interner
+                    )
+                }
+            }
         } else if callee.ty != NO_TY {
-            owner = structOwner(m, c, callee.ty)
+            ownerMono = c.mono.findTypeByKir(callee.ty)
+            if ownerMono != NONE_MONO {
+                owner = c.mono.types.asSlice()[ownerMono.toUsize()].baseItemIdx
+            } else {
+                owner = structOwner(m, c, callee.ty)
+            }
         }
         const mitem = methodItemOf(c, owner, callee.member)
         if mitem == NO_ITEM {
             pos = skipCallArgs(c, at)
             return valE(want, zeroOf(inout m, inout c, want))
         }
+        let monoMIdx = NONE_MONO
+        if ownerMono != NONE_MONO {
+            const me = c.mono.types.asSlice()[ownerMono.toUsize()]
+            let margs = List<TyId>.withCapacity(me.argCount)
+            defer (move margs).free()
+            const flat = c.mono.monoArgs.asSlice()
+            for ai in 0..me.argCount {
+                margs.push(flat[me.argStart + ai])
+            }
+            monoMIdx = c.mono.findMethod(mitem, margs.asSlice())
+        }
         return finishItemCall(
             inout m,
             inout c,
             inout interner,
             mitem,
+            monoMIdx,
             callee,
             at,
             inout pos,
@@ -1481,11 +1606,22 @@ func lowerCall(
         pos = skipCallArgs(c, at)
         return valE(want, zeroOf(inout m, inout c, want))
     }
+    let freeMonoMIdx = NONE_MONO
+    if c.items[item.toUsize()].genericCount > 0 {
+        freeMonoMIdx = resolveFreeMonoCall(
+            inout m,
+            inout c,
+            item,
+            callee,
+            inout interner
+        )
+    }
     return finishItemCall(
         inout m,
         inout c,
         inout interner,
         item,
+        freeMonoMIdx,
         callee,
         at,
         inout pos,
@@ -1493,19 +1629,65 @@ func lowerCall(
     )
 }
 
+func resolveFreeMonoCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    item: u32,
+    callee: EVal,
+    inout interner: Interner
+): u32 ! Alloc {
+    if callee.lit == LIT_NONE && callee.hi > callee.lo {
+        let gargs = List<TyId>.withCapacity(4)
+        defer (move gargs).free()
+        parseTypeArgsFromToks(
+            inout m,
+            inout c,
+            callee.lo.toUsize(),
+            callee.hi.toUsize(),
+            inout interner,
+            inout gargs
+        )
+        return ensureMonoFreeFunc(
+            inout m,
+            inout c,
+            item,
+            gargs.asSlice(),
+            inout interner
+        )
+    }
+    if c.activeSubst.len() > 0 {
+        return ensureMonoFreeFunc(
+            inout m,
+            inout c,
+            item,
+            c.activeSubst.asSlice(),
+            inout interner
+        )
+    }
+    return NONE_MONO
+}
+
 func finishItemCall(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     item: u32,
+    monoMIdx: u32,
     callee: EVal,
     at: usize,
     inout pos: usize,
     want: u32
 ): EVal ! Alloc {
     const isExt = itemKindOf(c, item) == 4
-    const wantLambda = lambdaOf(c, item)
-    const sretStruct = sretOf(c, item)
+    let wantLambda = lambdaOf(c, item)
+    let sretStruct = sretOf(c, item)
+    let itemThisTy = thisOf(c, item)
+    if monoMIdx != NONE_MONO {
+        const mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+        wantLambda = mm.kirFuncIdx
+        sretStruct = mm.kirSretTy
+        itemThisTy = mm.kirThisTy
+    }
     const sretSlot = if sretStruct != NO_TY {
         stackSlot(inout m, inout c, sretStruct)
     } else {
@@ -1518,7 +1700,7 @@ func finishItemCall(
     if sretSlot != NO_VAL {
         vals.push(sretSlot)
     }
-    if callee.member != 0 && !itemIsStatic(c, item) && thisOf(c, item) != NO_TY {
+    if callee.member != 0 && !itemIsStatic(c, item) && itemThisTy != NO_TY {
         const recv = if callee.ptr != NO_VAL {
             callee.ptr
         } else {
@@ -1532,6 +1714,7 @@ func finishItemCall(
         inout c,
         inout interner,
         item,
+        monoMIdx,
         at,
         inout vals,
         inout argCount
@@ -1608,11 +1791,48 @@ func finishItemCall(
     return valE(retTy, valOf(inout m, n, 0))
 }
 
+func paramValueTyForCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    item: u32,
+    monoMIdx: u32,
+    argIdx: usize
+): u32 ! Alloc {
+    if monoMIdx == NONE_MONO {
+        return paramValueTyOf(inout m, inout c, item, argIdx)
+    }
+    const it = c.items[item.toUsize()]
+    if argIdx >= it.paramCount || it.paramStart + argIdx >= c.sparams.len {
+        return NO_TY
+    }
+    const mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+    let savedSubst = List<TyId>.withCapacity(c.activeSubst.len())
+    defer (move savedSubst).free()
+    const curSubst = c.activeSubst.asSlice()
+    for i in 0..curSubst.len {
+        savedSubst.push(curSubst[i])
+    }
+    c.activeSubst.clear()
+    const flat = c.mono.monoArgs.asSlice()
+    for i in 0..mm.argCount {
+        c.activeSubst.push(flat[mm.argStart + i])
+    }
+    const tid = c.sparams[it.paramStart + argIdx].tyId
+    const res = valueTyKir(inout m, inout c, tid, 0)
+    c.activeSubst.clear()
+    const savSl = savedSubst.asSlice()
+    for i in 0..savSl.len {
+        c.activeSubst.push(savSl[i])
+    }
+    return res
+}
+
 func collectArgsCounted(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     item: u32,
+    monoMIdx: u32,
     at: usize,
     inout vals: List<u32>,
     inout argCount: usize
@@ -1624,7 +1844,13 @@ func collectArgsCounted(
         return pos
     }
     loop {
-        const hintTy = paramValueTyOf(inout m, inout c, item, argCount)
+        const hintTy = paramValueTyForCall(
+            inout m,
+            inout c,
+            item,
+            monoMIdx,
+            argCount
+        )
         const a = lowerExpr(
             inout m,
             inout c,
@@ -1804,7 +2030,7 @@ func lowerBinaryTail(
             inout pos,
             nextMin,
             operandHint(acc),
-            false
+            true
         )
         acc = applyBinary(inout m, inout c, acc, op, rhs)
         lastTok = prevSig(c.toks, pos)
@@ -1920,7 +2146,12 @@ func lowerLogic(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
-    const n = gammaBool(inout m, inout c, a, st0, thenReg, elseReg)
+    const cond = if isAnd {
+        a
+    } else {
+        boolNot(inout m, inout c, a)
+    }
+    const n = gammaBool(inout m, inout c, cond, st0, thenReg, elseReg)
     c.state = valOf(inout m, n, 1)
     return valE(boolOf(c), valOf(inout m, n, 0))
 }
@@ -2008,6 +2239,33 @@ func lowerCatch(
     const isOk = resultIsOk(inout m, inout c, lhs.v)
     const st0 = c.state
     const scope = bindScope(c)
+    if lhs.ptr != NO_VAL && lhs.placeTy != NO_TY && isAggregateKir(m, lhs.placeTy) {
+        const thenReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        const rhs = lowerExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            prec + 1,
+            lhs.placeTy,
+            true
+        )
+        if rhs.v != NO_VAL {
+            copyAggregate(inout m, inout c, lhs.ptr, rhs.v, lhs.placeTy)
+        }
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, isOk, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        return placeE(lhs.placeTy, lhs.ptr, lhs.ptr, lhs.placeTy, true)
+    }
     const thenReg = beginStateRegion(inout m, inout c)
     const unwrapped = resultUnwrapOk(inout m, inout c, lhs.v)
     setResults2(inout m, thenReg, unwrapped, c.state)
@@ -2022,7 +2280,7 @@ func lowerCatch(
         inout pos,
         prec + 1,
         okTy,
-        false
+        true
     )
     const fb = coerce(inout m, inout c, rhs, okTy)
     setResults2(inout m, elseReg, fb, c.state)
@@ -2157,7 +2415,11 @@ func emitDefers(
         const savedEnd = c.endTok
         c.endTok = deferEndAt(c, i)
         let dPos = deferStartAt(c, i)
-        const _ = lowerBlock(inout m, inout c, inout interner, inout dPos)
+        if dPos < c.toks.len && tokIs(c.src, c.toks, dPos, "{") {
+            const _ = lowerBlock(inout m, inout c, inout interner, inout dPos)
+        } else {
+            const _ = lowerStmt(inout m, inout c, inout interner, inout dPos)
+        }
         c.endTok = savedEnd
     }
 }
@@ -2169,18 +2431,63 @@ func lowerGuardedStmt(
     inout interner: Interner,
     inout pos: usize
 ): EVal ! Alloc {
+    return lowerGuardedStmtExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        NO_TY,
+        false
+    )
+}
+
+func lowerGuardedStmtExpr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    want: u32,
+    exprPos: bool
+): EVal ! Alloc {
     if !needGuard(c) {
-        return lowerStmt(inout m, inout c, inout interner, inout pos)
+        return lowerStmtExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            want,
+            exprPos
+        )
     }
     const run = runCondition(inout m, inout c)
     const st0 = c.state
     const thenReg = beginStateRegion(inout m, inout c)
-    const inner = lowerStmt(inout m, inout c, inout interner, inout pos) // A gated statement still yields the enclosing block's tail value, so the Gamma
+    const inner = lowerStmtExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        want,
+        exprPos
+    ) // A gated statement still yields the enclosing block's tail value, so the Gamma
     // has to carry it out. Forcing the void shape here made
     // `let v = if cond { e1 } else { e2 }` read back a typed zero instead of e1.
+    let origTy = NO_TY
     let valTy = NO_TY
-    if inner.v != NO_VAL && inner.ty != NO_TY && inner.ty != voidOf(c) {
-        valTy = inner.ty
+    let innerTy = if inner.ty != NO_TY {
+        inner.ty
+    } else if inner.lit == LIT_BOOL {
+        boolOf(c)
+    } else {
+        NO_TY
+    }
+    if inner.v != NO_VAL && innerTy != NO_TY && innerTy != voidOf(c) {
+        origTy = innerTy
+        valTy = if isAggregateKir(m, innerTy) {
+            internPtr(inout m, innerTy, true)
+        } else {
+            innerTy
+        }
     }
     const thenV = if valTy != NO_TY {
         inner.v
@@ -2208,13 +2515,31 @@ func lowerGuardedStmt(
     }
     const n = gammaTy(inout m, inout c, run, st0, thenReg, elseReg, valTy)
     c.state = valOf(inout m, n, 1)
-    return valE(valTy, valOf(inout m, n, 0))
+    return valE(origTy, valOf(inout m, n, 0))
 }
 func lowerBlock(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     inout pos: usize
+): EVal ! Alloc {
+    return lowerBlockExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        NO_TY,
+        false
+    )
+}
+
+func lowerBlockExpr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    want: u32,
+    exprPos: bool
 ): EVal ! Alloc {
     const scope = bindScope(c)
     const dmark = deferMark(c)
@@ -2230,7 +2555,14 @@ func lowerBlock(
             break
         }
         const before = pos
-        tail = lowerGuardedStmt(inout m, inout c, inout interner, inout pos)
+        tail = lowerGuardedStmtExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            want,
+            exprPos
+        )
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, ";") {
             pos += 1
         }
@@ -2271,11 +2603,32 @@ func lowerStmt(
     inout interner: Interner,
     inout pos: usize
 ): EVal ! Alloc {
+    return lowerStmtExpr(inout m, inout c, inout interner, inout pos, NO_TY, false)
+}
+
+func lowerStmtExpr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    want: u32,
+    exprPos: bool
+): EVal ! Alloc {
     skipTrivia(c.toks, inout pos)
     if pos >= c.toks.len || pos >= c.endTok {
         return badE()
     }
     if tokIs(c.src, c.toks, pos, "{") {
+        if exprPos {
+            return lowerBlockExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                want,
+                true
+            )
+        }
         const _ = lowerBlock(inout m, inout c, inout interner, inout pos)
         return badE()
     }
@@ -2316,8 +2669,8 @@ func lowerStmt(
             inout c,
             inout interner,
             inout pos,
-            NO_TY,
-            false
+            want,
+            exprPos
         )
     }
     if tokIs(c.src, c.toks, pos, "switch") {
@@ -2326,8 +2679,8 @@ func lowerStmt(
             inout c,
             inout interner,
             inout pos,
-            NO_TY,
-            false
+            want,
+            exprPos
         )
     }
     if tokIs(c.src, c.toks, pos, "defer") || tokIs(
@@ -2343,6 +2696,10 @@ func lowerStmt(
             const bStart = pos
             skipBraces(c, inout pos)
             deferPush(inout c, bStart, pos, isErr)
+        } else {
+            const sStart = pos
+            pos = armBodyEnd(c, pos, c.endTok)
+            deferPush(inout c, sStart, pos, isErr)
         }
         return badE()
     }
@@ -2361,7 +2718,15 @@ func lowerStmt(
         pos += 1
         return badE()
     }
-    return lowerExpr(inout m, inout c, inout interner, inout pos, 1, NO_TY, false)
+    return lowerExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        1,
+        want,
+        exprPos
+    )
 }
 
 func lowerEscape(
@@ -2413,7 +2778,7 @@ func lowerVar(
             ) && !tokIs(c.src, c.toks, stop, ";") && c.toks[stop].kind !=.Newline {
                 stop += 1
             }
-            annTy = typeKirFromToks(inout m, inout c, after, stop)
+            annTy = typeKirFromToks(inout m, inout c, after, stop, inout interner)
             pos = stop
         }
     }
@@ -2435,7 +2800,11 @@ func lowerVar(
     }
     let ty = annTy
     if ty == NO_TY {
-        ty = init.ty
+        ty = if init.lit == LIT_BOOL {
+            boolOf(c)
+        } else {
+            init.ty
+        }
     }
     if ty == NO_TY {
         return badE()
@@ -2645,20 +3014,40 @@ func lowerIfForm(
     const thenReg = beginStateRegion(inout m, inout c)
     let t1 = badE()
     if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
-        t1 = lowerBlock(inout m, inout c, inout interner, inout pos)
+        t1 = lowerBlockExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            resTy,
+            exprPos
+        )
     } else {
-        t1 = lowerStmt(inout m, inout c, inout interner, inout pos)
+        t1 = lowerStmtExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            resTy,
+            exprPos
+        )
     }
     let outTy = voidOf(c)
     if exprPos {
         if resTy == NO_TY {
             resTy = if t1.ty != NO_TY {
                 t1.ty
+            } else if t1.lit == LIT_BOOL {
+                boolOf(c)
             } else {
                 i32Of(c)
             }
         }
-        outTy = resTy
+        outTy = if isAggregateKir(m, resTy) {
+            internPtr(inout m, resTy, true)
+        } else {
+            resTy
+        }
     }
     const thenV = if exprPos {
         coerce(inout m, inout c, t1, resTy)
@@ -2691,9 +3080,23 @@ func lowerIfForm(
             pos,
             "{"
         ) {
-            t2 = lowerBlock(inout m, inout c, inout interner, inout pos)
+            t2 = lowerBlockExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                resTy,
+                exprPos
+            )
         } else {
-            t2 = lowerStmt(inout m, inout c, inout interner, inout pos)
+            t2 = lowerStmtExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                resTy,
+                exprPos
+            )
         }
         const elseV = if exprPos {
             coerce(inout m, inout c, t2, resTy)
@@ -2792,20 +3195,40 @@ func lowerIfConst(
     }
     let t1 = badE()
     if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
-        t1 = lowerBlock(inout m, inout c, inout interner, inout pos)
+        t1 = lowerBlockExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            resTy,
+            exprPos
+        )
     } else {
-        t1 = lowerStmt(inout m, inout c, inout interner, inout pos)
+        t1 = lowerStmtExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            resTy,
+            exprPos
+        )
     }
     let outTy = voidOf(c)
     if exprPos {
         if resTy == NO_TY {
             resTy = if t1.ty != NO_TY {
                 t1.ty
+            } else if t1.lit == LIT_BOOL {
+                boolOf(c)
             } else {
                 i32Of(c)
             }
         }
-        outTy = resTy
+        outTy = if isAggregateKir(m, resTy) {
+            internPtr(inout m, resTy, true)
+        } else {
+            resTy
+        }
     }
     const thenV = if exprPos {
         coerce(inout m, inout c, t1, resTy)
@@ -2838,9 +3261,23 @@ func lowerIfConst(
             pos,
             "{"
         ) {
-            t2 = lowerBlock(inout m, inout c, inout interner, inout pos)
+            t2 = lowerBlockExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                resTy,
+                exprPos
+            )
         } else {
-            t2 = lowerStmt(inout m, inout c, inout interner, inout pos)
+            t2 = lowerStmtExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout pos,
+                resTy,
+                exprPos
+            )
         }
         const elseV = if exprPos {
             coerce(inout m, inout c, t2, resTy)
@@ -3438,7 +3875,14 @@ func armBody(
     skipTrivia(c.toks, inout pos)
     let v = badE()
     if pos < c.toks.len && pos <= arm.bodyEnd && tokIs(c.src, c.toks, pos, "{") {
-        v = lowerBlock(inout m, inout c, inout interner, inout pos)
+        v = lowerBlockExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            resTy,
+            exprPos
+        )
     } else if pos < c.toks.len && (tokIs(c.src, c.toks, pos, "return") || tokIs(
         c.src,
         c.toks,
@@ -3794,7 +4238,14 @@ export func lowerFuncBody(
             true
         )
     } else {
-        tail = lowerBlock(inout m, inout c, inout interner, inout pos)
+        tail = lowerBlockExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            fnRet(c),
+            fnRet(c) != voidOf(c)
+        )
     }
     c.endTok = saved
     return tail
