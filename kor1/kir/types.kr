@@ -317,6 +317,9 @@ export struct KirDeltaRec {
 
 export linear class KirModule {
     // recGroups is flat: [count, lambda, ..., count, lambda, ...].
+    // `deltas` + `deltaBytes` are the rodata entries: SECTION_RODATA_AND_VTABLES
+    // is built only from omega.deltas (kbc/mod.rs:98-100, 331-340) and there is
+    // no second data section, so a separate byte array would be a shadow arena.
     export nameSym: u32
     export abiVersion: u32
     export edition: u32
@@ -341,7 +344,31 @@ export linear class KirModule {
     export deltaBytes: List<u8>
     export recGroups: List<u32>
     export static func new(): KirModule ! Alloc {
-        return KirModule { nameSym: 0, abiVersion: KIR_ABI_VERSION, edition: KIR_EDITION, profileMask: 0, dialectMask: 0, capMask: 0, types: List<KirTypeRec>.withCapacity(16), variants: List<KirVariantRec>.withCapacity(0), typeAux: List<u32>.withCapacity(16), values: List<KirValueRec>.withCapacity(32), nodes: List<KirNodeRec>.withCapacity(32), nodeOperands: List<u32>.withCapacity(64), nodeResults: List<u32>.withCapacity(32), regions: List<KirRegionRec>.withCapacity(8), regionParams: List<u32>.withCapacity(32), regionNodes: List<u32>.withCapacity(32), regionResults: List<u32>.withCapacity(32), subRegions: List<u32>.withCapacity(8), lambdas: List<KirLambdaRec>.withCapacity(8), externs: List<KirExternRec>.withCapacity(8), deltas: List<KirDeltaRec>.withCapacity(4), deltaBytes: List<u8>.withCapacity(16), recGroups: List<u32>.withCapacity(4) }
+        return KirModule {
+            nameSym: 0,
+            abiVersion: KIR_ABI_VERSION,
+            edition: KIR_EDITION,
+            profileMask: 0,
+            dialectMask: 0,
+            capMask: 0,
+            types: List<KirTypeRec>.withCapacity(16),
+            variants: List<KirVariantRec>.withCapacity(0),
+            typeAux: List<u32>.withCapacity(16),
+            values: List<KirValueRec>.withCapacity(32),
+            nodes: List<KirNodeRec>.withCapacity(32),
+            nodeOperands: List<u32>.withCapacity(64),
+            nodeResults: List<u32>.withCapacity(32),
+            regions: List<KirRegionRec>.withCapacity(8),
+            regionParams: List<u32>.withCapacity(32),
+            regionNodes: List<u32>.withCapacity(32),
+            regionResults: List<u32>.withCapacity(32),
+            subRegions: List<u32>.withCapacity(8),
+            lambdas: List<KirLambdaRec>.withCapacity(8),
+            externs: List<KirExternRec>.withCapacity(8),
+            deltas: List<KirDeltaRec>.withCapacity(4),
+            deltaBytes: List<u8>.withCapacity(16),
+            recGroups: List<u32>.withCapacity(4)
+        }
     }
     export func typeCount(): usize => this.types.len()
     export func valueCount(): usize => this.values.len()
@@ -350,6 +377,61 @@ export linear class KirModule {
     export func lambdaCount(): usize => this.lambdas.len()
     export func externCount(): usize => this.externs.len()
     export func deltaCount(): usize => this.deltas.len()
+    export func rodataFind(nameSym: u32): u32 {
+        // Rodata/extern dedup mirrors the Stage-0 producer, not the IR container:
+        // kor_kir::KirBuilder just allocs (builder.rs:67-84) while dedup lives in
+        // the lowerer — `rodata: BTreeMap<SymId, KirDeltaId>` keyed by literal
+        // text (lower/expr/literal.rs:15-21) and `extern_kir` keyed by the C
+        // symbol name (lower/expr/calls.rs:429-451). The interner makes equal text
+        // one symbol, so keying on nameSym is content dedup.
+        const ds = this.deltas.asSlice()
+        for i in 0..ds.len {
+            if ds[i].nameSym == nameSym {
+                return i.toU32()
+            }
+        }
+        return NONE_INDEX
+    }
+    export inout func rodataIntern(nameSym: u32, bytes: u8[]): u32 ! Alloc {
+        const found = this.rodataFind(nameSym)
+        if found != NONE_INDEX {
+            return found
+        }
+        const start = this.deltaBytes.len().toU32()
+        const n = bytes.len
+        for i in 0..n {
+            this.deltaBytes.push(bytes[i])
+        }
+        this.deltas.push(KirDeltaRec {
+            nameSym: nameSym,
+            byteStart: start,
+            byteCount: n.toU32()
+        })
+        return (this.deltas.len() - 1).toU32()
+    }
+    export func externFind(nameSym: u32): u32 {
+        const es = this.externs.asSlice()
+        for i in 0..es.len {
+            if es[i].nameSym == nameSym {
+                return i.toU32()
+            }
+        }
+        return NONE_INDEX
+    }
+    // First signature wins for a repeated symbol, which is what Stage-0 does by
+    // caching the id before declaring it.
+    export inout func externIntern(nameSym: u32, sig: u32, callingConv: u32): u32 ! Alloc {
+        const found = this.externFind(nameSym)
+        if found != NONE_INDEX {
+            return found
+        }
+        this.externs.push(KirExternRec {
+            nameSym: nameSym,
+            sig: sig,
+            callingConv: callingConv
+        })
+        return (this.externs.len() - 1).toU32()
+    }
     export move func free() {
         (move this.types).free()
         (move this.variants).free()

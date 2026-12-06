@@ -58,6 +58,14 @@ impl Writer {
         self.current.trim().is_empty()
     }
 
+    fn current_col(&self) -> usize {
+        if self.current.is_empty() {
+            self.indent.saturating_mul(self.indent_width)
+        } else {
+            self.current.chars().count()
+        }
+    }
+
     fn ensure_indent(&mut self) {
         if self.current.is_empty() {
             let width = self.indent.saturating_mul(self.indent_width);
@@ -135,6 +143,8 @@ struct Formatter<'a> {
     root: KorNode,
     out: Writer,
     braces: Vec<Brace>,
+    parens: Vec<Brace>,
+    brackets: Vec<Brace>,
     top_starts: BTreeMap<u32, SyntaxKind>,
     member_starts: BTreeSet<u32>,
     attr_follow_starts: BTreeSet<u32>,
@@ -190,6 +200,8 @@ impl<'a> Formatter<'a> {
             root,
             out: Writer::new(opts.indent_width),
             braces: Vec::new(),
+            parens: Vec::new(),
+            brackets: Vec::new(),
             top_starts,
             member_starts,
             attr_follow_starts,
@@ -232,6 +244,26 @@ impl<'a> Formatter<'a> {
                 }
                 SyntaxKind::RBrace => {
                     self.close_brace(token, next_significant(&tokens, index));
+                    self.prev_kind = Some(kind);
+                    continue;
+                }
+                SyntaxKind::LParen => {
+                    self.open_paren(token);
+                    self.prev_kind = Some(kind);
+                    continue;
+                }
+                SyntaxKind::RParen => {
+                    self.close_paren();
+                    self.prev_kind = Some(kind);
+                    continue;
+                }
+                SyntaxKind::LBracket => {
+                    self.open_bracket(token);
+                    self.prev_kind = Some(kind);
+                    continue;
+                }
+                SyntaxKind::RBracket => {
+                    self.close_bracket();
                     self.prev_kind = Some(kind);
                     continue;
                 }
@@ -434,8 +466,9 @@ impl<'a> Formatter<'a> {
 
     fn open_brace(&mut self, token: &SyntaxToken<kor_syntax::KorLanguage>) {
         let parent = token.parent().map(|node| node.kind());
+        let col_before = self.out.current_col();
         let inline = match parent {
-            Some(SyntaxKind::StructLitExpr) => true,
+            Some(SyntaxKind::StructLitExpr) => struct_lit_fits_inline(token, col_before),
             Some(SyntaxKind::ImportList) => import_list_fits_inline(token),
             _ => false,
         };
@@ -498,26 +531,110 @@ impl<'a> Formatter<'a> {
         let _ = token;
     }
 
-    fn comma_is_inline(&self, token: &SyntaxToken<kor_syntax::KorLanguage>) -> bool {
-        if token
-            .parent()
-            .is_some_and(|node| node.kind() == SyntaxKind::ImportList)
-        {
-            return matches!(self.braces.last(), Some(Brace::Inline));
+    fn open_paren(&mut self, token: &SyntaxToken<kor_syntax::KorLanguage>) {
+        if !self.out.at_line_start() && self.space_before(SyntaxKind::LParen, token) {
+            self.out.space();
         }
-        token.parent_ancestors().any(|node| {
-            matches!(
-                node.kind(),
-                SyntaxKind::ArgList
-                    | SyntaxKind::ParamList
-                    | SyntaxKind::TypeArgList
-                    | SyntaxKind::GenericParamList
-                    | SyntaxKind::VariantPayload
-                    | SyntaxKind::StructLitExpr
-                    | SyntaxKind::ArrayLitExpr
-                    | SyntaxKind::AttrArgs
-            )
-        })
+        let col = self.out.current_col();
+        self.out.write("(");
+        let parent = token.parent().map(|node| node.kind());
+        let next = next_code_token(token);
+        let empty = next.is_some_and(|next| next.kind() == SyntaxKind::RParen);
+        if empty {
+            self.parens.push(Brace::Empty);
+            return;
+        }
+        let inline = match parent {
+            Some(SyntaxKind::ArgList) => arg_list_fits_inline(token, col),
+            Some(SyntaxKind::ParamList) => paren_list_fits_inline(token, col),
+            _ => true,
+        };
+        if inline {
+            self.parens.push(Brace::Inline);
+        } else {
+            self.out.newline();
+            self.out.indent += 1;
+            self.parens.push(Brace::Multiline);
+        }
+    }
+
+    fn close_paren(&mut self) {
+        match self.parens.pop().unwrap_or(Brace::Inline) {
+            Brace::Empty | Brace::Inline => {
+                self.out.trim_space();
+                self.out.write(")");
+            }
+            Brace::Multiline => {
+                if !self.out.at_line_start() {
+                    self.out.newline();
+                }
+                self.out.indent = self.out.indent.saturating_sub(1);
+                self.out.write(")");
+            }
+        }
+    }
+
+    fn open_bracket(&mut self, token: &SyntaxToken<kor_syntax::KorLanguage>) {
+        if !self.out.at_line_start() && self.space_before(SyntaxKind::LBracket, token) {
+            self.out.space();
+        }
+        let col = self.out.current_col();
+        self.out.write("[");
+        let parent = token.parent().map(|node| node.kind());
+        let next = next_code_token(token);
+        let empty = next.is_some_and(|next| next.kind() == SyntaxKind::RBracket);
+        if empty {
+            self.brackets.push(Brace::Empty);
+            return;
+        }
+        let inline = match parent {
+            Some(SyntaxKind::ArrayLitExpr) => array_lit_fits_inline(token, col),
+            _ => true,
+        };
+        if inline {
+            self.brackets.push(Brace::Inline);
+        } else {
+            self.out.newline();
+            self.out.indent += 1;
+            self.brackets.push(Brace::Multiline);
+        }
+    }
+
+    fn close_bracket(&mut self) {
+        match self.brackets.pop().unwrap_or(Brace::Inline) {
+            Brace::Empty | Brace::Inline => {
+                self.out.trim_space();
+                self.out.write("]");
+            }
+            Brace::Multiline => {
+                if !self.out.at_line_start() {
+                    self.out.newline();
+                }
+                self.out.indent = self.out.indent.saturating_sub(1);
+                self.out.write("]");
+            }
+        }
+    }
+
+    fn comma_is_inline(&self, token: &SyntaxToken<kor_syntax::KorLanguage>) -> bool {
+        match token.parent().map(|node| node.kind()) {
+            Some(SyntaxKind::ImportList | SyntaxKind::StructLitExpr) => {
+                matches!(self.braces.last(), Some(Brace::Inline))
+            }
+            Some(SyntaxKind::ArgList | SyntaxKind::ParamList) => {
+                matches!(self.parens.last(), Some(Brace::Inline))
+            }
+            Some(SyntaxKind::ArrayLitExpr) => {
+                matches!(self.brackets.last(), Some(Brace::Inline))
+            }
+            Some(
+                SyntaxKind::TypeArgList
+                | SyntaxKind::GenericParamList
+                | SyntaxKind::VariantPayload
+                | SyntaxKind::AttrArgs,
+            ) => true,
+            _ => false,
+        }
     }
 }
 
@@ -526,6 +643,131 @@ fn node_start(node: &kor_syntax::KorNode) -> u32 {
 }
 
 const IMPORT_INLINE_LIMIT: usize = 90;
+const LINE_WIDTH_LIMIT: usize = 90;
+
+fn struct_lit_fits_inline(
+    lbrace: &SyntaxToken<kor_syntax::KorLanguage>,
+    col_before_lbrace: usize,
+) -> bool {
+    let Some(struct_lit) = lbrace.parent() else {
+        return true;
+    };
+    let mut width = col_before_lbrace + 1;
+    let mut started = false;
+    let mut prev_was_code = false;
+    for tok in struct_lit
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+    {
+        if !started {
+            if tok.text_range() == lbrace.text_range() {
+                started = true;
+            } else {
+                continue;
+            }
+        }
+        match tok.kind() {
+            SyntaxKind::Whitespace | SyntaxKind::Eof => continue,
+            SyntaxKind::LineComment | SyntaxKind::DocComment | SyntaxKind::BlockComment => {
+                return false;
+            }
+            _ => {}
+        }
+        if prev_was_code {
+            width += 1;
+        }
+        width += tok.text().chars().count();
+        if width > LINE_WIDTH_LIMIT {
+            return false;
+        }
+        prev_was_code = true;
+    }
+    true
+}
+
+fn has_direct_token(node: &KorNode, kind: SyntaxKind) -> bool {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .any(|tok| tok.kind() == kind)
+}
+
+fn node_fits_inline_from_col(node: &KorNode, start_col: usize) -> bool {
+    let mut width = start_col;
+    let mut prev_was_code = false;
+    for tok in node
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+    {
+        match tok.kind() {
+            SyntaxKind::Whitespace | SyntaxKind::Eof => continue,
+            SyntaxKind::LineComment | SyntaxKind::DocComment | SyntaxKind::BlockComment => {
+                return false;
+            }
+            _ => {}
+        }
+        if prev_was_code {
+            width += 1;
+        }
+        width += tok.text().chars().count();
+        if width > LINE_WIDTH_LIMIT {
+            return false;
+        }
+        prev_was_code = true;
+    }
+    true
+}
+
+fn arg_list_fits_inline(
+    lparen: &SyntaxToken<kor_syntax::KorLanguage>,
+    col_at_lparen: usize,
+) -> bool {
+    let Some(arg_list) = lparen.parent() else {
+        return true;
+    };
+    if !has_direct_token(&arg_list, SyntaxKind::Comma) {
+        return !arg_list
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|tok| {
+                matches!(
+                    tok.kind(),
+                    SyntaxKind::LineComment | SyntaxKind::DocComment | SyntaxKind::BlockComment
+                )
+            });
+    }
+    node_fits_inline_from_col(&arg_list, col_at_lparen)
+}
+
+fn paren_list_fits_inline(
+    lparen: &SyntaxToken<kor_syntax::KorLanguage>,
+    col_at_lparen: usize,
+) -> bool {
+    let Some(list) = lparen.parent() else {
+        return true;
+    };
+    node_fits_inline_from_col(&list, col_at_lparen)
+}
+
+fn array_lit_fits_inline(
+    lbracket: &SyntaxToken<kor_syntax::KorLanguage>,
+    col_at_lbracket: usize,
+) -> bool {
+    let Some(array_lit) = lbracket.parent() else {
+        return true;
+    };
+    if has_direct_token(&array_lit, SyntaxKind::Semicolon) {
+        return !array_lit
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|tok| {
+                matches!(
+                    tok.kind(),
+                    SyntaxKind::LineComment | SyntaxKind::DocComment | SyntaxKind::BlockComment
+                )
+            });
+    }
+    node_fits_inline_from_col(&array_lit, col_at_lbracket)
+}
 
 fn import_list_fits_inline(lbrace: &SyntaxToken<kor_syntax::KorLanguage>) -> bool {
     let Some(import_list) = lbrace.parent() else {
@@ -644,6 +886,51 @@ mod tests {
             text.contains("import kir.expr {\n    EVal,\n    LCtx,\n"),
             "{text}"
         );
+        assert_eq!(
+            formatted(&text).unwrap_or_default(),
+            text,
+            "second pass must be a no-op"
+        );
+    }
+
+    #[test]
+    fn long_struct_literals_wrap_across_lines_while_short_ones_stay_inline() {
+        let source = "func f() {\nlet small = Point { x: 1, y: 2 }\nlet big = SemaProgram { modules: List<ModMeta>.withCapacity(8), items: List<SemaItem>.withCapacity(32), imports: List<SemaImport>.withCapacity(8) }\n}\n";
+        let text = formatted(source).unwrap_or_default();
+        assert!(
+            text.contains("let small = Point { x: 1, y: 2 }\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let big = SemaProgram {\n        modules: List<ModMeta>.withCapacity(8),\n        items: List<SemaItem>.withCapacity(32),\n        imports: List<SemaImport>.withCapacity(8)\n    }\n"),
+            "{text}"
+        );
+        assert_eq!(
+            formatted(&text).unwrap_or_default(),
+            text,
+            "second pass must be a no-op"
+        );
+    }
+
+    #[test]
+    fn long_param_and_arg_lists_wrap_cleanly_and_keep_single_struct_arg_compact() {
+        let source = "func lowerExpr(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, minPrec: i32, want: u32, exprPos: bool): EVal ! Alloc {\nprog.items.push(SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx })\nemitCall(ctx, firstArg, secondArg, thirdArg, fourthArg, fifthArg, sixthArg, seventhArg)\nreturn shortCall(a, b)\n}\n";
+        let text = formatted(source).unwrap_or_default();
+        assert!(
+            text.contains("func lowerExpr(\n    inout m: KirModule,\n    inout c: LCtx,"),
+            "{text}"
+        );
+        assert!(text.contains("): EVal ! Alloc {\n"), "{text}");
+        assert!(
+            text.contains("    prog.items.push(SemaItem {\n        modIdx: it.modIdx,"),
+            "{text}"
+        );
+        assert!(text.contains("    })\n"), "{text}");
+        assert!(
+            text.contains("    emitCall(\n        ctx,\n        firstArg,"),
+            "{text}"
+        );
+        assert!(text.contains("    return shortCall(a, b)\n"), "{text}");
         assert_eq!(
             formatted(&text).unwrap_or_default(),
             text,

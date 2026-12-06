@@ -1435,7 +1435,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Eight layers since the `kir` layer joined; twelve ceilings are the six
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
     assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"29"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"30"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1582,9 +1582,9 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    // `moduleCount` is the transitively loaded set, not the manifest size: the five
+    // `moduleCount` is the transitively loaded set, not the manifest size: the six
     // `kir` modules reach it only through `app.main`'s import list.
-    assert_eq!(tokens.get(1), Some(&"29"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"30"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2126,6 +2126,71 @@ export func main(): i32 {
     );
 }
 
+#[test]
+fn verifies_nested_early_return_of_aggregate_and_in_param() {
+    let source = temp_source(
+        "nested-early-agg",
+        r#"@profile(.native)
+module q5.nested_early_agg
+
+export struct EVal {
+    export f0: i32
+    export f1: i32
+    export f2: i32
+}
+
+func make_val(x: i32): EVal {
+    return EVal { f0: x, f1: 1, f2: 2 }
+}
+
+func nested(x: i32): EVal {
+    if x > 0 {
+        if x > 1 {
+            return make_val(x)
+        }
+    }
+    return make_val(0)
+}
+
+func nested_in(in e: EVal, cond: bool): EVal {
+    if cond {
+        if true {
+            return e
+        }
+    }
+    return e
+}
+
+export func main(): i32 {
+    let a = nested(5)
+    let b = nested_in(a, true)
+    return a.f0 + b.f0
+}
+"#,
+    );
+    let kbc = temp_kbc("nested-early-agg");
+    let emitted = emit(&source, &kbc);
+    assert!(
+        emitted.status.success(),
+        "ir emit failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let _ = std::fs::remove_file(&kbc);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&source);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        reported_result(&run.stdout).as_deref(),
+        Some("result = 10"),
+        "{run:?}"
+    );
+}
+
 /// Stage-0 bridge for the Sprint 22A scalar suite: `ir emit` -> `ir verify` ->
 /// `ir run` -> `ir build` -> native exit code. Every construct the fixture uses
 /// (recursion, byte/int switch ranges, inclusive `for`, guard, wrapping `+%`,
@@ -2228,16 +2293,26 @@ fn emits_and_runs_stage1_kir_programs() {
         .unwrap();
     assert!(build.status.success(), "{build:?}");
 
-    for (name, expected) in [
-        ("stage1_kir_scalar_suite.kr", 197_i32),
-        ("factorial_while.kr", 720),
-        ("nested_if_early_return.kr", 244),
-        ("arithmetic_modes.kr", 43),
+    for (name, expected, marker) in [
+        ("stage1_kir_scalar_suite.kr", 197_i32, None),
+        ("factorial_while.kr", 720, None),
+        ("nested_if_early_return.kr", 244, None),
+        ("arithmetic_modes.kr", 43, None),
+        ("ergonomics_switch_and_shorthands.kr", 213, None),
+        ("nested_guard_blocks.kr", 58, None),
+        ("defer_in_loop_if.kr", 152, None),
+        ("unary_not_and_coercion.kr", 61, None),
+        ("transitive_method_resolution/main.kr", 42, None),
+        (
+            "stage1_kir_systems_suite/main.kr",
+            172,
+            Some("STAGE1_SYS_OK"),
+        ),
     ] {
         let source = fixture(name);
-        let label = name.trim_end_matches(".kr");
-        let kbc = temp_kbc(label);
-        let exe = host_exe(label);
+        let label = name.trim_end_matches(".kr").replace('/', "-");
+        let kbc = temp_kbc(&label);
+        let exe = host_exe(&label);
         remove_exe_debuginfo(&exe);
 
         let emit = Command::new(&kor1)
@@ -2290,6 +2365,12 @@ fn emits_and_runs_stage1_kir_programs() {
             Some(expected_line.as_str()),
             "{name}: kor1 emit produced the wrong value"
         );
+        if let Some(needle) = marker {
+            assert!(
+                String::from_utf8_lossy(&ir_run.stdout).contains(needle),
+                "{name}: missing {needle} in ir run stdout: {ir_run:?}"
+            );
+        }
 
         let native_build = Command::new(env!("CARGO_BIN_EXE_kor"))
             .arg("ir")
@@ -2304,6 +2385,12 @@ fn emits_and_runs_stage1_kir_programs() {
         let _ = std::fs::remove_file(&kbc);
         remove_exe_debuginfo(&exe);
         assert_eq!(native.status.code(), Some(expected), "{name}: {native:?}");
+        if let Some(needle) = marker {
+            assert!(
+                String::from_utf8_lossy(&native.stdout).contains(needle),
+                "{name}: missing {needle} in native stdout: {native:?}"
+            );
+        }
     }
 
     let _ = std::fs::remove_file(&kor1);
