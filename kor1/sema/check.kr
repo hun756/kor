@@ -117,7 +117,8 @@ export linear class SemaProgram {
     export modules: List<ModMeta>
     export items: List<SemaItem>
     export imports: List<SemaImport>
-    export selectors: List<u32>
+    export selectors: List<u32> // Parallel to selectors: the local alias of each selector, or 0.
+    export selectorAliases: List<u32>
     export calls: List<CallSite>
     export modBySym: SymMap<u32>
     export pool: TyPool
@@ -132,6 +133,7 @@ export linear class SemaProgram {
             items: List<SemaItem>.withCapacity(32),
             imports: List<SemaImport>.withCapacity(8),
             selectors: List<u32>.withCapacity(8),
+            selectorAliases: List<u32>.withCapacity(8),
             calls: List<CallSite>.withCapacity(16),
             modBySym: SymMap<u32>.new(),
             pool: TyPool.new(),
@@ -147,6 +149,7 @@ export linear class SemaProgram {
         (move this.items).free()
         (move this.imports).free()
         (move this.selectors).free()
+        (move this.selectorAliases).free()
         (move this.calls).free()
         (move this.modBySym).free()
         (move this.genericParams).free()
@@ -1350,11 +1353,18 @@ export func ingestModule(
     const importBase = prog.imports.len()
     const hirImps = hir.imports.asSlice()
     const hirSels = hir.importSelectors.asSlice()
+    const hirSelAliases = hir.importSelectorAliases.asSlice()
     for i in 0..hirImps.len {
         const imp = hirImps[i]
         const selStart = prog.selectors.len()
         for s in 0..imp.selCount {
             prog.selectors.push(hirSels[imp.selStart + s])
+            const alias = if imp.selStart + s < hirSelAliases.len {
+                hirSelAliases[imp.selStart + s]
+            } else {
+                0
+            }
+            prog.selectorAliases.push(alias)
         }
         prog.imports.push(SemaImport {
             fromModIdx: modIdx,
@@ -1555,14 +1565,60 @@ func layerAllows(ws: WsManifest, fromLayer: usize, targetNameSym: u32): bool {
     return false
 }
 
-func selectorsContain(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
+// The name an import selector introduces into the caller's scope: its alias
+// when it has one, otherwise the original symbol.
+func selectorLocalName(prog: SemaProgram, selIdx: usize): u32 {
+    const alias = if selIdx < prog.selectorAliases.len() {
+        prog.selectorAliases.asSlice()[selIdx]
+    } else {
+        0
+    }
+    if alias != 0 {
+        return alias
+    }
     const sels = prog.selectors.asSlice()
+    if selIdx < sels.len {
+        return sels[selIdx]
+    }
+    return 0
+}
+
+func selectorsContain(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
     for i in 0..imp.selCount {
-        if sels[imp.selStart + i] == sym {
+        if selectorLocalName(prog, imp.selStart + i) == sym {
             return true
         }
     }
     return false
+}
+
+// Original-symbol membership: for questions about what the import *is*, not
+// what name the caller sees it under.
+func selectorsContainOrig(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
+    const sels = prog.selectors.asSlice()
+    for i in 0..imp.selCount {
+        const at = imp.selStart + i
+        if at < sels.len && sels[at] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+// The target-module symbol behind a local selector name, or 0 when the name is
+// not one of this import's selectors.
+func selectorOrigOf(prog: SemaProgram, imp: SemaImport, localSym: u32): u32 {
+    const sels = prog.selectors.asSlice()
+    for i in 0..imp.selCount {
+        const at = imp.selStart + i
+        if selectorLocalName(prog, at) == localSym {
+            if at < sels.len {
+                return sels[at]
+            }
+            return 0
+        }
+    }
+    return 0
 }
 
 func importedTargetHasType(
@@ -1576,7 +1632,7 @@ func importedTargetHasType(
     for i in 0..mm.importCount {
         const imp = imps[mm.importStart + i]
         if imp.targetModIdx == targetModIdx.toI32() {
-            if imp.selCount == 0 || selectorsContain(prog, imp, nameSym) {
+            if imp.selCount == 0 || selectorsContainOrig(prog, imp, nameSym) {
                 return true
             }
         }
@@ -1804,12 +1860,17 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
                 imp,
                 cs.calleeSym
             ) {
+                const orig = selectorOrigOf(prog, imp, cs.calleeSym)
                 const tm = mods[imp.targetModIdx.toUsize()]
                 const hit = findTopItem(
                     prog,
                     tm.itemStart,
                     tm.itemCount,
-                    cs.calleeSym
+                    if orig != 0 {
+                        orig
+                    } else {
+                        cs.calleeSym
+                    }
                 )
                 if hit != NONE_ITEM {
                     gain = gain | items[hit.toUsize()].transEff
@@ -1970,8 +2031,14 @@ func findTypeItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
         if imp.selCount > 0 && !selectorsContain(prog, imp, nameSym) {
             continue
         }
+        const orig = selectorOrigOf(prog, imp, nameSym)
+        const lookup = if orig != 0 {
+            orig
+        } else {
+            nameSym
+        }
         const tm = prog.modules.asSlice()[imp.targetModIdx.toUsize()]
-        const hit = findTopItem(prog, tm.itemStart, tm.itemCount, nameSym)
+        const hit = findTopItem(prog, tm.itemStart, tm.itemCount, lookup)
         if hit != NONE_ITEM && isTypeItemKind(prog.items.asSlice()[hit.toUsize()].kind) {
             return hit
         }
