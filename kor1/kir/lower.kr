@@ -21,6 +21,7 @@ import syntax.parser_core { skipTrivia, tokIs, tokText }
 import hir.types { HirItemKind }
 import sema.check { ParamMode, SemaProgram }
 import sema.ty { TyId, TY_NONE, TY_VOID }
+import kir.mono { MonoMethodEntry, NONE_MONO }
 import kir.expr {
     LCtx,
     NO_ITEM,
@@ -36,6 +37,7 @@ import kir.expr {
     allocSlotIdx,
     allocVarSlot,
     allocVal,
+    applySubst,
     assembleRegions,
     attachModule,
     attachProgram,
@@ -55,6 +57,7 @@ import kir.expr {
     detachModule,
     endRegion,
     ensureErrSlots,
+    ensureMonoForTyId,
     gammaTy,
     initTypes,
     internFnSig,
@@ -76,6 +79,11 @@ import kir.expr {
     pointeeOf,
     resetFrame,
     retOf,
+    returnShape,
+    RS_OPTION_SRET,
+    RS_REJECT,
+    RS_SRET,
+    RS_VALUE,
     setItemPlan,
     setItemRet,
     setResults2,
@@ -149,6 +157,29 @@ export func beginWorkspaceKir(
     return KirEmitCtx { m: move m, c: move c, entryModIdx: entryModIdx }
 }
 
+// Pass 3b-pre. Pre-scans `meta const` declarations across all workspace modules
+// so imported constants (e.g. `TY_NONE` from `sema.ty`) resolve regardless of BFS order.
+export func trackWorkspaceMetaConsts(
+    inout ctx: KirEmitCtx,
+    src: Str,
+    tree: SyntaxTree,
+    prog: SemaProgram,
+    modIdx: u32
+) ! Alloc {
+    attachProgram(inout ctx.c, prog, modIdx)
+    if modIdx.toUsize() < ctx.c.mods.len {
+        attachModule(
+            inout ctx.c,
+            src,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice(),
+            modIdx
+        )
+        trackMetaConsts(inout ctx.c)
+        detachModule(inout ctx.c)
+    }
+}
+
 // Pass 3b. Lowers the free functions declared in `modIdx`, using that module's
 // own source and CST. Any module may be lowered in any order and exactly once.
 export func lowerWorkspaceModule(
@@ -170,6 +201,45 @@ export func lowerWorkspaceModule(
         )
         trackMetaConsts(inout ctx.c)
         lowerModuleFunctions(inout ctx.m, inout ctx.c, inout interner, modIdx)
+        detachModule(inout ctx.c)
+    }
+}
+
+export func hasUnloweredMonoMethods(inout ctx: KirEmitCtx): bool => ctx.c.mono.hasUnloweredMethods()
+
+export func moduleHasUnloweredMono(inout ctx: KirEmitCtx, modIdx: u32): bool {
+    const entries = ctx.c.mono.methods.asSlice()
+    for i in 0..entries.len {
+        const e = entries[i]
+        if !e.lowered {
+            const idx = e.methodItemIdx.toUsize()
+            if idx < ctx.c.items.len && ctx.c.items[idx].modIdx == modIdx {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func lowerWorkspaceMonoModule(
+    inout ctx: KirEmitCtx,
+    src: Str,
+    tree: SyntaxTree,
+    prog: SemaProgram,
+    modIdx: u32,
+    inout interner: Interner
+) ! Alloc {
+    attachProgram(inout ctx.c, prog, modIdx)
+    if modIdx.toUsize() < ctx.c.mods.len {
+        attachModule(
+            inout ctx.c,
+            src,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice(),
+            modIdx
+        )
+        trackMetaConsts(inout ctx.c)
+        lowerModuleMonoMethods(inout ctx.m, inout ctx.c, inout interner, modIdx)
         detachModule(inout ctx.c)
     }
 }
@@ -200,23 +270,60 @@ export func lowerProgramToKir(
     m.nameSym = omegaNameSym(inout interner)
     attachProgram(inout c, prog, modIdx)
     initTypes(inout m, inout c)
+    seedGenericTypes(inout m, inout c, inout interner)
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
     const toks = tree.tokens.asSlice()
     attachModule(inout c, src, toks, tree.nodes.asSlice(), modIdx)
     trackMetaConsts(inout c)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx)
+    while c.mono.hasUnloweredMethods() {
+        lowerModuleMonoMethods(inout m, inout c, inout interner, modIdx)
+    }
     assembleRegions(inout m, inout c)
     (move c).free()
     return move m
 }
 
 // ------------------------------------------------------------------ pass 3a
+func seedGenericTypes(inout m: KirModule, inout c: LCtx, inout interner: Interner) ! Alloc {
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.genericCount != 0 {
+            continue
+        }
+        if it.ownerItemIdx != NO_ITEM {
+            const oidx = it.ownerItemIdx.toUsize()
+            if oidx < c.items.len && c.items[oidx].genericCount != 0 {
+                continue
+            }
+        }
+        const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+            c.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            const ft = c.sfields[f].tyId
+            ensureMonoForTyId(inout m, inout c, ft, inout interner)
+        }
+        const pend = paramEnd(c, i)
+        for p in it.paramStart..pend {
+            const pt = c.sparams[p].tyId
+            ensureMonoForTyId(inout m, inout c, pt, inout interner)
+        }
+        ensureMonoForTyId(inout m, inout c, it.retTy, inout interner)
+        ensureMonoForTyId(inout m, inout c, it.aliasTy, inout interner)
+        ensureMonoForTyId(inout m, inout c, it.errTy, inout interner)
+    }
+}
+
 func registerWorkspace(
     inout m: KirModule,
     inout c: LCtx,
     entryModIdx: u32,
     inout interner: Interner
 ) ! Alloc {
+    seedGenericTypes(inout m, inout c, inout interner)
     const mods = c.mods
     for mi in 0..mods.len {
         registerModuleSignatures(
@@ -521,18 +628,18 @@ func declareItemSignature(
     const it = c.items[idx]
     let sretStruct = NO_TY
     let retTy = NO_TY
-    const shape = returnShape(inout c, it.retTy)
+    const shape = returnShape(c, it.retTy)
     if shape == RS_SRET {
-        const owner = declOwner(inout c, it.retTy)
-        sretStruct = structTyOf(inout m, inout c, owner)
+        const inner = valueTyKir(inout m, inout c, it.retTy, 0)
+        sretStruct = pointeeOf(m, inner)
         if sretStruct == NO_TY {
             return NO_VAL
         }
         retTy = voidOf(c)
     } else if shape == RS_OPTION_SRET {
-        const inner = declInner(inout c, it.retTy)
-        const owner = declOwner(inout c, inner)
-        sretStruct = structTyOf(inout m, inout c, owner)
+        const innerTy = declInner(inout c, it.retTy)
+        const inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
         if sretStruct == NO_TY {
             return NO_VAL
         }
@@ -609,40 +716,6 @@ func declareItemSignature(
     return addLambda(inout m, nameSym, sig, root)
 }
 // plan.rs:208-232. `monoty_is_aggregate_like` is the whole direct/indirect
-// predicate — there is no size threshold — and kor1 reaches it as an `.Aggregate`
-// declaration, since data-carrying enums never produce a TaggedUnion here.
-meta const RS_VALUE: u32 = 0
-
-meta const RS_SRET: u32 = 1
-
-meta const RS_OPTION_SRET: u32 = 2
-
-meta const RS_REJECT: u32 = 3
-
-func returnShape(inout c: LCtx, id: TyId): u32 ! Alloc {
-    const kind = declKind(inout c, id)
-    if kind == D_AGGREGATE {
-        return RS_SRET
-    }
-    if kind == D_OPTION {
-        return if declKind(inout c, declInner(inout c, id)) == D_AGGREGATE {
-            RS_OPTION_SRET
-        } else {
-            RS_VALUE
-        }
-    }
-    if kind == D_ARRAY {
-        // Arrays stay out of monoty_is_aggregate_like (types.rs:165-167), so
-        // Stage-0 puts an inline KTY_ARRAY in the row and Cranelift rejects it
-        // (lower/signature.rs:115-117). Leaving the function unregistered keeps the
-        // module decodable instead of emitting a signature nothing can build.
-        return RS_REJECT
-    }
-    if kind == D_UNSUPPORTED {
-        return RS_REJECT
-    }
-    return RS_VALUE
-}
 // Stage-0 wraps the return in KirType::Result only when an allowed effect names a
 // declared enum (plan.rs:262-268 over kor-sema/lib.rs:870-880). kor1's hir scan
 // folds `! A + B` into the seven builtin effect bits and drops every other name
@@ -671,6 +744,88 @@ func paramEnd(c: LCtx, idx: usize): usize ! Alloc {
 }
 
 // ------------------------------------------------------------------ bodies
+func lowerModuleMonoMethods(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    modIdx: u32
+) ! Alloc {
+    let i: usize = 0
+    while i < c.mono.methods.len() {
+        const e = c.mono.methods.asSlice()[i]
+        if !e.lowered {
+            const idx = e.methodItemIdx.toUsize()
+            if idx < c.items.len && c.items[idx].modIdx == modIdx {
+                lowerOneMonoMethod(inout m, inout c, inout interner, i.toU32())
+            }
+        }
+        i += 1
+    }
+}
+
+func lowerOneMonoMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    monoMIdx: u32
+) ! Alloc {
+    const idx = monoMIdx.toUsize()
+    if idx >= c.mono.methods.len() {
+        return
+    }
+    const e = c.mono.methods.asSlice()[idx]
+    const _ = c.mono.methods.set(
+        idx,
+        MonoMethodEntry {
+            methodItemIdx: e.methodItemIdx,
+            ownerMonoIdx: e.ownerMonoIdx,
+            argStart: e.argStart,
+            argCount: e.argCount,
+            kirFuncIdx: e.kirFuncIdx,
+            kirSigTy: e.kirSigTy,
+            kirRetTy: e.kirRetTy,
+            kirSretTy: e.kirSretTy,
+            kirThisTy: e.kirThisTy,
+            optSret: e.optSret,
+            lowered: true
+        }
+    )
+    c.activeSubst.clear()
+    const flat = c.mono.monoArgs.asSlice()
+    for ai in 0..e.argCount {
+        c.activeSubst.push(flat[e.argStart + ai])
+    }
+    c.activeGenSyms.clear()
+    const it = c.items[e.methodItemIdx.toUsize()]
+    const gparams = c.genParamsCopy.asSlice()
+    if it.ownerItemIdx != NO_ITEM {
+        const owner = c.items[it.ownerItemIdx.toUsize()]
+        for gi in 0..owner.genericCount {
+            if owner.genericStart + gi < gparams.len {
+                c.activeGenSyms.push(gparams[owner.genericStart + gi])
+            }
+        }
+    }
+    for gi in 0..it.genericCount {
+        if it.genericStart + gi < gparams.len {
+            c.activeGenSyms.push(gparams[it.genericStart + gi])
+        }
+    }
+    lowerFunctionBodyWithPlan(
+        inout m,
+        inout c,
+        inout interner,
+        e.methodItemIdx,
+        e.kirFuncIdx,
+        e.kirRetTy,
+        e.kirSretTy,
+        e.kirThisTy,
+        e.optSret
+    )
+    c.activeSubst.clear()
+    c.activeGenSyms.clear()
+}
+
 func lowerOneFunction(
     inout m: KirModule,
     inout c: LCtx,
@@ -681,6 +836,34 @@ func lowerOneFunction(
     const it = c.items[idx]
     const retTy = retOf(c, itemIdx)
     const lam = c.itemLambda.asSlice()[idx]
+    const sretStruct = sretOf(c, itemIdx)
+    const thisTy = thisOf(c, itemIdx)
+    const optSret = returnShape(c, it.retTy) == RS_OPTION_SRET
+    lowerFunctionBodyWithPlan(
+        inout m,
+        inout c,
+        inout interner,
+        itemIdx,
+        lam,
+        retTy,
+        sretStruct,
+        thisTy,
+        optSret
+    )
+}
+
+func lowerFunctionBodyWithPlan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32,
+    lam: u32,
+    retTy: u32,
+    sretStruct: u32,
+    thisTy: u32,
+    optSret: bool
+) ! Alloc {
+    const idx = itemIdx.toUsize()
     const root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
     const rrec = m.regions.asSlice()[root.toUsize()]
     const nodeIdx = funcNodeForItem(c, itemIdx)
@@ -693,10 +876,6 @@ func lowerOneFunction(
     } else {
         c.endTok
     }
-    const sretStruct = sretOf(c, itemIdx)
-    const thisTy = thisOf(c, itemIdx) // The signature's last parameter is the State(Mem) token; the values before it
-    // are the hidden sret/receiver slots plus the declared parameters, all
-    // allocated during registration.
     const errTy = errTyFor(inout m, inout c, itemIdx)
     const bodyRetTy = if errTy != NO_TY {
         resultOkTy(m, retTy)
@@ -705,7 +884,7 @@ func lowerOneFunction(
     }
     const stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
     resetFrame(inout c, root, stateParam, bodyRetTy, fEnd)
-    c.fnOptSret = returnShape(inout c, it.retTy) == RS_OPTION_SRET
+    c.fnOptSret = optSret
     c.errTy = errTy
     if errTy != NO_TY {
         ensureErrSlots(inout m, inout c)
@@ -826,9 +1005,10 @@ func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Al
     let k: usize = 0
     for j in it.paramStart..pend {
         const p = c.sparams[j]
-        const kind = declKind(inout c, p.tyId)
-        const value = valueTyKir(inout m, inout c, p.tyId, 0)
-        const paramTy = paramTyKir(inout m, inout c, p.tyId, p.mode)
+        const pty = applySubst(inout c, p.tyId)
+        const kind = declKind(c, pty)
+        const value = valueTyKir(inout m, inout c, pty, 0)
+        const paramTy = paramTyKir(inout m, inout c, pty, p.mode)
         const vals = m.regionParams.asSlice()
         const pv = vals[(pStart + k.toU32()).toUsize()]
         let slot = NO_SLOT
@@ -837,7 +1017,7 @@ func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Al
             // and the plain value for an `inout` scalar; in both cases the region
             // parameter itself is the address.
             const stored = if kind == D_AGGREGATE {
-                structTyOf(inout m, inout c, declOwner(inout c, p.tyId))
+                pointeeOf(inout m, value)
             } else {
                 value
             }
@@ -847,7 +1027,7 @@ func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Al
                 stored,
                 paramTy,
                 pv,
-                p.tyId,
+                pty,
                 if kind == D_AGGREGATE {
                     SK_AGGREGATE
                 } else {
@@ -855,7 +1035,7 @@ func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Al
                 }
             )
         } else if value != NO_TY {
-            slot = allocVarSlot(inout m, inout c, p.nameSym, p.tyId)
+            slot = allocVarSlot(inout m, inout c, p.nameSym, pty)
             if slot != NO_SLOT {
                 // Re-read the parameter window: opening the root region may have
                 // moved the backing buffer.

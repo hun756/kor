@@ -1,0 +1,212 @@
+@profile(.native)
+module stage1_generic_nested_suite
+
+raw extern "C" func kor_rt_realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* ! Alloc
+raw extern "C" func kor_rt_free(ptr: u8*, bytes: usize, align: usize)
+
+struct Pair {
+    export a: i32
+    export b: i32
+}
+
+linear class Vec<T> {
+    private ptr: T*
+    private count: usize
+    private cap: usize
+
+    export static func withCap(cap: usize): Vec<T> ! Alloc {
+        if cap == 0 {
+            return Vec<T> { ptr: raw { ptrNull<T>() }, count: 0, cap: 0 }
+        }
+        const bytes = cap * sizeOf<T>()
+        const p = raw { ptrCast<T>(kor_rt_realloc(ptrNull<u8>(), 0, bytes, alignOf<T>())) }
+        return Vec<T> { ptr: p, count: 0, cap }
+    }
+
+    export func len(): usize => this.count
+
+    export inout func push(val: T) ! Alloc {
+        if this.count == this.cap {
+            const newCap: usize = if this.cap == 0 { 4 } else { this.cap * 2 }
+            const es = sizeOf<T>()
+            const ea = alignOf<T>()
+            const nextPtr = raw {
+                const rawOld = ptrCast<u8>(this.ptr)
+                const rawNew = kor_rt_realloc(rawOld, this.cap * es, newCap * es, ea)
+                ptrCast<T>(rawNew)
+            }
+            this.ptr = nextPtr
+            this.cap = newCap
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), val)
+        }
+        this.count += 1
+    }
+
+    export func get(idx: usize): T? {
+        if idx >= this.count { return null }
+        const v = raw { ptrRead(ptrAdd(this.ptr, idx)) }
+        return v
+    }
+
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.count) }
+
+    export inout func set(idx: usize, val: T) {
+        if idx < this.count {
+            raw {
+                ptrWrite(ptrAdd(this.ptr, idx), val)
+            }
+        }
+    }
+
+    export move func free() {
+        if this.cap > 0 {
+            raw { kor_rt_free(ptrCast<u8>(this.ptr), this.cap * sizeOf<T>(), alignOf<T>()) }
+        }
+        consume(move this)
+    }
+}
+
+linear class SmallMap<V> {
+    private keys: Vec<u32>
+    private vals: Vec<V>
+    private states: Vec<u8>
+    private buckets: Vec<u32>
+    private count: usize
+
+    export static func new(): SmallMap<V> ! Alloc {
+        let m = SmallMap<V> {
+            keys: Vec<u32>.withCap(8),
+            vals: Vec<V>.withCap(8),
+            states: Vec<u8>.withCap(16),
+            buckets: Vec<u32>.withCap(16),
+            count: 0
+        }
+        for _ in 0..16 {
+            m.states.push(0)
+            m.buckets.push(0)
+        }
+        return move m
+    }
+
+    inout func grow() ! Alloc {
+        const oldCap = this.buckets.len()
+        const newCap = oldCap * 2
+        let nextStates = Vec<u8>.withCap(newCap)
+        let nextBuckets = Vec<u32>.withCap(newCap)
+        for _ in 0..newCap {
+            nextStates.push(0)
+            nextBuckets.push(0)
+        }
+        const mask = newCap - 1
+        for i in 0..this.keys.len() {
+            const k = this.keys.get(i) ?? 0
+            let slot = (k.toUsize() * 2654435761) & mask
+            while (nextStates.get(slot) ?? 0) != 0 {
+                slot = (slot + 1) & mask
+            }
+            nextStates.set(slot, 1)
+            nextBuckets.set(slot, i.toU32())
+        }
+        (move this.states).free()
+        (move this.buckets).free()
+        this.states = move nextStates
+        this.buckets = move nextBuckets
+    }
+
+    export inout func put(key: u32, val: V) ! Alloc {
+        if (this.count + 1) * 2 >= this.buckets.len() {
+            this.grow()
+        }
+        const mask = this.buckets.len() - 1
+        let slot = (key.toUsize() * 2654435761) & mask
+        while (this.states.get(slot) ?? 0) != 0 {
+            const idx = (this.buckets.get(slot) ?? 0).toUsize()
+            if (this.keys.get(idx) ?? 0) == key {
+                this.vals.set(idx, val)
+                return
+            }
+            slot = (slot + 1) & mask
+        }
+        const entryIdx = this.keys.len().toU32()
+        this.keys.push(key)
+        this.vals.push(val)
+        this.states.set(slot, 1)
+        this.buckets.set(slot, entryIdx)
+        this.count += 1
+    }
+
+    func findSlot(key: u32): usize {
+        const mask = this.buckets.len() - 1
+        let slot = (key.toUsize() * 2654435761) & mask
+        while (this.states.get(slot) ?? 0) != 0 {
+            const idx = (this.buckets.get(slot) ?? 0).toUsize()
+            if (this.keys.get(idx) ?? 0) == key {
+                return slot
+            }
+            slot = (slot + 1) & mask
+        }
+        return slot
+    }
+
+    export func get(key: u32): V? {
+        const slot = this.findSlot(key)
+        if (this.states.get(slot) ?? 0) == 0 {
+            return null
+        }
+        const idx = (this.buckets.get(slot) ?? 0).toUsize()
+        if (this.keys.get(idx) ?? 0) != key {
+            return null
+        }
+        const found = this.vals.asSlice()[idx]
+        return found
+    }
+
+    export move func free() {
+        (move this.keys).free()
+        (move this.vals).free()
+        (move this.states).free()
+        (move this.buckets).free()
+        consume(move this)
+    }
+}
+
+export func main(): i32 ! Alloc {
+    let bytes = Vec<u8>.withCap(4)
+    defer { (move bytes).free() }
+    bytes.push(10)
+    bytes.push(20)
+    const bSum = (bytes.get(0) ?? 0).toI32() + (bytes.get(1) ?? 0).toI32()
+
+    let pairs = Vec<Pair>.withCap(2)
+    defer { (move pairs).free() }
+    pairs.push(Pair { a: 3, b: 7 })
+    pairs.push(Pair { a: 11, b: 19 })
+    let pSum: i32 = 0
+    if const p = pairs.get(1) {
+        pSum = p.a + p.b
+    }
+
+    let uMap = SmallMap<u32>.new()
+    defer { (move uMap).free() }
+    uMap.put(1, 12)
+    uMap.put(2, 18)
+    for k in 10..20 {
+        uMap.put(k.toU32(), 1)
+    }
+    const uVal = (uMap.get(2) ?? 0).toI32()
+
+    let pMap = SmallMap<Pair>.new()
+    defer { (move pMap).free() }
+    pMap.put(5, Pair { a: 25, b: 45 })
+    for k in 10..20 {
+        pMap.put(k.toU32(), Pair { a: 1, b: 2 })
+    }
+    let mpVal: i32 = 0
+    if const mp = pMap.get(5) {
+        mpVal = mp.a + mp.b
+    }
+
+    return bSum + pSum + uVal + mpVal
+}

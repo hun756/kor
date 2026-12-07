@@ -76,6 +76,9 @@ pub(in crate::lower) fn finish_return_value(
     lowerer: &mut Lowerer<'_>,
     value: KirValId,
 ) -> Result<KirValId, LowerError> {
+    if lowerer.function_sret_option {
+        return finish_ok(lowerer, Some(value));
+    }
     if let Some(sret) = lowerer.function_sret {
         if value != sret {
             let ret = lowerer.function_ret.clone();

@@ -32,6 +32,7 @@ export enum TyKind: u8 {
     Array,
     Ptr,
     Option,
+    GenericApp,
     TypeParam,
     Unknown,
     Error
@@ -142,8 +143,16 @@ func seedPrimitives(): List<TyNode> ! Alloc {
 // owns every node for the lifetime of the SemaProgram.
 export linear class TyPool {
     export nodes: List<TyNode>
+    export appArgs: List<TyId>
+    export appArgStarts: List<u32>
+    export appArgCounts: List<u32>
     export static func new(): TyPool ! Alloc {
-        return TyPool { nodes: seedPrimitives() }
+        return TyPool {
+            nodes: seedPrimitives(),
+            appArgs: List<TyId>.withCapacity(32),
+            appArgStarts: List<u32>.withCapacity(16),
+            appArgCounts: List<u32>.withCapacity(16)
+        }
     }
     export func get(id: TyId): TyNode {
         const nodes = this.nodes.asSlice()
@@ -161,6 +170,93 @@ export linear class TyPool {
         this.nodes.push(node)
         return (this.nodes.len() - 1).toU32()
     }
+    func findGenericMatch(baseItemIdx: u32, args: TyId[]): TyId {
+        const nodes = this.nodes.asSlice()
+        const flatArgs = this.appArgs.asSlice()
+        const starts = this.appArgStarts.asSlice()
+        const counts = this.appArgCounts.asSlice()
+        for i in 0..nodes.len {
+            const n = nodes[i]
+            if n.kind !=.GenericApp || n.data != baseItemIdx {
+                continue
+            }
+            const spanIdx = n.inner.toUsize()
+            if spanIdx >= counts.len || spanIdx >= starts.len {
+                continue
+            }
+            if counts[spanIdx].toUsize() != args.len {
+                continue
+            }
+            const start = starts[spanIdx].toUsize()
+            if start + args.len > flatArgs.len {
+                continue
+            }
+            let same = true
+            let j: usize = 0
+            while j < args.len {
+                if flatArgs[start + j] != args[j] {
+                    same = false
+                    j = args.len
+                } else {
+                    j += 1
+                }
+            }
+            if same {
+                return i.toU32()
+            }
+        }
+        return TY_NONE
+    }
+    export inout func internGenericApp(baseItemIdx: u32, args: TyId[]): TyId ! Alloc {
+        const found = this.findGenericMatch(baseItemIdx, args)
+        if found != TY_NONE {
+            return found
+        }
+        const start = this.appArgs.len().toU32()
+        for j in 0..args.len {
+            this.appArgs.push(args[j])
+        }
+        const spanIdx = this.appArgStarts.len().toU32()
+        this.appArgStarts.push(start)
+        this.appArgCounts.push(args.len.toU32())
+        this.nodes.push(TyNode {
+            kind:.GenericApp,
+            data: baseItemIdx,
+            inner: spanIdx,
+            isMut: false
+        })
+        return (this.nodes.len() - 1).toU32()
+    }
+    export func genericArgCount(id: TyId): usize {
+        const n = this.get(id)
+        if n.kind !=.GenericApp {
+            return 0
+        }
+        const idx = n.inner.toUsize()
+        const counts = this.appArgCounts.asSlice()
+        if idx >= counts.len {
+            return 0
+        }
+        return counts[idx].toUsize()
+    }
+    export func genericArgAt(id: TyId, argIdx: usize): TyId {
+        const n = this.get(id)
+        if n.kind !=.GenericApp {
+            return TY_ERROR
+        }
+        const idx = n.inner.toUsize()
+        const starts = this.appArgStarts.asSlice()
+        const counts = this.appArgCounts.asSlice()
+        if idx >= counts.len || argIdx >= counts[idx].toUsize() {
+            return TY_ERROR
+        }
+        const flatIdx = starts[idx].toUsize() + argIdx
+        const flatArgs = this.appArgs.asSlice()
+        if flatIdx >= flatArgs.len {
+            return TY_ERROR
+        }
+        return flatArgs[flatIdx]
+    }
     func findMatch(node: TyNode): TyId {
         const nodes = this.nodes.asSlice()
         for i in 0..nodes.len {
@@ -171,6 +267,9 @@ export linear class TyPool {
         return TY_NONE
     }
     export move func free() {
+        (move this.appArgCounts).free()
+        (move this.appArgStarts).free()
+        (move this.appArgs).free()
         (move this.nodes).free()
         consume(move this)
     }
@@ -236,6 +335,26 @@ export func tyCompatible(pool: TyPool, expected: TyId, actual: TyId): bool {
         return true
     }
     if a.kind ==.FloatLit && isFloatKind(e.kind) {
+        return true
+    }
+    if e.kind ==.GenericApp && a.kind ==.GenericApp {
+        if e.data != a.data {
+            return false
+        }
+        const ec = pool.genericArgCount(expected)
+        const ac = pool.genericArgCount(actual)
+        if ec != ac {
+            return false
+        }
+        for i in 0..ec {
+            if !tyCompatible(
+                pool,
+                pool.genericArgAt(expected, i),
+                pool.genericArgAt(actual, i)
+            ) {
+                return false
+            }
+        }
         return true
     }
     if e.kind ==.Option {

@@ -1,0 +1,501 @@
+// Demand-driven generic monomorphization worklist and deterministic mangling
+// for Stage-1 KIR lowering. Pure (-Io, -Fs) and flat-arena only.
+@profile(.native)
+module kir.mono
+
+import std.str { Str }
+import std.list { List }
+import std.interner { Interner }
+import sema.ty {
+    TyId,
+    TyKind,
+    TyNode,
+    TyPool,
+    TY_BOOL,
+    TY_ERROR,
+    TY_F32,
+    TY_F64,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_ISIZE,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_USIZE,
+    TY_VOID,
+    wrappedTy
+}
+import sema.check { ModMeta, SemaItem }
+
+export meta const NONE_MONO: u32 = 0xFFFFFFFF
+
+export struct MonoTypeEntry {
+    export baseItemIdx: u32
+    export argStart: usize
+    export argCount: usize
+    export concreteTyId: TyId
+    export kirStructTy: u32
+    export mangledSym: u32
+    export fieldsResolved: bool
+}
+
+export struct MonoMethodEntry {
+    export methodItemIdx: u32
+    export ownerMonoIdx: u32
+    export argStart: usize
+    export argCount: usize
+    export kirFuncIdx: u32
+    export kirSigTy: u32
+    export kirRetTy: u32
+    export kirSretTy: u32
+    export kirThisTy: u32
+    export optSret: bool
+    export lowered: bool
+}
+
+export linear class MonoTable {
+    export types: List<MonoTypeEntry>
+    export methods: List<MonoMethodEntry>
+    export monoArgs: List<TyId>
+    export static func new(): MonoTable ! Alloc {
+        return MonoTable {
+            types: List<MonoTypeEntry>.withCapacity(32),
+            methods: List<MonoMethodEntry>.withCapacity(64),
+            monoArgs: List<TyId>.withCapacity(64)
+        }
+    }
+    export func findType(baseItemIdx: u32, args: TyId[]): u32 {
+        const entries = this.types.asSlice()
+        const flat = this.monoArgs.asSlice()
+        for i in 0..entries.len {
+            const e = entries[i]
+            if e.baseItemIdx == baseItemIdx && e.argCount == args.len {
+                let same = true
+                for j in 0..args.len {
+                    if flat[e.argStart + j] != args[j] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return i.toU32()
+                }
+            }
+        }
+        return NONE_MONO
+    }
+    export func findTypeByKir(kirStructTy: u32): u32 {
+        const entries = this.types.asSlice()
+        for i in 0..entries.len {
+            if entries[i].kirStructTy == kirStructTy {
+                return i.toU32()
+            }
+        }
+        return NONE_MONO
+    }
+    export func findTypeFromPool(baseItemIdx: u32, pool: TyPool, appTyId: TyId): u32 {
+        const count = pool.genericArgCount(appTyId)
+        const entries = this.types.asSlice()
+        const flat = this.monoArgs.asSlice()
+        for i in 0..entries.len {
+            const e = entries[i]
+            if e.baseItemIdx == baseItemIdx && e.argCount == count {
+                let same = true
+                for j in 0..count {
+                    if flat[e.argStart + j] != pool.genericArgAt(appTyId, j) {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return i.toU32()
+                }
+            }
+        }
+        return NONE_MONO
+    }
+    export func findMethod(methodItemIdx: u32, args: TyId[]): u32 {
+        const entries = this.methods.asSlice()
+        const flat = this.monoArgs.asSlice()
+        for i in 0..entries.len {
+            const e = entries[i]
+            if e.methodItemIdx == methodItemIdx && e.argCount == args.len {
+                let same = true
+                for j in 0..args.len {
+                    if flat[e.argStart + j] != args[j] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return i.toU32()
+                }
+            }
+        }
+        return NONE_MONO
+    }
+    export func hasUnloweredMethods(): bool {
+        const entries = this.methods.asSlice()
+        for i in 0..entries.len {
+            if !entries[i].lowered {
+                return true
+            }
+        }
+        return false
+    }
+    export move func free() {
+        (move this.monoArgs).free()
+        (move this.methods).free()
+        (move this.types).free()
+        consume(move this)
+    }
+}
+
+export func substTy(tyId: TyId, subst: TyId[], inout pool: TyPool): TyId ! Alloc {
+    if tyId == TY_NONE || subst.len == 0 {
+        return tyId
+    }
+    const n = pool.get(tyId)
+    if n.kind ==.TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return subst[idx]
+        }
+        return TY_ERROR
+    }
+    if n.kind ==.Ptr {
+        const inner = substTy(n.inner, subst, inout pool)
+        if inner == n.inner {
+            return tyId
+        }
+        return pool.intern(wrappedTy(.Ptr, inner, 0, n.isMut))
+    }
+    if n.kind ==.Slice {
+        const inner = substTy(n.inner, subst, inout pool)
+        if inner == n.inner {
+            return tyId
+        }
+        return pool.intern(wrappedTy(.Slice, inner, 0, n.isMut))
+    }
+    if n.kind ==.Array {
+        const inner = substTy(n.inner, subst, inout pool)
+        if inner == n.inner {
+            return tyId
+        }
+        return pool.intern(wrappedTy(.Array, inner, n.data, false))
+    }
+    if n.kind ==.Option {
+        const inner = substTy(n.inner, subst, inout pool)
+        if inner == n.inner {
+            return tyId
+        }
+        return pool.intern(wrappedTy(.Option, inner, 0, false))
+    }
+    if n.kind ==.GenericApp {
+        const count = pool.genericArgCount(tyId)
+        let newArgs = List<TyId>.withCapacity(count)
+        defer (move newArgs).free()
+        let changed = false
+        for i in 0..count {
+            const orig = pool.genericArgAt(tyId, i)
+            const sub = substTy(orig, subst, inout pool)
+            if sub != orig {
+                changed = true
+            }
+            newArgs.push(sub)
+        }
+        if !changed {
+            return tyId
+        }
+        return pool.internGenericApp(n.data, newArgs.asSlice())
+    }
+    return tyId
+}
+
+export func containsTypeParam(tyId: TyId, pool: TyPool): bool {
+    if tyId == TY_NONE {
+        return false
+    }
+    const n = pool.get(tyId)
+    if n.kind ==.TypeParam {
+        return true
+    }
+    if n.kind ==.Ptr || n.kind ==.Slice || n.kind ==.Array || n.kind ==.Option {
+        return containsTypeParam(n.inner, pool)
+    }
+    if n.kind ==.GenericApp {
+        const count = pool.genericArgCount(tyId)
+        for i in 0..count {
+            if containsTypeParam(pool.genericArgAt(tyId, i), pool) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func pushStrBytes(inout buf: List<u8>, s: Str) ! Alloc {
+    for i in 0..s.len {
+        buf.push(s[i])
+    }
+}
+
+func appendModFlat(modName: Str, inout buf: List<u8>) ! Alloc {
+    for i in 0..modName.len {
+        const b = modName[i]
+        if b == b'.' || b == b'/' || b == b'\\' {
+            buf.push(b'_')
+        } else {
+            buf.push(b)
+        }
+    }
+}
+
+func appendU64(v: u64, inout buf: List<u8>) ! Alloc {
+    if v == 0 {
+        buf.push(b'0')
+        return
+    }
+    let rev = List<u8>.withCapacity(20)
+    defer (move rev).free()
+    let x = v
+    while x > 0 {
+        const d = (x % 10).toU8()
+        rev.push(b'0' + d)
+        x /= 10
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        buf.push(rev.asSlice()[i])
+    }
+}
+
+export func appendMangledTy(
+    tyId: TyId,
+    pool: TyPool,
+    mods: ModMeta[],
+    items: SemaItem[],
+    inout interner: Interner,
+    inout buf: List<u8>
+) ! Alloc {
+    if tyId == TY_NONE || tyId == TY_VOID {
+        pushStrBytes(inout buf, "void")
+        return
+    }
+    const n = pool.get(tyId)
+    if n.kind ==.Bool {
+        pushStrBytes(inout buf, "bool")
+        return
+    }
+    if n.kind ==.I8 {
+        pushStrBytes(inout buf, "i8")
+        return
+    }
+    if n.kind ==.I16 {
+        pushStrBytes(inout buf, "i16")
+        return
+    }
+    if n.kind ==.I32 {
+        pushStrBytes(inout buf, "i32")
+        return
+    }
+    if n.kind ==.I64 {
+        pushStrBytes(inout buf, "i64")
+        return
+    }
+    if n.kind ==.Isize {
+        pushStrBytes(inout buf, "isize")
+        return
+    }
+    if n.kind ==.U8 {
+        pushStrBytes(inout buf, "u8")
+        return
+    }
+    if n.kind ==.U16 {
+        pushStrBytes(inout buf, "u16")
+        return
+    }
+    if n.kind ==.U32 {
+        pushStrBytes(inout buf, "u32")
+        return
+    }
+    if n.kind ==.U64 {
+        pushStrBytes(inout buf, "u64")
+        return
+    }
+    if n.kind ==.Usize {
+        pushStrBytes(inout buf, "usize")
+        return
+    }
+    if n.kind ==.F32 {
+        pushStrBytes(inout buf, "f32")
+        return
+    }
+    if n.kind ==.F64 {
+        pushStrBytes(inout buf, "f64")
+        return
+    }
+    if n.kind ==.Aggregate || n.kind == TyKind.Enum {
+        const idx = n.data.toUsize()
+        if idx < items.len {
+            const it = items[idx]
+            const mIdx = it.modIdx.toUsize()
+            if mIdx < mods.len {
+                appendModFlat(interner.resolve(mods[mIdx].modSym), inout buf)
+                buf.push(b'_')
+                buf.push(b'_')
+            }
+            pushStrBytes(inout buf, interner.resolve(it.nameSym))
+            return
+        }
+        pushStrBytes(inout buf, "agg")
+        return
+    }
+    if n.kind ==.Slice {
+        if n.isMut {
+            pushStrBytes(inout buf, "mslice_")
+        } else {
+            pushStrBytes(inout buf, "slice_")
+        }
+        appendMangledTy(n.inner, pool, mods, items, inout interner, inout buf)
+        return
+    }
+    if n.kind ==.Ptr {
+        if n.isMut {
+            pushStrBytes(inout buf, "ptr_")
+        } else {
+            pushStrBytes(inout buf, "roptr_")
+        }
+        appendMangledTy(n.inner, pool, mods, items, inout interner, inout buf)
+        return
+    }
+    if n.kind ==.Option {
+        pushStrBytes(inout buf, "opt_")
+        appendMangledTy(n.inner, pool, mods, items, inout interner, inout buf)
+        return
+    }
+    if n.kind ==.Array {
+        pushStrBytes(inout buf, "arr_")
+        appendU64(n.data.toU64(), inout buf)
+        buf.push(b'_')
+        appendMangledTy(n.inner, pool, mods, items, inout interner, inout buf)
+        return
+    }
+    if n.kind ==.GenericApp {
+        const count = pool.genericArgCount(tyId)
+        let args = List<TyId>.withCapacity(count)
+        defer (move args).free()
+        for i in 0..count {
+            args.push(pool.genericArgAt(tyId, i))
+        }
+        appendMangledGeneric(
+            n.data,
+            args.asSlice(),
+            pool,
+            mods,
+            items,
+            inout interner,
+            inout buf
+        )
+        return
+    }
+    pushStrBytes(inout buf, "ty")
+}
+
+export func appendMangledGeneric(
+    baseItemIdx: u32,
+    args: TyId[],
+    pool: TyPool,
+    mods: ModMeta[],
+    items: SemaItem[],
+    inout interner: Interner,
+    inout buf: List<u8>
+) ! Alloc {
+    const idx = baseItemIdx.toUsize()
+    if idx < items.len {
+        const it = items[idx]
+        const mIdx = it.modIdx.toUsize()
+        if mIdx < mods.len {
+            appendModFlat(interner.resolve(mods[mIdx].modSym), inout buf)
+            buf.push(b'_')
+            buf.push(b'_')
+        }
+        pushStrBytes(inout buf, interner.resolve(it.nameSym))
+    } else {
+        pushStrBytes(inout buf, "gen")
+    }
+    for i in 0..args.len {
+        buf.push(b'_')
+        buf.push(b'_')
+        appendMangledTy(args[i], pool, mods, items, inout interner, inout buf)
+    }
+}
+
+export func mangleGenericBaseSym(
+    baseItemIdx: u32,
+    args: TyId[],
+    pool: TyPool,
+    mods: ModMeta[],
+    items: SemaItem[],
+    inout interner: Interner
+): u32 ! Alloc {
+    let buf = List<u8>.withCapacity(64)
+    defer (move buf).free()
+    appendMangledGeneric(
+        baseItemIdx,
+        args,
+        pool,
+        mods,
+        items,
+        inout interner,
+        inout buf
+    )
+    return interner.intern(buf.asSlice())
+}
+
+export func mangleMonoMethodName(
+    ownerMangledSym: u32,
+    methodNameSym: u32,
+    inout interner: Interner
+): u32 ! Alloc {
+    const ownerStr = interner.resolve(ownerMangledSym)
+    const methodStr = interner.resolve(methodNameSym)
+    let buf = List<u8>.withCapacity(ownerStr.len + methodStr.len + 2)
+    defer (move buf).free()
+    pushStrBytes(inout buf, ownerStr)
+    buf.push(b'_')
+    buf.push(b'_')
+    pushStrBytes(inout buf, methodStr)
+    return interner.intern(buf.asSlice())
+}
+
+export func mangleFreeGenericName(
+    modSym: u32,
+    isEntryMod: bool,
+    funcNameSym: u32,
+    args: TyId[],
+    pool: TyPool,
+    mods: ModMeta[],
+    items: SemaItem[],
+    inout interner: Interner
+): u32 ! Alloc {
+    let buf = List<u8>.withCapacity(64)
+    defer (move buf).free()
+    if !isEntryMod {
+        appendModFlat(interner.resolve(modSym), inout buf)
+        buf.push(b'_')
+        buf.push(b'_')
+    }
+    pushStrBytes(inout buf, interner.resolve(funcNameSym))
+    for i in 0..args.len {
+        buf.push(b'_')
+        buf.push(b'_')
+        appendMangledTy(args[i], pool, mods, items, inout interner, inout buf)
+    }
+    return interner.intern(buf.asSlice())
+}
