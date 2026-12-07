@@ -38,6 +38,7 @@ import kir.expr {
     arrayElemOf,
     arrayLenOf,
     badE,
+    bindAliasSlot,
     bindFind,
     bindPush,
     bindRestore,
@@ -79,12 +80,17 @@ import kir.expr {
     ensureMonoType,
     enumVariantTag,
     externSigOf,
+    f64Bits,
+    f64Of,
     fieldIndexByName,
     fieldPtr,
     fieldTypeAt,
     findEnumItemWithVariant,
     findFuncItem,
     findTypeItem,
+    floatConst,
+    floatToI32,
+    fnegOp,
     gammaBool,
     gammaTy,
     boolLitE,
@@ -96,6 +102,7 @@ import kir.expr {
     internPtr,
     internSlice,
     isAggregateKir,
+    isFloatTy,
     isIntTy,
     itemIsStatic,
     itemKindOf,
@@ -145,6 +152,10 @@ import kir.expr {
     setResults2,
     shiftOp,
     elemTy,
+    enumIsTagged,
+    enumStructTyOf,
+    enumVariantBase,
+    enumVariantFieldCount,
     sliceBoundsCheck,
     sliceElemOf,
     sliceIsMut,
@@ -157,6 +168,8 @@ import kir.expr {
     slotStoreE,
     SK_OPTION,
     SK_OPT_AGG,
+    SK_SCALAR,
+    SK_AGGREGATE,
     SK_SLICE,
     sretOf,
     stackSlot,
@@ -202,6 +215,18 @@ import kir.types {
     KOP_CMP_SLE,
     KOP_CMP_SLT,
     KOP_DIV_EXACT,
+    KOP_FADD,
+    KOP_FCMP_EQ,
+    KOP_FCMP_GE,
+    KOP_FCMP_GT,
+    KOP_FCMP_LE,
+    KOP_FCMP_LT,
+    KOP_FCMP_NE,
+    KOP_FDIV,
+    KOP_FLOAT_TO_I32_SAT,
+    KOP_FMUL,
+    KOP_FNEG,
+    KOP_FSUB,
     KOP_MUL_EXACT,
     KOP_MUL_SAT,
     KOP_MUL_WRAP,
@@ -232,6 +257,9 @@ meta const PAT_RANGE: u32 = 4
 
 meta const PAT_STR: u32 = 5
 
+meta const PAT_VARIANT: u32 = 6 // `PAT_VARIANT` reuses the numeric fields: lo = variant index, hi = first entry
+
+// in the arm's binding list, top = binding count. Every other kind leaves them 0.
 struct Pat {
     kind: u32
     lo: u64
@@ -318,6 +346,24 @@ func cmpId(op: Str): u32 ! Alloc => switch op {
     "<=" => KOP_CMP_SLE
     ">" => KOP_CMP_SGT
     ">=" => KOP_CMP_SGE
+    _ => NO_OP
+}
+
+func fcmpId(op: Str): u32 ! Alloc => switch op {
+    "==" => KOP_FCMP_EQ
+    "!=" => KOP_FCMP_NE
+    "<" => KOP_FCMP_LT
+    "<=" => KOP_FCMP_LE
+    ">" => KOP_FCMP_GT
+    ">=" => KOP_FCMP_GE
+    _ => NO_OP
+}
+
+func farithId(op: Str): u32 ! Alloc => switch op {
+    "+" => KOP_FADD
+    "-" => KOP_FSUB
+    "*" => KOP_FMUL
+    "/" => KOP_FDIV
     _ => NO_OP
 }
 
@@ -475,8 +521,10 @@ func lowerPrimary(
         return intLitE(ty, constInt(inout m, inout c, ty, bv, 0), bv, 0)
     }
     if t.kind ==.FloatLit {
+        const text = tokText(c.src, t)
         pos += 1
-        return badE()
+        const fty = f64Of(c)
+        return valE(fty, floatConst(inout m, inout c, fty, f64Bits(text)))
     }
     if tokIs(c.src, c.toks, pos, "true") {
         pos += 1
@@ -623,6 +671,27 @@ func lowerPrimary(
             pos += 1
             const ei = findEnumItemWithVariant(c, vsym)
             if ei != NO_ITEM {
+                if enumIsTagged(c, ei) {
+                    let paren = pos
+                    skipTrivia(c.toks, inout paren)
+                    if paren < c.toks.len && paren < c.endTok && tokIs(
+                        c.src,
+                        c.toks,
+                        paren,
+                        "("
+                    ) {
+                        return lowerVariantConstruct(
+                            inout m,
+                            inout c,
+                            inout interner,
+                            ei,
+                            vsym,
+                            inout pos,
+                            paren
+                        )
+                    }
+                    return variantTagOnly(inout m, inout c, ei, vsym)
+                }
                 const tag = enumVariantTag(c, ei, vsym)
                 const ety = if want != NO_TY && isIntTy(inout m, want) {
                     want
@@ -995,6 +1064,9 @@ func lowerUnary(
         return valE(want, zeroOf(inout m, inout c, want))
     }
     if strEq(op, "-") {
+        if isFloatTy(inout m, rhs.ty) {
+            return valE(rhs.ty, fnegOp(inout m, inout c, rhs.v, rhs.ty))
+        }
         // Stage-0 lowers unary minus as a wrapping subtract from zero.
         const zero = constInt(inout m, inout c, rhs.ty, 0, 0)
         return valE(
@@ -1120,10 +1192,14 @@ func lowerPostfix(
                 if itemKindOf(c, ti) == 2 {
                     const tag = enumVariantTag(c, ti, mSym)
                     if tag != 0xFFFFFFFF {
-                        cur = valE(
-                            u8Of(c),
-                            constInt(inout m, inout c, u8Of(c), tag, 0)
-                        )
+                        if enumIsTagged(c, ti) {
+                            cur = variantTagOnly(inout m, inout c, ti, mSym)
+                        } else {
+                            cur = valE(
+                                u8Of(c),
+                                constInt(inout m, inout c, u8Of(c), tag, 0)
+                            )
+                        }
                         lastTok = prevSig(c.toks, pos)
                         continue
                     }
@@ -1536,6 +1612,126 @@ func lowerIntrinsicCall(
     return badE()
 }
 
+// Builds one enum value in a fresh slot: tag field first, then each payload
+// argument into its variant field. The result is a place of the enum's struct
+// type, so every aggregate consumer (sret, Option payload, field access) sees an
+// ordinary struct value rather than a bare tag.
+func lowerVariantConstruct(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    enumItem: u32,
+    variantSym: u32,
+    inout pos: usize,
+    at: usize
+): EVal ! Alloc {
+    const variant = enumVariantTag(c, enumItem, variantSym)
+    if variant == 0xFFFFFFFF {
+        pos = skipCallArgs(c, at)
+        return badE()
+    }
+    const vi = variant.toU32()
+    const structTy = enumStructTyOf(inout m, inout c, enumItem)
+    const base = stackSlot(inout m, inout c, structTy)
+    if base == NO_VAL {
+        pos = skipCallArgs(c, at)
+        return badE()
+    }
+    const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
+    const tagTy = u8Of(c)
+    memStore(
+        inout m,
+        inout c,
+        tagPtr,
+        constInt(inout m, inout c, tagTy, vi.toU64(), 0)
+    )
+    const fieldBase = enumVariantBase(c, enumItem, vi)
+    const fieldCount = enumVariantFieldCount(c, enumItem, vi)
+    let p = at + 1
+    skipTrivia(c.toks, inout p)
+    let argIdx: u32 = 0
+    if p < c.toks.len && tokIs(c.src, c.toks, p, ")") {
+        p += 1
+    } else {
+        loop {
+            const hint = if argIdx < fieldCount {
+                fieldTypeAt(m, structTy, fieldBase + argIdx + 1)
+            } else {
+                NO_TY
+            }
+            const a = lowerExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout p,
+                1,
+                hint,
+                true
+            )
+            if argIdx < fieldCount {
+                const fIdx = fieldBase + argIdx + 1
+                const fTy = fieldTypeAt(m, structTy, fIdx)
+                if fTy != NO_TY {
+                    const fp = fieldPtr(inout m, inout c, base, fIdx, true)
+                    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                        if a.v != NO_VAL {
+                            copyAggregate(inout m, inout c, fp, a.v, fTy)
+                        }
+                    } else {
+                        memStore(
+                            inout m,
+                            inout c,
+                            fp,
+                            coerce(inout m, inout c, a, fTy)
+                        )
+                    }
+                }
+            }
+            argIdx += 1
+            skipTrivia(c.toks, inout p)
+            if p < c.toks.len && tokIs(c.src, c.toks, p, ",") {
+                p += 1
+                skipTrivia(c.toks, inout p)
+                continue
+            }
+            break
+        }
+        skipTrivia(c.toks, inout p)
+        if p < c.toks.len && tokIs(c.src, c.toks, p, ")") {
+            p += 1
+        }
+    }
+    pos = p
+    return placeE(structTy, base, base, structTy, true)
+}
+
+// A payload-free variant value of a tagged enum still needs its tag stored.
+func variantTagOnly(
+    inout m: KirModule,
+    inout c: LCtx,
+    enumItem: u32,
+    variantSym: u32
+): EVal ! Alloc {
+    const variant = enumVariantTag(c, enumItem, variantSym)
+    if variant == 0xFFFFFFFF {
+        return badE()
+    }
+    const structTy = enumStructTyOf(inout m, inout c, enumItem)
+    const base = stackSlot(inout m, inout c, structTy)
+    if base == NO_VAL {
+        return badE()
+    }
+    const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
+    const tagTy = u8Of(c)
+    memStore(
+        inout m,
+        inout c,
+        tagPtr,
+        constInt(inout m, inout c, tagTy, variant, 0)
+    )
+    return placeE(structTy, base, base, structTy, true)
+}
+
 func lowerCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -1552,7 +1748,29 @@ func lowerCall(
             pos = skipCallArgs(c, at)
             return valE(target, coerce(inout m, inout c, callee, target))
         }
+        if strEq(interner.resolve(callee.member), "truncToI32") {
+            pos = skipCallArgs(c, at)
+            return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
+        }
         let owner = NO_ITEM
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const en = findTypeItem(c, callee.sym)
+            if en != NO_ITEM && itemKindOf(c, en) == 2 && enumVariantTag(
+                c,
+                en,
+                callee.member
+            ) != 0xFFFFFFFF {
+                return lowerVariantConstruct(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    en,
+                    callee.member,
+                    inout pos,
+                    at
+                )
+            }
+        }
         let ownerMono = NONE_MONO
         if callee.v == NO_VAL && callee.sym != 0 {
             owner = findTypeItem(c, callee.sym)
@@ -2145,6 +2363,22 @@ func applyBinary(
         }
         return valE(boolOf(c), res)
     }
+    if isFloatTy(inout m, ty) {
+        if isCmpOp(op) {
+            const fo = fcmpId(op)
+            if fo != NO_OP {
+                const a = coerce(inout m, inout c, lhs, ty)
+                const b = coerce(inout m, inout c, rhs, ty)
+                return valE(boolOf(c), cmpOp(inout m, inout c, fo, a, b))
+            }
+        }
+        const fa = farithId(op)
+        if fa != NO_OP {
+            const a = coerce(inout m, inout c, lhs, ty)
+            const b = coerce(inout m, inout c, rhs, ty)
+            return valE(ty, binOp(inout m, inout c, fa, a, b, ty))
+        }
+    }
     if isCmpOp(op) {
         const co = cmpId(op)
         if co == NO_OP {
@@ -2242,6 +2476,18 @@ func lowerCoalesce(
         return rhs
     }
     const inner = optInnerOf(m, lhs.ty)
+    const aggTy = pointeeOf(m, inner)
+    if isAggregateKir(m, aggTy) {
+        return lowerCoalesceAgg(
+            inout m,
+            inout c,
+            inout interner,
+            lhs,
+            aggTy,
+            prec,
+            inout pos
+        )
+    }
     const isSome = optionIsSome(inout m, inout c, lhs.v)
     const st0 = c.state
     const scope = bindScope(c)
@@ -2261,24 +2507,64 @@ func lowerCoalesce(
         inner,
         false
     )
-    const fb = if isAggregateKir(m, inner) {
-        loadAggregate(inout m, inout c, rhs.v, inner, 0)
-    } else {
-        coerce(inout m, inout c, rhs, inner)
-    }
+    const fb = coerce(inout m, inout c, rhs, inner)
     setResults2(inout m, elseReg, fb, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, inner)
     c.state = valOf(inout m, g, 1)
-    const outV = valOf(inout m, g, 0)
-    if isAggregateKir(m, inner) {
-        const sp = stackSlot(inout m, inout c, inner)
-        memStore(inout m, inout c, sp, outV)
-        return placeE(inner, sp, sp, inner, true)
+    return valE(inner, valOf(inout m, g, 0))
+}
+
+// `??` over an aggregate payload. Option<Aggregate> carries its payload as a
+// pointer (valueTyKir wraps an aggregate in Ptr), but an aggregate expression in
+// this lowering is a place whose value is its own address. Merging the two
+// pointers through a Gamma would hand `p.x` a Ptr where it expects a struct, so
+// the destination slot is allocated once in the parent region, each branch
+// copies its payload into it, and the Gamma merges only the memory token. The
+// result is that slot as an aggregate place.
+func lowerCoalesceAgg(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhs: EVal,
+    aggTy: u32,
+    prec: i32,
+    inout pos: usize
+): EVal ! Alloc {
+    const dst = stackSlot(inout m, inout c, aggTy)
+    if dst == NO_VAL {
+        return badE()
     }
-    return valE(inner, outV)
+    const isSome = optionIsSome(inout m, inout c, lhs.v)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const payload = optionUnwrap(inout m, inout c, lhs.v)
+    copyAggregate(inout m, inout c, dst, payload, aggTy)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        prec + 1,
+        aggTy,
+        true
+    )
+    copyAggregate(inout m, inout c, dst, rhs.v, aggTy)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+    return placeE(aggTy, dst, dst, aggTy, true)
 }
 
 func lowerCatch(
@@ -3847,6 +4133,10 @@ func lowerSwitchForm(
     defer {
         (move pats).free()
     }
+    let binds = List<u32>.new()
+    defer {
+        (move binds).free()
+    }
     let arms = List<Arm>.new()
     defer {
         (move arms).free()
@@ -3861,7 +4151,7 @@ func lowerSwitchForm(
             break
         }
         const patStart = pats.len()
-        pos = collectPatterns(c, pos, c.endTok, inout pats)
+        pos = collectPatterns(c, pos, c.endTok, inout pats, inout binds)
         skipTrivia(c.toks, inout pos)
         if pos >= c.toks.len || pos >= c.endTok {
             break
@@ -3909,6 +4199,7 @@ func lowerSwitchForm(
         scrut,
         arms,
         pats,
+        binds,
         0,
         resTy,
         exprPos,
@@ -3925,6 +4216,7 @@ func switchChain(
     scrut: EVal,
     arms: List<Arm>,
     pats: List<Pat>,
+    binds: List<u32>,
     idx: usize,
     resTy: u32,
     exprPos: bool,
@@ -3950,6 +4242,15 @@ func switchChain(
     const st0 = c.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
+    bindVariantPayloads(
+        inout m,
+        inout c,
+        scrut,
+        pats,
+        binds,
+        arm.patStart,
+        arm.patCount
+    )
     const armVal = armBody(inout m, inout c, inout interner, arm, resTy, exprPos)
     const thenV = if exprPos {
         coerce(inout m, inout c, armVal, resTy)
@@ -3968,6 +4269,7 @@ func switchChain(
         scrut,
         arms,
         pats,
+        binds,
         idx + 1,
         resTy,
         exprPos,
@@ -4065,6 +4367,25 @@ func patternCond(
             scrut.ty
         ) {
             one = intPatternCond(inout m, inout c, scrut, p)
+        } else if p.kind == PAT_VARIANT && scrut.v != NO_VAL {
+            let aggTy = scrut.ty
+            if typeTagOf(m, aggTy) == KTY_PTR {
+                aggTy = pointeeOf(m, aggTy)
+            }
+            if typeTagOf(m, aggTy) == KTY_STRUCT {
+                const tagTy = fieldTypeAt(m, aggTy, 0)
+                if tagTy != NO_TY {
+                    const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
+                    const tag = memLoad(inout m, inout c, tp, tagTy)
+                    one = cmpOp(
+                        inout m,
+                        inout c,
+                        KOP_CMP_EQ,
+                        tag,
+                        constInt(inout m, inout c, tagTy, p.lo, 0)
+                    )
+                }
+            }
         } else if p.kind == PAT_STR && scrut.v != NO_VAL && typeTagOf(m, scrut.ty) == KTY_SLICE {
             const patS = rodataStringLit(
                 inout m,
@@ -4089,6 +4410,77 @@ func patternCond(
     }
     return any
 }
+// Binds `.Variant(a, b)` payload names to the arm's field pointers. The enum is
+// encoded as a struct (tag first, then every variant's payload), so a binding is
+// a field projection: a scalar loads through the alias, an aggregate uses it as
+// its address.
+func bindVariantPayloads(
+    inout m: KirModule,
+    inout c: LCtx,
+    scrut: EVal,
+    pats: List<Pat>,
+    binds: List<u32>,
+    start: u32,
+    count: u32
+) ! Alloc {
+    if scrut.v == NO_VAL {
+        return
+    }
+    let aggTy = scrut.ty
+    if typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if typeTagOf(m, aggTy) != KTY_STRUCT {
+        return
+    }
+    const enumItem = structOwner(m, c, aggTy)
+    if enumItem == NO_ITEM {
+        return
+    }
+    const sl = pats.asSlice()
+    const bl = binds.asSlice()
+    const base = start.toUsize()
+    for k in 0..count.toUsize() {
+        const p = sl[base + k]
+        if p.kind != PAT_VARIANT {
+            continue
+        }
+        const variant = p.lo.toU32()
+        const fieldBase = enumVariantBase(c, enumItem, variant)
+        const bindStart = p.hi.toU32()
+        const bindCount = p.top.toU32()
+        for i in 0..bindCount.toUsize() {
+            const at = bindStart.toUsize() + i
+            if at >= bl.len {
+                break
+            }
+            const sym = bl[at]
+            const fIdx = fieldBase + i.toU32() + 1
+            const fTy = fieldTypeAt(m, aggTy, fIdx)
+            if fTy == NO_TY {
+                continue
+            }
+            const fp = fieldPtr(inout m, inout c, scrut.v, fIdx, true)
+            const ptrTy = valueType(m, fp)
+            const kind = if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                SK_AGGREGATE
+            } else {
+                SK_SCALAR
+            }
+            const slot = bindAliasSlot(
+                inout c,
+                sym,
+                fTy,
+                ptrTy,
+                fp,
+                TY_NONE,
+                kind
+            )
+            bindPush(inout c, sym, slot)
+        }
+    }
+}
+
 func intPatternCond(inout m: KirModule, inout c: LCtx, scrut: EVal, p: Pat): u32 ! Alloc {
     if p.kind == PAT_INT {
         return cmpOp(
@@ -4121,7 +4513,13 @@ func intPatternCond(inout m: KirModule, inout c: LCtx, scrut: EVal, p: Pat): u32
     return boolAnd(inout m, inout c, ge, lt)
 }
 
-func collectPatterns(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize ! Alloc {
+func collectPatterns(
+    c: LCtx,
+    from: usize,
+    stop: usize,
+    inout pats: List<Pat>,
+    inout binds: List<u32>
+): usize ! Alloc {
     let pos = from
     let steps: usize = 0
     while pos < stop && steps < 512 {
@@ -4138,7 +4536,7 @@ func collectPatterns(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): 
             continue
         }
         const before = pos
-        pos = onePattern(c, pos, stop, inout pats)
+        pos = onePattern(c, pos, stop, inout pats, inout binds)
         if pos <= before {
             pos = before + 1
         }
@@ -4146,7 +4544,47 @@ func collectPatterns(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): 
     return pos
 }
 
-func onePattern(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize ! Alloc {
+// Consumes an optional `(name, ...)` payload list after a variant pattern and
+// records the bound names. Returns the token after it (or `from`).
+func scanPatternBindings(
+    c: LCtx,
+    from: usize,
+    stop: usize,
+    inout binds: List<u32>
+): usize ! Alloc {
+    let p = from
+    skipTrivia(c.toks, inout p)
+    if p >= stop || !tokIs(c.src, c.toks, p, "(") {
+        return from
+    }
+    p += 1
+    while p < stop {
+        skipTrivia(c.toks, inout p)
+        if p >= stop {
+            break
+        }
+        if tokIs(c.src, c.toks, p, ")") {
+            return p + 1
+        }
+        if tokIs(c.src, c.toks, p, ",") {
+            p += 1
+            continue
+        }
+        if c.toks[p].kind ==.Ident || c.toks[p].kind ==.Keyword {
+            binds.push(c.toks[p].sym)
+        }
+        p += 1
+    }
+    return p
+}
+
+func onePattern(
+    c: LCtx,
+    from: usize,
+    stop: usize,
+    inout pats: List<Pat>,
+    inout binds: List<u32>
+): usize ! Alloc {
     let pos = from
     skipTrivia(c.toks, inout pos)
     if pos >= stop {
@@ -4220,7 +4658,21 @@ func onePattern(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize
             const vsym = c.toks[n].sym
             const ei = findEnumItemWithVariant(c, vsym)
             if ei != NO_ITEM {
-                lo = enumVariantTag(c, ei, vsym)
+                const variant = enumVariantTag(c, ei, vsym)
+                if enumIsTagged(c, ei) {
+                    const bindStart = binds.len().toU32()
+                    const after = scanPatternBindings(c, n + 1, stop, inout binds)
+                    pats.push(Pat {
+                        kind: PAT_VARIANT,
+                        lo: variant,
+                        hi: bindStart.toU64(),
+                        top: (binds.len().toU32() - bindStart).toU64(),
+                        topHi: 0,
+                        incl: false
+                    })
+                    return after
+                }
+                lo = variant
                 pats.push(Pat {
                     kind: PAT_INT,
                     lo: lo,
@@ -4249,8 +4701,27 @@ func onePattern(c: LCtx, from: usize, stop: usize, inout pats: List<Pat>): usize
             let vn = dot + 1
             skipTrivia(c.toks, inout vn)
             if vn < stop && (c.toks[vn].kind ==.Ident || c.toks[vn].kind ==.Keyword) {
-                const tag = enumVariantTag(c, ti, c.toks[vn].sym)
+                const vsym = c.toks[vn].sym
+                const tag = enumVariantTag(c, ti, vsym)
                 if tag != 0xFFFFFFFF {
+                    if enumIsTagged(c, ti) {
+                        const bindStart = binds.len().toU32()
+                        const after = scanPatternBindings(
+                            c,
+                            vn + 1,
+                            stop,
+                            inout binds
+                        )
+                        pats.push(Pat {
+                            kind: PAT_VARIANT,
+                            lo: tag,
+                            hi: bindStart.toU64(),
+                            top: (binds.len().toU32() - bindStart).toU64(),
+                            topHi: 0,
+                            incl: false
+                        })
+                        return after
+                    }
                     pats.push(Pat {
                         kind: PAT_INT,
                         lo: tag,
