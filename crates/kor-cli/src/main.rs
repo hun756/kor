@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
 
-mod link;
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use kor_base::FileId;
-use kor_codegen_cranelift::compile_jit_with_args;
+use kor_codegen_cranelift::{compile_jit_with_args, link_executable, takes_slice_args};
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
 use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
+use kor_kir_capi::{capi_link_args, register_capi_jit_symbols};
 
 const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp> ...";
 
@@ -235,16 +234,19 @@ fn run_build(arguments: &[String]) -> ExitCode {
     for id in entry_ids {
         omega.lambdas[id].name = "kor_entry_main".into();
     }
-    if let Err(error) = link::build_executable(&omega, std::path::Path::new(output)) {
+    let extra = match capi_link_args(&omega) {
+        Ok(extra) => extra,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = link_executable(&omega, std::path::Path::new(output), &extra) {
         eprintln!("kor: {error}");
         return ExitCode::from(1);
     }
     println!("OK: built executable {output}");
     ExitCode::SUCCESS
-}
-
-pub(crate) fn link_error(error: kor_codegen_cranelift::CodegenError) -> String {
-    format!("{error:?}")
 }
 
 fn run_source(arguments: &[String]) -> ExitCode {
@@ -272,7 +274,8 @@ fn run_source(arguments: &[String]) -> ExitCode {
     if let Err(errors) = verify_module(&omega, u64::MAX) {
         return render_kir_errors(&errors, &frontend.views);
     }
-    let entry_takes_args = link::takes_slice_args(&omega, "main");
+    let entry_takes_args = takes_slice_args(&omega, "main");
+    register_capi_jit_symbols();
     let jit = match compile_jit_with_args(&omega, program_args.clone()) {
         Ok(jit) => jit,
         Err(error) => {
@@ -732,7 +735,8 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
     if let Some(index) = split {
         program_args.extend(arguments[index + 1..].iter().cloned());
     }
-    let entry_takes_args = link::takes_slice_args(&omega, "main");
+    let entry_takes_args = takes_slice_args(&omega, "main");
+    register_capi_jit_symbols();
     let jit = match compile_jit_with_args(&omega, program_args.clone()) {
         Ok(jit) => jit,
         Err(error) => {
@@ -782,7 +786,14 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
     for id in entry_ids {
         omega.lambdas[id].name = "kor_entry_main".into();
     }
-    if let Err(error) = link::build_executable(&omega, Path::new(output)) {
+    let extra = match capi_link_args(&omega) {
+        Ok(extra) => extra,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = link_executable(&omega, Path::new(output), &extra) {
         eprintln!("kor: {error}");
         return ExitCode::from(1);
     }

@@ -66,6 +66,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_file_write",
         kor_rt_file_write as *const () as *const u8,
     );
+    for (name, address) in crate::registered_jit_symbols() {
+        builder.symbol(name, address);
+    }
     let mut module = JITModule::new(builder);
     let func_ids = declare_lambdas(&mut module, omega)?;
     let lowered = lower_module(&mut module, omega, &func_ids)?;
@@ -347,3 +350,201 @@ impl JitCompiledModule {
         Ok(function(a))
     }
 }
+
+// The runtime shim is emitted as Rust source, so it necessarily contains
+// `unsafe` text. Keeping it in the crate's one unsafe-allowed module keeps
+// `link.rs` free of any unsafe marker for the layer policy check.
+pub(crate) const RUNTIME_SHIM: &str = r#"use std::io::Write;
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    let Ok(layout) = std::alloc::Layout::from_size_align(bytes.max(1), align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc(layout) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_realloc(
+    ptr: *mut u8,
+    old_bytes: usize,
+    new_bytes: usize,
+    align: usize,
+) -> *mut u8 {
+    if ptr.is_null() || old_bytes == 0 {
+        return unsafe { kor_rt_alloc(new_bytes, align) };
+    }
+    if new_bytes == 0 {
+        unsafe { kor_rt_free(ptr, old_bytes, align) };
+        return std::ptr::null_mut();
+    }
+    let align = align.max(1).next_power_of_two();
+    let Ok(layout) = std::alloc::Layout::from_size_align(old_bytes.max(1), align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::realloc(ptr, layout, new_bytes) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
+    if ptr.is_null() || bytes == 0 {
+        return;
+    }
+    let align = align.max(1).next_power_of_two();
+    let Ok(layout) = std::alloc::Layout::from_size_align(bytes.max(1), align) else {
+        return;
+    };
+    unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
+    println!("{value}");
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_argc() -> usize {
+    std::env::args_os().count()
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
+    std::env::args_os()
+        .nth(idx)
+        .map(|argument| argument.to_string_lossy().len())
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+    if dst.is_null() {
+        return 0;
+    }
+    let Some(argument) = std::env::args_os().nth(idx) else {
+        return 0;
+    };
+    let text = argument.to_string_lossy();
+    let len = text.len().min(cap);
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, len) };
+    len
+}
+
+fn shim_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(std::path::PathBuf::from(text))
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -2;
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) => i64::try_from(metadata.len()).unwrap_or(-2),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_read_into(
+    path_ptr: *const u8,
+    path_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -2;
+    };
+    if dst.is_null() {
+        return -2;
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() <= cap => {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            i64::try_from(bytes.len()).unwrap_or(-2)
+        }
+        Ok(_) => -3,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_file_write(
+    path_ptr: *const u8,
+    path_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i64 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return -1;
+    };
+    let bytes = if data_len == 0 {
+        &[][..]
+    } else {
+        if data_ptr.is_null() {
+            return -1;
+        }
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+    };
+    match std::fs::write(path, bytes) {
+        Ok(()) => i64::try_from(data_len).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+//__KOR_MAIN__
+"#;
+
+pub(crate) const MAIN_WITHOUT_ARGS: &str = r#"
+unsafe extern "C" {
+    fn kor_entry_main() -> i32;
+}
+
+fn main() {
+    let code = unsafe { kor_entry_main() };
+    std::process::exit(code);
+}
+"#;
+
+pub(crate) const MAIN_WITH_ARGS: &str = r#"
+#[repr(C)]
+struct KorSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe extern "C" {
+    fn kor_entry_main(args_ptr: *const KorSlice, args_len: usize) -> i32;
+}
+
+fn main() {
+    let owned: Vec<String> = std::env::args().collect();
+    let slices: Vec<KorSlice> = owned
+        .iter()
+        .map(|argument| KorSlice {
+            ptr: argument.as_ptr(),
+            len: argument.len(),
+        })
+        .collect();
+    let code = unsafe { kor_entry_main(slices.as_ptr(), slices.len()) };
+    std::process::exit(code);
+}
+"#;
