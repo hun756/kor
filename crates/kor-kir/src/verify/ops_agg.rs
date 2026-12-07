@@ -133,12 +133,16 @@ pub(super) fn option_none(ctx: &mut NodeCheckCtx<'_>, opt_ty: KirTypeId) {
 
 pub(super) fn option_is_some(ctx: &mut NodeCheckCtx<'_>, value: KirValId) {
     let omega = ctx.omega;
-    let is_option = omega
-        .value_type(value)
-        .and_then(|ty| omega.types.get(ty))
-        .is_some_and(|ty| matches!(ty, KirType::Option(_)));
+    let operand = omega.value_type(value).and_then(|ty| omega.types.get(ty));
+    let is_option = operand.is_some_and(|ty| matches!(ty, KirType::Option(_)));
     if !is_option || !ctx.result_matches_kind(|ty| matches!(ty, KirType::Bool)) {
-        ctx.fail("OptionIsSome operand or result type mismatch");
+        ctx.fail(format!(
+            "OptionIsSome operand or result type mismatch (operand {operand:?}, results {:?})",
+            ctx.results
+                .iter()
+                .map(|value| omega.value_type(*value).and_then(|ty| omega.types.get(ty)))
+                .collect::<Vec<_>>()
+        ));
     }
 }
 

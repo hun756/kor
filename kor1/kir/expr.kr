@@ -51,8 +51,12 @@ import kir.types {
     KirTypeRec,
     KirValueRec,
     KCC_KOR,
+    KOP_ADD_CHECKED,
     KOP_BIT_NOT,
     KOP_BOUNDS_CHECK,
+    KOP_DIV_CHECKED,
+    KOP_MUL_CHECKED,
+    KOP_SUB_CHECKED,
     KOP_CONST_BOOL,
     KOP_CONST_FLOAT,
     KOP_CONST_INT,
@@ -423,8 +427,8 @@ export linear class LCtx {
     export errFlag: u32
     export errVal: u32
     export deferStart: List<u32>
-    export deferEnd: List<u32>
-    export deferErr: List<u32>
+    export deferEnd: List<u32> /// Per-defer kind: 0 = defer (always), 1 = errdefer (error path), 2 = okdefer (success path).
+    export deferKind: List<u32>
     export deferCount: u32
     export move func free() {
         (move this.scalars).free()
@@ -461,7 +465,7 @@ export linear class LCtx {
         (move this.metaTys).free()
         (move this.deferStart).free()
         (move this.deferEnd).free()
-        (move this.deferErr).free()
+        (move this.deferKind).free()
         (move this.activeSubst).free()
         (move this.activeGenSyms).free()
         (move this.genParamsCopy).free()
@@ -470,6 +474,7 @@ export linear class LCtx {
         consume(move this)
     }
 }
+
 // LCtx is built inside its own module: Stage-0's Q5 bridge mis-types field reads
 // and writes on a linear class whose record literal was written from another
 // module. The view slices are attached afterwards so nothing borrowed here
@@ -547,7 +552,7 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
         errVal: NO_SLOT,
         deferStart: List<u32>.withCapacity(8),
         deferEnd: List<u32>.withCapacity(8),
-        deferErr: List<u32>.withCapacity(8),
+        deferKind: List<u32>.withCapacity(8),
         deferCount: 0
     }
 }
@@ -2487,6 +2492,25 @@ export func binOp(
     return valOf(inout m, emit2(inout m, inout c, op, av, bv, ty), 0)
 }
 
+// Checked arithmetic keeps T operands but yields Option<T>; a failed operation
+// is `none` instead of trapping (KOP_*_CHECKED, verifier ops_arith.rs).
+export func checkedOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    const optTy = internOption(inout m, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, optTy), 0)
+}
+
 export func cmpOp(inout m: KirModule, inout c: LCtx, op: u32, a: u32, b: u32): u32 ! Alloc {
     const bt = boolOf(c)
     if a == NO_VAL || b == NO_VAL {
@@ -2897,7 +2921,7 @@ export struct VarDecl {
     // be resolved at the use site without re-walking the pool.
     export declId: u32
 }
-func slotKindOf(c: LCtx, i: u32): u32 {
+export func slotKindOf(c: LCtx, i: u32): u32 {
     const idx = i.toUsize()
     if idx >= c.slotKind.len() {
         return SK_SCALAR
@@ -3152,12 +3176,21 @@ export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! All
     }
     if kind == SK_OPTION || kind == SK_OPT_AGG {
         const inner = slotAuxTypeOf(c, i)
-        const src = operandOf(
-            inout m,
-            inout c,
-            e.v,
-            internOption(inout m, inner)
-        )
+        const optTy = internOption(inout m, inner) // An initializer may already be an option (call result) or a bare
+        // payload / null literal; only the first shape is stored as-is.
+        let src = e.v
+        if e.v == NO_VAL && e.lit == LIT_NONE {
+            src = optionNone(inout m, inout c, inner)
+        } else if e.ty == NO_TY || typeTagOf(m, e.ty) != KTY_OPTION {
+            src = optionSome(
+                inout m,
+                inout c,
+                coerce(inout m, inout c, e, inner),
+                inner
+            )
+        } else {
+            src = operandOf(inout m, inout c, src, optTy)
+        }
         const on = optionIsSome(inout m, inout c, src)
         memStore(inout m, inout c, p, on)
         const st0 = c.state
@@ -3189,7 +3222,6 @@ export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! All
         coerce(inout m, inout c, e, elemTy(c, i))
     )
 }
-
 // Writes through an addressable place produced by a projection.
 export func storePlace(inout m: KirModule, inout c: LCtx, dst: EVal, src: EVal) ! Alloc {
     if dst.ptr == NO_VAL || dst.placeTy == NO_TY {
@@ -3583,10 +3615,14 @@ export func elemPtr(
     } else {
         typeSizeOf(inout m, pointee)
     }
-    const wantMut = isMut && ptrIsMut(m, baseTy)
+    // The verifier requires the result pointer's mutability to equal the base's
+    // (ops_mem.rs elem_ptr); a read through a mutable base still yields `T*`.
+    const wantMut = ptrIsMut(m, baseTy)
     const resTy = internPtr(inout m, elem, wantMut)
-    const ut = usizeOf(c)
-    const index = coerce(inout m, inout c, valE(ut, idxVal), ut)
+    const ut = usizeOf(c) // Keep the operand's real type: coerce() short-circuits when EVal.ty already
+    // equals the target, so claiming Usize here would skip the IntCast.
+    const idxTy = valueType(m, idxVal)
+    const index = coerce(inout m, inout c, valE(idxTy, idxVal), ut)
     const node = emitN(
         inout m,
         inout c,
@@ -3610,7 +3646,6 @@ export func elemPtr(
     )
     return valOf(inout m, node, 0)
 }
-
 // ------------------------------------------------------------------ slices
 // SliceMake takes no state token at all (verify/ops_mem.rs:215: operands are
 // [ptr, len]). A mutable slice may not be built from a read-only pointer, so the
@@ -5185,15 +5220,11 @@ export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
 
 export func deferMark(c: LCtx): u32 => c.deferCount
 
-export func deferPush(inout c: LCtx, startTok: usize, endTok: usize, isErr: bool) ! Alloc {
+export func deferPush(inout c: LCtx, startTok: usize, endTok: usize, kind: u32) ! Alloc {
     const idx = c.deferCount
     listPut(inout c.deferStart, idx, startTok.toU32())
     listPut(inout c.deferEnd, idx, endTok.toU32())
-    listPut(inout c.deferErr, idx, if isErr {
-        1
-    } else {
-        0
-    })
+    listPut(inout c.deferKind, idx, kind)
     c.deferCount = idx + 1
 }
 
@@ -5207,7 +5238,7 @@ export func deferStartAt(c: LCtx, i: u32): usize => c.deferStart.asSlice()[i.toU
 
 export func deferEndAt(c: LCtx, i: u32): usize => c.deferEnd.asSlice()[i.toUsize()].toUsize()
 
-export func deferIsErrAt(c: LCtx, i: u32): bool => c.deferErr.asSlice()[i.toUsize()] != 0
+export func deferKindAt(c: LCtx, i: u32): u32 => c.deferKind.asSlice()[i.toUsize()]
 
 export func ensureErrSlots(inout m: KirModule, inout c: LCtx) ! Alloc {
     if c.errFlag == NO_SLOT {

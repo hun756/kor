@@ -238,6 +238,19 @@ func isVague(c: BCtx, ty: TyId): bool {
     return isUnitTy(c, ty)
 }
 
+// A numeric literal adopts the concrete type it is assigned to; the reverse
+// direction (concrete value into a still-literal variable) is what makes
+// `let n = 0` then `n += arr[i]` well typed.
+func literalAssignOk(c: BCtx, lhs: TyId, rhs: TyId): bool {
+    if lhs == TY_INTLIT || lhs == TY_FLOATLIT {
+        return isNumericKind(kindOf(c, rhs))
+    }
+    if rhs == TY_INTLIT || rhs == TY_FLOATLIT {
+        return isNumericKind(kindOf(c, lhs))
+    }
+    return false
+}
+
 func isNumLike(c: BCtx, ty: TyId): bool {
     if ty == TY_INTLIT || ty == TY_FLOATLIT {
         return true
@@ -1526,6 +1539,12 @@ func applyBinary(
         return litE(TY_UNKNOWN)
     }
     if strEq(op, "catch") || strEq(op, "??") {
+        // Both unwrap their left operand (Option<T> / Result<T, _>) and fall
+        // back to the right operand, so the result is the payload type.
+        const inner = elemTy(c, lhs.ty)
+        if inner != TY_UNKNOWN {
+            return litE(inner)
+        }
         return litE(unifyBranchTypes(prog.pool, lhs.ty, rhs.ty))
     }
     if !isVague(c, lhs.ty) && !isVague(c, rhs.ty) && !isNumLike(c, lhs.ty) && !isNumLike(
@@ -1536,7 +1555,6 @@ func applyBinary(
     }
     return litE(unifyBranchTypes(prog.pool, lhs.ty, rhs.ty))
 }
-
 func checkAssignment(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -1555,7 +1573,7 @@ func checkAssignment(
         c,
         lhs.ty,
         rhs.ty
-    ) {
+    ) && !literalAssignOk(c, lhs.ty, rhs.ty) {
         emitTok(inout c, .TypeMismatch, lhs.sym, at)
     }
     if !lhs.bare {
@@ -1569,9 +1587,18 @@ func checkAssignment(
     if v.isLinear && v.state ==.Live && !rhs.moved {
         emitByte(inout c, .LinearLeak, v.sym, v.tokStart)
     }
-    const _ = c.locals.set(idx, localCopy(v, .Live, v.tyId))
+    // Once a literal-typed binding receives a concrete value, remember that
+    // concrete type so later uses (calls, returns) check against it.
+    const nextTy = if (v.tyId == TY_INTLIT || v.tyId == TY_FLOATLIT) && rhs.ty != TY_INTLIT && rhs.ty != TY_FLOATLIT && isNumericKind(kindOf(
+        c,
+        rhs.ty
+    )) {
+        rhs.ty
+    } else {
+        v.tyId
+    }
+    const _ = c.locals.set(idx, localCopy(v, .Live, nextTy))
 }
-
 // ------------------------------------------------------------------ statements
 func walkBlock(
     inout prog: SemaProgram,

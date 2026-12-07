@@ -196,16 +196,19 @@ fn run_fixture(binary: &Path, fixture: &PreparedFixture) -> Result<(), String> {
 pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let stage1 = arguments.iter().any(|argument| argument == "--stage1");
     let report = arguments.iter().any(|argument| argument == "--report");
+    let positive_only = arguments
+        .iter()
+        .any(|argument| argument == "--positive-only");
     for argument in arguments {
-        if argument != "--stage1" && argument != "--report" {
+        if argument != "--stage1" && argument != "--report" && argument != "--positive-only" {
             return Err(format!("unknown conformance option: {argument}"));
         }
     }
-    if report && !stage1 {
-        return Err("--report requires --stage1".into());
+    if (report || positive_only) && !stage1 {
+        return Err("--report and --positive-only require --stage1".into());
     }
     if stage1 {
-        return run_stage1(report);
+        return run_stage1(report, positive_only);
     }
     run_stage0()
 }
@@ -311,7 +314,7 @@ struct Stage1Failure {
     reason: String,
 }
 
-fn run_stage1(report: bool) -> Result<(), String> {
+fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
     let root = crate::workspace_root();
     let kor = stage0_binary(&root)?;
 
@@ -374,6 +377,9 @@ fn run_stage1(report: bool) -> Result<(), String> {
                 }
             }
             Some(expected) => {
+                if positive_only {
+                    continue;
+                }
                 negative_total += 1;
                 match run_stage1_negative(&kor1, fixture, expected) {
                     Ok(()) => negative_passed += 1,
@@ -444,12 +450,11 @@ fn run_stage1_positive(
         .arg(&fixture.sanitized)
         .output()
         .map_err(|error| format!("failed to run Stage-0 kor: {error}"))?;
-    let expected = result_line(&reference.stdout).ok_or_else(|| {
-        format!(
-            "Stage-0 produced no result line (status {:?})",
-            reference.status.code()
-        )
-    })?;
+    let Some(expected) = result_line(&reference.stdout) else {
+        // Library fixtures (`module ...`, no `main`) cannot be executed; Stage-0
+        // accepts them with a plain check, so Stage-1 must prove the same.
+        return run_stage1_check_only(kor, kor1, root, fixture);
+    };
     let actual = Command::new(kor1)
         .current_dir(root)
         .arg("run")
@@ -473,6 +478,47 @@ fn run_stage1_positive(
             "result mismatch: expected `{expected}`, got `{line}`"
         )),
         None => Err("kor1 run produced no result line".into()),
+    }
+}
+
+fn run_stage1_check_only(
+    kor: &Path,
+    kor1: &Path,
+    root: &Path,
+    fixture: &PreparedFixture,
+) -> Result<(), String> {
+    let reference = Command::new(kor)
+        .current_dir(root)
+        .arg("check")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run Stage-0 kor check: {error}"))?;
+    if !reference.status.success() {
+        return Err(format!(
+            "Stage-0 check failed with status {:?}",
+            reference.status.code()
+        ));
+    }
+    let actual = Command::new(kor1)
+        .current_dir(root)
+        .arg("check")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run kor1 check: {error}"))?;
+    let stdout = String::from_utf8_lossy(&actual.stdout);
+    if !actual.status.success() {
+        let detail = stdout
+            .lines()
+            .find(|line| line.starts_with("KOR1_"))
+            .unwrap_or("no KOR1_ status line");
+        return Err(format!(
+            "kor1 check exited {:?}: {detail}",
+            actual.status.code()
+        ));
+    }
+    match stdout.lines().find(|line| line.starts_with("KOR1_DIAG")) {
+        Some(diagnostic) => Err(format!("kor1 check reported `{diagnostic}`")),
+        None => Ok(()),
     }
 }
 

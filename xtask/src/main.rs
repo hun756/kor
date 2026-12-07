@@ -23,7 +23,7 @@ fn main() -> ExitCode {
         Some("conformance") => conformance::run(&arguments[1..]),
         _ => {
             eprintln!(
-                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report]]>"
+                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]>"
             );
             return ExitCode::from(2);
         }
