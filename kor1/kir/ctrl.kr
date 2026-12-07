@@ -58,6 +58,7 @@ import kir.expr {
     castTag,
     lambdaSigOf,
     sigResult,
+    checkedOp,
     coerce,
     cmpOp,
     constBool,
@@ -66,7 +67,7 @@ import kir.expr {
     curBrk,
     curCont,
     deferEndAt,
-    deferIsErrAt,
+    deferKindAt,
     deferMark,
     deferPop,
     deferPush,
@@ -152,7 +153,11 @@ import kir.expr {
     slicePtr,
     slotEVal,
     slotP,
+    slotKindOf,
     slotStoreE,
+    SK_OPTION,
+    SK_OPT_AGG,
+    SK_SLICE,
     sretOf,
     stackSlot,
     storePlace,
@@ -180,10 +185,14 @@ import kir.expr {
 }
 import kir.types {
     KirModule,
+    KOP_ADD_CHECKED,
     KOP_ADD_EXACT,
     KOP_ADD_SAT,
     KOP_ADD_WRAP,
     KOP_BIT_AND,
+    KOP_DIV_CHECKED,
+    KOP_MUL_CHECKED,
+    KOP_SUB_CHECKED,
     KOP_BIT_OR,
     KOP_BIT_XOR,
     KOP_CMP_EQ,
@@ -285,6 +294,14 @@ func arithId(op: Str): u32 ! Alloc => switch op {
     "&" => KOP_BIT_AND
     "|" => KOP_BIT_OR
     "^" => KOP_BIT_XOR
+    _ => NO_OP
+}
+
+func checkedArithId(op: Str): u32 ! Alloc => switch op {
+    "+?" => KOP_ADD_CHECKED
+    "-?" => KOP_SUB_CHECKED
+    "*?" => KOP_MUL_CHECKED
+    "/?" => KOP_DIV_CHECKED
     _ => NO_OP
 }
 
@@ -1112,8 +1129,28 @@ func lowerPostfix(
                     }
                 }
             }
+            const mname = if mSym != 0 {
+                tokText(c.src, c.toks[mtokIdx])
+            } else {
+                ""
+            }
+            if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_ARRAY {
+                if strEq(mname, "len") {
+                    cur = valE(
+                        usizeOf(c),
+                        constInt(
+                            inout m,
+                            inout c,
+                            usizeOf(c),
+                            arrayLenOf(m, cur.ty),
+                            0
+                        )
+                    )
+                    lastTok = prevSig(c.toks, pos)
+                    continue
+                }
+            }
             if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_SLICE {
-                const mname = tokText(c.src, c.toks[mtokIdx])
                 if strEq(mname, "len") {
                     cur = valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
                     lastTok = prevSig(c.toks, pos)
@@ -1859,11 +1896,13 @@ func collectArgsCounted(
             1,
             hintTy,
             true
-        )
+        ) // `inout` takes the argument's address, except for slices: their ABI
+        // value is already the (ptr, len) pair, and pushing a raw array pointer
+        // there hands the callee an incompatible pointee.
         if paramIsInout(c, item, argCount) && a.ptr != NO_VAL && !isAggregateKir(
             m,
             hintTy
-        ) {
+        ) && typeTagOf(m, hintTy) != KTY_SLICE {
             vals.push(a.ptr)
         } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
             vals.push(a.v)
@@ -1885,7 +1924,6 @@ func collectArgsCounted(
     }
     return pos
 }
-
 func skipCallArgs(c: LCtx, at: usize): usize ! Alloc {
     let depth: i32 = 1
     let pos = at + 1
@@ -2087,6 +2125,26 @@ func applyBinary(
         }
         return valE(boolOf(c), eq)
     }
+    // `opt == null` / `opt != null` is a presence test, not a scalar compare:
+    // the backend rejects an option value as a scalar operand.
+    if isCmpOp(op) && lhs.ty != NO_TY && typeTagOf(m, lhs.ty) == KTY_OPTION && rhs.lit == LIT_NONE {
+        const some = optionIsSome(inout m, inout c, lhs.v)
+        const res = if strEq(op, "==") {
+            boolNot(inout m, inout c, some)
+        } else {
+            some
+        }
+        return valE(boolOf(c), res)
+    }
+    if isCmpOp(op) && rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_OPTION && lhs.lit == LIT_NONE {
+        const some = optionIsSome(inout m, inout c, rhs.v)
+        const res = if strEq(op, "==") {
+            boolNot(inout m, inout c, some)
+        } else {
+            some
+        }
+        return valE(boolOf(c), res)
+    }
     if isCmpOp(op) {
         const co = cmpId(op)
         if co == NO_OP {
@@ -2101,6 +2159,13 @@ func applyBinary(
         const a = coerce(inout m, inout c, lhs, ty)
         const sh = coerce(inout m, inout c, rhs, ty)
         return valE(ty, shiftOp(inout m, inout c, so, a, sh, ty))
+    }
+    const ck = checkedArithId(op)
+    if ck != NO_OP {
+        const a = coerce(inout m, inout c, lhs, ty)
+        const b = coerce(inout m, inout c, rhs, ty)
+        const optTy = internOption(inout m, ty)
+        return valE(optTy, checkedOp(inout m, inout c, ck, a, b, ty))
     }
     const ao = arithId(op)
     if ao == NO_OP {
@@ -2334,6 +2399,13 @@ func lowerAssign(
         return
     }
     if strEq(op, "=") {
+        // Option/slice locals are split across component slots, so a plain
+        // scalar store would only write the flag. slotStoreE knows the shape.
+        const kind = slotKindOf(c, slot)
+        if kind == SK_OPTION || kind == SK_OPT_AGG || kind == SK_SLICE {
+            slotStoreE(inout m, inout c, slot, rhs)
+            return
+        }
         storeSlotIdx(inout m, inout c, slot, coerce(inout m, inout c, rhs, ty))
         return
     }
@@ -2351,7 +2423,6 @@ func lowerAssign(
     }
     storeSlotIdx(inout m, inout c, slot, res)
 }
-
 // ------------------------------------------------------------------ early-return machinery
 export func ensureRetFlag(inout m: KirModule, inout c: LCtx) ! Alloc {
     if c.retFlag != NO_SLOT {
@@ -2409,7 +2480,8 @@ func emitDefers(
     let i = c.deferCount
     while i > fromMark {
         i -= 1
-        if deferIsErrAt(c, i) && !runErr {
+        const kind = deferKindAt(c, i)
+        if (kind == 1 && !runErr) || (kind == 2 && runErr) {
             continue
         }
         const savedEnd = c.endTok
@@ -2688,26 +2760,24 @@ func lowerStmtExpr(
         c.toks,
         pos,
         "errdefer"
-    ) {
-        const isErr = tokIs(c.src, c.toks, pos, "errdefer")
+    ) || tokIs(c.src, c.toks, pos, "okdefer") {
+        const kind: u32 = if tokIs(c.src, c.toks, pos, "errdefer") {
+            1
+        } else if tokIs(c.src, c.toks, pos, "okdefer") {
+            2
+        } else {
+            0
+        }
         pos += 1
         skipTrivia(c.toks, inout pos)
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
             const bStart = pos
             skipBraces(c, inout pos)
-            deferPush(inout c, bStart, pos, isErr)
+            deferPush(inout c, bStart, pos, kind)
         } else {
             const sStart = pos
             pos = armBodyEnd(c, pos, c.endTok)
-            deferPush(inout c, sStart, pos, isErr)
-        }
-        return badE()
-    }
-    if tokIs(c.src, c.toks, pos, "okdefer") {
-        pos += 1
-        skipTrivia(c.toks, inout pos)
-        if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
-            skipBraces(c, inout pos)
+            deferPush(inout c, sStart, pos, kind)
         }
         return badE()
     }
@@ -2850,6 +2920,92 @@ func lowerThrow(
     return badE()
 }
 
+// Splits an Option<T> into the sret payload + presence flag ABI used by
+// RS_OPTION_SRET functions (lower/signature.rs). Shared by `return expr` and
+// expression-bodied functions so both write the payload exactly once.
+export func storeOptionSret(inout m: KirModule, inout c: LCtx, v: EVal) ! Alloc {
+    const sret = c.sretVal
+    const inner = pointeeOf(inout m, valueType(m, sret))
+    const optTy = internOption(inout m, inner)
+    const ptrTy = internPtr(inout m, inner, true)
+    const optPtrTy = internOption(inout m, ptrTy)
+    ensureRetValue(inout m, inout c) // A call returns an aggregate option as Option<Ptr<T>> (finishItemCall), so
+    // the flag is the option tag and the payload is the already-materialised
+    // address. Start from "absent" so an unmatched shape can never leave the
+    // flag slot uninitialised.
+    storeSlotIdx(
+        inout m,
+        inout c,
+        retVal(c),
+        constBool(inout m, inout c, false)
+    )
+    if v.v == NO_VAL && v.lit == LIT_NONE {
+        return
+    }
+    if v.ty == inner && inner != NO_TY {
+        copyAggregate(inout m, inout c, sret, v.v, inner)
+        storeSlotIdx(
+            inout m,
+            inout c,
+            retVal(c),
+            constBool(inout m, inout c, true)
+        )
+        return
+    }
+    if v.ty == ptrTy && inner != NO_TY {
+        copyAggregate(inout m, inout c, sret, v.v, inner)
+        storeSlotIdx(
+            inout m,
+            inout c,
+            retVal(c),
+            constBool(inout m, inout c, true)
+        )
+        return
+    }
+    if v.ty == optPtrTy && inner != NO_TY {
+        const on = optionIsSome(inout m, inout c, v.v)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const payloadPtr = optionUnwrap(inout m, inout c, v.v)
+        copyAggregate(inout m, inout c, sret, payloadPtr, inner)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        storeSlotIdx(inout m, inout c, retVal(c), on)
+        return
+    }
+    if v.ty == optTy && inner != NO_TY {
+        const on = optionIsSome(inout m, inout c, v.v)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const payload = optionUnwrap(inout m, inout c, v.v)
+        const sp = stackSlot(inout m, inout c, inner)
+        memStore(inout m, inout c, sp, payload)
+        copyAggregate(inout m, inout c, sret, sp, inner)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        storeSlotIdx(inout m, inout c, retVal(c), on)
+    }
+}
 func lowerReturn(
     inout m: KirModule,
     inout c: LCtx,
@@ -2868,11 +3024,20 @@ func lowerReturn(
     ) && !tokIs(c.src, c.toks, pos, ";") {
         hasVal = true
     }
+    return lowerReturnValue(inout m, inout c, inout interner, inout pos, hasVal)
+}
+
+// The value-carrying half of `return`, also used for `=>` bodies so an
+// expression-bodied function exits through exactly the same ABI path
+// (option-sret split, early-return flag, defers) as an explicit return.
+export func lowerReturnValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    hasVal: bool
+): EVal ! Alloc {
     if hasVal && c.fnOptSret && c.sretVal != NO_VAL {
-        ensureRetValue(inout m, inout c)
-        const sret = c.sretVal
-        const inner = pointeeOf(m, valueType(m, sret))
-        const optTy = internOption(inout m, inner)
         const v = lowerExpr(
             inout m,
             inout c,
@@ -2882,43 +3047,7 @@ func lowerReturn(
             NO_TY,
             true
         )
-        if v.v == NO_VAL && v.lit == LIT_NONE {
-            storeSlotIdx(
-                inout m,
-                inout c,
-                retVal(c),
-                constBool(inout m, inout c, false)
-            )
-        } else if v.ty == inner && inner != NO_TY {
-            copyAggregate(inout m, inout c, sret, v.v, inner)
-            storeSlotIdx(
-                inout m,
-                inout c,
-                retVal(c),
-                constBool(inout m, inout c, true)
-            )
-        } else if v.ty == optTy && inner != NO_TY {
-            const on = optionIsSome(inout m, inout c, v.v)
-            const st0 = c.state
-            const scope = bindScope(c)
-            const thenReg = beginStateRegion(inout m, inout c)
-            const payload = optionUnwrap(inout m, inout c, v.v)
-            const sp = stackSlot(inout m, inout c, inner)
-            memStore(inout m, inout c, sp, payload)
-            copyAggregate(inout m, inout c, sret, sp, inner)
-            setResults2(inout m, thenReg, c.voidVal, c.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.state = st0
-            const elseReg = beginStateRegion(inout m, inout c)
-            setResults2(inout m, elseReg, c.voidVal, c.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.state = st0
-            const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
-            c.state = valOf(inout m, g, 1)
-            storeSlotIdx(inout m, inout c, retVal(c), on)
-        }
+        storeOptionSret(inout m, inout c, v)
     } else if hasVal && c.sretVal != NO_VAL {
         const sret = c.sretVal
         const dstTy = pointeeOf(m, valueType(m, sret))
@@ -4228,15 +4357,8 @@ export func lowerFuncBody(
     let pos = bodyTok
     let tail = badE()
     if isArrow {
-        tail = lowerExpr(
-            inout m,
-            inout c,
-            inout interner,
-            inout pos,
-            1,
-            fnRet(c),
-            true
-        )
+        skipInline(c.toks, inout pos)
+        tail = lowerReturnValue(inout m, inout c, inout interner, inout pos, true)
     } else {
         tail = lowerBlockExpr(
             inout m,
