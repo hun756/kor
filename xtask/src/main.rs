@@ -20,9 +20,11 @@ fn main() -> ExitCode {
     let result = match arguments.first().map(String::as_str) {
         Some("codegen") => codegen::run(&arguments[1..]),
         Some("check-layers") => layers::run(),
-        Some("conformance") => conformance::run(),
+        Some("conformance") => conformance::run(&arguments[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <codegen [--check]|check-layers|conformance>");
+            eprintln!(
+                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report]]>"
+            );
             return ExitCode::from(2);
         }
     };

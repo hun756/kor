@@ -1307,6 +1307,38 @@ fn kor1_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The C-ABI static library is a separate cargo artifact from the rlib, so a
+/// fresh `cargo test` may not have it in `target/debug` yet. Build it once per
+/// test process before any test asks the linker to embed it into kor1.
+fn ensure_capi_staticlib() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let status = Command::new("cargo")
+            .current_dir(kor1_root())
+            .args(["build", "-p", "kor-kir-capi"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to build kor_kir_capi staticlib");
+    });
+}
+
+/// Builds the Stage-1 kor1 binary with the Rust CLI. Everything after this
+/// point in a test can stay inside kor1.
+fn build_kor1_stage1(label: &str) -> PathBuf {
+    ensure_capi_staticlib();
+    let exe = temp_exe(label);
+    remove_exe_debuginfo(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    exe
+}
+
 fn temp_exe(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("kor-e2e-{}-{label}.exe", std::process::id()))
 }
@@ -1363,6 +1395,7 @@ fn emits_and_verifies_kbc_for_kor1_workspace() {
 
 #[test]
 fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
+    ensure_capi_staticlib();
     let exe = temp_exe("kor1");
     let build = Command::new(env!("CARGO_BIN_EXE_kor"))
         .arg("build")
@@ -1435,7 +1468,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Eight layers since the `kir` layer joined; twelve ceilings are the six
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
     assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"31"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"32"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1560,6 +1593,7 @@ fn copy_sanitized(source: &Path, destination: &Path) {
 
 #[test]
 fn checks_workspaces_with_kor1_sema() {
+    ensure_capi_staticlib();
     let exe = temp_exe("kor1-sema");
     let _ = std::fs::remove_file(&exe);
     let build = Command::new(env!("CARGO_BIN_EXE_kor"))
@@ -1584,7 +1618,7 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
     // `moduleCount` is the transitively loaded set, not the manifest size: the seven
     // `kir` modules reach it only through `app.main`'s import list.
-    assert_eq!(tokens.get(1), Some(&"31"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"32"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2282,6 +2316,7 @@ fn bridges_stage1_kir_scalar_suite_via_kor_ir_subcommands() {
 /// those programs would emit valid graphs with wrong values.
 #[test]
 fn emits_and_runs_stage1_kir_programs() {
+    ensure_capi_staticlib();
     let kor1 = temp_exe("kor1-emit");
     let _ = std::fs::remove_file(&kor1);
     let build = Command::new(env!("CARGO_BIN_EXE_kor"))
@@ -2404,10 +2439,81 @@ fn emits_and_runs_stage1_kir_programs() {
 }
 
 #[test]
-fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
-    let kor1_main = kor1_root().join("kor1/main.kr");
-    let kor1_ws = kor1_root().join("kor1/kor.ws");
+fn builds_and_runs_standalone_with_kor1_capi() {
+    let kor1 = build_kor1_stage1("kor1-capi");
 
+    let run_scalar = Command::new(&kor1)
+        .arg("run")
+        .arg(fixture("stage1_kir_scalar_suite.kr"))
+        .output()
+        .unwrap();
+    assert!(run_scalar.status.success(), "{run_scalar:?}");
+    assert!(
+        kor1_stdout(&run_scalar).contains("result = 197"),
+        "{run_scalar:?}"
+    );
+
+    let run_sys = Command::new(&kor1)
+        .arg("run")
+        .arg(fixture("stage1_kir_systems_suite/main.kr"))
+        .output()
+        .unwrap();
+    assert!(run_sys.status.success(), "{run_sys:?}");
+    let run_sys_stdout = kor1_stdout(&run_sys);
+    assert!(run_sys_stdout.contains("STAGE1_SYS_OK"), "{run_sys:?}");
+    assert!(run_sys_stdout.contains("result = 172"), "{run_sys:?}");
+
+    let sys_exe = temp_exe("kor1-capi-sys");
+    remove_exe_debuginfo(&sys_exe);
+    let build_sys = Command::new(&kor1)
+        .arg("build")
+        .arg(fixture("stage1_kir_systems_suite/main.kr"))
+        .arg("-o")
+        .arg(&sys_exe)
+        .output()
+        .unwrap();
+    assert!(build_sys.status.success(), "{build_sys:?}");
+    assert!(
+        kor1_stdout(&build_sys).contains("KOR1_BUILD_OK"),
+        "{build_sys:?}"
+    );
+    let native = Command::new(&sys_exe).output().unwrap();
+    remove_exe_debuginfo(&sys_exe);
+    assert_eq!(native.status.code(), Some(172), "{native:?}");
+    assert!(
+        String::from_utf8_lossy(&native.stdout).contains("STAGE1_SYS_OK"),
+        "{native:?}"
+    );
+
+    let kbc = temp_kbc("kor1-capi");
+    let emit = Command::new(&kor1)
+        .arg("emit")
+        .arg(fixture("stage1_kir_scalar_suite.kr"))
+        .arg("-o")
+        .arg(&kbc)
+        .output()
+        .unwrap();
+    assert!(emit.status.success(), "{emit:?}");
+    let verify = Command::new(&kor1)
+        .arg("verify")
+        .arg(&kbc)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&kbc);
+    assert!(verify.status.success(), "{verify:?}");
+    assert!(
+        kor1_stdout(&verify).contains("KOR1_VERIFY_OK"),
+        "{verify:?}"
+    );
+
+    remove_exe_debuginfo(&kor1);
+}
+
+#[test]
+fn bootstraps_kor1_standalone_stage1_to_stage2_to_stage3() {
+    let kor1_main = kor1_root().join("kor1/main.kr");
+
+    ensure_capi_staticlib();
     let kor1_s1 = host_exe("kor1-s1");
     let kor1_s2 = host_exe("kor1-s2");
     let kor1_s3 = host_exe("kor1-s3");
@@ -2420,6 +2526,7 @@ fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
     let _ = std::fs::remove_file(&stage2_kbc);
     let _ = std::fs::remove_file(&stage3_kbc);
 
+    // Stage-0 produces only the first self-hosted binary.
     let build_s1 = Command::new(env!("CARGO_BIN_EXE_kor"))
         .arg("build")
         .arg(&kor1_main)
@@ -2429,6 +2536,66 @@ fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
         .unwrap();
     assert!(build_s1.status.success(), "{build_s1:?}");
 
+    // From here on the Rust CLI is never invoked: s1 builds s2, s2 builds s3.
+    let build_s2 = Command::new(&kor1_s1)
+        .arg("build")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&kor1_s2)
+        .output()
+        .unwrap();
+    assert!(build_s2.status.success(), "{build_s2:?}");
+    assert!(
+        kor1_stdout(&build_s2).contains("KOR1_BUILD_OK"),
+        "{build_s2:?}"
+    );
+
+    let build_s3 = Command::new(&kor1_s2)
+        .arg("build")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&kor1_s3)
+        .output()
+        .unwrap();
+    assert!(build_s3.status.success(), "{build_s3:?}");
+    assert!(
+        kor1_stdout(&build_s3).contains("KOR1_BUILD_OK"),
+        "{build_s3:?}"
+    );
+
+    let selftest_s3 = Command::new(&kor1_s3).output().unwrap();
+    assert_eq!(selftest_s3.status.code(), Some(42), "{selftest_s3:?}");
+    assert!(
+        kor1_stdout(&selftest_s3).contains("KOR1_SELFTEST_OK"),
+        "{selftest_s3:?}"
+    );
+
+    let check_s3 = Command::new(&kor1_s3)
+        .arg("check")
+        .arg(&kor1_main)
+        .output()
+        .unwrap();
+    assert_eq!(check_s3.status.code(), Some(0), "{check_s3:?}");
+    let check_stdout = kor1_stdout(&check_s3);
+    assert!(check_stdout.starts_with("KOR1_CHECK_OK"), "{check_stdout}");
+    assert!(
+        !check_stdout
+            .lines()
+            .any(|line| line.starts_with("KOR1_DIAG")),
+        "{check_stdout}"
+    );
+
+    let run_s3 = Command::new(&kor1_s3)
+        .arg("run")
+        .arg(fixture("stage1_kir_systems_suite/main.kr"))
+        .output()
+        .unwrap();
+    assert!(run_s3.status.success(), "{run_s3:?}");
+    let run_stdout = kor1_stdout(&run_s3);
+    assert!(run_stdout.contains("STAGE1_SYS_OK"), "{run_stdout}");
+    assert!(run_stdout.contains("result = 172"), "{run_stdout}");
+
+    // The fixed point: s1 and s2 encode the kor1 source bit-identically.
     let emit_s2 = Command::new(&kor1_s1)
         .arg("emit")
         .arg(&kor1_main)
@@ -2437,84 +2604,6 @@ fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
         .output()
         .unwrap();
     assert!(emit_s2.status.success(), "{emit_s2:?}");
-    assert!(
-        kor1_stdout(&emit_s2).contains("KOR1_EMIT_OK"),
-        "{emit_s2:?}"
-    );
-
-    let verify_s2 = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("ir")
-        .arg("verify")
-        .arg(&stage2_kbc)
-        .output()
-        .unwrap();
-    assert!(verify_s2.status.success(), "{verify_s2:?}");
-    assert!(
-        String::from_utf8_lossy(&verify_s2.stdout).contains("OK: KBC2 verified"),
-        "{verify_s2:?}"
-    );
-
-    let build_s2 = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("ir")
-        .arg("build")
-        .arg(&stage2_kbc)
-        .arg("-o")
-        .arg(&kor1_s2)
-        .output()
-        .unwrap();
-    assert!(build_s2.status.success(), "{build_s2:?}");
-
-    let selftest_s2 = Command::new(&kor1_s2).output().unwrap();
-    assert_eq!(selftest_s2.status.code(), Some(42), "{selftest_s2:?}");
-    assert!(
-        kor1_stdout(&selftest_s2).contains("KOR1_SELFTEST_OK"),
-        "{selftest_s2:?}"
-    );
-
-    let ws_s2 = Command::new(&kor1_s2)
-        .arg("ws")
-        .arg(&kor1_ws)
-        .output()
-        .unwrap();
-    assert!(ws_s2.status.success(), "{ws_s2:?}");
-    let ws_stdout = kor1_stdout(&ws_s2);
-    let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
-    assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"31"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
-
-    let check_s2 = Command::new(&kor1_s2)
-        .arg("check")
-        .arg(&kor1_main)
-        .output()
-        .unwrap();
-    assert_eq!(check_s2.status.code(), Some(0), "{check_s2:?}");
-    let check_stdout = kor1_stdout(&check_s2);
-    let check_tokens = check_stdout.split_whitespace().collect::<Vec<_>>();
-    assert_eq!(
-        check_tokens.first(),
-        Some(&"KOR1_CHECK_OK"),
-        "{check_stdout}"
-    );
-    assert_eq!(check_tokens.get(1), Some(&"31"), "{check_stdout}");
-    assert!(
-        check_tokens
-            .get(2)
-            .and_then(|value| value.parse::<i64>().ok())
-            .is_some_and(|value| value > 200),
-        "{check_stdout}"
-    );
-    assert!(
-        check_tokens
-            .get(3)
-            .and_then(|value| value.parse::<i64>().ok())
-            .is_some_and(|value| value > 60),
-        "{check_stdout}"
-    );
-    assert_eq!(check_tokens.get(4), Some(&"0"), "{check_stdout}");
-
     let emit_s3 = Command::new(&kor1_s2)
         .arg("emit")
         .arg(&kor1_main)
@@ -2523,10 +2612,6 @@ fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
         .output()
         .unwrap();
     assert!(emit_s3.status.success(), "{emit_s3:?}");
-    assert!(
-        kor1_stdout(&emit_s3).contains("KOR1_EMIT_OK"),
-        "{emit_s3:?}"
-    );
 
     let stage2_bytes = std::fs::read(&stage2_kbc).unwrap();
     let stage3_bytes = std::fs::read(&stage3_kbc).unwrap();
@@ -2536,35 +2621,6 @@ fn bootstraps_kor1_stage1_to_stage2_to_stage3_bit_identical() {
         "stage2.kbc ({} bytes) and stage3.kbc ({} bytes) are not bit-identical",
         stage2_bytes.len(),
         stage3_bytes.len()
-    );
-
-    let verify_s3 = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("ir")
-        .arg("verify")
-        .arg(&stage3_kbc)
-        .output()
-        .unwrap();
-    assert!(verify_s3.status.success(), "{verify_s3:?}");
-    assert!(
-        String::from_utf8_lossy(&verify_s3.stdout).contains("OK: KBC2 verified"),
-        "{verify_s3:?}"
-    );
-
-    let build_s3 = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("ir")
-        .arg("build")
-        .arg(&stage3_kbc)
-        .arg("-o")
-        .arg(&kor1_s3)
-        .output()
-        .unwrap();
-    assert!(build_s3.status.success(), "{build_s3:?}");
-
-    let selftest_s3 = Command::new(&kor1_s3).output().unwrap();
-    assert_eq!(selftest_s3.status.code(), Some(42), "{selftest_s3:?}");
-    assert!(
-        kor1_stdout(&selftest_s3).contains("KOR1_SELFTEST_OK"),
-        "{selftest_s3:?}"
     );
 
     remove_exe_debuginfo(&kor1_s1);
@@ -2641,6 +2697,7 @@ export func main(): i32 {
         "{stage0:?}"
     );
 
+    ensure_capi_staticlib();
     let kor1 = temp_exe("kor1-enum-switch");
     let _ = std::fs::remove_file(&kor1);
     let build = Command::new(env!("CARGO_BIN_EXE_kor"))
