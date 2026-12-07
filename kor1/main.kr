@@ -3,6 +3,7 @@ module app.main
 
 import sys.rt { Str, print, println, printI32 }
 import sys.fs { ByteBuf, fileExists, FsErr, readFile, writeFile }
+import sys.backend { JitOutcome, aotBuildKbcBytes, jitRunKbcBytes, verifyKbcBytes }
 import std.list { List }
 import std.interner { Interner }
 import std.str { strEq }
@@ -23,6 +24,7 @@ import app.loader {
     loadSourceText,
     runAndCheck,
     runBodyCheckSingle,
+    emitWorkspaceBytes,
     emitWorkspaceFile
 }
 
@@ -211,6 +213,81 @@ func runEmitArgs(args: Str[]): i32 ! Alloc + Fs + Io {
     }
     if args.len >= 4 {
         return runEmit(args[2], args[3])
+    }
+    return 1
+}
+
+// `kor1 verify <file.kbc>`: decode + verify through the C ABI, no codegen.
+func runVerify(path: Str): i32 ! Alloc + Fs + Io {
+    const buf = readFile(path) catch ByteBuf.withLen(0)
+    defer {
+        (move buf).free()
+    }
+    if buf.len() == 0 {
+        println("KOR1_VERIFY_FAIL 1")
+        return 1
+    }
+    const status = verifyKbcBytes(buf.asSlice())
+    if status == 0 {
+        println("KOR1_VERIFY_OK")
+        return 0
+    }
+    print("KOR1_VERIFY_FAIL ")
+    printI32(status)
+    println("")
+    return 1
+}
+
+// `kor1 run <entry.kr>`: emit KBC2 in memory, then JIT it through the C ABI.
+func runRun(inPath: Str): i32 ! Alloc + Fs + Io {
+    const bytes = emitWorkspaceBytes(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    const outcome = jitRunKbcBytes(bytes.asSlice())
+    if outcome.status != 0 {
+        print("KOR1_RUN_FAIL ")
+        printI32(outcome.status)
+        println("")
+        return 1
+    }
+    print("result = ")
+    printI32(outcome.value.toI32())
+    println("")
+    return 0
+}
+
+// `kor1 build <entry.kr> -o <out.exe>`: emit KBC2 in memory, then AOT + link
+// through the C ABI. No Rust CLI process is involved.
+func runBuild(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io {
+    const bytes = emitWorkspaceBytes(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    const status = aotBuildKbcBytes(bytes.asSlice(), outPath)
+    if status != 0 {
+        print("KOR1_BUILD_FAIL ")
+        printI32(status)
+        println("")
+        return 1
+    }
+    print("KOR1_BUILD_OK ")
+    println(outPath)
+    return 0
+}
+
+func runBuildArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len >= 5 && strEq(args[3], "-o") {
+        return runBuild(args[2], args[4])
+    }
+    if args.len >= 4 {
+        return runBuild(args[2], args[3])
     }
     return 1
 }
@@ -647,7 +724,7 @@ func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
 // KBC2 container entirely in memory: no file system, so it runs as part of the
 // self-test. Exercises recursion, switch ranges, for/while, and guard/early
 // return through the real lower + encode pipeline.
-func checkKirEmit(inout interner: Interner): i32 ! Alloc {
+func checkKirEmit(inout interner: Interner): i32 ! Alloc + Io {
     const src = "module kirselftest\nfunc fib(n: i32): i32 {\n    if n <= 1 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfunc classify(n: i32): i32 => switch n {\n    -10..=-1 => 1\n    0 => 2\n    1..5 => 3\n    _ => 5\n}\nfunc sumTo(limit: i32): i32 {\n    let acc: i32 = 0\n    for i in 0..=limit {\n        if i == 3 { continue }\n        if i > 8 { break }\n        acc += i\n    }\n    return acc\n}\nfunc loopGuard(x: i32): i32 {\n    if x > 0 {\n        guard x < 50 else { return 25 }\n        let k: i32 = 0\n        while k < x {\n            if k == 4 { return 14 }\n            k += 1\n        }\n        return k\n    }\n    return 0\n}\nexport func main(): i32 {\n    return fib(10) + classify(-4) + sumTo(12) + loopGuard(10)\n}\n"
     const tree = parseFile(src, inout interner)
     defer {
@@ -713,9 +790,13 @@ func checkKirEmit(inout interner: Interner): i32 ! Alloc {
     if sl[3] != b'2' {
         return 11
     }
+    // The in-memory image must also survive the real C-ABI verifier, not just
+    // the local header checks above.
+    if verifyKbcBytes(sl) != 0 {
+        return 12
+    }
     return 0
 }
-
 func selftest(): i32 ! Alloc + Io {
     let interner = Interner.new()
     defer {
@@ -770,6 +851,12 @@ export func main(args: Str[]): i32 ! Alloc + Fs + Io {
         return runCheck(args[2])
         "emit" =>
         return runEmitArgs(args)
+        "verify" =>
+        return runVerify(args[2])
+        "run" =>
+        return runRun(args[2])
+        "build" =>
+        return runBuildArgs(args)
         _ =>
         return 1
     }
