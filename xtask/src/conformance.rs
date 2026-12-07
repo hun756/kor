@@ -193,33 +193,26 @@ fn run_fixture(binary: &Path, fixture: &PreparedFixture) -> Result<(), String> {
     }
 }
 
-pub(crate) fn run() -> Result<(), String> {
-    let root = crate::workspace_root();
-    let status = Command::new("cargo")
-        .current_dir(&root)
-        .args(["build", "-p", "kor-cli"])
-        .status()
-        .map_err(|error| format!("failed to build kor-cli: {error}"))?;
-    if !status.success() {
-        return Err("failed to build kor-cli".into());
+pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
+    let stage1 = arguments.iter().any(|argument| argument == "--stage1");
+    let report = arguments.iter().any(|argument| argument == "--report");
+    for argument in arguments {
+        if argument != "--stage1" && argument != "--report" {
+            return Err(format!("unknown conformance option: {argument}"));
+        }
     }
+    if report && !stage1 {
+        return Err("--report requires --stage1".into());
+    }
+    if stage1 {
+        return run_stage1(report);
+    }
+    run_stage0()
+}
 
-    let metadata_output = Command::new("cargo")
-        .current_dir(&root)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .output()
-        .map_err(|error| format!("failed to read cargo metadata: {error}"))?;
-    if !metadata_output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&metadata_output.stderr)
-        ));
-    }
-    let metadata: Metadata = serde_json::from_slice(&metadata_output.stdout)
-        .map_err(|error| format!("failed to parse cargo metadata: {error}"))?;
-    let binary = Path::new(&metadata.target_directory)
-        .join("debug")
-        .join(format!("kor{}", std::env::consts::EXE_SUFFIX));
+fn run_stage0() -> Result<(), String> {
+    let root = crate::workspace_root();
+    let binary = stage0_binary(&root)?;
     let fixtures = root.join("tests/conformance");
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
@@ -281,4 +274,248 @@ pub(crate) fn run() -> Result<(), String> {
     } else {
         Err(format!("{failures} conformance fixture(s) failed"))
     }
+}
+
+// ---------------------------------------------------------------- Stage 1
+
+fn stage0_binary(root: &Path) -> Result<PathBuf, String> {
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(["build", "-p", "kor-cli"])
+        .status()
+        .map_err(|error| format!("failed to build kor-cli: {error}"))?;
+    if !status.success() {
+        return Err("failed to build kor-cli".into());
+    }
+    let metadata_output = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .output()
+        .map_err(|error| format!("failed to read cargo metadata: {error}"))?;
+    if !metadata_output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&metadata_output.stderr)
+        ));
+    }
+    let metadata: Metadata = serde_json::from_slice(&metadata_output.stdout)
+        .map_err(|error| format!("failed to parse cargo metadata: {error}"))?;
+    Ok(Path::new(&metadata.target_directory)
+        .join("debug")
+        .join(format!("kor{}", std::env::consts::EXE_SUFFIX)))
+}
+
+struct Stage1Failure {
+    category: &'static str,
+    path: PathBuf,
+    reason: String,
+}
+
+fn run_stage1(report: bool) -> Result<(), String> {
+    let root = crate::workspace_root();
+    let kor = stage0_binary(&root)?;
+
+    // The static library is a first-class artifact: refresh it before linking
+    // the Stage-1 binary so a stale archive can never mask a C-ABI change.
+    let status = Command::new("cargo")
+        .current_dir(&root)
+        .args(["build", "-p", "kor-kir-capi"])
+        .status()
+        .map_err(|error| format!("failed to build kor-kir-capi: {error}"))?;
+    if !status.success() {
+        return Err("failed to build the kor_kir_capi static library".into());
+    }
+
+    let stage_dir = root.join("target/conformance-stage1");
+    fs::create_dir_all(&stage_dir)
+        .map_err(|error| format!("failed to create {}: {error}", stage_dir.display()))?;
+    let kor1 = stage_dir.join(format!("kor1{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new(&kor)
+        .current_dir(&root)
+        .arg("build")
+        .arg(root.join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&kor1)
+        .output()
+        .map_err(|error| format!("failed to run kor build for kor1: {error}"))?;
+    if !build.status.success() {
+        return Err(format!(
+            "failed to build Stage-1 kor1:\n{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        ));
+    }
+
+    let fixtures = root.join("tests/conformance");
+    let mut paths = Vec::new();
+    collect_files(&fixtures, &mut paths)?;
+    let prepared = paths
+        .iter()
+        .map(|path| prepare_fixture(path, &root, &fixtures))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut positive_total = 0;
+    let mut positive_passed = 0;
+    let mut negative_total = 0;
+    let mut negative_passed = 0;
+    let mut failures = Vec::new();
+
+    for fixture in &prepared {
+        match &fixture.expected {
+            None => {
+                positive_total += 1;
+                match run_stage1_positive(&kor, &kor1, &root, fixture) {
+                    Ok(()) => positive_passed += 1,
+                    Err(reason) => failures.push(Stage1Failure {
+                        category: "Positive - parse/sema/emit/run",
+                        path: fixture.original.clone(),
+                        reason,
+                    }),
+                }
+            }
+            Some(expected) => {
+                negative_total += 1;
+                match run_stage1_negative(&kor1, fixture, expected) {
+                    Ok(()) => negative_passed += 1,
+                    Err(reason) => failures.push(Stage1Failure {
+                        category: "Compile-Fail - expected EXXXX",
+                        path: fixture.original.clone(),
+                        reason,
+                    }),
+                }
+            }
+        }
+    }
+
+    let total = positive_total + negative_total;
+    let passed = positive_passed + negative_passed;
+    println!("=== Stage-1 Conformance Report ===");
+    println!("Total:        {passed} / {total} passed");
+    println!("Positive:     {positive_passed} / {positive_total} passed");
+    println!("Compile-Fail: {negative_passed} / {negative_total} passed");
+    println!();
+    if failures.is_empty() {
+        println!("Remaining Failures by Category: none");
+    } else {
+        println!("Remaining Failures by Category:");
+        for category in [
+            "Positive - parse/sema/emit/run",
+            "Compile-Fail - expected EXXXX",
+        ] {
+            println!("  [{category}]");
+            let mut any = false;
+            for failure in failures
+                .iter()
+                .filter(|failure| failure.category == category)
+            {
+                any = true;
+                let shown = failure
+                    .path
+                    .strip_prefix(&fixtures)
+                    .map(|relative| relative.display().to_string())
+                    .unwrap_or_else(|_| failure.path.display().to_string());
+                println!("    {shown}: {}", failure.reason);
+            }
+            if !any {
+                println!("    (none)");
+            }
+        }
+    }
+
+    if report || passed == total {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of {total} Stage-1 conformance fixture(s) failed",
+            total - passed
+        ))
+    }
+}
+
+fn run_stage1_positive(
+    kor: &Path,
+    kor1: &Path,
+    root: &Path,
+    fixture: &PreparedFixture,
+) -> Result<(), String> {
+    let reference = Command::new(kor)
+        .current_dir(root)
+        .arg("run")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run Stage-0 kor: {error}"))?;
+    let expected = result_line(&reference.stdout).ok_or_else(|| {
+        format!(
+            "Stage-0 produced no result line (status {:?})",
+            reference.status.code()
+        )
+    })?;
+    let actual = Command::new(kor1)
+        .current_dir(root)
+        .arg("run")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run kor1: {error}"))?;
+    let stdout = String::from_utf8_lossy(&actual.stdout);
+    if !actual.status.success() {
+        let detail = stdout
+            .lines()
+            .find(|line| line.starts_with("KOR1_"))
+            .unwrap_or("no KOR1_ status line");
+        return Err(format!(
+            "kor1 run exited {:?}: {detail}",
+            actual.status.code()
+        ));
+    }
+    match result_line(&actual.stdout) {
+        Some(line) if line == expected => Ok(()),
+        Some(line) => Err(format!(
+            "result mismatch: expected `{expected}`, got `{line}`"
+        )),
+        None => Err("kor1 run produced no result line".into()),
+    }
+}
+
+fn run_stage1_negative(
+    kor1: &Path,
+    fixture: &PreparedFixture,
+    expected: &BTreeSet<String>,
+) -> Result<(), String> {
+    let output = Command::new(kor1)
+        .arg("check")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run kor1: {error}"))?;
+    let observed = kor1_diag_codes(&output.stdout);
+    if output.status.code() != Some(1) {
+        return Err(format!(
+            "expected exit 1, got {:?} with codes [{}]",
+            output.status.code(),
+            observed.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if &observed != expected {
+        return Err(format!(
+            "expected [{}], got [{}]",
+            expected.iter().cloned().collect::<Vec<_>>().join(", "),
+            observed.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn result_line(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .find(|line| line.starts_with("result = "))
+        .map(str::to_owned)
+}
+
+fn kor1_diag_codes(stdout: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("KOR1_DIAG "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
 }

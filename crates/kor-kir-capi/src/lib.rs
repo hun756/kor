@@ -13,6 +13,13 @@ use std::ptr::{null_mut, slice_from_raw_parts_mut};
 use kor_diag::DiagCode;
 use kor_kir::{KirVerifyError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 
+mod bridge;
+
+pub use bridge::{
+    capi_link_args, kor_capi_aot_build_kbc, kor_capi_jit_run_kbc, kor_capi_verify_kbc,
+    locate_capi_staticlib, register_capi_jit_symbols,
+};
+
 pub const KOR_KIR_ABI_VERSION: u32 = 2;
 
 #[derive(Debug)]

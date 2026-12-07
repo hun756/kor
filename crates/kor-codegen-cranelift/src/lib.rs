@@ -6,16 +6,55 @@
 //! Machine-code execution is isolated in `jit.rs`; object emission is pure.
 
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use kor_kir::{KirVerifyError, Omega, verify_module};
 
 mod jit;
+mod link;
 mod lower;
 mod object;
 
 pub use jit::JitCompiledModule;
+pub use link::{link_executable, takes_slice_args};
+
+/// Host symbols contributed from outside this crate, addressed by name.
+///
+/// `kor-kir-capi` owns the C-ABI entry points but cannot be a dependency of the
+/// backend (it depends on this crate). It registers its exported functions here
+/// instead, and every JIT module built afterwards resolves them.
+static EXTRA_JIT_SYMBOLS: OnceLock<Mutex<Vec<(&'static str, usize)>>> = OnceLock::new();
+
+fn extra_jit_symbols() -> &'static Mutex<Vec<(&'static str, usize)>> {
+    EXTRA_JIT_SYMBOLS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers (or replaces) one host symbol for later JIT compilations.
+///
+/// `address` must stay valid for the rest of the process, which is true for
+/// exported functions of a linked library.
+pub fn register_jit_symbol(name: &'static str, address: *const u8) {
+    let address = address as usize;
+    let mut symbols = extra_jit_symbols()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(slot) = symbols.iter_mut().find(|(existing, _)| *existing == name) {
+        slot.1 = address;
+    } else {
+        symbols.push((name, address));
+    }
+}
+
+pub(crate) fn registered_jit_symbols() -> Vec<(&'static str, *const u8)> {
+    extra_jit_symbols()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(name, address)| (*name, *address as *const u8))
+        .collect()
+}
 
 /// Errors produced before or during Cranelift lowering.
 #[derive(Debug)]
