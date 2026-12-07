@@ -87,11 +87,13 @@ import kir.expr {
     fieldTypeAt,
     findEnumItemWithVariant,
     findFuncItem,
+    findModuleFunc,
     findTypeItem,
     floatConst,
     floatToI32,
     fnegOp,
     gammaBool,
+    moduleAliasTarget,
     gammaTy,
     boolLitE,
     gammaVoid,
@@ -156,6 +158,8 @@ import kir.expr {
     enumStructTyOf,
     enumVariantBase,
     enumVariantFieldCount,
+    isUnitItem,
+    unitBackingOf,
     sliceBoundsCheck,
     sliceElemOf,
     sliceIsMut,
@@ -1732,6 +1736,52 @@ func variantTagOnly(
     return placeE(structTy, base, base, structTy, true)
 }
 
+// `Meter(2.0)` / `Position(10.0)`: a unit constructor is the identity on the
+// backing scalar. Stage-0's call checker types it as the unit itself
+// (sema/src/call.rs), and mono_of reduces a unit to its backing.
+func lowerUnitConstruct(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    unitItem: u32,
+    inout pos: usize,
+    at: usize
+): EVal ! Alloc {
+    const bt = unitBackingOf(inout m, inout c, unitItem)
+    let p = at + 1
+    skipTrivia(c.toks, inout p)
+    let arg = badE()
+    if p < c.toks.len && p < c.endTok && !tokIs(c.src, c.toks, p, ")") {
+        loop {
+            const a = lowerExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout p,
+                1,
+                bt,
+                true
+            )
+            if arg.v == NO_VAL {
+                arg = a
+            }
+            skipTrivia(c.toks, inout p)
+            if p < c.toks.len && tokIs(c.src, c.toks, p, ",") {
+                p += 1
+                skipTrivia(c.toks, inout p)
+                continue
+            }
+            break
+        }
+    }
+    skipTrivia(c.toks, inout p)
+    if p < c.toks.len && tokIs(c.src, c.toks, p, ")") {
+        p += 1
+    }
+    pos = p
+    return valE(bt, coerce(inout m, inout c, arg, bt))
+}
+
 func lowerCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -1751,6 +1801,25 @@ func lowerCall(
         if strEq(interner.resolve(callee.member), "truncToI32") {
             pos = skipCallArgs(c, at)
             return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
+        }
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const aliasMod = moduleAliasTarget(c, callee.sym)
+            if aliasMod >= 0 {
+                const hit = findModuleFunc(c, aliasMod.toU32(), callee.member)
+                if hit != NO_ITEM {
+                    return finishItemCall(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        hit,
+                        NONE_MONO,
+                        callee,
+                        at,
+                        inout pos,
+                        want
+                    )
+                }
+            }
         }
         let owner = NO_ITEM
         if callee.v == NO_VAL && callee.sym != 0 {
@@ -1838,6 +1907,19 @@ func lowerCall(
             inout pos,
             want
         )
+    }
+    if callee.sym != 0 && callee.member == 0 {
+        const ti = findTypeItem(c, callee.sym)
+        if ti != NO_ITEM && isUnitItem(c, ti) {
+            return lowerUnitConstruct(
+                inout m,
+                inout c,
+                inout interner,
+                ti,
+                inout pos,
+                at
+            )
+        }
     }
     if callee.sym != 0 {
         const intr = lowerIntrinsicCall(

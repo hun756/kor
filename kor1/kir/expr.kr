@@ -1296,6 +1296,9 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         )
     }
     if n.kind ==.Aggregate {
+        if isUnitItem(c, n.data) {
+            return unitBackingOf(inout m, inout c, n.data)
+        }
         return structTyAtDepth(inout m, inout c, n.data, depth + 1)
     }
     if n.kind ==.GenericApp {
@@ -1325,6 +1328,9 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         return scalarOf(c, tag)
     }
     if n.kind ==.Aggregate {
+        if isUnitItem(c, n.data) {
+            return unitBackingOf(inout m, inout c, n.data)
+        }
         const st = structTyAtDepth(inout m, inout c, n.data, depth)
         if st == NO_TY {
             return NO_TY
@@ -1404,6 +1410,13 @@ export func paramTyKir(
         )
     }
     if n.kind ==.Aggregate {
+        if isUnitItem(c, n.data) {
+            const bt = unitBackingOf(inout m, inout c, n.data)
+            if mutable {
+                return internPtr(inout m, bt, true)
+            }
+            return bt
+        }
         const st = structTyOf(inout m, inout c, n.data)
         if st == NO_TY {
             return NO_TY
@@ -3079,6 +3092,40 @@ func findFuncIn(c: LCtx, start: usize, count: usize, nameSym: u32): u32 {
     return NO_ITEM
 }
 
+// The target module of `import a.b as alias`, or -1. Only the current module's
+// imports are in scope, mirroring the lexical alias.
+export func moduleAliasTarget(c: LCtx, sym: u32): i32 {
+    if sym == 0 {
+        return -1
+    }
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return -1
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    for i in mm.importStart..iend {
+        const imp = c.imports[i]
+        if imp.aliasSym == sym && imp.targetModIdx >= 0 {
+            return imp.targetModIdx
+        }
+    }
+    return -1
+}
+
+export func findModuleFunc(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    const idx = modIdx.toUsize()
+    if idx >= c.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.mods[idx]
+    return findFuncIn(c, mm.itemStart, mm.itemCount, nameSym)
+}
+
 // ------------------------------------------------------------------ aggregate ABI plan
 // Registration records the two hidden leading parameters so body lowering can
 // rebuild the same root-region shape without re-deriving it from sema.
@@ -3334,10 +3381,39 @@ export func optionDecl(ty: u32, innerTy: u32, aggInner: bool, declId: u32): VarD
 }
 
 // The declaration shape behind a pooled sema type.
+export func isUnitItem(c: LCtx, itemIdx: u32): bool {
+    if itemIdx == NO_ITEM {
+        return false
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    return c.items[idx].kind == HirItemKind.Unit
+}
+
+// The Kir type of a unit's backing scalar. `aliasTy` carries the declared
+// backing that sema.check's scanUnitBacking recorded; a derived unit has none
+// and defaults to f64, like Stage-0's build_unit_table.
+export func unitBackingOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    let ty: TyId = TY_NONE
+    if itemIdx.toUsize() < c.items.len {
+        ty = c.items[itemIdx.toUsize()].aliasTy
+    }
+    if ty != TY_NONE && ty != TY_UNKNOWN && ty != TY_VOID {
+        const kir = fieldTyKir(inout m, inout c, ty, 0)
+        if kir != NO_TY {
+            return kir
+        }
+    }
+    return f64Of(c)
+}
+
 export func declIsAggLike(c: LCtx, id: TyId): bool ! Alloc {
     const kind = declKind(c, id)
     if kind == D_AGGREGATE {
-        return true
+        const n = c.pool.get(resolveTyId(c, id, 0))
+        return !isUnitItem(c, n.data)
     }
     if kind == D_ENUM {
         const n = c.pool.get(resolveTyId(c, id, 0))
@@ -3351,6 +3427,12 @@ export func declShape(inout m: KirModule, inout c: LCtx, id: TyId): VarDecl ! Al
     if kind == D_AGGREGATE {
         const sub = applySubst(inout c, id)
         const resolved = resolveTyId(c, sub, 0)
+        if resolved != TY_NONE {
+            const owner = c.pool.get(resolved).data
+            if isUnitItem(c, owner) {
+                return scalarDecl(unitBackingOf(inout m, inout c, owner), id)
+            }
+        }
         const st = if resolved != TY_NONE && c.pool.get(resolved).kind ==.GenericApp {
             genericAppStructKir(c, resolved)
         } else {
@@ -4557,7 +4639,7 @@ export func stackSlot(inout m: KirModule, inout c: LCtx, ty: u32): u32 ! Alloc {
     return valOf(inout m, n, 0)
 }
 
-func isTypeKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.Enum || k == HirItemKind.TypeAlias
+func isTypeKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.Enum || k == HirItemKind.Unit || k == HirItemKind.TypeAlias
 
 func findTypeIn(c: LCtx, start: usize, count: usize, nameSym: u32): u32 {
     const end = if start + count > c.items.len {
