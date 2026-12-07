@@ -1129,6 +1129,54 @@ func scanEnumVariants(
     return ArenaSpan { start, count: prog.fields.len() - start }
 }
 
+// `unit Meter: f64` and `affine unit Position delta Meter: f64` carry their
+// backing scalar after the last top-level `:`. Derived units
+// (`unit Speed = Meter / Second`) have no backing of their own; kir defaults
+// those to f64, matching Stage-0's build_unit_table.
+func scanUnitBacking(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let colon = stop
+    let depth: i32 = 0
+    for i in from..stop {
+        const d = delimDelta(src, toks, i)
+        if d > 0 {
+            depth += d
+            continue
+        }
+        if d < 0 {
+            if depth > 0 {
+                depth += d
+            }
+            continue
+        }
+        if depth == 0 && tokIs(src, toks, i, ":") {
+            colon = i
+        }
+    }
+    if colon >= stop {
+        return NO_SPEC
+    }
+    const tyFrom = nextSig(toks, colon + 1)
+    if tyFrom >= stop {
+        return NO_SPEC
+    }
+    const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+    if tyTo <= tyFrom {
+        return NO_SPEC
+    }
+    return pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+}
+
 func scanAliasSpec(
     src: Str,
     toks: Token[],
@@ -1371,6 +1419,19 @@ export func ingestModule(
                 inout prog
             )
             aliasSpecIdx = scanAliasSpec(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                inout prog
+            )
+            aliasTy = if aliasSpecIdx == NO_SPEC {
+                TY_UNKNOWN
+            } else {
+                TY_NONE
+            }
+        } else if it.kind ==.Unit {
+            aliasSpecIdx = scanUnitBacking(
                 src,
                 toks,
                 it.sigStartTok,
@@ -2246,6 +2307,27 @@ func resolveItemSignatures(
     const owner = ownerSpanOf(prog, it)
     resolveParamsOf(inout prog, it, owner, inout interner)
     resolveFieldsOf(inout prog, it, owner, inout interner)
+    if it.kind ==.Unit && it.aliasSpecIdx != NO_SPEC && it.aliasSpecIdx.toUsize() < prog.typeSpecs.len() {
+        const cur = prog.items.asSlice()[idx]
+        const bty = resolveTypeRefSpec(
+            inout prog,
+            cur.modIdx,
+            specAt(prog, cur.aliasSpecIdx),
+            owner.start,
+            owner.count,
+            cur.genericStart,
+            cur.genericCount,
+            inout interner
+        )
+        const _ = prog.items.set(
+            idx,
+            itemWithAliasTy(cur, if bty == TY_NONE {
+                TY_UNKNOWN
+            } else {
+                bty
+            })
+        )
+    }
     if it.retSpecIdx != NO_SPEC && it.retSpecIdx.toUsize() < prog.typeSpecs.len() {
         const retTy = resolveTypeRefSpec(
             inout prog,
