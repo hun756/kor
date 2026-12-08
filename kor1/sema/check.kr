@@ -13,6 +13,7 @@ import sema.ty {
     TyId,
     TyKind,
     TyPool,
+    ARRAY_LEN_PARAM,
     TY_NONE,
     TY_VOID,
     TY_UNKNOWN,
@@ -48,7 +49,10 @@ export struct TypeRefSpec {
     export baseSym: u32
     export hasSlice: bool
     export sliceMut: bool
-    export hasArray: bool
+    export hasArray: bool // Length of an `[N]` suffix: a literal in arrLen, or a generic-parameter
+    // spelling in arrLenSym (resolved against the owner/item generic spans).
+    export arrLen: u32
+    export arrLenSym: u32
     export hasPtr: bool
     export ptrMut: bool
     export hasOption: bool
@@ -56,7 +60,6 @@ export struct TypeRefSpec {
     export argStart: usize
     export argCount: usize
 }
-
 export struct SemaParam {
     export nameSym: u32
     export mode: ParamMode
@@ -192,6 +195,25 @@ func nextSig(toks: Token[], from: usize): usize {
         i += 1
     }
     return i
+}
+
+// Decimal magnitude of an integer-literal token (underscores skipped).
+func intLitU32(src: Str, toks: Token[], idx: usize): u32 {
+    if idx >= toks.len {
+        return 0
+    }
+    const t = toks[idx]
+    let v: u32 = 0
+    for i in t.start..t.start + t.len {
+        const b = src[i]
+        if b == b'_' {
+            continue
+        }
+        if b >= b'0' && b <= b'9' {
+            v = v * 10 + (b - b'0').toU32()
+        }
+    }
+    return v
 }
 
 func prevSig(toks: Token[], from: usize): usize {
@@ -445,6 +467,8 @@ func unknownSpec(): TypeRefSpec => TypeRefSpec {
     hasSlice: false,
     sliceMut: false,
     hasArray: false,
+    arrLen: 0,
+    arrLenSym: 0,
     hasPtr: false,
     ptrMut: false,
     hasOption: false,
@@ -540,6 +564,8 @@ func pushTypeSpec(
     }
     let hasSlice = false
     let hasArray = false
+    let arrLen: u32 = 0
+    let arrLenSym: u32 = 0
     let hasPtr = false
     let ptrMut = false
     let hasOption = false
@@ -559,6 +585,14 @@ func pushTypeSpec(
                 hasSlice = true
             } else {
                 hasArray = true
+                const lenTok = nextSig(toks, at + 1)
+                if lenTok < close {
+                    if toks[lenTok].kind ==.IntLit {
+                        arrLen = intLitU32(src, toks, lenTok)
+                    } else if toks[lenTok].kind ==.Ident && nextSig(toks, lenTok + 1) >= close {
+                        arrLenSym = toks[lenTok].sym
+                    }
+                }
             }
             prev = close
             continue
@@ -615,6 +649,8 @@ func pushTypeSpec(
         hasSlice,
         sliceMut: false,
         hasArray,
+        arrLen,
+        arrLenSym,
         hasPtr,
         ptrMut,
         hasOption,
@@ -2139,7 +2175,31 @@ export func resolveTypeRefSpec(
         } else {
             .Slice
         }
-        base = prog.pool.intern(wrappedTy(kind, base, 0, spec.sliceMut))
+        let lenData: u32 = 0
+        if spec.hasArray {
+            if spec.arrLenSym != 0 {
+                const itemLenIdx = lookupGenericParamIdx(
+                    prog,
+                    itemGenericStart,
+                    itemGenericCount,
+                    spec.arrLenSym
+                )
+                const ownerLenIdx = lookupGenericParamIdx(
+                    prog,
+                    ownerGenericStart,
+                    ownerGenericCount,
+                    spec.arrLenSym
+                )
+                if itemLenIdx >= 0 {
+                    lenData = ARRAY_LEN_PARAM | (ownerGenericCount.toU32() + itemLenIdx.toU32())
+                } else if ownerLenIdx >= 0 {
+                    lenData = ARRAY_LEN_PARAM | ownerLenIdx.toU32()
+                }
+            } else {
+                lenData = spec.arrLen
+            }
+        }
+        base = prog.pool.intern(wrappedTy(kind, base, lenData, spec.sliceMut))
     }
     if spec.hasPtr {
         base = prog.pool.intern(wrappedTy(.Ptr, base, 0, spec.ptrMut))
