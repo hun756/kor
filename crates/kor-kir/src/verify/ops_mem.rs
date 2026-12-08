@@ -144,6 +144,54 @@ pub(super) fn mem_store(ctx: &mut NodeCheckCtx<'_>, mem: KirValId, ptr: KirValId
     }
 }
 
+pub(super) fn mem_copy(ctx: &mut NodeCheckCtx<'_>, mem: KirValId, dst: KirValId, src: KirValId) {
+    let omega = ctx.omega;
+    let Some(mem_ty) = omega.value_type(mem) else {
+        ctx.fail("unknown memory state");
+        return;
+    };
+    let Some(dst_ty) = omega.value_type(dst) else {
+        ctx.fail("unknown destination pointer");
+        return;
+    };
+    let Some(src_ty) = omega.value_type(src) else {
+        ctx.fail("unknown source pointer");
+        return;
+    };
+    let Some(KirType::Ptr {
+        pointee: dst_pointee,
+        mutable: dst_mut,
+    }) = omega.types.get(dst_ty)
+    else {
+        ctx.fail("MemCopy destination type is not a pointer");
+        return;
+    };
+    let Some(KirType::Ptr {
+        pointee: src_pointee,
+        ..
+    }) = omega.types.get(src_ty)
+    else {
+        ctx.fail("MemCopy source type is not a pointer");
+        return;
+    };
+    if !*dst_mut {
+        ctx.fail("MemCopy destination must be an exclusive pointer");
+        return;
+    }
+    if !same_type(omega, *dst_pointee, *src_pointee) {
+        ctx.fail("MemCopy pointee types differ");
+        return;
+    }
+    let results = ctx.results;
+    let expected_ok = results.len() == 1
+        && omega
+            .value_type(results[0])
+            .is_some_and(|actual| is_state_mem(omega, actual));
+    if !is_state_mem(omega, mem_ty) || !expected_ok {
+        ctx.fail("MemCopy result or state type mismatch");
+    }
+}
+
 pub(super) fn elem_ptr(
     ctx: &mut NodeCheckCtx<'_>,
     base_ptr: KirValId,
