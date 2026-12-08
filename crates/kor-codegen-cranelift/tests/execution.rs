@@ -1963,3 +1963,89 @@ fn jit_mem_copy_large_array() {
     let module = compile_jit(&mem_copy_array_module()).unwrap();
     assert_eq!(module.call_i32("copy_array_probe", 3).unwrap(), 9);
 }
+
+fn mem_copy_tail_module() -> Omega {
+    let mut builder = KirBuilder::new("mem-copy-tail");
+    let i32_ty = builder.ty_i32();
+    let state_ty = builder.ty_state_mem();
+    let triple_ty = builder.ty(KirType::Struct {
+        name: "Triple".into(),
+        fields: vec![i32_ty, i32_ty, i32_ty],
+        size: 12,
+        align: 4,
+        offsets: vec![0, 4, 8],
+    });
+    let triple_ptr = builder.ty(KirType::Ptr {
+        pointee: triple_ty,
+        mutable: true,
+    });
+    let i32_ptr = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i32_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let src = builder
+        .emit_op(KirOp::StackSlot { elem_ty: triple_ty }, vec![triple_ptr])
+        .unwrap()[0];
+    let dst = builder
+        .emit_op(KirOp::StackSlot { elem_ty: triple_ty }, vec![triple_ptr])
+        .unwrap()[0];
+    let mut mem = memory;
+    for index in 0..3u32 {
+        let field = builder
+            .emit_op(
+                KirOp::FieldPtr {
+                    base_ptr: src,
+                    field_index: index,
+                    byte_offset: index * 4,
+                },
+                vec![i32_ptr],
+            )
+            .unwrap()[0];
+        let value = if index == 2 {
+            builder.emit_const_int(i32_ty, 99).unwrap()
+        } else {
+            x
+        };
+        mem = builder
+            .emit_op(
+                KirOp::MemStore {
+                    mem,
+                    ptr: field,
+                    value,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+    }
+    let mem = builder
+        .emit_op(KirOp::MemCopy { mem, dst, src }, vec![state_ty])
+        .unwrap()[0];
+    let last = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: dst,
+                field_index: 2,
+                byte_offset: 8,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(KirOp::MemLoad { mem, ptr: last }, vec![i32_ty, state_ty])
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, state_ty], vec![i32_ty]);
+    finish_lambda(builder, "copy_tail_probe", sig, root)
+}
+
+#[test]
+fn jit_mem_copy_tail_bytes() {
+    let module = compile_jit(&mem_copy_tail_module()).unwrap();
+    assert_eq!(module.call_i32("copy_tail_probe", 5).unwrap(), 99);
+}
