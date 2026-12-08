@@ -163,6 +163,13 @@ pub enum KirOp {
         ptr: KirValId,
         value: KirValId,
     },
+    // Copies the pointee of `src` into `dst`. `dst` must be an exclusive
+    // pointer; `src` may be read-only. Yields the next memory state.
+    MemCopy {
+        mem: KirValId,
+        dst: KirValId,
+        src: KirValId,
+    },
     Consume(KirValId),
     OpaqueBarrier(KirValId),
     ResultOk {
@@ -277,6 +284,7 @@ impl KirOp {
             Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
+            Self::MemCopy { mem, dst, src } => vec![*mem, *dst, *src],
             Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],
             Self::ResultOk { ok_val, .. } => ok_val.iter().copied().collect(),
             Self::ResultErr { err_val, .. } => vec![*err_val],
