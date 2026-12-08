@@ -19,8 +19,9 @@ import syntax.parser_core {
     tokText,
     tryGenericArgs
 }
-import hir.types { HirItemKind }
+import hir.types { HirItemKind, Visibility }
 import sema.diag { DiagKind, SemaDiag }
+import sema.units { NO_UNIT, deltaItemOf, dimsEqual, isAffineUnit }
 import sema.check {
     ModMeta,
     SemaField,
@@ -28,12 +29,14 @@ import sema.check {
     SemaItem,
     SemaParam,
     SemaProgram,
+    boundIfaceOfItem,
     resolveTypeRefNode
 }
 import sema.ty {
     TyId,
     TyKind,
     TyNode,
+    ARRAY_LEN_PARAM,
     TY_BOOL,
     TY_ERROR,
     TY_F32,
@@ -53,6 +56,8 @@ import sema.ty {
     TY_UNKNOWN,
     TY_USIZE,
     TY_VOID,
+    isFloatKind,
+    isIntKind,
     isNumericKind,
     namedTy,
     plainTy,
@@ -67,14 +72,19 @@ meta const DEF_NORMAL: u32 = 0
 
 meta const DEF_DEFER: u32 = 1
 
-meta const DEF_ERR: u32 = 2
+meta const DEF_ERR: u32 = 2 // Index codes for exclusivity paths: none, or a dynamic (non-literal) index.
+
+meta const NO_IDX_CODE: u32 = 0xFFFFFFFF
+
+meta const DYN_IDX_CODE: u32 = 0xFFFFFFFE
 
 export enum OwnState: u8 {
     Live,
     Moved,
-    DeferredConsume
+    DeferredConsume,
+    // A slice/pointer whose local owner was consumed: using it is UAF (E0320).
+    Dangling
 }
-
 export enum Provenance: u8 {
     Global,
     Local
@@ -101,16 +111,43 @@ struct EInfo {
     member: u32
     owner: u32
     typeName: u32
-    bare: bool
+    bare: bool // True when the value is exactly the root local, with no field/index
+    // projection: a `move` receiver then consumes that local itself.
+    placeRoot: bool // True when the expression is a fallible call result that still needs a
+    // `try`, `catch`, or a declared `! Err` propagation point.
+    fallible: bool
     prov: Provenance
     moved: bool
 }
-
 // `ty` is the value a block yields; TY_NONE means the statement produced none,
 // so a trailing declaration or control-flow node leaves the block valueless.
 struct SRes {
     ty: TyId
     diverges: bool
+}
+
+meta const SP_OTHER: u32 = 0
+
+meta const SP_WILD: u32 = 1
+
+meta const SP_INT: u32 = 2
+
+meta const SP_RANGE: u32 = 3
+
+meta const SP_BOOL: u32 = 4
+
+meta const SP_STR: u32 = 5
+
+meta const SP_VARIANT: u32 = 6 // One switch pattern, as much as exhaustiveness and arity need to know.
+
+struct PatScan {
+    kind: u32
+    lo: u64
+    hi: u64
+    variantSym: u32
+    bindStart: u32
+    bindCount: u32
+    inverted: bool
 }
 
 func nodeEnd(n: SyntaxNode): usize => n.firstTok + n.tokCount
@@ -132,7 +169,10 @@ export linear class BCtx {
     export imports: SemaImport[]
     export selectors: u32[]
     export selectorAliases: u32[]
-    export tyNodes: TyNode[]
+    export tyNodes: TyNode[] // Borrowed generic-application argument spans from the TyPool.
+    export poolAppArgs: TyId[]
+    export poolAppArgStarts: u32[]
+    export poolAppArgCounts: u32[]
     export locals: List<LocalVar>
     export diags: List<SemaDiag>
     export modIdx: u32
@@ -142,21 +182,42 @@ export linear class BCtx {
     export nullTy: TyId
     export thisSym: u32
     export lenSym: u32
+    export ptrSym: u32
     export endTok: usize
     export depth: u32
-    export loopDepth: u32
+    export loopDepth: u32 // Loop depth when the innermost defer was entered: a break belonging to a
+    // loop opened inside the defer block is legal, one that unwinds past it is not.
+    export deferLoopDepth: u32 // Set while the operand of `move` is being walked, so a use of an already
+    // moved value is a double move (E0301) rather than an implicit copy (E0302).
+    export inMove: bool
     export localTop: usize
     export diagTop: usize
-    export deferMode: u32
+    export deferMode: u32 // Effects the current function declares and the error type of its `! Err`,
+    // plus how many raw blocks enclose the cursor.
+    export fnDeclaredEff: u32
+    export fnErrTy: TyId
+    export rawDepth: u32 // `inout(x, y)` receiver projection: when active, `this` may only touch the
+    // listed fields.
+    export projectionActive: bool
+    export projectionFields: List<u32> // Generic bounds of the current function: parameter index -> interface item.
+    export genParams: u32[]
+    export boundParam: List<u32>
+    export boundIface: List<u32>
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
+        (move this.projectionFields).free()
+        (move this.boundParam).free()
+        (move this.boundIface).free()
         consume(move this)
     }
 }
 
 func refreshPool(inout prog: SemaProgram, inout c: BCtx) {
     c.tyNodes = prog.pool.nodes.asSlice()
+    c.poolAppArgs = prog.pool.appArgs.asSlice()
+    c.poolAppArgStarts = prog.pool.appArgStarts.asSlice()
+    c.poolAppArgCounts = prog.pool.appArgCounts.asSlice()
 }
 
 func internTy(inout prog: SemaProgram, inout c: BCtx, node: TyNode): TyId ! Alloc {
@@ -229,6 +290,78 @@ func isUnitTy(c: BCtx, ty: TyId): bool {
     return c.items[idx].kind == HirItemKind.Unit
 }
 
+// The Unit item behind a type, or NO_ITEM when it is not a unit.
+func unitItemOfTy(c: BCtx, ty: TyId): u32 {
+    const n = poolGet(c, ty)
+    if n.kind !=.Aggregate {
+        return NO_ITEM
+    }
+    const idx = n.data.toUsize()
+    if idx >= c.items.len {
+        return NO_ITEM
+    }
+    if c.items[idx].kind != HirItemKind.Unit {
+        return NO_ITEM
+    }
+    return n.data
+}
+
+// Dimensional rules for +, -, and comparisons. Points (affine units) may not be
+// added or compared to each other, only differenced; a point plus/minus a delta
+// of matching dimensions is a point. Plain units must agree exactly, and a unit
+// never mixes with a bare scalar.
+func checkUnitOperands(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    lu: u32,
+    ru: u32,
+    lhs: EInfo,
+    rhs: EInfo,
+    at: usize,
+    op: Str
+) ! Alloc {
+    if lu == NO_ITEM && ru == NO_ITEM {
+        return
+    }
+    if lu == NO_ITEM {
+        if !isVague(c, lhs.ty) {
+            emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+        }
+        return
+    }
+    if ru == NO_ITEM {
+        if !isVague(c, rhs.ty) {
+            emitTok(inout c, .UnitDimensionMismatch, rhs.sym, at)
+        }
+        return
+    }
+    const la = isAffineUnit(prog.pool, lu)
+    const ra = isAffineUnit(prog.pool, ru)
+    if la && ra {
+        if strEq(op, "+") || isCmpOp(op) {
+            emitTok(inout c, .InvalidAffineUnitOp, lhs.sym, at)
+        }
+        return
+    }
+    if la {
+        const d = deltaItemOf(prog.pool, lu)
+        if d != NO_UNIT && !dimsEqual(prog.pool, d, ru) {
+            emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+        }
+        return
+    }
+    if ra {
+        const d = deltaItemOf(prog.pool, ru)
+        if d != NO_UNIT && !dimsEqual(prog.pool, d, lu) {
+            emitTok(inout c, .UnitDimensionMismatch, rhs.sym, at)
+        }
+        return
+    }
+    if !dimsEqual(prog.pool, lu, ru) {
+        emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+    }
+}
+
 func isVague(c: BCtx, ty: TyId): bool {
     if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
         return true
@@ -280,6 +413,34 @@ func isSlicey(c: BCtx, ty: TyId): bool {
 
 func isArrayTy(c: BCtx, ty: TyId): bool => kindOf(c, ty) ==.Array
 
+func isIntKindOf(c: BCtx, ty: TyId): bool => isIntKind(kindOf(c, ty))
+
+func isFloatKindOf(c: BCtx, ty: TyId): bool => isFloatKind(kindOf(c, ty))
+
+func isSliceable(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    return k ==.Slice || k ==.Array
+}
+
+func isIndexable(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    return k ==.Slice || k ==.Array || k ==.Ptr
+}
+
+func intBitWidth(c: BCtx, ty: TyId): u32 => switch kindOf(c, ty) {
+    .I8,
+    .U8 => 8
+    .I16,
+    .U16 => 16
+    .I32,
+    .U32 => 32
+    .I64,
+    .U64,
+    .Isize,
+    .Usize => 64
+    _ => 0
+}
+
 func isPtrTy(c: BCtx, ty: TyId): bool => kindOf(c, ty) ==.Ptr // `tyCompatible` refuses Array-for-Array because the element length is not part
 
 // of the pooled node, so an array literal would read as a mismatch.
@@ -303,18 +464,99 @@ func compat(inout prog: SemaProgram, c: BCtx, expected: TyId, actual: TyId): boo
     return tyCompatible(prog.pool, expected, actual)
 }
 
-func isLinearTy(c: BCtx, ty: TyId): bool {
-    if isVague(c, ty) {
+// Generic-application argument count and i-th argument from the borrowed pool
+// spans.
+func appArgCount(c: BCtx, ty: TyId): usize {
+    const n = poolGet(c, ty)
+    const idx = n.inner.toUsize()
+    if idx >= c.poolAppArgCounts.len {
+        return 0
+    }
+    return c.poolAppArgCounts[idx].toUsize()
+}
+
+func appArgAt(c: BCtx, ty: TyId, i: usize): TyId {
+    const n = poolGet(c, ty)
+    const span = n.inner.toUsize()
+    if span >= c.poolAppArgStarts.len || span >= c.poolAppArgCounts.len {
+        return TY_NONE
+    }
+    if i >= c.poolAppArgCounts[span].toUsize() {
+        return TY_NONE
+    }
+    const at = c.poolAppArgStarts[span].toUsize() + i
+    if at >= c.poolAppArgs.len {
+        return TY_NONE
+    }
+    return c.poolAppArgs[at]
+}
+
+// Whether a value of this type owns a `linear` resource: a linear class, a
+// struct/class with a linear field, an Option/array of one, or a generic
+// application whose base or substituted arguments are linear.
+func isLinearTy(c: BCtx, ty: TyId): bool ! Alloc => isLinearTySub(
+    c,
+    ty,
+    emptyTyArgs(),
+    0
+)
+
+func emptyTyArgs(): TyId[] => raw {
+    ptrSlice<TyId>(ptrNull<TyId>(), 0)
+}
+
+func isLinearTySub(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
         return false
     }
-    if kindOf(c, ty) !=.Aggregate {
+    const n = poolGet(c, ty)
+    if n.kind ==.TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isLinearTySub(c, subst[idx], subst, depth + 1)
+        }
         return false
     }
-    const idx = poolGet(c, ty).data.toUsize()
+    if n.kind ==.Option || n.kind ==.Array {
+        return isLinearTySub(c, n.inner, subst, depth + 1)
+    }
+    let itemIdx = n.data
+    if n.kind ==.GenericApp {
+        const count = appArgCount(c, ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(appArgAt(c, ty, i))
+        }
+        return isLinearItem(c, itemIdx, sub2.asSlice(), depth + 1)
+    }
+    if n.kind !=.Aggregate {
+        return false
+    }
+    return isLinearItem(c, itemIdx, subst, depth + 1)
+}
+
+func isLinearItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
     if idx >= c.items.len {
         return false
     }
-    return c.items[idx].kind == HirItemKind.LinearClass
+    const it = c.items[idx]
+    if it.kind == HirItemKind.LinearClass {
+        return true
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class {
+        return false
+    }
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if isLinearTySub(c, c.fields[f].tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
 }
 
 func aggregateOf(inout prog: SemaProgram, inout c: BCtx, itemIdx: u32): TyId ! Alloc {
@@ -335,10 +577,21 @@ func ownerItemOf(c: BCtx, ty: TyId): u32 {
         return NO_ITEM
     }
     const n = poolGet(c, ty)
-    if n.kind ==.Aggregate || n.kind == TyKind.Enum {
+    if n.kind ==.Aggregate || n.kind == TyKind.Enum || n.kind ==.GenericApp {
         return n.data
     }
     return NO_ITEM
+}
+
+// Raw-only pointer intrinsics: calling one outside a raw block is E0510.
+func isRawPtrOp(name: Str): bool => switch name {
+    "ptrNull" => true
+    "ptrCast" => true
+    "ptrAdd" => true
+    "ptrRead" => true
+    "ptrWrite" => true
+    "ptrSlice" => true
+    _ => false
 }
 
 func castTy(name: Str): TyId => switch name {
@@ -382,7 +635,12 @@ func isCmpOp(op: Str): bool => switch op {
     _ => false
 }
 
-func isLogicOp(op: Str): bool => strEq(op, "&&") || strEq(op, "||")
+func isLogicOp(op: Str): bool => strEq(op, "&&") || strEq(op, "||") // Checked arithmetic yields Option<T> (a failed operation is `none`).
+
+func isCheckedArith(op: Str): bool => strEq(op, "+?") || strEq(op, "-?") || strEq(
+    op,
+    "*?"
+) || strEq(op, "/?")
 
 func isRangeOp(text: Str): bool => strEq(text, "..") || strEq(text, "..=") // ------------------------------------------------------------------ name lookup
 
@@ -652,9 +910,20 @@ func noteConsume(inout c: BCtx, idx: usize) {
         const _ = c.locals.set(idx, localCopy(v, .DeferredConsume, v.tyId))
         return
     }
-    const _ = c.locals.set(idx, localCopy(v, .Moved, v.tyId))
+    const _ = c.locals.set(idx, localCopy(v, .Moved, v.tyId)) // A slice or pointer derived from a local owner dies with it. Only
+    // Local-provenance slice/pointer locals are views; arrays and owned values
+    // are independent storage.
+    for i in 0..c.localTop {
+        const w = c.locals.asSlice()[i]
+        if w.prov !=.Local || w.state !=.Live {
+            continue
+        }
+        const k = kindOf(c, w.tyId)
+        if k ==.Slice || k ==.Ptr {
+            const _ = c.locals.set(i, localCopy(w, .Dangling, w.tyId))
+        }
+    }
 }
-
 func checkScopeExit(inout c: BCtx, base: usize) ! Alloc {
     const locals = c.locals.asSlice()
     for i in base..c.localTop {
@@ -742,6 +1011,163 @@ func skipBraces(inout c: BCtx, inout pos: usize) {
     }
 }
 
+// Decimal/hex magnitude of an integer-literal token.
+func intLitValue(c: BCtx, idx: usize): u64 {
+    if idx >= c.toks.len {
+        return 0
+    }
+    const t = c.toks[idx]
+    let i = t.start
+    const end = t.start + t.len
+    let hex = false
+    if i + 1 < end && c.src[i] == b'0' && (c.src[i + 1] == b'x' || c.src[i + 1] == b'X') {
+        hex = true
+        i += 2
+    }
+    let v: u64 = 0
+    while i < end {
+        const b = c.src[i]
+        if b == b'_' {
+            i += 1
+            continue
+        }
+        let d: u64 = 0
+        if b >= b'0' && b <= b'9' {
+            d = (b - b'0').toU64()
+        } else if hex && b >= b'a' && b <= b'f' {
+            d = (b - b'a' + 10).toU64()
+        } else if hex && b >= b'A' && b <= b'F' {
+            d = (b - b'A' + 10).toU64()
+        }
+        v = if hex {
+            v *% 16 +% d
+        } else {
+            v *% 10 +% d
+        }
+        i += 1
+    }
+    return v
+}
+
+// Number of elements in the array literal starting at `from` (a `[` token).
+func arrayLitCount(c: BCtx, from: usize): u64 {
+    let depth: i32 = 0
+    let count: u64 = 0
+    let sawItem = false
+    let i = from + 1
+    while i < c.toks.len {
+        const t = c.toks[i]
+        if t.kind ==.Punct {
+            const text = tokText(c.src, t)
+            if strEq(text, "[") || strEq(text, "(") || strEq(text, "{") {
+                depth += 1
+                sawItem = true
+                i += 1
+                continue
+            }
+            if strEq(text, "]") {
+                if depth == 0 {
+                    if sawItem {
+                        count += 1
+                    }
+                    return count
+                }
+                depth -= 1
+                i += 1
+                continue
+            }
+            if strEq(text, ")") || strEq(text, "}") {
+                if depth > 0 {
+                    depth -= 1
+                }
+                i += 1
+                continue
+            }
+            if depth == 0 && strEq(text, ";") {
+                let p = i + 1
+                skipTrivia(c.toks, inout p)
+                if p < c.toks.len && c.toks[p].kind ==.IntLit {
+                    return intLitValue(c, p)
+                }
+                return 0
+            }
+            if depth == 0 && strEq(text, ",") {
+                count += 1
+                sawItem = false
+                i += 1
+                continue
+            }
+        }
+        if depth == 0 {
+            sawItem = true
+        }
+        i += 1
+    }
+    return count
+}
+
+// A constant index expression: a lone (possibly negated) integer literal. The
+// u64 max sentinel means "not a constant"; a negative index also returns it
+// because it is always out of bounds.
+func constIndexValue(c: BCtx, from: usize, stop: usize): u64 {
+    let p = from
+    skipTrivia(c.toks, inout p)
+    let neg = false
+    if p < stop && tokIs(c.src, c.toks, p, "-") {
+        neg = true
+        p += 1
+        skipTrivia(c.toks, inout p)
+    }
+    if p >= stop || c.toks[p].kind !=.IntLit {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    let after = p + 1
+    skipTrivia(c.toks, inout after)
+    if after < stop || neg {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    return intLitValue(c, p)
+}
+
+// Number of top-level comma-separated entries in a token span, used to check a
+// generic application's arity against its declaration.
+func countTypeArgs(c: BCtx, from: usize, to: usize): u32 {
+    let depth: i32 = 0
+    let commas: u32 = 0
+    let any = false
+    for i in from..to {
+        if i >= c.toks.len {
+            break
+        }
+        const t = c.toks[i]
+        if t.kind ==.Punct {
+            const text = tokText(c.src, t)
+            if strEq(text, "<") || strEq(text, "(") || strEq(text, "[") {
+                depth += 1
+                any = true
+                continue
+            }
+            if strEq(text, ">") || strEq(text, ")") || strEq(text, "]") {
+                if depth > 0 {
+                    depth -= 1
+                }
+                continue
+            }
+            if depth == 0 && strEq(text, ",") {
+                commas += 1
+                continue
+            }
+        }
+        if depth == 0 && t.kind !=.Whitespace && t.kind !=.Newline && t.kind !=.LineComment && t.kind !=.DocComment && t.kind !=.BlockComment {
+            any = true
+        }
+    }
+    if !any && commas == 0 {
+        return 0
+    }
+    return commas + 1
+}
+
 func firstChildBlock(c: BCtx, parentIdx: usize): usize {
     const end = nodeEnd(c.nodes[parentIdx])
     let i = parentIdx + 1
@@ -791,6 +1217,8 @@ func blankE(): EInfo => EInfo {
     owner: NO_ITEM,
     typeName: NO_ITEM,
     bare: false,
+    placeRoot: false,
+    fallible: false,
     prov:.Global,
     moved: false
 }
@@ -802,6 +1230,8 @@ func litE(ty: TyId): EInfo => EInfo {
     owner: NO_ITEM,
     typeName: NO_ITEM,
     bare: false,
+    placeRoot: false,
+    fallible: false,
     prov:.Global,
     moved: false
 }
@@ -813,6 +1243,8 @@ func tempOf(src: EInfo, ty: TyId): EInfo => EInfo {
     owner: NO_ITEM,
     typeName: NO_ITEM,
     bare: false,
+    placeRoot: false,
+    fallible: src.fallible,
     prov: src.prov,
     moved: src.moved
 }
@@ -990,6 +1422,8 @@ func walkPrimary(
         const opIdx = pos
         pos += 1
         skipTrivia(c.toks, inout pos)
+        const savedMove = c.inMove
+        c.inMove = isMove
         let rhs = walkExpr(
             inout prog,
             inout interner,
@@ -998,6 +1432,7 @@ func walkPrimary(
             15,
             allowStructLit
         )
+        c.inMove = savedMove
         if isMove {
             if rhs.bare {
                 const slot = findLocal(c, rhs.sym)
@@ -1015,9 +1450,10 @@ func walkPrimary(
         return rhs
     }
     if tokIs(c.src, c.toks, pos, "try") {
+        const opIdx = pos
         pos += 1
         skipTrivia(c.toks, inout pos)
-        const rhs = walkExpr(
+        let rhs = walkExpr(
             inout prog,
             inout interner,
             inout c,
@@ -1025,6 +1461,10 @@ func walkPrimary(
             15,
             allowStructLit
         )
+        if !rhs.fallible && kindOf(c, rhs.ty) !=.Option {
+            emitTok(inout c, .RedundantTry, rhs.sym, opIdx)
+        }
+        rhs.fallible = false
         if kindOf(c, rhs.ty) ==.Option {
             return tempOf(rhs, elemTy(c, rhs.ty))
         }
@@ -1034,7 +1474,10 @@ func walkPrimary(
         pos += 1
         skipTrivia(c.toks, inout pos)
         if tokIs(c.src, c.toks, pos, "{") {
-            skipBraces(inout c, inout pos)
+            c.rawDepth += 1
+            const r = walkBlock(inout prog, inout interner, inout c, inout pos)
+            c.rawDepth -= 1
+            return litE(r.ty)
         }
         return blankE()
     }
@@ -1060,7 +1503,22 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
     const ln = findLocal(c, sym)
     if ln < c.localTop {
         const v = c.locals.asSlice()[ln]
+        if v.state ==.Dangling {
+            emitTok(inout c, .SliceEscape, sym, idx)
+        }
         if v.state ==.Moved {
+            emitTok(
+                inout c,
+                if c.inMove {
+                    .UseAfterMove
+                } else {
+                    .ImplicitCopyOfMoveOnly
+                },
+                sym,
+                idx
+            )
+        } else if v.state ==.DeferredConsume && c.inMove {
+            // Reading a deferred value is fine; moving it a second time is not.
             emitTok(inout c, .UseAfterMove, sym, idx)
         }
         return EInfo {
@@ -1070,6 +1528,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
             owner: NO_ITEM,
             typeName: NO_ITEM,
             bare: true,
+            placeRoot: true,
+            fallible: false,
             prov: v.prov,
             moved: false
         }
@@ -1083,6 +1543,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
             owner: NO_ITEM,
             typeName: asType,
             bare: false,
+            placeRoot: false,
+            fallible: false,
             prov:.Global,
             moved: false
         }
@@ -1094,11 +1556,12 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
         owner: NO_ITEM,
         typeName: NO_ITEM,
         bare: true,
+        placeRoot: false,
+        fallible: false,
         prov:.Global,
         moved: false
     }
 }
-
 func walkPostfix(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -1109,14 +1572,23 @@ func walkPostfix(
     allowStructLit: bool
 ): bool ! Alloc {
     while pos < c.toks.len && pos < c.endTok {
+        const angleStart = pos + 1
         if tokIs(c.src, c.toks, pos, "<") && tryGenericArgs(
             c.src,
             c.toks,
             inout pos
         ) {
             lastTok = prevSig(c.toks, pos)
+            if e.typeName != NO_ITEM && e.typeName.toUsize() < c.items.len {
+                const expected = c.items[e.typeName.toUsize()].genericCount
+                const got = countTypeArgs(c, angleStart, pos - 1)
+                if got != expected.toU32() {
+                    emitTok(inout c, .GenericArityMismatch, e.typeName, pos)
+                }
+            }
             let inst = tempOf(e, TY_UNKNOWN)
             inst.typeName = e.typeName
+            inst.sym = e.sym
             e = inst
             continue
         }
@@ -1137,15 +1609,19 @@ func walkPostfix(
             if hasNewlineBetween(c.toks, lastTok + 1, next) {
                 break
             }
+            const bracket = next
             pos = next + 1
             let isSlice = false
+            let badBound = false
+            let idxStart = pos
+            let idxEnd = pos
             skipTrivia(c.toks, inout pos)
             if pos < c.toks.len && isRangeOp(tokText(c.src, c.toks[pos])) {
                 pos += 1
                 isSlice = true
                 skipTrivia(c.toks, inout pos)
                 if pos < c.toks.len && !tokIs(c.src, c.toks, pos, "]") {
-                    const _ = walkExpr(
+                    const bound = walkExpr(
                         inout prog,
                         inout interner,
                         inout c,
@@ -1153,9 +1629,13 @@ func walkPostfix(
                         1,
                         true
                     )
+                    if !isVague(c, bound.ty) && !isIntKindOf(c, bound.ty) && bound.ty != TY_INTLIT {
+                        badBound = true
+                    }
                 }
             } else {
-                const _ = walkExpr(
+                idxStart = pos
+                const idxE = walkExpr(
                     inout prog,
                     inout interner,
                     inout c,
@@ -1163,13 +1643,17 @@ func walkPostfix(
                     3,
                     true
                 )
+                idxEnd = pos
                 skipTrivia(c.toks, inout pos)
                 if pos < c.toks.len && isRangeOp(tokText(c.src, c.toks[pos])) {
                     pos += 1
                     isSlice = true
+                    if !isVague(c, idxE.ty) && !isIntKindOf(c, idxE.ty) && idxE.ty != TY_INTLIT {
+                        badBound = true
+                    }
                     skipTrivia(c.toks, inout pos)
                     if pos < c.toks.len && !tokIs(c.src, c.toks, pos, "]") {
-                        const _ = walkExpr(
+                        const bound = walkExpr(
                             inout prog,
                             inout interner,
                             inout c,
@@ -1177,12 +1661,35 @@ func walkPostfix(
                             1,
                             true
                         )
+                        if !isVague(c, bound.ty) && !isIntKindOf(c, bound.ty) && bound.ty != TY_INTLIT {
+                            badBound = true
+                        }
                     }
                 }
             }
             skipTrivia(c.toks, inout pos)
             if tokIs(c.src, c.toks, pos, "]") {
                 pos += 1
+            }
+            if isSlice {
+                if !isVague(c, e.ty) && !isSliceable(c, e.ty) {
+                    emitTok(inout c, .TypeMismatch, e.sym, bracket)
+                }
+                if badBound {
+                    emitTok(inout c, .TypeMismatch, e.sym, bracket)
+                }
+            } else if !isVague(c, e.ty) {
+                if !isIndexable(c, e.ty) {
+                    emitTok(inout c, .NotIndexable, e.sym, bracket)
+                } else if isArrayTy(c, e.ty) {
+                    const arr = poolGet(c, e.ty)
+                    if (arr.data & ARRAY_LEN_PARAM) == 0 {
+                        const iv = constIndexValue(c, idxStart, idxEnd)
+                        if iv != 0xFFFFFFFFFFFFFFFF && iv >= arr.data.toU64() {
+                            emitTok(inout c, .ArrayIndexOob, e.sym, bracket)
+                        }
+                    }
+                }
             }
             e = indexResult(inout prog, inout c, e, isSlice)
             lastTok = prevSig(c.toks, pos)
@@ -1205,7 +1712,18 @@ func walkPostfix(
             if pos < c.toks.len && tokIs(c.src, c.toks, pos, ".*") {
                 pos += 1
             }
-            e = memberAccess(c, e, member)
+            if member == c.ptrSym && isSlicey(c, e.ty) {
+                const sn = poolGet(c, e.ty)
+                const pt = internTy(
+                    inout prog,
+                    inout c,
+                    wrappedTy(.Ptr, sn.inner, 0, sn.isMut)
+                )
+                e = pathE(e, pt, member, NO_ITEM)
+                lastTok = prevSig(c.toks, pos)
+                continue
+            }
+            e = memberAccess(inout c, e, member)
             lastTok = prevSig(c.toks, pos)
             continue
         }
@@ -1232,12 +1750,24 @@ func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
         owner: owner,
         typeName: base.typeName,
         bare: false,
+        placeRoot: false,
+        fallible: base.fallible,
         prov:.Global,
         moved: base.moved
     }
 }
 
-func memberAccess(c: BCtx, base: EInfo, member: u32): EInfo {
+func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
+    if kindOf(c, base.ty) ==.TypeParam {
+        const tp = poolGet(c, base.ty).data
+        const iface = boundIfaceOf(c, tp)
+        if iface != NO_ITEM {
+            if findMethodOf(c, iface, member) == NO_ITEM {
+                emitTok(inout c, .UnsatisfiedGenericBound, member, 0)
+            }
+            return pathE(base, TY_UNKNOWN, member, NO_ITEM)
+        }
+    }
     const owner = if base.typeName != NO_ITEM {
         base.typeName
     } else {
@@ -1255,18 +1785,30 @@ func memberAccess(c: BCtx, base: EInfo, member: u32): EInfo {
     }
     const oit = c.items[oidx]
     const fend = fieldSpan(c, oit)
+    const isMethod = findMethodOf(c, owner, member) != NO_ITEM
     let fty = TY_UNKNOWN
     let i = oit.fieldStart
     while i < fend {
         const f = c.fields[i]
         if f.nameSym == member {
             fty = f.tyId
+            if base.sym == c.thisSym && c.projectionActive && !projectionAllows(
+                c,
+                member
+            ) {
+                emitTok(inout c, .FieldProjectionViolation, member, 0)
+            }
+            if !isMethod && f.vis == Visibility.Private && oit.modIdx != c.modIdx {
+                emitTok(inout c, .PrivateImport, member, 0)
+            }
             i = fend
         } else {
             i += 1
         }
     }
-    return pathE(base, fty, member, owner)
+    let e = pathE(base, fty, member, owner)
+    e.placeRoot = base.placeRoot && isMethod
+    return e
 }
 
 func indexResult(
@@ -1280,7 +1822,9 @@ func indexResult(
     }
     const inner = elemTy(c, base.ty)
     if !isSlice {
-        return litE(inner)
+        let e = litE(inner) // Keep the root so an assignment can check its mutability/liveness.
+        e.sym = base.sym
+        return e
     }
     if !isSlicey(c, base.ty) && !isPtrTy(c, base.ty) {
         return tempOf(base, TY_UNKNOWN)
@@ -1291,7 +1835,9 @@ func indexResult(
         inout c,
         wrappedTy(.Slice, inner, 0, n.isMut)
     )
-    return tempOf(base, sliced)
+    let e = tempOf(base, sliced)
+    e.sym = base.sym
+    return e
 }
 
 func walkStructLit(
@@ -1302,10 +1848,29 @@ func walkStructLit(
     inout pos: usize
 ): EInfo ! Alloc {
     let ty = TY_UNKNOWN
+    let itemIdx = NO_ITEM
     if base.typeName != NO_ITEM {
+        itemIdx = base.typeName
         const idx = base.typeName.toUsize()
         if idx < c.items.len && c.items[idx].genericCount == 0 {
             ty = aggregateOf(inout prog, inout c, base.typeName)
+        }
+    }
+    // For a generic literal, recover the type arguments from the field values so
+    // the resulting local is a real GenericApp (and linearity/substitution see it).
+    let subst = List<TyId>.new()
+    defer {
+        (move subst).free()
+    }
+    let subSet = List<bool>.new()
+    defer {
+        (move subSet).free()
+    }
+    if itemIdx != NO_ITEM {
+        const genCount = c.items[itemIdx.toUsize()].genericCount
+        for i in 0..genCount {
+            subst.push(TY_NONE)
+            subSet.push(false)
         }
     }
     pos += 1
@@ -1331,7 +1896,8 @@ func walkStructLit(
             ) {
                 pos = col + 1
                 skipTrivia(c.toks, inout pos)
-                const _ = walkExpr(
+                const fSym = t.sym
+                const fval = walkExpr(
                     inout prog,
                     inout interner,
                     inout c,
@@ -1339,6 +1905,10 @@ func walkStructLit(
                     1,
                     true
                 )
+                if itemIdx != NO_ITEM {
+                    const fty = fieldTyByName(c, itemIdx, fSym)
+                    inferBodySubst(c, fty, fval.ty, inout subst, inout subSet)
+                }
             }
         } else {
             pos += 1
@@ -1348,7 +1918,77 @@ func walkStructLit(
             pos += 1
         }
     }
+    if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].genericCount > 0 && ty == TY_UNKNOWN {
+        let complete = true
+        for i in 0..subSet.len() {
+            if !subSet.asSlice()[i] {
+                complete = false
+            }
+        }
+        if complete {
+            ty = prog.pool.internGenericApp(itemIdx, subst.asSlice())
+            refreshPool(inout prog, inout c)
+        }
+    }
     return litE(ty)
+}
+func fieldTyByName(c: BCtx, itemIdx: u32, nameSym: u32): TyId {
+    if itemIdx.toUsize() >= c.items.len {
+        return TY_UNKNOWN
+    }
+    const it = c.items[itemIdx.toUsize()]
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if c.fields[f].nameSym == nameSym {
+            return c.fields[f].tyId
+        }
+    }
+    return TY_UNKNOWN
+}
+
+// Structural unifier for a generic literal's field type against the value it
+// was initialised with.
+func inferBodySubst(
+    c: BCtx,
+    pattern: TyId,
+    actual: TyId,
+    inout subst: List<TyId>,
+    inout set: List<bool>
+) ! Alloc {
+    if pattern == TY_NONE || pattern == TY_UNKNOWN || pattern == TY_ERROR {
+        return
+    }
+    if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+        return
+    }
+    const pn = poolGet(c, pattern)
+    if pn.kind ==.TypeParam {
+        const idx = pn.data.toUsize()
+        if idx < subst.len() && !set.asSlice()[idx] {
+            const _ = subst.set(idx, actual)
+            const _ = set.set(idx, true)
+        }
+        return
+    }
+    const an = poolGet(c, actual)
+    if pn.kind ==.Ptr || pn.kind ==.Slice || pn.kind ==.Option || pn.kind ==.Array {
+        inferBodySubst(c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind ==.GenericApp && an.kind ==.GenericApp && pn.data == an.data {
+        const pc = appArgCount(c, pattern)
+        const ac = appArgCount(c, actual)
+        const n = if pc < ac {
+            pc
+        } else {
+            ac
+        }
+        for i in 0..n {
+            const pa = appArgAt(c, pattern, i)
+            const aa = appArgAt(c, actual, i)
+            inferBodySubst(c, pa, aa, inout subst, inout set)
+        }
+    }
 }
 
 // ------------------------------------------------------------------ calls
@@ -1371,6 +2011,31 @@ func walkCall(
     at: usize
 ): EInfo ! Alloc {
     const itemIdx = resolveCallee(c, callee)
+    const calleeName = if callee.member != 0 {
+        interner.resolve(callee.member)
+    } else if callee.sym != 0 {
+        interner.resolve(callee.sym)
+    } else {
+        ""
+    }
+    // Root places passed as inout/out in one call, to detect overlapping access.
+    let inoutRoots = List<u32>.new()
+    defer {
+        (move inoutRoots).free()
+    }
+    let inoutMembers = List<u32>.new()
+    defer {
+        (move inoutMembers).free()
+    }
+    let inoutIdxCode = List<u32>.new()
+    defer {
+        (move inoutIdxCode).free()
+    }
+    if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].recvMode ==.Inout && callee.sym != 0 {
+        inoutRoots.push(callee.sym)
+        inoutMembers.push(callee.member)
+        inoutIdxCode.push(NO_IDX_CODE)
+    }
     let argc: usize = 0
     pos = at + 1
     skipTrivia(c.toks, inout pos)
@@ -1378,6 +2043,7 @@ func walkCall(
         pos += 1
     } else {
         loop {
+            const argStart = pos
             const arg = walkExpr(
                 inout prog,
                 inout interner,
@@ -1386,7 +2052,51 @@ func walkCall(
                 1,
                 true
             )
+            if argc == 0 && isRawPtrOp(calleeName) && !isVague(c, arg.ty) && kindOf(
+                c,
+                arg.ty
+            ) !=.Ptr {
+                emitTok(inout c, .InvalidPointerOp, arg.sym, at)
+            }
+            if argc == 0 && strEq(calleeName, "ptrWrite") && kindOf(c, arg.ty) ==.Ptr && !poolGet(
+                c,
+                arg.ty
+            ).isMut {
+                emitTok(inout c, .InvalidPointerOp, arg.sym, at)
+            }
             checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+            let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
+            if itemIdx != NO_ITEM {
+                const callItem = c.items[itemIdx.toUsize()]
+                const pidx = callItem.paramStart + argc
+                if pidx < paramSpan(c, callItem) && c.params[pidx].mode ==.Inout {
+                    isInoutArg = true
+                }
+            }
+            if isInoutArg {
+                let idxCode: u32 = NO_IDX_CODE
+                for t in argStart..pos {
+                    if tokIs(c.src, c.toks, t, "[") {
+                        let q = t + 1
+                        skipTrivia(c.toks, inout q)
+                        let close = q + 1
+                        skipTrivia(c.toks, inout close)
+                        if q < pos && c.toks[q].kind ==.IntLit && close < pos && tokIs(
+                            c.src,
+                            c.toks,
+                            close,
+                            "]"
+                        ) {
+                            idxCode = intLitValue(c, q).toU32()
+                        } else {
+                            idxCode = DYN_IDX_CODE
+                        }
+                    }
+                }
+                inoutRoots.push(arg.sym)
+                inoutMembers.push(arg.member)
+                inoutIdxCode.push(idxCode)
+            }
             argc += 1
             skipTrivia(c.toks, inout pos)
             if pos < c.toks.len && tokIs(c.src, c.toks, pos, ",") {
@@ -1401,9 +2111,45 @@ func walkCall(
             pos += 1
         }
     }
-    return finishCall(inout interner, inout c, callee, itemIdx, argc, at)
+    let exclusivityBad = false
+    for i in 0..inoutRoots.len() {
+        for j in 0..i {
+            const ri = inoutRoots.asSlice()[i]
+            const rj = inoutRoots.asSlice()[j]
+            if ri != 0 && ri == rj {
+                const mi = inoutMembers.asSlice()[i]
+                const mj = inoutMembers.asSlice()[j]
+                const ii = inoutIdxCode.asSlice()[i]
+                const ij = inoutIdxCode.asSlice()[j] // A bare root conflicts with anything on the same root. Two
+                // projections conflict when they touch the same field, when
+                // either index is dynamic, or when constant indices coincide.
+                if (mi == 0 && ii == NO_IDX_CODE) || (mj == 0 && ij == NO_IDX_CODE) {
+                    exclusivityBad = true
+                } else if ii == DYN_IDX_CODE || ij == DYN_IDX_CODE {
+                    exclusivityBad = true
+                } else if ii != NO_IDX_CODE && ij != NO_IDX_CODE {
+                    if ii == ij {
+                        exclusivityBad = true
+                    }
+                } else if mi == mj {
+                    exclusivityBad = true
+                }
+            }
+        }
+    }
+    if exclusivityBad {
+        emitTok(inout c, .ExclusivityViolation, 0, at)
+    }
+    return finishCall(
+        inout prog,
+        inout interner,
+        inout c,
+        callee,
+        itemIdx,
+        argc,
+        at
+    )
 }
-
 func checkCallArg(
     inout prog: SemaProgram,
     inout c: BCtx,
@@ -1428,6 +2174,19 @@ func checkCallArg(
     if p.tyId != TY_NONE && !compat(inout prog, c, p.tyId, arg.ty) {
         emitTok(inout c, .TypeMismatch, p.nameSym, at)
     }
+    const pn = poolGet(c, p.tyId)
+    if pn.kind ==.TypeParam {
+        const iface = boundIfaceOfItem(prog, itemIdx, pn.data)
+        if iface != 0 {
+            const ifaceItem = findNamed(c, iface, true)
+            if ifaceItem != NO_ITEM && kindOf(c, arg.ty) ==.Aggregate {
+                const target = poolGet(c, arg.ty).data
+                if !typeImplements(c, target, ifaceItem) {
+                    emitTok(inout c, .UnsatisfiedGenericBound, p.nameSym, at)
+                }
+            }
+        }
+    }
     if p.mode ==.Inout {
         requireMutable(inout c, arg.sym, at)
         requireLive(inout c, arg.sym, at)
@@ -1438,7 +2197,11 @@ func checkCallArg(
     }
 }
 
+// A unit constructor call (`Meter(5.0)`, `Position(1.0)`) has the unit's own
+// type as its value: the argument is the backing scalar, checked by the call
+// argument walk like any other numeric conversion.
 func finishCall(
+    inout prog: SemaProgram,
     inout interner: Interner,
     inout c: BCtx,
     callee: EInfo,
@@ -1447,6 +2210,18 @@ func finishCall(
     at: usize
 ): EInfo ! Alloc {
     if itemIdx == NO_ITEM {
+        if callee.typeName != NO_ITEM && callee.typeName.toUsize() < c.items.len && c.items[callee.typeName.toUsize()].kind == HirItemKind.Unit {
+            return litE(internTy(
+                inout prog,
+                inout c,
+                namedTy(.Aggregate, callee.typeName)
+            ))
+        }
+        // Raw-only operations used outside a raw block. Raw blocks are walked
+        // with rawDepth raised, so anything seen at depth zero is outside one.
+        if c.rawDepth == 0 && callee.member == 0 && callee.sym != 0 && isRawPtrOp(interner.resolve(callee.sym)) {
+            emitTok(inout c, .RawRequiresRawContext, callee.sym, at)
+        }
         const name = if callee.member != 0 {
             callee.member
         } else {
@@ -1459,6 +2234,12 @@ func finishCall(
         return blankE()
     }
     const it = c.items[itemIdx.toUsize()]
+    if it.vis == Visibility.Private && it.modIdx != c.modIdx {
+        emitTok(inout c, .PrivateImport, it.nameSym, at)
+    }
+    if it.kind == HirItemKind.ExternFunc && c.rawDepth == 0 {
+        emitTok(inout c, .RawRequiresRawContext, it.nameSym, at)
+    }
     if argc != it.paramCount {
         emitTok(inout c, .TypeMismatch, it.nameSym, at)
     }
@@ -1467,19 +2248,46 @@ func finishCall(
             requireMutable(inout c, callee.sym, at)
             requireLive(inout c, callee.sym, at)
         }
-        if it.recvMode ==.Move && callee.bare {
-            const slot = findLocal(c, callee.sym)
-            noteConsume(inout c, slot)
+        if it.recvMode ==.Move {
+            if callee.placeRoot {
+                const slot = findLocal(c, callee.sym)
+                if slot < c.localTop {
+                    if !callee.moved {
+                        emitTok(
+                            inout c,
+                            .ImplicitCopyOfMoveOnly,
+                            callee.member,
+                            at
+                        )
+                    }
+                    noteConsume(inout c, slot)
+                }
+            }
         }
+    }
+    const need = it.transEff
+    if (need & ~c.fnDeclaredEff) != 0 {
+        emitTok(inout c, .UnhandledEffect, it.nameSym, at)
     }
     const ty = if it.retTy == TY_NONE {
         TY_UNKNOWN
     } else {
         it.retTy
     }
-    return litE(ty)
+    let out = litE(ty)
+    out.fallible = it.errTy != TY_NONE // A slice or pointer returned by a method on an owned local is a view into
+    // it; a view into a borrowed receiver (`this` in an `in` method) is not.
+    if callee.member != 0 && callee.sym != 0 {
+        const rtag = kindOf(c, ty)
+        if rtag ==.Slice || rtag ==.Ptr {
+            const slot = findLocal(c, callee.sym)
+            if slot < c.localTop && c.locals.asSlice()[slot].isLinear {
+                out.prov =.Local
+            }
+        }
+    }
+    return out
 }
-
 // ------------------------------------------------------------------ operators
 func walkBinaryTail(
     inout prog: SemaProgram,
@@ -1523,6 +2331,25 @@ func walkBinaryTail(
             prec
         } else {
             prec + 1
+        }
+        if (strEq(op, "<<") || strEq(op, ">>")) && !isVague(c, lhs.ty) {
+            const width = intBitWidth(c, lhs.ty)
+            if width > 0 {
+                let p = next + 1
+                skipTrivia(c.toks, inout p)
+                let neg = false
+                if p < c.toks.len && tokIs(c.src, c.toks, p, "-") {
+                    neg = true
+                    p += 1
+                    skipTrivia(c.toks, inout p)
+                }
+                if p < c.toks.len && c.toks[p].kind ==.IntLit {
+                    const sv = intLitValue(c, p)
+                    if neg || sv >= width.toU64() {
+                        emitTok(inout c, .UncheckedShift, lhs.sym, next)
+                    }
+                }
+            }
         }
         const rhs = walkExpr(
             inout prog,
@@ -1574,6 +2401,45 @@ func applyBinary(
     if isRangeOp(op) {
         return litE(TY_UNKNOWN)
     }
+    if isCheckedArith(op) {
+        const inner = unifyBranchTypes(prog.pool, lhs.ty, rhs.ty)
+        return litE(internTy(
+            inout prog,
+            inout c,
+            wrappedTy(.Option, inner, 0, false)
+        ))
+    }
+    const bitwise = strEq(op, "&") || strEq(op, "|") || strEq(op, "^") || strEq(
+        op,
+        "<<"
+    ) || strEq(op, ">>")
+    if bitwise && (isFloatKindOf(c, lhs.ty) || isFloatKindOf(c, rhs.ty) || lhs.ty == TY_FLOATLIT || rhs.ty == TY_FLOATLIT) {
+        emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        return litE(TY_I32)
+    }
+    if !isVague(c, lhs.ty) && !isVague(c, rhs.ty) && lhs.ty != rhs.ty && lhs.ty != TY_INTLIT && rhs.ty != TY_INTLIT && lhs.ty != TY_FLOATLIT && rhs.ty != TY_FLOATLIT && isIntKindOf(
+        c,
+        lhs.ty
+    ) && isIntKindOf(c, rhs.ty) {
+        emitTok(inout c, .ImplicitNumericConv, lhs.sym, at)
+    }
+    if strEq(op, "??") && !isVague(c, lhs.ty) && kindOf(c, lhs.ty) !=.Option {
+        emitTok(inout c, .ExpectedOptional, lhs.sym, at)
+    }
+    const lu = unitItemOfTy(c, lhs.ty)
+    const ru = unitItemOfTy(c, rhs.ty)
+    if lu != NO_ITEM || ru != NO_ITEM {
+        if isCmpOp(op) || strEq(op, "+") || strEq(op, "-") {
+            checkUnitOperands(inout prog, inout c, lu, ru, lhs, rhs, at, op)
+        } else if strEq(op, "*") || strEq(op, "/") {
+            if (lu != NO_ITEM && isAffineUnit(prog.pool, lu)) || (ru != NO_ITEM && isAffineUnit(
+                prog.pool,
+                ru
+            )) {
+                emitTok(inout c, .InvalidAffineUnitOp, lhs.sym, at)
+            }
+        }
+    }
     if strEq(op, "catch") || strEq(op, "??") {
         // Both unwrap their left operand (Option<T> / Result<T, _>) and fall
         // back to the right operand, so the result is the payload type.
@@ -1613,6 +2479,19 @@ func checkAssignment(
         emitTok(inout c, .TypeMismatch, lhs.sym, at)
     }
     if !lhs.bare {
+        // Field overwrite: replacing a still-live linear field drops its value.
+        if lhs.owner != NO_ITEM && lhs.member != 0 && !rhs.moved && lhs.sym != 0 {
+            const oidx = lhs.owner.toUsize()
+            if oidx < c.items.len {
+                const fty = fieldTyByName(c, lhs.owner, lhs.member)
+                if fty != TY_UNKNOWN && isLinearTy(c, fty) {
+                    const slot = findLocal(c, lhs.sym)
+                    if slot < c.localTop && c.locals.asSlice()[slot].state ==.Live {
+                        emitTok(inout c, .LinearLeak, lhs.sym, at)
+                    }
+                }
+            }
+        }
         return
     }
     const idx = findLocal(c, lhs.sym)
@@ -1705,6 +2584,12 @@ func walkStmt(
         return walkReturn(inout prog, inout interner, inout c, inout pos)
     }
     if tokIs(c.src, c.toks, pos, "throw") {
+        if c.deferMode != DEF_NORMAL {
+            emitTok(inout c, .ControlFlowEscapesDefer, 0, pos)
+        }
+        if c.fnErrTy == TY_NONE {
+            emitTok(inout c, .UnhandledEffect, 0, pos)
+        }
         pos += 1
         skipTrivia(c.toks, inout pos)
         const _ = walkExpr(inout prog, inout interner, inout c, inout pos, 1, true)
@@ -1716,6 +2601,11 @@ func walkStmt(
         pos,
         "continue"
     ) {
+        if c.loopDepth == 0 {
+            emitTok(inout c, .BreakOutsideLoop, 0, pos)
+        } else if c.deferMode != DEF_NORMAL && c.loopDepth <= c.deferLoopDepth {
+            emitTok(inout c, .ControlFlowEscapesDefer, 0, pos)
+        }
         pos += 1
         return SRes { ty: TY_NONE, diverges: true }
     }
@@ -1834,6 +2724,15 @@ func walkVar(
     if asgn < c.toks.len && asgn < c.endTok && tokIs(c.src, c.toks, asgn, "=") {
         pos = asgn + 1
         skipTrivia(c.toks, inout pos)
+        const initStart = pos
+        if annTy == TY_NONE && pos < c.toks.len && pos < c.endTok && tokIs(
+            c.src,
+            c.toks,
+            pos,
+            "."
+        ) {
+            emitTok(inout c, .TypeMismatch, nameSym, pos)
+        }
         const init = walkExpr(
             inout prog,
             inout interner,
@@ -1844,6 +2743,23 @@ func walkVar(
         )
         initTy = init.ty
         initProv = init.prov
+        if init.fallible {
+            emitTok(inout c, .UnhandledErrorCall, nameSym, kwIdx)
+        }
+        if isArrayTy(c, annTy) && initStart < c.toks.len && tokIs(
+            c.src,
+            c.toks,
+            initStart,
+            "["
+        ) {
+            const ann = poolGet(c, annTy)
+            if (ann.data & ARRAY_LEN_PARAM) == 0 {
+                const count = arrayLitCount(c, initStart)
+                if count != ann.data.toU64() {
+                    emitTok(inout c, .ArrayLenMismatch, nameSym, kwIdx)
+                }
+            }
+        }
         if annTy != TY_NONE && annTy != TY_UNKNOWN && !compat(
             inout prog,
             c,
@@ -1900,6 +2816,9 @@ func walkReturn(
     inout pos: usize
 ): SRes ! Alloc {
     const kwIdx = pos
+    if c.deferMode != DEF_NORMAL {
+        emitTok(inout c, .ControlFlowEscapesDefer, 0, pos)
+    }
     pos += 1
     const kwEnd = pos
     skipInline(c.toks, inout pos)
@@ -1912,6 +2831,9 @@ func walkReturn(
     ) && !tokIs(c.src, c.toks, pos, ";") {
         hasVal = true
         const v = walkExpr(inout prog, inout interner, inout c, inout pos, 1, true)
+        if v.fallible {
+            emitTok(inout c, .UnhandledErrorCall, 0, kwIdx)
+        }
         if c.fnRetTy != TY_VOID {
             if !compat(inout prog, c, c.fnRetTy, v.ty) {
                 emitTok(inout c, .TypeMismatch, 0, kwIdx)
@@ -1962,6 +2884,9 @@ func walkGuard(
                 1,
                 false
             )
+            if !isVague(c, v.ty) && kindOf(c, v.ty) !=.Option {
+                emitTok(inout c, .ExpectedOptional, v.sym, nameTok)
+            }
             let ty = v.ty
             if kindOf(c, ty) ==.Option {
                 ty = elemTy(c, ty)
@@ -1987,7 +2912,10 @@ func walkGuard(
         pos += 1
         skipTrivia(c.toks, inout pos)
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, "{") {
-            const _ = walkBlock(inout prog, inout interner, inout c, inout pos)
+            const er = walkBlock(inout prog, inout interner, inout c, inout pos)
+            if !er.diverges {
+                emitTok(inout c, .GuardElseMustDiverge, 0, kwIdx)
+            }
         }
     }
     return noDiv()
@@ -2003,17 +2931,20 @@ func walkDefer(
     pos += 1
     skipTrivia(c.toks, inout pos)
     const saved = c.deferMode
+    const savedLoop = c.deferLoopDepth
     c.deferMode = if isErr {
         DEF_ERR
     } else {
         DEF_DEFER
     }
+    c.deferLoopDepth = c.loopDepth
     if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "{") {
         const _ = walkBlock(inout prog, inout interner, inout c, inout pos)
     } else {
         const _ = walkExpr(inout prog, inout interner, inout c, inout pos, 1, true)
     }
     c.deferMode = saved
+    c.deferLoopDepth = savedLoop
     return noDiv()
 }
 
@@ -2041,7 +2972,7 @@ func walkFor(
     skipTrivia(c.toks, inout pos)
     const outerTop = c.localTop
     if nameSym != 0 {
-        bindLocal(inout c, nameSym, TY_UNKNOWN, true, .Global, bindByte)
+        bindLocal(inout c, nameSym, TY_UNKNOWN, false, .Global, bindByte)
     }
     walkLoopBody(inout prog, inout interner, inout c, inout pos)
     c.localTop = outerTop
@@ -2073,6 +3004,9 @@ func walkIf(
         }
     }
     const cond = walkExpr(inout prog, inout interner, inout c, inout pos, 1, false)
+    if binding && !isVague(c, cond.ty) && kindOf(c, cond.ty) !=.Option {
+        emitTok(inout c, .ExpectedOptional, cond.sym, kwIdx)
+    }
     if !binding && !condOk(c, cond.ty) {
         emitTok(inout c, .CondNotBool, cond.sym, kwIdx)
     }
@@ -2105,11 +3039,13 @@ func walkIf(
     restoreStates(inout c, pre)
     let elseTy = TY_UNKNOWN
     let elseDiv = true
+    let hasElse = false
     let alt = pos
     skipTrivia(c.toks, inout alt)
     if alt < c.toks.len && alt <= c.endTok && tokIs(c.src, c.toks, alt, "else") {
         pos = alt + 1
         elseDiv = false
+        hasElse = true
         skipTrivia(c.toks, inout pos)
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, "if") {
             const r = walkIf(inout prog, inout interner, inout c, inout pos)
@@ -2125,7 +3061,18 @@ func walkIf(
     defer {
         (move elseStates).free()
     }
-    joinIfStates(inout c, pre, thenStates, elseStates, thenDiv, elseDiv)
+    joinIfStates(inout c, pre, thenStates, elseStates, thenDiv, elseDiv) // A missing else is a live fallthrough path: consuming a linear value only
+    // in the then branch is the asymmetric case.
+    if !hasElse && !thenDiv {
+        for i in 0..nTrack {
+            const a = thenStates.asSlice()[i]
+            const b = pre.asSlice()[i]
+            const lv = c.locals.asSlice()[i]
+            if a != b && lv.isLinear {
+                emitTok(inout c, .AsymmetricLinearBranch, lv.sym, kwIdx)
+            }
+        }
+    }
     if binding {
         c.localTop = outerTop
     }
@@ -2141,7 +3088,6 @@ func walkIf(
     }
     return SRes { ty: ty, diverges: thenDiv && elseDiv }
 }
-
 // Only branches that fall through may retire a binding in the continuation; a
 // disagreement leaves it live instead of inventing a maybe-state.
 func joinIfStates(
@@ -2151,7 +3097,7 @@ func joinIfStates(
     elseS: List<OwnState>,
     thenDiv: bool,
     elseDiv: bool
-) {
+) ! Alloc {
     const n = pre.len()
     const top = if n < c.localTop {
         n
@@ -2168,6 +3114,9 @@ func joinIfStates(
         } else if !thenDiv && !elseDiv {
             const a = thenS.asSlice()[i]
             const b = elseS.asSlice()[i]
+            if a != b && v.isLinear {
+                emitTok(inout c, .AsymmetricLinearBranch, v.sym, 0)
+            }
             next = if a == b {
                 a
             } else {
@@ -2178,19 +3127,365 @@ func joinIfStates(
     }
 }
 
+// ------------------------------------------------------------------ switch support
+func emptyPat(): PatScan => PatScan {
+    kind: SP_OTHER,
+    lo: 0,
+    hi: 0,
+    variantSym: 0,
+    bindStart: 0,
+    bindCount: 0,
+    inverted: false
+}
+
+// Value of a byte literal token (`b'x'`, `b'\n'`).
+func byteLitValue(c: BCtx, idx: usize): u64 {
+    if idx >= c.toks.len {
+        return 0
+    }
+    const t = c.toks[idx]
+    let i = t.start
+    const end = t.start + t.len
+    while i < end && c.src[i] != b'\'' {
+        i += 1
+    }
+    if i >= end {
+        return 0
+    }
+    i += 1
+    if i >= end {
+        return 0
+    }
+    if c.src[i] == b'\\' && i + 1 < end {
+        const e = c.src[i + 1]
+        return switch e {
+            b'n' => 10
+            b't' => 9
+            b'r' => 13
+            b'0' => 0
+            b'\\' => 92
+            b'\'' => 39
+            _ => e.toU64()
+        }
+    }
+    return c.src[i].toU64()
+}
+
+// Reads one integer pattern (optionally negated) and advances past it.
+func scanIntPat(c: BCtx, inout pos: usize): u64 {
+    let neg = false
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, "-") {
+        neg = true
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+    }
+    let v: u64 = 0
+    if pos < c.toks.len {
+        if c.toks[pos].kind ==.IntLit {
+            v = intLitValue(c, pos)
+            pos += 1
+        } else if c.toks[pos].kind ==.ByteLit {
+            v = byteLitValue(c, pos)
+            pos += 1
+        }
+    }
+    if neg {
+        const zero: u64 = 0
+        return zero -% v
+    }
+    return v
+}
+
+// `(a, b)` payload bindings after a variant pattern; records each bound name and
+// returns how many, advancing past the list.
+func scanBindings(c: BCtx, inout pos: usize, inout binds: List<u32>): u32 ! Alloc {
+    let p = pos
+    skipTrivia(c.toks, inout p)
+    if p >= c.toks.len || !tokIs(c.src, c.toks, p, "(") {
+        return 0
+    }
+    p += 1
+    let count: u32 = 0
+    let depth: i32 = 0
+    while p < c.toks.len {
+        skipTrivia(c.toks, inout p)
+        if p >= c.toks.len {
+            break
+        }
+        if tokIs(c.src, c.toks, p, ")") {
+            if depth == 0 {
+                p += 1
+                break
+            }
+            depth -= 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, "(") || tokIs(c.src, c.toks, p, "[") || tokIs(
+            c.src,
+            c.toks,
+            p,
+            "{"
+        ) {
+            depth += 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, ",") {
+            p += 1
+            continue
+        }
+        if depth == 0 && (c.toks[p].kind ==.Ident || c.toks[p].kind ==.Keyword) {
+            binds.push(c.toks[p].sym)
+            count += 1
+        }
+        p += 1
+    }
+    pos = p
+    return count
+}
+
+// Skips one pattern while recording the facts the switch checks need.
+func scanPattern(
+    c: BCtx,
+    inout pos: usize,
+    inout ps: PatScan,
+    inout binds: List<u32>
+) ! Alloc {
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok {
+        return
+    }
+    const t = c.toks[pos]
+    if t.kind ==.Ident && strEq(tokText(c.src, t), "_") {
+        pos += 1
+        ps.kind = SP_WILD
+        return
+    }
+    if tokIs(c.src, c.toks, pos, "true") || tokIs(c.src, c.toks, pos, "false") {
+        ps.kind = SP_BOOL
+        ps.lo = if tokIs(c.src, c.toks, pos, "true") {
+            1
+        } else {
+            0
+        }
+        pos += 1
+        return
+    }
+    if t.kind ==.IntLit || t.kind ==.ByteLit || tokIs(c.src, c.toks, pos, "-") {
+        ps.kind = SP_INT
+        ps.lo = scanIntPat(c, inout pos)
+        let p = pos
+        skipTrivia(c.toks, inout p)
+        if p < c.toks.len && isRangeOp(tokText(c.src, c.toks[p])) {
+            const inclusive = strEq(tokText(c.src, c.toks[p]), "..=")
+            pos = p + 1
+            skipTrivia(c.toks, inout pos)
+            ps.hi = scanIntPat(c, inout pos)
+            ps.kind = SP_RANGE
+            ps.inverted = if inclusive {
+                ps.lo > ps.hi
+            } else {
+                ps.lo >= ps.hi
+            }
+        }
+        return
+    }
+    if t.kind ==.StringLit {
+        ps.kind = SP_STR
+        pos += 1
+        return
+    }
+    if tokIs(c.src, c.toks, pos, ".") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && pos < c.endTok {
+            ps.kind = SP_VARIANT
+            ps.variantSym = c.toks[pos].sym
+            pos += 1
+            ps.bindStart = binds.len().toU32()
+            ps.bindCount = scanBindings(c, inout pos, inout binds)
+        }
+        return
+    }
+    if t.kind ==.Ident || t.kind ==.Keyword {
+        pos += 1
+        let dot = pos
+        skipTrivia(c.toks, inout dot)
+        if dot + 1 < c.toks.len && tokIs(c.src, c.toks, dot, ".") {
+            let after = dot + 1
+            skipTrivia(c.toks, inout after)
+            if after < c.toks.len && (c.toks[after].kind ==.Ident || c.toks[after].kind ==.Keyword) {
+                pos = after + 1
+                ps.kind = SP_VARIANT
+                ps.variantSym = c.toks[after].sym
+                ps.bindStart = binds.len().toU32()
+                ps.bindCount = scanBindings(c, inout pos, inout binds)
+                return
+            }
+        }
+        return
+    }
+    pos += 1
+}
+
+func enumVariantTotal(c: BCtx, enumItem: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return 0
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let n: u32 = 0
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+func enumVariantIndexOf(c: BCtx, enumItem: u32, variantSym: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return NO_ITEM
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if c.fields[j].nameSym == variantSym {
+                return idx
+            }
+            idx += 1
+        }
+    }
+    return NO_ITEM
+}
+
+// Type of the `field`-th payload field of `variant`, or TY_NONE.
+func enumVariantPayloadTy(c: BCtx, enumItem: u32, variant: u32, field: u32): TyId {
+    if enumItem.toUsize() >= c.items.len {
+        return TY_NONE
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    let fld: u32 = 0
+    let inVariant = false
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if inVariant {
+                return TY_NONE
+            }
+            if idx == variant {
+                inVariant = true
+            }
+            idx += 1
+        } else if inVariant {
+            if fld == field {
+                return c.fields[j].tyId
+            }
+            fld += 1
+        }
+    }
+    return TY_NONE
+}
+
+// A value whose bits cannot simply be duplicated: linear resources, and class
+// values (reference-owning, move-only). Plain structs of copyable fields are not.
+func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
+    if isLinearTy(c, ty) {
+        return true
+    }
+    const n = poolGet(c, ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        if idx < c.items.len {
+            const k = c.items[idx].kind
+            return k == HirItemKind.Class || k == HirItemKind.LinearClass
+        }
+    }
+    return false
+}
+
+func enumVariantPayloadCount(c: BCtx, enumItem: u32, variant: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return 0
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    let count: u32 = 0
+    let inVariant = false
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if inVariant {
+                return count
+            }
+            if idx == variant {
+                inVariant = true
+            }
+            idx += 1
+        } else if inVariant {
+            count += 1
+        }
+    }
+    if inVariant {
+        return count
+    }
+    return 0
+}
+
+func distinctCount(values: List<u32>): u32 {
+    const sl = values.asSlice()
+    let n: u32 = 0
+    for i in 0..sl.len {
+        let dup = false
+        for k in 0..i {
+            if sl[k] == sl[i] {
+                dup = true
+            }
+        }
+        if !dup {
+            n += 1
+        }
+    }
+    return n
+}
+
 func walkSwitch(
     inout prog: SemaProgram,
     inout interner: Interner,
     inout c: BCtx,
     inout pos: usize
 ): SRes ! Alloc {
+    const switchTok = pos
     pos += 1
     skipTrivia(c.toks, inout pos)
+    let scrutMoved = false
     if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "move") {
+        scrutMoved = true
         pos += 1
         skipTrivia(c.toks, inout pos)
     }
-    const _ = walkExpr(inout prog, inout interner, inout c, inout pos, 1, false)
+    const scrut = walkExpr(
+        inout prog,
+        inout interner,
+        inout c,
+        inout pos,
+        1,
+        false
+    ) // What the patterns are matched against, for the exhaustiveness rules.
+    let scrutKind: u32 = 0
+    let enumItem: u32 = NO_ITEM
+    if kindOf(c, scrut.ty) ==.Enum {
+        enumItem = poolGet(c, scrut.ty).data
+        scrutKind = 1
+    } else if scrut.ty == TY_BOOL {
+        scrutKind = 2
+    } else if strLike(c, scrut.ty) {
+        scrutKind = 3
+    }
     skipTrivia(c.toks, inout pos)
     if pos >= c.toks.len || !tokIs(c.src, c.toks, pos, "{") {
         return noDiv()
@@ -2201,6 +3496,29 @@ func walkSwitch(
     defer {
         (move pre).free()
     }
+    let covered = List<u32>.new()
+    defer {
+        (move covered).free()
+    }
+    let binds = List<u32>.new()
+    defer {
+        (move binds).free()
+    }
+    let armMoved = List<u8>.withCapacity(nTrack)
+    defer {
+        (move armMoved).free()
+    }
+    let armLive = List<u8>.withCapacity(nTrack)
+    defer {
+        (move armLive).free()
+    }
+    for i in 0..nTrack {
+        armMoved.push(0)
+        armLive.push(0)
+    }
+    let hasWild = false
+    let seenTrue = false
+    let seenFalse = false
     let valueTy = TY_VOID
     let armCount: usize = 0
     let liveArms: usize = 0
@@ -2217,6 +3535,9 @@ func walkSwitch(
         const armStart = pos
         const base = c.localTop
         c.depth += 1
+        let armWild = false
+        let armTrue = false
+        let armFalse = false
         let scanning = true
         while scanning {
             skipTrivia(c.toks, inout pos)
@@ -2230,11 +3551,83 @@ func walkSwitch(
                 pos += 1
             } else {
                 const beforePat = pos
-                skipPattern(inout c, inout pos)
+                let ps = emptyPat()
+                scanPattern(inout c, inout pos, inout ps, inout binds)
                 if pos == beforePat {
                     pos += 1
                 }
+                if ps.kind == SP_WILD {
+                    armWild = true
+                }
+                if ps.kind == SP_BOOL {
+                    if ps.lo != 0 {
+                        armTrue = true
+                    } else {
+                        armFalse = true
+                    }
+                }
+                if ps.inverted {
+                    emitTok(inout c, .TypeMismatch, 0, beforePat)
+                }
+                if ps.kind == SP_VARIANT && enumItem != NO_ITEM {
+                    const vi = enumVariantIndexOf(c, enumItem, ps.variantSym)
+                    if vi != NO_ITEM {
+                        covered.push(vi)
+                        const payload = enumVariantPayloadCount(c, enumItem, vi)
+                        if ps.bindCount != payload {
+                            emitTok(
+                                inout c,
+                                .PatternArityMismatch,
+                                ps.variantSym,
+                                beforePat
+                            )
+                        }
+                        for bi in 0..ps.bindCount.toUsize() {
+                            const bindAt = ps.bindStart.toUsize() + bi
+                            if bindAt >= binds.len() {
+                                break
+                            }
+                            const bindSym = binds.asSlice()[bindAt]
+                            const fldTy = enumVariantPayloadTy(
+                                c,
+                                enumItem,
+                                vi,
+                                bi.toU32()
+                            )
+                            if fldTy == TY_NONE || fldTy == TY_UNKNOWN {
+                                continue
+                            }
+                            const discarded = strEq(
+                                interner.resolve(bindSym),
+                                "_"
+                            )
+                            if discarded && isLinearTy(c, fldTy) {
+                                emitTok(inout c, .LinearLeak, bindSym, beforePat)
+                            }
+                            if !discarded && !scrutMoved && isMoveOnlyTy(c, fldTy) {
+                                emitTok(
+                                    inout c,
+                                    .ImplicitCopyOfMoveOnly,
+                                    bindSym,
+                                    beforePat
+                                )
+                            }
+                        }
+                    }
+                }
             }
+        }
+        if hasWild {
+            emitTok(inout c, .UnreachableSwitchArm, 0, armStart)
+        }
+        if armWild {
+            hasWild = true
+        }
+        if armTrue {
+            seenTrue = true
+        }
+        if armFalse {
+            seenFalse = true
         }
         if pos < c.toks.len && tokIs(c.src, c.toks, pos, "=>") {
             pos += 1
@@ -2277,6 +3670,14 @@ func walkSwitch(
                 liveArms += 1
             }
             checkScopeExit(inout c, base)
+            for i in 0..nTrack {
+                const st = c.locals.asSlice()[i].state
+                if st ==.Moved || st ==.DeferredConsume {
+                    const _ = armMoved.set(i, 1)
+                } else {
+                    const _ = armLive.set(i, 1)
+                }
+            }
             c.localTop = base
             restoreStates(inout c, pre)
             c.depth -= 1
@@ -2287,6 +3688,25 @@ func walkSwitch(
         }
         if pos == armStart {
             pos += 1
+        }
+    }
+    for i in 0..nTrack {
+        const v = c.locals.asSlice()[i]
+        if v.isLinear && armMoved.asSlice()[i] == 1 && armLive.asSlice()[i] == 1 {
+            emitTok(inout c, .AsymmetricLinearBranch, v.sym, switchTok)
+        }
+    }
+    if !hasWild {
+        if scrutKind == 1 && enumItem != NO_ITEM {
+            if distinctCount(covered) < enumVariantTotal(c, enumItem) {
+                emitTok(inout c, .NonExhaustiveSwitch, 0, switchTok)
+            }
+        } else if scrutKind == 2 {
+            if !(seenTrue && seenFalse) {
+                emitTok(inout c, .NonExhaustiveSwitch, 0, switchTok)
+            }
+        } else if scrutKind == 3 {
+            emitTok(inout c, .NonExhaustiveSwitch, 0, switchTok)
         }
     }
     const diverges = armCount > 0 && divergingArms == armCount
@@ -2429,6 +3849,9 @@ func findArrow(c: BCtx, funcNode: SyntaxNode): usize {
 
 func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
     const it = c.items[c.itemIdx.toUsize()]
+    c.fnDeclaredEff = it.declaredEff
+    c.fnErrTy = it.errTy
+    c.rawDepth = 0
     c.fnRetTy = if it.retTy == TY_NONE {
         TY_UNKNOWN
     } else {
@@ -2471,6 +3894,121 @@ func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
         bindLocal(inout c, p.nameSym, ty, p.mode !=.In, prov, 0)
     }
 }
+// Collects the `inout(x, y)` receiver projection and the `T: Iface` bounds of a
+// function signature.
+func scanProjection(inout c: BCtx, funcNode: SyntaxNode) ! Alloc {
+    c.projectionActive = false
+    c.projectionFields.clear()
+    c.boundParam.clear()
+    c.boundIface.clear()
+    const stop = nodeEnd(funcNode)
+    let p = funcNode.firstTok
+    let depth: i32 = 0
+    let lastIdent: u32 = 0
+    while p < stop && p < c.toks.len {
+        if tokIs(c.src, c.toks, p, "{") || tokIs(c.src, c.toks, p, "=>") {
+            break
+        }
+        if tokIs(c.src, c.toks, p, "<") {
+            depth += 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, ">") || tokIs(c.src, c.toks, p, ">>") {
+            if depth > 0 {
+                depth -= 1
+            }
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, "inout") {
+            let q = p + 1
+            skipTrivia(c.toks, inout q)
+            if q < c.toks.len && tokIs(c.src, c.toks, q, "(") {
+                c.projectionActive = true
+                q += 1
+                while q < c.toks.len && !tokIs(c.src, c.toks, q, ")") {
+                    if c.toks[q].kind ==.Ident || c.toks[q].kind ==.Keyword {
+                        c.projectionFields.push(c.toks[q].sym)
+                    }
+                    q += 1
+                }
+            }
+        }
+        if depth > 0 && (c.toks[p].kind ==.Ident || c.toks[p].kind ==.Keyword) {
+            lastIdent = c.toks[p].sym
+        }
+        if depth > 0 && tokIs(c.src, c.toks, p, ":") && lastIdent != 0 {
+            let q = p + 1
+            skipTrivia(c.toks, inout q)
+            if q < c.toks.len && (c.toks[q].kind ==.Ident || c.toks[q].kind ==.Keyword) {
+                const iface = findNamed(c, c.toks[q].sym, true)
+                if iface != NO_ITEM {
+                    const paramIdx = genericIndex(c, lastIdent)
+                    if paramIdx >= 0 {
+                        c.boundParam.push(paramIdx.toU32())
+                        c.boundIface.push(iface)
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+// Index of a generic parameter spelling in the current item's parameter list.
+func genericIndex(c: BCtx, sym: u32): i32 {
+    if c.itemIdx.toUsize() >= c.items.len {
+        return -1
+    }
+    const it = c.items[c.itemIdx.toUsize()]
+    for i in 0..it.genericCount {
+        if it.genericStart + i < c.genParams.len && c.genParams[it.genericStart + i] == sym {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+func boundIfaceOf(c: BCtx, paramIdx: u32): u32 {
+    const ps = c.boundParam.asSlice()
+    const is = c.boundIface.asSlice()
+    for i in 0..ps.len {
+        if ps[i] == paramIdx && i < is.len {
+            return is[i]
+        }
+    }
+    return NO_ITEM
+}
+
+// Whether `itemIdx` defines every method an interface requires.
+func typeImplements(c: BCtx, itemIdx: u32, ifaceIdx: u32): bool {
+    if itemIdx.toUsize() >= c.items.len || ifaceIdx.toUsize() >= c.items.len {
+        return true
+    }
+    const iface = c.items[ifaceIdx.toUsize()]
+    const end = fieldSpan(c, iface)
+    for f in iface.fieldStart..end {
+        if c.fields[f].nameSym == 0 {
+            continue
+        }
+        if findMethodOf(c, itemIdx, c.fields[f].nameSym) == NO_ITEM {
+            return false
+        }
+    }
+    return true
+}
+
+func projectionAllows(c: BCtx, sym: u32): bool {
+    const allowed = c.projectionFields.asSlice()
+    for i in 0..allowed.len {
+        if allowed[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
 // Returns true when the walk landed exactly on the end of the body, i.e. it
 // stayed in step with the parser and its findings can be trusted.
 func checkFunctionBody(
@@ -2483,6 +4021,7 @@ func checkFunctionBody(
     const funcEnd = nodeEnd(funcNode)
     c.endTok = funcEnd
     c.deferMode = DEF_NORMAL
+    scanProjection(inout c, funcNode)
     setupSignature(inout prog, inout c)
     const bodyNode = firstChildBlock(c, nodeIdx)
     let pos: usize = 0
@@ -2538,6 +4077,9 @@ export func checkModuleBodies(
         selectors: prog.selectors.asSlice(),
         selectorAliases: prog.selectorAliases.asSlice(),
         tyNodes: prog.pool.nodes.asSlice(),
+        poolAppArgs: prog.pool.appArgs.asSlice(),
+        poolAppArgStarts: prog.pool.appArgStarts.asSlice(),
+        poolAppArgCounts: prog.pool.appArgCounts.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
         diags: List<SemaDiag>.withCapacity(8),
         modIdx: modIdx,
@@ -2547,12 +4089,23 @@ export func checkModuleBodies(
         nullTy: prog.pool.intern(plainTy(.NullLit)),
         thisSym: interner.intern("this"),
         lenSym: interner.intern("len"),
+        ptrSym: interner.intern("ptr"),
         endTok: toks.len,
         depth: 0,
         loopDepth: 0,
+        deferLoopDepth: 0,
+        inMove: false,
         localTop: 0,
         diagTop: 0,
-        deferMode: DEF_NORMAL
+        deferMode: DEF_NORMAL,
+        fnDeclaredEff: 0,
+        fnErrTy: TY_NONE,
+        rawDepth: 0,
+        projectionActive: false,
+        projectionFields: List<u32>.withCapacity(4),
+        genParams: prog.genericParams.asSlice(),
+        boundParam: List<u32>.withCapacity(4),
+        boundIface: List<u32>.withCapacity(4)
     }
     defer {
         (move ctx).free()
