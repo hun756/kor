@@ -30,7 +30,33 @@ import sema.check {
     SemaParam,
     SemaProgram
 }
-import sema.ty { TyId, TyKind, TyNode, TyPool, TY_ERROR, TY_NONE, TY_VOID }
+import sema.ty {
+    TyId,
+    TyKind,
+    TyNode,
+    TyPool,
+    ARRAY_LEN_PARAM,
+    TY_BOOL,
+    TY_ERROR,
+    TY_F32,
+    TY_F64,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_ISIZE,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_USIZE,
+    TY_VOID,
+    constArg,
+    namedTy,
+    plainTy,
+    wrappedTy
+}
 import kir.layout { fieldOffsetOf, fieldOffsets, layoutOf, typeAlignOf, typeSizeOf }
 import kir.mono {
     MonoMethodEntry,
@@ -1282,7 +1308,7 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         return internArray(
             inout m,
             fieldTyKir(inout m, inout c, n.inner, depth + 1),
-            n.data.toU64()
+            resolveArrayLen(c, n.data)
         )
     }
     if n.kind ==.Ptr {
@@ -1358,7 +1384,7 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         return internArray(
             inout m,
             fieldTyKir(inout m, inout c, n.inner, depth + 1),
-            n.data.toU64()
+            resolveArrayLen(c, n.data)
         )
     }
     if n.kind ==.Ptr {
@@ -1386,8 +1412,106 @@ export func tyToKirOf(inout m: KirModule, inout c: LCtx, id: TyId): u32 ! Alloc 
     inout c,
     id,
     0
-) // The parameter (kir_param_from_mono) shape: an `inout` aggregate is exclusive, an
+) // Best-effort reverse of valueTyKir: the sema type a lowered Kir value stands
 
+// for. Used to infer a free generic call's type arguments from its arguments.
+export func semaTyOfKir(inout m: KirModule, inout c: LCtx, kirTy: u32): TyId ! Alloc {
+    const tag = typeTagOf(inout m, kirTy)
+    if tag == NO_TY {
+        return TY_UNKNOWN
+    }
+    if tag == KTY_BOOL {
+        return TY_BOOL
+    }
+    if tag == KTY_I8 {
+        return TY_I8
+    }
+    if tag == KTY_I16 {
+        return TY_I16
+    }
+    if tag == KTY_I32 {
+        return TY_I32
+    }
+    if tag == KTY_I64 {
+        return TY_I64
+    }
+    if tag == KTY_ISIZE {
+        return TY_ISIZE
+    }
+    if tag == KTY_U8 {
+        return TY_U8
+    }
+    if tag == KTY_U16 {
+        return TY_U16
+    }
+    if tag == KTY_U32 {
+        return TY_U32
+    }
+    if tag == KTY_U64 {
+        return TY_U64
+    }
+    if tag == KTY_USIZE {
+        return TY_USIZE
+    }
+    if tag == KTY_F32 {
+        return TY_F32
+    }
+    if tag == KTY_F64 {
+        return TY_F64
+    }
+    const rec = typeRecOf(m, kirTy)
+    if tag == KTY_PTR {
+        return c.pool.intern(wrappedTy(
+            .Ptr,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+        ))
+    }
+    if tag == KTY_SLICE {
+        return c.pool.intern(wrappedTy(
+            .Slice,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+        ))
+    }
+    if tag == KTY_OPTION {
+        return c.pool.intern(wrappedTy(
+            .Option,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            false
+        ))
+    }
+    if tag == KTY_ARRAY {
+        return c.pool.intern(wrappedTy(
+            .Array,
+            semaTyOfKir(inout m, inout c, rec.a),
+            rec.w.toU32(),
+            false
+        ))
+    }
+    if tag == KTY_STRUCT {
+        const monoIdx = c.mono.findTypeByKir(kirTy)
+        if monoIdx != NONE_MONO {
+            return c.mono.types.asSlice()[monoIdx.toUsize()].concreteTyId
+        }
+        const owner = structOwner(m, c, kirTy)
+        if owner != NO_ITEM {
+            if c.items[owner.toUsize()].kind == HirItemKind.Enum {
+                return c.pool.intern(namedTy(TyKind.Enum, owner))
+            }
+            return c.pool.intern(namedTy(.Aggregate, owner))
+        }
+    }
+    if tag == KTY_VOID {
+        return TY_VOID
+    }
+    return TY_UNKNOWN
+}
+
+// The parameter (kir_param_from_mono) shape: an `inout` aggregate is exclusive, an
 // `in` one is read-only, and an `inout` scalar becomes a pointer unless it is
 // already reference-like. `in` is the plain-value case.
 export func paramTyKir(
@@ -3250,6 +3374,25 @@ export func declData(c: LCtx, id: TyId): u32 {
     return c.pool.get(resolved).data
 }
 
+// A TyNode array length may still name a generic parameter
+// (ARRAY_LEN_PARAM | index); the active monomorphization substitution turns it
+// into the concrete count.
+export func resolveArrayLen(c: LCtx, data: u32): u64 {
+    if (data & ARRAY_LEN_PARAM) == 0 {
+        return data.toU64()
+    }
+    const idx = (data & 0x7FFFFFFF).toUsize()
+    if idx >= c.activeSubst.len() {
+        return 0
+    }
+    const arg = c.activeSubst.asSlice()[idx]
+    const n = c.pool.get(arg)
+    if n.kind ==.ConstIntArg {
+        return n.data.toU64()
+    }
+    return 0
+}
+
 export func declIsMut(c: LCtx, id: TyId): bool {
     const resolved = resolveTyId(c, id, 0)
     return c.pool.get(resolved).isMut
@@ -3465,7 +3608,11 @@ export func declShape(inout m: KirModule, inout c: LCtx, id: TyId): VarDecl ! Al
     if kind == D_ARRAY {
         const elem = fieldTyKir(inout m, inout c, declInner(inout c, id), 1)
         return arrayDecl(
-            internArray(inout m, elem, declData(inout c, id).toU64()),
+            internArray(
+                inout m,
+                elem,
+                resolveArrayLen(c, declData(inout c, id))
+            ),
             id
         )
     }
@@ -5042,7 +5189,7 @@ export func parseTypeArgsFromToks(
             }
         } else if depth == 0 && tokIs(c.src, c.toks, i, ",") {
             if argFrom < i {
-                const ty = semaTyFromToks(
+                const ty = typeArgFromToks(
                     inout m,
                     inout c,
                     argFrom,
@@ -5058,11 +5205,32 @@ export func parseTypeArgsFromToks(
         i += 1
     }
     if argFrom < stop {
-        const ty = semaTyFromToks(inout m, inout c, argFrom, stop, inout interner)
+        const ty = typeArgFromToks(inout m, inout c, argFrom, stop, inout interner)
         if ty != TY_NONE {
             out.push(ty)
         }
     }
+}
+
+// One generic argument: an integer literal is a compile-time constant argument
+// (`FixedBuf<i32, 4>`), everything else resolves as a type.
+func typeArgFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+): TyId ! Alloc {
+    let p = from
+    skipTrivia(c.toks, inout p)
+    if p < stop && c.toks[p].kind ==.IntLit {
+        let after = p + 1
+        skipTrivia(c.toks, inout after)
+        if after >= stop {
+            return c.pool.intern(constArg(tokMagnitude(c, p).toU32()))
+        }
+    }
+    return semaTyFromToks(inout m, inout c, from, stop, inout interner)
 }
 
 export func typeKirFromToks(

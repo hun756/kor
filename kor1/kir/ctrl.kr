@@ -24,7 +24,7 @@ import syntax.parser_core {
     tokText,
     tryGenericArgs
 }
-import sema.ty { TyId, TY_NONE }
+import sema.ty { TyId, TY_ERROR, TY_NONE, TY_UNKNOWN }
 import kir.mono { NONE_MONO, substTy }
 import kir.expr {
     EVal,
@@ -151,6 +151,7 @@ import kir.expr {
     retOf,
     rodataStringLit,
     scalarOf,
+    semaTyOfKir,
     setResults2,
     shiftOp,
     elemTy,
@@ -497,6 +498,17 @@ func lowerExpr(
     return lowerBinaryTail(inout m, inout c, inout interner, e, inout pos, minPrec)
 }
 
+// Index of a generic parameter spelling in the active monomorphization, or -1.
+func activeGenIndex(c: LCtx, sym: u32): i32 {
+    const g = c.activeGenSyms.asSlice()
+    for i in 0..g.len {
+        if g[i] == sym {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
 func lowerPrimary(
     inout m: KirModule,
     inout c: LCtx,
@@ -739,6 +751,24 @@ func lowerPrimary(
             const lo = metaLoAt(c, mi)
             const hi = metaHiAt(c, mi)
             return intLitE(mt, constInt(inout m, inout c, mt, lo, hi), lo, hi)
+        }
+        const gp = activeGenIndex(c, sym)
+        if gp >= 0 && gp.toUsize() < c.activeSubst.len() {
+            const arg = c.activeSubst.asSlice()[gp.toUsize()]
+            const an = c.pool.get(arg)
+            if an.kind ==.ConstIntArg {
+                let cty = want
+                if cty == NO_TY || !isIntTy(inout m, cty) {
+                    cty = usizeOf(c)
+                }
+                const cv = an.data.toU64()
+                return intLitE(
+                    cty,
+                    constInt(inout m, inout c, cty, cv, 0),
+                    cv,
+                    0
+                )
+            }
         }
         if exprPos {
             let probe = pos
@@ -2004,6 +2034,55 @@ func resolveFreeMonoCall(
     return NONE_MONO
 }
 
+// Recovers a free generic function's type arguments from the concrete types of
+// its call arguments, so `doubleArea(r)` instantiates like `doubleArea<Rect>(r)`.
+func inferPatternSubst(
+    inout c: LCtx,
+    pattern: TyId,
+    actual: TyId,
+    inout subst: List<TyId>,
+    inout set: List<bool>
+) ! Alloc {
+    if pattern == TY_NONE || pattern == TY_UNKNOWN || pattern == TY_ERROR {
+        return
+    }
+    if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+        return
+    }
+    const pn = c.pool.get(pattern)
+    if pn.kind ==.TypeParam {
+        const idx = pn.data.toUsize()
+        if idx < subst.len() && !set.asSlice()[idx] {
+            const _ = subst.set(idx, actual)
+            const _ = set.set(idx, true)
+        }
+        return
+    }
+    const an = c.pool.get(actual)
+    if pn.kind ==.Ptr || pn.kind ==.Slice || pn.kind ==.Option {
+        inferPatternSubst(inout c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind ==.Array {
+        inferPatternSubst(inout c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind ==.GenericApp && an.kind ==.GenericApp && pn.data == an.data {
+        const pc = c.pool.genericArgCount(pattern)
+        const ac = c.pool.genericArgCount(actual)
+        const n = if pc < ac {
+            pc
+        } else {
+            ac
+        }
+        for i in 0..n {
+            const pa = c.pool.genericArgAt(pattern, i)
+            const aa = c.pool.genericArgAt(actual, i)
+            inferPatternSubst(inout c, pa, aa, inout subst, inout set)
+        }
+    }
+}
+
 func finishItemCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -2046,6 +2125,10 @@ func finishItemCall(
         vals.push(recv)
     }
     let argCount: usize = 0
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
     pos = collectArgsCounted(
         inout m,
         inout c,
@@ -2054,8 +2137,59 @@ func finishItemCall(
         monoMIdx,
         at,
         inout vals,
+        inout argTys,
         inout argCount
     )
+    if wantLambda == NO_VAL && c.activeSubst.len() == 0 && item.toUsize() < c.items.len {
+        const genItem = c.items[item.toUsize()]
+        if genItem.genericCount > 0 && genItem.ownerItemIdx == NO_ITEM {
+            const genCount = genItem.genericCount
+            let subst = List<TyId>.withCapacity(genCount)
+            defer {
+                (move subst).free()
+            }
+            let set = List<bool>.withCapacity(genCount)
+            defer {
+                (move set).free()
+            }
+            for i in 0..genCount {
+                subst.push(TY_NONE)
+                set.push(false)
+            }
+            const pend = if genItem.paramStart + genItem.paramCount > c.sparams.len {
+                c.sparams.len
+            } else {
+                genItem.paramStart + genItem.paramCount
+            }
+            for j in genItem.paramStart..pend {
+                const aIdx = j - genItem.paramStart
+                if aIdx >= argTys.len() {
+                    break
+                }
+                const pat = c.sparams[j].tyId
+                const act = argTys.asSlice()[aIdx]
+                inferPatternSubst(inout c, pat, act, inout subst, inout set)
+            }
+            let complete = true
+            for i in 0..genCount {
+                if !set.asSlice()[i] {
+                    complete = false
+                }
+            }
+            if complete {
+                const mono = ensureMonoFreeFunc(
+                    inout m,
+                    inout c,
+                    item,
+                    subst.asSlice(),
+                    inout interner
+                )
+                if mono != NONE_MONO {
+                    wantLambda = c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+                }
+            }
+        }
+    }
     if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
         return valE(want, zeroOf(inout m, inout c, want))
     }
@@ -2172,6 +2306,7 @@ func collectArgsCounted(
     monoMIdx: u32,
     at: usize,
     inout vals: List<u32>,
+    inout argTys: List<u32>,
     inout argCount: usize
 ): usize ! Alloc {
     let pos = at + 1
@@ -2196,7 +2331,8 @@ func collectArgsCounted(
             1,
             hintTy,
             true
-        ) // `inout` takes the argument's address, except for slices: their ABI
+        )
+        argTys.push(semaTyOfKir(inout m, inout c, a.ty)) // `inout` takes the argument's address, except for slices: their ABI
         // value is already the (ptr, len) pair, and pushing a raw array pointer
         // there hands the callee an incompatible pointee.
         if paramIsInout(c, item, argCount) && a.ptr != NO_VAL && !isAggregateKir(
