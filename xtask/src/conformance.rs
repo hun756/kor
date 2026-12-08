@@ -219,6 +219,9 @@ fn run_stage0() -> Result<(), String> {
     let fixtures = root.join("tests/conformance");
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
+    // The v0.2 corpus is Stage-1 only: it carries its own expectation headers.
+    let v2 = fixtures.join("v02");
+    paths.retain(|path| !path.starts_with(&v2));
     if paths.is_empty() {
         return Err(format!("no .kor fixtures found in {}", fixtures.display()));
     }
@@ -281,7 +284,7 @@ fn run_stage0() -> Result<(), String> {
 
 // ---------------------------------------------------------------- Stage 1
 
-fn stage0_binary(root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn stage0_binary(root: &Path) -> Result<PathBuf, String> {
     let status = Command::new("cargo")
         .current_dir(root)
         .args(["build", "-p", "kor-cli"])
@@ -317,96 +320,117 @@ struct Stage1Failure {
 fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
     let root = crate::workspace_root();
     let kor = stage0_binary(&root)?;
-
-    // The static library is a first-class artifact: refresh it before linking
-    // the Stage-1 binary so a stale archive can never mask a C-ABI change.
-    let status = Command::new("cargo")
-        .current_dir(&root)
-        .args(["build", "-p", "kor-kir-capi"])
-        .status()
-        .map_err(|error| format!("failed to build kor-kir-capi: {error}"))?;
-    if !status.success() {
-        return Err("failed to build the kor_kir_capi static library".into());
-    }
-
-    let stage_dir = root.join("target/conformance-stage1");
-    fs::create_dir_all(&stage_dir)
-        .map_err(|error| format!("failed to create {}: {error}", stage_dir.display()))?;
-    let kor1 = stage_dir.join(format!("kor1{}", std::env::consts::EXE_SUFFIX));
-    let build = Command::new(&kor)
-        .current_dir(&root)
-        .arg("build")
-        .arg(root.join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&kor1)
-        .output()
-        .map_err(|error| format!("failed to run kor build for kor1: {error}"))?;
-    if !build.status.success() {
-        return Err(format!(
-            "failed to build Stage-1 kor1:\n{}{}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        ));
-    }
+    let kor1 = build_stage1_binary(&root, &kor)?;
 
     let fixtures = root.join("tests/conformance");
-    let mut paths = Vec::new();
-    collect_files(&fixtures, &mut paths)?;
-    let prepared = paths
+    let v2 = fixtures.join("v02");
+    let mut v1_paths = Vec::new();
+    collect_files(&fixtures, &mut v1_paths)?;
+    v1_paths.retain(|path| !path.starts_with(&v2));
+    let mut v2_pos_paths = Vec::new();
+    collect_files(&v2.join("positive"), &mut v2_pos_paths)?;
+    let mut v2_neg_paths = Vec::new();
+    collect_files(&v2.join("compile_fail"), &mut v2_neg_paths)?;
+
+    let v1_prepared = v1_paths
+        .iter()
+        .map(|path| prepare_fixture(path, &root, &fixtures))
+        .collect::<Result<Vec<_>, _>>()?;
+    let v2_pos_prepared = v2_pos_paths
+        .iter()
+        .map(|path| prepare_fixture(path, &root, &fixtures))
+        .collect::<Result<Vec<_>, _>>()?;
+    let v2_neg_prepared = v2_neg_paths
         .iter()
         .map(|path| prepare_fixture(path, &root, &fixtures))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut positive_total = 0;
-    let mut positive_passed = 0;
-    let mut negative_total = 0;
-    let mut negative_passed = 0;
+    let mut v1_pos_total = 0;
+    let mut v1_pos_passed = 0;
+    let mut v1_neg_total = 0;
+    let mut v1_neg_passed = 0;
+    let mut v2_pos_total = 0;
+    let mut v2_pos_passed = 0;
+    let mut v2_neg_total = 0;
+    let mut v2_neg_passed = 0;
     let mut failures = Vec::new();
 
-    for fixture in &prepared {
-        match &fixture.expected {
-            None => {
-                positive_total += 1;
-                match run_stage1_positive(&kor, &kor1, &root, fixture) {
-                    Ok(()) => positive_passed += 1,
-                    Err(reason) => failures.push(Stage1Failure {
-                        category: "Positive - parse/sema/emit/run",
-                        path: fixture.original.clone(),
-                        reason,
-                    }),
-                }
+    for fixture in &v1_prepared {
+        if fixture.expected.is_some() {
+            continue;
+        }
+        v1_pos_total += 1;
+        match run_stage1_positive(&kor, &kor1, &root, fixture) {
+            Ok(()) => v1_pos_passed += 1,
+            Err(reason) => failures.push(Stage1Failure {
+                category: "v0.1 Positive - parse/sema/emit/run",
+                path: fixture.original.clone(),
+                reason,
+            }),
+        }
+    }
+    if !positive_only {
+        for fixture in &v1_prepared {
+            let Some(expected) = &fixture.expected else {
+                continue;
+            };
+            v1_neg_total += 1;
+            match run_stage1_negative(&kor1, fixture, expected) {
+                Ok(()) => v1_neg_passed += 1,
+                Err(reason) => failures.push(Stage1Failure {
+                    category: "v0.1 Compile-Fail - expected EXXXX",
+                    path: fixture.original.clone(),
+                    reason,
+                }),
             }
-            Some(expected) => {
-                if positive_only {
-                    continue;
-                }
-                negative_total += 1;
-                match run_stage1_negative(&kor1, fixture, expected) {
-                    Ok(()) => negative_passed += 1,
-                    Err(reason) => failures.push(Stage1Failure {
-                        category: "Compile-Fail - expected EXXXX",
-                        path: fixture.original.clone(),
-                        reason,
-                    }),
-                }
+        }
+    }
+    for fixture in &v2_pos_prepared {
+        v2_pos_total += 1;
+        match run_v2_positive(&kor1, &root, fixture) {
+            Ok(()) => v2_pos_passed += 1,
+            Err(reason) => failures.push(Stage1Failure {
+                category: "v0.2 Positive - expectation headers",
+                path: fixture.original.clone(),
+                reason,
+            }),
+        }
+    }
+    if !positive_only {
+        for fixture in &v2_neg_prepared {
+            let Some(expected) = &fixture.expected else {
+                continue;
+            };
+            v2_neg_total += 1;
+            match run_stage1_negative(&kor1, fixture, expected) {
+                Ok(()) => v2_neg_passed += 1,
+                Err(reason) => failures.push(Stage1Failure {
+                    category: "v0.2 Compile-Fail - expected EXXXX",
+                    path: fixture.original.clone(),
+                    reason,
+                }),
             }
         }
     }
 
-    let total = positive_total + negative_total;
-    let passed = positive_passed + negative_passed;
+    let total = v1_pos_total + v1_neg_total + v2_pos_total + v2_neg_total;
+    let passed = v1_pos_passed + v1_neg_passed + v2_pos_passed + v2_neg_passed;
     println!("=== Stage-1 Conformance Report ===");
-    println!("Total:        {passed} / {total} passed");
-    println!("Positive:     {positive_passed} / {positive_total} passed");
-    println!("Compile-Fail: {negative_passed} / {negative_total} passed");
+    println!("Total:          {passed} / {total} passed");
+    println!("v0.1 Positive:  {v1_pos_passed} / {v1_pos_total} passed");
+    println!("v0.1 Compile-F: {v1_neg_passed} / {v1_neg_total} passed");
+    println!("v0.2 Positive:  {v2_pos_passed} / {v2_pos_total} passed");
+    println!("v0.2 Compile-F: {v2_neg_passed} / {v2_neg_total} passed");
     println!();
     if failures.is_empty() {
         println!("Remaining Failures by Category: none");
     } else {
         println!("Remaining Failures by Category:");
         for category in [
-            "Positive - parse/sema/emit/run",
-            "Compile-Fail - expected EXXXX",
+            "v0.1 Positive - parse/sema/emit/run",
+            "v0.1 Compile-Fail - expected EXXXX",
+            "v0.2 Positive - expectation headers",
+            "v0.2 Compile-Fail - expected EXXXX",
         ] {
             println!("  [{category}]");
             let mut any = false;
@@ -436,6 +460,31 @@ fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
             total - passed
         ))
     }
+}
+
+/// Builds the Stage-1 compiler from the portable seed: the seeded binary is
+/// cached by raw-hash prefix, then it compiles the current `kor1` tree. The
+/// Stage-0 front end is never involved.
+fn build_stage1_binary(root: &Path, kor: &Path) -> Result<PathBuf, String> {
+    let stage_dir = root.join("target/conformance-stage1");
+    let seed_exe = crate::seed::build_seed_exe(root, kor, &stage_dir)?;
+    let kor1 = stage_dir.join(format!("kor1{}", std::env::consts::EXE_SUFFIX));
+    let build = Command::new(&seed_exe)
+        .current_dir(root)
+        .arg("build")
+        .arg(root.join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&kor1)
+        .output()
+        .map_err(|error| format!("failed to run the seeded Stage-1 compiler: {error}"))?;
+    if !build.status.success() {
+        return Err(format!(
+            "failed to build Stage-1 kor1 from the seed:\n{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        ));
+    }
+    Ok(kor1)
 }
 
 fn run_stage1_positive(
@@ -564,4 +613,121 @@ fn kor1_diag_codes(stdout: &[u8]) -> BTreeSet<String> {
         .filter_map(|rest| rest.split_whitespace().next())
         .map(str::to_owned)
         .collect()
+}
+
+/// v0.2 positives carry their expectations in comment headers, so no Stage-0
+/// oracle is consulted: `// #expect_result(N)`, optional repeated
+/// `// #expect_stdout("line")`, or `// #check_only`.
+fn run_v2_positive(kor1: &Path, root: &Path, fixture: &PreparedFixture) -> Result<(), String> {
+    let text = fs::read_to_string(&fixture.original)
+        .map_err(|error| format!("failed to read {}: {error}", fixture.original.display()))?;
+    let mut expect_result: Option<i64> = None;
+    let mut expect_stdout: Vec<String> = Vec::new();
+    let mut check_only = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("// #expect_result(") {
+            let inner = rest.strip_suffix(')').ok_or_else(|| {
+                format!(
+                    "malformed #expect_result header in {}",
+                    fixture.original.display()
+                )
+            })?;
+            let value = inner
+                .trim()
+                .parse::<i64>()
+                .map_err(|error| format!("bad #expect_result value `{inner}`: {error}"))?;
+            expect_result = Some(value);
+        } else if let Some(rest) = line.strip_prefix("// #expect_stdout(") {
+            let inner = rest.strip_suffix(')').ok_or_else(|| {
+                format!(
+                    "malformed #expect_stdout header in {}",
+                    fixture.original.display()
+                )
+            })?;
+            expect_stdout.push(unquote(inner.trim()));
+        } else if line == "// #check_only" {
+            check_only = true;
+        }
+    }
+    if check_only {
+        let output = Command::new(kor1)
+            .current_dir(root)
+            .arg("check")
+            .arg(&fixture.sanitized)
+            .output()
+            .map_err(|error| format!("failed to run kor1: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            return Err(format!("kor1 check exited with a failure: {stdout}"));
+        }
+        if stdout.lines().any(|line| line.starts_with("KOR1_DIAG")) {
+            return Err(format!("kor1 check reported diagnostics: {stdout}"));
+        }
+        return Ok(());
+    }
+    let Some(want_result) = expect_result else {
+        return Err(format!(
+            "v0.2 positive {} has neither #expect_result nor #check_only",
+            fixture.original.display()
+        ));
+    };
+    let output = Command::new(kor1)
+        .current_dir(root)
+        .arg("run")
+        .arg(&fixture.sanitized)
+        .output()
+        .map_err(|error| format!("failed to run kor1: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "kor1 run exited {:?}: {stdout}",
+            output.status.code()
+        ));
+    }
+    let mut got_result: Option<i64> = None;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("result = ") {
+            got_result = rest.trim().parse::<i64>().ok();
+        } else {
+            lines.push(line);
+        }
+    }
+    match got_result {
+        Some(value) if value == want_result => {}
+        Some(value) => {
+            return Err(format!(
+                "result mismatch: expected {want_result}, got {value}"
+            ));
+        }
+        None => return Err("kor1 run produced no result line".into()),
+    }
+    let mut cursor = 0;
+    for want in &expect_stdout {
+        let mut found = false;
+        while cursor < lines.len() {
+            let line = lines[cursor];
+            cursor += 1;
+            if line == want {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(format!("missing expected stdout line `{want}`"));
+        }
+    }
+    Ok(())
+}
+
+fn unquote(text: &str) -> String {
+    let inner = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(text);
+    inner
+        .replace("\\n", "\n")
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
 }

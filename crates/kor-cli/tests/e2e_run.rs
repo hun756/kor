@@ -2735,3 +2735,115 @@ export func main(): i32 {
         "{ir_run:?}"
     );
 }
+
+#[test]
+fn bootstraps_kor1_from_portable_kbc_seed() {
+    use sha2::{Digest, Sha256};
+
+    fn hex_upper(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for byte in bytes {
+            out.push_str(&format!("{byte:02X}"));
+        }
+        out
+    }
+
+    let root = kor1_root();
+    let manifest_text = std::fs::read_to_string(root.join("seed/MANIFEST.toml")).unwrap();
+    let manifest: toml::Value = toml::from_str(&manifest_text).unwrap();
+    let compressed = std::fs::read(root.join("seed/kor1.kbc.zlib")).unwrap();
+    assert_eq!(
+        compressed.len() as i64,
+        manifest["compressed_bytes"].as_integer().unwrap()
+    );
+    assert_eq!(
+        hex_upper(&Sha256::digest(&compressed)),
+        manifest["compressed_sha256"].as_str().unwrap()
+    );
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut raw).unwrap();
+    assert_eq!(
+        raw.len() as i64,
+        manifest["raw_bytes"].as_integer().unwrap()
+    );
+    assert_eq!(
+        hex_upper(&Sha256::digest(&raw)),
+        manifest["raw_sha256"].as_str().unwrap()
+    );
+
+    ensure_capi_staticlib();
+    let kor1_main = root.join("kor1/main.kr");
+    let seed_dir = std::env::temp_dir().join(format!("kor-e2e-{}-seed-boot", std::process::id()));
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let seed_kbc = seed_dir.join("seed.kbc");
+    std::fs::write(&seed_kbc, &raw).unwrap();
+    let s1 = host_exe("kor1-seed-s1");
+    let s2 = host_exe("kor1-seed-s2");
+    let stage2_kbc = temp_kbc("seed-stage2");
+    let stage3_kbc = temp_kbc("seed-stage3");
+    remove_exe_debuginfo(&s1);
+    remove_exe_debuginfo(&s2);
+    let _ = std::fs::remove_file(&stage2_kbc);
+    let _ = std::fs::remove_file(&stage3_kbc);
+
+    let build_s1 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
+        .arg("build")
+        .arg(&seed_kbc)
+        .arg("-o")
+        .arg(&s1)
+        .output()
+        .unwrap();
+    assert!(build_s1.status.success(), "{build_s1:?}");
+
+    let build_s2 = Command::new(&s1)
+        .arg("build")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&s2)
+        .output()
+        .unwrap();
+    assert!(build_s2.status.success(), "{build_s2:?}");
+
+    let emit_s2 = Command::new(&s1)
+        .arg("emit")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&stage2_kbc)
+        .output()
+        .unwrap();
+    assert!(emit_s2.status.success(), "{emit_s2:?}");
+    let emit_s3 = Command::new(&s2)
+        .arg("emit")
+        .arg(&kor1_main)
+        .arg("-o")
+        .arg(&stage3_kbc)
+        .output()
+        .unwrap();
+    assert!(emit_s3.status.success(), "{emit_s3:?}");
+    assert_eq!(
+        std::fs::read(&stage2_kbc).unwrap(),
+        std::fs::read(&stage3_kbc).unwrap()
+    );
+
+    let check = Command::new(&s2)
+        .arg("check")
+        .arg(&kor1_main)
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let stdout = kor1_stdout(&check);
+    assert!(stdout.starts_with("KOR1_CHECK_OK"), "{stdout}");
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("KOR1_DIAG")),
+        "{stdout}"
+    );
+
+    remove_exe_debuginfo(&s1);
+    remove_exe_debuginfo(&s2);
+    let _ = std::fs::remove_file(&stage2_kbc);
+    let _ = std::fs::remove_file(&stage3_kbc);
+    let _ = std::fs::remove_dir_all(&seed_dir);
+}
