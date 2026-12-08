@@ -6,8 +6,10 @@ import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
 import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
+import syntax.parser_core { skipTrivia }
 import hir.types { HirItemKind, HirModule, Visibility }
-import sema.effects { EFF_NONE, ceilingBit, effectBit }
+import sema.effects { EFF_ALLOC, EFF_NONE, ceilingBit, effectBit }
+import sema.units { NO_UNIT, addDim, addScaledDims, addUnit }
 import sema.diag { DiagKind, SemaDiag }
 import sema.ty {
     TyId,
@@ -19,9 +21,11 @@ import sema.ty {
     TY_UNKNOWN,
     namedTy,
     wrappedTy,
-    primitiveTyId
+    primitiveTyId,
+    isFloatKind,
+    isIntKind
 }
-import ws.manifest { WsManifest }
+import ws.manifest { WsManifest, globMatch }
 
 meta const NONE_ITEM: u32 = 0xFFFFFFFF
 
@@ -34,9 +38,10 @@ export struct ModMeta {
     export itemCount: usize
     export importStart: usize
     export importCount: usize
-    export duplicateCount: i32
+    export duplicateCount: i32 // Bits from any `@profile(...)` attribute in the module: 1 native, 2 gpu,
+    // 4 wasm, 8 freestanding (the same order as kir's PROFILE_* constants).
+    export profileMask: u32
 }
-
 export enum ParamMode: u8 {
     In,
     Inout,
@@ -129,7 +134,17 @@ export linear class SemaProgram {
     export fields: List<SemaField>
     export typeSpecs: List<TypeRefSpec>
     export typeArgSpecs: List<u32>
-    export genericParams: List<u32>
+    export genericParams: List<u32> // Module-level `meta const` values, and diagnostics raised where no diags
+    // list was threaded (drained by checkWorkspace).
+    export metaSyms: List<u32>
+    export metaVals: List<i64>
+    export deferred: List<SemaDiag> // Declared conformances: item index -> interface name symbol.
+    export conformOwner: List<u32>
+    export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
+    // index, interface name symbol.
+    export boundOwner: List<u32>
+    export boundIndex: List<u32>
+    export boundIfaceSym: List<u32>
     export static func new(): SemaProgram ! Alloc {
         return SemaProgram {
             modules: List<ModMeta>.withCapacity(8),
@@ -144,7 +159,15 @@ export linear class SemaProgram {
             fields: List<SemaField>.withCapacity(32),
             typeSpecs: List<TypeRefSpec>.withCapacity(32),
             typeArgSpecs: List<u32>.withCapacity(32),
-            genericParams: List<u32>.withCapacity(16)
+            genericParams: List<u32>.withCapacity(16),
+            metaSyms: List<u32>.withCapacity(8),
+            metaVals: List<i64>.withCapacity(8),
+            deferred: List<SemaDiag>.withCapacity(4),
+            conformOwner: List<u32>.withCapacity(8),
+            conformIface: List<u32>.withCapacity(8),
+            boundOwner: List<u32>.withCapacity(8),
+            boundIndex: List<u32>.withCapacity(8),
+            boundIfaceSym: List<u32>.withCapacity(8)
         }
     }
     export move func free() {
@@ -160,11 +183,18 @@ export linear class SemaProgram {
         (move this.typeSpecs).free()
         (move this.fields).free()
         (move this.params).free()
+        (move this.metaSyms).free()
+        (move this.metaVals).free()
+        (move this.deferred).free()
+        (move this.conformOwner).free()
+        (move this.conformIface).free()
+        (move this.boundOwner).free()
+        (move this.boundIndex).free()
+        (move this.boundIfaceSym).free()
         (move this.pool).free()
         consume(move this)
     }
 }
-
 func isTrivia(k: TokKind): bool => switch k {
     .Whitespace,
     .Newline,
@@ -210,7 +240,7 @@ func intLitU32(src: Str, toks: Token[], idx: usize): u32 {
             continue
         }
         if b >= b'0' && b <= b'9' {
-            v = v * 10 + (b - b'0').toU32()
+            v = v *% 10 +% (b - b'0').toU32()
         }
     }
     return v
@@ -1216,6 +1246,311 @@ func scanUnitBacking(
     return pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
 }
 
+// Registers the dimensional signature of one unit declaration: the unit's own
+// item for `unit X: backing`, the factor algebra for `unit X = A / B^2`, and the
+// delta dimensions for an affine unit. The SemaItem itself is pushed right
+// after, so prog.items.len() is this declaration's future index.
+func recordUnitDecl(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    const itemIdx = prog.items.len().toU32()
+    const u = findKeyword(src, toks, from, stop, "unit")
+    if u >= stop {
+        return
+    }
+    const nameTok = nextSig(toks, u + 1)
+    if nameTok >= stop {
+        return
+    }
+    const isAffine = findKeyword(src, toks, from, stop, "affine") < stop
+    let deltaItem: u32 = NONE_ITEM
+    if isAffine {
+        const d = findKeyword(src, toks, from, stop, "delta")
+        if d < stop {
+            const ds = nextSig(toks, d + 1)
+            if ds < stop {
+                deltaItem = findUnitItemByName(prog, toks[ds].sym)
+            }
+        }
+    }
+    const uid = addUnit(inout prog.pool, itemIdx, isAffine, deltaItem)
+    if isAffine {
+        if deltaItem != NONE_ITEM {
+            addScaledDims(inout prog.pool, uid, deltaItem, 1)
+        } else {
+            addDim(inout prog.pool, uid, itemIdx, 1)
+        }
+        return
+    }
+    const eq = findTopLevel(src, toks, nameTok + 1, stop, "=")
+    if eq >= stop {
+        addDim(inout prog.pool, uid, itemIdx, 1)
+        return
+    }
+    let sign: i32 = 1
+    let p = nextSig(toks, eq + 1)
+    while p < stop {
+        if tokIs(src, toks, p, "*") {
+            sign = 1
+            p = nextSig(toks, p + 1)
+            continue
+        }
+        if tokIs(src, toks, p, "/") {
+            sign = -1
+            p = nextSig(toks, p + 1)
+            continue
+        }
+        if toks[p].kind ==.Ident || toks[p].kind ==.Keyword {
+            const factorSym = toks[p].sym
+            p = nextSig(toks, p + 1)
+            let exp: i32 = 1
+            if p < stop && tokIs(src, toks, p, "^") {
+                p = nextSig(toks, p + 1)
+                let negExp = false
+                if p < stop && tokIs(src, toks, p, "-") {
+                    negExp = true
+                    p = nextSig(toks, p + 1)
+                }
+                if p < stop && toks[p].kind ==.IntLit {
+                    exp = intLitU32(src, toks, p).toI32()
+                    if negExp {
+                        exp = -exp
+                    }
+                    p = nextSig(toks, p + 1)
+                }
+            }
+            const fi = findUnitItemByName(prog, factorSym)
+            if fi != NONE_ITEM {
+                addScaledDims(inout prog.pool, uid, fi, sign * exp)
+            }
+            continue
+        }
+        p = nextSig(toks, p + 1)
+    }
+}
+
+func findUnitItemByName(prog: SemaProgram, nameSym: u32): u32 {
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        if items[i].kind == HirItemKind.Unit && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+// Interface members are method declarations (`func area(): i32`), recorded as
+// named fields with their return type so conformance checks can compare them.
+func scanInterfaceMethods(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    inout prog: SemaProgram
+): ArenaSpan ! Alloc {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return emptySpan()
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    const start = prog.fields.len()
+    let i = bodyStart + 1
+    while i < stop {
+        if !tokIs(src, toks, i, "func") {
+            i += 1
+            continue
+        }
+        let name = nextSig(toks, i + 1)
+        if name >= stop {
+            break
+        }
+        const nameSym = toks[name].sym
+        let specIdx = NO_SPEC
+        let p = name + 1
+        let lineEnd = p
+        while lineEnd < stop && toks[lineEnd].kind !=.Newline && !tokIs(
+            src,
+            toks,
+            lineEnd,
+            "{"
+        ) && !tokIs(src, toks, lineEnd, ";") {
+            lineEnd += 1
+        }
+        while p < lineEnd {
+            if tokIs(src, toks, p, ":") {
+                const tyFrom = nextSig(toks, p + 1)
+                if tyFrom < lineEnd {
+                    specIdx = pushTypeSpec(src, toks, tyFrom, lineEnd, inout prog)
+                }
+                break
+            }
+            p += 1
+        }
+        prog.fields.push(SemaField {
+            nameSym,
+            vis: Visibility.Export,
+            tyId: TY_NONE,
+            specIdx
+        })
+        i = if lineEnd > i {
+            lineEnd
+        } else {
+            i + 1
+        }
+    }
+    return ArenaSpan { start, count: prog.fields.len() - start }
+}
+
+// Declared conformances of one container: `struct S: A, B {` records (S, A)
+// and (S, B). Generic parameter bounds are skipped by jumping over `<...>`.
+func scanConformances(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let i = from
+    let seenColon = false
+    while i < stop {
+        if tokIs(src, toks, i, "<") {
+            i = skipGenericArgs(src, toks, i)
+            continue
+        }
+        if tokIs(src, toks, i, ":") {
+            seenColon = true
+            i += 1
+            continue
+        }
+        if seenColon && toks[i].kind ==.Ident {
+            prog.conformOwner.push(itemIdx)
+            prog.conformIface.push(toks[i].sym)
+        }
+        i += 1
+    }
+}
+
+// `T: Iface` pairs inside a generic parameter list.
+func scanBoundPairs(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout paramSyms: List<u32>,
+    inout ifaceSyms: List<u32>
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let depth: i32 = 0
+    let lastIdent: u32 = 0
+    let i = from
+    while i < stop {
+        if tokIs(src, toks, i, "<") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ">") || tokIs(src, toks, i, ">>") {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth > 0 && (toks[i].kind ==.Ident || toks[i].kind ==.Keyword) {
+            lastIdent = toks[i].sym
+        }
+        if depth > 0 && tokIs(src, toks, i, ":") && lastIdent != 0 {
+            const q = nextSig(toks, i + 1)
+            if q < stop && (toks[q].kind ==.Ident || toks[q].kind ==.Keyword) {
+                paramSyms.push(lastIdent)
+                ifaceSyms.push(toks[q].sym)
+            }
+        }
+        i += 1
+    }
+}
+
+// Records the `T: Iface` bounds of a function signature against the item's
+// generic parameter span, indexing them the way TypeParam.data does.
+func recordBounds(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    genSpan: ArenaSpan,
+    ownerItemIdx: u32,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let bps = List<u32>.withCapacity(4)
+    defer {
+        (move bps).free()
+    }
+    let bis = List<u32>.withCapacity(4)
+    defer {
+        (move bis).free()
+    }
+    scanBoundPairs(src, toks, from, to, inout bps, inout bis)
+    if bps.len() == 0 {
+        return
+    }
+    let ownerCount: usize = 0
+    if ownerItemIdx != NONE_ITEM && ownerItemIdx.toUsize() < prog.items.len() {
+        ownerCount = prog.items.asSlice()[ownerItemIdx.toUsize()].genericCount
+    }
+    const gp = prog.genericParams.asSlice()
+    const bs = bps.asSlice()
+    const is = bis.asSlice()
+    for k in 0..bs.len {
+        let found: i32 = -1
+        for q in 0..genSpan.count {
+            if genSpan.start + q < gp.len && gp[genSpan.start + q] == bs[k] {
+                found = q.toI32()
+            }
+        }
+        if found >= 0 && k < is.len {
+            prog.boundOwner.push(itemIdx)
+            prog.boundIndex.push(ownerCount.toU32() + found.toU32())
+            prog.boundIfaceSym.push(is[k])
+        }
+    }
+}
+
+// Interface name symbol bounding type parameter `paramIdx` of `itemIdx`, or 0.
+export func boundIfaceOfItem(prog: SemaProgram, itemIdx: u32, paramIdx: u32): u32 {
+    const owners = prog.boundOwner.asSlice()
+    const idxs = prog.boundIndex.asSlice()
+    const ifaces = prog.boundIfaceSym.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == itemIdx && i < idxs.len && i < ifaces.len && idxs[i] == paramIdx {
+            return ifaces[i]
+        }
+    }
+    return 0
+}
+
 func scanAliasSpec(
     src: Str,
     toks: Token[],
@@ -1477,6 +1812,7 @@ export func ingestModule(
                 TY_NONE
             }
         } else if it.kind ==.Unit {
+            recordUnitDecl(src, toks, it.sigStartTok, it.sigEndTok, inout prog)
             aliasSpecIdx = scanUnitBacking(
                 src,
                 toks,
@@ -1499,6 +1835,21 @@ export func ingestModule(
                 inout prog
             )
             fieldSpan = scanContainerFields(src, toks, it.bodyStartTok, inout prog)
+            scanConformances(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if it.kind ==.Interface {
+            fieldSpan = scanInterfaceMethods(
+                src,
+                toks,
+                it.bodyStartTok,
+                inout prog
+            )
         } else if it.kind ==.Enum {
             genSpan = scanDeclGenerics(
                 src,
@@ -1509,6 +1860,18 @@ export func ingestModule(
                 inout prog
             )
             fieldSpan = scanEnumVariants(src, toks, it.bodyStartTok, inout prog)
+        }
+        if it.kind ==.Func {
+            recordBounds(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                genSpan,
+                ownerItemIdx,
+                prog.items.len().toU32(),
+                inout prog
+            )
         }
         prog.items.push(SemaItem {
             modIdx,
@@ -1545,6 +1908,17 @@ export func ingestModule(
                 inout prog.calls
             )
         }
+        if it.kind ==.MetaConst {
+            evalMetaConst(
+                inout prog,
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                it.nameSym,
+                hir.moduleSym
+            )
+        }
     }
     prog.modules.push(ModMeta {
         modSym: hir.moduleSym,
@@ -1553,8 +1927,213 @@ export func ingestModule(
         itemCount: hirItems.len,
         importStart: importBase,
         importCount: hirImps.len,
-        duplicateCount: hir.duplicateCount
+        duplicateCount: hir.duplicateCount,
+        profileMask: profileMaskOf(src, toks)
     })
+}
+
+// The profile bits a module declares through any `@profile(...)` attribute.
+func profileMaskOf(src: Str, toks: Token[]): u32 {
+    let mask: u32 = 0
+    let i: usize = 0
+    while i < toks.len {
+        if tokIs(src, toks, i, "@") {
+            let pk = i + 1
+            skipTrivia(toks, inout pk)
+            if pk < toks.len && tokIs(src, toks, pk, "profile") {
+                let po = pk + 1
+                skipTrivia(toks, inout po)
+                if po < toks.len && tokIs(src, toks, po, "(") {
+                    const pc = matchDelim(src, toks, po, toks.len, "(", ")")
+                    for q in po..pc {
+                        if tokIs(src, toks, q, "gpu") {
+                            mask = mask | 2
+                        } else if tokIs(src, toks, q, "wasm") {
+                            mask = mask | 4
+                        } else if tokIs(src, toks, q, "freestanding") {
+                            mask = mask | 8
+                        } else if tokIs(src, toks, q, "native") {
+                            mask = mask | 1
+                        }
+                    }
+                    i = pc
+                }
+            }
+        }
+        i += 1
+    }
+    return mask
+}
+
+struct MetaEval {
+    ok: bool
+    divZero: bool
+}
+
+// Folds the integer initializer of a `meta const`. A name that is not an
+// earlier meta const makes it non-constant (E0260); division by zero is an
+// evaluation error (E0261).
+func evalMetaConst(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    nameSym: u32,
+    modSym: u32
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let eq = from
+    while eq < stop && !tokIs(src, toks, eq, "=") {
+        eq += 1
+    }
+    if eq >= stop {
+        return
+    }
+    let pos = eq + 1
+    skipTrivia(toks, inout pos)
+    let st = MetaEval { ok: true, divZero: false }
+    const v = evalMetaAdd(prog, src, toks, inout pos, stop, inout st)
+    if !st.ok {
+        prog.deferred.push(SemaDiag {
+            kind:.NonConstantMetaExpr,
+            modSym,
+            subjectSym: nameSym,
+            tokStart: from
+        })
+    } else if st.divZero {
+        prog.deferred.push(SemaDiag {
+            kind:.MetaConstEvalError,
+            modSym,
+            subjectSym: nameSym,
+            tokStart: from
+        })
+    } else {
+        prog.metaSyms.push(nameSym)
+        prog.metaVals.push(v)
+    }
+}
+
+func evalMetaAdd(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    inout st: MetaEval
+): i64 {
+    let v = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "+") {
+            pos += 1
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+            v = v +% r
+            continue
+        }
+        if tokIs(src, toks, pos, "-") {
+            pos += 1
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+            v = v -% r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalMetaMul(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    inout st: MetaEval
+): i64 {
+    let v = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "*") {
+            pos += 1
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+            v = v *% r
+            continue
+        }
+        if tokIs(src, toks, pos, "/") || tokIs(src, toks, pos, "%") {
+            const isDiv = tokIs(src, toks, pos, "/")
+            pos += 1
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+            if r == 0 {
+                st.divZero = true
+                v = 0
+            } else if isDiv {
+                v = v / r
+            } else {
+                v = v % r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalMetaUnary(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    inout st: MetaEval
+): i64 {
+    skipTrivia(toks, inout pos)
+    if pos >= stop {
+        return 0
+    }
+    if tokIs(src, toks, pos, "-") {
+        pos += 1
+        return -evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+    }
+    if tokIs(src, toks, pos, "(") {
+        pos += 1
+        const v = evalMetaAdd(prog, src, toks, inout pos, stop, inout st)
+        skipTrivia(toks, inout pos)
+        if pos < stop && tokIs(src, toks, pos, ")") {
+            pos += 1
+        }
+        return v
+    }
+    if toks[pos].kind ==.IntLit {
+        const v = intLitU32(src, toks, pos)
+        pos += 1
+        return v.toI64()
+    }
+    if toks[pos].kind ==.Ident || toks[pos].kind ==.Keyword {
+        const sym = toks[pos].sym
+        pos += 1
+        const syms = prog.metaSyms.asSlice()
+        const vals = prog.metaVals.asSlice()
+        for i in 0..syms.len {
+            if syms[i] == sym {
+                return vals[i]
+            }
+        }
+        st.ok = false
+        return 0
+    }
+    pos += 1
+    st.ok = false
+    return 0
 }
 
 func findTopItem(prog: SemaProgram, start: usize, count: usize, nameSym: u32): u32 {
@@ -1702,10 +2281,24 @@ func mapLayersAndCeilings(
     }
     for mi in 0..prog.modules.len() {
         const m = prog.modules.asSlice()[mi]
-        const layerIdx = if const found = modToLayer.get(m.modSym) {
-            found.toI32()
+        let layerIdx: i32 = -1
+        if const found = modToLayer.get(m.modSym) {
+            layerIdx = found.toI32()
         } else {
-            -1
+            // Layer module lists may use glob patterns ("core.*", "app.*").
+            const modName = interner.resolve(m.modSym)
+            for li in 0..layers.len {
+                const l = layers[li]
+                for pi in 0..l.modCount {
+                    const pat = interner.resolve(wsMods[l.modStart + pi])
+                    if globMatch(pat, modName) {
+                        layerIdx = li.toI32()
+                    }
+                }
+                if layerIdx >= 0 {
+                    break
+                }
+            }
         }
         const _ = prog.modules.set(
             mi,
@@ -1716,10 +2309,205 @@ func mapLayersAndCeilings(
                 itemCount: m.itemCount,
                 importStart: m.importStart,
                 importCount: m.importCount,
-                duplicateCount: m.duplicateCount
+                duplicateCount: m.duplicateCount,
+                profileMask: m.profileMask
             }
         )
     }
+}
+// Extern "C" signatures may only carry C-ABI scalars and pointers. Unknown
+// types are skipped so a miss elsewhere does not cascade here.
+func cAbiOk(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.Bool || n.kind ==.Void || isIntKind(n.kind) || isFloatKind(n.kind) {
+        return true
+    }
+    if n.kind ==.Ptr {
+        return true
+    }
+    return false
+}
+
+func checkExternSignatures(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const items = prog.items.asSlice()
+    const params = prog.params.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.ExternFunc {
+            continue
+        }
+        let bad = !cAbiOk(prog, it.retTy, 0)
+        const pend = if it.paramStart + it.paramCount > params.len {
+            params.len
+        } else {
+            it.paramStart + it.paramCount
+        }
+        for j in it.paramStart..pend {
+            if !cAbiOk(prog, params[j].tyId, 0) {
+                bad = true
+            }
+        }
+        if bad {
+            diags.push(SemaDiag {
+                kind:.InvalidExternSignature,
+                modSym: modSymOfItem(prog, it),
+                subjectSym: it.nameSym,
+                tokStart: it.tokStart
+            })
+        }
+    }
+}
+
+// A module compiled for the GPU profile cannot declare allocation effects.
+func checkProfiles(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        const mIdx = it.modIdx.toUsize()
+        if mIdx >= mods.len {
+            continue
+        }
+        if (mods[mIdx].profileMask & 2) == 0 {
+            continue
+        }
+        if (it.declaredEff & EFF_ALLOC) != 0 {
+            diags.push(SemaDiag {
+                kind:.ProfileEffectForbidden,
+                modSym: mods[mIdx].modSym,
+                subjectSym: it.nameSym,
+                tokStart: it.tokStart
+            })
+        }
+    }
+}
+
+// A type that declares it conforms to an interface must define every method
+// that interface requires.
+func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const owners = prog.conformOwner.asSlice()
+    const ifaces = prog.conformIface.asSlice()
+    const items = prog.items.asSlice()
+    const fields = prog.fields.asSlice()
+    for i in 0..owners.len {
+        if i >= ifaces.len {
+            break
+        }
+        const owner = owners[i].toUsize()
+        if owner >= items.len {
+            continue
+        }
+        const oit = items[owner]
+        const target = findTypeItem(prog, oit.modIdx, ifaces[i])
+        if target == NONE_ITEM {
+            continue
+        }
+        const tit = items[target.toUsize()]
+        if tit.kind != HirItemKind.Interface {
+            continue
+        }
+        let missing = false
+        const tend = if tit.fieldStart + tit.fieldCount > fields.len {
+            fields.len
+        } else {
+            tit.fieldStart + tit.fieldCount
+        }
+        for f in tit.fieldStart..tend {
+            const fld = fields[f]
+            if fld.nameSym == 0 {
+                continue
+            }
+            if findMethodOf(prog, owner.toU32(), fld.nameSym) == NONE_ITEM {
+                missing = true
+            }
+        }
+        if missing {
+            diags.push(SemaDiag {
+                kind:.InterfaceMethodMissing,
+                modSym: modSymOfItem(prog, oit),
+                subjectSym: oit.nameSym,
+                tokStart: oit.tokStart
+            })
+        }
+    }
+}
+
+func checkCyclicTypes(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const items = prog.items.asSlice()
+    let colors = List<u8>.withCapacity(items.len)
+    defer {
+        (move colors).free()
+    }
+    for i in 0..items.len {
+        colors.push(0)
+    }
+    for i in 0..items.len {
+        if colors.asSlice()[i] == 0 && isContainerKind(items[i].kind) {
+            visitTypeCycle(prog, i.toU32(), inout colors, inout diags)
+        }
+    }
+}
+
+func visitTypeCycle(
+    prog: SemaProgram,
+    itemIdx: u32,
+    inout colors: List<u8>,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    const i = itemIdx.toUsize()
+    if i >= colors.len() {
+        return
+    }
+    const color = colors.asSlice()[i]
+    if color == 1 {
+        const it = prog.items.asSlice()[i]
+        diags.push(SemaDiag {
+            kind:.CyclicDefinition,
+            modSym: modSymOfItem(prog, it),
+            subjectSym: it.nameSym,
+            tokStart: it.tokStart
+        })
+        return
+    }
+    if color == 2 {
+        return
+    }
+    const _ = colors.set(i, 1)
+    const it = prog.items.asSlice()[i]
+    const fields = prog.fields.asSlice()
+    const end = if it.fieldStart + it.fieldCount > fields.len {
+        fields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        const ty = fields[f].tyId
+        const next = valueOwnerItem(prog, ty, 0)
+        if next != NONE_ITEM {
+            visitTypeCycle(prog, next, inout colors, inout diags)
+        }
+    }
+    const _ = colors.set(i, 2)
+}
+
+// The aggregate item a value type contains by value, or NONE_ITEM when the
+// chain hits a pointer, slice or scalar. Enum payloads are pointer-represented
+// in Stage-0, so an enum stops the walk too.
+func valueOwnerItem(prog: SemaProgram, ty: TyId, depth: u32): u32 {
+    if depth > 32 || ty == TY_NONE {
+        return NONE_ITEM
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        return n.data
+    }
+    if n.kind ==.Array || n.kind ==.Option {
+        return valueOwnerItem(prog, n.inner, depth + 1)
+    }
+    return NONE_ITEM
 }
 
 func checkDuplicates(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
@@ -2297,6 +3085,15 @@ func fieldWithTy(f: SemaField, tyId: TyId): SemaField => SemaField {
 
 func specAt(prog: SemaProgram, idx: u32): TypeRefSpec => prog.typeSpecs.asSlice()[idx.toUsize()]
 
+func modSymOfItem(prog: SemaProgram, it: SemaItem): u32 {
+    const mods = prog.modules.asSlice()
+    const idx = it.modIdx.toUsize()
+    if idx < mods.len {
+        return mods[idx].modSym
+    }
+    return 0
+}
+
 func countPendingAliases(prog: SemaProgram): usize {
     const items = prog.items.asSlice()
     let n: usize = 0
@@ -2310,7 +3107,11 @@ func countPendingAliases(prog: SemaProgram): usize {
 
 // Alias targets may chain (A -> B -> u8[]) in any declaration order, so aliases
 // reach a fixed point first; anything still pending afterwards is a cycle.
-func resolveAliasChain(inout prog: SemaProgram, inout interner: Interner) ! Alloc {
+func resolveAliasChain(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
     loop {
         const before = countPendingAliases(prog)
         if before == 0 {
@@ -2340,6 +3141,18 @@ func resolveAliasChain(inout prog: SemaProgram, inout interner: Interner) ! Allo
             const _ = prog.items.set(idx, itemWithAliasTy(it, resolved))
         }
         if countPendingAliases(prog) == before {
+            // Nothing can resolve: every remaining alias is part of a cycle.
+            for idx in 0..prog.items.len() {
+                const it = prog.items.asSlice()[idx]
+                if it.kind ==.TypeAlias && it.aliasTy == TY_NONE {
+                    diags.push(SemaDiag {
+                        kind:.CyclicDefinition,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: it.nameSym,
+                        tokStart: it.tokStart
+                    })
+                }
+            }
             break
         }
     }
@@ -2350,7 +3163,6 @@ func resolveAliasChain(inout prog: SemaProgram, inout interner: Interner) ! Allo
         }
     }
 }
-
 func resolveParamsOf(
     inout prog: SemaProgram,
     it: SemaItem,
@@ -2494,8 +3306,12 @@ func resolveItemSignatures(
 }
 
 // Pass 2.5 — every signature in the program becomes a TyId in prog.pool.
-export func resolveAllSignatures(inout prog: SemaProgram, inout interner: Interner) ! Alloc {
-    resolveAliasChain(inout prog, inout interner)
+export func resolveAllSignatures(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    resolveAliasChain(inout prog, inout interner, inout diags)
     for idx in 0..prog.items.len() {
         resolveItemSignatures(inout prog, idx, inout interner)
     }
@@ -2518,7 +3334,11 @@ export func checkWorkspace(
     }
     checkDuplicates(prog, inout diags)
     resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
-    resolveAllSignatures(inout prog, inout interner)
+    resolveAllSignatures(inout prog, inout interner, inout diags)
+    checkCyclicTypes(prog, inout diags)
+    checkInterfaces(prog, inout diags)
+    checkExternSignatures(prog, inout diags)
+    checkProfiles(prog, inout diags)
     checkImportCycles(prog, inout diags)
     propagateAndCheckCeilings(
         inout prog,
@@ -2526,5 +3346,9 @@ export func checkWorkspace(
         hasWs,
         inout diags
     )
+    const extra = prog.deferred.asSlice()
+    for i in 0..extra.len {
+        diags.push(extra[i])
+    }
     return move diags
 }
