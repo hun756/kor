@@ -95,6 +95,7 @@ export struct LocalVar {
     export tyId: TyId
     export mutable: bool
     export isLinear: bool
+    export isOwned: bool
     export state: OwnState
     export prov: Provenance
     export scopeDepth: u32
@@ -202,17 +203,24 @@ export linear class BCtx {
     export projectionFields: List<u32> // Generic bounds of the current function: parameter index -> interface item.
     export genParams: u32[]
     export boundParam: List<u32>
-    export boundIface: List<u32>
+    export boundIface: List<u32> // View-struct provenance: (dependent local symbol, owner local symbol) edges.
+    // A view may depend on several owners, so this is a flat edge list rather
+    // than one owner per local.
+    export provDep: List<u32>
+    export provOwner: List<u32> // The variant symbol of the most recently walked leading-dot expression, so
+    // a comparison can validate it against the other operand's enum.
+    export lastDotSym: u32
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
         (move this.projectionFields).free()
         (move this.boundParam).free()
         (move this.boundIface).free()
+        (move this.provDep).free()
+        (move this.provOwner).free()
         consume(move this)
     }
 }
-
 func refreshPool(inout prog: SemaProgram, inout c: BCtx) {
     c.tyNodes = prog.pool.nodes.asSlice()
     c.poolAppArgs = prog.pool.appArgs.asSlice()
@@ -559,6 +567,179 @@ func isLinearItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Allo
     return false
 }
 
+// An `owned class` value is auto-dropped at scope exit; Option/array wrappers
+// carry the same obligation to their element type.
+func isOwnedTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth >= 8 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        return idx < c.items.len && c.items[idx].kind == HirItemKind.OwnedClass
+    }
+    if n.kind ==.Option || n.kind ==.Array {
+        return isOwnedTySub(c, n.inner, depth + 1)
+    }
+    return false
+}
+
+func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => isOwnedTySub(c, ty, 0) // A `view struct` borrows its slice/pointer fields from locals and may only
+
+// travel downward through parameters.
+func isViewTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth >= 8 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        return idx < c.items.len && c.items[idx].kind == HirItemKind.ViewStruct
+    }
+    if n.kind ==.Option {
+        return isViewTySub(c, n.inner, depth + 1)
+    }
+    return false
+}
+
+func isViewTy(c: BCtx, ty: TyId): bool ! Alloc => isViewTySub(c, ty, 0)
+
+func enumHasPayload(c: BCtx, itemIdx: u32): bool {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if c.fields[f].nameSym == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// The exact two-phase carve-out: a scalar (or payload-free enum, or unit) value
+// can be read into a register before an `inout` lock begins.
+func isTrivialScalarCopy(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    if k ==.Bool || k ==.I8 || k ==.I16 || k ==.I32 || k ==.I64 || k ==.Isize || k ==.U8 || k ==.U16 || k ==.U32 || k ==.U64 || k ==.Usize || k ==.F32 || k ==.F64 {
+        return true
+    }
+    if k == TyKind.Enum {
+        return !enumHasPayload(c, poolGet(c, ty).data)
+    }
+    if k ==.Aggregate {
+        return isUnitTy(c, ty)
+    }
+    return false
+}
+
+// Appends the transitive owner roots of a local. A view with recorded owners
+// forwards them; a plain slice/owner local is its own root.
+func viewOwnerRoots(c: BCtx, sym: u32, inout out: List<u32>, depth: u32) ! Alloc {
+    if sym == 0 || depth >= 8 {
+        return
+    }
+    let found = false
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == sym {
+            found = true
+            viewOwnerRoots(
+                c,
+                c.provOwner.asSlice()[i],
+                inout out,
+                depth + 1
+            )
+        }
+    }
+    if !found {
+        out.push(sym)
+    }
+}
+
+func viewEdgeExists(c: BCtx, dep: u32, owner: u32): bool {
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == dep && c.provOwner.asSlice()[i] == owner {
+            return true
+        }
+    }
+    return false
+}
+
+// Records which locals a view-struct (or slice/pointer) local borrows. The scan
+// is deliberately syntactic: every local identifier in the initializer that can
+// own storage contributes its owner roots to the new binding.
+func recordViewDeps(inout c: BCtx, depSym: u32, fromTok: usize, toTok: usize) ! Alloc {
+    let owners = List<u32>.new()
+    defer {
+        (move owners).free()
+    }
+    const stop = if toTok < c.toks.len {
+        toTok
+    } else {
+        c.toks.len
+    }
+    for i in fromTok..stop {
+        const t = c.toks[i]
+        if t.kind !=.Ident && t.kind !=.Keyword {
+            continue
+        }
+        const prev = prevSig(c.toks, i)
+        if prev < c.toks.len && tokIs(c.src, c.toks, prev, ".") {
+            continue
+        }
+        const li = findLocal(c, t.sym)
+        if li >= c.localTop {
+            continue
+        }
+        const lty = c.locals.asSlice()[li].tyId
+        const k = kindOf(c, lty)
+        if k ==.Slice || k ==.Ptr || k ==.Array || isViewTy(c, lty) || isOwnedTy(
+            c,
+            lty
+        ) || isLinearTy(c, lty) {
+            viewOwnerRoots(c, t.sym, inout owners, 0)
+        }
+    }
+    for i in 0..owners.len() {
+        const owner = owners.asSlice()[i]
+        if owner != 0 && owner != depSym && !viewEdgeExists(c, depSym, owner) {
+            c.provDep.push(depSym)
+            c.provOwner.push(owner)
+        }
+    }
+}
+
+func viewHasEdges(c: BCtx, sym: u32): bool {
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+func markViewDangling(inout c: BCtx, ownerSym: u32, depth: u32) {
+    if depth >= 8 {
+        return
+    }
+    for i in 0..c.provDep.len() {
+        if c.provOwner.asSlice()[i] != ownerSym {
+            continue
+        }
+        const dep = c.provDep.asSlice()[i]
+        const di = findLocal(c, dep)
+        if di < c.localTop {
+            const v = c.locals.asSlice()[di]
+            if v.state ==.Live {
+                const _ = c.locals.set(di, localCopy(v, .Dangling, v.tyId))
+            }
+        }
+        markViewDangling(inout c, dep, depth + 1)
+    }
+}
+
 func aggregateOf(inout prog: SemaProgram, inout c: BCtx, itemIdx: u32): TyId ! Alloc {
     const idx = itemIdx.toUsize()
     if idx >= c.items.len {
@@ -648,6 +829,8 @@ func isTypeItemKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
     .LinearClass,
+    .OwnedClass,
+    .ViewStruct,
     HirItemKind.Enum,
     .Interface,
     .TypeAlias,
@@ -660,8 +843,28 @@ func isFuncItemKind(k: HirItemKind): bool => k == HirItemKind.Func || k == HirIt
 func isContainerKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
-    .LinearClass => true
+    .LinearClass,
+    .OwnedClass,
+    .ViewStruct => true
     _ => false
+}
+
+func rangeMentionsSym(c: BCtx, fromTok: u32, toTok: u32, sym: u32): bool {
+    if sym == 0 {
+        return false
+    }
+    const stop = if toTok.toUsize() < c.toks.len {
+        toTok.toUsize()
+    } else {
+        c.toks.len
+    }
+    for i in fromTok.toUsize()..stop {
+        const t = c.toks[i]
+        if (t.kind ==.Ident || t.kind ==.Keyword) && t.sym == sym {
+            return true
+        }
+    }
+    return false
 }
 
 func findItemIn(
@@ -838,6 +1041,7 @@ func localCopy(v: LocalVar, state: OwnState, tyId: TyId): LocalVar => LocalVar {
     tyId: tyId,
     mutable: v.mutable,
     isLinear: v.isLinear,
+    isOwned: v.isOwned,
     state: state,
     prov: v.prov,
     scopeDepth: v.scopeDepth,
@@ -850,6 +1054,7 @@ func declareLocal(
     tyId: TyId,
     mutable: bool,
     isLinear: bool,
+    isOwned: bool,
     prov: Provenance,
     tokStart: usize
 ): usize ! Alloc {
@@ -858,6 +1063,7 @@ func declareLocal(
         tyId: tyId,
         mutable: mutable,
         isLinear: isLinear,
+        isOwned: isOwned,
         state:.Live,
         prov: prov,
         scopeDepth: c.depth,
@@ -882,12 +1088,14 @@ func bindLocal(
     tokStart: usize
 ) ! Alloc {
     const wantLinear = isLinearTy(c, tyId)
+    const wantOwned = isOwnedTy(c, tyId)
     const _ = declareLocal(
         inout c,
         sym,
         tyId,
         mutable,
         wantLinear,
+        wantOwned,
         prov,
         tokStart
     )
@@ -919,16 +1127,17 @@ func noteConsume(inout c: BCtx, idx: usize) {
             continue
         }
         const k = kindOf(c, w.tyId)
-        if k ==.Slice || k ==.Ptr {
+        if (k ==.Slice || k ==.Ptr) && !viewHasEdges(c, w.sym) {
             const _ = c.locals.set(i, localCopy(w, .Dangling, w.tyId))
         }
     }
+    markViewDangling(inout c, v.sym, 0)
 }
 func checkScopeExit(inout c: BCtx, base: usize) ! Alloc {
     const locals = c.locals.asSlice()
     for i in base..c.localTop {
         const v = locals[i]
-        if v.sym != 0 && v.isLinear && v.state ==.Live {
+        if v.sym != 0 && v.isLinear && !v.isOwned && v.state ==.Live {
             emitByte(inout c, .LinearLeak, v.sym, v.tokStart)
         }
     }
@@ -1300,6 +1509,7 @@ func walkPrimary(
     if pos >= c.toks.len || pos >= c.endTok {
         return blankE()
     }
+    c.lastDotSym = 0
     const t = c.toks[pos]
     const k = t.kind
     if k ==.IntLit {
@@ -1384,6 +1594,7 @@ func walkPrimary(
         pos += 1
         skipTrivia(c.toks, inout pos)
         if pos < c.toks.len && pos < c.endTok {
+            c.lastDotSym = c.toks[pos].sym
             pos += 1
         }
         return blankE()
@@ -1585,6 +1796,17 @@ func walkPostfix(
                 if got != expected.toU32() {
                     emitTok(inout c, .GenericArityMismatch, e.typeName, pos)
                 }
+                // A view struct is a borrow and may not become a generic
+                // argument (List<SlicePair>, Option<SlicePair>, ...).
+                for t in angleStart..(pos - 1) {
+                    const tt = c.toks[t]
+                    if tt.kind ==.Ident || tt.kind ==.Keyword {
+                        const vi = findNamed(c, tt.sym, true)
+                        if vi != NO_ITEM && c.items[vi.toUsize()].kind == HirItemKind.ViewStruct {
+                            emitTok(inout c, .SliceEscape, tt.sym, t)
+                        }
+                    }
+                }
             }
             let inst = tempOf(e, TY_UNKNOWN)
             inst.typeName = e.typeName
@@ -1741,7 +1963,6 @@ func walkPostfix(
     }
     return false
 }
-
 func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
     return EInfo {
         ty: ty,
@@ -2031,9 +2252,41 @@ func walkCall(
     defer {
         (move inoutIdxCode).free()
     }
+    // Non-inout arguments are checked separately: a scalar projection or a
+    // compound expression is read into a register before the lock begins, while
+    // a bare root or a borrowed slice/aggregate still aliases the locked place.
+    let valSym = List<u32>.new()
+    defer {
+        (move valSym).free()
+    }
+    let valMember = List<u32>.new()
+    defer {
+        (move valMember).free()
+    }
+    let valBare = List<u32>.new()
+    defer {
+        (move valBare).free()
+    }
+    let valTy = List<TyId>.new()
+    defer {
+        (move valTy).free()
+    }
+    let valStart = List<u32>.new()
+    defer {
+        (move valStart).free()
+    }
+    let valEnd = List<u32>.new()
+    defer {
+        (move valEnd).free()
+    }
     if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].recvMode ==.Inout && callee.sym != 0 {
-        inoutRoots.push(callee.sym)
-        inoutMembers.push(callee.member)
+        inoutRoots.push(callee.sym) // A method receiver is the bare root, not the method-name projection
+        // carried on `callee.member`.
+        inoutMembers.push(if callee.member != 0 && !c.items[itemIdx.toUsize()].isStatic {
+            0
+        } else {
+            callee.member
+        })
         inoutIdxCode.push(NO_IDX_CODE)
     }
     let argc: usize = 0
@@ -2096,6 +2349,17 @@ func walkCall(
                 inoutRoots.push(arg.sym)
                 inoutMembers.push(arg.member)
                 inoutIdxCode.push(idxCode)
+            } else {
+                valSym.push(arg.sym)
+                valMember.push(arg.member)
+                valBare.push(if arg.bare {
+                    1
+                } else {
+                    0
+                })
+                valTy.push(arg.ty)
+                valStart.push(argStart.toU32())
+                valEnd.push(pos.toU32())
             }
             argc += 1
             skipTrivia(c.toks, inout pos)
@@ -2138,7 +2402,46 @@ func walkCall(
         }
     }
     if exclusivityBad {
-        emitTok(inout c, .ExclusivityViolation, 0, at)
+        emitTok(
+            inout c,
+            .ExclusivityViolation,
+            if callee.member != 0 {
+                callee.member
+            } else {
+                callee.sym
+            },
+            at
+        )
+    }
+    for v in 0..valSym.len() {
+        for r in 0..inoutRoots.len() {
+            const root = inoutRoots.asSlice()[r]
+            if root == 0 {
+                continue
+            }
+            const trivial = isTrivialScalarCopy(c, valTy.asSlice()[v])
+            let bad = false
+            if valSym.asSlice()[v] == root {
+                const vmem = valMember.asSlice()[v]
+                if valBare.asSlice()[v] == 1 && vmem == 0 {
+                    bad = true
+                } else if !trivial && !(inoutMembers.asSlice()[r] != 0 && vmem != 0 && inoutMembers.asSlice()[r] != vmem) {
+                    bad = true
+                }
+            }
+            if bad {
+                emitTok(
+                    inout c,
+                    .ExclusivityViolation,
+                    if callee.member != 0 {
+                        callee.member
+                    } else {
+                        callee.sym
+                    },
+                    at
+                )
+            }
+        }
     }
     return finishCall(
         inout prog,
@@ -2233,7 +2536,13 @@ func finishCall(
         }
         return blankE()
     }
-    const it = c.items[itemIdx.toUsize()]
+    const it = c.items[itemIdx.toUsize()] // Drop is compiler-owned: an explicit call would double-drop at scope exit.
+    if callee.member != 0 && callee.owner != NO_ITEM && callee.owner.toUsize() < c.items.len && c.items[callee.owner.toUsize()].kind == HirItemKind.OwnedClass && strEq(
+        interner.resolve(callee.member),
+        "drop"
+    ) {
+        emitTok(inout c, .AsymmetricLinearBranch, callee.member, at)
+    }
     if it.vis == Visibility.Private && it.modIdx != c.modIdx {
         emitTok(inout c, .PrivateImport, it.nameSym, at)
     }
@@ -2274,7 +2583,15 @@ func finishCall(
     } else {
         it.retTy
     }
-    let out = litE(ty)
+    let out = litE(ty) // A method returning a slice/pointer hands back a borrow rooted at its
+    // receiver; keep that root so exclusivity can see the alias.
+    if callee.member != 0 && callee.sym != 0 {
+        const rtag = kindOf(c, ty)
+        if rtag ==.Slice || rtag ==.Ptr {
+            out.sym = callee.sym
+            out.member = callee.member
+        }
+    }
     out.fallible = it.errTy != TY_NONE // A slice or pointer returned by a method on an owned local is a view into
     // it; a view into a borrowed receiver (`this` in an `in` method) is not.
     if callee.member != 0 && callee.sym != 0 {
@@ -2298,6 +2615,8 @@ func walkBinaryTail(
     minPrec: i32,
     allowStructLit: bool
 ): EInfo ! Alloc {
+    let lhsDot = c.lastDotSym
+    c.lastDotSym = 0
     let lastTok = prevSig(c.toks, pos)
     while pos < c.toks.len && pos < c.endTok {
         let next = pos
@@ -2323,6 +2642,21 @@ func walkBinaryTail(
                 ","
             ) || tokIs(c.src, c.toks, after, ")") {
                 break
+            }
+        }
+        if isCmpOp(op) && kindOf(c, lhs.ty) == TyKind.Enum {
+            let rp = next + 1
+            skipTrivia(c.toks, inout rp)
+            if rp < c.toks.len && rp < c.endTok && tokIs(c.src, c.toks, rp, ".") {
+                rp += 1
+                skipTrivia(c.toks, inout rp)
+                if rp < c.toks.len && rp < c.endTok {
+                    const vsym = c.toks[rp].sym
+                    const ei = poolGet(c, lhs.ty).data
+                    if enumVariantIndexOf(c, ei, vsym) == 0xFFFFFFFF {
+                        emitTok(inout c, .TypeMismatch, vsym, next)
+                    }
+                }
             }
         }
         pos = next + 1
@@ -2359,6 +2693,13 @@ func walkBinaryTail(
             nextMin,
             allowStructLit
         )
+        if lhsDot != 0 && isCmpOp(op) && kindOf(c, rhs.ty) == TyKind.Enum {
+            const ei = poolGet(c, rhs.ty).data
+            if enumVariantIndexOf(c, ei, lhsDot) == 0xFFFFFFFF {
+                emitTok(inout c, .TypeMismatch, lhsDot, next)
+            }
+        }
+        lhsDot = 0
         lhs = applyBinary(inout prog, inout interner, inout c, lhs, op, next, rhs)
         lastTok = prevSig(c.toks, pos)
     }
@@ -2719,12 +3060,13 @@ func walkVar(
     }
     let initTy = TY_UNKNOWN
     let initProv: Provenance =.Global
+    let initStart: usize = 0
     let asgn = pos
     skipTrivia(c.toks, inout asgn)
     if asgn < c.toks.len && asgn < c.endTok && tokIs(c.src, c.toks, asgn, "=") {
         pos = asgn + 1
         skipTrivia(c.toks, inout pos)
-        const initStart = pos
+        initStart = pos
         if annTy == TY_NONE && pos < c.toks.len && pos < c.endTok && tokIs(
             c.src,
             c.toks,
@@ -2784,6 +3126,9 @@ func walkVar(
     }
     const nameByte = c.toks[nameTok].start
     bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
+    if initStart != 0 && (isViewTy(c, ty) || kindOf(c, ty) ==.Slice || kindOf(c, ty) ==.Ptr) {
+        recordViewDeps(inout c, nameSym, initStart, pos)
+    }
     return noDiv()
 }
 func resolveTypeRefAt(
@@ -3402,7 +3747,7 @@ func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
         const idx = n.data.toUsize()
         if idx < c.items.len {
             const k = c.items[idx].kind
-            return k == HirItemKind.Class || k == HirItemKind.LinearClass
+            return k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.OwnedClass
         }
     }
     return false
@@ -3873,6 +4218,7 @@ func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
             selfTy,
             it.recvMode !=.In,
             it.recvMode ==.Move,
+            isOwnedTy(c, selfTy) && it.recvMode ==.Move,
             .Global,
             0
         )
@@ -4105,7 +4451,10 @@ export func checkModuleBodies(
         projectionFields: List<u32>.withCapacity(4),
         genParams: prog.genericParams.asSlice(),
         boundParam: List<u32>.withCapacity(4),
-        boundIface: List<u32>.withCapacity(4)
+        boundIface: List<u32>.withCapacity(4),
+        provDep: List<u32>.withCapacity(8),
+        provOwner: List<u32>.withCapacity(8),
+        lastDotSym: 0
     }
     defer {
         (move ctx).free()
