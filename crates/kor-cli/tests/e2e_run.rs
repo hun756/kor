@@ -1468,7 +1468,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Eight layers since the `kir` layer joined; twelve ceilings are the six
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
     assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"32"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"33"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1618,7 +1618,7 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
     // `moduleCount` is the transitively loaded set, not the manifest size: the seven
     // `kir` modules reach it only through `app.main`'s import list.
-    assert_eq!(tokens.get(1), Some(&"32"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"33"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -1691,7 +1691,7 @@ fn checks_workspaces_with_kor1_sema() {
         // `in_param_nested_mut_call` is still accepted by kor1, so the E0311
         // guard is anchored on a fixture the self-hosted checker does reject.
         ("assign_const", "KOR1_DIAG E0311", 1),
-        ("use_after_move", "KOR1_DIAG E0301", 1),
+        ("use_after_move", "KOR1_DIAG E0302", 1),
         // `overwrite_live_linear_field` is still accepted too; the linear
         // consumption rule is asserted through `unconsumed_linear`.
         ("unconsumed_linear", "KOR1_DIAG E0303", 1),

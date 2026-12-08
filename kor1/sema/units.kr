@@ -1,0 +1,158 @@
+// Dimensional algebra for `unit` and `affine unit` declarations. The table
+// itself lives on TyPool (unitItem + dimension spans) because unit types are
+// pool-level; this module owns the rules that read and extend it, so sema.check
+// and sema.body share one implementation.
+@profile(.native)
+module sema.units
+
+import sema.ty { TyPool }
+
+export meta const NO_UNIT: u32 = 0xFFFFFFFF
+
+export func unitIdOf(pool: TyPool, itemIdx: u32): u32 ! Alloc {
+    const items = pool.unitItem.asSlice()
+    for i in 0..items.len {
+        if items[i] == itemIdx {
+            return i.toU32()
+        }
+    }
+    return NO_UNIT
+}
+
+export func unitItemAt(pool: TyPool, unitId: u32): u32 ! Alloc {
+    const items = pool.unitItem.asSlice()
+    if unitId.toUsize() >= items.len {
+        return NO_UNIT
+    }
+    return items[unitId.toUsize()]
+}
+
+export func isAffineUnit(pool: TyPool, itemIdx: u32): bool ! Alloc {
+    const uid = unitIdOf(pool, itemIdx)
+    if uid == NO_UNIT {
+        return false
+    }
+    return pool.unitAffine.asSlice()[uid.toUsize()]
+}
+
+export func deltaItemOf(pool: TyPool, itemIdx: u32): u32 ! Alloc {
+    const uid = unitIdOf(pool, itemIdx)
+    if uid == NO_UNIT {
+        return NO_UNIT
+    }
+    return pool.unitDelta.asSlice()[uid.toUsize()]
+}
+
+// Exponent of `base` in the dimensions of unit `item`, or 0.
+func dimExpOf(pool: TyPool, itemIdx: u32, base: u32): i32 ! Alloc {
+    const uid = unitIdOf(pool, itemIdx)
+    if uid == NO_UNIT {
+        return 0
+    }
+    const start = pool.unitDimStart.asSlice()[uid.toUsize()].toUsize()
+    const count = pool.unitDimCount.asSlice()[uid.toUsize()].toUsize()
+    const items = pool.unitDimItem.asSlice()
+    const exps = pool.unitDimExp.asSlice()
+    for k in 0..count {
+        if start + k < items.len && items[start + k] == base {
+            return exps[start + k]
+        }
+    }
+    return 0
+}
+
+func nonZeroDimCount(pool: TyPool, itemIdx: u32): u32 ! Alloc {
+    const uid = unitIdOf(pool, itemIdx)
+    if uid == NO_UNIT {
+        return 0
+    }
+    const start = pool.unitDimStart.asSlice()[uid.toUsize()].toUsize()
+    const count = pool.unitDimCount.asSlice()[uid.toUsize()].toUsize()
+    const exps = pool.unitDimExp.asSlice()
+    let n: u32 = 0
+    for k in 0..count {
+        if start + k < exps.len && exps[start + k] != 0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Equal dimensions: same set of bases with the same non-zero exponents.
+export func dimsEqual(pool: TyPool, aItem: u32, bItem: u32): bool ! Alloc {
+    if unitIdOf(pool, aItem) == NO_UNIT || unitIdOf(pool, bItem) == NO_UNIT {
+        return false
+    }
+    if nonZeroDimCount(pool, aItem) != nonZeroDimCount(pool, bItem) {
+        return false
+    }
+    const uid = unitIdOf(pool, aItem)
+    const start = pool.unitDimStart.asSlice()[uid.toUsize()].toUsize()
+    const count = pool.unitDimCount.asSlice()[uid.toUsize()].toUsize()
+    const items = pool.unitDimItem.asSlice()
+    const exps = pool.unitDimExp.asSlice()
+    for k in 0..count {
+        if start + k >= items.len || start + k >= exps.len {
+            return false
+        }
+        const exp = exps[start + k]
+        if exp != 0 && dimExpOf(pool, bItem, items[start + k]) != exp {
+            return false
+        }
+    }
+    return true
+}
+
+// Registers one unit declaration and returns its dense unit id.
+export func addUnit(
+    inout pool: TyPool,
+    itemIdx: u32,
+    isAffine: bool,
+    deltaItem: u32
+): u32 ! Alloc {
+    pool.unitItem.push(itemIdx)
+    pool.unitAffine.push(isAffine)
+    pool.unitDelta.push(deltaItem)
+    pool.unitDimStart.push(pool.unitDimItem.len().toU32())
+    pool.unitDimCount.push(0)
+    return (pool.unitItem.len() - 1).toU32()
+}
+
+// Merges (base, exp) into a unit's dimension vector; a repeated base adds.
+export func addDim(inout pool: TyPool, unitId: u32, base: u32, exp: i32) ! Alloc {
+    if exp == 0 || unitId.toUsize() >= pool.unitItem.len() {
+        return
+    }
+    const start = pool.unitDimStart.asSlice()[unitId.toUsize()].toUsize()
+    const count = pool.unitDimCount.asSlice()[unitId.toUsize()].toUsize()
+    for k in 0..count {
+        if pool.unitDimItem.asSlice()[start + k] == base {
+            const cur = pool.unitDimExp.asSlice()[start + k]
+            const _ = pool.unitDimExp.set(start + k, cur + exp)
+            return
+        }
+    }
+    pool.unitDimItem.push(base)
+    pool.unitDimExp.push(exp)
+    const _ = pool.unitDimCount.set(unitId.toUsize(), count.toU32() + 1)
+}
+
+// Adds `scale` times the dimensions of `srcItem` to `dstUnit`.
+export func addScaledDims(
+    inout pool: TyPool,
+    dstUnit: u32,
+    srcItem: u32,
+    scale: i32
+) ! Alloc {
+    const src = unitIdOf(pool, srcItem)
+    if src == NO_UNIT || scale == 0 {
+        return
+    }
+    const start = pool.unitDimStart.asSlice()[src.toUsize()].toUsize()
+    const count = pool.unitDimCount.asSlice()[src.toUsize()].toUsize()
+    for k in 0..count {
+        const base = pool.unitDimItem.asSlice()[start + k]
+        const exp = pool.unitDimExp.asSlice()[start + k]
+        addDim(inout pool, dstUnit, base, exp * scale)
+    }
+}
