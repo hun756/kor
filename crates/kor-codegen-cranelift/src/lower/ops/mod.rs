@@ -77,6 +77,7 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::PtrCast { .. }
             | KirOp::MemLoad { .. }
             | KirOp::MemStore { .. }
+            | KirOp::MemCopy { .. }
             | KirOp::ElemPtr { .. }
             | KirOp::BoundsCheck { .. }
             | KirOp::SliceBoundsCheck { .. }

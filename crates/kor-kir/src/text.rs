@@ -339,6 +339,13 @@ fn write_op(output: &mut String, node: &KirNode) {
             ptr.raw_u32(),
             value.raw_u32()
         ),
+        KirOp::MemCopy { mem, dst, src } => write!(
+            output,
+            "mem.copy @v{}, @v{}, @v{}",
+            mem.raw_u32(),
+            dst.raw_u32(),
+            src.raw_u32()
+        ),
         KirOp::Consume(value) => write!(output, "consume @v{}", value.raw_u32()),
         KirOp::OpaqueBarrier(value) => {
             write!(output, "opaque.barrier @v{}", value.raw_u32())

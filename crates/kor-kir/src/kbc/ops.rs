@@ -34,6 +34,7 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::StackSlot { .. } => 21,
         KirOp::MemLoad { .. } => 22,
         KirOp::MemStore { .. } => 23,
+        KirOp::MemCopy { .. } => 75,
         KirOp::Consume(_) => 24,
         KirOp::OpaqueBarrier(_) => 25,
         KirOp::Trap { .. } => 26,
@@ -193,6 +194,11 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, ptr.raw_u32());
             write_u32(output, value.raw_u32());
         }
+        KirOp::MemCopy { mem, dst, src } => {
+            write_u32(output, mem.raw_u32());
+            write_u32(output, dst.raw_u32());
+            write_u32(output, src.raw_u32());
+        }
         KirOp::Consume(value) | KirOp::OpaqueBarrier(value) => {
             write_u32(output, value.raw_u32());
         }
@@ -336,6 +342,11 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             mem: read_idx(reader)?,
             ptr: read_idx(reader)?,
             value: read_idx(reader)?,
+        },
+        75 => KirOp::MemCopy {
+            mem: read_idx(reader)?,
+            dst: read_idx(reader)?,
+            src: read_idx(reader)?,
         },
         24 => KirOp::Consume(read_idx(reader)?),
         25 => KirOp::OpaqueBarrier(read_idx(reader)?),

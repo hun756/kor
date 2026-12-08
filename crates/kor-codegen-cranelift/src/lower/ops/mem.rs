@@ -1,7 +1,7 @@
 //! Stack slots, memory access, pointer arithmetic, and slice/bounds checks.
 
 use cranelift_codegen::ir::{
-    InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode, condcodes::IntCC,
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode, Value, condcodes::IntCC, types,
 };
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
@@ -34,6 +34,7 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::PtrIsNull(value) => self.lower_ptr_is_null(*value, results),
             KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
             KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
+            KirOp::MemCopy { mem, dst, src } => self.lower_mem_copy(*mem, *dst, *src, results),
             KirOp::PtrCast { ptr, .. } => {
                 let _ = self.single_result(results)?;
                 Ok(single_lowered(self.value(*ptr)?))
@@ -327,5 +328,97 @@ impl FunctionLowerer<'_, '_, '_> {
             values: vec![LoweredVal::Void; results.len()],
             terminated: false,
         })
+    }
+
+    fn lower_mem_copy(
+        &mut self,
+        mem: KirValId,
+        dst: KirValId,
+        src: KirValId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(mem)?;
+        let dst_ptr = self.eval_operand(dst)?;
+        let src_ptr = self.eval_operand(src)?;
+        let dst_ty = self
+            .omega
+            .value_type(dst)
+            .and_then(|ty| match self.omega.types.get(ty) {
+                Some(KirType::Ptr { pointee, .. }) => Some(*pointee),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                CodegenError::UnsupportedOp("MemCopy destination is not a pointer".into())
+            })?;
+        let size = u64::from(kor_kir::layout_of(self.omega, dst_ty).size);
+        if size > 0 {
+            self.emit_copy_loop(dst_ptr, src_ptr, size);
+        }
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+
+    /// Copies `size` bytes with an 8-byte word loop plus a byte tail. Fully
+    /// inline, so it needs no `memcpy` symbol in the JIT or the AOT link.
+    fn emit_copy_loop(&mut self, dst: Value, src: Value, size: u64) {
+        let ptr_ty = self.pointer_type;
+        let header = self.builder.create_block();
+        let word = self.builder.create_block();
+        let tail = self.builder.create_block();
+        let byte = self.builder.create_block();
+        let done = self.builder.create_block();
+        for block in [header, tail] {
+            self.builder.append_block_param(block, ptr_ty);
+            self.builder.append_block_param(block, ptr_ty);
+            self.builder.append_block_param(block, ptr_ty);
+        }
+        let size_val = self.builder.ins().iconst(ptr_ty, size as i64);
+        self.builder.ins().jump(header, &[size_val, dst, src]);
+
+        self.builder.switch_to_block(header);
+        let head = self.builder.block_params(header).to_vec();
+        let eight = self.builder.ins().iconst(ptr_ty, 8);
+        let can_word = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, head[0], eight);
+        self.builder
+            .ins()
+            .brif(can_word, word, &[], tail, &[head[0], head[1], head[2]]);
+
+        self.builder.switch_to_block(word);
+        let chunk = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), head[2], 0);
+        self.builder.ins().store(MemFlags::new(), chunk, head[1], 0);
+        let rem = self.builder.ins().isub(head[0], eight);
+        let next_dst = self.builder.ins().iadd(head[1], eight);
+        let next_src = self.builder.ins().iadd(head[2], eight);
+        self.builder.ins().jump(header, &[rem, next_dst, next_src]);
+
+        self.builder.switch_to_block(tail);
+        let tail_params = self.builder.block_params(tail).to_vec();
+        let zero = self.builder.ins().iconst(ptr_ty, 0);
+        let is_zero = self.builder.ins().icmp(IntCC::Equal, tail_params[0], zero);
+        self.builder.ins().brif(is_zero, done, &[], byte, &[]);
+
+        self.builder.switch_to_block(byte);
+        let one_byte = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::new(), tail_params[2], 0);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), one_byte, tail_params[1], 0);
+        let one = self.builder.ins().iconst(ptr_ty, 1);
+        let rem1 = self.builder.ins().isub(tail_params[0], one);
+        let dst1 = self.builder.ins().iadd(tail_params[1], one);
+        let src1 = self.builder.ins().iadd(tail_params[2], one);
+        self.builder.ins().jump(tail, &[rem1, dst1, src1]);
+
+        self.builder.switch_to_block(done);
     }
 }

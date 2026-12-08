@@ -79,6 +79,7 @@ pub(super) fn check_node(
         KirOp::IntCast { val, dst_ty } => ops_arith::int_cast(&mut ctx, val, dst_ty),
         KirOp::MemLoad { mem, ptr } => ops_mem::mem_load(&mut ctx, mem, ptr),
         KirOp::MemStore { mem, ptr, value } => ops_mem::mem_store(&mut ctx, mem, ptr, value),
+        KirOp::MemCopy { mem, dst, src } => ops_mem::mem_copy(&mut ctx, mem, dst, src),
         KirOp::Consume(value) => ops_call::consume(&mut ctx, value),
         KirOp::OpaqueBarrier(_) => {}
         KirOp::ResultOk { ok_val, result_ty } => ops_cf::result_ok(&mut ctx, ok_val, result_ty),
