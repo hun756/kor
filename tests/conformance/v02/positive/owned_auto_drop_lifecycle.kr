@@ -1,0 +1,128 @@
+// #expect_result(1344)
+@profile(.native)
+module main
+
+// Each scenario writes its drop order into its own log slot: `cur * 10 + id`.
+// Slots are summed at the end, so the checksum stays a small deterministic i32.
+owned class Tracked {
+    export id: i32
+    export log: i32[]
+
+    export inout func drop() {
+        const cur = this.log[0]
+        this.log[0] = cur * 10 + this.id
+    }
+}
+
+owned class Pair {
+    export a: Tracked
+    export b: Tracked
+}
+
+owned class Outer {
+    export a: Tracked
+    export b: Tracked
+
+    export inout func drop() {
+        const cur = this.a.log[0]
+        this.a.log[0] = cur * 10 + 5
+    }
+}
+
+owned class Box<T> {
+    export value: T
+}
+
+enum E { Bad }
+
+func risky(log: i32[]): i32 ! E {
+    const t = Tracked { id: 7, log }
+    throw E.Bad
+}
+
+func early(log: i32[]): i32 {
+    const a = Tracked { id: 3, log }
+    const b = Tracked { id: 4, log }
+    const id = (move a).id
+    return id
+}
+
+func main(): i32 {
+    let logs: i32[10] = [0; 10]
+    const sl0 = logs[0..1]
+    const sl1 = logs[1..2]
+    const sl2 = logs[2..3]
+    const sl3 = logs[3..4]
+    const sl4 = logs[4..5]
+    const sl5 = logs[5..6]
+    const sl6 = logs[6..7]
+    const sl7 = logs[7..8]
+    const sl8 = logs[8..9]
+    const sl9 = logs[9..10]
+
+    // 1) LIFO block order: b(2) then a(1) -> 21.
+    {
+        const a = Tracked { id: 1, log: sl0 }
+        const b = Tracked { id: 2, log: sl0 }
+    }
+
+    // 2) Pair has no drop(): owned fields reverse -> b(4), a(3) -> 43.
+    {
+        const p = Pair {
+            a: Tracked { id: 3, log: sl1 }
+            b: Tracked { id: 4, log: sl1 }
+        }
+    }
+
+    // 3) Outer.drop() first (5), then fields reverse: b(7), a(6) -> 576.
+    {
+        const o = Outer {
+            a: Tracked { id: 6, log: sl2 }
+            b: Tracked { id: 7, log: sl2 }
+        }
+    }
+
+    // 4) Asymmetric move: false branch drops x(8); true branch consumes y.
+    {
+        const x = Tracked { id: 8, log: sl3 }
+        if false { consume(move x) }
+    }
+    {
+        const y = Tracked { id: 9, log: sl4 }
+        if true { consume(move y) }
+    }
+
+    // 5) Reassignment drops the old value (1), new value drops later (2) -> 12.
+    {
+        let x = Tracked { id: 1, log: sl5 }
+        x = Tracked { id: 2, log: sl5 }
+    }
+
+    // 6) Early return after moving a: only sibling b(4) drops.
+    const id = early(sl6)
+    if id != 3 { return -1 }
+
+    // 7) Loop exits drop loop-local z(6) per iteration, outer x(5) at scope
+    //    end -> 665.
+    {
+        const x = Tracked { id: 5, log: sl7 }
+        let i: i32 = 0
+        while i < 3 {
+            const z = Tracked { id: 6, log: sl7 }
+            i += 1
+            if i == 1 { continue }
+            break
+        }
+    }
+
+    // 8) throw path drops the owned local t(7).
+    const r = risky(sl8) catch -1
+    if r != -1 { return -2 }
+
+    // 9) Generic owned Box<T> drops its field value(8).
+    {
+        const b = Box<Tracked> { value: Tracked { id: 8, log: sl9 } }
+    }
+
+    return logs[0] + logs[1] + logs[2] + logs[3] + logs[4] + logs[5] + logs[6] + logs[7] + logs[8] + logs[9]
+}
