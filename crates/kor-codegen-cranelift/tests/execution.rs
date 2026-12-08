@@ -1754,3 +1754,212 @@ fn jit_deep_nested_gamma_theta_state_machine() {
     let module = compile_jit(&state_machine_module()).unwrap();
     assert_eq!(module.call_i32("machine", 0).unwrap(), 1006);
 }
+
+fn mem_copy_module() -> Omega {
+    let mut builder = KirBuilder::new("mem-copy");
+    let i32_ty = builder.ty_i32();
+    let state_ty = builder.ty_state_mem();
+    let pair_ty = builder.ty(KirType::Struct {
+        name: "Pair".into(),
+        fields: vec![i32_ty, i32_ty],
+        size: 8,
+        align: 4,
+        offsets: vec![0, 4],
+    });
+    let pair_ptr = builder.ty(KirType::Ptr {
+        pointee: pair_ty,
+        mutable: true,
+    });
+    let i32_ptr = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i32_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let src = builder
+        .emit_op(KirOp::StackSlot { elem_ty: pair_ty }, vec![pair_ptr])
+        .unwrap()[0];
+    let dst = builder
+        .emit_op(KirOp::StackSlot { elem_ty: pair_ty }, vec![pair_ptr])
+        .unwrap()[0];
+    let src0 = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: src,
+                field_index: 0,
+                byte_offset: 0,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let m0 = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr: src0,
+                value: x,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let src1 = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: src,
+                field_index: 1,
+                byte_offset: 4,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let seven = builder.emit_const_int(i32_ty, 7).unwrap();
+    let m1 = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: m0,
+                ptr: src1,
+                value: seven,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let m2 = builder
+        .emit_op(KirOp::MemCopy { mem: m1, dst, src }, vec![state_ty])
+        .unwrap()[0];
+    let dst0 = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: dst,
+                field_index: 0,
+                byte_offset: 0,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad { mem: m2, ptr: dst0 },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, state_ty], vec![i32_ty]);
+    finish_lambda(builder, "copy_probe", sig, root)
+}
+
+#[test]
+fn jit_mem_copy_roundtrip() {
+    let module = compile_jit(&mem_copy_module()).unwrap();
+    assert_eq!(module.call_i32("copy_probe", 41).unwrap(), 41);
+}
+
+fn mem_copy_array_module() -> Omega {
+    let mut builder = KirBuilder::new("mem-copy-array");
+    let i32_ty = builder.ty_i32();
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let arr_ty = builder.ty(KirType::Array {
+        elem: i32_ty,
+        len: 64,
+        stride: 4,
+        align: 4,
+    });
+    let arr_ptr = builder.ty(KirType::Ptr {
+        pointee: arr_ty,
+        mutable: true,
+    });
+    let i32_ptr = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let x = builder.alloc_value(i32_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let src = builder
+        .emit_op(KirOp::StackSlot { elem_ty: arr_ty }, vec![arr_ptr])
+        .unwrap()[0];
+    let dst = builder
+        .emit_op(KirOp::StackSlot { elem_ty: arr_ty }, vec![arr_ptr])
+        .unwrap()[0];
+    let zero = builder.emit_const_int(usize_ty, 0).unwrap();
+    let last = builder.emit_const_int(usize_ty, 63).unwrap();
+    let src0 = builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: src,
+                index: zero,
+                elem_stride: 4,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let m0 = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: memory,
+                ptr: src0,
+                value: x,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let src63 = builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: src,
+                index: last,
+                elem_stride: 4,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let nine = builder.emit_const_int(i32_ty, 9).unwrap();
+    let m1 = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: m0,
+                ptr: src63,
+                value: nine,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let m2 = builder
+        .emit_op(KirOp::MemCopy { mem: m1, dst, src }, vec![state_ty])
+        .unwrap()[0];
+    let dst63 = builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: dst,
+                index: last,
+                elem_stride: 4,
+            },
+            vec![i32_ptr],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: m2,
+                ptr: dst63,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i32_ty, state_ty], vec![i32_ty]);
+    finish_lambda(builder, "copy_array_probe", sig, root)
+}
+
+#[test]
+fn jit_mem_copy_large_array() {
+    let module = compile_jit(&mem_copy_array_module()).unwrap();
+    assert_eq!(module.call_i32("copy_array_probe", 3).unwrap(), 9);
+}
