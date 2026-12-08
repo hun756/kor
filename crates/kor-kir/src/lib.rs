@@ -9,6 +9,7 @@
 pub mod builder;
 pub mod ir;
 pub mod kbc;
+pub mod layout;
 pub mod text;
 pub mod types;
 pub mod verify;
@@ -21,6 +22,7 @@ pub use ir::{
     PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM,
 };
 pub use kbc::{DecodedKbc, KbcError, KbcHeader, decode_kbc, emit_kbc};
+pub use layout::{KirLayout, layout_of};
 pub use text::emit_text;
 pub use types::{KirType, KirTypeId, KirUnionVariant, StateKind};
 pub use verify::{KirVerifyError, ProofCertSummary, verify_module};
