@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+mod bootstrap;
 mod codegen;
 mod conformance;
 mod layers;
+mod seed;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,9 +23,16 @@ fn main() -> ExitCode {
         Some("codegen") => codegen::run(&arguments[1..]),
         Some("check-layers") => layers::run(),
         Some("conformance") => conformance::run(&arguments[1..]),
+        Some("bootstrap") => bootstrap::bootstrap(&workspace_root()).map(|_| ()),
+        Some("promote-seed") => {
+            let from_genesis = arguments
+                .iter()
+                .any(|argument| argument == "--from-genesis");
+            bootstrap::promote_seed(&workspace_root(), from_genesis)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]>"
+                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]|bootstrap|promote-seed [--from-genesis]>"
             );
             return ExitCode::from(2);
         }
