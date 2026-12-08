@@ -474,3 +474,47 @@ fn kbc_round_trips_option_and_checked_arithmetic() {
     assert!(text.contains("option.some"));
     assert!(text.contains("div.checked"));
 }
+
+#[test]
+fn kbc_round_trips_mem_copy() {
+    let mut builder = KirBuilder::new("mem-copy-kbc");
+    let i32_ty = builder.ty_i32();
+    let dst_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let src_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+    let state_ty = builder.ty_state_mem();
+    let memory = builder.alloc_value(state_ty);
+    let dst = builder.alloc_value(dst_ty);
+    let src = builder.alloc_value(src_ty);
+    let region = builder.begin_region(vec![memory, dst, src]).unwrap();
+    let copied = builder
+        .emit_op(
+            KirOp::MemCopy {
+                mem: memory,
+                dst,
+                src,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![copied]).unwrap();
+    let sig = builder.ty_fn_sig(vec![state_ty, dst_ty, src_ty], vec![state_ty]);
+    let lambda = builder.begin_lambda("copy", sig, CallingConv::Kor);
+    builder.finish_lambda(lambda, region);
+    let omega = builder.finish();
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert!(
+        decoded
+            .omega
+            .nodes
+            .iter()
+            .any(|(_, node)| matches!(node.op, KirOp::MemCopy { .. }))
+    );
+    assert_eq!(emit_text(&decoded.omega), emit_text(&omega));
+}

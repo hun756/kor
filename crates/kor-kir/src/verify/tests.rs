@@ -376,3 +376,63 @@ fn rejects_slice_bounds_check_with_non_mem_state_with_k0110() {
                 && error.message.starts_with("SliceBoundsCheck"))
     );
 }
+
+fn mem_copy_module(dst_mutable: bool, same_pointee: bool) -> Omega {
+    let mut builder = KirBuilder::new("mem-copy");
+    let i32_ty = builder.ty_i32();
+    let u8_ty = builder.ty(crate::types::KirType::U8);
+    let dst_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: i32_ty,
+        mutable: dst_mutable,
+    });
+    let src_ty = builder.ty(crate::types::KirType::Ptr {
+        pointee: if same_pointee { i32_ty } else { u8_ty },
+        mutable: false,
+    });
+    let state_ty = builder.ty_state_mem();
+    let state = builder.alloc_value(state_ty);
+    let dst = builder.alloc_value(dst_ty);
+    let src = builder.alloc_value(src_ty);
+    let region = builder.begin_region(vec![state, dst, src]).unwrap();
+    let copied = builder
+        .emit_op(
+            KirOp::MemCopy {
+                mem: state,
+                dst,
+                src,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![copied]).unwrap();
+    let sig = builder.ty_fn_sig(vec![state_ty, dst_ty, src_ty], vec![state_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_mem_copy_between_matching_pointees() {
+    let summary = verify_module(&mem_copy_module(true, true), u64::MAX).unwrap();
+    assert_eq!(summary.lambda_count, 1);
+}
+
+#[test]
+fn rejects_mem_copy_into_read_only_destination() {
+    let errors = verify_module(&mem_copy_module(false, true), u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+    );
+}
+
+#[test]
+fn rejects_mem_copy_with_mismatched_pointees() {
+    let errors = verify_module(&mem_copy_module(true, false), u64::MAX).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.code == DiagCode::KirPortTypeMismatch)
+    );
+}
