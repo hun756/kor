@@ -4,7 +4,7 @@ module sema.body
 import std.str { Str, strEq }
 import std.list { List }
 import std.interner { Interner }
-import syntax.kind { SyntaxNode, Token }
+import syntax.kind { SyntaxNode, TokKind, Token }
 import syntax.tree { SyntaxTree }
 import syntax.parser_core {
     binPrec,
@@ -21,6 +21,7 @@ import syntax.parser_core {
 }
 import hir.types { HirItemKind, Visibility }
 import sema.diag { DiagKind, SemaDiag }
+import sema.effects { EFF_ALLOC, EFF_IO }
 import sema.units { NO_UNIT, deltaItemOf, dimsEqual, isAffineUnit }
 import sema.check {
     ModMeta,
@@ -151,6 +152,15 @@ struct PatScan {
     inverted: bool
 }
 
+struct FmtSpecInfo {
+    mode: u32
+    align: u32
+    width: usize
+    fill: u8
+    precision: i32
+    ok: bool
+}
+
 func nodeEnd(n: SyntaxNode): usize => n.firstTok + n.tokCount
 
 func noDiv(): SRes => SRes { ty: TY_NONE, diverges: false }
@@ -210,6 +220,8 @@ export linear class BCtx {
     export provOwner: List<u32> // The variant symbol of the most recently walked leading-dot expression, so
     // a comparison can validate it against the other operand's enum.
     export lastDotSym: u32
+    export writeBytesSym: u32
+    export writeToSym: u32
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
@@ -633,6 +645,216 @@ func isTrivialScalarCopy(c: BCtx, ty: TyId): bool {
         return isUnitTy(c, ty)
     }
     return false
+}
+
+func isAsciiDigitByte(c: u8): bool => c >= b'0' && c <= b'9'
+
+func fmtSpecText(src: Str, toks: Token[], idx: usize): Str {
+    if idx >= toks.len {
+        return ""
+    }
+    const t = toks[idx]
+    let from = t.start
+    let to = t.start + t.len
+    if from < to && src[from] == b':' {
+        from += 1
+    }
+    if from < to && src[to - 1] == b'}' {
+        to -= 1
+    }
+    return src[from..to]
+}
+
+func parseFmtSpec(c: BCtx, idx: usize): FmtSpecInfo {
+    const s = fmtSpecText(c.src, c.toks, idx)
+    let mode: u32 = 0
+    let align: u32 = 0
+    let width: usize = 0
+    let fill: u8 = b' '
+    let precision: i32 = -1
+    let i: usize = 0
+    if s.len >= 2 && (s[1] == b'<' || s[1] == b'>') {
+        fill = s[0]
+        align = if s[1] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = 2
+    } else if s.len >= 1 && (s[0] == b'<' || s[0] == b'>') {
+        align = if s[0] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = 1
+    }
+    if i + 1 < s.len && s[i] == b'0' && isAsciiDigitByte(s[i + 1]) {
+        fill = b'0'
+        if align == 0 {
+            align = 2
+        }
+        i += 1
+    }
+    while i < s.len && isAsciiDigitByte(s[i]) {
+        width = width * 10 + (s[i] - b'0').toUsize()
+        i += 1
+    }
+    if i < s.len && s[i] == b'.' {
+        i += 1
+        let digits: i32 = 0
+        let had = false
+        while i < s.len && isAsciiDigitByte(s[i]) {
+            digits = digits * 10 + (s[i] - b'0').toI32()
+            had = true
+            i += 1
+        }
+        if !had {
+            return FmtSpecInfo { mode, align, width, fill, precision, ok: false }
+        }
+        precision = digits
+    }
+    if i < s.len {
+        if s[i] == b'x' {
+            mode = 1
+        } else if s[i] == b'X' {
+            mode = 2
+        } else if s[i] == b'b' {
+            mode = 3
+        } else {
+            return FmtSpecInfo { mode, align, width, fill, precision, ok: false }
+        }
+        i += 1
+    }
+    return FmtSpecInfo {
+        mode,
+        align,
+        width,
+        fill,
+        precision,
+        ok: i == s.len && fill != b'{' && fill != b'}' && fill != b'"' && fill != b'\n'
+    }
+}
+
+func checkFmtSpecForTy(
+    inout c: BCtx,
+    inout interner: Interner,
+    ty: TyId,
+    spec: FmtSpecInfo,
+    at: usize
+) ! Alloc {
+    if !spec.ok {
+        emitTok(inout c, .TypeMismatch, interner.intern("FMT_OK"), at)
+        return
+    }
+    // gen2-bridge: integer/float literals are checked by constant TyId, not by
+    // the enum switch (the seed compiler mis-lowers that comparison).
+    if ty == TY_INTLIT || ty == TY_FLOATLIT {
+        return
+    }
+    const k = kindOf(c, ty)
+    if k ==.Slice {
+        if ty == c.strTy {
+            if spec.mode != 0 || spec.precision >= 0 {
+                emitTok(
+                    inout c,
+                    .TypeMismatch,
+                    interner.intern("FMT_SLICE"),
+                    at
+                )
+            }
+        } else {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_INTLIT"), at)
+        }
+        return
+    }
+    if k ==.IntLit {
+        if spec.precision >= 0 {
+            emitTok(
+                inout c,
+                .TypeMismatch,
+                interner.intern("FMT_FLOATLIT"),
+                at
+            )
+        }
+        return
+    }
+    if k ==.FloatLit {
+        if spec.mode != 0 {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_BOOL"), at)
+        }
+        return
+    }
+    if k ==.Bool {
+        if spec.mode != 0 || spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_INT"), at)
+        }
+        return
+    }
+    if k ==.I8 || k ==.I16 || k ==.I32 || k ==.I64 || k ==.Isize || k ==.U8 || k ==.U16 || k ==.U32 || k ==.U64 || k ==.Usize {
+        if spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_FLOAT"), at)
+        }
+        return
+    }
+    if k ==.F32 || k ==.F64 {
+        if spec.mode != 0 {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_AGG"), at)
+        }
+        return
+    }
+    if k ==.Aggregate {
+        const owner = poolGet(c, ty).data
+        if owner == NO_ITEM || findMethodOf(c, owner, c.writeToSym) == NO_ITEM {
+            emitTok(inout c, .TypeMismatch, interner.intern("FMT_UNK"), at)
+        }
+        return
+    }
+    if !isVague(c, ty) {
+        emitTok(inout c, .TypeMismatch, interner.intern(""), at)
+    }
+}
+func walkFmtString(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    inout pos: usize
+): EInfo ! Alloc {
+    pos += 1
+    while pos < c.toks.len && pos < c.endTok {
+        const tk = c.toks[pos].kind
+        if tk == TokKind.FmtStrEnd {
+            pos += 1
+            return blankE()
+        }
+        if tk == TokKind.FmtStrMid {
+            pos += 1
+            continue
+        }
+        const exprStart = pos
+        let specIdx = pos
+        while specIdx < c.toks.len && specIdx < c.endTok && c.toks[specIdx].kind != TokKind.FmtSpecTok {
+            specIdx += 1
+        }
+        if specIdx >= c.toks.len || specIdx >= c.endTok {
+            emitTok(inout c, .UnexpectedToken, 0, pos)
+            return blankE()
+        }
+        const savedEnd = c.endTok
+        c.endTok = specIdx
+        let epos = exprStart
+        let e = blankE()
+        if exprStart < specIdx {
+            e = walkExpr(inout prog, inout interner, inout c, inout epos, 1, true)
+        } else {
+            emitTok(inout c, .MissingExpression, 0, pos)
+        }
+        c.endTok = savedEnd
+        const spec = parseFmtSpec(c, specIdx)
+        checkFmtSpecForTy(inout c, inout interner, e.ty, spec, specIdx)
+        pos = specIdx + 1
+    }
+    return blankE()
 }
 
 // Appends the transitive owner roots of a local. A view with recorded owners
@@ -1510,6 +1732,14 @@ func walkPrimary(
         return blankE()
     }
     c.lastDotSym = 0
+    if c.toks[pos].kind == TokKind.FmtStrStart {
+        const at = pos
+        const _ = walkFmtString(inout prog, inout interner, inout c, inout pos)
+        if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
+            emitTok(inout c, .UnhandledEffect, 0, at)
+        }
+        return litE(TY_UNKNOWN)
+    }
     const t = c.toks[pos]
     const k = t.kind
     if k ==.IntLit {
@@ -2213,6 +2443,30 @@ func inferBodySubst(
 }
 
 // ------------------------------------------------------------------ calls
+// A formatter target must expose `writeBytes`; conformance to Writer is the
+// nominal route, while the method lookup also covers the standard writers.
+func fmtWriterSupports(c: BCtx, e: EInfo): bool {
+    if e.ty == TY_NONE {
+        return false
+    }
+    if kindOf(c, e.ty) ==.TypeParam {
+        const tp = poolGet(c, e.ty).data
+        const iface = boundIfaceOf(c, tp)
+        return iface != NO_ITEM
+    }
+    const owner = ownerItemOf(c, e.ty)
+    if owner != NO_ITEM && findMethodOf(c, owner, c.writeBytesSym) != NO_ITEM {
+        return true
+    }
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx != NO_ITEM && it.kind == HirItemKind.Func && it.nameSym == c.writeBytesSym {
+            return true
+        }
+    }
+    return false
+}
+
 func resolveCallee(c: BCtx, e: EInfo): u32 {
     if e.member != 0 && e.owner != NO_ITEM {
         return findMethodOf(c, e.owner, e.member)
@@ -2252,7 +2506,9 @@ func walkCall(
     defer {
         (move inoutIdxCode).free()
     }
-    // Non-inout arguments are checked separately: a scalar projection or a
+    const isFmtTo = strEq(calleeName, "fmtTo")
+    const isFmtPrint = strEq(calleeName, "println") || strEq(calleeName, "print")
+    let fmtWriter = blankE() // Non-inout arguments are checked separately: a scalar projection or a
     // compound expression is read into a register before the lock begins, while
     // a bare root or a borrowed slice/aggregate still aliases the locked place.
     let valSym = List<u32>.new()
@@ -2297,27 +2553,49 @@ func walkCall(
     } else {
         loop {
             const argStart = pos
-            const arg = walkExpr(
-                inout prog,
-                inout interner,
-                inout c,
-                inout pos,
-                1,
-                true
-            )
-            if argc == 0 && isRawPtrOp(calleeName) && !isVague(c, arg.ty) && kindOf(
+            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0)) && pos < c.toks.len && pos < c.endTok && c.toks[pos].kind == TokKind.FmtStrStart
+            let arg = blankE()
+            if isFmtArg {
+                const _ = walkFmtString(
+                    inout prog,
+                    inout interner,
+                    inout c,
+                    inout pos
+                )
+                if isFmtPrint && (EFF_IO & ~c.fnDeclaredEff) != 0 {
+                    emitTok(inout c, .UnhandledEffect, callee.sym, at)
+                }
+                if isFmtTo && !fmtWriterSupports(c, fmtWriter) {
+                    emitTok(inout c, .TypeMismatch, callee.sym, at)
+                }
+            } else {
+                arg = walkExpr(
+                    inout prog,
+                    inout interner,
+                    inout c,
+                    inout pos,
+                    1,
+                    true
+                )
+            }
+            if isFmtTo && argc == 0 {
+                fmtWriter = arg
+            }
+            if !isFmtArg && argc == 0 && isRawPtrOp(calleeName) && !isVague(
                 c,
                 arg.ty
-            ) !=.Ptr {
+            ) && kindOf(c, arg.ty) !=.Ptr {
                 emitTok(inout c, .InvalidPointerOp, arg.sym, at)
             }
-            if argc == 0 && strEq(calleeName, "ptrWrite") && kindOf(c, arg.ty) ==.Ptr && !poolGet(
+            if !isFmtArg && argc == 0 && strEq(calleeName, "ptrWrite") && kindOf(
                 c,
                 arg.ty
-            ).isMut {
+            ) ==.Ptr && !poolGet(c, arg.ty).isMut {
                 emitTok(inout c, .InvalidPointerOp, arg.sym, at)
             }
-            checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+            if !isFmtArg {
+                checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+            }
             let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
             if itemIdx != NO_ITEM {
                 const callItem = c.items[itemIdx.toUsize()]
@@ -4454,7 +4732,9 @@ export func checkModuleBodies(
         boundIface: List<u32>.withCapacity(4),
         provDep: List<u32>.withCapacity(8),
         provOwner: List<u32>.withCapacity(8),
-        lastDotSym: 0
+        lastDotSym: 0,
+        writeBytesSym: interner.intern("writeBytes"),
+        writeToSym: interner.intern("writeTo")
     }
     defer {
         (move ctx).free()
