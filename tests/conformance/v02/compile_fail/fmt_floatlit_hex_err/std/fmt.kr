@@ -1,0 +1,392 @@
+@profile(.native)
+module std.fmt
+
+import std.str { Str }
+import std.list {
+    List
+}
+
+// One write contract; implementers decide whether it allocates.
+export interface Writer {
+    export inout func writeBytes(bytes: u8[])
+}
+
+// Stack-only writer. Its writeBytes carries no Alloc effect, so formatting a
+// line into it never asks the caller for a heap capability.
+export struct FixedWriter: Writer {
+    export buf: u8[256]
+    export len: usize
+    export truncated: bool
+    export static func new(): FixedWriter => FixedWriter {
+        buf: [b'\0'; 256],
+        len: 0,
+        truncated: false
+    }
+    export inout func writeBytes(bytes: u8[]) {
+        for i in 0..bytes.len {
+            if this.len < 256 {
+                this.buf[this.len] = bytes[i]
+                this.len += 1
+            } else {
+                this.truncated = true
+            }
+        }
+    }
+    export func asStr(): Str => this.buf[0..this.len]
+    export inout func clear() {
+        this.len = 0
+        this.truncated = false
+    }
+}
+
+// Growing writer. Linear because it owns a heap list; callers free it.
+export linear class StrBuf {
+    export data: List<u8>
+    export static func new(): StrBuf ! Alloc => StrBuf {
+        data: List<u8>.withCapacity(64)
+    }
+    export static func withCapacity(cap: usize): StrBuf ! Alloc => StrBuf {
+        data: List<u8>.withCapacity(cap)
+    }
+    export inout func appendBytes(bytes: u8[]) ! Alloc {
+        for i in 0..bytes.len {
+            this.data.push(bytes[i])
+        }
+    }
+    export func asStr(): Str => this.data.asSlice()
+    export func len(): usize => this.data.len()
+    export inout func clear() {
+        this.data.clear()
+    }
+    export move func free() {
+        (move this.data).free()
+        consume(move this)
+    }
+}
+
+export meta const FMT_DEFAULT: u32 = 0
+
+export meta const FMT_HEX_LOW: u32 = 1
+
+export meta const FMT_HEX_UP: u32 = 2
+
+export meta const FMT_BIN: u32 = 3
+
+export meta const ALIGN_NONE: u32 = 0
+
+export meta const ALIGN_LEFT: u32 = 1
+
+export meta const ALIGN_RIGHT: u32 = 2
+
+export struct FmtSpec {
+    export mode: u32
+    export align: u32
+    export width: usize
+    export fill: u8
+    export precision: i32
+}
+
+export func makeSpec(
+    mode: u32,
+    align: u32,
+    width: usize,
+    fill: u8,
+    precision: i32
+): FmtSpec => FmtSpec { mode, align, width, fill, precision }
+
+export func writeStr<W: Writer>(inout w: W, s: Str) {
+    w.writeBytes(s)
+}
+
+export func writePadded<W: Writer>(inout w: W, s: Str, spec: FmtSpec) {
+    if spec.width <= s.len {
+        w.writeBytes(s)
+        return
+    }
+    const pad = spec.width - s.len
+    const one: u8[1] = [spec.fill]
+    if spec.align == ALIGN_LEFT {
+        w.writeBytes(s)
+        for i in 0..pad {
+            w.writeBytes(one[0..])
+        }
+    } else {
+        for i in 0..pad {
+            w.writeBytes(one[0..])
+        }
+        w.writeBytes(s)
+    }
+}
+
+export func writeBool<W: Writer>(inout w: W, v: bool, spec: FmtSpec) {
+    const text: Str = if v {
+        "true"
+    } else {
+        "false"
+    }
+    if spec.width <= text.len {
+        w.writeBytes(text)
+        return
+    }
+    const pad = spec.width - text.len
+    const one: u8[1] = [spec.fill]
+    if spec.align == ALIGN_LEFT {
+        w.writeBytes(text)
+        for i in 0..pad {
+            w.writeBytes(one[0..])
+        }
+    } else {
+        for i in 0..pad {
+            w.writeBytes(one[0..])
+        }
+        w.writeBytes(text)
+    }
+}
+
+func digitChar(d: u32, upper: bool): u8 => if d < 10 {
+    b'0' + d.toU8()
+} else {
+    if upper {
+        b'A' + (d - 10).toU8()
+    } else {
+        b'a' + (d - 10).toU8()
+    }
+}
+
+func u64Base(mode: u32): u64 => if mode == FMT_BIN {
+    2
+} else if mode == FMT_HEX_LOW || mode == FMT_HEX_UP {
+    16
+} else {
+    10
+}
+
+export func writeU64<W: Writer>(inout w: W, v: u64, spec: FmtSpec) {
+    const base = u64Base(spec.mode)
+    let buf: u8[64] = [b'\0'; 64]
+    let n: usize = 0
+    if v == 0 {
+        buf[0] = b'0'
+        n = 1
+    } else {
+        let x = v
+        let tmp: u8[64] = [b'\0'; 64]
+        let tn: usize = 0
+        while x > 0 {
+            const d = (x % base).toU32()
+            tmp[tn] = digitChar(d, spec.mode == FMT_HEX_UP)
+            tn += 1
+            x = x / base
+        }
+        for i in 0..tn {
+            buf[i] = tmp[tn - 1 - i]
+        }
+        n = tn
+    }
+    if spec.width > n {
+        const pad = spec.width - n
+        const one: u8[1] = [spec.fill]
+        if spec.align != ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+        w.writeBytes(buf[0..n])
+        if spec.align == ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+    } else {
+        w.writeBytes(buf[0..n])
+    }
+}
+
+export func writeI64<W: Writer>(inout w: W, v: i64, spec: FmtSpec) {
+    const base = u64Base(spec.mode)
+    const neg = v < 0
+    const mag = if neg {
+        (~v.toU64()) + 1
+    } else {
+        v.toU64()
+    }
+    let buf: u8[64] = [b'\0'; 64]
+    let n: usize = 0
+    if mag == 0 {
+        buf[0] = b'0'
+        n = 1
+    } else {
+        let x = mag
+        let tmp: u8[64] = [b'\0'; 64]
+        let tn: usize = 0
+        while x > 0 {
+            const d = (x % base).toU32()
+            tmp[tn] = digitChar(d, spec.mode == FMT_HEX_UP)
+            tn += 1
+            x = x / base
+        }
+        for i in 0..tn {
+            buf[i] = tmp[tn - 1 - i]
+        }
+        n = tn
+    }
+    const total = if neg {
+        n + 1
+    } else {
+        n
+    }
+    const one: u8[1] = [spec.fill]
+    if spec.width > total {
+        const pad = spec.width - total
+        if spec.align != ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+        if neg {
+            const minus: u8[1] = [b'-']
+            w.writeBytes(minus[0..])
+        }
+        w.writeBytes(buf[0..n])
+        if spec.align == ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+    } else {
+        if neg {
+            const minus: u8[1] = [b'-']
+            w.writeBytes(minus[0..])
+        }
+        w.writeBytes(buf[0..n])
+    }
+}
+
+export func writeF64<W: Writer>(inout w: W, v: f64, spec: FmtSpec) {
+    if v != v {
+        w.writeBytes("NaN")
+        return
+    }
+    const neg = v < 0.0
+    const a = if neg {
+        -v
+    } else {
+        v
+    }
+    let p: u32 = 6
+    if spec.precision >= 0 {
+        p = spec.precision.toU32()
+    }
+    let scale: i32 = if p == 0 {
+        1
+    } else if p == 1 {
+        10
+    } else if p == 2 {
+        100
+    } else if p == 3 {
+        1000
+    } else if p == 4 {
+        10000
+    } else if p == 5 {
+        100000
+    } else {
+        1000000
+    }
+    const scaleF: f64 = if p == 0 {
+        1.0
+    } else if p == 1 {
+        10.0
+    } else if p == 2 {
+        100.0
+    } else if p == 3 {
+        1000.0
+    } else if p == 4 {
+        10000.0
+    } else if p == 5 {
+        100000.0
+    } else {
+        1000000.0
+    }
+    const scaled = (a * scaleF + 0.5).truncToI32()
+    let ip = scaled / scale
+    let frac = scaled - ip * scale
+    if frac >= scale {
+        ip += 1
+        frac = 0
+    }
+    if spec.precision < 0 {
+        while p > 1 && frac % 10 == 0 {
+            frac = frac / 10
+            p -= 1
+        }
+    }
+    let text: u8[128] = [b'\0'; 128]
+    let n: usize = 0
+    if neg {
+        text[n] = b'-'
+        n += 1
+    }
+    let ibuf: u8[64] = [b'\0'; 64]
+    let inum: usize = 0
+    if ip == 0 {
+        ibuf[0] = b'0'
+        inum = 1
+    } else {
+        let x = ip.toU64()
+        let itmp: u8[64] = [b'\0'; 64]
+        let itn: usize = 0
+        while x > 0 {
+            itmp[itn] = digitChar((x % 10).toU32(), false)
+            itn += 1
+            x = x / 10
+        }
+        for i in 0..itn {
+            ibuf[i] = itmp[itn - 1 - i]
+        }
+        inum = itn
+    }
+    for i in 0..inum {
+        text[n] = ibuf[i]
+        n += 1
+    }
+    if p > 0 {
+        text[n] = b'.'
+        n += 1
+        let div = scale / 10
+        let rest = frac
+        for i in 0..p {
+            const d = if div > 0 {
+                rest / div
+            } else {
+                0
+            }
+            rest = if div > 0 {
+                rest % div
+            } else {
+                0
+            }
+            text[n] = b'0' + d.toU8()
+            n += 1
+            if div > 0 {
+                div = div / 10
+            }
+        }
+    }
+    if spec.width > n {
+        const pad = spec.width - n
+        const one: u8[1] = [spec.fill]
+        if spec.align != ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+        w.writeBytes(text[0..n])
+        if spec.align == ALIGN_LEFT {
+            for i in 0..pad {
+                w.writeBytes(one[0..])
+            }
+        }
+    } else {
+        w.writeBytes(text[0..n])
+    }
+}
