@@ -24,7 +24,7 @@ import syntax.parser_core {
     tokText,
     tryGenericArgs
 }
-import sema.ty { TyId, TY_ERROR, TY_NONE, TY_UNKNOWN }
+import sema.ty { TyId, TyKind, TY_ERROR, TY_NONE, TY_UNKNOWN, namedTy }
 import kir.mono { NONE_MONO, substTy }
 import kir.expr {
     EVal,
@@ -35,6 +35,7 @@ import kir.expr {
     NO_VAL,
     allocKirSlot,
     allocSlotIdx,
+    applySubst,
     arrayElemOf,
     arrayLenOf,
     badE,
@@ -80,6 +81,7 @@ import kir.expr {
     ensureMonoMethod,
     ensureMonoType,
     enumVariantTag,
+    enumItemOfTy,
     externSigOf,
     f64Bits,
     f64Of,
@@ -107,6 +109,7 @@ import kir.expr {
     isAggregateKir,
     isFloatTy,
     isIntTy,
+    isOwnedTyId,
     itemIsStatic,
     itemKindOf,
     itemTyKir,
@@ -129,6 +132,10 @@ import kir.expr {
     negHi,
     negLo,
     nullPtr,
+    ownedDisarmSym,
+    ownedEntryForPtr,
+    ownedEntryForSlot,
+    ownedPush,
     optInnerOf,
     optionIsSome,
     optionNone,
@@ -139,10 +146,14 @@ import kir.expr {
     paramTyOf,
     paramValueTyOf,
     parseTypeArgsFromToks,
+    placeEId,
     placeE,
     pointeeOf,
     primTag,
     ptrIsMut,
+    emitOwnedDropsAboveLoop,
+    emitOwnedDropsFrom,
+    emitConditionalDrop,
     emitPtrIsNull,
     resultErrTy,
     resultIsOk,
@@ -152,9 +163,12 @@ import kir.expr {
     retOf,
     rodataStringLit,
     scalarOf,
+    semaTyFromToks,
     semaTyOfKir,
+    semaFieldTyOf,
     setResults2,
     shiftOp,
+    setSlotDecl,
     elemTy,
     enumIsTagged,
     enumStructTyOf,
@@ -595,9 +609,10 @@ func lowerPrimary(
         pos,
         "in"
     ) {
+        const wasMove = tokIs(c.src, c.toks, pos, "move")
         pos += 1
         skipTrivia(c.toks, inout pos)
-        return lowerExpr(
+        const inner = lowerExpr(
             inout m,
             inout c,
             inout interner,
@@ -606,6 +621,10 @@ func lowerPrimary(
             want,
             exprPos
         )
+        if wasMove && inner.sym != 0 {
+            ownedDisarmSym(inout m, inout c, inner.sym)
+        }
+        return inner
     }
     if tokIs(c.src, c.toks, pos, "try") {
         pos += 1
@@ -686,7 +705,13 @@ func lowerPrimary(
         if pos < c.toks.len && pos < c.endTok && (c.toks[pos].kind ==.Ident || c.toks[pos].kind ==.Keyword) {
             const vsym = c.toks[pos].sym
             pos += 1
-            const ei = findEnumItemWithVariant(c, vsym)
+            let ei = NO_ITEM
+            const hinted = enumItemOfTy(c, c.declHint)
+            if hinted != NO_ITEM && enumVariantTag(c, hinted, vsym) != 0xFFFFFFFF {
+                ei = hinted
+            } else {
+                ei = findEnumItemWithVariant(c, vsym)
+            }
             if ei != NO_ITEM {
                 if enumIsTagged(c, ei) {
                     let paren = pos
@@ -707,7 +732,10 @@ func lowerPrimary(
                             paren
                         )
                     }
-                    return variantTagOnly(inout m, inout c, ei, vsym)
+                    let tv = variantTagOnly(inout m, inout c, ei, vsym)
+                    tv.dotSym = vsym
+                    tv.placeId = c.pool.intern(namedTy(TyKind.Enum, ei))
+                    return tv
                 }
                 const tag = enumVariantTag(c, ei, vsym)
                 const ety = if want != NO_TY && isIntTy(inout m, want) {
@@ -715,7 +743,10 @@ func lowerPrimary(
                 } else {
                     u8Of(c)
                 }
-                return valE(ety, constInt(inout m, inout c, ety, tag, 0))
+                let ev = valE(ety, constInt(inout m, inout c, ety, tag, 0))
+                ev.dotSym = vsym
+                ev.placeId = c.pool.intern(namedTy(TyKind.Enum, ei))
+                return ev
             }
         }
         return badE()
@@ -821,11 +852,12 @@ func lowerPrimary(
                                 structTy = c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
                             }
                         } else if c.activeSubst.len() > 0 {
+                            const active = c.activeSubst.asSlice()
                             const monoIdx = ensureMonoType(
                                 inout m,
                                 inout c,
                                 ti,
-                                c.activeSubst.asSlice(),
+                                active,
                                 inout interner
                             )
                             if monoIdx != NONE_MONO {
@@ -900,6 +932,13 @@ func lowerStructLitTy(
         ) {
             pos = probe + 1
             skipTrivia(c.toks, inout pos)
+            const savedHint = c.declHint
+            if fIdx != 0xFFFFFFFF {
+                const fsema = semaFieldTyOf(m, inout c, structTy, fIdx)
+                if enumItemOfTy(c, fsema) != NO_ITEM {
+                    c.declHint = fsema
+                }
+            }
             fval = lowerExpr(
                 inout m,
                 inout c,
@@ -909,6 +948,7 @@ func lowerStructLitTy(
                 fTy,
                 true
             )
+            c.declHint = savedHint
         } else {
             const bslot = bindFind(c, fsym)
             if bslot != NO_SLOT {
@@ -1287,6 +1327,7 @@ func lowerPostfix(
                 const fIdx = fieldIndexByName(m, c, cur.ty, mSym)
                 if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
                     const fTy = fieldTypeAt(m, cur.ty, fIdx)
+                    const fsema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
                     const fp = fieldPtr(
                         inout m,
                         inout c,
@@ -1295,14 +1336,15 @@ func lowerPostfix(
                         cur.placeMut
                     )
                     if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
-                        cur = placeE(fTy, fp, fp, fTy, cur.placeMut)
+                        cur = placeEId(fTy, fp, fp, fTy, cur.placeMut, fsema)
                     } else {
-                        cur = placeE(
+                        cur = placeEId(
                             fTy,
                             memLoad(inout m, inout c, fp, fTy),
                             fp,
                             fTy,
-                            cur.placeMut
+                            cur.placeMut,
+                            fsema
                         )
                     }
                     lastTok = prevSig(c.toks, pos)
@@ -1894,11 +1936,12 @@ func lowerCall(
                         inout interner
                     )
                 } else if c.activeSubst.len() > 0 {
+                    const active = c.activeSubst.asSlice()
                     ownerMono = ensureMonoType(
                         inout m,
                         inout c,
                         owner,
-                        c.activeSubst.asSlice(),
+                        active,
                         inout interner
                     )
                 }
@@ -1975,6 +2018,46 @@ func lowerCall(
     }
     let item = NO_ITEM
     if callee.sym != 0 {
+        if strEq(interner.resolve(callee.sym), "consume") {
+            // A builtin with no runtime value: its operand still has to be
+            // evaluated so `move x` clears the owned/move state.
+            pos = at + 1
+            skipTrivia(c.toks, inout pos)
+            while pos < c.toks.len && pos < c.endTok && !tokIs(
+                c.src,
+                c.toks,
+                pos,
+                ")"
+            ) {
+                const before = pos
+                const _ = lowerExpr(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    inout pos,
+                    1,
+                    NO_TY,
+                    true
+                )
+                skipTrivia(c.toks, inout pos)
+                if tokIs(c.src, c.toks, pos, ",") {
+                    pos += 1
+                    skipTrivia(c.toks, inout pos)
+                }
+                if pos == before {
+                    pos += 1
+                }
+            }
+            if pos < c.toks.len && pos < c.endTok && tokIs(
+                c.src,
+                c.toks,
+                pos,
+                ")"
+            ) {
+                pos += 1
+            }
+            return badE()
+        }
         item = findFuncItem(c, callee.sym)
     }
     if item == NO_ITEM {
@@ -2003,7 +2086,6 @@ func lowerCall(
         want
     )
 }
-
 func resolveFreeMonoCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -2031,13 +2113,8 @@ func resolveFreeMonoCall(
         )
     }
     if c.activeSubst.len() > 0 {
-        return ensureMonoFreeFunc(
-            inout m,
-            inout c,
-            item,
-            c.activeSubst.asSlice(),
-            inout interner
-        )
+        const active = c.activeSubst.asSlice()
+        return ensureMonoFreeFunc(inout m, inout c, item, active, inout interner)
     }
     return NONE_MONO
 }
@@ -2306,6 +2383,39 @@ func paramValueTyForCall(
     return res
 }
 
+func paramSemaTyForCall(inout c: LCtx, item: u32, monoMIdx: u32, argIdx: usize): TyId ! Alloc {
+    if item == NO_ITEM || item.toUsize() >= c.items.len {
+        return TY_NONE
+    }
+    const it = c.items[item.toUsize()]
+    if argIdx >= it.paramCount || it.paramStart + argIdx >= c.sparams.len {
+        return TY_NONE
+    }
+    const tid = c.sparams[it.paramStart + argIdx].tyId
+    if monoMIdx == NONE_MONO {
+        return applySubst(inout c, tid)
+    }
+    const mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+    let savedSubst = List<TyId>.withCapacity(c.activeSubst.len())
+    defer (move savedSubst).free()
+    const curSubst = c.activeSubst.asSlice()
+    for i in 0..curSubst.len {
+        savedSubst.push(curSubst[i])
+    }
+    c.activeSubst.clear()
+    const flat = c.mono.monoArgs.asSlice()
+    for i in 0..mm.argCount {
+        c.activeSubst.push(flat[mm.argStart + i])
+    }
+    const res = substTy(tid, c.activeSubst.asSlice(), inout c.pool)
+    c.activeSubst.clear()
+    const savSl = savedSubst.asSlice()
+    for i in 0..savSl.len {
+        c.activeSubst.push(savSl[i])
+    }
+    return res
+}
+
 func collectArgsCounted(
     inout m: KirModule,
     inout c: LCtx,
@@ -2331,6 +2441,11 @@ func collectArgsCounted(
             monoMIdx,
             argCount
         )
+        const hintSema = paramSemaTyForCall(inout c, item, monoMIdx, argCount)
+        const savedHint = c.declHint
+        if enumItemOfTy(c, hintSema) != NO_ITEM {
+            c.declHint = hintSema
+        }
         const a = lowerExpr(
             inout m,
             inout c,
@@ -2340,6 +2455,7 @@ func collectArgsCounted(
             hintTy,
             true
         )
+        c.declHint = savedHint
         argTys.push(semaTyOfKir(inout m, inout c, a.ty)) // `inout` takes the argument's address, except for slices: their ABI
         // value is already the (ptr, len) pair, and pushing a raw array pointer
         // there hands the callee an incompatible pointee.
@@ -2505,6 +2621,14 @@ func lowerBinaryTail(
         } else {
             prec + 1
         }
+        const savedHint = c.declHint
+        if isCmpOp(op) && enumItemOfTy(c, acc.placeId) != NO_ITEM {
+            let hp = next + 1
+            skipTrivia(c.toks, inout hp)
+            if hp < c.toks.len && hp < c.endTok && tokIs(c.src, c.toks, hp, ".") {
+                c.declHint = acc.placeId
+            }
+        }
         const rhs = lowerExpr(
             inout m,
             inout c,
@@ -2514,7 +2638,22 @@ func lowerBinaryTail(
             operandHint(acc),
             true
         )
-        acc = applyBinary(inout m, inout c, acc, op, rhs)
+        c.declHint = savedHint
+        if acc.dotSym != 0 && isCmpOp(op) {
+            const hitem = enumItemOfTy(c, rhs.placeId)
+            if hitem != NO_ITEM && enumVariantTag(c, hitem, acc.dotSym) != 0xFFFFFFFF && enumItemOfTy(
+                c,
+                acc.placeId
+            ) != hitem {
+                const ntag = enumVariantTag(c, hitem, acc.dotSym)
+                const nety = u8Of(c)
+                let nv = valE(nety, constInt(inout m, inout c, nety, ntag, 0))
+                nv.dotSym = acc.dotSym
+                nv.placeId = c.pool.intern(namedTy(TyKind.Enum, hitem))
+                acc = nv
+            }
+        }
+        acc = applyBinary(inout m, inout c, inout interner, acc, op, rhs)
         lastTok = prevSig(c.toks, pos)
     }
     return acc
@@ -2544,12 +2683,13 @@ func unifyOperands(lhs: EVal, rhs: EVal): u32 ! Alloc {
 func applyBinary(
     inout m: KirModule,
     inout c: LCtx,
+    inout interner: Interner,
     lhs: EVal,
     op: Str,
     rhs: EVal
 ): EVal ! Alloc {
     if isAssignOp(op) {
-        lowerAssign(inout m, inout c, lhs, op, rhs)
+        lowerAssign(inout m, inout c, inout interner, lhs, op, rhs)
         return badE()
     }
     // An operand pair with no agreed type would leave the emitter without a
@@ -2872,12 +3012,33 @@ func lowerCatch(
 func lowerAssign(
     inout m: KirModule,
     inout c: LCtx,
+    inout interner: Interner,
     lhs: EVal,
     op: Str,
     rhs: EVal
 ) ! Alloc {
     if lhs.ptr != NO_VAL && lhs.placeTy != NO_TY {
         if strEq(op, "=") {
+            const oe = ownedEntryForPtr(c, lhs.ptr)
+            if oe < c.ownedCount {
+                const oslot = c.ownedSlot.asSlice()[oe.toUsize()]
+                const oty = c.ownedTy.asSlice()[oe.toUsize()]
+                const oflag = c.ownedFlag.asSlice()[oe.toUsize()]
+                emitConditionalDrop(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    oslot,
+                    oty,
+                    oflag
+                )
+                storeSlotIdx(
+                    inout m,
+                    inout c,
+                    oflag,
+                    constBool(inout m, inout c, true)
+                )
+            }
             storePlace(inout m, inout c, lhs, rhs)
             return
         }
@@ -2911,6 +3072,20 @@ func lowerAssign(
         return
     }
     if strEq(op, "=") {
+        // Owned reassignment: the old value is dropped only if this path still
+        // holds it. `x = transform(move x)` has already cleared the flag.
+        const oe = ownedEntryForSlot(c, slot)
+        if oe < c.ownedCount {
+            const flag = c.ownedFlag.asSlice()[oe.toUsize()]
+            const oty = c.ownedTy.asSlice()[oe.toUsize()]
+            emitConditionalDrop(inout m, inout c, inout interner, slot, oty, flag)
+            storeSlotIdx(
+                inout m,
+                inout c,
+                flag,
+                constBool(inout m, inout c, true)
+            )
+        }
         // Option/slice locals are split across component slots, so a plain
         // scalar store would only write the flag. slotStoreE knows the shape.
         const kind = slotKindOf(c, slot)
@@ -3127,6 +3302,7 @@ func lowerBlockExpr(
 ): EVal ! Alloc {
     const scope = bindScope(c)
     const dmark = deferMark(c)
+    const omark = c.ownedCount
     pos += 1
     let tail = badE()
     while pos < c.toks.len && pos <= c.endTok {
@@ -3176,6 +3352,10 @@ func lowerBlockExpr(
             emitDefers(inout m, inout c, inout interner, dmark, false)
         }
         deferPop(inout c, dmark)
+    }
+    if c.ownedCount > omark {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, omark)
+        c.ownedCount = omark
     }
     bindRestore(inout c, scope)
     return tail
@@ -3231,6 +3411,7 @@ func lowerStmtExpr(
         return lowerEscape(
             inout m,
             inout c,
+            inout interner,
             inout pos,
             tokIs(c.src, c.toks, pos, "break")
         )
@@ -3314,6 +3495,7 @@ func lowerStmtExpr(
 func lowerEscape(
     inout m: KirModule,
     inout c: LCtx,
+    inout interner: Interner,
     inout pos: usize,
     isBreak: bool
 ): EVal ! Alloc {
@@ -3322,6 +3504,7 @@ func lowerEscape(
     if loopTop(c) == 0 {
         return badE()
     }
+    emitOwnedDropsAboveLoop(inout m, inout c, inout interner, loopTop(c))
     const slot = if isBreak {
         curBrk(c)
     } else {
@@ -3345,6 +3528,7 @@ func lowerVar(
     const nameSym = c.toks[pos].sym
     pos += 1
     let annTy = NO_TY
+    let annSema: TyId = TY_NONE
     let probe = pos
     skipTrivia(c.toks, inout probe)
     if probe < c.toks.len && probe < c.endTok && tokIs(c.src, c.toks, probe, ":") {
@@ -3360,6 +3544,7 @@ func lowerVar(
             ) && !tokIs(c.src, c.toks, stop, ";") && c.toks[stop].kind !=.Newline {
                 stop += 1
             }
+            annSema = semaTyFromToks(inout m, inout c, after, stop, inout interner)
             annTy = typeKirFromToks(inout m, inout c, after, stop, inout interner)
             pos = stop
         }
@@ -3370,6 +3555,10 @@ func lowerVar(
     if probe < c.toks.len && probe < c.endTok && tokIs(c.src, c.toks, probe, "=") {
         pos = probe + 1
         skipTrivia(c.toks, inout pos)
+        const savedHint = c.declHint
+        if enumItemOfTy(c, annSema) != NO_ITEM {
+            c.declHint = annSema
+        }
         init = lowerExpr(
             inout m,
             inout c,
@@ -3379,6 +3568,7 @@ func lowerVar(
             annTy,
             true
         )
+        c.declHint = savedHint
     }
     let ty = annTy
     if ty == NO_TY {
@@ -3399,6 +3589,18 @@ func lowerVar(
         slotStoreE(inout m, inout c, slot, init)
     }
     bindPush(inout c, nameSym, slot)
+    let declSema = annSema
+    if declSema == TY_NONE {
+        if init.placeId != TY_NONE {
+            declSema = init.placeId
+        } else {
+            declSema = semaTyOfKir(inout m, inout c, ty)
+        }
+    }
+    if isOwnedTyId(inout c, declSema) {
+        ownedPush(inout m, inout c, slot, declSema)
+    }
+    setSlotDecl(inout c, slot, declSema)
     return badE()
 }
 
@@ -3427,6 +3629,9 @@ func lowerThrow(
         const cv = coerce(inout m, inout c, ev, ety)
         slotStoreE(inout m, inout c, evSlot, valE(ety, cv))
         emitDefers(inout m, inout c, inout interner, 0, true)
+        if c.ownedCount > 0 {
+            emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+        }
         storeSlotIdx(inout m, inout c, ef, constBool(inout m, inout c, true))
     }
     return badE()
@@ -3549,6 +3754,14 @@ export func lowerReturnValue(
     inout pos: usize,
     hasVal: bool
 ): EVal ! Alloc {
+    const savedHint = c.declHint
+    if c.curItem != NO_ITEM && c.curItem.toUsize() < c.items.len {
+        const rawRet = c.items[c.curItem.toUsize()].retTy
+        const retSema = applySubst(inout c, rawRet)
+        if enumItemOfTy(c, retSema) != NO_ITEM {
+            c.declHint = retSema
+        }
+    }
     if hasVal && c.fnOptSret && c.sretVal != NO_VAL {
         const v = lowerExpr(
             inout m,
@@ -3600,7 +3813,11 @@ export func lowerReturnValue(
             true
         )
     }
+    c.declHint = savedHint
     emitDefers(inout m, inout c, inout interner, 0, false)
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
     ensureRetFlag(inout m, inout c)
     const on = constBool(inout m, inout c, true)
     storeSlotIdx(inout m, inout c, retFlag(c), on)
@@ -4376,8 +4593,9 @@ func lowerSwitchForm(
             pos += 1
             break
         }
+        const patHint = enumItemOfTy(c, scrut.placeId)
         const patStart = pats.len()
-        pos = collectPatterns(c, pos, c.endTok, inout pats, inout binds)
+        pos = collectPatterns(c, pos, c.endTok, patHint, inout pats, inout binds)
         skipTrivia(c.toks, inout pos)
         if pos >= c.toks.len || pos >= c.endTok {
             break
@@ -4743,6 +4961,7 @@ func collectPatterns(
     c: LCtx,
     from: usize,
     stop: usize,
+    hintItem: u32,
     inout pats: List<Pat>,
     inout binds: List<u32>
 ): usize ! Alloc {
@@ -4762,7 +4981,7 @@ func collectPatterns(
             continue
         }
         const before = pos
-        pos = onePattern(c, pos, stop, inout pats, inout binds)
+        pos = onePattern(c, pos, stop, hintItem, inout pats, inout binds)
         if pos <= before {
             pos = before + 1
         }
@@ -4808,6 +5027,7 @@ func onePattern(
     c: LCtx,
     from: usize,
     stop: usize,
+    hintItem: u32,
     inout pats: List<Pat>,
     inout binds: List<u32>
 ): usize ! Alloc {
@@ -4882,7 +5102,12 @@ func onePattern(
         skipTrivia(c.toks, inout n)
         if n < stop && (c.toks[n].kind ==.Ident || c.toks[n].kind ==.Keyword) {
             const vsym = c.toks[n].sym
-            const ei = findEnumItemWithVariant(c, vsym)
+            let ei = NO_ITEM
+            if hintItem != NO_ITEM && enumVariantTag(c, hintItem, vsym) != 0xFFFFFFFF {
+                ei = hintItem
+            } else {
+                ei = findEnumItemWithVariant(c, vsym)
+            }
             if ei != NO_ITEM {
                 const variant = enumVariantTag(c, ei, vsym)
                 if enumIsTagged(c, ei) {
