@@ -207,7 +207,9 @@ func isTrivia(k: TokKind): bool => switch k {
 func isContainerKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
-    .LinearClass => true
+    .LinearClass,
+    .OwnedClass,
+    .ViewStruct => true
     _ => false
 }
 
@@ -1090,6 +1092,8 @@ func containerKeyword(k: HirItemKind): Str => switch k {
     .Struct => "struct"
     .Class => "class"
     .LinearClass => "class"
+    .OwnedClass => "class"
+    .ViewStruct => "struct"
     _ => ""
 }
 
@@ -2510,6 +2514,168 @@ func valueOwnerItem(prog: SemaProgram, ty: TyId, depth: u32): u32 {
     return NONE_ITEM
 }
 
+// Declaration-time linearity: an owned class may not hide a linear state
+// machine in a field, because automatic drop would consume it silently.
+func isLinearDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind == HirItemKind.LinearClass {
+            return true
+        }
+        if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.OwnedClass {
+            return false
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            if isLinearDecl(prog, prog.fields.asSlice()[f].tyId, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind ==.Option || n.kind ==.Array {
+        return isLinearDecl(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+func isOwnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        return idx < prog.items.len() && prog.items.asSlice()[idx].kind == HirItemKind.OwnedClass
+    }
+    if n.kind ==.Option || n.kind ==.Array {
+        return isOwnedDecl(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+func isViewDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.Aggregate || n.kind ==.GenericApp {
+        const idx = n.data.toUsize()
+        return idx < prog.items.len() && prog.items.asSlice()[idx].kind == HirItemKind.ViewStruct
+    }
+    if n.kind ==.Option {
+        return isViewDecl(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+// A view reached directly is a legal parameter; a view nested in a generic
+// argument (List<SlicePair>) is an ownership escape.
+func viewInGenericArg(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind ==.GenericApp {
+        const argc = prog.pool.genericArgCount(ty)
+        for i in 0..argc {
+            const arg = prog.pool.genericArgAt(ty, i)
+            if isViewDecl(prog, arg, 0) || viewInGenericArg(prog, arg, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind ==.Option || n.kind ==.Array || n.kind ==.Ptr || n.kind ==.Slice {
+        return viewInGenericArg(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+func ownedViewDiag(prog: SemaProgram, it: SemaItem, kind: DiagKind, subject: u32): SemaDiag {
+    return SemaDiag {
+        kind: kind,
+        modSym: prog.modules.asSlice()[it.modIdx.toUsize()].modSym,
+        subjectSym: subject,
+        tokStart: it.tokStart
+    }
+}
+
+func checkOwnedAndView(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    const dropSym = interner.intern("drop")
+    const items = prog.items.asSlice()
+    for idx in 0..items.len {
+        const it = items[idx]
+        const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        if it.kind ==.OwnedClass {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isLinearDecl(prog, fld.tyId, 0) {
+                    diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
+                }
+            }
+            // At most one drop; its shape is fixed by the language.
+            for m in 0..items.len {
+                const mit = items[m]
+                if mit.ownerItemIdx == idx.toU32() && mit.kind ==.Func && mit.nameSym == dropSym {
+                    if mit.isStatic || mit.recvMode !=.Inout || mit.paramCount != 0 || (mit.retTy != TY_VOID && mit.retTy != TY_UNKNOWN) || mit.errTy != TY_NONE {
+                        diags.push(ownedViewDiag(
+                            prog,
+                            mit,
+                            .TypeMismatch,
+                            mit.nameSym
+                        ))
+                    }
+                }
+            }
+        }
+        if it.kind ==.ViewStruct {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isLinearDecl(prog, fld.tyId, 0) || isOwnedDecl(prog, fld.tyId, 0) {
+                    diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
+                }
+            }
+        }
+        if it.kind ==.Struct || it.kind ==.Class || it.kind ==.LinearClass || it.kind ==.OwnedClass {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isViewDecl(prog, fld.tyId, 0) || viewInGenericArg(
+                    prog,
+                    fld.tyId,
+                    0
+                ) {
+                    diags.push(ownedViewDiag(prog, it, .SliceEscape, fld.nameSym))
+                }
+            }
+        }
+        if it.kind ==.Func {
+            if isViewDecl(prog, it.retTy, 0) || viewInGenericArg(prog, it.retTy, 0) {
+                diags.push(ownedViewDiag(prog, it, .SliceEscape, it.nameSym))
+            }
+        }
+    }
+}
 func checkDuplicates(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
     const mods = prog.modules.asSlice()
     const items = prog.items.asSlice()
@@ -2834,6 +3000,8 @@ func isTypeItemKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
     .LinearClass,
+    .OwnedClass,
+    .ViewStruct,
     HirItemKind.Enum,
     .Interface,
     .TypeAlias,
@@ -3335,6 +3503,7 @@ export func checkWorkspace(
     checkDuplicates(prog, inout diags)
     resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
     resolveAllSignatures(inout prog, inout interner, inout diags)
+    checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)
     checkInterfaces(prog, inout diags)
     checkExternSignatures(prog, inout diags)
