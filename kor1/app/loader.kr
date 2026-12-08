@@ -13,7 +13,7 @@ import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, parseWorkspace }
 import sema.check { SemaProgram, ingestModule, checkWorkspace }
 import sema.body { checkModuleBodies }
-import sema.diag { SemaDiag }
+import sema.diag { DiagKind, SemaDiag }
 import kir.types { KirModule }
 import kir.lower {
     beginWorkspaceKir,
@@ -177,6 +177,16 @@ func buildRelPath(modPath: Str, inout rel: StrBuf) ! Alloc {
     }
 }
 
+// Numeric syntax code (EXXXX without the E) -> the sema diagnostic kind.
+func syntaxDiagKind(code: u32): DiagKind => switch code {
+    2 => DiagKind.InvalidToken
+    3 => DiagKind.ForbiddenBidiControl
+    101 => DiagKind.UnexpectedToken
+    102 => DiagKind.UnclosedDelimiter
+    105 => DiagKind.MissingExpression
+    _ => DiagKind.UnexpectedToken
+}
+
 // Parses one source file, lowers to HIR, ingests into `prog`, and queues unseen imports.
 // Zero token copying: `lowerToHir` and `ingestModule` both borrow `tree` and `hir`.
 // Returns 0 on success, 1 on parse errors, 2 on lossless check failure.
@@ -185,7 +195,8 @@ export func loadSourceText(
     src: Str,
     inout interner: Interner,
     inout pending: List<u32>,
-    inout seen: SymMap<u32>
+    inout seen: SymMap<u32>,
+    inout diags: List<SemaDiag>
 ): i32 ! Alloc {
     const tree = parseFile(src, inout interner)
     defer {
@@ -193,6 +204,18 @@ export func loadSourceText(
     }
     if !verifyLossless(src, tree) {
         return 2
+    }
+    if tree.diagCodes.len() > 0 {
+        const codes = tree.diagCodes.asSlice()
+        for k in 0..codes.len {
+            diags.push(SemaDiag {
+                kind: syntaxDiagKind(codes[k]),
+                modSym: 0,
+                subjectSym: 0,
+                tokStart: 0
+            })
+        }
+        return 1
     }
     const hir = lowerToHir(src, tree, inout interner)
     defer {
@@ -223,7 +246,8 @@ func loadCandidate(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout files: LoadedFiles
+    inout files: LoadedFiles,
+    inout diags: List<SemaDiag>
 ): i32 ! Alloc + Fs {
     if root.len == 0 {
         return -1
@@ -250,7 +274,8 @@ func loadCandidate(
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     )
 }
 
@@ -263,7 +288,8 @@ func ingestCandidate(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout files: LoadedFiles
+    inout files: LoadedFiles,
+    inout diags: List<SemaDiag>
 ): i32 ! Alloc {
     const before = prog.modules.len()
     const code = loadSourceText(
@@ -271,7 +297,8 @@ func ingestCandidate(
         src,
         inout interner,
         inout pending,
-        inout seen
+        inout seen,
+        inout diags
     )
     if prog.modules.len() > before {
         const modIdx = (prog.modules.len() - 1).toU32()
@@ -288,7 +315,8 @@ func tryLoadModule(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout files: LoadedFiles
+    inout files: LoadedFiles,
+    inout diags: List<SemaDiag>
 ): i32 ! Alloc + Fs {
     let rel = StrBuf.new()
     defer {
@@ -304,7 +332,8 @@ func tryLoadModule(
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     )
     if r1 != -1 {
         return r1
@@ -318,7 +347,8 @@ func tryLoadModule(
             inout interner,
             inout pending,
             inout seen,
-            inout files
+            inout files,
+            inout diags
         )
         if r2 != -1 {
             return r2
@@ -332,7 +362,8 @@ func tryLoadModule(
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     )
 }
 
@@ -424,6 +455,7 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         (move files).free()
     }
     let parseFailed = false
+    let diags = List<SemaDiag>.withCapacity(8)
     const entry = readIfExists(entryPath)
     defer {
         (move entry).free()
@@ -435,7 +467,8 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     ) != 0 {
         parseFailed = true
     }
@@ -453,22 +486,31 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
                 inout interner,
                 inout pending,
                 inout seen,
-                inout files
+                inout files,
+                inout diags
             )
             if code == 1 || code == 2 {
                 parseFailed = true
             }
         }
     }
-    let diags = checkWorkspace(
-        inout prog,
-        ws,
-        hasWs,
-        resolveImports,
-        inout interner
-    )
-    if !parseFailed && diags.len() == 0 {
-        checkLoadedBodies(inout prog, inout interner, files, inout diags)
+    if !parseFailed {
+        const semaDiags = checkWorkspace(
+            inout prog,
+            ws,
+            hasWs,
+            resolveImports,
+            inout interner
+        )
+        defer {
+            (move semaDiags).free()
+        }
+        for i in 0..semaDiags.len() {
+            diags.push(semaDiags.asSlice()[i])
+        }
+        if diags.len() == 0 {
+            checkLoadedBodies(inout prog, inout interner, files, inout diags)
+        }
     }
     return CheckResult {
         diags: move diags,
@@ -503,6 +545,7 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
     defer {
         (move files).free()
     }
+    let diags = List<SemaDiag>.withCapacity(4)
     const code = ingestCandidate(
         inout prog,
         src,
@@ -510,15 +553,37 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     )
-    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
-    if code == 0 && diags.len() == 0 {
-        const tree = parseFile(src, inout interner)
+    if code == 0 {
+        const semaDiags = checkWorkspace(
+            inout prog,
+            ws,
+            false,
+            true,
+            inout interner
+        )
         defer {
-            (move tree).free()
+            (move semaDiags).free()
         }
-        checkModuleBodies(src, tree, inout prog, 0, inout interner, inout diags)
+        for i in 0..semaDiags.len() {
+            diags.push(semaDiags.asSlice()[i])
+        }
+        if diags.len() == 0 {
+            const tree = parseFile(src, inout interner)
+            defer {
+                (move tree).free()
+            }
+            checkModuleBodies(
+                src,
+                tree,
+                inout prog,
+                0,
+                inout interner,
+                inout diags
+            )
+        }
     }
     return move diags
 }
@@ -566,6 +631,10 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         (move seen).free()
     }
     let parseFailed = false
+    let diags = List<SemaDiag>.withCapacity(8)
+    defer {
+        (move diags).free()
+    }
     const entry = readIfExists(inPath)
     defer {
         (move entry).free()
@@ -577,7 +646,8 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         inout interner,
         inout pending,
         inout seen,
-        inout files
+        inout files,
+        inout diags
     ) != 0 {
         parseFailed = true
     }
@@ -595,22 +665,28 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
                 inout interner,
                 inout pending,
                 inout seen,
-                inout files
+                inout files,
+                inout diags
             )
             if code == 1 || code == 2 {
                 parseFailed = true
             }
         }
     }
-    let diags = checkWorkspace(
-        inout prog,
-        ws,
-        hasWs,
-        resolveImports,
-        inout interner
-    )
-    defer {
-        (move diags).free()
+    if !parseFailed {
+        const semaDiags = checkWorkspace(
+            inout prog,
+            ws,
+            hasWs,
+            resolveImports,
+            inout interner
+        )
+        defer {
+            (move semaDiags).free()
+        }
+        for i in 0..semaDiags.len() {
+            diags.push(semaDiags.asSlice()[i])
+        }
     }
     if !parseFailed && diags.len() == 0 {
         const bodyCount = files.count()
