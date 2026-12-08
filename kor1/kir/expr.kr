@@ -96,6 +96,7 @@ import kir.types {
     KOP_INT_CAST,
     KOP_MEM_LOAD,
     KOP_MEM_STORE,
+    KOP_MEM_COPY,
     KOP_CALL,
     KOP_CMP_EQ,
     KOP_CMP_NE,
@@ -4538,10 +4539,9 @@ export func externSigOf(m: KirModule, externIdx: u32): u32 {
 }
 
 // ------------------------------------------------------------------ aggregate copy
-// There is no memcpy opcode in kor-kir: an aggregate move is the unrolled
-// FieldPtr + MemLoad + MemStore walk of lower/memory.rs:983-1017, and a nested
-// aggregate recurses while an array field expands over its stride. Padding between
-// fields is not copied, exactly as Stage-0 leaves it.
+// An aggregate move is a single MemCopy of the pointee: the backend expands it
+// into an inline word loop, so the KIR stays one node per copy instead of the
+// unrolled FieldPtr + MemLoad + MemStore walk.
 export func copyAggregate(
     inout m: KirModule,
     inout c: LCtx,
@@ -4549,74 +4549,51 @@ export func copyAggregate(
     srcPtr: u32,
     aggTy: u32
 ) ! Alloc {
-    if dstPtr == NO_VAL || srcPtr == NO_VAL || aggTy == NO_TY {
-        return
-    }
-    if isArrayTy(m, aggTy) {
-        copyArray(inout m, inout c, dstPtr, srcPtr, aggTy)
-        return
-    }
-    const n = fieldCountOf(m, aggTy)
-    for i in 0..n.toUsize() {
-        const idx = i.toU32()
-        const fty = fieldTypeAt(m, aggTy, idx)
-        if fty == NO_TY {
-            continue
-        }
-        const dMut = ptrIsMut(m, valueType(m, dstPtr))
-        const sMut = ptrIsMut(m, valueType(m, srcPtr))
-        const dp = fieldPtr(inout m, inout c, dstPtr, idx, dMut)
-        const sp = fieldPtr(inout m, inout c, srcPtr, idx, sMut)
-        if dp == NO_VAL || sp == NO_VAL {
-            continue
-        }
-        if isAggregateKir(m, fty) {
-            copyAggregate(inout m, inout c, dp, sp, fty)
-        } else if isArrayTy(m, fty) {
-            copyArray(inout m, inout c, dp, sp, fty)
-        } else {
-            const v = memLoad(inout m, inout c, sp, fty)
-            memStore(inout m, inout c, dp, v)
-        }
-    }
+    emitMemCopy(inout m, inout c, dstPtr, srcPtr, aggTy)
 }
 
-func isArrayTy(m: KirModule, ty: u32): bool => typeRecOf(m, ty).tag == KTY_ARRAY // memory.rs:502-580 unrolls an array copy over the declared length at compile
-
-// time, so a zero-length or unsized declaration copies nothing rather than
-// emitting a runtime loop.
-func copyArray(
+// Emits one MemCopy when there is something to copy and the destination is
+// exclusive; a zero-sized type has no bytes to move.
+export func emitMemCopy(
     inout m: KirModule,
     inout c: LCtx,
     dstPtr: u32,
     srcPtr: u32,
-    arrTy: u32
+    ty: u32
 ) ! Alloc {
-    const rec = typeRecOf(m, arrTy)
-    const elem = rec.a
-    let count: u64 = rec.w
-    if count > 4096 {
-        count = 4096
+    if dstPtr == NO_VAL || srcPtr == NO_VAL || ty == NO_TY {
+        return
     }
-    const ut = usizeOf(c)
-    const dMut = ptrIsMut(m, valueType(m, dstPtr))
-    const sMut = ptrIsMut(m, valueType(m, srcPtr))
-    for i in 0..count.toUsize() {
-        const idx = constInt(inout m, inout c, ut, i.toU64(), 0)
-        const dp = elemPtr(inout m, inout c, dstPtr, idx, dMut)
-        const sp = elemPtr(inout m, inout c, srcPtr, idx, sMut)
-        if dp == NO_VAL || sp == NO_VAL {
-            continue
-        }
-        if isAggregateKir(m, elem) {
-            copyAggregate(inout m, inout c, dp, sp, elem)
-        } else if isArrayTy(m, elem) {
-            copyArray(inout m, inout c, dp, sp, elem)
-        } else {
-            const v = memLoad(inout m, inout c, sp, elem)
-            memStore(inout m, inout c, dp, v)
-        }
+    if typeSizeOf(inout m, ty) == 0 {
+        return
     }
+    if !ptrIsMut(m, valueType(m, dstPtr)) {
+        return
+    }
+    const st = c.state
+    const ks = c.kState
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_MEM_COPY,
+        st,
+        dstPtr,
+        srcPtr,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ks,
+        NO_TY
+    )
+    c.state = valOf(inout m, n, 0)
 }
 
 // Reading an aggregate out of a place is a copy into a fresh slot, never a
@@ -5425,21 +5402,37 @@ export func ensureMonoType(
             fieldsResolved: true
         }
     )
-    for i in 0..c.items.len {
-        const mit = c.items[i]
-        if mit.ownerItemIdx == baseItemIdx && (mit.kind == HirItemKind.Func || mit.kind == HirItemKind.ExternFunc) {
-            const _ = registerMonoMethod(
-                inout m,
-                inout c,
-                i.toU32(),
-                monoIdx,
-                args,
-                mangledSym,
-                inout interner
-            )
-        }
-    }
     return monoIdx
+}
+
+// Demand-driven method instantiation: only a method reached from a real call
+// site (or transitively from one) enters the FIFO queue. Registering a type
+// must never enqueue its whole method set.
+export func ensureMonoMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    methodItemIdx: u32,
+    ownerMonoIdx: u32,
+    args: TyId[],
+    inout interner: Interner
+): u32 ! Alloc {
+    const existing = c.mono.findMethod(methodItemIdx, args)
+    if existing != NONE_MONO {
+        return existing
+    }
+    let ownerMangledSym: u32 = 0
+    if ownerMonoIdx != NONE_MONO && ownerMonoIdx.toUsize() < c.mono.types.len() {
+        ownerMangledSym = c.mono.types.asSlice()[ownerMonoIdx.toUsize()].mangledSym
+    }
+    return registerMonoMethod(
+        inout m,
+        inout c,
+        methodItemIdx,
+        ownerMonoIdx,
+        args,
+        ownerMangledSym,
+        inout interner
+    )
 }
 
 export func ensureMonoFreeFunc(
