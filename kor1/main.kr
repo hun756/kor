@@ -36,12 +36,13 @@ import kir.ctx { ModView }
 import kir.encode { encodeKbc2 }
 import fmt.format { formatSource }
 import app.loader {
-    loadSourceText,
+    ingestDbFile,
     runAndCheck,
     runBodyCheckSingle,
     emitWorkspaceBytes,
     emitWorkspaceFile
 }
+import query.db { QueryDb }
 
 // Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
 // passes u64::MAX). A pure scalar module carries capMask 0, so verify_module
@@ -596,9 +597,12 @@ func runSemaCase(
     defer {
         (move parseDiags).free()
     }
-    if loadSourceText(
+    let db = QueryDb.new()
+    const fidA = db.parseFileInto("<a>", srcA, inout interner)
+    if ingestDbFile(
         inout prog,
-        srcA,
+        inout db,
+        fidA,
         inout interner,
         inout pending,
         inout seen,
@@ -606,9 +610,11 @@ func runSemaCase(
     ) != 0 {
         return -1
     }
-    if loadSourceText(
+    const fidB = db.parseFileInto("<b>", srcB, inout interner)
+    if ingestDbFile(
         inout prog,
-        srcB,
+        inout db,
+        fidB,
         inout interner,
         inout pending,
         inout seen,
@@ -754,6 +760,49 @@ func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
     }
     if bodyDiagKind(escapeSrc, .SliceEscape, inout interner) != 1 {
         return 14
+    }
+    return 0
+}
+// QueryDb proofs (RFC-0015): Q1 parses each file exactly once into flat
+// arenas; Q2 Barrier 1 keeps the item-tree hash across body/comment-only
+// edits (early cutoff) and changes it on signature edits.
+func checkQueryDb(inout interner: Interner): i32 ! Alloc {
+    let db = QueryDb.new()
+    const srcA = "module qdb\nexport func f(x: i32): i32 {\n    return x + 1 // one\n}\n"
+    const fid = db.parseFileInto("<qdb>", srcA, inout interner)
+    if db.q1ParseRuns != 1 {
+        return 171
+    }
+    const slotA = db.slotAt(fid)
+    if !slotA.losslessOk {
+        return 172
+    }
+    if slotA.errorCount != 0 {
+        return 173
+    }
+    if db.tokSlice(fid).len == 0 || db.nodeSlice(fid).len == 0 {
+        return 174
+    }
+    const srcB = "module qdb\nexport func f(x: i32): i32 {\n    return x + 2 // two\n}\n"
+    if !db.updateFileAndCutoff(fid, srcB, inout interner) {
+        return 175
+    }
+    if db.q2EarlyCutoffs != 1 {
+        return 176
+    }
+    if !strEq(db.srcSlice(fid), srcB) {
+        return 177
+    }
+    const srcC = "module qdb\nexport func f(x: i32, y: i32): i32 {\n    return x + y\n}\n"
+    if db.updateFileAndCutoff(fid, srcC, inout interner) {
+        return 178
+    }
+    let db2 = QueryDb.new()
+    const _ = db2.parseFileInto("<a>", "module qa\n", inout interner)
+    const _ = db2.parseFileInto("<b>", "module qb\n", inout interner)
+    const _ = db2.parseFileInto("<c>", "module qc\n", inout interner)
+    if db2.q1ParseRuns != 3 || db2.fileCount() != 3 {
+        return 179
     }
     return 0
 }
@@ -1125,6 +1174,10 @@ func selftest(): i32 ! Alloc + Fs + Io {
     }
     if checkSemaBodies(inout interner) != 0 {
         return 95
+    }
+    const qdbResult = checkQueryDb(inout interner)
+    if qdbResult != 0 {
+        return qdbResult
     }
     if checkKirEmit(inout interner) != 0 {
         return 98
