@@ -6083,19 +6083,22 @@ func lowerExprNode(
             const csym = mv.toks[mv.nodes[calleeId.toUsize()].firstTok].sym
             if csym != 0 {
                 const nm = interner.resolve(csym)
-                let isFmtCall = strEq(nm, "fmtTo")
-                if !isFmtCall && (strEq(nm, "println") || strEq(nm, "print")) {
-                    if argListId != NO_NODE {
-                        const firstArg = firstChildOf(mv.nodes, argListId)
-                        if firstArg != NO_NODE {
-                            const fan = mv.nodes[firstArg.toUsize()]
+                if strEq(nm, "fmtTo") && argListId != NO_NODE {
+                    const wId = firstChildOf(mv.nodes, argListId)
+                    if wId != NO_NODE {
+                        const fmtId = nextSiblingOf(mv.nodes, wId)
+                        if fmtId != NO_NODE {
+                            const fan = mv.nodes[fmtId.toUsize()]
                             if fan.firstTok < mv.toks.len && mv.toks[fan.firstTok].kind == TokKind.FmtStrStart {
-                                isFmtCall = true
+                                return lowerFmtToNode(
+                                    inout m,
+                                    inout c,
+                                    inout interner,
+                                    wId,
+                                    fmtId, mv)
                             }
                         }
                     }
-                }
-                if isFmtCall {
                     return lowerExprNodeSpan(
                         inout m,
                         inout c,
@@ -6103,6 +6106,22 @@ func lowerExprNode(
                         nodeId,
                         want,
                         exprPos, mv)
+                }
+                if strEq(nm, "println") || strEq(nm, "print") {
+                    if argListId != NO_NODE {
+                        const firstArg = firstChildOf(mv.nodes, argListId)
+                        if firstArg != NO_NODE {
+                            const fan = mv.nodes[firstArg.toUsize()]
+                            if fan.firstTok < mv.toks.len && mv.toks[fan.firstTok].kind == TokKind.FmtStrStart {
+                                return lowerPrintFmtNode(
+                                    inout m,
+                                    inout c,
+                                    inout interner,
+                                    firstArg,
+                                    nm, mv)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -8581,6 +8600,186 @@ func lowerReturnStmtNode(
     ensureRetFlag(inout m, inout c)
     const on = constBool(inout m, inout c, true)
     storeSlotIdx(inout m, inout c, retFlag(c), on)
+    return badE()
+}
+
+func lowerFmtStringNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    wPtr: u32,
+    wTy: TyId, mv: ModView) ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    let pos = node.firstTok
+    const stop = node.firstTok + node.tokCount
+    let holeId = firstChildOf(mv.nodes, nodeId)
+    while pos < stop && pos < mv.toks.len {
+        const tk = mv.toks[pos].kind
+        if tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid || tk == TokKind.FmtStrEnd {
+            const t = mv.toks[pos]
+            let from = t.start
+            let to = t.start + t.len
+            if tk == TokKind.FmtStrStart {
+                from += 2
+            }
+            if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from && mv.src[to - 1] == b'{' {
+                to -= 1
+            }
+            if tk == TokKind.FmtStrEnd && to > from && mv.src[to - 1] == b'"' {
+                to -= 1
+            }
+            lowerFmtLiteral(
+                inout m,
+                inout c,
+                inout interner,
+                wPtr,
+                wTy,
+                pos,
+                from,
+                to, mv)
+            pos += 1
+            if tk == TokKind.FmtStrEnd {
+                return
+            }
+            continue
+        }
+        let specIdx = pos
+        while specIdx < stop && specIdx < mv.toks.len && mv.toks[specIdx].kind != TokKind.FmtSpecTok {
+            specIdx += 1
+        }
+        if specIdx >= stop || specIdx >= mv.toks.len {
+            return
+        }
+        let expr = badE()
+        if holeId != NO_NODE {
+            expr = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                holeId,
+                NO_TY,
+                true, mv)
+            holeId = nextSiblingOf(mv.nodes, holeId)
+        }
+        const parts = fmtParts(c, specIdx, mv)
+        lowerFmtInterp(inout m, inout c, inout interner, wPtr, wTy, expr, parts)
+        pos = specIdx + 1
+    }
+}
+
+func lowerFmtToNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    wId: u32,
+    fmtId: u32, mv: ModView): EVal ! Alloc {
+    const w = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        wId,
+        NO_TY,
+        true, mv)
+    let wty = w.placeId
+    if wty == TY_NONE {
+        wty = semaTyOfKir(inout m, inout c, w.ty)
+    }
+    lowerFmtStringNode(
+        inout m,
+        inout c,
+        inout interner,
+        fmtId,
+        fmtWriterPtr(w),
+        wty, mv)
+    return badE()
+}
+
+func lowerPrintFmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fmtId: u32,
+    printName: Str, mv: ModView): EVal ! Alloc {
+    let fixed = NO_ITEM
+    const fixedSym = interner.intern("FixedWriter")
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == NO_ITEM && it.nameSym == fixedSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
+            fixed = i.toU32()
+        }
+    }
+    if fixed == NO_ITEM {
+        return badE()
+    }
+    const fixedTy = structTyOf(inout m, inout c, fixed)
+    const slot = stackSlot(inout m, inout c, fixedTy)
+    const newItem = methodItemOf(c, fixed, interner.intern("new"))
+    if newItem == NO_ITEM {
+        return badE()
+    }
+    let nvals = List<u32>.new()
+    defer {
+        (move nvals).free()
+    }
+    nvals.push(slot)
+    nvals.push(c.state)
+    const nn = callRet(
+        inout m,
+        inout c,
+        lambdaOf(c, newItem),
+        nvals,
+        voidOf(c)
+    )
+    c.state = valOf(inout m, nn, 1)
+    const fixedSema = c.pool.intern(namedTy(.Aggregate, fixed))
+    lowerFmtStringNode(inout m, inout c, inout interner, fmtId, slot, fixedSema, mv)
+    const asStrSym = interner.intern("asStr")
+    const asStr = methodItemOf(c, fixed, asStrSym)
+    if asStr == NO_ITEM {
+        return badE()
+    }
+    const asLam = lambdaOf(c, asStr)
+    let avals = List<u32>.new()
+    defer {
+        (move avals).free()
+    }
+    avals.push(slot)
+    avals.push(c.state)
+    const an = callRet(
+        inout m,
+        inout c,
+        asLam,
+        avals,
+        internSlice(inout m, u8Of(c), false)
+    )
+    c.state = valOf(inout m, an, 1)
+    const strVal = valOf(inout m, an, 0)
+    const sysWant = interner.intern("sys.rt")
+    let sysIdx: i32 = -1
+    for i in 0..c.mods.len {
+        if c.mods[i].modSym == sysWant {
+            sysIdx = i.toI32()
+        }
+    }
+    if sysIdx >= 0 {
+        const pitem = findModuleFunc(
+            c,
+            sysIdx.toU32(),
+            interner.intern(printName)
+        )
+        if pitem != NO_ITEM {
+            const plam = lambdaOf(c, pitem)
+            let pvals = List<u32>.new()
+            defer {
+                (move pvals).free()
+            }
+            pvals.push(strVal)
+            pvals.push(c.state)
+            const pn = callRet(inout m, inout c, plam, pvals, voidOf(c))
+            c.state = valOf(inout m, pn, 1)
+        }
+    }
     return badE()
 }
 
