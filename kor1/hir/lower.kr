@@ -5,8 +5,26 @@ import std.str { Str, strEq }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
-import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
-import syntax.tree { SyntaxTree }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.ast_gen {
+    AstView,
+    AffineUnitDeclAst,
+    ClassDeclAst,
+    EnumDeclAst,
+    ExternFuncDeclAst,
+    FuncDeclAst,
+    ImportDeclAst,
+    InterfaceDeclAst,
+    MetaConstDeclAst,
+    ModuleDeclAst,
+    SourceFileAst,
+    StructDeclAst,
+    TypeAliasDeclAst,
+    UnitDeclAst,
+    nodeText,
+}
+import syntax.ast { OwnedClassDeclAst, ViewStructDeclAst }
 import hir.types { HirImport, HirItem, HirItemKind, HirModule, Visibility }
 
 meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
@@ -239,27 +257,84 @@ func visibilityOf(src: Str, toks: Token[], n: SyntaxNode): Visibility {
     return .Private
 }
 
-func nameSymOf(
-    src: Str,
-    toks: Token[],
-    n: SyntaxNode,
-    inout interner: Interner
-): u32 ! Alloc {
-    const stop = if nodeEnd(n) > toks.len {
-        toks.len
+func nameSymOfAst(view: AstView, id: u32, inout interner: Interner): u32 ! Alloc {
+    // First identifier after the declaration keyword: projection methods
+    // (`inout(x) func addX`) name a field before the method, so a naive
+    // first-identifier scan would record the field as the method name.
+    const n = view.nodes[id.toUsize()]
+    const stop = if nodeEnd(n) > view.toks.len {
+        view.toks.len
     } else {
         nodeEnd(n)
     }
     let seenKw = false
     for i in n.firstTok..stop {
-        const t = toks[i]
-        if t.kind == .Keyword && isDeclKeyword(tokText(src, t)) {
+        const t = view.toks[i]
+        if t.kind == .Keyword && isDeclKeyword(tokText(view.src, t)) {
             seenKw = true
         } else if t.kind == .Ident && seenKw {
-            return interner.intern(tokText(src, t))
+            return interner.intern(tokText(view.src, t))
         }
     }
     return 0
+}
+
+// Typed-handle gate for declaration dispatch: every top-level declaration
+// kind must round-trip through its generated/hand-written Ast handle.
+func declHandleOk(view: AstView, id: u32): bool {
+    const k = view.nodes[id.toUsize()].kind
+    if k == NodeKind.FuncDecl {
+        if const _h = FuncDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.ExternFuncDecl {
+        if const _h = ExternFuncDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.StructDecl {
+        if const _h = StructDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.ClassDecl {
+        if const _h = ClassDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.LinearClassDecl {
+        return true // No generated handle exists yet; kind dispatch already validated.
+    } else if k == NodeKind.OwnedClassDecl {
+        if const _h = OwnedClassDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.ViewStructDecl {
+        if const _h = ViewStructDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.EnumDecl {
+        if const _h = EnumDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.InterfaceDecl {
+        if const _h = InterfaceDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.TypeAliasDecl {
+        if const _h = TypeAliasDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.UnitDecl {
+        if const _h = UnitDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.AffineUnitDecl {
+        if const _h = AffineUnitDeclAst.cast(view, id) {
+            return true
+        }
+    } else if k == NodeKind.MetaConstDecl {
+        if const _h = MetaConstDeclAst.cast(view, id) {
+            return true
+        }
+    }
+    return false
 }
 
 func firstDirectChild(nodes: SyntaxNode[], parentIdx: usize, kind: NodeKind): usize {
@@ -383,120 +458,90 @@ func bodyEndOf(
     return nodeEnd(n)
 }
 
-func moduleSymOf(
-    src: Str,
-    toks: Token[],
-    n: SyntaxNode,
-    inout interner: Interner
-): u32 ! Alloc {
-    const stop = if nodeEnd(n) > toks.len {
-        toks.len
-    } else {
-        nodeEnd(n)
-    }
-    let i = n.firstTok
-    while i < stop && !tokIs(src, toks, i, "module") {
-        i += 1
-    }
-    if i >= stop {
-        return 0
-    }
-    i += 1
-    skipTrivia(toks, inout i)
-    if i >= stop {
-        return 0
-    }
-    const start = toks[i].start
-    let endIdx = i
-    while endIdx < stop && !isTrivia(toks[endIdx].kind) {
-        endIdx += 1
-    }
-    const last = toks[if endIdx > i {
-            endIdx - 1
-        } else {
-            i
-        }]
-    return interner.intern(src[start..last.start + last.len])
-}
-
-func importOf(
-    src: Str,
-    toks: Token[],
-    n: SyntaxNode,
+func importOfAst(
+    view: AstView,
+    decl: ImportDeclAst,
     nodeIdx: usize,
     inout interner: Interner,
     inout selectors: List<u32>,
     inout selectorAliases: List<u32>
 ): HirImport ! Alloc {
+    const src = view.src
+    const toks = view.toks
+    const n = decl.syntax(view)
     const stop = if nodeEnd(n) > toks.len {
         toks.len
     } else {
         nodeEnd(n)
     }
-    let i = n.firstTok
-    while i < stop && !tokIs(src, toks, i, "import") {
-        i += 1
-    }
-    i += 1
-    skipTrivia(toks, inout i)
-    let hasPath = false
-    let pathStart: usize = 0
-    let pathEnd: usize = 0
+    let modulePathSym: u32 = 0
     let aliasSym: u32 = 0
-    let lastSegSym: u32 = 0
-    const selStart = selectors.len()
-    let selCount: usize = 0
-    let inSel = false
-    while i < stop && toks[i].kind != .Newline {
-        const t = toks[i]
-        if tokIs(src, toks, i, "{") {
-            inSel = true
-        } else if tokIs(src, toks, i, "}") {
-            inSel = false
-        } else if inSel {
-            if t.kind == .Ident || t.kind == .Keyword {
-                const origSym = interner.intern(tokText(src, t))
-                i += 1
-                skipTrivia(toks, inout i)
-                let itemAlias: u32 = 0
-                if i < stop && tokIs(src, toks, i, "as") {
-                    i += 1
-                    skipTrivia(toks, inout i)
-                    if i < stop && toks[i].kind == .Ident {
-                        itemAlias = interner.intern(tokText(src, toks[i]))
-                        i += 1
-                    }
+    if const pathAst = decl.path(view) {
+        const pathText = nodeText(view, pathAst.id)
+        modulePathSym = interner.intern(pathText)
+        let cut = pathText.len
+        while cut > 0 && pathText[cut - 1] != b'.' {
+            cut -= 1
+        }
+        aliasSym = interner.intern(pathText[cut..pathText.len])
+    }
+    let listFirst = toks.len
+    let listStop: usize = 0
+    if const lst = decl.importList(view) {
+        const ln = lst.syntax(view)
+        listFirst = ln.firstTok
+        listStop = ln.firstTok + ln.tokCount
+    }
+    let i = n.firstTok
+    while i < stop {
+        if i < listFirst || i >= listStop {
+            if tokIs(src, toks, i, "as") {
+                let j = i + 1
+                skipTrivia(toks, inout j)
+                if j < stop && toks[j].kind == .Ident {
+                    aliasSym = interner.intern(tokText(src, toks[j]))
                 }
-                selectors.push(origSym)
-                selectorAliases.push(itemAlias)
-                selCount += 1
-                continue
+                break
             }
-        } else if tokIs(src, toks, i, "as") {
-            i += 1
-            skipTrivia(toks, inout i)
-            if i < stop && toks[i].kind == .Ident {
-                aliasSym = interner.intern(tokText(src, toks[i]))
-            }
-        } else if t.kind == .Ident {
-            lastSegSym = interner.intern(tokText(src, t))
-            if !hasPath {
-                pathStart = t.start
-                hasPath = true
-            }
-            pathEnd = t.start + t.len
-        } else if tokIs(src, toks, i, ".") && hasPath {
-            pathEnd = t.start + t.len
         }
         i += 1
     }
-    const modulePathSym = if hasPath && pathEnd > pathStart {
-        interner.intern(src[pathStart..pathEnd])
-    } else {
-        0
-    }
-    if aliasSym == 0 {
-        aliasSym = lastSegSym
+    const selStart = selectors.len()
+    let selCount: usize = 0
+    if const lst = decl.importList(view) {
+        let cur = firstChildOf(view.nodes, lst.id)
+        while cur != NO_NODE {
+            if view.nodes[cur.toUsize()].kind == NodeKind.ImportItem {
+                const item = view.nodes[cur.toUsize()]
+                const itemStop = if item.firstTok + item.tokCount > toks.len {
+                    toks.len
+                } else {
+                    item.firstTok + item.tokCount
+                }
+                let origSym: u32 = 0
+                let itemAlias: u32 = 0
+                let k = item.firstTok
+                while k < itemStop {
+                    const tt = toks[k]
+                    if origSym == 0 && tt.kind == .Ident {
+                        origSym = interner.intern(tokText(src, tt))
+                    } else if tokIs(src, toks, k, "as") {
+                        let j = k + 1
+                        skipTrivia(toks, inout j)
+                        if j < itemStop && toks[j].kind == .Ident {
+                            itemAlias = interner.intern(tokText(src, toks[j]))
+                        }
+                    }
+                    k += 1
+                }
+                if origSym != 0 {
+                    selectors.push(origSym)
+                    selectorAliases.push(itemAlias)
+                    selCount += 1
+                }
+            }
+            cur = nextSiblingOf(view.nodes, cur)
+        }
     }
     return HirImport {
         modulePathSym,
@@ -516,11 +561,12 @@ func pushMethodItems(
     inout items: List<HirItem>,
     inout interner: Interner
 ) ! Alloc {
-    const end = nodeEnd(nodes[ownerNodeIdx])
-    let i = ownerNodeIdx + 1
-    while i < nodes.len && nodes[i].firstTok < end {
+    const view = AstView { src: src, toks: toks, nodes: nodes }
+    let child = firstChildOf(nodes, ownerNodeIdx.toU32())
+    while child != NO_NODE {
+        const i = child.toUsize()
         const c = nodes[i]
-        if c.parent == ownerNodeIdx.toU32() && c.kind == .FuncDecl {
+        if c.kind == .FuncDecl {
             const sigEnd = sigEndOf(src, toks, nodes, i, c)
             const bodyStart = bodyStartOf(src, toks, nodes, i, c, sigEnd)
             const rawEnd = bodyEndOf(src, toks, nodes, i, c, bodyStart)
@@ -532,7 +578,7 @@ func pushMethodItems(
             items.push(HirItem {
                     kind: .Func,
                     vis: visibilityOf(src, toks, c),
-                    nameSym: nameSymOf(src, toks, c, inout interner),
+                    nameSym: nameSymOfAst(view, child, inout interner),
                     ownerIdx,
                     effects: scanEffects(src, toks, c.firstTok, sigEnd),
                     sigStartTok: c.firstTok,
@@ -543,7 +589,7 @@ func pushMethodItems(
                     cstNodeId: i.toU32()
                 })
         }
-        i += 1
+        child = nextSiblingOf(nodes, child)
     }
 }
 
@@ -596,7 +642,11 @@ func itemKriHash(
 }
 
 // Borrows `tree` read-only — caller retains ownership and frees via `defer`.
+// Borrows the token/node slices read-only. Top-level declarations are walked
+// over the SourceFile child chain through typed Ast handles; signatures keep
+// the existing token-range helpers.
 export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout interner: Interner): HirModule ! Alloc {
+    const view = AstView { src: src, toks: toks, nodes: nodes }
     let imports = List<HirImport>.withCapacity(8)
     let importSelectors = List<u32>.withCapacity(16)
     let importSelectorAliases = List<u32>.withCapacity(16)
@@ -610,77 +660,84 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
     let duplicateCount: i32 = 0
     let itemHash = FNV_OFFSET
     let kriHash = FNV_OFFSET
-    for idx in 1..nodes.len {
-        const n = nodes[idx]
-        if n.parent != 0 {
-            continue
-        }
-        if n.kind == .ModuleDecl {
-            moduleSym = moduleSymOf(src, toks, n, inout interner)
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
-        } else if n.kind == .ImportDecl {
-            const imp = importOf(
-                src,
-                toks,
-                n,
-                idx,
-                inout interner,
-                inout importSelectors,
-                inout importSelectorAliases
-            )
-            imports.push(imp)
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
-        } else if isDeclNode(n.kind) {
-            const kind = declKindOf(n.kind)
-            const sigEnd = sigEndOf(src, toks, nodes, idx, n)
-            const bodyStart = bodyStartOf(src, toks, nodes, idx, n, sigEnd)
-            const rawEnd = bodyEndOf(src, toks, nodes, idx, n, bodyStart)
-            const bodyEnd = if rawEnd > toks.len {
-                toks.len
-            } else {
-                rawEnd
+    if const root = SourceFileAst.cast(view, 0) {
+        let child = firstChildOf(nodes, root.id)
+        while child != NO_NODE {
+            const idx = child.toUsize()
+            const n = nodes[idx]
+            if n.kind == .ModuleDecl {
+                if const md = ModuleDeclAst.cast(view, child) {
+                    if const pq = md.path(view) {
+                        moduleSym = interner.intern(nodeText(view, pq.id))
+                    }
+                }
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            } else if n.kind == .ImportDecl {
+                if const idcl = ImportDeclAst.cast(view, child) {
+                    const imp = importOfAst(
+                        view,
+                        idcl,
+                        idx,
+                        inout interner,
+                        inout importSelectors,
+                        inout importSelectorAliases
+                    )
+                    imports.push(imp)
+                }
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            } else if isDeclNode(n.kind) && declHandleOk(view, child) {
+                const kind = declKindOf(n.kind)
+                const sigEnd = sigEndOf(src, toks, nodes, idx, n)
+                const bodyStart = bodyStartOf(src, toks, nodes, idx, n, sigEnd)
+                const rawEnd = bodyEndOf(src, toks, nodes, idx, n, bodyStart)
+                const bodyEnd = if rawEnd > toks.len {
+                    toks.len
+                } else {
+                    rawEnd
+                }
+                const vis = visibilityOf(src, toks, n)
+                const nameSym = nameSymOfAst(view, child, inout interner)
+                const effects = if kind == .Func || kind == .ExternFunc {
+                    scanEffects(src, toks, n.firstTok, sigEnd)
+                } else {
+                    HIR_EFF_NONE
+                }
+                const item = HirItem {
+                    kind,
+                    vis,
+                    nameSym,
+                    ownerIdx: NONE_ITEM,
+                    effects,
+                    sigStartTok: n.firstTok,
+                    sigEndTok: sigEnd,
+                    bodyStartTok: bodyStart,
+                    bodyEndTok: bodyEnd,
+                    nodeIdx: idx.toU32(),
+                    cstNodeId: idx.toU32()
+                }
+                items.push(item)
+                if vis == .Export {
+                    exportCount += 1
+                    kriHash = itemKriHash(src, toks, nodes, item, kriHash)
+                }
+                if !names.insert(nameSym, 1) {
+                    duplicateCount += 1
+                }
+                if isMemberContainer(kind) {
+                    const ownerItemIdx = items.len().toU32() - 1
+                    pushMethodItems(
+                        src,
+                        toks,
+                        nodes,
+                        idx,
+                        ownerItemIdx,
+                        inout items,
+                        inout interner
+                    )
+                }
+                itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
             }
-            const vis = visibilityOf(src, toks, n)
-            const nameSym = nameSymOf(src, toks, n, inout interner)
-            const effects = if kind == .Func || kind == .ExternFunc {
-                scanEffects(src, toks, n.firstTok, sigEnd)
-            } else {
-                HIR_EFF_NONE
-            }
-            const item = HirItem {
-                kind,
-                vis,
-                nameSym,
-                ownerIdx: NONE_ITEM,
-                effects,
-                sigStartTok: n.firstTok,
-                sigEndTok: sigEnd,
-                bodyStartTok: bodyStart,
-                bodyEndTok: bodyEnd,
-                nodeIdx: idx.toU32(),
-                cstNodeId: idx.toU32()
-            }
-            items.push(item)
-            if vis == .Export {
-                exportCount += 1
-                kriHash = itemKriHash(src, toks, nodes, item, kriHash)
-            }
-            if !names.insert(nameSym, 1) {
-                duplicateCount += 1
-            }
-            if isMemberContainer(kind) {
-                const ownerItemIdx = items.len().toU32() - 1
-                pushMethodItems(
-                    src,
-                    toks,
-                    nodes,
-                    idx,
-                    ownerItemIdx,
-                    inout items,
-                    inout interner
-                )
-            }
-            itemHash = hashRange(src, toks, n.firstTok, nodeEnd(n), itemHash)
+            child = nextSiblingOf(nodes, child)
         }
     }
     kriHash = hashSymbol(kriHash, moduleSym)
