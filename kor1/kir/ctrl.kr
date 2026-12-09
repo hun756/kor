@@ -195,6 +195,7 @@ import kir.pat {
     Pat,
     bindVariantPayloads,
     collectPatterns,
+    collectPatternsNode,
     isRangeOp,
     patternCond,
 }
@@ -4822,7 +4823,8 @@ func lowerSwitchForm(
                 patStart: patStart.toU32(),
                 patCount: (pats.len() - patStart).toU32(),
                 bodyStart: bodyStart,
-                bodyEnd: bodyEnd
+                bodyEnd: bodyEnd,
+                bodyNode: NO_NODE
             })
         pos = if bodyEnd > pos {
             bodyEnd
@@ -4907,7 +4909,11 @@ func switchChain(
         arm.patStart,
         arm.patCount
     )
-    const armVal = armBody(inout m, inout c, inout interner, arm, resTy, exprPos, mv)
+    const armVal = if arm.bodyNode != NO_NODE {
+        armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
+    } else {
+        armBody(inout m, inout c, inout interner, arm, resTy, exprPos, mv)
+    }
     const thenV = if exprPos {
         coerce(inout m, inout c, armVal, resTy)
     } else {
@@ -5408,7 +5414,7 @@ func lowerStmtNode(
             exprPos, mv)
     }
     if kind == NodeKind.SwitchExpr {
-        return lowerSwitchSpan(
+        return lowerSwitchNode(
             inout m,
             inout c,
             inout interner,
@@ -6005,6 +6011,15 @@ func lowerExprNode(
     }
     if kind == NodeKind.IfExpr {
         return lowerIfNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.SwitchExpr {
+        return lowerSwitchNode(
             inout m,
             inout c,
             inout interner,
@@ -8320,6 +8335,129 @@ func lowerStructLitNode(
         initId = nextSiblingOf(mv.nodes, initId)
     }
     return placeE(structTy, slotPtr, slotPtr, structTy, true)
+}
+
+func lowerSwitchNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const scrutId = firstChildOf(mv.nodes, nodeId)
+    if scrutId == NO_NODE {
+        return badE()
+    }
+    const scrut = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        scrutId,
+        NO_TY,
+        true, mv)
+    let pats = List<Pat>.new()
+    defer {
+        (move pats).free()
+    }
+    let binds = List<u32>.new()
+    defer {
+        (move binds).free()
+    }
+    let arms = List<Arm>.new()
+    defer {
+        (move arms).free()
+    }
+    const patHint = enumItemOfTy(c, scrut.placeId)
+    let armId = nextSiblingOf(mv.nodes, scrutId)
+    while armId != NO_NODE {
+        const patStart = pats.len()
+        const bodyNodeId = collectPatternsNode(
+            c,
+            armId,
+            patHint,
+            inout pats,
+            inout binds, mv)
+        arms.push(Arm {
+                patStart: patStart.toU32(),
+                patCount: (pats.len() - patStart).toU32(),
+                bodyStart: 0,
+                bodyEnd: 0,
+                bodyNode: bodyNodeId
+            })
+        armId = nextSiblingOf(mv.nodes, armId)
+    }
+    if arms.len() == 0 {
+        return badE()
+    }
+    let resTy = NO_TY
+    if exprPos {
+        resTy = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+    }
+    const outTy = if exprPos {
+        resTy
+    } else {
+        voidOf(c)
+    }
+    return switchChain(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        arms,
+        pats,
+        binds,
+        0,
+        resTy,
+        exprPos,
+        outTy, mv)
+}
+
+func armBodyNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    bodyId: u32,
+    resTy: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const k = mv.nodes[bodyId.toUsize()].kind
+    if k == NodeKind.Block {
+        return lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            resTy,
+            exprPos, mv)
+    }
+    if k == NodeKind.ReturnStmt || k == NodeKind.BreakStmt || k == NodeKind.ContinueStmt || k == NodeKind.ThrowStmt {
+        return lowerStmtNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            NO_TY,
+            false, mv)
+    }
+    if exprPos {
+        return lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            resTy,
+            true, mv)
+    }
+    return lowerStmtNode(
+        inout m,
+        inout c,
+        inout interner,
+        bodyId,
+        NO_TY,
+        false, mv)
 }
 
 func lowerExpr(
