@@ -45,7 +45,7 @@ fn run_checked(
 /// bit-identical and the resulting Stage-3 binary to pass its self checks.
 fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     let main_kr = root.join("kor1/main.kr");
-    let s2 = exe_path(run_dir, "kor1_s2");
+    let s2 = crate::seed::build_kor1_cached(root, s1)?;
     let stage2_kbc = run_dir.join("stage2.kbc");
     run_checked(
         root,
@@ -64,20 +64,9 @@ fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>
         &["verify".into(), path_arg(&stage2_kbc)],
         "kor1_s1 verify",
     )?;
-    run_checked(
-        root,
-        s1,
-        &[
-            "build".into(),
-            path_arg(&main_kr),
-            "-o".into(),
-            path_arg(&s2),
-        ],
-        "kor1_s1 build",
-    )?;
 
     let stage3_kbc = run_dir.join("stage3.kbc");
-    let s3 = exe_path(run_dir, "kor1_s3");
+    let s3 = crate::seed::build_kor1_cached(root, &s2)?;
     run_checked(
         root,
         &s2,
@@ -88,17 +77,6 @@ fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>
             path_arg(&stage3_kbc),
         ],
         "kor1_s2 emit",
-    )?;
-    run_checked(
-        root,
-        &s2,
-        &[
-            "build".into(),
-            path_arg(&main_kr),
-            "-o".into(),
-            path_arg(&s3),
-        ],
-        "kor1_s2 build",
     )?;
 
     let stage2 =

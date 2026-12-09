@@ -158,6 +158,11 @@ import kir.expr {
     emitOwnedDropsAboveLoop,
     emitOwnedDropsFrom,
     emitOwnedFlagInitFalse,
+    ownedStateSet,
+    ownedStateSnapshot,
+    ownedStateRestorePrefix,
+    ownedStateJoinSnap,
+    ownedStateDegradeAll,
     ModView,
     emitConditionalDrop,
     emitPtrIsNull,
@@ -652,6 +657,7 @@ func lowerPrimary(
         if inner.ty == NO_TY || typeTagOf(m, inner.ty) != KTY_RESULT {
             return inner
         }
+        c.mayReturn = true
         const okTy = resultOkTy(m, inner.ty)
         const isOk = resultIsOk(inout m, inout c, inner.v)
         const st0 = c.state
@@ -682,6 +688,8 @@ func lowerPrimary(
         bindRestore(inout c, scope)
         endRegion(inout c)
         c.state = st0
+        ownedStateDegradeAll(inout c)
+        ownedStateDegradeAll(inout c)
         const g = gammaTy(inout m, inout c, isOk, st0, thenReg, elseReg, okTy)
         c.state = valOf(inout m, g, 1)
         if inner.ptr != NO_VAL && inner.placeTy != NO_TY {
@@ -3527,6 +3535,8 @@ func lowerCoalesce(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    ownedStateDegradeAll(inout c)
+    ownedStateDegradeAll(inout c)
     const g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, inner)
     c.state = valOf(inout m, g, 1)
     return valE(inner, valOf(inout m, g, 0))
@@ -3577,6 +3587,8 @@ func lowerCoalesceAgg(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    ownedStateDegradeAll(inout c)
+    ownedStateDegradeAll(inout c)
     const g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
     c.state = valOf(inout m, g, 1)
     return placeE(aggTy, dst, dst, aggTy, true)
@@ -3628,6 +3640,8 @@ func lowerCatch(
         bindRestore(inout c, scope)
         endRegion(inout c)
         c.state = st0
+        ownedStateDegradeAll(inout c)
+        ownedStateDegradeAll(inout c)
         const g = gammaVoid(inout m, inout c, isOk, st0, thenReg, elseReg)
         c.state = valOf(inout m, g, 1)
         return placeE(lhs.placeTy, lhs.ptr, lhs.ptr, lhs.placeTy, true)
@@ -3653,6 +3667,8 @@ func lowerCatch(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    ownedStateDegradeAll(inout c)
+    ownedStateDegradeAll(inout c)
     const g = gammaTy(inout m, inout c, isOk, st0, thenReg, elseReg, okTy)
     c.state = valOf(inout m, g, 1)
     return valE(okTy, valOf(inout m, g, 0))
@@ -3673,13 +3689,15 @@ func lowerAssign(
                 const oslot = c.ownedSlot.asSlice()[oe.toUsize()]
                 const oty = c.ownedTy.asSlice()[oe.toUsize()]
                 const oflag = c.ownedFlag.asSlice()[oe.toUsize()]
+                const ostate = c.ownedState.asSlice()[oe.toUsize()]
                 emitConditionalDrop(
                     inout m,
                     inout c,
                     inout interner,
                     oslot,
                     oty,
-                    oflag
+                    oflag,
+                    ostate
                 )
                 storeSlotIdx(
                     inout m,
@@ -3687,6 +3705,7 @@ func lowerAssign(
                     oflag,
                     constBool(inout m, inout c, true)
                 )
+                ownedStateSet(inout c, oe, 1)
             }
             storePlace(inout m, inout c, lhs, rhs)
             if rhs.sym != 0 && rhs.sym != lhs.sym {
@@ -3702,6 +3721,7 @@ func lowerAssign(
                     flagSlot,
                     constBool(inout m, inout c, false)
                 )
+                ownedStateSet(inout c, oe, 2)
             }
             return
         }
@@ -3741,13 +3761,15 @@ func lowerAssign(
         if oe < c.ownedCount {
             const flag = c.ownedFlag.asSlice()[oe.toUsize()]
             const oty = c.ownedTy.asSlice()[oe.toUsize()]
-            emitConditionalDrop(inout m, inout c, inout interner, slot, oty, flag)
+            const ostate = c.ownedState.asSlice()[oe.toUsize()]
+            emitConditionalDrop(inout m, inout c, inout interner, slot, oty, flag, ostate)
             storeSlotIdx(
                 inout m,
                 inout c,
                 flag,
                 constBool(inout m, inout c, true)
             )
+            ownedStateSet(inout c, oe, 1)
         }
         // Option/slice locals are split across component slots, so a plain
         // scalar store would only write the flag. slotStoreE knows the shape.
@@ -3765,6 +3787,7 @@ func lowerAssign(
                     flagSlot,
                     constBool(inout m, inout c, false)
                 )
+                ownedStateSet(inout c, oe, 2)
             }
             return
         }
@@ -3780,6 +3803,7 @@ func lowerAssign(
                 flagSlot,
                 constBool(inout m, inout c, false)
             )
+            ownedStateSet(inout c, oe, 2)
         }
         return
     }
@@ -3816,30 +3840,47 @@ func ensureRetValue(inout m: KirModule, inout c: LCtx) ! Alloc {
     c.retVal = allocKirSlot(inout m, inout c, 0, fnRet(c))
 }
 
-// True while statements have to be gated: a loop is open, or a flag slot exists
-// that some branch could have set.
-func needGuard(c: LCtx): bool ! Alloc => loopTop(c) > 0 || c.retFlag != NO_SLOT || c.errFlag != NO_SLOT
+// True while statements have to be gated: an escape (return/throw/break/
+// continue) was already lowered on this path, so later statements must be
+// skipped at runtime once its flag slot is set. Without any such escape the
+// statement runs unconditionally in the current region.
+func needGuard(c: LCtx): bool ! Alloc =>
+(c.mayReturn && (c.retFlag != NO_SLOT || c.errFlag != NO_SLOT)) || loopTop(c) > 0 && (c.mayBreak || c.mayContinue)
 
 func runCondition(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
-    let run = constBool(inout m, inout c, true)
-    if loopTop(c) > 0 {
+    let run: u32 = NO_VAL
+    if loopTop(c) > 0 && c.mayBreak {
         const broken = loadSlotIdx(inout m, inout c, curBrk(c))
+        run = boolNot(inout m, inout c, broken)
+    }
+    if loopTop(c) > 0 && c.mayContinue {
         const continued = loadSlotIdx(inout m, inout c, curCont(c))
-        run = boolAnd(
-            inout m,
-            inout c,
-            boolNot(inout m, inout c, broken),
-            boolNot(inout m, inout c, continued)
-        )
+        let notCont = boolNot(inout m, inout c, continued)
+        run = if run == NO_VAL {
+            notCont
+        } else {
+            boolAnd(inout m, inout c, run, notCont)
+        }
     }
-    if c.retFlag != NO_SLOT {
+    if c.mayReturn && c.retFlag != NO_SLOT {
         const returned = loadSlotIdx(inout m, inout c, retFlag(c))
-        run = boolAndNot(inout m, inout c, run, returned)
+        run = if run == NO_VAL {
+            boolNot(inout m, inout c, returned)
+        } else {
+            boolAndNot(inout m, inout c, run, returned)
+        }
     }
-    if c.errFlag != NO_SLOT {
+    if c.mayReturn && c.errFlag != NO_SLOT {
         const ef = c.errFlag
         const errored = loadSlotIdx(inout m, inout c, ef)
-        run = boolAndNot(inout m, inout c, run, errored)
+        run = if run == NO_VAL {
+            boolNot(inout m, inout c, errored)
+        } else {
+            boolAndNot(inout m, inout c, run, errored)
+        }
+    }
+    if run == NO_VAL {
+        return constBool(inout m, inout c, true)
     }
     return run
 }
@@ -3908,6 +3949,7 @@ func lowerGuardedStmtExpr(
     const run = runCondition(inout m, inout c)
     const st0 = c.state
     const ownedBefore = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
     const thenReg = beginStateRegion(inout m, inout c)
     const inner = lowerStmtExpr(
         inout m,
@@ -3942,6 +3984,10 @@ func lowerGuardedStmtExpr(
         c.voidVal
     }
     const keepTop = bindScope(c)
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, thenV, c.state)
     endRegion(inout c)
     c.state = st0
@@ -3950,6 +3996,7 @@ func lowerGuardedStmtExpr(
     // have declared must start disarmed, or the enclosing exit drop reads
     // an uninitialized flag slot.
     emitOwnedFlagInitFalse(inout m, inout c, ownedBefore)
+    ownedStateRestorePrefix(inout c, snap0)
     const elseV = if valTy != NO_TY {
         zeroOf(inout m, inout c, valTy)
     } else {
@@ -3959,6 +4006,7 @@ func lowerGuardedStmtExpr(
     endRegion(inout c)
     bindRestore(inout c, keepTop)
     c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
     if valTy == NO_TY {
         const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
         c.state = valOf(inout m, nv, 1)
@@ -4029,17 +4077,23 @@ func lowerBlockExpr(
             const keepTop = bindScope(c)
             const thenReg = beginStateRegion(inout m, inout c)
             const ownedBeforeDefer = c.ownedCount
+            const snap0 = ownedStateSnapshot(inout m, inout c)
             emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            const snapThen = ownedStateSnapshot(inout m, inout c)
             setResults2(inout m, thenReg, c.voidVal, c.state)
             bindRestore(inout c, keepTop)
             endRegion(inout c)
             c.state = st0
             const elseReg = beginStateRegion(inout m, inout c)
             emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeDefer)
+            ownedStateRestorePrefix(inout c, snap0)
+            ownedStateRestorePrefix(inout c, snap0)
             setResults2(inout m, elseReg, c.voidVal, c.state)
             bindRestore(inout c, keepTop)
             endRegion(inout c)
             c.state = st0
+            ownedStateJoinSnap(inout c, snapThen)
+            ownedStateJoinSnap(inout c, snapThen)
             const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
             c.state = valOf(inout m, nv, 1)
         } else {
@@ -4198,6 +4252,11 @@ func lowerEscape(
     if loopTop(c) == 0 {
         return badE()
     }
+    if isBreak {
+        c.mayBreak = true
+    } else {
+        c.mayContinue = true
+    }
     emitOwnedDropsAboveLoop(inout m, inout c, inout interner, loopTop(c))
     const slot = if isBreak {
         curBrk(c)
@@ -4320,6 +4379,7 @@ func lowerThrow(
         ety,
         true
         , mv)
+    c.mayReturn = true
     if ety != NO_TY {
         ensureErrSlots(inout m, inout c)
         const evSlot = c.errVal
@@ -4517,6 +4577,7 @@ export func lowerReturnValue(
             , mv)
     }
     c.declHint = savedHint
+    c.mayReturn = true
     emitDefers(inout m, inout c, inout interner, 0, false, mv)
     if c.ownedCount > 0 {
         emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
@@ -4573,6 +4634,10 @@ func lowerIfForm(
     }
     skipTrivia(mv.toks, inout pos)
     const ownedBeforeThen = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     let t1 = badE()
     if pos < mv.toks.len && pos <= c.endTok && tokIs(mv.src, mv.toks, pos, "{") {
@@ -4616,6 +4681,10 @@ func lowerIfForm(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -4624,6 +4693,10 @@ func lowerIfForm(
     skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    ownedStateRestorePrefix(inout c, snap0)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
         skipTrivia(mv.toks, inout pos)
@@ -4678,6 +4751,10 @@ func lowerIfForm(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
+    ownedStateJoinSnap(inout c, snapThen)
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
@@ -4743,6 +4820,10 @@ func lowerIfConst(
     }
     skipTrivia(mv.toks, inout pos)
     const ownedBeforeThen = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     if nameSym != 0 {
         const unwrapped = optionUnwrap(inout m, inout c, opt.v)
@@ -4799,6 +4880,10 @@ func lowerIfConst(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -4807,6 +4892,10 @@ func lowerIfConst(
     skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    ownedStateRestorePrefix(inout c, snap0)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
         skipTrivia(mv.toks, inout pos)
@@ -4861,6 +4950,10 @@ func lowerIfConst(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
+    ownedStateJoinSnap(inout c, snapThen)
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
@@ -4965,22 +5058,29 @@ func lowerGuard(
     const st0 = c.state
     const scope = bindScope(c)
     const ownedBeforeGuard = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
     const thenReg = beginStateRegion(inout m, inout c)
     if pos < mv.toks.len && pos <= c.endTok && tokIs(mv.src, mv.toks, pos, "{") {
         const _ = lowerBlock(inout m, inout c, inout interner, inout pos, mv)
     } else {
         const _ = lowerStmt(inout m, inout c, inout interner, inout pos, mv)
     }
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeGuard)
+    ownedStateRestorePrefix(inout c, snap0)
+    ownedStateRestorePrefix(inout c, snap0)
     setResults2(inout m, elseReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
+    ownedStateJoinSnap(inout c, snapThen)
+    ownedStateJoinSnap(inout c, snapThen)
     const n = gammaVoid(inout m, inout c, notCond, st0, thenReg, elseReg)
     c.state = valOf(inout m, n, 1)
     if gBindSym != 0 && gOpt.ty != NO_TY && typeTagOf(m, gOpt.ty) == KTY_OPTION {
@@ -5033,6 +5133,26 @@ func clearFlags(inout m: KirModule, inout c: LCtx, brk: u32, cont: u32) ! Alloc 
     storeSlotIdx(inout m, inout c, cont, off)
 }
 
+// Bitmask of escape keywords in a token span: 1 = return/throw/try,
+// 2 = break, 4 = continue. Loop bodies pre-scan with it so their first
+// statements are gated correctly even when the escape only appears later
+// in the body (the body region runs once per iteration).
+func escapeScan(mv: ModView, from: usize, to: usize): u32 {
+    let flags: u32 = 0
+    let i = from
+    while i < to && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "return") || tokIs(mv.src, mv.toks, i, "throw") || tokIs(mv.src, mv.toks, i, "try") {
+            flags = flags | 1
+        } else if tokIs(mv.src, mv.toks, i, "break") {
+            flags = flags | 2
+        } else if tokIs(mv.src, mv.toks, i, "continue") {
+            flags = flags | 4
+        }
+        i += 1
+    }
+    return flags
+}
+
 func runLoopBody(
     inout m: KirModule,
     inout c: LCtx,
@@ -5041,6 +5161,20 @@ func runLoopBody(
     brk: u32,
     cont: u32
     , mv: ModView) ! Alloc {
+    const savedRet = c.mayReturn
+    const savedBrk = c.mayBreak
+    const savedCont = c.mayContinue
+    const snapEntry = ownedStateSnapshot(inout m, inout c)
+    const scan = escapeScan(mv, pos, c.endTok)
+    if (scan & 1) != 0 {
+        c.mayReturn = true
+    }
+    if (scan & 2) != 0 {
+        c.mayBreak = true
+    }
+    if (scan & 4) != 0 {
+        c.mayContinue = true
+    }
     const scope = bindScope(c)
     loopPush(inout c, brk, cont)
     skipTrivia(mv.toks, inout pos)
@@ -5051,6 +5185,10 @@ func runLoopBody(
     }
     loopPop(inout c)
     bindRestore(inout c, scope)
+    c.mayBreak = savedBrk
+    c.mayContinue = savedCont
+    c.mayReturn = savedRet || c.mayReturn
+    ownedStateJoinSnap(inout c, snapEntry)
 }
 
 // Theta tail: body results are [state, continue] with the Bool at index 1, so the
@@ -5103,17 +5241,23 @@ func lowerWhile(
         const scope = bindScope(c)
         const thenReg = beginStateRegion(inout m, inout c)
         const ownedBeforeBody = c.ownedCount
+        const snap0 = ownedStateSnapshot(inout m, inout c)
         runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont, mv)
+        const snapThen = ownedStateSnapshot(inout m, inout c)
         setResults2(inout m, thenReg, c.voidVal, c.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
         c.state = st0
         const elseReg = beginStateRegion(inout m, inout c)
         emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
+        ownedStateRestorePrefix(inout c, snap0)
         setResults2(inout m, elseReg, c.voidVal, c.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
         c.state = st0
+        ownedStateJoinSnap(inout c, snapThen)
+        ownedStateJoinSnap(inout c, snapThen)
+        ownedStateJoinSnap(inout c, snapThen)
         const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
         c.state = valOf(inout m, g, 1)
         const whileNext = loopContinue(inout m, inout c, brk, cond)
@@ -5218,17 +5362,21 @@ func lowerFor(
     const st0 = c.state
     const thenReg = beginStateRegion(inout m, inout c)
     const ownedBeforeBody = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
     runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont, mv)
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
+    ownedStateRestorePrefix(inout c, snap0)
     setResults2(inout m, elseReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
     c.state = valOf(inout m, g, 1)
     let next = loopContinue(inout m, inout c, brk, cond)
@@ -5399,6 +5547,10 @@ func switchChain(
     const st0 = c.state
     const scope = bindScope(c)
     const ownedBeforeArm = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout m, inout c)
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     bindVariantPayloads(
         inout m,
@@ -5415,12 +5567,20 @@ func switchChain(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
+    const snapThen = ownedStateSnapshot(inout m, inout c)
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeArm)
+    ownedStateRestorePrefix(inout c, snap0)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     const rest = switchChain(
         inout m,
         inout c,
@@ -5443,6 +5603,10 @@ func switchChain(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
+    ownedStateJoinSnap(inout c, snapThen)
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
