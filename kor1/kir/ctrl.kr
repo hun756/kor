@@ -6021,6 +6021,21 @@ func lowerExprNode(
             want,
             exprPos, mv)
     }
+    if kind == NodeKind.ArrayLitExpr {
+        return lowerArrayLitNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want, mv)
+    }
+    if kind == NodeKind.StructLitExpr {
+        return lowerStructLitNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId, mv)
+    }
     if kind == NodeKind.CallExpr {
         const calleeId = firstChildOf(mv.nodes, nodeId)
         if calleeId == NO_NODE {
@@ -8044,6 +8059,267 @@ func lowerThrowNode(
         storeSlotIdx(inout m, inout c, ef, constBool(inout m, inout c, true))
     }
     return badE()
+}
+
+func arraySemiTokOf(mv: ModView, nodeId: u32): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let depth: i32 = 0
+    let i = n.firstTok
+    while i < stop && i < mv.toks.len {
+        const txt = tokText(mv.src, mv.toks[i])
+        if strEq(txt, "[") || strEq(txt, "(") || strEq(txt, "{") {
+            depth += 1
+        } else if strEq(txt, "]") || strEq(txt, ")") || strEq(txt, "}") {
+            depth -= 1
+        } else if depth == 1 && strEq(txt, ";") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func lowerArrayLitNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    let elemHint = NO_TY
+    if want != NO_TY && typeTagOf(m, want) == KTY_ARRAY {
+        elemHint = arrayElemOf(m, want)
+    } else if want != NO_TY && typeTagOf(m, want) == KTY_SLICE {
+        elemHint = sliceElemOf(m, want)
+    }
+    const firstId = firstChildOf(mv.nodes, nodeId)
+    if firstId == NO_NODE {
+        return badE()
+    }
+    const first = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        firstId,
+        elemHint,
+        true, mv)
+    let ety = if elemHint != NO_TY {
+        elemHint
+    } else if first.ty != NO_TY {
+        first.ty
+    } else {
+        i32Of(c)
+    }
+    const semiTok = arraySemiTokOf(mv, nodeId)
+    const node = mv.nodes[nodeId.toUsize()]
+    if semiTok < node.firstTok + node.tokCount {
+        const cntId = nextSiblingOf(mv.nodes, firstId)
+        let cnt: u64 = 0
+        if cntId != NO_NODE {
+            const cn = mv.nodes[cntId.toUsize()]
+            if cn.kind == NodeKind.LiteralExpr && cn.firstTok < mv.toks.len && mv.toks[cn.firstTok].kind == TokKind.IntLit {
+                cnt = tokMagnitude(c, cn.firstTok, mv)
+            } else if cn.kind == NodeKind.IdentExpr && cn.firstTok < mv.toks.len {
+                const mi = metaFind(c, mv.toks[cn.firstTok].sym)
+                if mi != 0xFFFFFFFF {
+                    cnt = metaLoAt(c, mi)
+                }
+            }
+        }
+        const arrTy = internArray(inout m, ety, cnt)
+        const slotPtr = stackSlot(inout m, inout c, arrTy)
+        const ut = usizeOf(c)
+        const v0 = if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
+            first.v
+        } else {
+            coerce(inout m, inout c, first, ety)
+        }
+        for i in 0..cnt.toUsize() {
+            const iv = constInt(inout m, inout c, ut, i.toU64(), 0)
+            const ep = elemPtr(inout m, inout c, slotPtr, iv, true)
+            if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
+                copyAggregate(inout m, inout c, ep, v0, ety)
+            } else {
+                memStore(inout m, inout c, ep, v0)
+            }
+        }
+        return placeE(arrTy, slotPtr, slotPtr, arrTy, true)
+    }
+    let elems = List<u32>.new()
+    defer {
+        (move elems).free()
+    }
+    if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
+        elems.push(first.v)
+    } else {
+        elems.push(coerce(inout m, inout c, first, ety))
+    }
+    let elemId = nextSiblingOf(mv.nodes, firstId)
+    while elemId != NO_NODE {
+        const ev = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            elemId,
+            ety,
+            true, mv)
+        if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
+            elems.push(ev.v)
+        } else {
+            elems.push(coerce(inout m, inout c, ev, ety))
+        }
+        elemId = nextSiblingOf(mv.nodes, elemId)
+    }
+    const arrTy = internArray(inout m, ety, elems.len().toU64())
+    const slotPtr = stackSlot(inout m, inout c, arrTy)
+    const ut = usizeOf(c)
+    const esl = elems.asSlice()
+    for i in 0..esl.len {
+        const iv = constInt(inout m, inout c, ut, i.toU64(), 0)
+        const ep = elemPtr(inout m, inout c, slotPtr, iv, true)
+        if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
+            copyAggregate(inout m, inout c, ep, esl[i], ety)
+        } else {
+            memStore(inout m, inout c, ep, esl[i])
+        }
+    }
+    return placeE(arrTy, slotPtr, slotPtr, arrTy, true)
+}
+
+func lowerStructLitNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    if node.firstTok >= mv.toks.len {
+        return badE()
+    }
+    const sym = mv.toks[node.firstTok].sym
+    const ti = findTypeItem(c, sym)
+    if ti == NO_ITEM {
+        return badE()
+    }
+    let structTy = NO_TY
+    let gStart: usize = 0
+    let gEnd: usize = 0
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        const ck = mv.nodes[child.toUsize()].kind
+        if ck == NodeKind.TypeArgList {
+            const tal = mv.nodes[child.toUsize()]
+            gStart = tal.firstTok + 1
+            gEnd = lastSigTokOf(mv, child)
+        } else if ck == NodeKind.TypeInstExpr {
+            const talId = nextSiblingOf(mv.nodes, firstChildOf(mv.nodes, child))
+            if talId != NO_NODE && mv.nodes[talId.toUsize()].kind == NodeKind.TypeArgList {
+                const tal = mv.nodes[talId.toUsize()]
+                gStart = tal.firstTok + 1
+                gEnd = lastSigTokOf(mv, talId)
+            }
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    if c.items[ti.toUsize()].genericCount > 0 {
+        if gEnd > gStart {
+            let gargs = List<TyId>.withCapacity(4)
+            defer (move gargs).free()
+            parseTypeArgsFromToks(
+                inout m,
+                inout c,
+                gStart,
+                gEnd,
+                inout interner,
+                inout gargs, mv)
+            const monoIdx = ensureMonoType(
+                inout m,
+                inout c,
+                ti,
+                gargs.asSlice(),
+                inout interner
+            )
+            if monoIdx != NONE_MONO {
+                structTy = c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+            }
+        } else if c.activeSubst.len() > 0 {
+            const active = c.activeSubst.asSlice()
+            const monoIdx = ensureMonoType(
+                inout m,
+                inout c,
+                ti,
+                active,
+                inout interner
+            )
+            if monoIdx != NONE_MONO {
+                structTy = c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+            }
+        }
+    } else {
+        structTy = itemTyKir(inout m, inout c, ti)
+    }
+    if structTy == NO_TY {
+        return badE()
+    }
+    const slotPtr = stackSlot(inout m, inout c, structTy)
+    let initId = firstChildOf(mv.nodes, nodeId)
+    while initId != NO_NODE {
+        if mv.nodes[initId.toUsize()].kind == NodeKind.StructFieldInit {
+            const initNode = mv.nodes[initId.toUsize()]
+            const fsym = if initNode.firstTok < mv.toks.len {
+                mv.toks[initNode.firstTok].sym
+            } else {
+                0
+            }
+            const fIdx = fieldIndexByName(m, c, structTy, fsym)
+            const fTy = if fIdx != 0xFFFFFFFF {
+                fieldTypeAt(m, structTy, fIdx)
+            } else {
+                NO_TY
+            }
+            let fval = badE()
+            const valId = firstChildOf(mv.nodes, initId)
+            if valId != NO_NODE {
+                const savedHint = c.declHint
+                if fIdx != 0xFFFFFFFF {
+                    const fsema = semaFieldTyOf(m, inout c, structTy, fIdx)
+                    if enumItemOfTy(c, fsema) != NO_ITEM {
+                        c.declHint = fsema
+                    }
+                }
+                fval = lowerExprNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    valId,
+                    fTy,
+                    true, mv)
+                c.declHint = savedHint
+            } else {
+                const bslot = bindFind(c, fsym)
+                if bslot != NO_SLOT {
+                    fval = slotEVal(inout m, inout c, bslot, fsym)
+                }
+            }
+            if fIdx != 0xFFFFFFFF && fTy != NO_TY {
+                const fp = fieldPtr(inout m, inout c, slotPtr, fIdx, true)
+                if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                    if fval.v != NO_VAL {
+                        copyAggregate(inout m, inout c, fp, fval.v, fTy)
+                    }
+                    ownedDisarmSym(inout m, inout c, fval.sym)
+                } else {
+                    memStore(
+                        inout m,
+                        inout c,
+                        fp,
+                        coerce(inout m, inout c, fval, fTy)
+                    )
+                }
+            }
+        }
+        initId = nextSiblingOf(mv.nodes, initId)
+    }
+    return placeE(structTy, slotPtr, slotPtr, structTy, true)
 }
 
 func lowerExpr(
