@@ -1,0 +1,199 @@
+// #expect_result(1)
+@profile(.native)
+module main
+
+import sys.rt { kor_rt_alloc, kor_rt_free }
+
+struct Big {
+    export a: u64
+    export b: u64
+    export c: u64
+    export d: u64
+}
+
+// A minimal owning vector whose drop() really frees its buffer and counts
+// every drop through the shared log. Regression for the gen5/6 generic owned
+// drop heap corruption: with the bug, the very first scope-exit drop either
+// crashes or double-frees; with the kir fix every count below is exact.
+owned class RawVec<T> {
+    export ptr: T*
+    export len: usize
+    export cap: usize
+    export log: i32[]
+
+    export static func withCap(n: usize, log: i32[]): RawVec<T> ! Alloc {
+        const rawPtr = raw {
+            kor_rt_alloc(n * sizeOf<T>(), alignOf<T>())
+        }
+        const p = raw {
+            ptrCast<T>(rawPtr)
+        }
+        return RawVec<T> { ptr: p, len: 0, cap: n, log: log }
+    }
+
+    export inout func push(v: T) {
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.len), v)
+        }
+        this.len += 1
+    }
+
+    export inout func drop() {
+        if this.cap > 0 {
+            this.log[0] = this.log[0] + 1
+            raw {
+                kor_rt_free(ptrCast<u8>(this.ptr), this.cap * sizeOf<T>(), alignOf<T>())
+            }
+            const empty = raw {
+                ptrNull<T>()
+            }
+            this.ptr = empty
+            this.len = 0
+            this.cap = 0
+        }
+    }
+
+    export move func free() {
+        if this.cap > 0 {
+            raw {
+                kor_rt_free(ptrCast<u8>(this.ptr), this.cap * sizeOf<T>(), alignOf<T>())
+            }
+            const empty = raw {
+                ptrNull<T>()
+            }
+            this.ptr = empty
+            this.len = 0
+            this.cap = 0
+        }
+        consume(move this)
+    }
+}
+
+owned class Outer {
+    export first: RawVec<Big>
+    export second: RawVec<Big>
+    export small: RawVec<u8>
+}
+
+func consumeRaw(move v: RawVec<Big>) {
+}
+
+func makeOuter(log: i32[]): Outer ! Alloc {
+    let a = RawVec<Big>.withCap(8, log)
+    a.push(Big { a: 1, b: 2, c: 3, d: 4 })
+    let b = RawVec<Big>.withCap(8, log)
+    b.push(Big { a: 5, b: 6, c: 7, d: 8 })
+    let s = RawVec<u8>.withCap(4, log)
+    s.push(9)
+    return Outer { first: move a, second: move b, small: move s }
+}
+
+func dirtyStack(): i64 {
+    let buf: u64[64] = [0x0101010101010101; 64]
+    return buf[0].toI64()
+}
+
+func earlyRet(log: i32[], early: bool): i32 ! Alloc {
+    if early { return 7 }
+    let v = RawVec<Big>.withCap(4, log)
+    v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+    return 1
+}
+
+func main(): i32 ! Alloc {
+    let logs: i32[4] = [0; 4]
+    const sl = logs[0..]
+
+    for i in 0..200 {
+        let v = RawVec<Big>.withCap(16, sl)
+        v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+    }
+    if logs[0] != 200 {
+        return -1
+    }
+
+    {
+        let o = makeOuter(sl)
+        if logs[0] != 200 {
+            return -2
+        }
+        o = makeOuter(sl)
+        if logs[0] != 203 {
+            return -3
+        }
+    }
+    if logs[0] != 206 {
+        return -4
+    }
+
+    for i in 0..4 {
+        let v = RawVec<Big>.withCap(4, sl)
+        v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+        if i % 2 == 0 {
+            consumeRaw(move v)
+        }
+    }
+    if logs[0] != 210 {
+        return -5
+    }
+
+    {
+        let v = RawVec<Big>.withCap(4, sl)
+        v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+        (move v).free()
+    }
+    if logs[0] != 210 {
+        return -6
+    }
+
+    // Guard-skip regression: an owned local declared after an early exit
+    // (return/continue/break) must not drop on the skipped path. The flag
+    // slot is only stored in the taken branch; dirtyStack fills the frame
+    // so an uninitialized flag read would be nonzero garbage.
+    if dirtyStack() == 0 {
+        return -7
+    }
+    if earlyRet(sl, true) != 7 {
+        return -8
+    }
+    if logs[0] != 210 {
+        return -9
+    }
+    if earlyRet(sl, false) != 1 {
+        return -10
+    }
+    if logs[0] != 211 {
+        return -11
+    }
+
+    for i in 0..3 {
+        if i < 2 {
+            continue
+        }
+        let v = RawVec<Big>.withCap(4, sl)
+        v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+    }
+    if logs[0] != 212 {
+        return -12
+    }
+
+    {
+        let n: i32 = 0
+        while n < 3 {
+            if n == 1 {
+                break
+            }
+            let v = RawVec<Big>.withCap(4, sl)
+            v.push(Big { a: 1, b: 2, c: 3, d: 4 })
+            n += 1
+        }
+        if n != 1 {
+            return -13
+        }
+    }
+    if logs[0] != 213 {
+        return -14
+    }
+
+    return 1
+}
