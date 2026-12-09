@@ -3,13 +3,13 @@ module syntax.tree
 
 import std.list { List }
 import std.str { Str }
-import syntax.kind { SyntaxNode, Token }
+import syntax.kind { NF_GHOST, NO_NODE, NodeKind, SyntaxNode, Token }
 
 export owned class SyntaxTree {
     export tokens: List<Token>
     export nodes: List<SyntaxNode>
     export errorCount: i32 // Numeric EXXXX codes (e.g. 2 for E0002) collected from the lexer and the
-    // parser's zero-width Diag markers. The app layer maps them to DiagKind.
+    // parser builder. The app layer maps them to DiagKind.
     export diagCodes: List<u32> // Byte offset of each diag, parallel to diagCodes.
     export diagStarts: List<u32>
     export inout func drop() {
@@ -38,4 +38,135 @@ export func verifyLossless(src: Str, tree: SyntaxTree): bool {
         cursor = tok.start + tok.len
     }
     return cursor == src.len
+}
+
+export func nodeEnd(n: SyntaxNode): usize => n.firstTok + n.tokCount
+
+export func firstChildOf(nodes: SyntaxNode[], id: u32): u32 {
+    if id.toUsize() >= nodes.len {
+        return NO_NODE
+    }
+    return nodes[id.toUsize()].firstChild
+}
+
+export func nextSiblingOf(nodes: SyntaxNode[], id: u32): u32 {
+    if id.toUsize() >= nodes.len {
+        return NO_NODE
+    }
+    return nodes[id.toUsize()].nextSibling
+}
+
+export func parentOf(nodes: SyntaxNode[], id: u32): u32 {
+    if id.toUsize() >= nodes.len {
+        return NO_NODE
+    }
+    return nodes[id.toUsize()].parent
+}
+
+// First direct child of the given kind, walking only the child chain.
+export func findChildKind(nodes: SyntaxNode[], parentId: u32, kind: NodeKind): u32 {
+    let cur = firstChildOf(nodes, parentId)
+    let steps: usize = 0
+    while cur != NO_NODE && cur.toUsize() < nodes.len && steps <= nodes.len {
+        if nodes[cur.toUsize()].kind == kind {
+            return cur
+        }
+        cur = nodes[cur.toUsize()].nextSibling
+        steps += 1
+    }
+    return NO_NODE
+}
+
+// nth direct child of the given kind (0-based), or NO_NODE.
+export func nthChildKind(nodes: SyntaxNode[], parentId: u32, kind: NodeKind, nth: usize): u32 {
+    let cur = firstChildOf(nodes, parentId)
+    let seen: usize = 0
+    let steps: usize = 0
+    while cur != NO_NODE && cur.toUsize() < nodes.len && steps <= nodes.len {
+        if nodes[cur.toUsize()].kind == kind {
+            if seen == nth {
+                return cur
+            }
+            seen += 1
+        }
+        cur = nodes[cur.toUsize()].nextSibling
+        steps += 1
+    }
+    return NO_NODE
+}
+
+// Innermost node whose token span covers `tokIdx` (preorder stack walk).
+export func findInnermostAtTok(nodes: SyntaxNode[], tokIdx: usize): u32 {
+    let top: u32 = NO_NODE
+    let i: usize = 0
+    while i < nodes.len {
+        const n = nodes[i]
+        if n.firstTok > tokIdx {
+            break
+        }
+        if top != NO_NODE && n.firstTok + n.tokCount <= tokIdx {
+            top = n.parent
+            continue
+        }
+        if tokIdx < n.firstTok + n.tokCount {
+            top = i.toU32()
+        }
+        i += 1
+    }
+    return top
+}
+
+// Structural invariant gate for the hierarchical CST:
+//   1. root is SourceFile spanning every token, parentless;
+//   2. strict preorder: every non-root parent index is smaller than the node;
+//   3. every child chain is well-formed (parent back-link, span containment,
+//      monotone sibling order) and visits each non-root node exactly once.
+export func verifyTreeInvariants(tree: SyntaxTree): bool {
+    const nodes = tree.nodes.asSlice()
+    const toks = tree.tokens.asSlice()
+    if nodes.len == 0 {
+        return false
+    }
+    const root = nodes[0]
+    if root.kind != NodeKind.SourceFile || root.firstTok != 0 || root.tokCount != toks.len {
+        return false
+    }
+    if root.parent != NO_NODE {
+        return false
+    }
+    for id in 1..nodes.len {
+        const p = nodes[id].parent
+        if p == NO_NODE || p.toUsize() >= id {
+            return false
+        }
+    }
+    let visited: usize = 0
+    for pid in 0..nodes.len {
+        const parent = nodes[pid]
+        let cur = parent.firstChild
+        let prevEnd: usize = 0
+        let first = true
+        let steps: usize = 0
+        while cur != NO_NODE {
+            if cur.toUsize() >= nodes.len || steps > nodes.len {
+                return false
+            }
+            const c = nodes[cur.toUsize()]
+            if c.parent != pid.toU32() {
+                return false
+            }
+            if c.firstTok < parent.firstTok || c.firstTok + c.tokCount > parent.firstTok + parent.tokCount {
+                return false
+            }
+            if !first && prevEnd > c.firstTok {
+                return false
+            }
+            first = false
+            prevEnd = c.firstTok + c.tokCount
+            visited += 1
+            cur = c.nextSibling
+            steps += 1
+        }
+    }
+    return visited == nodes.len - 1
 }

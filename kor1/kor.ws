@@ -9,7 +9,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer syntax {
-        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser"]
+        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser"]
         allow = ["std"]
         ceilings = ["-Io", "-Fs"]
     }

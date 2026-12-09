@@ -1,22 +1,19 @@
 @profile(.native)
 module syntax.parser_expr
-
-import std.str { Str }
+import std.str { Str, strEq }
 import std.list { List }
 import syntax.kind { NodeKind, SyntaxNode, Token, TokKind }
+import syntax.builder { TreeBuilder }
 import syntax.parser_core {
     binPrec,
-    closeNode,
     hasNewlineBetween,
     isRightAssoc,
-    openNode,
     prevLooksLikeType,
     prevSig,
     skipAngleTokens,
     skipInline,
     skipParenTokens,
     skipTrivia,
-    spanNode,
     tokIs,
     tokText,
     tryGenericArgs
@@ -27,17 +24,16 @@ export func parseTypeRef(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     const start = pos
-    const id = openNode(inout nodes, NodeKind.TypeRef, start, parent)
+    const id = b.startNode(NodeKind.TypeRef, start)
     skipTrivia(toks, inout pos)
+    const _qi = b.startNode(NodeKind.QualIdent, pos)
     if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     // dotted path like `mod.Type`
     loop {
@@ -53,12 +49,38 @@ export func parseTypeRef(
         }
         break
     }
+    b.finishNode(pos)
     // generic arguments <T, U, 6>
     let angle = pos
     skipTrivia(toks, inout angle)
     if angle < toks.len && tokIs(src, toks, angle, "<") {
         pos = angle
-        skipAngleTokens(src, toks, inout pos)
+        const _ta = b.startNode(NodeKind.TypeArgList, pos)
+        pos += 1
+        loop {
+            skipTrivia(toks, inout pos)
+            if pos >= toks.len {
+                break
+            }
+            if tokIs(src, toks, pos, ">") {
+                pos += 1
+                break
+            }
+            if tokIs(src, toks, pos, ",") {
+                pos += 1
+                continue
+            }
+            const segStart = pos
+            if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
+                parseTypeRef(src, toks, inout pos, inout b)
+            } else {
+                parseExprAt(src, toks, inout pos, inout b, 1, true)
+            }
+            if pos == segStart {
+                pos += 1
+            }
+        }
+        b.finishNode(pos)
     }
     // suffixes: [N], [], ?, ro*, *
     loop {
@@ -77,17 +99,14 @@ export func parseTypeRef(
                     src,
                     toks,
                     inout pos,
-                    inout nodes,
-                    inout errors,
-                    id,
-                    1,
+                    inout b, 1,
                     false
                 )
                 skipTrivia(toks, inout pos)
                 if pos < toks.len && tokIs(src, toks, pos, "]") {
                     pos += 1
                 } else {
-                    errors += 1
+                    b.errorCount += 1
                 }
             }
             continue
@@ -103,7 +122,7 @@ export func parseTypeRef(
             if bracket < toks.len && tokIs(src, toks, bracket, "[") {
                 // Legacy prefix form (`u8 mut[]`, `i32 ro[]`): the qualifier
                 // belongs before the pointer star, not before the slice brackets.
-                spanNode(inout nodes, NodeKind.Diag, 101, 101, id)
+                b.emitDiag(101, toks[next].start.toU32())
                 pos = bracket + 1
                 skipTrivia(toks, inout pos)
                 if pos < toks.len && tokIs(src, toks, pos, "]") {
@@ -151,31 +170,30 @@ export func parseTypeRef(
             break
         }
         pos = next + 1
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, id)
+        parseTypeRef(src, toks, inout pos, inout b)
     }
-    closeNode(inout nodes, id, NodeKind.TypeRef, start, pos, parent)
+    b.finishNode(pos)
 }
 export func parseBlock(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     kind: NodeKind
 ) ! Alloc {
     const start = pos
     if pos >= toks.len || !tokIs(src, toks, pos, "{") {
-        errors += 1
-        spanNode(inout nodes, NodeKind.ErrorNode, start, start, parent)
+        b.errorCount += 1
+        const _sp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(start)
         return
     }
-    const id = openNode(inout nodes, kind, start, parent)
+    const id = b.startNode(kind, start)
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, "}") {
@@ -183,16 +201,16 @@ export func parseBlock(
             break
         }
         const before = pos
-        parseStmt(src, toks, inout pos, inout nodes, inout errors, id)
+        parseStmt(src, toks, inout pos, inout b)
         if pos < toks.len && tokIs(src, toks, pos, ";") {
             pos += 1
         }
         if pos == before {
-            errors += 1
+            b.errorCount += 1
             pos += 1
         }
     }
-    closeNode(inout nodes, id, kind, start, pos, parent)
+    b.finishNode(pos)
 }
 
 // One pattern in a switch arm: `_`, ints/bytes with optional range, strings,
@@ -201,13 +219,11 @@ func parseSwitchPattern(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     skipTrivia(toks, inout pos)
     if pos >= toks.len {
-        errors += 1
+        b.errorCount += 1
         return
     }
     const start = pos
@@ -219,11 +235,12 @@ func parseSwitchPattern(
             if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
                 pos += 1
             } else {
-                errors += 1
+                b.errorCount += 1
             }
         } else {
             pos += 1
         }
+        let sawRange = false
         let rangeOp = pos
         skipTrivia(toks, inout rangeOp)
         if rangeOp < toks.len && (tokIs(src, toks, rangeOp, "..") || tokIs(
@@ -232,6 +249,7 @@ func parseSwitchPattern(
             rangeOp,
             "..="
             )) {
+            sawRange = true
             pos = rangeOp + 1
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, "-") {
@@ -241,10 +259,16 @@ func parseSwitchPattern(
             if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
                 pos += 1
             } else {
-                errors += 1
+                b.errorCount += 1
             }
         }
-        spanNode(inout nodes, NodeKind.LiteralExpr, start, pos, parent)
+        const patKind: NodeKind = if sawRange {
+            .RangePattern
+        } else {
+            .LiteralPattern
+        }
+        const _sp = b.startNode(patKind, start)
+        b.finishNode(pos)
         return
     }
     if k == TokKind.StringLit || tokIs(src, toks, pos, "true") || tokIs(
@@ -254,7 +278,8 @@ func parseSwitchPattern(
         "false"
     ) || tokIs(src, toks, pos, "null") {
         pos += 1
-        spanNode(inout nodes, NodeKind.LiteralExpr, start, pos, parent)
+        const _sp = b.startNode(NodeKind.LiteralPattern, start)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, ".") {
@@ -263,7 +288,7 @@ func parseSwitchPattern(
         if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
         let paren = pos
         skipTrivia(toks, inout paren)
@@ -272,7 +297,14 @@ func parseSwitchPattern(
             pos = paren
             skipParenTokens(src, toks, inout pos)
         }
-        spanNode(inout nodes, NodeKind.DotVariantExpr, start, pos, parent)
+        const _sp = b.startNode(NodeKind.VariantPattern, start)
+        b.finishNode(pos)
+        return
+    }
+    if tokIs(src, toks, pos, "_") {
+        pos += 1
+        const _sp = b.startNode(NodeKind.WildcardPattern, start)
+        b.finishNode(pos)
         return
     }
     if k == TokKind.Ident || k == TokKind.Keyword {
@@ -290,56 +322,59 @@ func parseSwitchPattern(
                     pos = paren
                     skipParenTokens(src, toks, inout pos)
                 }
-                spanNode(inout nodes, NodeKind.DotVariantExpr, start, pos, parent)
+                const _sp = b.startNode(NodeKind.VariantPattern, start)
+                b.finishNode(pos)
                 return
             }
         }
         let paren2 = pos
         skipTrivia(toks, inout paren2)
+        let patKind2: NodeKind = .IdentPattern
         if paren2 < toks.len && tokIs(src, toks, paren2, "(") {
+            patKind2 = .VariantPattern
             pos = paren2
             skipParenTokens(src, toks, inout pos)
         }
-        spanNode(inout nodes, NodeKind.IdentExpr, start, pos, parent)
+        const _sp = b.startNode(patKind2, start)
+        b.finishNode(pos)
         return
     }
-    errors += 1
+    b.errorCount += 1
     pos += 1
-    spanNode(inout nodes, NodeKind.ErrorNode, start, pos, parent)
+    const _sp = b.startNode(NodeKind.ErrorNode, start)
+    b.finishNode(pos)
 }
 
 func parseSwitchExpr(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     const start = pos
-    const id = openNode(inout nodes, NodeKind.SwitchExpr, start, parent)
+    const id = b.startNode(NodeKind.SwitchExpr, start)
     if pos < toks.len && tokIs(src, toks, pos, "switch") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "move") {
         pos += 1
         skipTrivia(toks, inout pos)
     }
-    parseExprAt(src, toks, inout pos, inout nodes, inout errors, id, 1, false)
+    parseExprAt(src, toks, inout pos, inout b, 1, false)
     skipTrivia(toks, inout pos)
     if pos >= toks.len || !tokIs(src, toks, pos, "{") {
-        errors += 1
-        closeNode(inout nodes, id, NodeKind.SwitchExpr, start, pos, parent)
+        b.errorCount += 1
+        b.finishNode(pos)
         return
     }
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, "}") {
@@ -347,17 +382,17 @@ func parseSwitchExpr(
             break
         }
         const armStart = pos
-        const aId = openNode(inout nodes, NodeKind.SwitchArm, armStart, id) // pattern list up to `=>`
+        const aId = b.startNode(NodeKind.SwitchArm, armStart) // pattern list up to `=>`
         let scanning = true
         while scanning {
             skipTrivia(toks, inout pos)
             if pos >= toks.len {
-                errors += 1
+                b.errorCount += 1
                 scanning = false
             } else if tokIs(src, toks, pos, "=>") {
                 scanning = false
             } else if tokIs(src, toks, pos, "}") {
-                errors += 1
+                b.errorCount += 1
                 scanning = false
             } else if tokIs(src, toks, pos, ",") {
                 pos += 1
@@ -366,9 +401,7 @@ func parseSwitchExpr(
                     src,
                     toks,
                     inout pos,
-                    inout nodes,
-                    inout errors,
-                    aId
+                    inout b
                 )
             }
         }
@@ -380,10 +413,7 @@ func parseSwitchExpr(
                     src,
                     toks,
                     inout pos,
-                    inout nodes,
-                    inout errors,
-                    aId,
-                    NodeKind.Block
+                    inout b, NodeKind.Block
                 )
             } else if pos < toks.len && (tokIs(src, toks, pos, "return") || tokIs(
                 src,
@@ -391,56 +421,54 @@ func parseSwitchExpr(
                 pos,
                 "throw"
                 ) || tokIs(src, toks, pos, "break") || tokIs(src, toks, pos, "continue")) {
-                parseStmt(src, toks, inout pos, inout nodes, inout errors, aId)
+                parseStmt(src, toks, inout pos, inout b)
             } else {
                 parseExprAt(
                     src,
                     toks,
                     inout pos,
-                    inout nodes,
-                    inout errors,
-                    aId,
-                    1,
+                    inout b, 1,
                     true
                 )
             }
         }
-        closeNode(inout nodes, aId, NodeKind.SwitchArm, armStart, pos, id)
+        b.finishNode(pos)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ",") {
             pos += 1
         }
         if pos == armStart {
-            errors += 1
+            b.errorCount += 1
             pos += 1
         }
     }
-    closeNode(inout nodes, id, NodeKind.SwitchExpr, start, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseIfExpr(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     const start = pos
-    const id = openNode(inout nodes, NodeKind.IfExpr, start, parent)
+    const id = b.startNode(NodeKind.IfExpr, start)
     if pos < toks.len && tokIs(src, toks, pos, "if") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
+    let bindOpen = false
     if pos < toks.len && tokIs(src, toks, pos, "const") {
+        const _cb = b.startNode(NodeKind.IfConstBinding, pos)
+        bindOpen = true
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && toks[pos].kind == .Ident {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "=") {
@@ -448,60 +476,58 @@ func parseIfExpr(
         }
     }
     skipTrivia(toks, inout pos)
-    parseExprAt(src, toks, inout pos, inout nodes, inout errors, id, 1, false)
+    parseExprAt(src, toks, inout pos, inout b, 1, false)
+    if bindOpen {
+        b.finishNode(pos)
+    }
     skipTrivia(toks, inout pos)
     parseBlock(
         src,
         toks,
         inout pos,
-        inout nodes,
-        inout errors,
-        id,
-        NodeKind.Block
+        inout b, NodeKind.Block
     )
     let alt = pos
     skipTrivia(toks, inout alt)
     if alt < toks.len && tokIs(src, toks, alt, "else") {
+        const _eb = b.startNode(NodeKind.ElseBranch, alt)
         pos = alt + 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "if") {
-            parseIfExpr(src, toks, inout pos, inout nodes, inout errors, id)
+            parseIfExpr(src, toks, inout pos, inout b)
         } else {
             parseBlock(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                id,
-                NodeKind.Block
+                inout b, NodeKind.Block
             )
         }
+        b.finishNode(pos)
     }
-    closeNode(inout nodes, id, NodeKind.IfExpr, start, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseStructLitBody(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
-    start: usize
+    inout b: TreeBuilder,
+    inout cp: u32
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.StructLitExpr, start, parent)
+    const _sl = b.startNodeAt(cp, NodeKind.StructLitExpr)
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, "}") {
             pos += 1
             break
         }
+        const _sf = b.startNode(NodeKind.StructFieldInit, pos)
         if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
             pos += 1
             let colon = pos
@@ -509,81 +535,42 @@ func parseStructLitBody(
             if colon < toks.len && tokIs(src, toks, colon, ":") {
                 pos = colon + 1
                 skipTrivia(toks, inout pos)
-                parseExprAt(
-                    src,
-                    toks,
-                    inout pos,
-                    inout nodes,
-                    inout errors,
-                    id,
-                    1,
-                    true
-                )
+                parseExprAt(src, toks, inout pos, inout b, 1, true)
             }
         } else {
-            errors += 1
+            b.errorCount += 1
             pos += 1
         }
+        b.finishNode(pos)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ",") {
             pos += 1
         }
     }
-    closeNode(inout nodes, id, NodeKind.StructLitExpr, start, pos, parent)
+    b.finishNode(pos)
 }
 
 export func parseExprAt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     minPrec: i32,
     allowStructLit: bool
 ) ! Alloc {
     skipTrivia(toks, inout pos)
     const start = pos
     if pos >= toks.len {
-        spanNode(inout nodes, NodeKind.ErrorNode, start, start, parent)
+        const _sp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(start)
         return
     }
-    parsePrimary(
-        src,
-        toks,
-        inout pos,
-        inout nodes,
-        inout errors,
-        parent,
-        start,
-        allowStructLit
-    )
+    let cp = parsePrimary(src, toks, inout pos, inout b, start, allowStructLit)
     let lastTok = prevSig(toks, pos)
-    if parsePostfix(
-        src,
-        toks,
-        inout pos,
-        inout nodes,
-        inout errors,
-        parent,
-        start,
-        inout lastTok,
-        allowStructLit
-    ) {
+    if parsePostfix(src, toks, inout pos, inout b, inout cp, inout lastTok, allowStructLit) {
         return
     }
-    parseBinaryTail(
-        src,
-        toks,
-        inout pos,
-        inout nodes,
-        inout errors,
-        parent,
-        start,
-        minPrec,
-        allowStructLit,
-        inout lastTok
-    )
+    parseBinaryTail(src, toks, inout pos, inout b, inout cp, minPrec, allowStructLit, inout lastTok)
 }
 
 // Primary (prefix) term; leaves pos just past the parsed term.
@@ -591,12 +578,10 @@ func parsePrimary(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize,
     allowStructLit: bool
-) ! Alloc {
+): u32 ! Alloc {
     const k = toks[pos].kind
     if k == TokKind.FmtStrStart {
         pos += 1
@@ -606,10 +591,11 @@ func parsePrimary(
         if pos < toks.len {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
-        spanNode(inout nodes, NodeKind.FmtStringExpr, start, pos, parent)
-        return
+        const cp = b.startNode(NodeKind.FmtStringExpr, start)
+        b.finishNode(pos)
+        return cp
     }
     if k == TokKind.IntLit || k == TokKind.FloatLit || k == TokKind.StringLit || k == TokKind.ByteLit || tokIs(
         src,
@@ -618,57 +604,35 @@ func parsePrimary(
         "true"
     ) || tokIs(src, toks, pos, "false") || tokIs(src, toks, pos, "null") {
         pos += 1
-        spanNode(inout nodes, NodeKind.LiteralExpr, start, pos, parent)
+        const cp = b.startNode(NodeKind.LiteralExpr, start)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "(") {
+        const cp = b.startNode(NodeKind.ParenExpr, start)
         pos += 1
         skipTrivia(toks, inout pos)
-        parseExprAt(
-            src,
-            toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            1,
-            true
-        )
+        parseExprAt(src, toks, inout pos, inout b, 1, true)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ")") {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "[") {
-        const id = openNode(inout nodes, NodeKind.ArrayLitExpr, start, parent)
+        const cp = b.startNode(NodeKind.ArrayLitExpr, start)
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "]") {
             pos += 1
         } else {
-            parseExprAt(
-                src,
-                toks,
-                inout pos,
-                inout nodes,
-                inout errors,
-                id,
-                1,
-                true
-            )
+            parseExprAt(src, toks, inout pos, inout b, 1, true)
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, ";") {
                 pos += 1
                 skipTrivia(toks, inout pos)
-                parseExprAt(
-                    src,
-                    toks,
-                    inout pos,
-                    inout nodes,
-                    inout errors,
-                    id,
-                    1,
-                    true
-                )
+                parseExprAt(src, toks, inout pos, inout b, 1, true)
             } else {
                 loop {
                     skipTrivia(toks, inout pos)
@@ -678,16 +642,7 @@ func parsePrimary(
                         if pos < toks.len && tokIs(src, toks, pos, "]") {
                             break
                         }
-                        parseExprAt(
-                            src,
-                            toks,
-                            inout pos,
-                            inout nodes,
-                            inout errors,
-                            id,
-                            1,
-                            true
-                        )
+                        parseExprAt(src, toks, inout pos, inout b, 1, true)
                         continue
                     }
                     break
@@ -697,106 +652,86 @@ func parsePrimary(
             if pos < toks.len && tokIs(src, toks, pos, "]") {
                 pos += 1
             } else {
-                errors += 1
+                b.errorCount += 1
             }
         }
-        closeNode(inout nodes, id, NodeKind.ArrayLitExpr, start, pos, parent)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "{") {
-        parseBlock(
-            src,
-            toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            NodeKind.Block
-        )
+        const cp = b.checkpoint()
+        parseBlock(src, toks, inout pos, inout b, NodeKind.Block)
+        return cp
     } else if tokIs(src, toks, pos, ".") {
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
-        spanNode(inout nodes, NodeKind.DotVariantExpr, start, pos, parent)
+        const cp = b.startNode(NodeKind.DotVariantExpr, start)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "-") || tokIs(src, toks, pos, "!") || tokIs(
         src,
         toks,
         pos,
         "~"
     ) {
-        const id = openNode(inout nodes, NodeKind.UnaryExpr, start, parent)
+        const cp = b.startNode(NodeKind.UnaryExpr, start)
         pos += 1
         skipTrivia(toks, inout pos)
-        parseExprAt(
-            src,
-            toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            15,
-            allowStructLit
-        )
-        closeNode(inout nodes, id, NodeKind.UnaryExpr, start, pos, parent)
+        parseExprAt(src, toks, inout pos, inout b, 15, allowStructLit)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "move") || tokIs(src, toks, pos, "inout") {
-        const id = openNode(inout nodes, NodeKind.UnaryExpr, start, parent)
+        const cp = b.startNode(NodeKind.UnaryExpr, start)
         pos += 1
         skipTrivia(toks, inout pos)
-        parseExprAt(
-            src,
-            toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            15,
-            allowStructLit
-        )
-        closeNode(inout nodes, id, NodeKind.UnaryExpr, start, pos, parent)
+        parseExprAt(src, toks, inout pos, inout b, 15, allowStructLit)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "try") {
-        const id = openNode(inout nodes, NodeKind.TryExpr, start, parent)
+        const cp = b.startNode(NodeKind.TryExpr, start)
         pos += 1
         skipTrivia(toks, inout pos)
-        parseExprAt(
-            src,
-            toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            15,
-            allowStructLit
-        )
-        closeNode(inout nodes, id, NodeKind.TryExpr, start, pos, parent)
+        parseExprAt(src, toks, inout pos, inout b, 15, allowStructLit)
+        b.finishNode(pos)
+        return cp
     } else if tokIs(src, toks, pos, "raw") {
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "{") {
-            parseBlock(
-                src,
-                toks,
-                inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                NodeKind.RawBlockExpr
-            )
-        } else {
-            errors += 1
+            const cp = b.checkpoint()
+            parseBlock(src, toks, inout pos, inout b, NodeKind.RawBlockExpr)
+            return cp
         }
+        b.errorCount += 1
+        return b.checkpoint()
     } else if tokIs(src, toks, pos, "if") {
-        parseIfExpr(src, toks, inout pos, inout nodes, inout errors, parent)
+        const cp = b.checkpoint()
+        parseIfExpr(src, toks, inout pos, inout b)
+        return cp
     } else if tokIs(src, toks, pos, "switch") {
-        parseSwitchExpr(src, toks, inout pos, inout nodes, inout errors, parent)
+        const cp = b.checkpoint()
+        parseSwitchExpr(src, toks, inout pos, inout b)
+        return cp
     } else if k == TokKind.Ident || k == TokKind.Keyword {
         pos += 1
-        spanNode(inout nodes, NodeKind.IdentExpr, start, pos, parent)
+        const kind: NodeKind = if tokIs(src, toks, start, "this") {
+            .ThisExpr
+        } else {
+            .IdentExpr
+        }
+        const cp = b.startNode(kind, start)
+        b.finishNode(pos)
+        return cp
     } else {
-        errors += 1
+        b.errorCount += 1
         pos += 1
-        spanNode(inout nodes, NodeKind.ErrorNode, start, pos, parent)
+        const cp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(pos)
+        return cp
     }
 }
 
@@ -806,17 +741,22 @@ func parsePostfix(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
-    start: usize,
+    inout b: TreeBuilder,
+    inout cp: u32,
     inout lastTok: usize,
     allowStructLit: bool
 ): bool ! Alloc {
     while pos < toks.len {
-        if tokIs(src, toks, pos, "<") && tryGenericArgs(src, toks, inout pos) {
-            lastTok = prevSig(toks, pos)
-            continue
+        if tokIs(src, toks, pos, "<") {
+            const angleStart = pos
+            if tryGenericArgs(src, toks, inout pos) {
+                const _tw = b.startNodeAt(cp, NodeKind.TypeInstExpr)
+                const _ta = b.startNode(NodeKind.TypeArgList, angleStart)
+                b.finishNode(pos)
+                b.finishNode(pos)
+                lastTok = prevSig(toks, pos)
+                continue
+            }
         }
         let next = pos
         skipTrivia(toks, inout next)
@@ -827,23 +767,15 @@ func parsePostfix(
             if hasNewlineBetween(toks, lastTok + 1, next) {
                 break
             }
-            const id = openNode(inout nodes, NodeKind.CallExpr, start, parent)
+            const _cw = b.startNodeAt(cp, NodeKind.CallExpr)
             pos = next + 1
+            const _al = b.startNode(NodeKind.ArgList, next)
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, ")") {
                 pos += 1
             } else {
                 loop {
-                    parseExprAt(
-                        src,
-                        toks,
-                        inout pos,
-                        inout nodes,
-                        inout errors,
-                        id,
-                        1,
-                        true
-                    )
+                    parseExprAt(src, toks, inout pos, inout b, 1, true)
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && tokIs(src, toks, pos, ",") {
                         pos += 1
@@ -856,10 +788,11 @@ func parsePostfix(
                 if pos < toks.len && tokIs(src, toks, pos, ")") {
                     pos += 1
                 } else {
-                    errors += 1
+                    b.errorCount += 1
                 }
             }
-            closeNode(inout nodes, id, NodeKind.CallExpr, start, pos, parent)
+            b.finishNode(pos)
+            b.finishNode(pos)
             lastTok = prevSig(toks, pos)
             continue
         }
@@ -867,40 +800,17 @@ func parsePostfix(
             if hasNewlineBetween(toks, lastTok + 1, next) {
                 break
             }
-            const id = openNode(
-                inout nodes,
-                NodeKind.IndexOrSliceExpr,
-                start,
-                parent
-            )
+            const _iw = b.startNodeAt(cp, NodeKind.IndexOrSliceExpr)
             pos = next + 1
             skipTrivia(toks, inout pos)
             if tokIs(src, toks, pos, "..") || tokIs(src, toks, pos, "..=") {
                 pos += 1
                 skipTrivia(toks, inout pos)
                 if pos < toks.len && !tokIs(src, toks, pos, "]") {
-                    parseExprAt(
-                        src,
-                        toks,
-                        inout pos,
-                        inout nodes,
-                        inout errors,
-                        id,
-                        1,
-                        true
-                    )
+                    parseExprAt(src, toks, inout pos, inout b, 1, true)
                 }
             } else {
-                parseExprAt(
-                    src,
-                    toks,
-                    inout pos,
-                    inout nodes,
-                    inout errors,
-                    id,
-                    3,
-                    true
-                )
+                parseExprAt(src, toks, inout pos, inout b, 3, true)
                 skipTrivia(toks, inout pos)
                 if pos < toks.len && (tokIs(src, toks, pos, "..") || tokIs(
                     src,
@@ -911,16 +821,7 @@ func parsePostfix(
                     pos += 1
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && !tokIs(src, toks, pos, "]") {
-                        parseExprAt(
-                            src,
-                            toks,
-                            inout pos,
-                            inout nodes,
-                            inout errors,
-                            id,
-                            1,
-                            true
-                        )
+                        parseExprAt(src, toks, inout pos, inout b, 1, true)
                     }
                 }
             }
@@ -928,16 +829,9 @@ func parsePostfix(
             if pos < toks.len && tokIs(src, toks, pos, "]") {
                 pos += 1
             } else {
-                errors += 1
+                b.errorCount += 1
             }
-            closeNode(
-                inout nodes,
-                id,
-                NodeKind.IndexOrSliceExpr,
-                start,
-                pos,
-                parent
-            )
+            b.finishNode(pos)
             lastTok = prevSig(toks, pos)
             continue
         }
@@ -945,19 +839,26 @@ func parsePostfix(
             if hasNewlineBetween(toks, lastTok + 1, next) {
                 return true
             }
-            const id = openNode(inout nodes, NodeKind.FieldExpr, start, parent)
             pos = next + 1
             skipTrivia(toks, inout pos)
-            if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
+            if pos < toks.len && tokIs(src, toks, pos, "*") {
+                const _dw = b.startNodeAt(cp, NodeKind.PostfixDerefExpr)
                 pos += 1
-            } else if pos < toks.len && toks[pos].kind == .IntLit {
+                b.finishNode(pos)
+            } else if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword || toks[pos].kind == .IntLit) {
+                const _fw = b.startNodeAt(cp, NodeKind.FieldExpr)
                 pos += 1
-            } else if pos < toks.len && tokIs(src, toks, pos, "*") {
-                pos += 1
+                b.finishNode(pos)
             } else {
-                errors += 1
+                const _fw = b.startNodeAt(cp, NodeKind.FieldExpr)
+                b.emitGhost(pos)
+                b.emitDiag(101, if pos < toks.len {
+                        toks[pos].start.toU32()
+                    } else {
+                        src.len.toU32()
+                    })
+                b.finishNode(pos)
             }
-            closeNode(inout nodes, id, NodeKind.FieldExpr, start, pos, parent)
             lastTok = prevSig(toks, pos)
             continue
         }
@@ -967,15 +868,7 @@ func parsePostfix(
             next
         ) && prevLooksLikeType(src, toks, lastTok) {
             pos = next
-            parseStructLitBody(
-                src,
-                toks,
-                inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                start
-            )
+            parseStructLitBody(src, toks, inout pos, inout b, inout cp)
             lastTok = prevSig(toks, pos)
             continue
         }
@@ -989,10 +882,8 @@ func parseBinaryTail(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
-    start: usize,
+    inout b: TreeBuilder,
+    inout cp: u32,
     minPrec: i32,
     allowStructLit: bool,
     inout lastTok: usize
@@ -1025,27 +916,44 @@ func parseBinaryTail(
         }
         const nodeKind: NodeKind = if tokIs(src, toks, next, "catch") {
             .CatchExpr
+        } else if tokIs(src, toks, next, "..") || tokIs(src, toks, next, "..=") {
+            .RangeExpr
         } else {
             .BinaryExpr
         }
         pos = next + 1
         skipTrivia(toks, inout pos)
-        const nextMin: i32 = if isRightAssoc(op) {
-            prec
-        } else {
-            prec + 1
-        }
-        parseExprAt(
+        const _bw = b.startNodeAt(cp, nodeKind)
+        let missingRhs = pos >= toks.len || toks[pos].kind == TokKind.Newline || tokIs(
             src,
             toks,
-            inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            nextMin,
-            allowStructLit
-        )
-        spanNode(inout nodes, nodeKind, start, pos, parent)
+            pos,
+            ";"
+        ) || tokIs(src, toks, pos, "}") || tokIs(src, toks, pos, ",") || tokIs(
+            src,
+            toks,
+            pos,
+            ")"
+        ) || tokIs(src, toks, pos, "]")
+        if !missingRhs && toks[pos].kind == TokKind.Keyword {
+            const kw = tokText(src, toks[pos])
+            if strEq(kw, "return") || strEq(kw, "let") || strEq(kw, "const") || strEq(kw, "guard") || strEq(kw, "defer") || strEq(kw, "errdefer") || strEq(kw, "okdefer") || strEq(kw, "break") || strEq(kw, "continue") {
+                missingRhs = true
+            }
+        }
+        if missingRhs {
+            b.emitDiag(105, toks[next].start.toU32())
+            const _en = b.startNode(NodeKind.ErrorNode, pos)
+            b.finishNode(pos)
+        } else {
+            const nextMin: i32 = if isRightAssoc(op) {
+                prec
+            } else {
+                prec + 1
+            }
+            parseExprAt(src, toks, inout pos, inout b, nextMin, allowStructLit)
+        }
+        b.finishNode(pos)
         lastTok = prevSig(toks, pos)
     }
 }
@@ -1054,14 +962,13 @@ func parseStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     skipTrivia(toks, inout pos)
     const start = pos
     if pos >= toks.len {
-        spanNode(inout nodes, NodeKind.ErrorNode, start, start, parent)
+        const _sp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(start)
         return
     }
     if tokIs(src, toks, pos, "{") {
@@ -1069,10 +976,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            NodeKind.Block
+            inout b, NodeKind.Block
         )
         return
     }
@@ -1081,10 +985,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
@@ -1093,10 +994,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
@@ -1105,21 +1003,20 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
     if tokIs(src, toks, pos, "break") {
         pos += 1
-        spanNode(inout nodes, NodeKind.BreakStmt, start, pos, parent)
+        const _sp = b.startNode(NodeKind.BreakStmt, start)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "continue") {
         pos += 1
-        spanNode(inout nodes, NodeKind.ContinueStmt, start, pos, parent)
+        const _sp = b.startNode(NodeKind.ContinueStmt, start)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "guard") {
@@ -1127,10 +1024,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
@@ -1144,10 +1038,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
@@ -1156,10 +1047,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start,
+            inout b, start,
             true
         )
         return
@@ -1169,10 +1057,7 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start,
+            inout b, start,
             false
         )
         return
@@ -1182,47 +1067,44 @@ func parseStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            start
+            inout b, start
         )
         return
     }
     if tokIs(src, toks, pos, "if") {
-        parseIfExpr(src, toks, inout pos, inout nodes, inout errors, parent)
+        parseIfExpr(src, toks, inout pos, inout b)
         return
     }
     if tokIs(src, toks, pos, "switch") {
-        parseSwitchExpr(src, toks, inout pos, inout nodes, inout errors, parent)
+        parseSwitchExpr(src, toks, inout pos, inout b)
         return
     }
-    parseExprAt(src, toks, inout pos, inout nodes, inout errors, parent, 1, true)
-    spanNode(inout nodes, NodeKind.ExprStmt, start, pos, parent)
+    const _es = b.startNode(NodeKind.ExprStmt, start)
+    parseExprAt(src, toks, inout pos, inout b, 1, true)
+    b.finishNode(pos)
 }
 
 export func parseVarStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
+    const _vs = b.startNode(NodeKind.VarStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     let colon = pos
     skipTrivia(toks, inout colon)
     if colon < toks.len && tokIs(src, toks, colon, ":") {
         pos = colon + 1
         skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, parent)
+        parseTypeRef(src, toks, inout pos, inout b)
     }
     let assign = pos
     skipTrivia(toks, inout assign)
@@ -1235,21 +1117,18 @@ export func parseVarStmt(
             pos,
             "}"
         ) {
-            spanNode(inout nodes, NodeKind.Diag, 105, 105, parent)
+            b.emitDiag(105, toks[assign].start.toU32())
         } else {
             parseExprAt(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                1,
+                inout b, 1,
                 true
             )
         }
     }
-    spanNode(inout nodes, NodeKind.VarStmt, start, pos, parent)
+    b.finishNode(pos)
     return
 }
 
@@ -1257,11 +1136,10 @@ func parseReturnStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
+    const _rs = b.startNode(NodeKind.ReturnStmt, start)
     pos += 1
     const kwEnd = pos
     skipInline(toks, inout pos)
@@ -1275,14 +1153,11 @@ func parseReturnStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            1,
+            inout b, 1,
             true
         )
     }
-    spanNode(inout nodes, NodeKind.ReturnStmt, start, pos, parent)
+    b.finishNode(pos)
     return
 }
 
@@ -1290,15 +1165,14 @@ func parseThrowStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
+    const _ts = b.startNode(NodeKind.ThrowStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
-    parseExprAt(src, toks, inout pos, inout nodes, inout errors, parent, 1, true)
-    spanNode(inout nodes, NodeKind.ThrowStmt, start, pos, parent)
+    parseExprAt(src, toks, inout pos, inout b, 1, true)
+    b.finishNode(pos)
     return
 }
 
@@ -1306,20 +1180,22 @@ func parseGuardStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
+    const _gs = b.startNode(NodeKind.GuardStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
+    let bindOpen = false
     if pos < toks.len && tokIs(src, toks, pos, "const") {
+        const _cb = b.startNode(NodeKind.IfConstBinding, pos)
+        bindOpen = true
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && toks[pos].kind == .Ident {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, "=") {
@@ -1331,12 +1207,12 @@ func parseGuardStmt(
         src,
         toks,
         inout pos,
-        inout nodes,
-        inout errors,
-        parent,
-        1,
+        inout b, 1,
         false
     )
+    if bindOpen {
+        b.finishNode(pos)
+    }
     let alt = pos
     skipTrivia(toks, inout alt)
     if alt < toks.len && tokIs(src, toks, alt, "else") {
@@ -1346,15 +1222,12 @@ func parseGuardStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            NodeKind.Block
+            inout b, NodeKind.Block
         )
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    spanNode(inout nodes, NodeKind.GuardStmt, start, pos, parent)
+    b.finishNode(pos)
     return
 }
 
@@ -1362,11 +1235,10 @@ func parseDeferStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
+    const _ds = b.startNode(NodeKind.DeferStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "{") {
@@ -1374,39 +1246,36 @@ func parseDeferStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            NodeKind.Block
+            inout b, NodeKind.Block
         )
     } else {
         parseExprAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            1,
+            inout b, 1,
             true
         )
     }
-    spanNode(inout nodes, NodeKind.DeferStmt, start, pos, parent)
+    b.finishNode(pos)
     return
 }
 
-// while carries a condition expression; loop is the same node with no condition.
+// while carries a condition expression; loop is the same shape with no condition.
 func parseWhileStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize,
     hasCond: bool
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.WhileStmt, start, parent)
+    const kind: NodeKind = if hasCond {
+        .WhileStmt
+    } else {
+        .LoopExpr
+    }
+    const id = b.startNode(kind, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if hasCond {
@@ -1414,10 +1283,7 @@ func parseWhileStmt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            id,
-            1,
+            inout b, 1,
             false
         )
         skipTrivia(toks, inout pos)
@@ -1426,49 +1292,41 @@ func parseWhileStmt(
         src,
         toks,
         inout pos,
-        inout nodes,
-        inout errors,
-        id,
-        NodeKind.Block
+        inout b, NodeKind.Block
     )
-    closeNode(inout nodes, id, NodeKind.WhileStmt, start, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseForStmt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     start: usize
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.ForStmt, start, parent)
+    const id = b.startNode(NodeKind.ForStmt, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "in") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
-    parseExprAt(src, toks, inout pos, inout nodes, inout errors, id, 1, false)
+    parseExprAt(src, toks, inout pos, inout b, 1, false)
     skipTrivia(toks, inout pos)
     parseBlock(
         src,
         toks,
         inout pos,
-        inout nodes,
-        inout errors,
-        id,
-        NodeKind.Block
+        inout b, NodeKind.Block
     )
-    closeNode(inout nodes, id, NodeKind.ForStmt, start, pos, parent)
+    b.finishNode(pos)
     return
 }
