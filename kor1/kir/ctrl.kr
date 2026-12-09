@@ -5854,6 +5854,79 @@ func lowerExprNode(
             want,
             exprPos, mv)
     }
+    if kind == NodeKind.BinaryExpr || kind == NodeKind.CatchExpr {
+        const leftId = firstChildOf(mv.nodes, nodeId)
+        if leftId == NO_NODE {
+            return badE()
+        }
+        const rightId = nextSiblingOf(mv.nodes, leftId)
+        if rightId == NO_NODE {
+            return badE()
+        }
+        const op = binaryOpOf(mv, leftId, rightId)
+        let acc = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            leftId,
+            want,
+            exprPos, mv)
+        if strEq(op, "&&") || strEq(op, "||") {
+            return lowerLogicNode(
+                inout m,
+                inout c,
+                inout interner,
+                acc,
+                strEq(op, "&&"),
+                rightId, mv)
+        }
+        if strEq(op, "??") {
+            return lowerCoalesceNode(
+                inout m,
+                inout c,
+                inout interner,
+                acc,
+                rightId, mv)
+        }
+        if strEq(op, "catch") {
+            return lowerCatchNode(
+                inout m,
+                inout c,
+                inout interner,
+                acc,
+                rightId, mv)
+        }
+        const savedHint = c.declHint
+        if isCmpOp(op) && enumItemOfTy(c, acc.placeId) != NO_ITEM {
+            const rn = mv.nodes[rightId.toUsize()]
+            if rn.firstTok < mv.toks.len && tokIs(mv.src, mv.toks, rn.firstTok, ".") {
+                c.declHint = acc.placeId
+            }
+        }
+        const rhs = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            rightId,
+            operandHint(acc),
+            true, mv)
+        c.declHint = savedHint
+        if acc.dotSym != 0 && isCmpOp(op) {
+            const hitem = enumItemOfTy(c, rhs.placeId)
+            if hitem != NO_ITEM && enumVariantTag(c, hitem, acc.dotSym) != 0xFFFFFFFF && enumItemOfTy(
+                c,
+                acc.placeId
+            ) != hitem {
+                const ntag = enumVariantTag(c, hitem, acc.dotSym)
+                const nety = u8Of(c)
+                let nv = valE(nety, constInt(inout m, inout c, nety, ntag, 0))
+                nv.dotSym = acc.dotSym
+                nv.placeId = c.pool.intern(namedTy(TyKind.Enum, hitem))
+                acc = nv
+            }
+        }
+        return applyBinary(inout m, inout c, inout interner, acc, op, rhs)
+    }
     if kind == NodeKind.RawBlockExpr {
         // The node span starts at `{` (the `raw` keyword is outside it), so
         // enter the token block walker exactly where the `raw` branch of
@@ -5938,6 +6011,223 @@ func lowerExprNode(
         nodeId,
         want,
         exprPos, mv)
+}
+
+func binaryOpOf(mv: ModView, leftId: u32, rightId: u32): Str {
+    const ln = mv.nodes[leftId.toUsize()]
+    const rn = mv.nodes[rightId.toUsize()]
+    let i = ln.firstTok + ln.tokCount
+    while i < rn.firstTok && i < mv.toks.len {
+        const t = mv.toks[i]
+        if t.kind != TokKind.Whitespace && t.kind != TokKind.Newline && t.kind != TokKind.LineComment && t.kind != TokKind.DocComment && t.kind != TokKind.BlockComment {
+            return tokText(mv.src, t)
+        }
+        i += 1
+    }
+    return ""
+}
+
+func lowerLogicNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhs: EVal,
+    isAnd: bool,
+    rightId: u32, mv: ModView): EVal ! Alloc {
+    const a = coerce(inout m, inout c, lhs, boolOf(c))
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        rightId,
+        boolOf(c),
+        true, mv)
+    const b = coerce(inout m, inout c, rhs, boolOf(c))
+    setResults2(inout m, thenReg, b, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const fill = constBool(inout m, inout c,!isAnd)
+    setResults2(inout m, elseReg, fill, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const cond = if isAnd {
+        a
+    } else {
+        boolNot(inout m, inout c, a)
+    }
+    const n = gammaBool(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, n, 1)
+    return valE(boolOf(c), valOf(inout m, n, 0))
+}
+
+func lowerCoalesceNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhs: EVal,
+    rightId: u32, mv: ModView): EVal ! Alloc {
+    if lhs.ty == NO_TY || typeTagOf(m, lhs.ty) != KTY_OPTION {
+        return lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            rightId,
+            NO_TY,
+            false, mv)
+    }
+    const inner = optInnerOf(m, lhs.ty)
+    const aggTy = pointeeOf(m, inner)
+    if isAggregateKir(m, aggTy) {
+        return lowerCoalesceAggNode(
+            inout m,
+            inout c,
+            inout interner,
+            lhs,
+            aggTy,
+            rightId, mv)
+    }
+    const isSome = optionIsSome(inout m, inout c, lhs.v)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const unwrapped = optionUnwrap(inout m, inout c, lhs.v)
+    setResults2(inout m, thenReg, unwrapped, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        rightId,
+        inner,
+        false, mv)
+    const fb = coerce(inout m, inout c, rhs, inner)
+    setResults2(inout m, elseReg, fb, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateDegradeAll(inout c)
+    const g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, inner)
+    c.state = valOf(inout m, g, 1)
+    return valE(inner, valOf(inout m, g, 0))
+}
+
+func lowerCoalesceAggNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhs: EVal,
+    aggTy: u32,
+    rightId: u32, mv: ModView): EVal ! Alloc {
+    const dst = stackSlot(inout m, inout c, aggTy)
+    if dst == NO_VAL {
+        return badE()
+    }
+    const isSome = optionIsSome(inout m, inout c, lhs.v)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const payload = optionUnwrap(inout m, inout c, lhs.v)
+    copyAggregate(inout m, inout c, dst, payload, aggTy)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        rightId,
+        aggTy,
+        true, mv)
+    copyAggregate(inout m, inout c, dst, rhs.v, aggTy)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateDegradeAll(inout c)
+    const g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+    return placeE(aggTy, dst, dst, aggTy, true)
+}
+
+func lowerCatchNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhs: EVal,
+    rightId: u32, mv: ModView): EVal ! Alloc {
+    if lhs.ty == NO_TY || typeTagOf(m, lhs.ty) != KTY_RESULT {
+        return lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            rightId,
+            NO_TY,
+            false, mv)
+    }
+    const okTy = resultOkTy(m, lhs.ty)
+    const isOk = resultIsOk(inout m, inout c, lhs.v)
+    const st0 = c.state
+    const scope = bindScope(c)
+    if lhs.ptr != NO_VAL && lhs.placeTy != NO_TY && isAggregateKir(m, lhs.placeTy) {
+        const thenReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        const rhs = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            rightId,
+            lhs.placeTy,
+            true, mv)
+        if rhs.v != NO_VAL {
+            copyAggregate(inout m, inout c, lhs.ptr, rhs.v, lhs.placeTy)
+        }
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        ownedStateDegradeAll(inout c)
+        const g = gammaVoid(inout m, inout c, isOk, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        return placeE(lhs.placeTy, lhs.ptr, lhs.ptr, lhs.placeTy, true)
+    }
+    const thenReg = beginStateRegion(inout m, inout c)
+    const unwrapped = resultUnwrapOk(inout m, inout c, lhs.v)
+    setResults2(inout m, thenReg, unwrapped, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const rhs = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        rightId,
+        okTy,
+        true, mv)
+    const fb = coerce(inout m, inout c, rhs, okTy)
+    setResults2(inout m, elseReg, fb, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateDegradeAll(inout c)
+    const g = gammaTy(inout m, inout c, isOk, st0, thenReg, elseReg, okTy)
+    c.state = valOf(inout m, g, 1)
+    return valE(okTy, valOf(inout m, g, 0))
 }
 
 func lowerExpr(
