@@ -24,12 +24,12 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.check", "sema.body"]
+        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {
-        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.expr", "kir.ctrl", "kir.lower"]
+        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower"]
         allow = ["std", "syntax", "hir", "sema"]
         ceilings = ["-Io", "-Fs"]
     }
