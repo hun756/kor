@@ -5854,6 +5854,155 @@ func lowerExprNode(
             want,
             exprPos, mv)
     }
+    if kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, nodeId)
+        if baseId == NO_NODE {
+            return badE()
+        }
+        let cur = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            baseId,
+            want,
+            exprPos, mv)
+        const mSym = fieldNameSym(mv, nodeId, baseId)
+        if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
+            const ti = findTypeItem(c, cur.sym)
+            if itemKindOf(c, ti) == 2 {
+                const tag = enumVariantTag(c, ti, mSym)
+                if tag != 0xFFFFFFFF {
+                    if enumIsTagged(c, ti) {
+                        return variantTagOnly(inout m, inout c, ti, mSym)
+                    }
+                    return valE(
+                        u8Of(c),
+                        constInt(inout m, inout c, u8Of(c), tag, 0)
+                    )
+                }
+            }
+        }
+        let mname: Str = ""
+        if mSym != 0 {
+            mname = interner.resolve(mSym)
+        }
+        if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_ARRAY {
+            if strEq(mname, "len") {
+                return valE(
+                    usizeOf(c),
+                    constInt(
+                    inout m,
+                    inout c,
+                    usizeOf(c),
+                    arrayLenOf(m, cur.ty),
+                    0
+                    )
+                )
+            }
+        }
+        if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_SLICE {
+            if strEq(mname, "len") {
+                return valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
+            }
+            if strEq(mname, "ptr") {
+                const pty = internPtr(
+                    inout m,
+                    sliceElemOf(m, cur.ty),
+                    false
+                )
+                return valE(pty, slicePtr(inout m, inout c, cur.v))
+            }
+        }
+        if mSym != 0 && cur.ty != NO_TY && isAggregateKir(m, cur.ty) {
+            const basePtr = if cur.ptr != NO_VAL {
+                cur.ptr
+            } else {
+                cur.v
+            }
+            const fIdx = fieldIndexByName(m, c, cur.ty, mSym)
+            if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+                const fTy = fieldTypeAt(m, cur.ty, fIdx)
+                const fsema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
+                const fp = fieldPtr(
+                    inout m,
+                    inout c,
+                    basePtr,
+                    fIdx,
+                    cur.placeMut
+                )
+                if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                    return placeEId(fTy, fp, fp, fTy, cur.placeMut, fsema)
+                }
+                return placeEId(
+                    fTy,
+                    memLoad(inout m, inout c, fp, fTy),
+                    fp,
+                    fTy,
+                    cur.placeMut,
+                    fsema
+                )
+            }
+        }
+        return withMember(cur, mSym)
+    }
+    if kind == NodeKind.PostfixDerefExpr {
+        const baseId = firstChildOf(mv.nodes, nodeId)
+        if baseId == NO_NODE {
+            return badE()
+        }
+        let cur = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            baseId,
+            want,
+            exprPos, mv)
+        if cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_PTR {
+            const pt = pointeeOf(m, cur.ty)
+            const mutPtr = ptrIsMut(m, cur.ty)
+            if isAggregateKir(m, pt) || typeTagOf(m, pt) == KTY_ARRAY {
+                cur = placeE(pt, cur.v, cur.v, pt, mutPtr)
+            } else {
+                cur = placeE(
+                    pt,
+                    memLoad(inout m, inout c, cur.v, pt),
+                    cur.v,
+                    pt,
+                    mutPtr
+                )
+            }
+        }
+        return cur
+    }
+    if kind == NodeKind.TypeInstExpr {
+        const baseId = firstChildOf(mv.nodes, nodeId)
+        if baseId == NO_NODE {
+            return badE()
+        }
+        let cur = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            baseId,
+            want,
+            exprPos, mv)
+        const talId = nextSiblingOf(mv.nodes, baseId)
+        if talId != NO_NODE && cur.lit == LIT_NONE {
+            const tal = mv.nodes[talId.toUsize()]
+            cur.lo = (tal.firstTok + 1).toU64()
+            cur.hi = lastSigTokOf(mv, talId).toU64()
+        }
+        return cur
+    }
+    if kind == NodeKind.IndexOrSliceExpr {
+        return lowerIndexSliceNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+    }
     if kind == NodeKind.BinaryExpr || kind == NodeKind.CatchExpr {
         const leftId = firstChildOf(mv.nodes, nodeId)
         if leftId == NO_NODE {
@@ -6011,6 +6160,191 @@ func lowerExprNode(
         nodeId,
         want,
         exprPos, mv)
+}
+
+func isSigTok(k: TokKind): bool =>
+k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment
+
+func fieldNameSym(mv: ModView, fieldId: u32, baseId: u32): u32 {
+    const bn = mv.nodes[baseId.toUsize()]
+    const fnn = mv.nodes[fieldId.toUsize()]
+    let i = bn.firstTok + bn.tokCount
+    let stop = fnn.firstTok + fnn.tokCount
+    while i < stop && i < mv.toks.len && !isSigTok(mv.toks[i].kind) {
+        i += 1
+    }
+    // i is the `.` token; the member name is the next significant token.
+    i += 1
+    while i < stop && i < mv.toks.len && !isSigTok(mv.toks[i].kind) {
+        i += 1
+    }
+    if i < stop && i < mv.toks.len {
+        return mv.toks[i].sym
+    }
+    return 0
+}
+
+func lastSigTokOf(mv: ModView, nodeId: u32): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let i = n.firstTok + n.tokCount
+    let last = n.firstTok
+    while i > n.firstTok {
+        i -= 1
+        if isSigTok(mv.toks[i].kind) {
+            last = i
+            break
+        }
+    }
+    return last
+}
+
+func lowerIndexSliceNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const baseId = firstChildOf(mv.nodes, nodeId)
+    if baseId == NO_NODE {
+        return badE()
+    }
+    let base = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        baseId,
+        want,
+        exprPos, mv)
+    if base.ty == NO_TY || base.v == NO_VAL {
+        return badE()
+    }
+    const tag = typeTagOf(m, base.ty)
+    if tag != KTY_SLICE && tag != KTY_ARRAY {
+        return badE()
+    }
+    const ut = usizeOf(c)
+    const elem = if tag == KTY_SLICE {
+        sliceElemOf(m, base.ty)
+    } else {
+        arrayElemOf(m, base.ty)
+    }
+    const isMut = if tag == KTY_SLICE {
+        sliceIsMut(m, base.ty)
+    } else {
+        base.placeMut
+    }
+    const baseLen = if tag == KTY_SLICE {
+        sliceLen(inout m, inout c, base.v)
+    } else {
+        constInt(inout m, inout c, ut, arrayLenOf(m, base.ty), 0)
+    }
+    const basePtr = if tag == KTY_SLICE {
+        slicePtr(inout m, inout c, base.v)
+    } else {
+        base.v
+    }
+    const node = mv.nodes[nodeId.toUsize()]
+    const baseNode = mv.nodes[baseId.toUsize()]
+    const opTok = sliceRangeOpTok(mv, nodeId, baseNode.firstTok + baseNode.tokCount)
+    const hasRange = opTok < node.firstTok + node.tokCount
+    const c1 = nextSiblingOf(mv.nodes, baseId)
+    if !hasRange {
+        if c1 == NO_NODE {
+            return badE()
+        }
+        const idxE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            c1,
+            ut,
+            true, mv)
+        const idxV = coerce(inout m, inout c, idxE, ut)
+        boundsCheck(inout m, inout c, idxV, baseLen)
+        const ep = elemPtr(inout m, inout c, basePtr, idxV, isMut)
+        if isAggregateKir(m, elem) || typeTagOf(m, elem) == KTY_ARRAY {
+            return placeE(elem, ep, ep, elem, isMut)
+        }
+        return placeE(
+            elem,
+            memLoad(inout m, inout c, ep, elem),
+            ep,
+            elem,
+            isMut
+        )
+    }
+    const inclusive = strEq(tokText(mv.src, mv.toks[opTok]), "..=")
+    let startId = NO_NODE
+    let endId = NO_NODE
+    if c1 != NO_NODE {
+        const c1n = mv.nodes[c1.toUsize()]
+        if c1n.firstTok < opTok {
+            startId = c1
+            endId = nextSiblingOf(mv.nodes, c1)
+        } else {
+            endId = c1
+        }
+    }
+    let startV = constInt(inout m, inout c, ut, 0, 0)
+    if startId != NO_NODE {
+        const sE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            startId,
+            ut,
+            true, mv)
+        startV = coerce(inout m, inout c, sE, ut)
+    }
+    let endV = baseLen
+    if endId != NO_NODE {
+        const eE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            endId,
+            ut,
+            true, mv)
+        endV = coerce(inout m, inout c, eE, ut)
+    }
+    sliceBoundsCheck(inout m, inout c, startV, endV, baseLen, inclusive)
+    let rawEnd = endV
+    if inclusive {
+        rawEnd = binOp(
+            inout m,
+            inout c,
+            KOP_ADD_EXACT,
+            endV,
+            constInt(inout m, inout c, ut, 1, 0),
+            ut
+        )
+    }
+    const newLen = binOp(inout m, inout c, KOP_SUB_EXACT, rawEnd, startV, ut)
+    const newPtr = elemPtr(inout m, inout c, basePtr, startV, isMut)
+    const slTy = internSlice(inout m, elem, isMut)
+    return valE(slTy, sliceMake(inout m, inout c, newPtr, newLen, elem, isMut))
+}
+
+func sliceRangeOpTok(mv: ModView, nodeId: u32, fromTok: usize): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let depth: i32 = 0
+    let i = fromTok
+    while i < stop && i < mv.toks.len {
+        const txt = tokText(mv.src, mv.toks[i])
+        if strEq(txt, "[") || strEq(txt, "(") || strEq(txt, "{") {
+            depth += 1
+        } else if strEq(txt, "]") || strEq(txt, ")") || strEq(txt, "}") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 1 && (strEq(txt, "..") || strEq(txt, "..=")) {
+            return i
+        }
+        i += 1
+    }
+    return stop
 }
 
 func binaryOpOf(mv: ModView, leftId: u32, rightId: u32): Str {
