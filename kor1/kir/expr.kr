@@ -58,6 +58,7 @@ import sema.ty {
     wrappedTy
 }
 import kir.layout { fieldOffsetOf, fieldOffsets, layoutOf, typeAlignOf, typeSizeOf }
+
 import kir.mono {
     MonoMethodEntry,
     MonoTable,
@@ -385,9 +386,6 @@ export func boolLitE(v: u32, on: bool): EVal ! Alloc => EVal {
 }
 
 export owned class LCtx {
-    export src: Str
-    export toks: Token[]
-    export nodes: SyntaxNode[]
     export items: SemaItem[]
     export sparams: SemaParam[]
     export sfields: SemaField[]
@@ -487,20 +485,17 @@ export owned class LCtx {
 
 // LCtx is built inside its own module: Stage-0's Q5 bridge mis-types field reads
 // and writes on a linear class whose record literal was written from another
-// module. The view slices are attached afterwards so nothing borrowed here
-// escapes the function that owns it.
+// module. The program slices are attached afterwards (attachProgram); the
+// per-module CST view travels as an explicit ModView parameter instead.
 export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
     return LCtx {
-        src: "",
-        toks: nullSlice<Token>(),
-        nodes: nullSlice<SyntaxNode>(),
-        items: nullSlice<SemaItem>(),
-        sparams: nullSlice<SemaParam>(),
-        sfields: nullSlice<SemaField>(),
-        mods: nullSlice<ModMeta>(),
-        imports: nullSlice<SemaImport>(),
-        selectors: nullSlice<u32>(),
-        selectorAliases: nullSlice<u32>(),
+        items: List<SemaItem>.new().asSlice(),
+        sparams: List<SemaParam>.new().asSlice(),
+        sfields: List<SemaField>.new().asSlice(),
+        mods: List<ModMeta>.new().asSlice(),
+        imports: List<SemaImport>.new().asSlice(),
+        selectors: List<u32>.new().asSlice(),
+        selectorAliases: List<u32>.new().asSlice(),
         pool: TyPool.new(),
         mono: MonoTable.new(),
         activeSubst: List<TyId>.withCapacity(4),
@@ -624,32 +619,6 @@ export view struct ModView {
         const t = this.toks[tokIdx.toUsize()]
         return this.src[t.start..t.start + t.len]
     }
-}
-
-// The single empty-slice primitive: KOR has no empty-slice literal, and a
-// zero-length slice over a null base is never dereferenced.
-func nullSlice<T>(): T[] => raw {
-    ptrSlice<T>(ptrNull<T>(), 0)
-}
-
-// Swaps one module's view into the context for a body-lowering pass.
-// `attachProgram` must already have run: the two halves are split so a
-// workspace pass can read another module's items without its tokens.
-export func attachView(inout c: LCtx, mv: ModView, modIdx: u32) {
-    c.src = mv.src
-    c.toks = mv.toks
-    c.nodes = mv.nodes
-    c.modIdx = modIdx
-    c.endTok = mv.toks.len
-}
-
-// Clears the CST view so a later pass cannot read tokens of a tree that the
-// caller may already have freed.
-export func clearView(inout c: LCtx) {
-    c.src = ""
-    c.toks = nullSlice<Token>()
-    c.nodes = nullSlice<SyntaxNode>()
-    c.endTok = 0
 }
 
 export func filledU32(n: usize, fill: u32): List<u32> ! Alloc {
@@ -3005,12 +2974,12 @@ func nib(b: u8): u64 ! Alloc => switch b {
 
 // Reads one IntLit token as an unsigned magnitude. Only the forms the Stage-0
 // lexer produces reach here: decimal and 0x hex runs.
-export func tokMagnitude(c: LCtx, i: usize): u64 ! Alloc {
-    if i >= c.toks.len {
+export func tokMagnitude(c: LCtx, i: usize, mv: ModView): u64 ! Alloc {
+    if i >= mv.toks.len {
         return 0
     }
-    const t = c.toks[i]
-    const s = c.src
+    const t = mv.toks[i]
+    const s = mv.src
     let j = t.start
     const stop = t.start + t.len
     if stop - j >= 2 && s[j] == b'0' && (s[j + 1] == b'x' || s[j + 1] == b'X') {
@@ -3045,12 +3014,12 @@ func byteEscape(b: u8): u64 ! Alloc => switch b {
 }
 
 // b'a' or b'\n' -> the byte value.
-export func tokByte(c: LCtx, i: usize): u64 ! Alloc {
-    if i >= c.toks.len {
+export func tokByte(c: LCtx, i: usize, mv: ModView): u64 ! Alloc {
+    if i >= mv.toks.len {
         return 0
     }
-    const t = c.toks[i]
-    const s = c.src
+    const t = mv.toks[i]
+    const s = mv.src
     let j = t.start
     const stop = t.start + t.len
     if j < stop && s[j] == b'b' {
@@ -4031,13 +4000,13 @@ export func rodataStringLit(
     inout c: LCtx,
     inout interner: Interner,
     tokIdx: usize
-): u32 ! Alloc {
-    const toks = c.toks
+    , mv: ModView): u32 ! Alloc {
+    const toks = mv.toks
     if tokIdx >= toks.len {
         return NO_VAL
     }
     const t = toks[tokIdx]
-    const src = c.src
+    const src = mv.src
     let out = List<u8>.new()
     defer {
         (move out).free()
@@ -5258,16 +5227,16 @@ export func semaTyFromToks(
     from: usize,
     stop: usize,
     inout interner: Interner
-): TyId ! Alloc {
+    , mv: ModView): TyId ! Alloc {
     let p = from
-    skipTrivia(c.toks, inout p)
-    if p >= stop || p >= c.toks.len {
+    skipTrivia(mv.toks, inout p)
+    if p >= stop || p >= mv.toks.len {
         return TY_NONE
     }
-    const t = c.toks[p]
+    const t = mv.toks[p]
     let base: TyId = TY_NONE
     if t.kind == .Ident || t.kind == .Keyword {
-        const text = tokText(c.src, t)
+        const text = tokText(mv.src, t)
         const genSyms = c.activeGenSyms.asSlice()
         const substs = c.activeSubst.asSlice()
         for gi in 0..genSyms.len {
@@ -5302,19 +5271,19 @@ export func semaTyFromToks(
                             })
                     } else {
                         let q = p + 1
-                        skipTrivia(c.toks, inout q)
+                        skipTrivia(mv.toks, inout q)
                         if it.genericCount > 0 && q < stop && tokIs(
-                            c.src,
-                            c.toks,
+                            mv.src,
+                            mv.toks,
                             q,
                             "<"
                         ) {
                             let endAngle = q
                             let depth: i32 = 0
-                            while endAngle < stop && endAngle < c.toks.len {
-                                if tokIs(c.src, c.toks, endAngle, "<") {
+                            while endAngle < stop && endAngle < mv.toks.len {
+                                if tokIs(mv.src, mv.toks, endAngle, "<") {
                                     depth += 1
-                                } else if tokIs(c.src, c.toks, endAngle, ">") {
+                                } else if tokIs(mv.src, mv.toks, endAngle, ">") {
                                     depth -= 1
                                     if depth == 0 {
                                         break
@@ -5332,7 +5301,7 @@ export func semaTyFromToks(
                                     endAngle,
                                     inout interner,
                                     inout gargs
-                                )
+                                    , mv)
                                 const monoIdx = ensureMonoType(
                                     inout m,
                                     inout c,
@@ -5367,12 +5336,12 @@ export func semaTyFromToks(
     if base == TY_NONE {
         return TY_NONE
     }
-    while p < stop && p < c.toks.len {
-        skipTrivia(c.toks, inout p)
-        if p >= stop || p >= c.toks.len {
+    while p < stop && p < mv.toks.len {
+        skipTrivia(mv.toks, inout p)
+        if p >= stop || p >= mv.toks.len {
             break
         }
-        if tokIs(c.src, c.toks, p, "?") {
+        if tokIs(mv.src, mv.toks, p, "?") {
             base = c.pool.intern(TyNode {
                     kind:.Option,
                     data: 0,
@@ -5382,7 +5351,7 @@ export func semaTyFromToks(
             p += 1
             continue
         }
-        if tokIs(c.src, c.toks, p, "*") {
+        if tokIs(mv.src, mv.toks, p, "*") {
             base = c.pool.intern(TyNode {
                     kind:.Ptr,
                     data: 0,
@@ -5392,10 +5361,10 @@ export func semaTyFromToks(
             p += 1
             continue
         }
-        if tokIs(c.src, c.toks, p, "ro") {
+        if tokIs(mv.src, mv.toks, p, "ro") {
             let q = p + 1
-            skipTrivia(c.toks, inout q)
-            if q < stop && tokIs(c.src, c.toks, q, "*") {
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "*") {
                 base = c.pool.intern(TyNode {
                         kind:.Ptr,
                         data: 0,
@@ -5407,13 +5376,13 @@ export func semaTyFromToks(
             }
             break
         }
-        if tokIs(c.src, c.toks, p, "mut") {
+        if tokIs(mv.src, mv.toks, p, "mut") {
             let q = p + 1
-            skipTrivia(c.toks, inout q)
-            if q < stop && tokIs(c.src, c.toks, q, "[") {
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "[") {
                 let r = q + 1
-                skipTrivia(c.toks, inout r)
-                if r < stop && tokIs(c.src, c.toks, r, "]") {
+                skipTrivia(mv.toks, inout r)
+                if r < stop && tokIs(mv.src, mv.toks, r, "]") {
                     base = c.pool.intern(TyNode {
                             kind:.Slice,
                             data: 0,
@@ -5426,10 +5395,10 @@ export func semaTyFromToks(
             }
             break
         }
-        if tokIs(c.src, c.toks, p, "[") {
+        if tokIs(mv.src, mv.toks, p, "[") {
             let q = p + 1
-            skipTrivia(c.toks, inout q)
-            if q < stop && tokIs(c.src, c.toks, q, "]") {
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "]") {
                 base = c.pool.intern(TyNode {
                         kind:.Slice,
                         data: 0,
@@ -5439,11 +5408,11 @@ export func semaTyFromToks(
                 p = q + 1
                 continue
             }
-            if q < stop && c.toks[q].kind == .IntLit {
-                const len = tokMagnitude(c, q)
+            if q < stop && mv.toks[q].kind == .IntLit {
+                const len = tokMagnitude(c, q, mv)
                 q += 1
-                skipTrivia(c.toks, inout q)
-                if q < stop && tokIs(c.src, c.toks, q, "]") {
+                skipTrivia(mv.toks, inout q)
+                if q < stop && tokIs(mv.src, mv.toks, q, "]") {
                     base = c.pool.intern(TyNode {
                             kind:.Array,
                             data: len.toU32(),
@@ -5486,28 +5455,28 @@ export func parseTypeArgsFromToks(
     stop: usize,
     inout interner: Interner,
     inout out: List<TyId>
-) ! Alloc {
+    , mv: ModView) ! Alloc {
     let depth: i32 = 0
     let argFrom = from
     let i = from
-    while i < stop && i < c.toks.len {
-        if tokIs(c.src, c.toks, i, "<") || tokIs(c.src, c.toks, i, "(") || tokIs(
-            c.src,
-            c.toks,
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "<") || tokIs(mv.src, mv.toks, i, "(") || tokIs(
+            mv.src,
+            mv.toks,
             i,
             "["
         ) {
             depth += 1
-        } else if tokIs(c.src, c.toks, i, ">") || tokIs(c.src, c.toks, i, ")") || tokIs(
-            c.src,
-            c.toks,
+        } else if tokIs(mv.src, mv.toks, i, ">") || tokIs(mv.src, mv.toks, i, ")") || tokIs(
+            mv.src,
+            mv.toks,
             i,
             "]"
         ) {
             if depth > 0 {
                 depth -= 1
             }
-        } else if depth == 0 && tokIs(c.src, c.toks, i, ",") {
+        } else if depth == 0 && tokIs(mv.src, mv.toks, i, ",") {
             if argFrom < i {
                 const ty = typeArgFromToks(
                     inout m,
@@ -5515,7 +5484,7 @@ export func parseTypeArgsFromToks(
                     argFrom,
                     i,
                     inout interner
-                )
+                    , mv)
                 if ty != TY_NONE {
                     out.push(ty)
                 }
@@ -5525,7 +5494,7 @@ export func parseTypeArgsFromToks(
         i += 1
     }
     if argFrom < stop {
-        const ty = typeArgFromToks(inout m, inout c, argFrom, stop, inout interner)
+        const ty = typeArgFromToks(inout m, inout c, argFrom, stop, inout interner, mv)
         if ty != TY_NONE {
             out.push(ty)
         }
@@ -5540,17 +5509,17 @@ func typeArgFromToks(
     from: usize,
     stop: usize,
     inout interner: Interner
-): TyId ! Alloc {
+    , mv: ModView): TyId ! Alloc {
     let p = from
-    skipTrivia(c.toks, inout p)
-    if p < stop && c.toks[p].kind == .IntLit {
+    skipTrivia(mv.toks, inout p)
+    if p < stop && mv.toks[p].kind == .IntLit {
         let after = p + 1
-        skipTrivia(c.toks, inout after)
+        skipTrivia(mv.toks, inout after)
         if after >= stop {
-            return c.pool.intern(constArg(tokMagnitude(c, p).toU32()))
+            return c.pool.intern(constArg(tokMagnitude(c, p, mv).toU32()))
         }
     }
-    return semaTyFromToks(inout m, inout c, from, stop, inout interner)
+    return semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
 }
 
 export func typeKirFromToks(
@@ -5559,8 +5528,8 @@ export func typeKirFromToks(
     from: usize,
     stop: usize,
     inout interner: Interner
-): u32 ! Alloc {
-    const sty = semaTyFromToks(inout m, inout c, from, stop, inout interner)
+    , mv: ModView): u32 ! Alloc {
+    const sty = semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
     if sty == TY_NONE {
         return NO_TY
     }
