@@ -5368,10 +5368,10 @@ func lowerStmtNode(
         return badE()
     }
     if kind == NodeKind.VarStmt {
-        return lowerVarSpan(inout m, inout c, inout interner, stmtId, mv)
+        return lowerVarNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.ReturnStmt {
-        return lowerReturnSpan(inout m, inout c, inout interner, stmtId, mv)
+        return lowerReturnStmtNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt {
         if loopTop(c) == 0 {
@@ -8458,6 +8458,108 @@ func armBodyNode(
         bodyId,
         NO_TY,
         false, mv)
+}
+
+func lowerVarNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[stmtId.toUsize()]
+    let nameSym: u32 = 0
+    let ti = node.firstTok + 1
+    let stop = node.firstTok + node.tokCount
+    while ti < stop && ti < mv.toks.len {
+        const k = mv.toks[ti].kind
+        if k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment {
+            nameSym = mv.toks[ti].sym
+            break
+        }
+        ti += 1
+    }
+    let annTy = NO_TY
+    let annSema: TyId = TY_NONE
+    let initId = NO_NODE
+    let child = firstChildOf(mv.nodes, stmtId)
+    while child != NO_NODE {
+        const ck = mv.nodes[child.toUsize()].kind
+        if ck == NodeKind.TypeRef {
+            const tn = mv.nodes[child.toUsize()]
+            annSema = semaTyFromToks(inout m, inout c, tn.firstTok, tn.firstTok + tn.tokCount, inout interner, mv)
+            annTy = typeKirFromToks(inout m, inout c, tn.firstTok, tn.firstTok + tn.tokCount, inout interner, mv)
+        } else {
+            initId = child
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    let init = badE()
+    if initId != NO_NODE {
+        const savedHint = c.declHint
+        if enumItemOfTy(c, annSema) != NO_ITEM {
+            c.declHint = annSema
+        }
+        init = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            initId,
+            annTy,
+            true, mv)
+        c.declHint = savedHint
+    }
+    let ty = annTy
+    if ty == NO_TY {
+        ty = if init.lit == LIT_BOOL {
+            boolOf(c)
+        } else {
+            init.ty
+        }
+    }
+    if ty == NO_TY {
+        return badE()
+    }
+    const slot = allocKirSlot(inout m, inout c, nameSym, ty)
+    if init.v == NO_VAL {
+        let zero = zeroOf(inout m, inout c, ty)
+        storeSlotIdx(inout m, inout c, slot, zero)
+    } else {
+        slotStoreE(inout m, inout c, slot, init)
+    }
+    ownedDisarmSym(inout m, inout c, init.sym)
+    bindPush(inout c, nameSym, slot)
+    let declSema = annSema
+    if declSema == TY_NONE {
+        if init.placeId != TY_NONE {
+            declSema = init.placeId
+        } else {
+            declSema = semaTyOfKir(inout m, inout c, ty)
+        }
+    }
+    if isOwnedTyId(inout c, declSema) && !initPlaceIsBorrowed(inout m, inout c, init) {
+        ownedPush(inout m, inout c, slot, declSema)
+    }
+    setSlotDecl(inout c, slot, declSema)
+    return badE()
+}
+
+func lowerReturnStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const child = firstChildOf(mv.nodes, stmtId)
+    if child != NO_NODE {
+        return lowerReturnNode(inout m, inout c, inout interner, child, mv)
+    }
+    c.mayReturn = true
+    emitDefers(inout m, inout c, inout interner, 0, false, mv)
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    ensureRetFlag(inout m, inout c)
+    const on = constBool(inout m, inout c, true)
+    storeSlotIdx(inout m, inout c, retFlag(c), on)
+    return badE()
 }
 
 func lowerExpr(
