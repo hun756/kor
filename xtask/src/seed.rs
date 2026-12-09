@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -190,6 +190,81 @@ pub(crate) fn build_seed_exe(
         ));
     }
     Ok(seed_exe)
+}
+
+fn kor1_tree_hash(root: &Path) -> Result<String, String> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|error| format!("failed to read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("failed to read entry: {error}"))?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("kr") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(&root.join("kor1"), &mut files)?;
+    files.sort();
+    let mut buf: Vec<u8> = Vec::new();
+    for file in &files {
+        let relative = file.strip_prefix(root).unwrap_or(file);
+        buf.extend_from_slice(relative.to_string_lossy().as_bytes());
+        buf.push(0);
+        let bytes =
+            fs::read(file).map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+        buf.extend_from_slice(&bytes);
+        buf.push(0);
+    }
+    Ok(sha256_hex(&buf))
+}
+
+/// Builds the current `kor1/` tree with `compiler`, caching the resulting
+/// executable by (compiler bytes, tree hash). The build is a pure function
+/// of those two inputs, so a cache hit is byte-identical to a fresh build;
+/// the bootstrap chain still emits stage2/stage3 fresh on every run.
+pub(crate) fn build_kor1_cached(
+    root: &Path,
+    compiler: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let tree_hash = kor1_tree_hash(root)?;
+    let compiler_bytes = fs::read(compiler)
+        .map_err(|error| format!("cannot read compiler {}: {error}", compiler.display()))?;
+    let mut key_src = compiler_bytes;
+    key_src.extend_from_slice(tree_hash.as_bytes());
+    let key = sha256_hex(&key_src);
+    let dir = root.join("target/kor1-cache").join(&key);
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let exe = dir.join(format!("kor1{suffix}"));
+    if exe.exists() {
+        return Ok(exe);
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let tmp_exe = dir.join(format!("kor1.tmp{suffix}"));
+    let output = std::process::Command::new(compiler)
+        .current_dir(root)
+        .arg("build")
+        .arg(root.join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&tmp_exe)
+        .output()
+        .map_err(|error| format!("failed to run cached kor1 build: {error}"))?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_exe);
+        return Err(format!(
+            "cached kor1 build failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    fs::rename(&tmp_exe, &exe)
+        .map_err(|error| format!("cannot install cached kor1 build: {error}"))?;
+    Ok(exe)
 }
 
 /// Verifies `raw` as a KBC2 module, derives the stats from the decoded graph,

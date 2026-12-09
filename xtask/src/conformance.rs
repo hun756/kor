@@ -397,11 +397,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
     }
 
     let workers = jobs
-        .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4)
-        })
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
         .min(job_list.len())
         .max(1);
     let next = AtomicUsize::new(0);
@@ -590,23 +586,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
 pub(crate) fn build_stage1_binary(root: &Path, kor: &Path) -> Result<PathBuf, String> {
     let stage_dir = root.join("target/conformance-stage1");
     let seed_exe = crate::seed::build_seed_exe(root, kor, &stage_dir)?;
-    let kor1 = stage_dir.join(format!("kor1{}", std::env::consts::EXE_SUFFIX));
-    let build = Command::new(&seed_exe)
-        .current_dir(root)
-        .arg("build")
-        .arg(root.join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&kor1)
-        .output()
-        .map_err(|error| format!("failed to run the seeded Stage-1 compiler: {error}"))?;
-    if !build.status.success() {
-        return Err(format!(
-            "failed to build Stage-1 kor1 from the seed:\n{}{}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        ));
-    }
-    Ok(kor1)
+    crate::seed::build_kor1_cached(root, &seed_exe)
 }
 
 fn run_stage1_positive(
