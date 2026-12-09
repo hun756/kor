@@ -155,6 +155,8 @@ import kir.expr {
     ptrIsMut,
     emitOwnedDropsAboveLoop,
     emitOwnedDropsFrom,
+    emitOwnedFlagInitFalse,
+    ModView,
     emitConditionalDrop,
     emitPtrIsNull,
     resultErrTy,
@@ -3850,10 +3852,11 @@ func lowerGuardedStmtExpr(
             inout pos,
             want,
             exprPos
-        )
+            , mv)
     }
     const run = runCondition(inout m, inout c)
     const st0 = c.state
+    const ownedBefore = c.ownedCount
     const thenReg = beginStateRegion(inout m, inout c)
     const inner = lowerStmtExpr(
         inout m,
@@ -3892,6 +3895,10 @@ func lowerGuardedStmtExpr(
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
+    // The gated statement did not run on this path: owned locals it would
+    // have declared must start disarmed, or the enclosing exit drop reads
+    // an uninitialized flag slot.
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBefore)
     const elseV = if valTy != NO_TY {
         zeroOf(inout m, inout c, valTy)
     } else {
@@ -3970,12 +3977,14 @@ func lowerBlockExpr(
             const st0 = c.state
             const keepTop = bindScope(c)
             const thenReg = beginStateRegion(inout m, inout c)
-            emitDefers(inout m, inout c, inout interner, dmark, false)
+            const ownedBeforeDefer = c.ownedCount
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
             setResults2(inout m, thenReg, c.voidVal, c.state)
             bindRestore(inout c, keepTop)
             endRegion(inout c)
             c.state = st0
             const elseReg = beginStateRegion(inout m, inout c)
+            emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeDefer)
             setResults2(inout m, elseReg, c.voidVal, c.state)
             bindRestore(inout c, keepTop)
             endRegion(inout c)
@@ -4502,10 +4511,11 @@ func lowerIfForm(
             NO_TY
         }
     }
-    skipTrivia(c.toks, inout pos)
+    skipTrivia(mv.toks, inout pos)
+    const ownedBeforeThen = c.ownedCount
     const thenReg = beginStateRegion(inout m, inout c)
     let t1 = badE()
-    if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
+    if pos < mv.toks.len && pos <= c.endTok && tokIs(mv.src, mv.toks, pos, "{") {
         t1 = lowerBlockExpr(
             inout m,
             inout c,
@@ -4551,13 +4561,14 @@ func lowerIfForm(
     endRegion(inout c)
     c.state = st0
     let alt = pos
-    skipTrivia(c.toks, inout alt)
+    skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
-    if alt < c.toks.len && alt <= c.endTok && tokIs(c.src, c.toks, alt, "else") {
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
-        skipTrivia(c.toks, inout pos)
+        skipTrivia(mv.toks, inout pos)
         let t2 = badE()
-        if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "if") {
+        if pos < mv.toks.len && pos < c.endTok && tokIs(mv.src, mv.toks, pos, "if") {
             t2 = lowerIfForm(
                 inout m,
                 inout c,
@@ -4670,7 +4681,8 @@ func lowerIfConst(
     } else {
         NO_TY
     }
-    skipTrivia(c.toks, inout pos)
+    skipTrivia(mv.toks, inout pos)
+    const ownedBeforeThen = c.ownedCount
     const thenReg = beginStateRegion(inout m, inout c)
     if nameSym != 0 {
         const unwrapped = optionUnwrap(inout m, inout c, opt.v)
@@ -4732,13 +4744,14 @@ func lowerIfConst(
     endRegion(inout c)
     c.state = st0
     let alt = pos
-    skipTrivia(c.toks, inout alt)
+    skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
-    if alt < c.toks.len && alt <= c.endTok && tokIs(c.src, c.toks, alt, "else") {
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
-        skipTrivia(c.toks, inout pos)
+        skipTrivia(mv.toks, inout pos)
         let t2 = badE()
-        if pos < c.toks.len && pos < c.endTok && tokIs(c.src, c.toks, pos, "if") {
+        if pos < mv.toks.len && pos < c.endTok && tokIs(mv.src, mv.toks, pos, "if") {
             t2 = lowerIfForm(
                 inout m,
                 inout c,
@@ -4879,29 +4892,31 @@ func lowerGuard(
             1,
             boolOf(c),
             true
-        )
+            , mv)
         cond = coerce(inout m, inout c, condE, boolOf(c))
     }
-    skipTrivia(c.toks, inout pos)
-    if pos >= c.toks.len || pos > c.endTok || !tokIs(c.src, c.toks, pos, "else") {
+    skipTrivia(mv.toks, inout pos)
+    if pos >= mv.toks.len || pos > c.endTok || !tokIs(mv.src, mv.toks, pos, "else") {
         return badE()
     }
     pos += 1
-    skipTrivia(c.toks, inout pos)
+    skipTrivia(mv.toks, inout pos)
     const notCond = boolNot(inout m, inout c, cond)
     const st0 = c.state
     const scope = bindScope(c)
+    const ownedBeforeGuard = c.ownedCount
     const thenReg = beginStateRegion(inout m, inout c)
-    if pos < c.toks.len && pos <= c.endTok && tokIs(c.src, c.toks, pos, "{") {
-        const _ = lowerBlock(inout m, inout c, inout interner, inout pos)
+    if pos < mv.toks.len && pos <= c.endTok && tokIs(mv.src, mv.toks, pos, "{") {
+        const _ = lowerBlock(inout m, inout c, inout interner, inout pos, mv)
     } else {
-        const _ = lowerStmt(inout m, inout c, inout interner, inout pos)
+        const _ = lowerStmt(inout m, inout c, inout interner, inout pos, mv)
     }
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeGuard)
     setResults2(inout m, elseReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -5022,17 +5037,19 @@ func lowerWhile(
             1,
             boolOf(c),
             true
-        )
+            , mv)
         const cond = coerce(inout m, inout c, condE, boolOf(c))
         const st0 = c.state
         const scope = bindScope(c)
         const thenReg = beginStateRegion(inout m, inout c)
-        runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont)
+        const ownedBeforeBody = c.ownedCount
+        runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont, mv)
         setResults2(inout m, thenReg, c.voidVal, c.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
         c.state = st0
         const elseReg = beginStateRegion(inout m, inout c)
+        emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
         setResults2(inout m, elseReg, c.voidVal, c.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
@@ -5140,12 +5157,14 @@ func lowerFor(
     storeSlotIdx(inout m, inout c, bind, curV)
     const st0 = c.state
     const thenReg = beginStateRegion(inout m, inout c)
-    runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont)
+    const ownedBeforeBody = c.ownedCount
+    runLoopBody(inout m, inout c, inout interner, inout pos, brk, cont, mv)
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
     setResults2(inout m, elseReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -5316,9 +5335,10 @@ func switchChain(
         pats,
         arm.patStart,
         arm.patCount
-    )
+        , mv)
     const st0 = c.state
     const scope = bindScope(c)
+    const ownedBeforeArm = c.ownedCount
     const thenReg = beginStateRegion(inout m, inout c)
     bindVariantPayloads(
         inout m,
@@ -5340,6 +5360,7 @@ func switchChain(
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeArm)
     const rest = switchChain(
         inout m,
         inout c,
