@@ -39,7 +39,9 @@ import kir.expr {
     allocVal,
     applySubst,
     assembleRegions,
-    attachModule,
+    attachView,
+    clearView,
+    ModView,
     attachProgram,
     badE,
     beginStateRegion,
@@ -55,7 +57,6 @@ import kir.expr {
     declIsAggLike,
     declKind,
     declOwner,
-    detachModule,
     endRegion,
     ensureErrSlots,
     ensureMonoForTyId,
@@ -127,7 +128,6 @@ export linear class KirEmitCtx {
     export c: LCtx
     export entryModIdx: u32
     export move func free() {
-        (move this.c).free()
         (move this.m).free()
         consume(move this)
     }
@@ -136,7 +136,6 @@ export linear class KirEmitCtx {
     // a local, assembles through it, and delegates the release here. The public
     // shape stays the three-call contract app/loader.kr is written against.
     move func releaseModule(): KirModule ! Alloc {
-        (move this.c).free()
         const out = move this.m
         consume(move this)
         return move out
@@ -172,15 +171,17 @@ export func trackWorkspaceMetaConsts(
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        attachModule(
+        attachView(
             inout ctx.c,
-            src,
-            tree.tokens.asSlice(),
-            tree.nodes.asSlice(),
+            ModView {
+                src: src,
+                toks: tree.tokens.asSlice(),
+                nodes: tree.nodes.asSlice()
+            },
             modIdx
         )
         trackMetaConsts(inout ctx.c)
-        detachModule(inout ctx.c)
+        clearView(inout ctx.c)
     }
 }
 
@@ -196,16 +197,18 @@ export func lowerWorkspaceModule(
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        attachModule(
+        attachView(
             inout ctx.c,
-            src,
-            tree.tokens.asSlice(),
-            tree.nodes.asSlice(),
+            ModView {
+                src: src,
+                toks: tree.tokens.asSlice(),
+                nodes: tree.nodes.asSlice()
+            },
             modIdx
         )
         trackMetaConsts(inout ctx.c)
         lowerModuleFunctions(inout ctx.m, inout ctx.c, inout interner, modIdx)
-        detachModule(inout ctx.c)
+        clearView(inout ctx.c)
     }
 }
 
@@ -235,16 +238,18 @@ export func lowerWorkspaceMonoModule(
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        attachModule(
+        attachView(
             inout ctx.c,
-            src,
-            tree.tokens.asSlice(),
-            tree.nodes.asSlice(),
+            ModView {
+                src: src,
+                toks: tree.tokens.asSlice(),
+                nodes: tree.nodes.asSlice()
+            },
             modIdx
         )
         trackMetaConsts(inout ctx.c)
         lowerModuleMonoMethods(inout ctx.m, inout ctx.c, inout interner, modIdx)
-        detachModule(inout ctx.c)
+        clearView(inout ctx.c)
     }
 }
 
@@ -277,14 +282,21 @@ export func lowerProgramToKir(
     seedGenericTypes(inout m, inout c, inout interner)
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
     const toks = tree.tokens.asSlice()
-    attachModule(inout c, src, toks, tree.nodes.asSlice(), modIdx)
+    attachView(
+        inout c,
+        ModView {
+            src: src,
+            toks: toks,
+            nodes: tree.nodes.asSlice()
+        },
+        modIdx
+    )
     trackMetaConsts(inout c)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx)
     while c.mono.hasUnloweredMethods() {
         lowerModuleMonoMethods(inout m, inout c, inout interner, modIdx)
     }
     assembleRegions(inout m, inout c)
-    (move c).free()
     return move m
 }
 
@@ -603,10 +615,9 @@ func declareExternNamed(
         }
         ps.push(t)
     }
-    const ks = c.kState
-    ps.push(ks)
+    ps.push(c.kState)
     rs.push(retTy)
-    rs.push(ks)
+    rs.push(c.kState)
     const sig = internFnSig(inout m, ps, rs)
     return m.externIntern(nameSym, sig, KCC_C)
 }
@@ -667,7 +678,7 @@ func declareItemSignature(
             return NO_VAL
         }
         // plan.rs:250-254: `in` borrows, everything else is exclusive.
-        thisTy = internPtr(inout m, ownerStruct, it.recvMode !=.In)
+        thisTy = internPtr(inout m, ownerStruct, it.recvMode != .In)
     }
     let ps = List<u32>.new()
     defer {
@@ -706,11 +717,10 @@ func declareItemSignature(
         ps.push(t)
         vals.push(allocVal(inout m, t))
     }
-    const ks = c.kState
-    ps.push(ks)
-    vals.push(allocVal(inout m, ks))
+    ps.push(c.kState)
+    vals.push(allocVal(inout m, c.kState))
     rs.push(retTy)
-    rs.push(ks)
+    rs.push(c.kState)
     const sig = internFnSig(inout m, ps, rs)
     setItemRet(inout c, itemIdx, retTy)
     setItemPlan(inout c, itemIdx, sretStruct, thisTy)
@@ -1069,7 +1079,7 @@ func bodyNeedsEscape(c: LCtx, nodeIdx: usize, endTok: usize): bool ! Alloc {
     let i = c.nodes[nodeIdx].firstTok
     while i < endTok && i < c.toks.len {
         const t = c.toks[i]
-        if t.kind ==.Keyword {
+        if t.kind == .Keyword {
             if switchTok(tokText(c.src, t)) {
                 return true
             }
