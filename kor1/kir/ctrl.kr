@@ -12,7 +12,7 @@ module kir.ctrl
 import std.str { Str, strEq }
 import std.list { List }
 import std.interner { Interner }
-import syntax.kind { SyntaxNode, Token }
+import syntax.kind { SyntaxNode, TokKind, Token }
 import syntax.parser_core {
     binPrec,
     hasNewlineBetween,
@@ -24,6 +24,7 @@ import syntax.parser_core {
     tokText,
     tryGenericArgs
 }
+import hir.types { HirItemKind }
 import sema.ty { TyId, TyKind, TY_ERROR, TY_NONE, TY_UNKNOWN, namedTy }
 import kir.mono { NONE_MONO, substTy }
 import kir.expr {
@@ -100,6 +101,7 @@ import kir.expr {
     gammaTy,
     boolLitE,
     gammaVoid,
+    i64Of,
     initSlotFalse,
     intLitE,
     internArray,
@@ -162,7 +164,10 @@ import kir.expr {
     resultUnwrapOk,
     retOf,
     rodataStringLit,
+    rodataDeltaBytes,
+    rodataSlice,
     scalarOf,
+    structTyOf,
     semaTyFromToks,
     semaTyOfKir,
     semaFieldTyOf,
@@ -204,6 +209,7 @@ import kir.expr {
     typeKirFromToks,
     typeTagOf,
     i32Of,
+    u32Of,
     u8Of,
     usizeOf,
     valE,
@@ -260,7 +266,8 @@ import kir.types {
     KTY_OPTION,
     KTY_PTR,
     KTY_RESULT,
-    KTY_SLICE
+    KTY_SLICE,
+    KTY_U64
 }
 
 meta const NO_OP: u32 = 0xFFFFFFFF
@@ -1855,6 +1862,583 @@ func lowerUnitConstruct(
     return valE(bt, coerce(inout m, inout c, arg, bt))
 }
 
+// ------------------------------------------------------------------ f-strings
+func fmtPack(
+    mode: u32,
+    align: u32,
+    width: usize,
+    fill: u8,
+    precision: i32,
+    ok: bool
+): u64 {
+    let p = mode.toU64()
+    p = p | (align.toU64() << 8)
+    p = p | (width.toU64() << 16)
+    p = p | (fill.toU64() << 32)
+    p = p | ((precision + 1).toU64() << 40)
+    if ok {
+        p = p | (1.toU64() << 63)
+    }
+    return p
+}
+
+func fmtMode(p: u64): u32 => (p & 0xFF).toU32()
+
+func fmtAlign(p: u64): u32 => ((p >> 8) & 0xFF).toU32()
+
+func fmtWidth(p: u64): usize => ((p >> 16) & 0xFFFF).toUsize()
+
+func fmtFill(p: u64): u8 => ((p >> 32) & 0xFF).toU8()
+
+func fmtPrecision(p: u64): i32 => (((p >> 40) & 0xFF).toI32()) - 1
+
+func fmtOk(p: u64): bool => (p >> 63) != 0
+
+func fmtModuleIdx(c: LCtx, inout interner: Interner): i32 ! Alloc {
+    const want = interner.intern("std.fmt")
+    const mods = c.mods
+    for i in 0..mods.len {
+        if mods[i].modSym == want {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+func fmtFunction(c: LCtx, inout interner: Interner, name: Str): u32 ! Alloc {
+    const sym = interner.intern(name)
+    const mi = fmtModuleIdx(c, inout interner)
+    if mi >= 0 {
+        const hit = findModuleFunc(c, mi.toU32(), sym)
+        if hit != NO_ITEM {
+            return hit
+        }
+    }
+    // The fixture-local std/ tree is loaded as a module but some passes carry
+    // only the import view; fall back to the unique top-level definition.
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == NO_ITEM && it.nameSym == sym && (it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc) {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+func fmtParts(c: LCtx, tokIdx: usize): u64 {
+    if tokIdx >= c.toks.len {
+        return fmtPack(0, 0, 0, b' ', -1, false)
+    }
+    const t = c.toks[tokIdx]
+    let from = t.start
+    let to = t.start + t.len
+    if from < to && c.src[from] == b':' {
+        from += 1
+    }
+    if from < to && c.src[to - 1] == b'}' {
+        to -= 1
+    }
+    let mode: u32 = 0
+    let align: u32 = 0
+    let width: usize = 0
+    let fill: u8 = b' '
+    let precision: i32 = -1
+    let i = from
+    if to >= from + 2 && (c.src[from + 1] == b'<' || c.src[from + 1] == b'>') {
+        fill = c.src[from]
+        align = if c.src[from + 1] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = from + 2
+    } else if to >= from + 1 && (c.src[from] == b'<' || c.src[from] == b'>') {
+        align = if c.src[from] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = from + 1
+    }
+    if i + 1 < to && c.src[i] == b'0' && c.src[i + 1] >= b'0' && c.src[i + 1] <= b'9' {
+        fill = b'0'
+        if align == 0 {
+            align = 2
+        }
+        i += 1
+    }
+    while i < to && c.src[i] >= b'0' && c.src[i] <= b'9' {
+        width = width * 10 + (c.src[i] - b'0').toUsize()
+        i += 1
+    }
+    if i < to && c.src[i] == b'.' {
+        i += 1
+        let digits: i32 = 0
+        let had = false
+        while i < to && c.src[i] >= b'0' && c.src[i] <= b'9' {
+            digits = digits * 10 + (c.src[i] - b'0').toI32()
+            had = true
+            i += 1
+        }
+        if !had {
+            return fmtPack(mode, align, width, fill, precision, false)
+        }
+        precision = digits
+    }
+    if i < to {
+        if c.src[i] == b'x' {
+            mode = 1
+        } else if c.src[i] == b'X' {
+            mode = 2
+        } else if c.src[i] == b'b' {
+            mode = 3
+        } else {
+            return fmtPack(mode, align, width, fill, precision, false)
+        }
+        i += 1
+    }
+    return fmtPack(mode, align, width, fill, precision, i == to)
+}
+
+func fmtSpecPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    packed: u64
+): u32 ! Alloc {
+    const item = fmtFunction(c, inout interner, "makeSpec")
+    let specItem = NO_ITEM
+    const specSym = interner.intern("FmtSpec")
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == NO_ITEM && it.nameSym == specSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
+            specItem = i.toU32()
+        }
+    }
+    if item == NO_ITEM || specItem == NO_ITEM {
+        return NO_VAL
+    }
+    const specTy = structTyOf(inout m, inout c, specItem)
+    const slot = stackSlot(inout m, inout c, specTy)
+    const lam = lambdaOf(c, item)
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(slot)
+    vals.push(constInt(
+        inout m,
+        inout c,
+        u32Of(c),
+        fmtMode(packed).toU64(),
+        0
+    ))
+    vals.push(constInt(
+        inout m,
+        inout c,
+        u32Of(c),
+        fmtAlign(packed).toU64(),
+        0
+    ))
+    vals.push(constInt(
+        inout m,
+        inout c,
+        usizeOf(c),
+        fmtWidth(packed).toU64(),
+        0
+    ))
+    vals.push(constInt(
+        inout m,
+        inout c,
+        u8Of(c),
+        fmtFill(packed).toU64(),
+        0
+    ))
+    vals.push(constInt(
+        inout m,
+        inout c,
+        i32Of(c),
+        fmtPrecision(packed).toU32().toU64(),
+        0
+    ))
+    vals.push(c.state)
+    const node = callRet(inout m, inout c, lam, vals, voidOf(c))
+    c.state = valOf(inout m, node, 1)
+    return slot
+}
+
+func fmtWriterPtr(w: EVal): u32 {
+    if w.ptr != NO_VAL {
+        return w.ptr
+    }
+    return w.v
+}
+
+func fmtCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    name: Str,
+    wPtr: u32,
+    wTy: TyId,
+    extras: List<u32>,
+    specPtr: u32
+): bool ! Alloc {
+    const item = fmtFunction(c, inout interner, name)
+    if item == NO_ITEM || wPtr == NO_VAL {
+        return false
+    }
+    let mono = NONE_MONO
+    if c.items[item.toUsize()].genericCount > 0 {
+        let args = List<TyId>.withCapacity(1)
+        defer {
+            (move args).free()
+        }
+        args.push(wTy)
+        mono = ensureMonoFreeFunc(
+            inout m,
+            inout c,
+            item,
+            args.asSlice(),
+            inout interner
+        )
+    }
+    const lam = if mono != NONE_MONO {
+        c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+    } else {
+        lambdaOf(c, item)
+    }
+    if lam == NO_VAL {
+        return false
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(wPtr)
+    for i in 0..extras.len() {
+        vals.push(extras.asSlice()[i])
+    }
+    if specPtr != NO_VAL {
+        vals.push(specPtr)
+    }
+    vals.push(c.state)
+    const node = callRet(inout m, inout c, lam, vals, voidOf(c))
+    c.state = valOf(inout m, node, 1)
+    return true
+}
+
+func lowerFmtLiteral(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    wPtr: u32,
+    wTy: TyId,
+    tokIdx: usize,
+    from: usize,
+    to: usize
+) ! Alloc {
+    if to <= from {
+        return
+    }
+    const t = c.toks[tokIdx]
+    let bytes = List<u8>.new()
+    defer {
+        (move bytes).free()
+    }
+    let i = from
+    while i < to {
+        if i + 1 < to && c.src[i] == b'{' && c.src[i + 1] == b'{' {
+            bytes.push(b'{')
+            i += 2
+        } else if i + 1 < to && c.src[i] == b'}' && c.src[i + 1] == b'}' {
+            bytes.push(b'}')
+            i += 2
+        } else {
+            bytes.push(c.src[i])
+            i += 1
+        }
+    }
+    if bytes.len() == 0 {
+        return
+    }
+    const key = tokText(c.src, t)
+    const rod = rodataDeltaBytes(inout m, inout interner, key, bytes)
+    const sl = rodataSlice(inout m, inout c, rod, bytes.len().toU32())
+    const owner = c.pool.get(wTy).data
+    let wb = methodItemOf(c, owner, interner.intern("writeBytes"))
+    if wb == NO_ITEM {
+        const want = interner.intern("writeBytes")
+        for i in 0..c.items.len {
+            const it = c.items[i]
+            if it.ownerItemIdx != NO_ITEM && it.nameSym == want && it.kind == HirItemKind.Func {
+                wb = i.toU32()
+                break
+            }
+        }
+    }
+    if wb == NO_ITEM {
+        return
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(wPtr)
+    vals.push(sl)
+    vals.push(c.state)
+    const node = callRet(inout m, inout c, lambdaOf(c, wb), vals, voidOf(c))
+    c.state = valOf(inout m, node, 1)
+}
+
+func lowerFmtInterp(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    wPtr: u32,
+    wTy: TyId,
+    expr: EVal,
+    packed: u64
+) ! Alloc {
+    const tag = typeTagOf(m, expr.ty)
+    let extras = List<u32>.new()
+    defer {
+        (move extras).free()
+    }
+    if tag == KTY_SLICE {
+        extras.push(expr.v)
+        if fmtWidth(packed) == 0 {
+            const _ = fmtCall(
+                inout m,
+                inout c,
+                inout interner,
+                "writeStr",
+                wPtr,
+                wTy,
+                extras,
+                NO_VAL
+            )
+        } else {
+            const sp = fmtSpecPtr(inout m, inout c, inout interner, packed)
+            const _ = fmtCall(
+                inout m,
+                inout c,
+                inout interner,
+                "writePadded",
+                wPtr,
+                wTy,
+                extras,
+                sp
+            )
+        }
+    } else if tag == KTY_BOOL {
+        extras.push(coerce(inout m, inout c, expr, boolOf(c)))
+        const sp = fmtSpecPtr(inout m, inout c, inout interner, packed)
+        const _ = fmtCall(
+            inout m,
+            inout c,
+            inout interner,
+            "writeBool",
+            wPtr,
+            wTy,
+            extras,
+            sp
+        )
+    } else if tag == KTY_F32 || tag == KTY_F64 {
+        extras.push(coerce(inout m, inout c, expr, f64Of(c)))
+        const sp = fmtSpecPtr(inout m, inout c, inout interner, packed)
+        const _ = fmtCall(
+            inout m,
+            inout c,
+            inout interner,
+            "writeF64",
+            wPtr,
+            wTy,
+            extras,
+            sp
+        )
+    } else if tag == KTY_I8 || tag == KTY_I16 || tag == KTY_I32 || tag == KTY_I64 || tag == KTY_ISIZE {
+        extras.push(coerce(inout m, inout c, expr, i64Of(c)))
+        const sp = fmtSpecPtr(inout m, inout c, inout interner, packed)
+        const _ = fmtCall(
+            inout m,
+            inout c,
+            inout interner,
+            "writeI64",
+            wPtr,
+            wTy,
+            extras,
+            sp
+        )
+    } else {
+        extras.push(coerce(inout m, inout c, expr, scalarOf(c, KTY_U64)))
+        const sp = fmtSpecPtr(inout m, inout c, inout interner, packed)
+        const _ = fmtCall(
+            inout m,
+            inout c,
+            inout interner,
+            "writeU64",
+            wPtr,
+            wTy,
+            extras,
+            sp
+        )
+    }
+}
+
+func lowerFmtString(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    wPtr: u32,
+    wTy: TyId
+) ! Alloc {
+    while pos < c.toks.len && pos < c.endTok {
+        const tk = c.toks[pos].kind
+        if tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid || tk == TokKind.FmtStrEnd {
+            const t = c.toks[pos]
+            let from = t.start
+            let to = t.start + t.len
+            if tk == TokKind.FmtStrStart {
+                from += 2
+            }
+            if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from && c.src[to - 1] == b'{' {
+                to -= 1
+            }
+            if tk == TokKind.FmtStrEnd && to > from && c.src[to - 1] == b'"' {
+                to -= 1
+            }
+            lowerFmtLiteral(
+                inout m,
+                inout c,
+                inout interner,
+                wPtr,
+                wTy,
+                pos,
+                from,
+                to
+            )
+            pos += 1
+            if tk == TokKind.FmtStrEnd {
+                return
+            }
+            continue
+        }
+        let specIdx = pos
+        while specIdx < c.toks.len && specIdx < c.endTok && c.toks[specIdx].kind != TokKind.FmtSpecTok {
+            specIdx += 1
+        }
+        if specIdx >= c.toks.len || specIdx >= c.endTok {
+            pos = c.endTok
+            return
+        }
+        const saved = c.endTok
+        c.endTok = specIdx
+        let expr = lowerExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout pos,
+            1,
+            NO_TY,
+            true
+        )
+        c.endTok = saved
+        const parts = fmtParts(c, specIdx)
+        lowerFmtInterp(inout m, inout c, inout interner, wPtr, wTy, expr, parts)
+        pos = specIdx + 1
+    }
+}
+
+func lowerPrintFmt(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    printName: Str
+): EVal ! Alloc {
+    let fixed = NO_ITEM
+    const fixedSym = interner.intern("FixedWriter")
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == NO_ITEM && it.nameSym == fixedSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
+            fixed = i.toU32()
+        }
+    }
+    if fixed == NO_ITEM {
+        return badE()
+    }
+    const fixedTy = structTyOf(inout m, inout c, fixed)
+    const slot = stackSlot(inout m, inout c, fixedTy)
+    const newItem = methodItemOf(c, fixed, interner.intern("new"))
+    if newItem == NO_ITEM {
+        return badE()
+    }
+    let nvals = List<u32>.new()
+    defer {
+        (move nvals).free()
+    }
+    nvals.push(slot)
+    nvals.push(c.state)
+    const nn = callRet(
+        inout m,
+        inout c,
+        lambdaOf(c, newItem),
+        nvals,
+        voidOf(c)
+    )
+    c.state = valOf(inout m, nn, 1)
+    const fixedSema = c.pool.intern(namedTy(.Aggregate, fixed))
+    lowerFmtString(inout m, inout c, inout interner, inout pos, slot, fixedSema)
+    const asStrSym = interner.intern("asStr")
+    const asStr = methodItemOf(c, fixed, asStrSym)
+    if asStr == NO_ITEM {
+        return badE()
+    }
+    const asLam = lambdaOf(c, asStr)
+    let avals = List<u32>.new()
+    defer {
+        (move avals).free()
+    }
+    avals.push(slot)
+    avals.push(c.state)
+    const an = callRet(
+        inout m,
+        inout c,
+        asLam,
+        avals,
+        internSlice(inout m, u8Of(c), false)
+    )
+    c.state = valOf(inout m, an, 1)
+    const strVal = valOf(inout m, an, 0)
+    const sysWant = interner.intern("sys.rt")
+    let sysIdx: i32 = -1
+    for i in 0..c.mods.len {
+        if c.mods[i].modSym == sysWant {
+            sysIdx = i.toI32()
+        }
+    }
+    if sysIdx >= 0 {
+        const pitem = findModuleFunc(
+            c,
+            sysIdx.toU32(),
+            interner.intern(printName)
+        )
+        if pitem != NO_ITEM {
+            const plam = lambdaOf(c, pitem)
+            let pvals = List<u32>.new()
+            defer {
+                (move pvals).free()
+            }
+            pvals.push(strVal)
+            pvals.push(c.state)
+            const pn = callRet(inout m, inout c, plam, pvals, voidOf(c))
+            c.state = valOf(inout m, pn, 1)
+        }
+    }
+    return badE()
+}
+
 func lowerCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -1864,6 +2448,52 @@ func lowerCall(
     at: usize,
     want: u32
 ): EVal ! Alloc {
+    if callee.member == 0 && callee.sym != 0 {
+        const nm = interner.resolve(callee.sym)
+        let fp = at + 1
+        skipTrivia(c.toks, inout fp)
+        if strEq(nm, "fmtTo") {
+            let w = lowerExpr(
+                inout m,
+                inout c,
+                inout interner,
+                inout fp,
+                1,
+                NO_TY,
+                true
+            )
+            skipTrivia(c.toks, inout fp)
+            if fp < c.toks.len && fp < c.endTok && tokIs(c.src, c.toks, fp, ",") {
+                fp += 1
+                skipTrivia(c.toks, inout fp)
+            }
+            if fp < c.toks.len && fp < c.endTok && c.toks[fp].kind == TokKind.FmtStrStart {
+                let wty = w.placeId
+                if wty == TY_NONE {
+                    wty = semaTyOfKir(inout m, inout c, w.ty)
+                }
+                lowerFmtString(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    inout fp,
+                    fmtWriterPtr(w),
+                    wty
+                )
+            }
+            if fp < c.toks.len && fp < c.endTok && tokIs(c.src, c.toks, fp, ")") {
+                fp += 1
+            }
+            return badE()
+        }
+        if (strEq(nm, "println") || strEq(nm, "print")) && fp < c.toks.len && fp < c.endTok && c.toks[fp].kind == TokKind.FmtStrStart {
+            const _ = lowerPrintFmt(inout m, inout c, inout interner, inout fp, nm)
+            if fp < c.toks.len && fp < c.endTok && tokIs(c.src, c.toks, fp, ")") {
+                fp += 1
+            }
+            return badE()
+        }
+    }
     if callee.member != 0 {
         const tag = castTag(interner.resolve(callee.member))
         if tag != NO_TY {
@@ -2344,9 +2974,12 @@ func finishItemCall(
     if retTy == voidOf(c) || retTy == NO_TY {
         return valE(voidOf(c), c.voidVal)
     }
-    return valE(retTy, valOf(inout m, n, 0))
+    let out = valE(retTy, valOf(inout m, n, 0)) // Keep the declared sema type on scalar call results. Without it an
+    // enum-returning call loses its TyKind and a following `.Variant`
+    // comparison falls back to the first enum that happens to own the name.
+    out.placeId = c.items[item.toUsize()].retTy
+    return out
 }
-
 func paramValueTyForCall(
     inout m: KirModule,
     inout c: LCtx,
