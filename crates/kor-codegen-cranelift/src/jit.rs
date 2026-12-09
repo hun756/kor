@@ -66,6 +66,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_file_write",
         kor_rt_file_write as *const () as *const u8,
     );
+    builder.symbol("kor_rt_is_dir", kor_rt_is_dir as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_list_kr_files",
+        kor_rt_list_kr_files as *const () as *const u8,
+    );
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -259,6 +264,60 @@ unsafe extern "C" fn kor_rt_file_write(
         Ok(()) => i64::try_from(data_len).unwrap_or(-1),
         Err(_) => -1,
     }
+}
+
+fn collect_kr_files(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "kr") {
+                out.push(path.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    files.sort();
+    files
+}
+
+unsafe extern "C" fn kor_rt_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
+    let Some(path) = raw_path(path_ptr, path_len) else {
+        return 0;
+    };
+    if path.is_dir() { 1 } else { 0 }
+}
+
+/// Writes the sorted, newline-separated `.kr` paths under `dir` into `dst`.
+/// A null `dst` is a size query and returns the needed byte count; `-1` means
+/// the path is not a directory, `-2` an invalid path, `-3` a short buffer.
+unsafe extern "C" fn kor_rt_list_kr_files(
+    dir_ptr: *const u8,
+    dir_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(dir) = raw_path(dir_ptr, dir_len) else {
+        return -2;
+    };
+    if !dir.is_dir() {
+        return -1;
+    }
+    let text = collect_kr_files(&dir).join("\n").into_bytes();
+    if dst.is_null() {
+        return i64::try_from(text.len()).unwrap_or(-2);
+    }
+    if cap < text.len() {
+        return -3;
+    }
+    // SAFETY: `dst` is writable for `cap` bytes and `text.len() <= cap`.
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len()) };
+    i64::try_from(text.len()).unwrap_or(-2)
 }
 
 impl JitCompiledModule {
@@ -508,6 +567,58 @@ pub extern "C" fn kor_rt_file_write(
         Ok(()) => i64::try_from(data_len).unwrap_or(-1),
         Err(_) => -1,
     }
+}
+
+fn shim_collect_kr_files(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "kr") {
+                out.push(path.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    files.sort();
+    files
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
+    let Some(path) = shim_path(path_ptr, path_len) else {
+        return 0;
+    };
+    if path.is_dir() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_list_kr_files(
+    dir_ptr: *const u8,
+    dir_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Some(dir) = shim_path(dir_ptr, dir_len) else {
+        return -2;
+    };
+    if !dir.is_dir() {
+        return -1;
+    }
+    let text = shim_collect_kr_files(&dir).join("\n").into_bytes();
+    if dst.is_null() {
+        return i64::try_from(text.len()).unwrap_or(-2);
+    }
+    if cap < text.len() {
+        return -3;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len()) };
+    i64::try_from(text.len()).unwrap_or(-2)
 }
 
 //__KOR_MAIN__
