@@ -28,6 +28,11 @@ workspace "kor1" {
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
+    layer query {
+        modules = ["query.db"]
+        allow = ["std", "syntax", "hir", "ws", "sema"]
+        ceilings = ["-Io", "-Fs"]
+    }
     layer kir {
         modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower"]
         allow = ["std", "syntax", "hir", "sema"]
@@ -40,6 +45,6 @@ workspace "kor1" {
     }
     layer app {
         modules = ["app.loader", "app.main"]
-        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "kir", "fmt"]
+        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt"]
     }
 }

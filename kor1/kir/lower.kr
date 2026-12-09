@@ -15,11 +15,8 @@ module kir.lower
 import std.str { Str, StrBuf }
 import std.list { List }
 import std.interner { Interner }
-import syntax.kind { NodeKind, TokKind NO_NODE,
-}
-import syntax.tree { SyntaxTree,
-    findChildKind,
-}
+import syntax.kind { NodeKind, TokKind, NO_NODE }
+import syntax.tree { SyntaxTree, findChildKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
 import hir.types { HirItemKind }
 import sema.model { ParamMode, SemaProgram }
@@ -173,18 +170,12 @@ export func beginWorkspaceKir(
 // so imported constants (e.g. `TY_NONE` from `sema.ty`) resolve regardless of BFS order.
 export func trackWorkspaceMetaConsts(
     inout ctx: KirEmitCtx,
-    src: Str,
-    tree: SyntaxTree,
+    mv: ModView,
     prog: SemaProgram,
     modIdx: u32
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        const mv = ModView {
-            src: src,
-            toks: tree.tokens.asSlice(),
-            nodes: tree.nodes.asSlice()
-        }
         ctx.c.endTok = mv.toks.len
         trackMetaConsts(inout ctx.c, mv)
     }
@@ -194,21 +185,14 @@ export func trackWorkspaceMetaConsts(
 // own source and CST. Any module may be lowered in any order and exactly once.
 export func lowerWorkspaceModule(
     inout ctx: KirEmitCtx,
-    src: Str,
-    tree: SyntaxTree,
+    mv: ModView,
     prog: SemaProgram,
     modIdx: u32,
     inout interner: Interner
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        const mv = ModView {
-            src: src,
-            toks: tree.tokens.asSlice(),
-            nodes: tree.nodes.asSlice()
-        }
         ctx.c.endTok = mv.toks.len
-        trackMetaConsts(inout ctx.c, mv)
         lowerModuleFunctions(inout ctx.m, inout ctx.c, inout interner, modIdx, mv)
     }
 }
@@ -231,21 +215,14 @@ export func moduleHasUnloweredMono(inout ctx: KirEmitCtx, modIdx: u32): bool {
 
 export func lowerWorkspaceMonoModule(
     inout ctx: KirEmitCtx,
-    src: Str,
-    tree: SyntaxTree,
+    mv: ModView,
     prog: SemaProgram,
     modIdx: u32,
     inout interner: Interner
 ) ! Alloc {
     attachProgram(inout ctx.c, prog, modIdx)
     if modIdx.toUsize() < ctx.c.mods.len {
-        const mv = ModView {
-            src: src,
-            toks: tree.tokens.asSlice(),
-            nodes: tree.nodes.asSlice()
-        }
         ctx.c.endTok = mv.toks.len
-        trackMetaConsts(inout ctx.c, mv)
         lowerModuleMonoMethods(inout ctx.m, inout ctx.c, inout interner, modIdx, mv)
     }
 }
@@ -261,8 +238,7 @@ export func finishWorkspaceKir(move ctx: KirEmitCtx): KirModule ! Alloc {
 // Single-module entry point, unchanged in behaviour: the module is its own entry
 // module, so the prefix is empty and every lambda keeps its bare name.
 export func lowerProgramToKir(
-    src: Str,
-    tree: SyntaxTree,
+    mv: ModView,
     prog: SemaProgram,
     modIdx: u32,
     inout interner: Interner
@@ -278,12 +254,6 @@ export func lowerProgramToKir(
     initTypes(inout m, inout c)
     seedGenericTypes(inout m, inout c, inout interner)
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
-    const toks = tree.tokens.asSlice()
-    const mv = ModView {
-        src: src,
-        toks: toks,
-        nodes: tree.nodes.asSlice()
-    }
     c.endTok = mv.toks.len
     trackMetaConsts(inout c, mv)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)
@@ -1092,126 +1062,23 @@ func returnTok(w: Str): bool => switch w {
 }
 
 // ------------------------------------------------------------------ CST lookup
-// A free function's FuncDecl hangs off the SourceFile node; a method's hangs off
-// its owner's Struct/Class/LinearClass node. Splitting the two is what keeps a
-// method from being matched against a same-named free function.
+// HIR lowering records each declaration's CST node index on the item itself
+// (`cstNodeId`, copied verbatim into SemaItem), so the function node for an
+// item is a direct O(1) lookup -- no name scans over the module's CST.
 func funcNodeForItem(c: LCtx, itemIdx: u32, mv: ModView): usize ! Alloc {
     const idx = itemIdx.toUsize()
-    const it = c.items[idx]
-    if it.ownerItemIdx == NO_ITEM {
-        return funcNodeFor(c, it.nameSym, mv)
-    }
-    const ownerIdx = it.ownerItemIdx.toUsize()
-    if ownerIdx >= c.items.len {
+    if idx >= c.items.len {
         return mv.nodes.len
     }
-    const owner = c.items[ownerIdx]
-    const typeNode = typeNodeFor(c, owner.nameSym, declNodeKind(owner.kind), mv)
-    if typeNode >= mv.nodes.len {
+    const nid = c.items[idx].cstNodeId
+    if nid == NO_NODE {
         return mv.nodes.len
     }
-    return childFuncNode(c, typeNode, it.nameSym, mv)
-}
-
-// The CST node a container item was built from. kor1's hir lowering keeps these in
-// lockstep (hir.lower::declKindOf), so the mapping needs no token scan.
-func declNodeKind(k: HirItemKind): NodeKind => switch k {
-    HirItemKind.Struct => NodeKind.StructDecl
-    HirItemKind.Class => NodeKind.ClassDecl
-    HirItemKind.LinearClass => NodeKind.LinearClassDecl
-    HirItemKind.OwnedClass => NodeKind.OwnedClassDecl
-    HirItemKind.ViewStruct => NodeKind.ViewStructDecl
-    _ => NodeKind.ErrorNode
-}
-
-func funcNodeFor(c: LCtx, nameSym: u32, mv: ModView): usize ! Alloc {
-    const nodes = mv.nodes
-    for i in 0..nodes.len {
-        const n = nodes[i]
-        if n.kind != NodeKind.FuncDecl {
-            continue
-        }
-        if n.parent != ROOT_NODE {
-            continue
-        }
-        if declNameSym(c, i, mv) == nameSym {
-            return i
-        }
+    const ni = nid.toUsize()
+    if ni >= mv.nodes.len {
+        return mv.nodes.len
     }
-    return nodes.len
-}
-
-func typeNodeFor(c: LCtx, nameSym: u32, want: NodeKind, mv: ModView): usize ! Alloc {
-    const nodes = mv.nodes
-    for i in 0..nodes.len {
-        const n = nodes[i]
-        if n.kind != want {
-            continue
-        }
-        if n.parent != ROOT_NODE {
-            continue
-        }
-        if declNameAfter(c, i, typeKeyword(want), mv) == nameSym {
-            return i
-        }
-    }
-    return nodes.len
-}
-
-// The keyword that introduces each container node. `linear class` and `class`
-// share theirs, and the name is the token right after it, so `linear` never has to
-// be recognised here. Returning a literal per arm keeps the comparison in
-// `declNameAfter` on token text, which Stage-0 lowers; an empty-string sentinel
-// would make `kw == ""` a slice comparison in the ABI.
-func typeKeyword(k: NodeKind): Str => switch k {
-    NodeKind.StructDecl => "struct"
-    NodeKind.ClassDecl => "class"
-    NodeKind.LinearClassDecl => "class"
-    NodeKind.OwnedClassDecl => "class"
-    NodeKind.ViewStructDecl => "struct"
-    _ => "class"
-}
-
-func childFuncNode(c: LCtx, parentIdx: usize, nameSym: u32, mv: ModView): usize ! Alloc {
-    const nodes = mv.nodes
-    const end = nodes[parentIdx].firstTok + nodes[parentIdx].tokCount
-    let i = parentIdx + 1
-    while i < nodes.len && nodes[i].firstTok < end {
-        const n = nodes[i]
-        if n.kind == NodeKind.FuncDecl && n.parent == parentIdx.toU32() && declNameSym(
-            c,
-            i, mv) == nameSym {
-            return i
-        }
-        i += 1
-    }
-    return nodes.len
-}
-
-func declNameSym(c: LCtx, nodeIdx: usize, mv: ModView): u32 ! Alloc => declNameAfter(
-    c,
-    nodeIdx,
-    "func", mv)
-
-// The identifier token following the declaration keyword, or 0. Matching on the
-// keyword rather than on position keeps `export`, `inline` and `move func` out of
-// the way without a grammar walk.
-func declNameAfter(c: LCtx, nodeIdx: usize, kw: Str, mv: ModView): u32 ! Alloc {
-    const n = mv.nodes[nodeIdx]
-    const stop = n.firstTok + n.tokCount
-    let i = n.firstTok
-    while i < stop && i < mv.toks.len {
-        if tokIs(mv.src, mv.toks, i, kw) {
-            let j = i + 1
-            skipTrivia(mv.toks, inout j)
-            if j < mv.toks.len && j < stop {
-                return mv.toks[j].sym
-            }
-            return 0
-        }
-        i += 1
-    }
-    return 0
+    return ni
 }
 
 // ------------------------------------------------------------------ meta const folding
@@ -1284,19 +1151,12 @@ func itemByName(c: LCtx, nameSym: u32): u32 {
 }
 
 func firstChildBlock(c: LCtx, parentIdx: usize, mv: ModView): usize ! Alloc {
-    // NOTE: intentionally a linear scan, not findChildKind: the child-chain
-    // version miscompiles under the gen12 kir backend in full-program builds
-    // (returns wrong block indices), while this scan is exact.
-    const nodes = mv.nodes
-    const end = nodes[parentIdx].firstTok + nodes[parentIdx].tokCount
-    let i = parentIdx + 1
-    while i < nodes.len && nodes[i].firstTok < end {
-        if nodes[i].parent == parentIdx.toU32() && nodes[i].kind == NodeKind.Block {
-            return i
-        }
-        i += 1
+    const hit = findChildKind(mv.nodes, parentIdx.toU32(), NodeKind.Block)
+    return if hit == NO_NODE {
+        mv.nodes.len
+    } else {
+        hit.toUsize()
     }
-    return nodes.len
 }
 
 // Index of the depth-zero `=>` in an expression-bodied function, else the end.
