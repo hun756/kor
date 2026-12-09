@@ -1609,6 +1609,7 @@ fn checks_workspaces_with_kor1_sema() {
     // The kor1 tree itself: every module loads and no diagnostic fires.
     let check = Command::new(&exe)
         .arg("check")
+        .arg("--machine")
         .arg(root.join("kor1/main.kr"))
         .output()
         .unwrap();
@@ -1643,6 +1644,7 @@ fn checks_workspaces_with_kor1_sema() {
     ] {
         let check = Command::new(&exe)
             .arg("check")
+            .arg("--machine")
             .arg(root.join(relative))
             .output()
             .unwrap();
@@ -1670,6 +1672,7 @@ fn checks_workspaces_with_kor1_sema() {
         copy_sanitized(&source, &temp);
         let check = Command::new(&exe)
             .arg("check")
+            .arg("--machine")
             .arg(temp.join("main.kr"))
             .output()
             .unwrap();
@@ -1711,6 +1714,7 @@ fn checks_workspaces_with_kor1_sema() {
         .unwrap();
         let check = Command::new(&exe)
             .arg("check")
+            .arg("--machine")
             .arg(temp.join(format!("{name}.kr")))
             .output()
             .unwrap();
@@ -1748,6 +1752,7 @@ fn checks_workspaces_with_kor1_sema() {
     );
     let check = Command::new(&exe)
         .arg("check")
+        .arg("--machine")
         .arg(wall.join("main.kr"))
         .output()
         .unwrap();
@@ -1767,6 +1772,7 @@ fn checks_workspaces_with_kor1_sema() {
     // A missing entry file is reported separately from parse failures.
     let missing = Command::new(&exe)
         .arg("check")
+        .arg("--machine")
         .arg(root.join("kor1/does_not_exist.kr"))
         .output()
         .unwrap();
@@ -1778,6 +1784,7 @@ fn checks_workspaces_with_kor1_sema() {
     std::fs::write(&broken, "func ( { @").unwrap();
     let broken_check = Command::new(&exe)
         .arg("check")
+        .arg("--machine")
         .arg(&broken)
         .output()
         .unwrap();
@@ -2572,6 +2579,7 @@ fn bootstraps_kor1_standalone_stage1_to_stage2_to_stage3() {
 
     let check_s3 = Command::new(&kor1_s3)
         .arg("check")
+        .arg("--machine")
         .arg(&kor1_main)
         .output()
         .unwrap();
@@ -2830,6 +2838,7 @@ fn bootstraps_kor1_from_portable_kbc_seed() {
 
     let check = Command::new(&s2)
         .arg("check")
+        .arg("--machine")
         .arg(&kor1_main)
         .output()
         .unwrap();
