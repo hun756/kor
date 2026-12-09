@@ -1,0 +1,327 @@
+// Flat-arena query database (RFC-0015 §2.1/§2.3): every workspace file is
+// parsed exactly once (Q1) into shared primitive arenas, and per-file slices
+// hand out zero-copy 0-based views of that file's own tokens/nodes. No
+// List<SyntaxTree> is ever held — `List<T>.free()` runs no element
+// destructor, so a list of owned trees would leak every tree's buffers.
+// Q2 (Barrier 1) hashes only the signature tokens of a file: trivia and
+// Block/ArrowBody spans are excluded, so a body-only or comment-only edit
+// keeps the same item-tree hash and dependents skip re-checking entirely.
+@profile(.native)
+module query.db
+
+import std.list { List }
+import std.str { Str, StrBuf }
+import std.interner { Interner }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
+import syntax.tree { firstChildOf, nextSiblingOf, verifyLossless }
+import syntax.parser { parseFile }
+
+meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
+meta const FNV_PRIME: u64 = 0x100000001B3
+meta const NO_MOD: u32 = 0xFFFFFFFF
+
+export struct FileId {
+    export raw: u32
+}
+
+export struct FileSlot {
+    export pathStart: usize
+    export pathLen: usize
+    export srcStart: usize
+    export srcLen: usize
+    export tokStart: usize
+    export tokLen: usize
+    export nodeStart: usize
+    export nodeLen: usize
+    export diagStart: usize
+    export diagLen: usize
+    export modIdx: u32
+    export errorCount: i32
+    export losslessOk: bool
+    export itemTreeHash: u64
+}
+
+func fnvByte(h: u64, b: u8): u64 => (h ^ b.toU64()) *% FNV_PRIME
+
+func tokIsTrivia(k: TokKind): bool => switch k {
+    TokKind.Whitespace,
+    TokKind.Newline,
+    TokKind.LineComment,
+    TokKind.DocComment,
+    TokKind.BlockComment => true
+    _ => false
+}
+
+// FNV-1a over every non-trivia token outside Block/ArrowBody spans: module
+// path, import lists and declaration signatures (containers keep their field
+// and method signatures; only bodies drop out).
+func itemTreeHashOf(src: Str, toks: Token[], nodes: SyntaxNode[]): u64 ! Alloc {
+    let h = FNV_OFFSET
+    if nodes.len == 0 {
+        return h
+    }
+    let spans = List<usize>.new()
+    defer {
+        (move spans).free()
+    }
+    for i in 1..nodes.len {
+        const k = nodes[i].kind
+        if k == NodeKind.Block || k == NodeKind.ArrowBody {
+            spans.push(nodes[i].firstTok)
+            spans.push(nodes[i].firstTok + nodes[i].tokCount)
+        }
+    }
+    const spanArr = spans.asSlice()
+    for ti in 0..toks.len {
+        const t = toks[ti]
+        if tokIsTrivia(t.kind) {
+            continue
+        }
+        let inBody = false
+        let si: usize = 0
+        while si + 1 < spanArr.len {
+            if ti >= spanArr[si] && ti < spanArr[si + 1] {
+                inBody = true
+                break
+            }
+            si += 2
+        }
+        if inBody {
+            continue
+        }
+        h = fnvByte(h, t.kind.toU8())
+        for b in 0..t.len {
+            h = fnvByte(h, src[t.start + b])
+        }
+    }
+    return h
+}
+
+export owned class QueryDb {
+    export paths: StrBuf
+    export sources: StrBuf
+    export allTokens: List<Token>
+    export allNodes: List<SyntaxNode>
+    export allDiagCodes: List<u32>
+    export allDiagStarts: List<u32>
+    export files: List<FileSlot>
+    export q1ParseRuns: u32
+    export q2ItemTreeRuns: u32
+    export q2EarlyCutoffs: u32
+
+    export static func new(): QueryDb ! Alloc {
+        return QueryDb {
+            paths: StrBuf.new(),
+            sources: StrBuf.new(),
+            allTokens: List<Token>.withCapacity(256),
+            allNodes: List<SyntaxNode>.withCapacity(256),
+            allDiagCodes: List<u32>.withCapacity(4),
+            allDiagStarts: List<u32>.withCapacity(4),
+            files: List<FileSlot>.withCapacity(8),
+            q1ParseRuns: 0,
+            q2ItemTreeRuns: 0,
+            q2EarlyCutoffs: 0
+        }
+    }
+    export inout func drop() {
+        (move this.paths).free()
+        (move this.sources).free()
+        (move this.allTokens).free()
+        (move this.allNodes).free()
+        (move this.allDiagCodes).free()
+        (move this.allDiagStarts).free()
+        (move this.files).free()
+    }
+    export func fileCount(): usize => this.files.len()
+    export func slotAt(id: FileId): FileSlot {
+        const idx = id.raw.toUsize()
+        if idx >= this.files.len() {
+            return FileSlot {
+                pathStart: 0,
+                pathLen: 0,
+                srcStart: 0,
+                srcLen: 0,
+                tokStart: 0,
+                tokLen: 0,
+                nodeStart: 0,
+                nodeLen: 0,
+                diagStart: 0,
+                diagLen: 0,
+                modIdx: NO_MOD,
+                errorCount: 0,
+                losslessOk: false,
+                itemTreeHash: FNV_OFFSET
+            }
+        }
+        return this.files.asSlice()[idx]
+    }
+    export inout func setModIdx(id: FileId, modIdx: u32) {
+        const idx = id.raw.toUsize()
+        if idx < this.files.len() {
+            let slot = this.files.asSlice()[idx]
+            slot.modIdx = modIdx
+            const _ = this.files.set(idx, slot)
+        }
+    }
+    // Appends one parsed file's payload to the arenas and returns its slot
+    // skeleton (modIdx/hash filled by the caller). Pure appends: existing
+    // slots and their ranges never move.
+    inout func appendPayload(
+        src: Str,
+        toks: Token[],
+        nodes: SyntaxNode[],
+        codes: u32[],
+        starts: u32[]
+    ): FileSlot ! Alloc {
+        const srcStart = this.sources.len()
+        this.sources.pushStr(src)
+        const tokStart = this.allTokens.len()
+        for i in 0..toks.len {
+            this.allTokens.push(toks[i])
+        }
+        const nodeStart = this.allNodes.len()
+        for i in 0..nodes.len {
+            this.allNodes.push(nodes[i])
+        }
+        const diagStart = this.allDiagCodes.len()
+        for i in 0..codes.len {
+            this.allDiagCodes.push(codes[i])
+        }
+        for i in 0..starts.len {
+            this.allDiagStarts.push(starts[i])
+        }
+        const srcLen = src.len
+        const tokLen = toks.len
+        const nodeLen = nodes.len
+        const diagLen = codes.len
+        return FileSlot {
+            pathStart: 0,
+            pathLen: 0,
+            srcStart: srcStart,
+            srcLen: srcLen,
+            tokStart: tokStart,
+            tokLen: tokLen,
+            nodeStart: nodeStart,
+            nodeLen: nodeLen,
+            diagStart: diagStart,
+            diagLen: diagLen,
+            modIdx: NO_MOD,
+            errorCount: 0,
+            losslessOk: false,
+            itemTreeHash: FNV_OFFSET
+        }
+    }
+    // Q1: parse once, verify lossless, copy into the flat arenas. The
+    // temporary SyntaxTree drops at scope end; the slot keeps its hash.
+    export inout func parseFileInto(
+        path: Str,
+        src: Str,
+        inout interner: Interner
+    ): FileId ! Alloc {
+        this.q1ParseRuns += 1
+        const tree = parseFile(src, inout interner)
+        const ec = tree.errorCount + 0
+        const ok = verifyLossless(src, tree)
+        let slot = this.appendPayload(
+            src,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice(),
+            tree.diagCodes.asSlice(),
+            tree.diagStarts.asSlice())
+        const pathStart = this.paths.len()
+        this.paths.pushStr(path)
+        slot.pathStart = pathStart
+        slot.pathLen = path.len
+        slot.errorCount = ec
+        slot.losslessOk = ok
+        slot.itemTreeHash = itemTreeHashOf(
+            src,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice())
+        const fileTotal = this.files.len()
+        const fidRaw = fileTotal.toU32()
+        this.files.push(slot)
+        let fidOut = FileId { raw: 0 }
+        fidOut.raw = fidRaw
+        return fidOut
+    }
+    // Q2 Barrier 1: re-parse `newSrc`, move the slot to the fresh ranges and
+    // report whether the item-tree hash survived (body/comment-only edit).
+    // Superseded ranges stay in the arenas until drop(); slots never move.
+    export inout func updateFileAndCutoff(
+        id: FileId,
+        newSrc: Str,
+        inout interner: Interner
+    ): bool ! Alloc {
+        this.q1ParseRuns += 1
+        const tree = parseFile(newSrc, inout interner)
+        const ec = tree.errorCount + 0
+        const ok = verifyLossless(newSrc, tree)
+        this.q2ItemTreeRuns += 1
+        const newHash = itemTreeHashOf(
+            newSrc,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice())
+        const idx = id.raw.toUsize()
+        if idx >= this.files.len() {
+            return false
+        }
+        const old = this.files.asSlice()[idx]
+        let slot = this.appendPayload(
+            newSrc,
+            tree.tokens.asSlice(),
+            tree.nodes.asSlice(),
+            tree.diagCodes.asSlice(),
+            tree.diagStarts.asSlice())
+        slot.pathStart = old.pathStart
+        slot.pathLen = old.pathLen
+        slot.modIdx = old.modIdx
+        slot.errorCount = ec
+        slot.losslessOk = ok
+        slot.itemTreeHash = newHash
+        const _ = this.files.set(idx, slot)
+        if newHash == old.itemTreeHash {
+            this.q2EarlyCutoffs += 1
+            return true
+        }
+        return false
+    }
+    // Q2: recompute (and store) one file's item-tree hash from its arena
+    // slices.
+    export inout func computeItemTreeHash(id: FileId): u64 ! Alloc {
+        this.q2ItemTreeRuns += 1
+        const src = this.srcSlice(id)
+        const h = itemTreeHashOf(src, this.tokSlice(id), this.nodeSlice(id))
+        const idx = id.raw.toUsize()
+        if idx < this.files.len() {
+            let slot = this.files.asSlice()[idx]
+            slot.itemTreeHash = h
+            const _ = this.files.set(idx, slot)
+        }
+        return h
+    }
+    export func pathSlice(id: FileId): Str {
+        const s = this.slotAt(id)
+        return this.paths.asStr()[s.pathStart..s.pathStart + s.pathLen]
+    }
+    export func srcSlice(id: FileId): Str {
+        const s = this.slotAt(id)
+        return this.sources.asStr()[s.srcStart..s.srcStart + s.srcLen]
+    }
+    export func tokSlice(id: FileId): Token[] {
+        const s = this.slotAt(id)
+        return this.allTokens.asSlice()[s.tokStart..s.tokStart + s.tokLen]
+    }
+    export func nodeSlice(id: FileId): SyntaxNode[] {
+        const s = this.slotAt(id)
+        return this.allNodes.asSlice()[s.nodeStart..s.nodeStart + s.nodeLen]
+    }
+    export func diagCodeSlice(id: FileId): u32[] {
+        const s = this.slotAt(id)
+        return this.allDiagCodes.asSlice()[s.diagStart..s.diagStart + s.diagLen]
+    }
+    export func diagStartSlice(id: FileId): u32[] {
+        const s = this.slotAt(id)
+        return this.allDiagStarts.asSlice()[s.diagStart..s.diagStart + s.diagLen]
+    }
+}
