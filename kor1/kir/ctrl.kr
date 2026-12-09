@@ -5387,19 +5387,19 @@ func lowerStmtNode(
         return badE()
     }
     if kind == NodeKind.GuardStmt {
-        return lowerGuardSpan(inout m, inout c, inout interner, stmtId, mv)
+        return lowerGuardNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.WhileStmt {
-        return lowerWhileSpan(inout m, inout c, inout interner, stmtId, false, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, mv)
     }
     if kind == NodeKind.LoopExpr {
-        return lowerWhileSpan(inout m, inout c, inout interner, stmtId, true, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, true, mv)
     }
     if kind == NodeKind.ForStmt {
-        return lowerForSpan(inout m, inout c, inout interner, stmtId, mv)
+        return lowerForNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.IfExpr {
-        return lowerIfSpan(
+        return lowerIfNode(
             inout m,
             inout c,
             inout interner,
@@ -5433,7 +5433,7 @@ func lowerStmtNode(
         return badE()
     }
     if kind == NodeKind.ThrowStmt {
-        return lowerThrowSpan(inout m, inout c, inout interner, stmtId, mv)
+        return lowerThrowNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.ExprStmt {
         const exprId = firstChildOf(mv.nodes, stmtId)
@@ -5996,6 +5996,24 @@ func lowerExprNode(
     }
     if kind == NodeKind.IndexOrSliceExpr {
         return lowerIndexSliceNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.IfExpr {
+        return lowerIfNode(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.Block {
+        return lowerBlockNode(
             inout m,
             inout c,
             inout interner,
@@ -7345,6 +7363,687 @@ func lowerUnitConstructNode(
         }
     }
     return valE(bt, coerce(inout m, inout c, arg, bt))
+}
+
+func escapeFlagsNode(mv: ModView, nodeId: u32): u32 {
+    let flags: u32 = 0
+    const k = mv.nodes[nodeId.toUsize()].kind
+    if k == NodeKind.ReturnStmt || k == NodeKind.ThrowStmt || k == NodeKind.TryExpr {
+        flags = flags | 1
+    } else if k == NodeKind.BreakStmt {
+        flags = flags | 2
+    } else if k == NodeKind.ContinueStmt {
+        flags = flags | 4
+    }
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        flags = flags | escapeFlagsNode(mv, child)
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return flags
+}
+
+func runLoopBodyNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    bodyId: u32,
+    brk: u32,
+    cont: u32, mv: ModView) ! Alloc {
+    const savedRet = c.mayReturn
+    const savedBrk = c.mayBreak
+    const savedCont = c.mayContinue
+    const snapEntry = ownedStateSnapshot(inout c)
+    const scan = escapeFlagsNode(mv, bodyId)
+    if (scan & 1) != 0 {
+        c.mayReturn = true
+    }
+    if (scan & 2) != 0 {
+        c.mayBreak = true
+    }
+    if (scan & 4) != 0 {
+        c.mayContinue = true
+    }
+    const scope = bindScope(c)
+    loopPush(inout c, brk, cont)
+    if mv.nodes[bodyId.toUsize()].kind == NodeKind.Block {
+        const _ = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            NO_TY,
+            false, mv)
+    } else {
+        const _ = lowerStmtNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            NO_TY,
+            false, mv)
+    }
+    loopPop(inout c)
+    bindRestore(inout c, scope)
+    c.mayBreak = savedBrk
+    c.mayContinue = savedCont
+    c.mayReturn = savedRet || c.mayReturn
+    ownedStateJoinSnap(inout c, snapEntry)
+}
+
+func lowerWhileNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    bareLoop: bool, mv: ModView): EVal ! Alloc {
+    ensureRetFlag(inout m, inout c)
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    clearFlags(inout m, inout c, brk, cont)
+    const baseState = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    if bareLoop {
+        const bodyId = firstChildOf(mv.nodes, nodeId)
+        if bodyId != NO_NODE {
+            runLoopBodyNode(
+                inout m,
+                inout c,
+                inout interner,
+                bodyId,
+                brk,
+                cont, mv)
+        }
+        const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
+        setResults2(inout m, bodyReg, c.state, bareNext)
+    } else {
+        const condId = firstChildOf(mv.nodes, nodeId)
+        let condE = badE()
+        if condId != NO_NODE {
+            condE = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                condId,
+                boolOf(c),
+                true, mv)
+        }
+        const cond = coerce(inout m, inout c, condE, boolOf(c))
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const ownedBeforeBody = c.ownedCount
+        const snap0 = ownedStateSnapshot(inout c)
+        const bodyId = nextSiblingOf(mv.nodes, condId)
+        if bodyId != NO_NODE {
+            runLoopBodyNode(
+                inout m,
+                inout c,
+                inout interner,
+                bodyId,
+                brk,
+                cont, mv)
+        }
+        const snapThen = ownedStateSnapshot(inout c)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
+        ownedStateRestorePrefix(inout c, snap0)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        ownedStateJoinSnap(inout c, snapThen)
+        const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        const whileNext = loopContinue(inout m, inout c, brk, cond)
+        setResults2(inout m, bodyReg, c.state, whileNext)
+    }
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    return badE()
+}
+
+func rangeOpTokOf(mv: ModView, nodeId: u32): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    while i < stop && i < mv.toks.len {
+        const txt = tokText(mv.src, mv.toks[i])
+        if strEq(txt, "..") || strEq(txt, "..=") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func lowerForNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    let nameSym: u32 = 0
+    let ti = node.firstTok + 1
+    let stop = node.firstTok + node.tokCount
+    while ti < stop && ti < mv.toks.len {
+        if mv.toks[ti].kind == TokKind.Ident {
+            nameSym = mv.toks[ti].sym
+            break
+        }
+        ti += 1
+    }
+    const iterId = firstChildOf(mv.nodes, nodeId)
+    if iterId == NO_NODE {
+        return badE()
+    }
+    const bodyId = nextSiblingOf(mv.nodes, iterId)
+    let start = badE()
+    let endE = badE()
+    let incl = false
+    if mv.nodes[iterId.toUsize()].kind == NodeKind.RangeExpr {
+        const opTok = rangeOpTokOf(mv, iterId)
+        const rEnd = mv.nodes[iterId.toUsize()].firstTok + mv.nodes[iterId.toUsize()].tokCount
+        if opTok < rEnd && opTok < mv.toks.len {
+            incl = strEq(tokText(mv.src, mv.toks[opTok]), "..=")
+        }
+        const rc1 = firstChildOf(mv.nodes, iterId)
+        let startId = NO_NODE
+        let endId = NO_NODE
+        if rc1 != NO_NODE {
+            const rc1n = mv.nodes[rc1.toUsize()]
+            if rc1n.firstTok < opTok {
+                startId = rc1
+                endId = nextSiblingOf(mv.nodes, rc1)
+            } else {
+                endId = rc1
+            }
+        }
+        if startId != NO_NODE {
+            start = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                startId,
+                NO_TY,
+                true, mv)
+        }
+        if endId != NO_NODE {
+            endE = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                endId,
+                operandHint(start),
+                true, mv)
+        }
+    } else {
+        start = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            iterId,
+            NO_TY,
+            true, mv)
+    }
+    let loopTy = NO_TY
+    if start.lit != LIT_NONE && endE.ty != NO_TY {
+        loopTy = endE.ty
+    } else if start.ty != NO_TY {
+        loopTy = start.ty
+    } else {
+        loopTy = endE.ty
+    }
+    if loopTy == NO_TY || !isIntTy(inout m, loopTy) {
+        loopTy = i32Of(c)
+    }
+    const startV = coerce(inout m, inout c, start, loopTy)
+    const endV = coerce(inout m, inout c, endE, loopTy)
+    ensureRetFlag(inout m, inout c)
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cur = allocSlotIdx(inout m, inout c, 0, loopTy)
+    const bind = allocSlotIdx(inout m, inout c, nameSym, loopTy)
+    storeSlotIdx(inout m, inout c, cur, startV)
+    storeSlotIdx(inout m, inout c, bind, startV)
+    clearFlags(inout m, inout c, brk, cont)
+    const baseState = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    const scope = bindScope(c)
+    if nameSym != 0 {
+        bindPush(inout c, nameSym, bind)
+    }
+    const curV = loadSlotIdx(inout m, inout c, cur)
+    const cond = cmpOp(
+        inout m,
+        inout c,
+        if incl {
+            KOP_CMP_SLE
+        } else {
+            KOP_CMP_SLT
+        },
+        curV,
+        endV
+    )
+    storeSlotIdx(inout m, inout c, bind, curV)
+    const st0 = c.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    const ownedBeforeBody = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout c)
+    if bodyId != NO_NODE {
+        runLoopBodyNode(
+            inout m,
+            inout c,
+            inout interner,
+            bodyId,
+            brk,
+            cont, mv)
+    }
+    const snapThen = ownedStateSnapshot(inout c)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
+    ownedStateRestorePrefix(inout c, snap0)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+    let next = loopContinue(inout m, inout c, brk, cond)
+    if incl {
+        next = boolAnd(
+            inout m,
+            inout c,
+            next,
+            cmpOp(inout m, inout c, KOP_CMP_NE, curV, endV)
+        )
+    }
+    const one = constInt(inout m, inout c, loopTy, 1, 0)
+    storeSlotIdx(
+        inout m,
+        inout c,
+        cur,
+        binOp(inout m, inout c, KOP_ADD_WRAP, curV, one, loopTy)
+    )
+    setResults2(inout m, bodyReg, c.state, next)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    return badE()
+}
+
+func constBindingName(mv: ModView, bindId: u32): u32 {
+    const n = mv.nodes[bindId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok + 1
+    while i < stop && i < mv.toks.len {
+        if isSigTok(mv.toks[i].kind) {
+            return mv.toks[i].sym
+        }
+        i += 1
+    }
+    return 0
+}
+
+func lowerIfNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const c1 = firstChildOf(mv.nodes, nodeId)
+    if c1 == NO_NODE {
+        return badE()
+    }
+    const thenId = nextSiblingOf(mv.nodes, c1)
+    const elseId = if thenId != NO_NODE {
+        nextSiblingOf(mv.nodes, thenId)
+    } else {
+        NO_NODE
+    }
+    let cond: u32 = NO_VAL
+    let opt = badE()
+    let nameSym: u32 = 0
+    let isConst = mv.nodes[c1.toUsize()].kind == NodeKind.IfConstBinding
+    if isConst {
+        nameSym = constBindingName(mv, c1)
+        const valId = firstChildOf(mv.nodes, c1)
+        if valId != NO_NODE {
+            opt = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                valId,
+                NO_TY,
+                false, mv)
+        }
+        if opt.ty == NO_TY || typeTagOf(m, opt.ty) != KTY_OPTION {
+            return badE()
+        }
+        cond = optionIsSome(inout m, inout c, opt.v)
+    } else {
+        const condE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            c1,
+            boolOf(c),
+            true, mv)
+        cond = coerce(inout m, inout c, condE, boolOf(c))
+    }
+    const st0 = c.state
+    const scope = bindScope(c)
+    let resTy = NO_TY
+    if exprPos {
+        resTy = want
+    }
+    const ownedBeforeThen = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout c)
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
+    const thenReg = beginStateRegion(inout m, inout c)
+    if isConst && nameSym != 0 {
+        const inner = optInnerOf(m, opt.ty)
+        const unwrapped = optionUnwrap(inout m, inout c, opt.v)
+        if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
+            const aggTy = pointeeOf(m, inner)
+            const slot = allocKirSlot(inout m, inout c, nameSym, aggTy)
+            copyAggregate(inout m, inout c, slotP(c, slot), unwrapped, aggTy)
+            bindPush(inout c, nameSym, slot)
+        } else {
+            const slot = allocKirSlot(inout m, inout c, nameSym, inner)
+            slotStoreE(inout m, inout c, slot, valE(inner, unwrapped))
+            bindPush(inout c, nameSym, slot)
+        }
+    }
+    let t1 = badE()
+    if thenId != NO_NODE {
+        if mv.nodes[thenId.toUsize()].kind == NodeKind.Block {
+            t1 = lowerBlockNode(
+                inout m,
+                inout c,
+                inout interner,
+                thenId,
+                resTy,
+                exprPos, mv)
+        } else {
+            t1 = lowerStmtNode(
+                inout m,
+                inout c,
+                inout interner,
+                thenId,
+                resTy,
+                exprPos, mv)
+        }
+    }
+    let outTy = voidOf(c)
+    if exprPos {
+        if resTy == NO_TY {
+            resTy = if t1.ty != NO_TY {
+                t1.ty
+            } else if t1.lit == LIT_BOOL {
+                boolOf(c)
+            } else {
+                i32Of(c)
+            }
+        }
+        outTy = if isAggregateKir(m, resTy) {
+            internPtr(inout m, resTy, true)
+        } else {
+            resTy
+        }
+    }
+    const thenV = if exprPos {
+        coerce(inout m, inout c, t1, resTy)
+    } else {
+        c.voidVal
+    }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
+    const snapThen = ownedStateSnapshot(inout c)
+    setResults2(inout m, thenReg, thenV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    ownedStateRestorePrefix(inout c, snap0)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
+    if elseId != NO_NODE && mv.nodes[elseId.toUsize()].kind == NodeKind.ElseBranch {
+        let t2 = badE()
+        const eChild = firstChildOf(mv.nodes, elseId)
+        if eChild != NO_NODE {
+            const ek = mv.nodes[eChild.toUsize()].kind
+            if ek == NodeKind.IfExpr {
+                t2 = lowerIfNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    eChild,
+                    resTy,
+                    exprPos, mv)
+            } else if ek == NodeKind.Block {
+                t2 = lowerBlockNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    eChild,
+                    resTy,
+                    exprPos, mv)
+            } else {
+                t2 = lowerStmtNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    eChild,
+                    resTy,
+                    exprPos, mv)
+            }
+        }
+        const elseV = if exprPos {
+            coerce(inout m, inout c, t2, resTy)
+        } else {
+            c.voidVal
+        }
+        setResults2(inout m, elseReg, elseV, c.state)
+    } else {
+        setResults2(
+            inout m,
+            elseReg,
+            zeroOf(inout m, inout c, outTy),
+            c.state
+        )
+    }
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
+    ownedStateJoinSnap(inout c, snapThen)
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
+    c.state = valOf(inout m, n, 1)
+    if !exprPos {
+        return badE()
+    }
+    return valE(resTy, valOf(inout m, n, 0))
+}
+
+func lowerGuardNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView): EVal ! Alloc {
+    const c1 = firstChildOf(mv.nodes, nodeId)
+    if c1 == NO_NODE {
+        return badE()
+    }
+    const elseId = nextSiblingOf(mv.nodes, c1)
+    let cond = constBool(inout m, inout c, true)
+    let gBindSym: u32 = 0
+    let gOpt = badE()
+    let hasBind = false
+    if mv.nodes[c1.toUsize()].kind == NodeKind.IfConstBinding {
+        hasBind = true
+        gBindSym = constBindingName(mv, c1)
+        const valId = firstChildOf(mv.nodes, c1)
+        if valId != NO_NODE {
+            gOpt = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                valId,
+                NO_TY,
+                false, mv)
+        }
+        if gOpt.ty != NO_TY && typeTagOf(m, gOpt.ty) == KTY_OPTION {
+            cond = optionIsSome(inout m, inout c, gOpt.v)
+        } else {
+            cond = constBool(inout m, inout c, false)
+        }
+    } else {
+        const condE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            c1,
+            boolOf(c),
+            true, mv)
+        cond = coerce(inout m, inout c, condE, boolOf(c))
+    }
+    if elseId == NO_NODE {
+        return badE()
+    }
+    const notCond = boolNot(inout m, inout c, cond)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const ownedBeforeGuard = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    if mv.nodes[elseId.toUsize()].kind == NodeKind.Block {
+        const _ = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            elseId,
+            NO_TY,
+            false, mv)
+    } else {
+        const _ = lowerStmtNode(
+            inout m,
+            inout c,
+            inout interner,
+            elseId,
+            NO_TY,
+            false, mv)
+    }
+    const snapThen = ownedStateSnapshot(inout c)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeGuard)
+    ownedStateRestorePrefix(inout c, snap0)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
+    const n = gammaVoid(inout m, inout c, notCond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, n, 1)
+    if hasBind && gBindSym != 0 && gOpt.ty != NO_TY && typeTagOf(m, gOpt.ty) == KTY_OPTION {
+        const inner = optInnerOf(m, gOpt.ty)
+        const isAgg = typeTagOf(m, inner) == KTY_PTR && isAggregateKir(
+            m,
+            pointeeOf(m, inner)
+        )
+        const slot = if isAgg {
+            allocKirSlot(inout m, inout c, gBindSym, pointeeOf(m, inner))
+        } else {
+            allocKirSlot(inout m, inout c, gBindSym, inner)
+        }
+        const okCond = optionIsSome(inout m, inout c, gOpt.v)
+        const uSt0 = c.state
+        const uScope = bindScope(c)
+        const uThen = beginStateRegion(inout m, inout c)
+        const unwrapped = optionUnwrap(inout m, inout c, gOpt.v)
+        if isAgg {
+            copyAggregate(
+                inout m,
+                inout c,
+                slotP(c, slot),
+                unwrapped,
+                pointeeOf(m, inner)
+            )
+        } else {
+            slotStoreE(inout m, inout c, slot, valE(inner, unwrapped))
+        }
+        setResults2(inout m, uThen, c.voidVal, c.state)
+        bindRestore(inout c, uScope)
+        endRegion(inout c)
+        c.state = uSt0
+        const uElse = beginStateRegion(inout m, inout c)
+        setResults2(inout m, uElse, c.voidVal, c.state)
+        bindRestore(inout c, uScope)
+        endRegion(inout c)
+        c.state = uSt0
+        const ug = gammaVoid(inout m, inout c, okCond, uSt0, uThen, uElse)
+        c.state = valOf(inout m, ug, 1)
+        bindPush(inout c, gBindSym, slot)
+    }
+    return badE()
+}
+
+func lowerThrowNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView): EVal ! Alloc {
+    const ety = c.errTy
+    let ev = badE()
+    const valId = firstChildOf(mv.nodes, nodeId)
+    if valId != NO_NODE {
+        ev = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            valId,
+            ety,
+            true, mv)
+    }
+    c.mayReturn = true
+    if ety != NO_TY {
+        ensureErrSlots(inout m, inout c)
+        const evSlot = c.errVal
+        const ef = c.errFlag
+        const cv = coerce(inout m, inout c, ev, ety)
+        slotStoreE(inout m, inout c, evSlot, valE(ety, cv))
+        emitDefers(inout m, inout c, inout interner, 0, true, mv)
+        if c.ownedCount > 0 {
+            emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+        }
+        storeSlotIdx(inout m, inout c, ef, constBool(inout m, inout c, true))
+    }
+    return badE()
 }
 
 func lowerExpr(
