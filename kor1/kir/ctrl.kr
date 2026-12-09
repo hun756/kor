@@ -145,6 +145,7 @@ import kir.expr {
     optionUnwrap,
     paramCountOf,
     paramIsInout,
+    paramIsMove,
     paramTyOf,
     paramValueTyOf,
     parseTypeArgsFromToks,
@@ -629,15 +630,15 @@ func lowerPrimary(
             15,
             want,
             exprPos
-        )
+            , mv)
         if wasMove && inner.sym != 0 {
             ownedDisarmSym(inout m, inout c, inner.sym)
         }
         return inner
     }
-    if tokIs(c.src, c.toks, pos, "try") {
+    if tokIs(mv.src, mv.toks, pos, "try") {
         pos += 1
-        skipTrivia(c.toks, inout pos)
+        skipTrivia(mv.toks, inout pos)
         const inner = lowerExpr(
             inout m,
             inout c,
@@ -970,6 +971,9 @@ func lowerStructLitTy(
                 if fval.v != NO_VAL {
                     copyAggregate(inout m, inout c, fp, fval.v, fTy)
                 }
+                // The field owns the copied bytes now; a bare local source
+                // must not also drop at scope exit.
+                ownedDisarmSym(inout m, inout c, fval.sym)
             } else {
                 memStore(
                     inout m,
@@ -3105,32 +3109,38 @@ func collectArgsCounted(
         } else {
             vals.push(coerce(inout m, inout c, a, hintTy))
         }
+        // Passing to a `move` parameter transfers ownership whether or not
+        // the call site spelled `move`: the callee owns (and drops) the
+        // value now, so the caller's copy must be disarmed.
+        if paramIsMove(c, item, argCount) {
+            ownedDisarmSym(inout m, inout c, a.sym)
+        }
         argCount += 1
-        skipTrivia(c.toks, inout pos)
-        if pos < c.toks.len && tokIs(c.src, c.toks, pos, ",") {
+        skipTrivia(mv.toks, inout pos)
+        if pos < mv.toks.len && tokIs(mv.src, mv.toks, pos, ",") {
             pos += 1
-            skipTrivia(c.toks, inout pos)
+            skipTrivia(mv.toks, inout pos)
             continue
         }
         break
     }
-    skipTrivia(c.toks, inout pos)
-    if pos < c.toks.len && tokIs(c.src, c.toks, pos, ")") {
+    skipTrivia(mv.toks, inout pos)
+    if pos < mv.toks.len && tokIs(mv.src, mv.toks, pos, ")") {
         pos += 1
     }
     return pos
 }
-func skipCallArgs(c: LCtx, at: usize): usize ! Alloc {
+func skipCallArgs(c: LCtx, at: usize, mv: ModView): usize ! Alloc {
     let depth: i32 = 1
     let pos = at + 1
-    while pos < c.toks.len && depth > 0 {
-        const d = delimDepth(c, pos)
+    while pos < mv.toks.len && depth > 0 {
+        const d = delimDepth(c, pos, mv)
         depth += d
         if depth > 0 {
             pos += 1
         }
     }
-    if pos < c.toks.len {
+    if pos < mv.toks.len {
         pos += 1
     }
     return pos
@@ -4231,6 +4241,10 @@ func lowerVar(
     } else {
         slotStoreE(inout m, inout c, slot, init)
     }
+    // `let w = v` copies an owned local's bytes into w; w owns them now, so
+    // v's exit drop must be disarmed (before bindPush, while the name still
+    // resolves to the source slot).
+    ownedDisarmSym(inout m, inout c, init.sym)
     bindPush(inout c, nameSym, slot)
     let declSema = annSema
     if declSema == TY_NONE {
@@ -4414,8 +4428,9 @@ export func lowerReturnValue(
             1,
             NO_TY,
             true
-        )
+            , mv)
         storeOptionSret(inout m, inout c, v)
+        ownedDisarmSym(inout m, inout c, v.sym)
     } else if hasVal && c.sretVal != NO_VAL {
         const sret = c.sretVal
         const dstTy = pointeeOf(m, valueType(m, sret))
@@ -4427,10 +4442,13 @@ export func lowerReturnValue(
             1,
             dstTy,
             true
-        )
+            , mv)
         if dstTy != NO_TY && v.v != NO_VAL {
             copyAggregate(inout m, inout c, sret, v.v, dstTy)
         }
+        // A bare `return v` transfers an owned local just like `return move
+        // v`: the sret copy owns the buffer now, so v must not drop at exit.
+        ownedDisarmSym(inout m, inout c, v.sym)
     } else if hasVal && c.fnRetTy != NO_TY && c.fnRetTy != voidOf(c) {
         ensureRetValue(inout m, inout c)
         const v = lowerExpr(
@@ -4441,10 +4459,11 @@ export func lowerReturnValue(
             1,
             fnRet(c),
             true
-        )
+            , mv)
         const rt = fnRet(c)
         const stored = coerce(inout m, inout c, v, rt)
         slotStoreE(inout m, inout c, retVal(c), valE(rt, stored))
+        ownedDisarmSym(inout m, inout c, v.sym)
     } else if hasVal {
         const _ = lowerExpr(
             inout m,
