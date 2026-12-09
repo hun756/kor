@@ -2,6 +2,8 @@
 module sema.diag
 
 import std.str { Str }
+import std.list { List }
+import std.fmt { StrBuf }
 
 export enum DiagKind: u8 {
     PrivateImport,
@@ -160,4 +162,232 @@ export func diagCode(kind: DiagKind): Str => switch kind {
     .ExclusivityViolation => "E0310"
     .FieldProjectionViolation => "E0330"
     .ImplicitCopyOfMoveOnly => "E0302"
+}
+
+// ------------------------------------------------------------------ rich diagnostics
+// One diagnostic location in bytes. modIdx is 0xFFFFFFFF when the diagnostic
+// does not belong to a module (entry/file-level syntax errors).
+export struct DiagSpan {
+    export modIdx: u32
+    export byteStart: u32
+    export byteLen: u32
+}
+
+export struct LineCol {
+    export line: u32
+    export col: u32
+    export lineStart: usize
+    export lineEnd: usize
+}
+
+export func lineColOf(src: Str, byteOff: usize): LineCol {
+    const off = if byteOff > src.len {
+        src.len
+    } else {
+        byteOff
+    }
+    let line: u32 = 1
+    let lineStart: usize = 0
+    for i in 0..off {
+        if src[i] == b'\n' {
+            line += 1
+            lineStart = i + 1
+        }
+    }
+    let lineEnd = lineStart
+    while lineEnd < src.len && src[lineEnd] != b'\n' && src[lineEnd] != b'\r' {
+        lineEnd += 1
+    }
+    return LineCol {
+        line,
+        col: (off - lineStart).toU32() + 1,
+        lineStart,
+        lineEnd
+    }
+}
+
+func isWordByte(b: u8): bool => (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' // Best-effort span length when only the start byte is recorded: a word runs to
+
+// its end, a quoted run to its closing quote, a spec covers up to the brace.
+export func inferSpanLen(src: Str, byteStart: usize): u32 {
+    if byteStart >= src.len {
+        return 0
+    }
+    const b = src[byteStart]
+    let j = byteStart
+    if isWordByte(b) {
+        while j < src.len && isWordByte(src[j]) {
+            j += 1
+        }
+        return (j - byteStart).toU32()
+    }
+    if b == b'"' {
+        j += 1
+        while j < src.len && src[j] != b'"' && src[j] != b'\n' {
+            j += 1
+        }
+        if j < src.len && src[j] == b'"' {
+            j += 1
+        }
+        return (j - byteStart).toU32()
+    }
+    if b == b':' {
+        j += 1
+        while j < src.len && src[j] != b'}' && src[j] != b'"' && src[j] != b' ' && src[j] != b'\n' && src[j] != b'\r' {
+            j += 1
+        }
+        return (j - byteStart).toU32()
+    }
+    return 1
+}
+
+func writeDec(inout out: StrBuf, v: usize) ! Alloc {
+    let buf: u8[20] = [b'0'; 20]
+    let n: usize = 0
+    let x = v
+    if x == 0 {
+        out.writeBytes(buf[0..1])
+        return
+    }
+    while x > 0 {
+        buf[n] = b'0' + (x % 10).toU8()
+        n += 1
+        x = x / 10
+    }
+    let rev: u8[20] = [b'0'; 20]
+    for i in 0..n {
+        rev[i] = buf[n - 1 - i]
+    }
+    out.writeBytes(rev[0..n])
+}
+
+func decDigits(v: usize): usize {
+    let n: usize = 1
+    let x = v
+    while x >= 10 {
+        x = x / 10
+        n += 1
+    }
+    return n
+}
+
+// Renders `error[CODE]: msg` with an arrow, the source line and carets. With no
+// source available it degrades to the header and the path only.
+export func renderRichDiag(
+    inout out: StrBuf,
+    path: Str,
+    src: Str,
+    code: Str,
+    msg: Str,
+    span: DiagSpan
+) ! Alloc {
+    out.writeBytes("error[")
+    out.writeBytes(code)
+    out.writeBytes("]: ")
+    out.writeBytes(msg)
+    out.writeBytes("\n  --> ")
+    out.writeBytes(path)
+    if span.byteStart.toUsize() >= src.len || src.len == 0 {
+        out.writeBytes("\n")
+        return
+    }
+    const lc = lineColOf(src, span.byteStart.toUsize())
+    out.writeBytes(":")
+    writeDec(inout out, lc.line.toUsize())
+    out.writeBytes(":")
+    writeDec(inout out, lc.col.toUsize())
+    out.writeBytes("\n")
+    const width = decDigits(lc.line.toUsize())
+    out.writeBytes(" ")
+    for i in 0..width {
+        out.writeBytes(" ")
+    }
+    out.writeBytes("|\n ")
+    const lineStr = lc.line.toUsize()
+    for i in 0..(width - decDigits(lineStr)) {
+        out.writeBytes(" ")
+    }
+    writeDec(inout out, lineStr)
+    out.writeBytes(" | ")
+    out.writeBytes(src[lc.lineStart..lc.lineEnd])
+    out.writeBytes("\n ")
+    for i in 0..width {
+        out.writeBytes(" ")
+    }
+    out.writeBytes("| ")
+    for i in 0..(lc.col.toUsize() - 1) {
+        const b = src[lc.lineStart + i]
+        out.writeBytes(if b == b'\t' {
+            "\t"
+        } else {
+            " "
+        })
+    }
+    let carets = span.byteLen.toUsize()
+    if carets == 0 {
+        carets = 1
+    }
+    const room = lc.lineEnd - (lc.lineStart + lc.col.toUsize() - 1)
+    if carets > room {
+        carets = room
+    }
+    if carets == 0 {
+        carets = 1
+    }
+    for i in 0..carets {
+        out.writeBytes("^")
+    }
+    out.writeBytes("\n")
+}
+
+export func diagMessage(kind: DiagKind): Str => switch kind {
+    .PrivateImport => "symbol is not exported by its module"
+    .LayerViolation => "import crosses a workspace layer boundary"
+    .CeilingViolation => "effect ceiling of the layer is breached"
+    .UnresolvedModule => "module could not be resolved"
+    .UnresolvedImport => "imported symbol is undefined"
+    .DuplicateSymbol => "duplicate symbol"
+    .CyclicImport => "cyclic module import"
+    .TypeMismatch => "type mismatch"
+    .CondNotBool => "condition is not bool"
+    .AssignImmutable => "cannot assign to an immutable place"
+    .UseAfterMove => "use after move"
+    .LinearLeak => "linear or owned resource is not consumed"
+    .SliceEscape => "view escapes the lifetime of its owner"
+    .InvalidToken => "invalid token"
+    .ForbiddenBidiControl => "bidi control character is forbidden"
+    .UnexpectedToken => "unexpected token"
+    .UnclosedDelimiter => "unclosed delimiter"
+    .MissingExpression => "expected an expression"
+    .ImplicitNumericConv => "cannot implicitly convert numeric type"
+    .UncheckedShift => "shift amount is not in range"
+    .ArrayIndexOob => "array index is out of bounds"
+    .ArrayLenMismatch => "array length does not match its type"
+    .NotIndexable => "value is not indexable"
+    .UnitDimensionMismatch => "incompatible unit dimensions"
+    .InvalidAffineUnitOp => "invalid affine unit operation"
+    .ExpectedOptional => "expected an optional type"
+    .CyclicDefinition => "cyclic type definition"
+    .UnsatisfiedGenericBound => "type does not satisfy the generic bound"
+    .InterfaceMethodMissing => "interface method is missing"
+    .GenericArityMismatch => "generic argument count does not match"
+    .NonConstantMetaExpr => "meta expression is not constant"
+    .MetaConstEvalError => "cannot evaluate the meta constant"
+    .UnhandledEffect => "callee requires an effect the caller does not declare"
+    .ProfileEffectForbidden => "effect is forbidden by the profile"
+    .InvalidExternSignature => "invalid extern signature"
+    .InvalidPointerOp => "invalid pointer operation"
+    .RawRequiresRawContext => "raw operation outside a raw block"
+    .NonExhaustiveSwitch => "switch is not exhaustive"
+    .UnreachableSwitchArm => "switch arm is unreachable"
+    .PatternArityMismatch => "pattern arity does not match"
+    .UnhandledErrorCall => "error-carrying call is not handled"
+    .RedundantTry => "redundant try"
+    .ControlFlowEscapesDefer => "control flow escapes a defer"
+    .GuardElseMustDiverge => "guard else block must diverge"
+    .BreakOutsideLoop => "break or continue outside a loop"
+    .AsymmetricLinearBranch => "linear value is consumed on only one branch"
+    .ExclusivityViolation => "overlapping inout/out arguments"
+    .FieldProjectionViolation => "field is outside the method's projection"
+    .ImplicitCopyOfMoveOnly => "implicit copy of a move-only value"
 }
