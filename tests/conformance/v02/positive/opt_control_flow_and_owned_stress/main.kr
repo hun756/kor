@@ -1,0 +1,171 @@
+// #expect_result(1)
+@profile(.native)
+module main
+
+import std.list { List }
+
+// Control-flow pruning stress (25C): the guard-gamma elimination must keep
+// every ownedFlag initialized on skipped paths and must not let
+// mayBreak/mayContinue leak across loop or branch boundaries. Each scenario
+// churns real List<u64> allocations next to a Tracked drop counter; any
+// pruned-guard miscompile shows up as a wrong count or a heap crash.
+owned class Tracked {
+    export id: i32
+    export log: i32[]
+
+    export inout func drop() {
+        const cur = this.log[0]
+        this.log[0] = cur * 10 + this.id
+    }
+}
+
+enum E { Bad }
+
+func dirtyStack(): i64 {
+    let buf: u64[64] = [0x0101010101010101; 64]
+    return buf[0].toI64()
+}
+
+// 1) No escape at all: plain sequential owned locals drop at return.
+func plain(log: i32[]): i32 ! Alloc {
+    let a = List<u64>.withCapacity(2)
+    a.push(1)
+    a.push(2)
+    let b = List<u64>.withCapacity(2)
+    b.push(3)
+    let t = Tracked { id: 1, log: log }
+    return a.len().toI32() + b.len().toI32()
+}
+
+// 2) Early return before the owned locals: skipped statements must leave
+//    the drop flag false (initialized), never garbage.
+func earlyRet(log: i32[], early: bool): i32 ! Alloc {
+    if early { return 7 }
+    let xs = List<u64>.withCapacity(4)
+    xs.push(9)
+    let t = Tracked { id: 2, log: log }
+    return 1
+}
+
+// 3) Switch arm escapes (throw); the owned local after the switch only
+//    runs on fallthrough, so mayReturn must merge out of the switch.
+func switchRet(log: i32[], which: i32): i32 ! E {
+    let r = switch which {
+        0 => throw E.Bad,
+        _ => 1
+    }
+    let t = Tracked { id: 3, log: log }
+    return r
+}
+
+// 4) Nested loops with break/continue in the inner loop; a List after the
+//    loops proves mayBreak/mayContinue did not leak out of the inner loop.
+func nestedLoops(log: i32[]): i32 ! Alloc {
+    let total: i32 = 0
+    let outer: i32 = 0
+    while outer < 3 {
+        let inner: i32 = 0
+        while inner < 4 {
+            inner += 1
+            if inner == 2 { continue }
+            if inner == 4 { break }
+            let xs = List<u64>.withCapacity(2)
+            xs.push(1)
+            let t = Tracked { id: 4, log: log }
+            total += 1
+        }
+        outer += 1
+    }
+    let ys = List<u64>.withCapacity(2)
+    ys.push(8)
+    let t2 = Tracked { id: 9, log: log }
+    return total + ys.len().toI32()
+}
+
+// 5) Conditional return inside while; code after the loop runs only when
+//    the loop completes without returning.
+func whileRet(log: i32[], stopAt: i32): i32 ! Alloc {
+    let n: i32 = 0
+    while n < 10 {
+        if n == stopAt { return 42 }
+        let xs = List<u64>.withCapacity(2)
+        xs.push(7)
+        n += 1
+    }
+    let t = Tracked { id: 5, log: log }
+    return 3
+}
+
+// 6) Throw propagation: the owned local drops at the throw point; both
+//    calls are caught so execution continues after the throw path.
+func throwAfterList(log: i32[], fail: bool): i32 ! E {
+    let t0 = Tracked { id: 6, log: log }
+    if fail { throw E.Bad }
+    return 1
+}
+
+func main(): i32 ! Alloc {
+    let logs: i32[10] = [0; 10]
+    const sl0 = logs[0..1]
+    const sl1 = logs[1..2]
+    const sl2 = logs[2..3]
+    const sl3 = logs[3..4]
+    const sl4 = logs[4..5]
+    const sl5 = logs[5..6]
+
+    if dirtyStack() == 0 { return -1 }
+
+    // 1) plain: returns 3 (2+1 lens), Tracked drops once -> 1.
+    if plain(sl0) != 3 { return -2 }
+    if logs[0] != 1 { return -3 }
+
+    // 2) early return taken: nothing constructed, log untouched.
+    if earlyRet(sl1, true) != 7 { return -4 }
+    if logs[1] != 0 { return -5 }
+    // Untaken: Tracked drops once -> 2.
+    if earlyRet(sl1, false) != 1 { return -6 }
+    if logs[1] != 2 { return -7 }
+
+    // 3) switch throw arm escapes (log untouched); fallthrough drops -> 3.
+    const sr = switchRet(sl2, 0) catch -1
+    if sr != -1 { return -8 }
+    if logs[2] != 0 { return -9 }
+    {
+        let xs = List<u64>.withCapacity(2)
+        xs.push(5)
+    }
+    const sr2 = switchRet(sl2, 1) catch -2
+    if sr2 != 1 { return -10 }
+    if logs[2] != 3 { return -11 }
+
+    // 4) nested loops: 2 counted iterations per outer pass (6 total),
+    //    Tracked id 4 six times (444444), then id 9 after the loops.
+    if nestedLoops(sl3) != 7 { return -12 }
+    if logs[3] != 4444449 { return -13 }
+
+    // 5) return inside while at n==2: post-loop Tracked never constructed.
+    if whileRet(sl4, 2) != 42 { return -14 }
+    if logs[4] != 0 { return -15 }
+    // Loop completes: post-loop Tracked drops once -> 5.
+    if whileRet(sl4, 99) != 3 { return -16 }
+    if logs[4] != 5 { return -17 }
+
+    // 6) throw: Tracked drops at the throw point -> 6; Lists churn in main
+    //    around both caught calls.
+    const r1 = throwAfterList(sl5, true) catch -1
+    if r1 != -1 { return -18 }
+    if logs[5] != 6 { return -19 }
+    {
+        let xs = List<u64>.withCapacity(2)
+        xs.push(11)
+    }
+    const r2 = throwAfterList(sl5, false) catch -2
+    if r2 != 1 { return -20 }
+    if logs[5] != 66 { return -21 }
+    {
+        let ys = List<u64>.withCapacity(2)
+        ys.push(12)
+    }
+
+    return 1
+}
