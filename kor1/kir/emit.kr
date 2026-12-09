@@ -1,0 +1,2378 @@
+@profile(.native)
+module kir.emit
+
+import kir.ctx {
+    EVal,
+    FRAG_BODY,
+    FRAG_HOIST,
+    LCtx,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_NONE,
+    ModView,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL,
+    SK_AGGREGATE,
+    SK_ARRAY,
+    SK_OPTION,
+    SK_OPT_AGG,
+    SK_SCALAR,
+    SK_SLICE,
+    VarDecl,
+    arrayElemOf,
+    arrayLenOf,
+    arrayStrideOf,
+    bindRestore,
+    bindScope,
+    boolOf,
+    byteEscape,
+    clampId,
+    constIntKey,
+    elemTy,
+    f64Of,
+    fieldTypeAt,
+    i32Of,
+    isAggregateKir,
+    isIntTy,
+    listPut,
+    optInnerOf,
+    placeEId,
+    pointeeOf,
+    ptrIsMut,
+    pushStack,
+    resultErrTy,
+    resultOkTy,
+    sigResult,
+    sliceDecl,
+    sliceElemOf,
+    sliceIsMut,
+    slotAuxOf,
+    slotAuxTypeOf,
+    slotDeclOf,
+    slotKindOf,
+    slotP,
+    slotPut,
+    typeRecOf,
+    typeTagOf,
+    u8Of,
+    usizeOf,
+    valE,
+    valEId,
+    valueType,
+    voidOf,
+    withSym,
+}
+
+import kir.layout {
+    fieldOffsetOf,
+    typeAlignOf,
+    typeSizeOf,
+}
+
+import kir.types {
+    KCC_KOR,
+    KOP_BIT_NOT,
+    KOP_BOUNDS_CHECK,
+    KOP_CALL,
+    KOP_CMP_EQ,
+    KOP_CMP_NE,
+    KOP_CONST_BOOL,
+    KOP_CONST_FLOAT,
+    KOP_CONST_INT,
+    KOP_ELEM_PTR,
+    KOP_EXTERN_CALL,
+    KOP_FIELD_PTR,
+    KOP_FLOAT_TO_I32_SAT,
+    KOP_FNEG,
+    KOP_GAMMA,
+    KOP_GLOBAL_DATA_ADDR,
+    KOP_INT_CAST,
+    KOP_MEM_COPY,
+    KOP_MEM_LOAD,
+    KOP_MEM_STORE,
+    KOP_OPTION_IS_SOME,
+    KOP_OPTION_NONE,
+    KOP_OPTION_SOME,
+    KOP_OPTION_UNWRAP,
+    KOP_PTR_CAST,
+    KOP_PTR_IS_NULL,
+    KOP_PTR_NULL,
+    KOP_RESULT_ERR,
+    KOP_RESULT_IS_OK,
+    KOP_RESULT_OK,
+    KOP_RESULT_UNWRAP_ERR,
+    KOP_RESULT_UNWRAP_OK,
+    KOP_SLICE_BOUNDS_CHECK,
+    KOP_SLICE_LEN,
+    KOP_SLICE_MAKE,
+    KOP_SLICE_PTR,
+    KOP_STACK_SLOT,
+    KOP_THETA,
+    KSTATE_MEM,
+    KTY_ARRAY,
+    KTY_F32,
+    KTY_F64,
+    KTY_FNSIG,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SLICE,
+    KTY_STATE,
+    KTY_STRUCT,
+    KirLambdaRec,
+    KirModule,
+    KirNodeRec,
+    KirRegionRec,
+    KirTypeRec,
+    KirValueRec,
+    NONE_INDEX,
+}
+
+import std.interner { Interner }
+
+import std.list { List }
+
+import std.str { Str }
+
+import syntax.parser_core { tokText }
+
+// ------------------------------------------------------------------ aggregate/compound interning
+// AGG_DEPTH_LIMIT mirrors kir.layout's DEPTH_LIMIT (sema layout.rs:469-471): past
+// it a type degrades to the void stand-in instead of recursing further, so a
+// self-referential struct behaves the same here and in the layout table that
+// computes the offsets FieldPtr is verified against.
+export meta const AGG_DEPTH_LIMIT: u32 = 32
+
+export func baseRec(
+    tag: u32,
+    a: u32,
+    b: u32,
+    c3: u32,
+    d: u32,
+    w: u64,
+    nameSym: u32
+): KirTypeRec => KirTypeRec {
+    tag: tag,
+    a: a,
+    b: b,
+    c: c3,
+    d: d,
+    w: w,
+    nameSym: nameSym,
+    listAStart: 0,
+    listACount: 0,
+    listBStart: 0,
+    listBCount: 0,
+    listCStart: 0,
+    listCCount: 0
+}
+
+export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirTypeRec => KirTypeRec {
+    tag: r.tag,
+    a: r.a,
+    b: r.b,
+    c: r.c,
+    d: r.d,
+    w: r.w,
+    nameSym: r.nameSym,
+    listAStart: la,
+    listACount: lac,
+    listBStart: lb,
+    listBCount: lbc,
+    listCStart: 0,
+    listCCount: 0
+}
+
+// KOP ordering is a linear first-wins scan, exactly kor_kir::KirBuilder's
+// HashMap<KirType, id> behaviour (builder.rs:115-122): an equal structure maps to
+// the lowest existing id and is never replaced.
+func internRec(inout m: KirModule, rec: KirTypeRec): u32 ! Alloc {
+    const types = m.types.asSlice()
+    for i in 0..types.len {
+        if typeRecEq(types[i], rec) {
+            return i.toU32()
+        }
+    }
+    m.types.push(rec)
+    return (m.types.len() - 1).toU32()
+}
+
+func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount
+
+export func internSlice(inout m: KirModule, elem: u32, isMut: bool): u32 ! Alloc {
+    if elem == NO_TY {
+        return NO_TY
+    }
+    const b: u32 = if isMut {
+        1
+    } else {
+        0
+    }
+    return internRec(inout m, baseRec(KTY_SLICE, elem, b, 0, 0, 0, 0))
+}
+
+// T[N] carries the element stride and alignment, which is what ElemPtr's
+// elem_stride immediate is checked against (verify/ops_mem.rs:165-173). Both come
+// from the element type, never from the array, so they are read through
+// kir.layout after the element is interned.
+export func internArray(inout m: KirModule, elem: u32, len: u64): u32 ! Alloc {
+    if elem == NO_TY {
+        return NO_TY
+    }
+    const stride = typeSizeOf(inout m, elem)
+    const align = typeAlignOf(inout m, elem)
+    return internRec(
+        inout m,
+        baseRec(KTY_ARRAY, elem, 0, stride, align, len, 0)
+    )
+}
+
+export func internOption(inout m: KirModule, inner: u32): u32 ! Alloc {
+    if inner == NO_TY {
+        return NO_TY
+    }
+    return internRec(inout m, baseRec(KTY_OPTION, inner, 0, 0, 0, 0, 0))
+}
+
+export func internResult(inout m: KirModule, ok: u32, err: u32): u32 ! Alloc {
+    if ok == NO_TY || err == NO_TY {
+        return NO_TY
+    }
+    return internRec(inout m, baseRec(KTY_RESULT, ok, err, 0, 0, 0, 0))
+}
+
+// Interns the fourteen scalars in tag order, then State(Mem). Because nothing is
+// interned before them, a scalar type id *is* its KTY_* tag.
+export func initTypes(inout m: KirModule, inout c: LCtx) ! Alloc {
+    let tag: usize = 0
+    while tag < 14 {
+        const _ = c.scalars.set(tag, internScalar(inout m, tag.toU32()))
+        tag += 1
+    }
+    c.kState = internState(inout m)
+    const vt0 = voidOf(c)
+    c.voidVal = allocVal(inout m, vt0)
+}
+
+func internScalar(inout m: KirModule, tag: u32): u32 ! Alloc {
+    const types = m.types.asSlice()
+    for i in 0..types.len {
+        if types[i].tag == tag {
+            return i.toU32()
+        }
+    }
+    m.types.push(KirTypeRec {
+            tag: tag,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            w: 0,
+            nameSym: 0,
+            listAStart: 0,
+            listACount: 0,
+            listBStart: 0,
+            listBCount: 0,
+            listCStart: 0,
+            listCCount: 0
+        })
+    return (m.types.len() - 1).toU32()
+}
+
+func internState(inout m: KirModule): u32 ! Alloc {
+    const types = m.types.asSlice()
+    for i in 0..types.len {
+        const t = types[i]
+        if t.tag == KTY_STATE && t.b == KSTATE_MEM {
+            return i.toU32()
+        }
+    }
+    m.types.push(KirTypeRec {
+            tag: KTY_STATE,
+            a: 0,
+            b: KSTATE_MEM,
+            c: 0,
+            d: 0,
+            w: 0,
+            nameSym: 0,
+            listAStart: 0,
+            listACount: 0,
+            listBStart: 0,
+            listBCount: 0,
+            listCStart: 0,
+            listCCount: 0
+        })
+    return (m.types.len() - 1).toU32()
+}
+
+export func internPtr(inout m: KirModule, pointee: u32, isMut: bool): u32 ! Alloc {
+    if pointee == NO_TY {
+        return NO_TY
+    }
+    const b: u32 = if isMut {
+        1
+    } else {
+        0
+    }
+    const types = m.types.asSlice()
+    for i in 0..types.len {
+        const t = types[i]
+        if t.tag == KTY_PTR && t.a == pointee && t.b == b {
+            return i.toU32()
+        }
+    }
+    m.types.push(KirTypeRec {
+            tag: KTY_PTR,
+            a: pointee,
+            b: b,
+            c: 0,
+            d: 0,
+            w: 0,
+            nameSym: 0,
+            listAStart: 0,
+            listACount: 0,
+            listBStart: 0,
+            listBCount: 0,
+            listCStart: 0,
+            listCCount: 0
+        })
+    return (m.types.len() - 1).toU32()
+}
+
+func auxEq(aux: u32[], start: u32, count: u32, src: List<u32>): bool ! Alloc {
+    if count.toUsize() != src.len() {
+        return false
+    }
+    const sl = src.asSlice()
+    const base = start.toUsize()
+    for i in 0..sl.len {
+        if aux[base + i] != sl[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export func internFnSig(
+    inout m: KirModule,
+    params: List<u32>,
+    results: List<u32>
+): u32 ! Alloc {
+    const types = m.types.asSlice()
+    const aux = m.typeAux.asSlice()
+    for i in 0..types.len {
+        const t = types[i]
+        if t.tag != KTY_FNSIG {
+            continue
+        }
+        if auxEq(aux, t.listAStart, t.listACount, params) && auxEq(
+            aux,
+            t.listBStart,
+            t.listBCount,
+            results
+        ) {
+            return i.toU32()
+        }
+    }
+    const aStart = m.typeAux.len().toU32()
+    pushAux(inout m, params)
+    const bStart = m.typeAux.len().toU32()
+    pushAux(inout m, results)
+    m.types.push(KirTypeRec {
+            tag: KTY_FNSIG,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            w: 0,
+            nameSym: 0,
+            listAStart: aStart,
+            listACount: params.len().toU32(),
+            listBStart: bStart,
+            listBCount: results.len().toU32(),
+            listCStart: 0,
+            listCCount: 0
+        })
+    return (m.types.len() - 1).toU32()
+}
+
+export func pushAux(inout m: KirModule, src: List<u32>) ! Alloc {
+    const sl = src.asSlice()
+    for i in 0..sl.len {
+        m.typeAux.push(sl[i])
+    }
+}
+
+// A usable operand of the given type: substitutes a typed zero when the
+// expression produced nothing, so no operand id reaches the wire as NO_VAL.
+export func operandOf(inout m: KirModule, inout c: LCtx, v: u32, ty: u32): u32 ! Alloc {
+    if v != NO_VAL {
+        return v
+    }
+    return zeroOf(inout m, inout c, ty)
+}
+
+export func allocVal(inout m: KirModule, ty: u32): u32 ! Alloc {
+    const idx = m.values.len().toU32()
+    m.values.push(KirValueRec { ty: ty, producer: NONE_INDEX })
+    return idx
+}
+
+export func valOf(inout m: KirModule, node: u32, i: u32): u32 ! Alloc {
+    const rec = m.nodes.asSlice()[node.toUsize()]
+    const off = (rec.resultStart + i).toUsize()
+    const res = m.nodeResults.asSlice()
+    if off >= res.len {
+        return NO_VAL
+    }
+    return res[off]
+}
+
+// Records the (region, node, fragment) triple and returns the node id. Root-bound
+// nodes split into two fragments - hoisted slot allocations first, then body
+// nodes - so a pointer taken while a nested region is open is still defined
+// before any body node dereferences it.
+export func emitN(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    v4: u32,
+    imm1: u32,
+    imm2: u32,
+    imm3: u32,
+    flag: bool,
+    lo: u64,
+    hi: u64,
+    l1s: u32,
+    l1c: u32,
+    l2s: u32,
+    l2c: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const nodeIdx = m.nodes.len().toU32()
+    const resStart = clampId(m.nodeResults.len().toU32())
+    let resCount: u32 = 0
+    if r1 != NO_TY {
+        pushResult(inout m, r1, nodeIdx)
+        resCount = 1
+    }
+    if r2 != NO_TY {
+        pushResult(inout m, r2, nodeIdx)
+        resCount = 2
+    }
+    m.nodes.push(KirNodeRec {
+            op: op,
+            v1: v1,
+            v2: v2,
+            v3: v3,
+            v4: v4,
+            imm1: imm1,
+            imm2: imm2,
+            imm3: imm3,
+            flag: flag,
+            lo: lo,
+            hi: hi,
+            list1Start: l1s,
+            list1Count: l1c,
+            list2Start: l2s,
+            list2Count: l2c,
+            resultStart: resStart,
+            resultCount: resCount
+        })
+    let reg = curRegion(c)
+    if c.hoist == FRAG_HOIST {
+        reg = c.rootRegion
+    }
+    c.pairReg.push(reg)
+    c.pairNode.push(nodeIdx)
+    c.pairFrag.push(c.hoist)
+    const counts = c.regCount.asSlice()
+    const at = reg.toUsize()
+    const _ = c.regCount.set(at, counts[at] + 1)
+    return nodeIdx
+}
+
+// KirModule keeps results as a flat value-id list; the KirValueRec itself lives
+// in `values`, so both buffers advance together.
+func pushResult(inout m: KirModule, ty: u32, producer: u32) ! Alloc {
+    m.values.push(KirValueRec { ty: ty, producer: producer })
+    m.nodeResults.push((m.values.len() - 1).toU32())
+}
+
+func emit1(inout m: KirModule, inout c: LCtx, op: u32, a: u32, r1: u32): u32 ! Alloc => emitN(
+    inout m,
+    inout c,
+    op,
+    a,
+    NO_VAL,
+    NO_VAL,
+    NO_VAL,
+    0,
+    0,
+    0,
+    false,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    r1,
+    NO_TY
+)
+
+func emit12(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc => emitN(
+    inout m,
+    inout c,
+    op,
+    a,
+    b,
+    NO_VAL,
+    NO_VAL,
+    0,
+    0,
+    0,
+    false,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    r1,
+    r2
+)
+
+func emit2(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    r1: u32
+): u32 ! Alloc => emitN(
+    inout m,
+    inout c,
+    op,
+    a,
+    b,
+    NO_VAL,
+    NO_VAL,
+    0,
+    0,
+    0,
+    false,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    r1,
+    NO_TY
+)
+
+func emit3(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    d: u32,
+    r1: u32
+): u32 ! Alloc => emitN(
+    inout m,
+    inout c,
+    op,
+    a,
+    b,
+    d,
+    NO_VAL,
+    0,
+    0,
+    0,
+    false,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    r1,
+    NO_TY
+)
+
+func emitFlag(inout m: KirModule, inout c: LCtx, op: u32, on: bool, r1: u32): u32 ! Alloc => emitN(
+    inout m,
+    inout c,
+    op,
+    NO_VAL,
+    NO_VAL,
+    NO_VAL,
+    NO_VAL,
+    0,
+    0,
+    0,
+    on,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    r1,
+    NO_TY
+) // ------------------------------------------------------------------ regions
+
+export func curRegion(c: LCtx): u32 ! Alloc {
+    if c.rtop == 0 {
+        return c.rootRegion
+    }
+    return c.regionStk.asSlice()[(c.rtop - 1).toUsize()]
+}
+
+export func beginRegion(inout m: KirModule, inout c: LCtx, params: List<u32>): u32 ! Alloc {
+    const ps = m.regionParams.len().toU32()
+    const sl = params.asSlice()
+    for i in 0..sl.len {
+        m.regionParams.push(clampId(sl[i]))
+    }
+    const idx = m.regions.len().toU32()
+    m.regions.push(KirRegionRec {
+            paramStart: ps,
+            paramCount: params.len().toU32(),
+            nodeStart: 0,
+            nodeCount: 0,
+            resultStart: 0,
+            resultCount: 0,
+            subRegionStart: 0,
+            subRegionCount: 0
+        })
+    c.regCount.push(0)
+    c.regStart.push(0)
+    c.regWrite.push(0)
+    pushStack(inout c.regionStk, inout c.rtop, idx)
+    return idx
+}
+
+// Opens a branch or loop-body region whose only parameter is the memory state and
+// publishes that parameter as the live state.
+export func beginStateRegion(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    const ks0 = c.kState
+    const v = allocVal(inout m, ks0)
+    ps.push(v)
+    const reg = beginRegion(inout m, inout c, ps)
+    c.state = v
+    return reg
+}
+
+export func endRegion(inout c: LCtx) ! Alloc {
+    if c.rtop > 0 {
+        c.rtop -= 1
+    }
+}
+
+func patchRegion(
+    inout m: KirModule,
+    reg: u32,
+    nodeStart: u32,
+    nodeCount: u32,
+    resultStart: u32,
+    resultCount: u32
+) ! Alloc {
+    const old = m.regions.asSlice()[reg.toUsize()]
+    const _ = m.regions.set(
+        reg.toUsize(),
+        KirRegionRec {
+            paramStart: old.paramStart,
+            paramCount: old.paramCount,
+            nodeStart: nodeStart,
+            nodeCount: nodeCount,
+            resultStart: resultStart,
+            resultCount: resultCount,
+            subRegionStart: old.subRegionStart,
+            subRegionCount: old.subRegionCount
+        }
+    )
+}
+
+export func setResults(inout m: KirModule, reg: u32, results: List<u32>) ! Alloc {
+    const old = m.regions.asSlice()[reg.toUsize()]
+    const rs = m.regionResults.len().toU32()
+    const sl = results.asSlice()
+    for i in 0..sl.len {
+        m.regionResults.push(clampId(sl[i]))
+    }
+    patchRegion(
+        inout m,
+        reg,
+        old.nodeStart,
+        old.nodeCount,
+        rs,
+        results.len().toU32()
+    )
+}
+
+export func setResults2(inout m: KirModule, reg: u32, a: u32, b: u32) ! Alloc {
+    let l = List<u32>.new()
+    defer {
+        (move l).free()
+    }
+    l.push(a)
+    l.push(b)
+    setResults(inout m, reg, l)
+}
+
+// ------------------------------------------------------------------ control nodes
+export func emitGamma(
+    inout m: KirModule,
+    inout c: LCtx,
+    cond: u32,
+    in0: u32,
+    brA: u32,
+    brB: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.len().toU32()
+    m.nodeOperands.push(in0)
+    const l2s = m.nodeOperands.len().toU32()
+    m.nodeOperands.push(brA)
+    m.nodeOperands.push(brB)
+    return emitN(
+        inout m,
+        inout c,
+        KOP_GAMMA,
+        cond,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        1,
+        l2s,
+        2,
+        r1,
+        r2
+    )
+}
+
+// The Gamma/Theta helpers below read the type ids from `c` before the call so a
+// caller never has to name `c` twice in one argument list (E0310).
+export func gammaVoid(
+    inout m: KirModule,
+    inout c: LCtx,
+    cond: u32,
+    in0: u32,
+    brA: u32,
+    brB: u32
+): u32 ! Alloc {
+    const vt = voidOf(c)
+    return emitGamma(inout m, inout c, cond, in0, brA, brB, vt, c.kState)
+}
+
+export func gammaBool(
+    inout m: KirModule,
+    inout c: LCtx,
+    cond: u32,
+    in0: u32,
+    brA: u32,
+    brB: u32
+): u32 ! Alloc {
+    const bt = boolOf(c)
+    return emitGamma(inout m, inout c, cond, in0, brA, brB, bt, c.kState)
+}
+
+export func gammaTy(
+    inout m: KirModule,
+    inout c: LCtx,
+    cond: u32,
+    in0: u32,
+    brA: u32,
+    brB: u32,
+    ty: u32
+): u32 ! Alloc {
+    return emitGamma(inout m, inout c, cond, in0, brA, brB, ty, c.kState)
+}
+
+export func thetaState(
+    inout m: KirModule,
+    inout c: LCtx,
+    init0: u32,
+    body: u32,
+    contIdx: u32
+): u32 ! Alloc {
+    return emitTheta(inout m, inout c, init0, body, contIdx, c.kState, NO_TY)
+}
+
+export func callRet(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    retTy: u32
+): u32 ! Alloc {
+    return emitCall(inout m, inout c, callee, args, retTy, c.kState)
+}
+
+export func emitTheta(
+    inout m: KirModule,
+    inout c: LCtx,
+    init0: u32,
+    body: u32,
+    contIdx: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.len().toU32()
+    m.nodeOperands.push(init0)
+    return emitN(
+        inout m,
+        inout c,
+        KOP_THETA,
+        body,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        contIdx,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        1,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
+
+export func emitCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.len().toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    for i in 0..sl.len {
+        m.nodeOperands.push(clampId(sl[i]))
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
+
+// Registers a lambda against a root region that the caller has already opened
+// with beginRegion. Every entry in KirModule.regions must come from beginRegion:
+// it is the only path that also grows regCount/regStart/regWrite, and
+// assembleRegions indexes those tables by region id. A placeholder region pushed
+// here would desynchronise them and read out of bounds, and `kor ir verify` walks
+// every region in the module, so an orphan would be dead weight even if it were
+// empty.
+export func addLambda(inout m: KirModule, nameSym: u32, sig: u32, root: u32): u32 ! Alloc {
+    const idx = m.lambdas.len().toU32()
+    m.lambdas.push(KirLambdaRec {
+            nameSym: nameSym,
+            sig: sig,
+            callingConv: KCC_KOR,
+            rootRegion: root
+        })
+    return idx
+}
+
+// ------------------------------------------------------------------ region assembly
+export func assembleRegions(inout m: KirModule, inout c: LCtx) ! Alloc {
+    const total = c.pairNode.len()
+    let acc: u32 = 0
+    for r in 0..c.regCount.len() {
+        const _ = c.regStart.set(r, acc)
+        const _ = c.regWrite.set(r, acc)
+        acc += c.regCount.asSlice()[r]
+    }
+    for i in 0..acc.toUsize() {
+        m.regionNodes.push(0)
+    }
+    for pass in 0..2 {
+        const want: u32 = if pass == 0 {
+            FRAG_HOIST
+        } else {
+            FRAG_BODY
+        }
+        for p in 0..total {
+            if c.pairFrag.asSlice()[p] != want {
+                continue
+            }
+            const reg = c.pairReg.asSlice()[p].toUsize()
+            const at = c.regWrite.asSlice()[reg]
+            const _ = c.regWrite.set(reg, at + 1)
+            const _ = m.regionNodes.set(
+                at.toUsize(),
+                c.pairNode.asSlice()[p]
+            )
+        }
+    }
+    for r in 0..c.regCount.len() {
+        const old = m.regions.asSlice()[r]
+        patchRegion(
+            inout m,
+            r.toU32(),
+            c.regStart.asSlice()[r],
+            c.regCount.asSlice()[r],
+            old.resultStart,
+            old.resultCount
+        )
+    }
+}
+
+// ------------------------------------------------------------------ constants
+export func constInt(
+    inout m: KirModule,
+    inout c: LCtx,
+    ty: u32,
+    lo: u64,
+    hi: u64
+): u32 ! Alloc {
+    const key = constIntKey(ty, lo, hi)
+    let hit: u32 = NO_VAL
+    if const idx = c.constIntMap.get(key) {
+        if c.constIntTy.asSlice()[idx.toUsize()] == ty && c.constIntLo.asSlice()[idx.toUsize()] == lo && c.constIntHi.asSlice()[idx.toUsize()] == hi {
+            hit = c.constIntVal.asSlice()[idx.toUsize()]
+        }
+    }
+    if hit != NO_VAL {
+        return hit
+    }
+    const node = emitN(
+        inout m,
+        inout c,
+        KOP_CONST_INT,
+        ty,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        lo,
+        hi,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    const val = valOf(inout m, node, 0)
+    // Only root-region emissions enter the cache: a value first emitted
+    // inside a branch region is not defined on paths that skip the branch,
+    // and reusing it elsewhere would be a use-before-definition.
+    if curRegion(c) == c.rootRegion {
+        const idx = c.constIntVal.len().toU32()
+        c.constIntTy.push(ty)
+        c.constIntLo.push(lo)
+        c.constIntHi.push(hi)
+        c.constIntVal.push(val)
+        const _ = c.constIntMap.insert(key, idx)
+    }
+    return val
+}
+
+export func constBool(inout m: KirModule, inout c: LCtx, on: bool): u32 ! Alloc {
+    if on {
+        if c.constTrueVal != NO_VAL {
+            return c.constTrueVal
+        }
+    } else if c.constFalseVal != NO_VAL {
+        return c.constFalseVal
+    }
+    const bt = boolOf(c)
+    const val = valOf(
+        inout m,
+        emitFlag(inout m, inout c, KOP_CONST_BOOL, on, bt),
+        0
+    )
+    if curRegion(c) == c.rootRegion {
+        if on {
+            c.constTrueVal = val
+        } else {
+            c.constFalseVal = val
+        }
+    }
+    return val
+}
+
+// A typed zero for any type that can occupy an ABI slot. Aggregates are the
+// exception: a KTY_STRUCT or KTY_ARRAY is a place, never a register, so the
+// scalar stand-in stays voidVal and the caller must route around it — that is why
+// registration sends an aggregate return through the sret pointer instead.
+export func zeroOf(inout m: KirModule, inout c: LCtx, ty: u32): u32 ! Alloc {
+    if ty == boolOf(c) {
+        return constBool(inout m, inout c, false)
+    }
+    if isIntTy(inout m, ty) {
+        return constInt(inout m, inout c, ty, 0, 0)
+    }
+    const rec = typeRecOf(m, ty)
+    if rec.tag == KTY_F32 || rec.tag == KTY_F64 {
+        const n = emitN(
+            inout m,
+            inout c,
+            KOP_CONST_FLOAT,
+            ty,
+            NO_VAL,
+            NO_VAL,
+            NO_VAL,
+            0,
+            0,
+            0,
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ty,
+            NO_TY
+        )
+        return valOf(inout m, n, 0)
+    }
+    if rec.tag == KTY_PTR {
+        return nullPtr(inout m, inout c, rec.a, rec.b != 0)
+    }
+    if rec.tag == KTY_SLICE {
+        return sliceMake(inout m, inout c, NO_VAL, NO_VAL, rec.a, rec.b != 0)
+    }
+    if rec.tag == KTY_OPTION {
+        return optionNone(inout m, inout c, rec.a)
+    }
+    if rec.tag == KTY_RESULT {
+        const err = zeroOf(inout m, inout c, rec.b)
+        return resultErr(inout m, inout c, err, ty)
+    }
+    return c.voidVal
+}
+
+// A typed floating-point constant: the type rides in v1 (as the KBC2 op writes
+// it) and the IEEE bits in `lo`.
+export func floatConst(inout m: KirModule, inout c: LCtx, ty: u32, bits: u64): u32 ! Alloc {
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_CONST_FLOAT,
+        ty,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        bits,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ coercion
+// Re-materialises a literal at the wanted type, inserts IntCast between int
+// types, and produces a typed zero when the expression carries no value.
+export func coerce(inout m: KirModule, inout c: LCtx, e: EVal, want: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    if want == NO_TY {
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_OPTION {
+        const inner = optInnerOf(m, want)
+        if e.v == NO_VAL && e.lit == LIT_NONE {
+            return optionNone(inout m, inout c, inner)
+        }
+        if e.ty == want {
+            return e.v
+        }
+        if isAggregateKir(m, inner) {
+            const loaded = loadAggregate(inout m, inout c, e.v, inner, 0)
+            return optionSome(inout m, inout c, loaded, inner)
+        }
+        const coerced = coerce(inout m, inout c, e, inner)
+        return optionSome(inout m, inout c, coerced, inner)
+    }
+    if typeTagOf(m, want) == KTY_SLICE && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_SLICE {
+        if sliceElemOf(m, want) == sliceElemOf(m, e.ty) && !sliceIsMut(m, want) {
+            return sliceMake(
+                inout m,
+                inout c,
+                slicePtr(inout m, inout c, e.v),
+                sliceLen(inout m, inout c, e.v),
+                sliceElemOf(m, want),
+                false
+            )
+        }
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_SLICE && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_ARRAY {
+        const elem = arrayElemOf(m, e.ty)
+        const len = arrayLenOf(m, e.ty)
+        const isMut = sliceIsMut(m, want)
+        const ut = usizeOf(c)
+        const lenV = constInt(inout m, inout c, ut, len, 0)
+        const zeroIdx = constInt(inout m, inout c, ut, 0, 0)
+        const basePtr = elemPtr(inout m, inout c, e.v, zeroIdx, isMut)
+        return sliceMake(inout m, inout c, basePtr, lenV, elem, isMut)
+    }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && isAggregateKir(m, e.ty) && pointeeOf(
+        m,
+        want
+    ) == e.ty {
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_PTR {
+        if pointeeOf(m, want) == pointeeOf(m, e.ty) && !ptrIsMut(m, want) {
+            return castPtr(inout m, inout c, e.v, want)
+        }
+        return e.v
+    }
+    if e.lit == LIT_INT && isIntTy(inout m, want) {
+        if e.ty == want {
+            return e.v
+        }
+        return constInt(inout m, inout c, want, e.lo, e.hi)
+    }
+    if e.lit == LIT_BOOL {
+        if want == bt {
+            return constBool(inout m, inout c, e.lo != 0)
+        }
+        if isIntTy(inout m, want) {
+            return constInt(inout m, inout c, want, e.lo & 0x1, 0)
+        }
+        return zeroOf(inout m, inout c, want)
+    }
+    if e.v == NO_VAL {
+        return zeroOf(inout m, inout c, want)
+    }
+    if e.ty == want {
+        return e.v
+    }
+    if want == bt {
+        if !isIntTy(inout m, e.ty) {
+            return zeroOf(inout m, inout c, want)
+        }
+        const zero = constInt(inout m, inout c, e.ty, 0, 0)
+        return valOf(
+            inout m,
+            emit2(inout m, inout c, KOP_CMP_NE, e.v, zero, bt),
+            0
+        )
+    }
+    if e.ty == bt && isIntTy(inout m, want) {
+        return constInt(inout m, inout c, want, e.lo & 0x1, 0)
+    }
+    if isIntTy(inout m, e.ty) && isIntTy(inout m, want) {
+        return valOf(
+            inout m,
+            emit2(inout m, inout c, KOP_INT_CAST, e.v, want, want),
+            0
+        )
+    }
+    return zeroOf(inout m, inout c, want)
+}
+
+// ------------------------------------------------------------------ boolean combinators
+// Bool lowers to an I8 at codegen time, so Stage-0's idiom of comparing a
+// wrapping sum against false is reused verbatim: a + b == 0 iff neither operand
+// is set, which yields NOT, AND and OR without a branch.
+export func boolNot(inout m: KirModule, inout c: LCtx, a: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const av = operandOf(inout m, inout c, a, bt)
+    const f = constBool(inout m, inout c, false)
+    return valOf(inout m, emit2(inout m, inout c, KOP_CMP_EQ, av, f, bt), 0)
+}
+
+export func boolAnd(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const notA = boolNot(inout m, inout c, a)
+    const notB = boolNot(inout m, inout c, b)
+    const f = constBool(inout m, inout c, false)
+    const sum = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_ADD_WRAP, notA, notB, bt),
+        0
+    )
+    return valOf(inout m, emit2(inout m, inout c, KOP_CMP_EQ, sum, f, bt), 0)
+}
+
+export func boolOr(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc => boolNot(
+    inout m,
+    inout c,
+    boolAnd(
+    inout m,
+    inout c,
+    boolNot(inout m, inout c, a),
+    boolNot(inout m, inout c, b)
+    )
+)
+
+export func boolAndNot(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc => boolAnd(
+    inout m,
+    inout c,
+    a,
+    boolNot(inout m, inout c, b)
+) // ------------------------------------------------------------------ slots and memory
+
+export func memLoad(inout m: KirModule, inout c: LCtx, ptr: u32, ty: u32): u32 ! Alloc {
+    if ptr == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const st = c.state
+    const n = emit12(inout m, inout c, KOP_MEM_LOAD, st, ptr, ty, c.kState)
+    c.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func memStore(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32) ! Alloc {
+    if ptr == NO_VAL || val == NO_VAL {
+        return
+    }
+    const st = c.state
+    const n = emit3(inout m, inout c, KOP_MEM_STORE, st, ptr, val, c.kState)
+    c.state = valOf(inout m, n, 0)
+}
+
+// Allocates a root-region StackSlot. The node is hoisted, so it lands ahead of
+// every body node that dereferences the pointer it yields.
+export func allocSlotIdx(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32): u32 ! Alloc {
+    if ty == NO_TY || ty == voidOf(c) {
+        return NO_SLOT
+    }
+    const saved = c.hoist
+    c.hoist = FRAG_HOIST
+    const ptrTy = internPtr(inout m, ty, true)
+    const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
+    c.hoist = saved
+    const idx = c.slotCount
+    listPut(inout c.slotSym, idx, sym)
+    listPut(inout c.slotTy, idx, ty)
+    listPut(inout c.slotPtrTy, idx, ptrTy)
+    listPut(inout c.slotPtr, idx, valOf(inout m, n, 0))
+    listPut(inout c.slotKind, idx, SK_SCALAR)
+    listPut(inout c.slotAux, idx, NO_VAL)
+    listPut(inout c.slotAuxTy, idx, NO_TY)
+    listPut(inout c.slotDecl, idx, NO_TY)
+    c.slotCount = idx + 1
+    return idx
+}
+
+export func loadSlotIdx(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
+    const ty = elemTy(c, i)
+    const p = slotP(c, i)
+    if ty == NO_TY {
+        return NO_VAL
+    }
+    return memLoad(inout m, inout c, p, ty)
+}
+
+export func storeSlotIdx(inout m: KirModule, inout c: LCtx, i: u32, v: u32) ! Alloc {
+    const ty = elemTy(c, i)
+    const p = slotP(c, i)
+    if ty == NO_TY {
+        return
+    }
+    memStore(inout m, inout c, p, v)
+}
+
+// Zeroes a flag slot before any body node can read it. Both nodes are hoisted,
+// and the hoisted fragment keeps their relative order.
+export func initSlotFalse(inout m: KirModule, inout c: LCtx, i: u32) ! Alloc {
+    if i == NO_SLOT {
+        return
+    }
+    // Only the StackSlot itself is hoisted (allocSlotIdx does that). This store is
+    // a normal body node: hoisting a MemStore would splice it out of the live
+    // State(Mem) chain and leave its input token unconsumed in the root region.
+    const p = slotP(c, i)
+    const f = constBool(inout m, inout c, false)
+    memStore(inout m, inout c, p, f)
+}
+// ------------------------------------------------------------------ operator emission
+export func binOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, ty), 0)
+}
+
+// Checked arithmetic keeps T operands but yields Option<T>; a failed operation
+// is `none` instead of trapping (KOP_*_CHECKED, verifier ops_arith.rs).
+export func checkedOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    const optTy = internOption(inout m, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, optTy), 0)
+}
+
+export func cmpOp(inout m: KirModule, inout c: LCtx, op: u32, a: u32, b: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    if a == NO_VAL || b == NO_VAL {
+        return constBool(inout m, inout c, false)
+    }
+    return valOf(inout m, emit2(inout m, inout c, op, a, b, bt), 0)
+}
+
+export func fnegOp(inout m: KirModule, inout c: LCtx, a: u32, ty: u32): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    return valOf(inout m, emit1(inout m, inout c, KOP_FNEG, av, ty), 0)
+}
+
+export func floatToI32(inout m: KirModule, inout c: LCtx, a: u32): u32 ! Alloc {
+    const it = i32Of(c)
+    const av = operandOf(inout m, inout c, a, f64Of(c))
+    return valOf(
+        inout m,
+        emit1(inout m, inout c, KOP_FLOAT_TO_I32_SAT, av, it),
+        0
+    )
+}
+
+export func shiftOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, ty), 0)
+}
+
+export func bitNotOp(inout m: KirModule, inout c: LCtx, a: u32, ty: u32): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.voidVal
+    }
+    return valOf(
+        inout m,
+        emit1(
+        inout m,
+        inout c,
+        KOP_BIT_NOT,
+        operandOf(inout m, inout c, a, ty),
+        ty
+        ),
+        0
+    )
+}
+
+// Declares the storage a VarDesc asks for. A slice takes a pointer slot and a
+// Usize slot, an option a Bool flag slot and a payload slot, mirroring
+// lower/memory.rs:13-111: Cranelift expands both at every register boundary
+// (lower/signature.rs:63-79) and cannot load or store either as one value.
+export func allocDeclSlot(
+    inout m: KirModule,
+    inout c: LCtx,
+    sym: u32,
+    d: VarDecl
+): u32 ! Alloc {
+    if d.ty == NO_TY {
+        return NO_SLOT
+    }
+    if d.kind == SK_SLICE {
+        const ptrTy = internPtr(inout m, d.auxTy, sliceIsMut(m, d.ty))
+        const pslot = allocSlotIdx(inout m, inout c, sym, ptrTy)
+        if pslot == NO_SLOT {
+            return NO_SLOT
+        }
+        const lslot = allocSlotIdx(inout m, inout c, 0, usizeOf(c))
+        slotPut(pslot, SK_SLICE, slotP(c, lslot), d.ty, d.declId, inout c)
+        return pslot
+    }
+    if d.kind == SK_OPTION || d.kind == SK_OPT_AGG {
+        const bslot = allocSlotIdx(inout m, inout c, sym, boolOf(c))
+        if bslot == NO_SLOT {
+            return NO_SLOT
+        }
+        const vslot = allocSlotIdx(inout m, inout c, 0, d.auxTy)
+        slotPut(
+            bslot,
+            d.kind,
+            slotP(c, vslot),
+            d.auxTy,
+            d.declId,
+            inout c
+        )
+        return bslot
+    }
+    const slot = allocSlotIdx(inout m, inout c, sym, d.ty)
+    if slot != NO_SLOT {
+        slotPut(slot, d.kind, NO_VAL, NO_TY, d.declId, inout c)
+    }
+    return slot
+}
+
+// The EVal a local read produces. A scalar is a MemLoad; an aggregate's value is
+// its own address (types.rs:211-222); a slice recomposes from its two components
+// and an option from its flag and payload (memory.rs:162-209). `placeId` carries
+// the declared sema type so a projection or a leading-dot enum can resolve it.
+export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal ! Alloc {
+    const kind = slotKindOf(c, i)
+    const ty = elemTy(c, i)
+    const p = slotP(c, i)
+    const decl = slotDeclOf(c, i)
+    if kind == SK_AGGREGATE || kind == SK_ARRAY {
+        const isMut = ptrIsMut(m, valueType(m, p))
+        return withSym(placeEId(ty, p, p, ty, isMut, decl), sym)
+    }
+    if kind == SK_SLICE {
+        const slTy = slotAuxTypeOf(c, i)
+        const ptr = memLoad(inout m, inout c, p, ty)
+        const len = memLoad(inout m, inout c, slotAuxOf(c, i), usizeOf(c))
+        const v = sliceMake(
+            inout m,
+            inout c,
+            ptr,
+            len,
+            sliceElemOf(m, slTy),
+            sliceIsMut(m, slTy)
+        )
+        return withSym(valEId(slTy, v, decl), sym)
+    }
+    if kind == SK_OPTION || kind == SK_OPT_AGG {
+        const inner = slotAuxTypeOf(c, i)
+        const flag = memLoad(inout m, inout c, p, boolOf(c))
+        const optTy = internOption(inout m, inner)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const payload = memLoad(inout m, inout c, slotAuxOf(c, i), inner)
+        const someV = optionSome(inout m, inout c, payload, inner)
+        setResults2(inout m, thenReg, someV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        const noneV = optionNone(inout m, inout c, inner)
+        setResults2(inout m, elseReg, noneV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaTy(inout m, inout c, flag, st0, thenReg, elseReg, optTy)
+        c.state = valOf(inout m, g, 1)
+        return withSym(valEId(optTy, valOf(inout m, g, 0), decl), sym)
+    }
+    return withSym(
+        placeEId(ty, memLoad(inout m, inout c, p, ty), p, ty, true, decl),
+        sym
+    )
+}
+
+// Writes an expression into a declared local, decomposing a slice or an option
+// into its components on the way in (memory.rs:162-183).
+export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! Alloc {
+    const kind = slotKindOf(c, i)
+    const p = slotP(c, i)
+    if kind == SK_AGGREGATE || kind == SK_ARRAY {
+        if e.v == NO_VAL {
+            return
+        }
+        copyAggregate(inout m, inout c, p, e.v, elemTy(c, i))
+        return
+    }
+    if kind == SK_SLICE {
+        const slTy = slotAuxTypeOf(c, i)
+        const src = operandOf(inout m, inout c, e.v, slTy)
+        memStore(inout m, inout c, p, slicePtr(inout m, inout c, src))
+        memStore(
+            inout m,
+            inout c,
+            slotAuxOf(c, i),
+            sliceLen(inout m, inout c, src)
+        )
+        return
+    }
+    if kind == SK_OPTION || kind == SK_OPT_AGG {
+        const inner = slotAuxTypeOf(c, i)
+        const optTy = internOption(inout m, inner) // An initializer may already be an option (call result) or a bare
+        // payload / null literal; only the first shape is stored as-is.
+        let src = e.v
+        if e.v == NO_VAL && e.lit == LIT_NONE {
+            src = optionNone(inout m, inout c, inner)
+        } else if e.ty == NO_TY || typeTagOf(m, e.ty) != KTY_OPTION {
+            src = optionSome(
+                inout m,
+                inout c,
+                coerce(inout m, inout c, e, inner),
+                inner
+            )
+        } else {
+            src = operandOf(inout m, inout c, src, optTy)
+        }
+        const on = optionIsSome(inout m, inout c, src)
+        memStore(inout m, inout c, p, on)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        memStore(
+            inout m,
+            inout c,
+            slotAuxOf(c, i),
+            optionUnwrap(inout m, inout c, src)
+        )
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
+        return
+    }
+    memStore(
+        inout m,
+        inout c,
+        p,
+        coerce(inout m, inout c, e, elemTy(c, i))
+    )
+}
+// Writes through an addressable place produced by a projection.
+export func storePlace(inout m: KirModule, inout c: LCtx, dst: EVal, src: EVal) ! Alloc {
+    if dst.ptr == NO_VAL || dst.placeTy == NO_TY {
+        return
+    }
+    if isAggregateKir(m, dst.placeTy) || typeTagOf(m, dst.placeTy) == KTY_ARRAY {
+        if src.v == NO_VAL {
+            return
+        }
+        copyAggregate(inout m, inout c, dst.ptr, src.v, dst.placeTy)
+        return
+    }
+    memStore(
+        inout m,
+        inout c,
+        dst.ptr,
+        coerce(inout m, inout c, src, dst.placeTy)
+    )
+}
+
+// ------------------------------------------------------------------ rodata / strings
+// Stage-0 dedups rodata by the literal's *text symbol* (lower/expr/literal.rs:15-21),
+// not by the delta name, and mints `__kor_rodata_<n>` as the name. kor1 has no
+// number-to-text path in this module, so the interned text doubles as the name:
+// `KirModule.rodataFind` already treats nameSym as the content key, and the delta
+// name is never read by the verifier (verify/ops_mem.rs:428-457 checks only that
+// the delta exists), so the two schemes select the same delta set and differ only
+// in the symbol printed for it.
+export func rodataDelta(inout m: KirModule, inout interner: Interner, text: Str): u32 ! Alloc {
+    const sym = interner.intern(text)
+    return m.rodataIntern(sym, text)
+}
+
+// The escaped-bytes form: `key` is what dedups (the source token text), `bytes` is
+// what lands in the section, so two literals with different escapes of the same
+// text still share one delta the way Stage-0's SymId key intends.
+export func rodataDeltaBytes(
+    inout m: KirModule,
+    inout interner: Interner,
+    key: Str,
+    bytes: List<u8>
+): u32 ! Alloc {
+    const sym = interner.intern(key)
+    return m.rodataIntern(sym, bytes.asSlice())
+}
+
+// The unescaped form: a StringLit token's text still carries its quotes and
+// backslash sequences, and only the decoded bytes may reach the section
+// (literal.rs:13-21 receives `bytes: &[u8]`, not the spelling). The interner key is
+// the token text, so two spellings that decode alike still share one delta, which
+// is Stage-0's SymId-keyed behaviour.
+export func rodataStringLit(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    tokIdx: usize
+    , mv: ModView): u32 ! Alloc {
+    const toks = mv.toks
+    if tokIdx >= toks.len {
+        return NO_VAL
+    }
+    const t = toks[tokIdx]
+    const src = mv.src
+    let out = List<u8>.new()
+    defer {
+        (move out).free()
+    }
+    const stop = t.start + t.len
+    let i = t.start
+    if i < stop && (src[i] == b'r' || src[i] == b'"') {
+        i += 1
+    }
+    if i < stop && src[i] == b'"' {
+        i += 1
+    }
+    let n: usize = 0
+    while i < stop {
+        if src[i] == b'"' {
+            break
+        }
+        if src[i] == b'\\' && i + 1 < stop {
+            out.push(byteEscape(src[i + 1]).toU8())
+            i += 2
+        } else {
+            out.push(src[i])
+            i += 1
+        }
+        n += 1
+    }
+    const dIdx = rodataDeltaBytes(inout m, inout interner, tokText(src, t), out)
+    return rodataSlice(inout m, inout c, dIdx, n.toU32())
+}
+
+// ptr.ro<u8> into the rodata section — the exact result shape the verifier forces
+// on GlobalDataAddr (verify/ops_mem.rs:444-451: mutable must be false).
+export func rodataAddr(inout m: KirModule, inout c: LCtx, deltaId: u32): u32 ! Alloc {
+    const ro8 = internPtr(inout m, u8Of(c), false)
+    const n = emit1(inout m, inout c, KOP_GLOBAL_DATA_ADDR, deltaId, ro8)
+    return valOf(inout m, n, 0)
+}
+
+// A string literal as a value: GlobalDataAddr + constInt(len) + SliceMake, in the
+// order literal.rs:24-45 emits them. The slice is always read-only, matching
+// `Ty::Slice { elem: U8, mutable: false }` for a string literal.
+export func rodataString(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    text: Str
+): u32 ! Alloc {
+    const dIdx = rodataDelta(inout m, inout interner, text)
+    return rodataSlice(inout m, inout c, dIdx, text.len.toU32())
+}
+
+export func rodataSlice(
+    inout m: KirModule,
+    inout c: LCtx,
+    deltaId: u32,
+    byteLen: u32
+): u32 ! Alloc {
+    const ptr = rodataAddr(inout m, inout c, deltaId)
+    const ut = usizeOf(c)
+    const len = constInt(inout m, inout c, ut, byteLen.toU64(), 0)
+    return sliceMake(inout m, inout c, ptr, len, u8Of(c), false)
+}
+
+// ------------------------------------------------------------------ pointers
+export func nullPtr(inout m: KirModule, inout c: LCtx, pointee: u32, isMut: bool): u32 ! Alloc {
+    const pt = internPtr(inout m, pointee, isMut)
+    const n = emit1(inout m, inout c, KOP_PTR_NULL, pt, pt)
+    return valOf(inout m, n, 0)
+}
+
+export func emitPtrIsNull(inout m: KirModule, inout c: LCtx, p: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const n = emit1(inout m, inout c, KOP_PTR_IS_NULL, p, bt)
+    return valOf(inout m, n, 0)
+}
+
+// ro -> rw is the one transition the verifier refuses (verify/ops_mem.rs:403-405),
+// so the helper clamps rather than emitting a node that cannot verify.
+export func castPtr(inout m: KirModule, inout c: LCtx, p: u32, dstPtrTy: u32): u32 ! Alloc {
+    if p == NO_VAL || dstPtrTy == NO_TY {
+        return NO_VAL
+    }
+    if !ptrIsMut(m, valueType(m, p)) && ptrIsMut(m, dstPtrTy) {
+        return NO_VAL
+    }
+    const n = emit2(inout m, inout c, KOP_PTR_CAST, p, dstPtrTy, dstPtrTy)
+    return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ aggregate addressing
+// The byte offset and the result pointee are both derived from the base's struct
+// record rather than passed in, because FieldPtr verifies `imm2 ==
+// KirType::Struct.offsets[imm1]` and takes its result type from
+// `fields[imm1]` (verify/ops_agg.rs:119-133) — a caller-supplied pair could only
+// ever be a source of drift. `isMut` overrides the propagated mutability only in
+// the narrowing direction; promoting ro to rw would fail.
+export func fieldPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    basePtr: u32,
+    fieldIndex: u32,
+    isMut: bool
+): u32 ! Alloc {
+    if basePtr == NO_VAL {
+        return NO_VAL
+    }
+    const baseTy = valueType(m, basePtr)
+    const structTy = pointeeOf(m, baseTy)
+    if structTy == NO_TY {
+        return NO_VAL
+    }
+    const fieldTy = fieldTypeAt(m, structTy, fieldIndex)
+    if fieldTy == NO_TY {
+        return NO_VAL
+    }
+    const off = fieldOffsetOf(inout m, structTy, fieldIndex)
+    if off == NONE_INDEX {
+        return NO_VAL
+    }
+    const wantMut = isMut && ptrIsMut(m, baseTy)
+    const resTy = internPtr(inout m, fieldTy, wantMut)
+    const node = emitN(
+        inout m,
+        inout c,
+        KOP_FIELD_PTR,
+        basePtr,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        fieldIndex,
+        off,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        resTy,
+        NO_TY
+    )
+    return valOf(inout m, node, 0)
+}
+
+// ElemPtr verifies the index as strictly Usize and, when the pointee is an Array,
+// requires elem_stride == KirType::Array.stride (verify/ops_mem.rs:175-201). The
+// stride is read from the pointee, so it cannot disagree with the interned array.
+export func elemPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    basePtr: u32,
+    idxVal: u32,
+    isMut: bool
+): u32 ! Alloc {
+    if basePtr == NO_VAL || idxVal == NO_VAL {
+        return NO_VAL
+    }
+    const baseTy = valueType(m, basePtr)
+    const pointee = pointeeOf(m, baseTy)
+    if pointee == NO_TY {
+        return NO_VAL
+    }
+    const arrElem = arrayElemOf(m, pointee)
+    const elem = if arrElem != NO_TY {
+        arrElem
+    } else {
+        pointee
+    }
+    const stride = if arrElem != NO_TY {
+        arrayStrideOf(m, pointee)
+    } else {
+        typeSizeOf(inout m, pointee)
+    }
+    // The verifier requires the result pointer's mutability to equal the base's
+    // (ops_mem.rs elem_ptr); a read through a mutable base still yields `T*`.
+    const wantMut = ptrIsMut(m, baseTy)
+    const resTy = internPtr(inout m, elem, wantMut)
+    const ut = usizeOf(c) // Keep the operand's real type: coerce() short-circuits when EVal.ty already
+    // equals the target, so claiming Usize here would skip the IntCast.
+    const idxTy = valueType(m, idxVal)
+    const index = coerce(inout m, inout c, valE(idxTy, idxVal), ut)
+    const node = emitN(
+        inout m,
+        inout c,
+        KOP_ELEM_PTR,
+        basePtr,
+        index,
+        NO_VAL,
+        NO_VAL,
+        stride,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        resTy,
+        NO_TY
+    )
+    return valOf(inout m, node, 0)
+}
+// ------------------------------------------------------------------ slices
+// SliceMake takes no state token at all (verify/ops_mem.rs:243-291: operands are
+// [ptr, len]). A mutable slice may not be built from a read-only pointer, so the
+// requested mutability is clamped by the pointer's own bit. The clamp only reads a
+// pointer we actually have: with ptr == NO_VAL the caller is materialising a typed
+// zero (expr.kr:2105), valueType yields NO_TY and ptrIsMut yields false, so an
+// unconditional clamp would silently demote every Slice{mut} zero to Slice{ro} and
+// desync it from the Gamma port that declares it (K0110). The synthetic null
+// pointer is built below at the requested mutability instead.
+export func sliceMake(
+    inout m: KirModule,
+    inout c: LCtx,
+    ptr: u32,
+    len: u32,
+    elem: u32,
+    isMut: bool
+): u32 ! Alloc {
+    const hasPtr = ptr != NO_VAL
+    const fromRo = hasPtr && !ptrIsMut(m, valueType(m, ptr))
+    const wantMut = isMut && !fromRo
+    const sliceTy = internSlice(inout m, elem, wantMut)
+    const ut = usizeOf(c)
+    const lp = if ptr == NO_VAL {
+        nullPtr(inout m, inout c, elem, wantMut)
+    } else {
+        ptr
+    }
+    const lv = operandOf(inout m, inout c, len, ut)
+    const n = emit3(inout m, inout c, KOP_SLICE_MAKE, lp, lv, sliceTy, sliceTy)
+    return valOf(inout m, n, 0)
+}
+
+// SlicePtr projects to Ptr(elem, slice.mutable) — the flag maps identity-wise, so
+// a read-only slice yields a read-only pointer (verify/ops_mem.rs:288-301).
+export func slicePtr(inout m: KirModule, inout c: LCtx, sliceVal: u32): u32 ! Alloc {
+    if sliceVal == NO_VAL {
+        return NO_VAL
+    }
+    const sty = valueType(m, sliceVal)
+    const elem = sliceElemOf(m, sty)
+    if elem == NO_TY {
+        return NO_VAL
+    }
+    const rec = typeRecOf(m, sty)
+    const resTy = internPtr(inout m, elem, rec.b != 0)
+    const n = emit1(inout m, inout c, KOP_SLICE_PTR, sliceVal, resTy)
+    return valOf(inout m, n, 0)
+}
+
+export func sliceLen(inout m: KirModule, inout c: LCtx, sliceVal: u32): u32 ! Alloc {
+    if sliceVal == NO_VAL {
+        return NO_VAL
+    }
+    const ut = usizeOf(c)
+    const n = emit1(inout m, inout c, KOP_SLICE_LEN, sliceVal, ut)
+    return valOf(inout m, n, 0)
+}
+
+export func boundsCheck(inout m: KirModule, inout c: LCtx, index: u32, len: u32) ! Alloc {
+    const ut = usizeOf(c)
+    const iv = operandOf(inout m, inout c, index, ut)
+    const lv = operandOf(inout m, inout c, len, ut)
+    const _ = emit2(inout m, inout c, KOP_BOUNDS_CHECK, iv, lv, NO_TY)
+}
+
+// SliceBoundsCheck threads the memory token: Usize start/end/len in, exactly one
+// State(Mem) out, and `inclusive` is an immediate the verifier never reads but the
+// wire round-trips (verify/ops_mem.rs:344-368).
+export func sliceBoundsCheck(
+    inout m: KirModule,
+    inout c: LCtx,
+    start: u32,
+    end: u32,
+    len: u32,
+    inclusive: bool
+) ! Alloc {
+    const ut = usizeOf(c)
+    const sv = operandOf(inout m, inout c, start, ut)
+    const ev = operandOf(inout m, inout c, end, ut)
+    const lv = operandOf(inout m, inout c, len, ut)
+    const st = c.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SLICE_BOUNDS_CHECK,
+        sv,
+        ev,
+        lv,
+        st,
+        0,
+        0,
+        0,
+        inclusive,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.kState,
+        NO_TY
+    )
+    c.state = valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ options
+// OptionSome/OptionNone carry their type as an immediate and take no state;
+// OptionUnwrap is a pure projection with no failure port (verify/ops_agg.rs:558-618).
+func optionTyOf(inout m: KirModule, inner: u32): u32 ! Alloc => internOption(
+    inout m,
+    inner
+)
+
+export func optionSome(inout m: KirModule, inout c: LCtx, val: u32, inner: u32): u32 ! Alloc {
+    if inner == NO_TY {
+        return NO_VAL
+    }
+    const optTy = optionTyOf(inout m, inner)
+    const v = operandOf(inout m, inout c, val, inner)
+    const n = emit2(inout m, inout c, KOP_OPTION_SOME, v, optTy, optTy)
+    return valOf(inout m, n, 0)
+}
+
+export func optionNone(inout m: KirModule, inout c: LCtx, inner: u32): u32 ! Alloc {
+    if inner == NO_TY {
+        return NO_VAL
+    }
+    const optTy = optionTyOf(inout m, inner)
+    const n = emit1(inout m, inout c, KOP_OPTION_NONE, optTy, optTy)
+    return valOf(inout m, n, 0)
+}
+
+export func optionIsSome(inout m: KirModule, inout c: LCtx, v: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const n = emit1(inout m, inout c, KOP_OPTION_IS_SOME, v, bt)
+    return valOf(inout m, n, 0)
+}
+
+export func optionUnwrap(inout m: KirModule, inout c: LCtx, v: u32): u32 ! Alloc {
+    const ty = valueType(m, v)
+    const inner = optInnerOf(m, ty)
+    if inner == NO_TY {
+        return NO_VAL
+    }
+    const n = emit1(inout m, inout c, KOP_OPTION_UNWRAP, v, inner)
+    return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ results
+// ResultOk's ok port is optional: with a Void `ok` the Stage-0 form is
+// ok_val == None, which the encoder writes as u32::MAX (codec.rs:95-97), so NO_VAL
+// is the correct payload marker rather than a filler.
+export func resultTy(inout m: KirModule, ok: u32, err: u32): u32 ! Alloc {
+    if ok == NO_TY || err == NO_TY {
+        return NO_TY
+    }
+    return internResult(inout m, ok, err)
+}
+
+export func resultOk(inout m: KirModule, inout c: LCtx, okVal: u32, resTy: u32): u32 ! Alloc {
+    const ok = resultOkTy(m, resTy)
+    if ok == NO_TY {
+        return NO_VAL
+    }
+    const isVoid = ok == voidOf(c)
+    const payload = if isVoid {
+        NO_VAL
+    } else {
+        operandOf(inout m, inout c, okVal, ok)
+    }
+    const n = emit2(inout m, inout c, KOP_RESULT_OK, payload, resTy, resTy)
+    return valOf(inout m, n, 0)
+}
+
+export func resultErr(inout m: KirModule, inout c: LCtx, errVal: u32, resTy: u32): u32 ! Alloc {
+    const err = resultErrTy(m, resTy)
+    if err == NO_TY {
+        return NO_VAL
+    }
+    const v = operandOf(inout m, inout c, errVal, err)
+    const n = emit2(inout m, inout c, KOP_RESULT_ERR, v, resTy, resTy)
+    return valOf(inout m, n, 0)
+}
+
+export func resultIsOk(inout m: KirModule, inout c: LCtx, v: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const n = emit1(inout m, inout c, KOP_RESULT_IS_OK, v, bt)
+    return valOf(inout m, n, 0)
+}
+
+export func resultUnwrapOk(inout m: KirModule, inout c: LCtx, v: u32): u32 ! Alloc {
+    const ty = valueType(m, v)
+    const ok = resultOkTy(m, ty)
+    if ok == NO_TY {
+        return NO_VAL
+    }
+    const n = emit1(inout m, inout c, KOP_RESULT_UNWRAP_OK, v, ok)
+    return valOf(inout m, n, 0)
+}
+
+export func resultUnwrapErr(inout m: KirModule, inout c: LCtx, v: u32): u32 ! Alloc {
+    const ty = valueType(m, v)
+    const err = resultErrTy(m, ty)
+    if err == NO_TY {
+        return NO_VAL
+    }
+    const n = emit1(inout m, inout c, KOP_RESULT_UNWRAP_ERR, v, err)
+    return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ externs
+// ExternCall stores the callee index in v1 as an immediate and keeps only the
+// argument values in list1, which is what verify/ops_call.rs:472 counts for
+// arity. Results must be the callee signature's row, state token included.
+export func callExtern(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    sig: u32
+): u32 ! Alloc {
+    const r0 = sigResult(inout m, sig, 0)
+    const l1s = m.nodeOperands.len().toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    for i in 0..sl.len {
+        m.nodeOperands.push(clampId(sl[i]))
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_EXTERN_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r0,
+        c.kState
+    )
+    c.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ aggregate copy
+// An aggregate move is a single MemCopy of the pointee: the backend expands it
+// into an inline word loop, so the KIR stays one node per copy instead of the
+// unrolled FieldPtr + MemLoad + MemStore walk.
+export func copyAggregate(
+    inout m: KirModule,
+    inout c: LCtx,
+    dstPtr: u32,
+    srcPtr: u32,
+    aggTy: u32
+) ! Alloc {
+    emitMemCopy(inout m, inout c, dstPtr, srcPtr, aggTy)
+}
+
+// Emits one MemCopy when there is something to copy and the destination is
+// exclusive; a zero-sized type has no bytes to move.
+export func emitMemCopy(
+    inout m: KirModule,
+    inout c: LCtx,
+    dstPtr: u32,
+    srcPtr: u32,
+    ty: u32
+) ! Alloc {
+    if dstPtr == NO_VAL || srcPtr == NO_VAL || ty == NO_TY {
+        return
+    }
+    if typeSizeOf(inout m, ty) == 0 {
+        return
+    }
+    if !ptrIsMut(m, valueType(m, dstPtr)) {
+        return
+    }
+    const st = c.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_MEM_COPY,
+        st,
+        dstPtr,
+        srcPtr,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.kState,
+        NO_TY
+    )
+    c.state = valOf(inout m, n, 0)
+}
+
+// Reading an aggregate out of a place is a copy into a fresh slot, never a
+// MemLoad of the struct: Cranelift rejects a struct-typed register
+// (lower/signature.rs:109-111), which is why memory.rs:1036-1046 allocates.
+export func loadAggregate(
+    inout m: KirModule,
+    inout c: LCtx,
+    srcPtr: u32,
+    aggTy: u32,
+    sym: u32
+): u32 ! Alloc {
+    if srcPtr == NO_VAL || !isAggregateKir(m, aggTy) {
+        return NO_VAL
+    }
+    const slot = allocSlotIdx(inout m, inout c, sym, aggTy)
+    if slot == NO_SLOT {
+        return NO_VAL
+    }
+    const dst = slotP(c, slot)
+    copyAggregate(inout m, inout c, dst, srcPtr, aggTy)
+    return dst
+}
+
+export func stackSlot(inout m: KirModule, inout c: LCtx, ty: u32): u32 ! Alloc {
+    if ty == NO_TY || ty == voidOf(c) {
+        return NO_VAL
+    }
+    const saved = c.hoist
+    c.hoist = FRAG_HOIST
+    const ptrTy = internPtr(inout m, ty, true)
+    const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
+    c.hoist = saved
+    return valOf(inout m, n, 0)
+}
+
+export func allocKirSlot(inout m: KirModule, inout c: LCtx, sym: u32, kirTy: u32): u32 ! Alloc {
+    if kirTy == NO_TY {
+        return NO_SLOT
+    }
+    const tag = typeTagOf(m, kirTy)
+    let d = VarDecl { kind: SK_SCALAR, ty: kirTy, auxTy: NO_TY, declId: NO_TY }
+    if tag == KTY_STRUCT {
+        d.kind = SK_AGGREGATE
+    } else if tag == KTY_ARRAY {
+        d.kind = SK_ARRAY
+    } else if tag == KTY_SLICE {
+        d = sliceDecl(kirTy, sliceElemOf(m, kirTy), NO_TY)
+    } else if tag == KTY_OPTION {
+        const inner = optInnerOf(m, kirTy)
+        d.kind = if isAggregateKir(m, inner) {
+            SK_OPT_AGG
+        } else {
+            SK_OPTION
+        }
+        d.ty = boolOf(c)
+        d.auxTy = inner
+    }
+    return allocDeclSlot(inout m, inout c, sym, d)
+}
+
+export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const ut = usizeOf(c)
+    const u8t = u8Of(c)
+    const lenA = sliceLen(inout m, inout c, a)
+    const lenB = sliceLen(inout m, inout c, b)
+    const lenEq = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_CMP_EQ, lenA, lenB, bt),
+        0
+    )
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const idxSlot = allocSlotIdx(inout m, inout c, 0, ut)
+    const okSlot = allocSlotIdx(inout m, inout c, 0, bt)
+    memStore(
+        inout m,
+        inout c,
+        slotP(c, idxSlot),
+        constInt(inout m, inout c, ut, 0, 0)
+    )
+    memStore(
+        inout m,
+        inout c,
+        slotP(c, okSlot),
+        constBool(inout m, inout c, true)
+    )
+    const ptrA = slicePtr(inout m, inout c, a)
+    const ptrB = slicePtr(inout m, inout c, b)
+    const thSt0 = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    const idx = loadSlotIdx(inout m, inout c, idxSlot)
+    const ok = loadSlotIdx(inout m, inout c, okSlot)
+    const hasMore = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_CMP_NE, idx, lenA, bt),
+        0
+    )
+    const run = boolAnd(inout m, inout c, hasMore, ok)
+    const bSt0 = c.state
+    const bScope = bindScope(c)
+    const cmpReg = beginStateRegion(inout m, inout c)
+    const chA = memLoad(
+        inout m,
+        inout c,
+        elemPtr(inout m, inout c, ptrA, idx, false),
+        u8t
+    )
+    const chB = memLoad(
+        inout m,
+        inout c,
+        elemPtr(inout m, inout c, ptrB, idx, false),
+        u8t
+    )
+    const chEq = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_CMP_EQ, chA, chB, bt),
+        0
+    )
+    memStore(inout m, inout c, slotP(c, okSlot), chEq)
+    const nextIdx = valOf(
+        inout m,
+        emit2(
+        inout m,
+        inout c,
+        KOP_ADD_EXACT,
+        idx,
+        constInt(inout m, inout c, ut, 1, 0),
+        ut
+        ),
+        0
+    )
+    memStore(inout m, inout c, slotP(c, idxSlot), nextIdx)
+    setResults2(inout m, cmpReg, c.voidVal, c.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.state = bSt0
+    const skipReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, skipReg, c.voidVal, c.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.state = bSt0
+    const g = gammaVoid(inout m, inout c, run, bSt0, cmpReg, skipReg)
+    c.state = valOf(inout m, g, 1)
+    const idxAfter = loadSlotIdx(inout m, inout c, idxSlot)
+    const okAfter = loadSlotIdx(inout m, inout c, okSlot)
+    const moreAfter = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_CMP_NE, idxAfter, lenA, bt),
+        0
+    )
+    const keep = boolAnd(inout m, inout c, moreAfter, okAfter)
+    setResults2(inout m, bodyReg, c.state, keep)
+    endRegion(inout c)
+    c.state = thSt0
+    const th = thetaState(inout m, inout c, thSt0, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    const res = loadSlotIdx(inout m, inout c, okSlot)
+    setResults2(inout m, thenReg, res, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, constBool(inout m, inout c, false), c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const og = gammaTy(inout m, inout c, lenEq, st0, thenReg, elseReg, bt)
+    c.state = valOf(inout m, og, 1)
+    return valOf(inout m, og, 0)
+}
+
+export func ensureErrSlots(inout m: KirModule, inout c: LCtx) ! Alloc {
+    if c.errFlag == NO_SLOT {
+        const ef = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+        c.errFlag = ef
+        initSlotFalse(inout m, inout c, ef)
+    }
+    if c.errVal == NO_SLOT && c.errTy != NO_TY {
+        const ety = c.errTy
+        c.errVal = allocKirSlot(inout m, inout c, 0, ety)
+    }
+}
