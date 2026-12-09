@@ -465,7 +465,7 @@ fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
 /// Builds the Stage-1 compiler from the portable seed: the seeded binary is
 /// cached by raw-hash prefix, then it compiles the current `kor1` tree. The
 /// Stage-0 front end is never involved.
-fn build_stage1_binary(root: &Path, kor: &Path) -> Result<PathBuf, String> {
+pub(crate) fn build_stage1_binary(root: &Path, kor: &Path) -> Result<PathBuf, String> {
     let stage_dir = root.join("target/conformance-stage1");
     let seed_exe = crate::seed::build_seed_exe(root, kor, &stage_dir)?;
     let kor1 = stage_dir.join(format!("kor1{}", std::env::consts::EXE_SUFFIX));

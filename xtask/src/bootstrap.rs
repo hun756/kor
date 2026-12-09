@@ -210,69 +210,69 @@ pub(crate) fn bootstrap(root: &Path) -> Result<(), String> {
 /// Promotes a new seed only after the fixed point and the full Stage-1
 /// conformance (v0.1 + v0.2) are green.
 pub(crate) fn promote_seed(root: &Path, from_genesis: bool) -> Result<(), String> {
+    if from_genesis {
+        return Err(
+            "kor1 graduated to v0.2 at gen 5; use rolling 'cargo xtask promote-seed' from seed/."
+                .to_string(),
+        );
+    }
     let run_dir = root.join("target/bootstrap-run");
     clean_run_dir(&run_dir)?;
     fs::create_dir_all(&run_dir)
         .map_err(|error| format!("cannot create {}: {error}", run_dir.display()))?;
     let kor = stage0_binary(root)?;
     seed::build_capi(root)?;
-    let main_kr = root.join("kor1/main.kr");
     let s1 = exe_path(&run_dir, "kor1_s1");
-    if from_genesis {
-        run_checked(
-            root,
-            &kor,
-            &[
-                "build".into(),
-                path_arg(&main_kr),
-                "-o".into(),
-                path_arg(&s1),
-            ],
-            "kor build (genesis)",
-        )?;
-    } else {
-        let (_manifest, raw) = seed::load_and_verify_seed(root)?;
-        let seed_kbc = run_dir.join("seed.kbc");
-        fs::write(&seed_kbc, &raw).map_err(|error| format!("cannot write seed.kbc: {error}"))?;
-        run_checked(
-            root,
-            &kor,
-            &[
-                "ir".into(),
-                "build".into(),
-                path_arg(&seed_kbc),
-                "-o".into(),
-                path_arg(&s1),
-            ],
-            "kor ir build (seed)",
-        )?;
-    }
+    let (_manifest, raw) = seed::load_and_verify_seed(root)?;
+    let seed_kbc = run_dir.join("seed.kbc");
+    fs::write(&seed_kbc, &raw).map_err(|error| format!("cannot write seed.kbc: {error}"))?;
+    run_checked(
+        root,
+        &kor,
+        &[
+            "ir".into(),
+            "build".into(),
+            path_arg(&seed_kbc),
+            "-o".into(),
+            path_arg(&s1),
+        ],
+        "kor ir build (seed)",
+    )?;
     let (stage2, _stage3) = run_chain(root, &s1, &run_dir)?;
 
-    if from_genesis {
-        // There may be no seed yet, so the conformance gate runs against the
-        // freshly written one and rolls the promotion back if it fails.
-        let manifest = seed::write_seed_atomic(root, &stage2, "stage0-genesis", 1)?;
-        if let Err(error) = crate::conformance::run(&["--stage1".to_string()]) {
-            let _ = fs::remove_file(seed::seed_path(root));
-            let _ = fs::remove_file(seed::manifest_path(root));
-            clean_run_dir(&run_dir)?;
-            return Err(format!("genesis seed rolled back: {error}"));
-        }
-        println!(
-            "promoted seed generation {} ({}) {} bytes raw",
-            manifest.seed_generation, manifest.origin, manifest.raw_bytes
-        );
-    } else {
-        crate::conformance::run(&["--stage1".to_string()])?;
-        let (current, _) = seed::load_and_verify_seed(root)?;
-        let manifest =
-            seed::write_seed_atomic(root, &stage2, "seed-rolling", current.seed_generation + 1)?;
-        println!(
-            "promoted seed generation {} ({}) {} bytes raw",
-            manifest.seed_generation, manifest.origin, manifest.raw_bytes
-        );
-    }
+    crate::conformance::run(&["--stage1".to_string()])?;
+    let (current, _) = seed::load_and_verify_seed(root)?;
+    let manifest =
+        seed::write_seed_atomic(root, &stage2, "seed-rolling", current.seed_generation + 1)?;
+    println!(
+        "promoted seed generation {} ({}) {} bytes raw",
+        manifest.seed_generation, manifest.origin, manifest.raw_bytes
+    );
     clean_run_dir(&run_dir)?;
     Ok(())
+}
+
+/// Formats the kor1 tree with the seed-built Stage-1 compiler. This is the
+/// official formatter for `kor1/` since Stage-0 graduated it to v0.2.
+pub(crate) fn fmt_kor1(root: &Path, check: bool) -> Result<(), String> {
+    let kor = stage0_binary(root)?;
+    let kor1 = crate::conformance::build_stage1_binary(root, &kor)?;
+    let mut command = Command::new(&kor1);
+    command.current_dir(root).arg("fmt");
+    if check {
+        command.arg("--check");
+    }
+    command.arg(root.join("kor1"));
+    let status = command
+        .status()
+        .map_err(|error| format!("failed to run kor1 fmt: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "kor1 fmt {} failed with {:?}",
+            if check { "--check" } else { "" },
+            status.code()
+        ))
+    }
 }

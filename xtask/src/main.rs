@@ -30,9 +30,13 @@ fn main() -> ExitCode {
                 .any(|argument| argument == "--from-genesis");
             bootstrap::promote_seed(&workspace_root(), from_genesis)
         }
+        Some("fmt-kor1") => {
+            let check = arguments.iter().any(|argument| argument == "--check");
+            bootstrap::fmt_kor1(&workspace_root(), check)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]|bootstrap|promote-seed [--from-genesis]>"
+                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]|bootstrap|promote-seed [--from-genesis]|fmt-kor1 [--check]>"
             );
             return ExitCode::from(2);
         }
