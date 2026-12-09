@@ -9,9 +9,11 @@ import std.interner { Interner }
 import std.str { strEq }
 import std.fmt { StrBuf }
 import std.map { SymMap }
-import syntax.kind { NodeKind }
+import syntax.kind { NO_NODE, NodeKind }
 import syntax.parser { parseFile }
-import syntax.tree { SyntaxTree, verifyLossless }
+import syntax.tree { SyntaxTree, findChildKind, firstChildOf, verifyLossless, verifyTreeInvariants }
+import syntax.ast_gen { AstView, BinaryExprAst, FieldExprAst, nodeText, tokText }
+import syntax.ast { IdentExprAst, LiteralExprAst, binaryOpTok, isGhostField }
 import hir.types { HirItem, HirModule }
 import hir.lower { lowerToHir }
 import ws.manifest { parseWorkspace }
@@ -394,13 +396,13 @@ func checkSampleNodes(inout interner: Interner): i32 ! Alloc {
     if tree.errorCount != 0 {
         return 1
     }
-    if countKind(tree,.FieldDecl) < 1 {
+    if countKind(tree, .FieldDecl) < 1 {
         return 2
     }
-    if countKind(tree,.Param) < 2 {
+    if countKind(tree, .Param) < 2 {
         return 3
     }
-    if countKind(tree,.ReturnStmt) < 1 {
+    if countKind(tree, .ReturnStmt) < 1 {
         return 4
     }
     return 0
@@ -496,8 +498,8 @@ func checkSymMaps(): i32 ! Alloc {
     }
     for k in 0..20 {
         const item = HirItem {
-            kind:.Func,
-            vis:.Export,
+            kind: .Func,
+            vis: .Export,
             nameSym: k.toU32(),
             ownerIdx: 0xFFFFFFFF,
             effects: 0,
@@ -600,7 +602,7 @@ func runSemaCase(
         inout seen,
         inout parseDiags
     ) != 0 {
-        return - 1
+        return -1
     }
     if loadSourceText(
         inout prog,
@@ -610,7 +612,7 @@ func runSemaCase(
         inout seen,
         inout parseDiags
     ) != 0 {
-        return - 2
+        return -2
     }
     const diags = checkWorkspace(inout prog, ws, true, true, inout interner)
     defer {
@@ -703,7 +705,7 @@ func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
     if bodyDiagTotal(cleanCtl, inout interner) != 1 {
         return 1
     }
-    if bodyDiagKind(cleanCtl,.TypeMismatch, inout interner) != 1 {
+    if bodyDiagKind(cleanCtl, .TypeMismatch, inout interner) != 1 {
         return 2
     }
     // 2. Sound body: the checker stays silent.
@@ -714,41 +716,41 @@ func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
     if bodyDiagTotal(tySrc, inout interner) != 1 {
         return 4
     }
-    if bodyDiagKind(tySrc,.TypeMismatch, inout interner) != 1 {
+    if bodyDiagKind(tySrc, .TypeMismatch, inout interner) != 1 {
         return 5
     }
     // 4. E0402: `if 1` never reaches a bool.
     if bodyDiagTotal(condSrc, inout interner) != 1 {
         return 6
     }
-    if bodyDiagKind(condSrc,.CondNotBool, inout interner) != 1 {
+    if bodyDiagKind(condSrc, .CondNotBool, inout interner) != 1 {
         return 7
     }
     // 5. E0311: assignment through an `in` parameter.
     if bodyDiagTotal(immutSrc, inout interner) != 1 {
         return 8
     }
-    if bodyDiagKind(immutSrc,.AssignImmutable, inout interner) != 1 {
+    if bodyDiagKind(immutSrc, .AssignImmutable, inout interner) != 1 {
         return 9
     }
     // 6. E0301: `r` is read again after being moved. The two values built from
     //    the moved linear binding are themselves unconsumed, so only the target
     //    kind is counted here.
-    if bodyDiagKind(moveSrc,.ImplicitCopyOfMoveOnly, inout interner) != 1 {
+    if bodyDiagKind(moveSrc, .ImplicitCopyOfMoveOnly, inout interner) != 1 {
         return 10
     }
     // 7. E0303: a linear value dropped without being consumed.
     if bodyDiagTotal(leakSrc, inout interner) != 1 {
         return 11
     }
-    if bodyDiagKind(leakSrc,.LinearLeak, inout interner) != 1 {
+    if bodyDiagKind(leakSrc, .LinearLeak, inout interner) != 1 {
         return 12
     }
     // 8. E0320: a slice of a local array escaping through `return`.
     if bodyDiagTotal(escapeSrc, inout interner) != 1 {
         return 13
     }
-    if bodyDiagKind(escapeSrc,.SliceEscape, inout interner) != 1 {
+    if bodyDiagKind(escapeSrc, .SliceEscape, inout interner) != 1 {
         return 14
     }
     return 0
@@ -827,7 +829,255 @@ func checkKirEmit(inout interner: Interner): i32 ! Alloc + Io {
     }
     return 0
 }
-func selftest(): i32 ! Alloc + Io {
+func testContains(hay: Str, needle: Str): bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    let i: usize = 0
+    while i + needle.len <= hay.len {
+        let ok = true
+        let j: usize = 0
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Structural CST proof (Sprint 26A): real Pratt hierarchy, postfix wrapping,
+// ghost-token recovery, whole-corpus invariants, formatter idempotence.
+func checkHierarchicalCst(inout interner: Interner): i32 ! Alloc + Fs + Io {
+    {
+        const src = "module t\nfunc f(): i32 {\n    return 1 + 2 * 3\n}\n"
+        const tree = parseFile(src, inout interner)
+        if !verifyTreeInvariants(tree) {
+            return 101
+        }
+        const view = AstView { src: src, toks: tree.tokens.asSlice(), nodes: tree.nodes.asSlice() }
+        let funcId = findChildKind(view.nodes, 0, NodeKind.FuncDecl)
+        if funcId == NO_NODE {
+            return 102
+        }
+        let blockId = findChildKind(view.nodes, funcId, NodeKind.Block)
+        if blockId == NO_NODE {
+            return 103
+        }
+        let retId = findChildKind(view.nodes, blockId, NodeKind.ReturnStmt)
+        if retId == NO_NODE {
+            return 104
+        }
+        let binId = findChildKind(view.nodes, retId, NodeKind.BinaryExpr)
+        if binId == NO_NODE {
+            return 105
+        }
+        if const bin = BinaryExprAst.cast(view, binId) {
+            const lhsId = firstChildOf(view.nodes, binId)
+            const rhsId = view.nodes[lhsId.toUsize()].nextSibling
+            if LiteralExprAst.cast(view, lhsId) == null {
+                return 107
+            }
+            if !strEq(nodeText(view, lhsId), "1") {
+                return 108
+            }
+            if BinaryExprAst.cast(view, rhsId) == null {
+                return 109
+            }
+            const rhsL = firstChildOf(view.nodes, rhsId)
+            const rhsR = view.nodes[rhsL.toUsize()].nextSibling
+            if !strEq(nodeText(view, rhsL), "2") || !strEq(nodeText(view, rhsR), "3") {
+                return 110
+            }
+            const opTok = binaryOpTok(view, bin)
+            if opTok == NO_NODE || !strEq(tokText(view, opTok.toUsize()), "+") {
+                return 111
+            }
+        } else {
+            return 106
+        }
+    }
+    {
+        const src = "module t\nfunc f(): i32 {\n    let a = 0\n    a.b(c)[0].*\n    return 0\n}\n"
+        const tree = parseFile(src, inout interner)
+        if !verifyTreeInvariants(tree) {
+            return 121
+        }
+        const view = AstView { src: src, toks: tree.tokens.asSlice(), nodes: tree.nodes.asSlice() }
+        let funcId = findChildKind(view.nodes, 0, NodeKind.FuncDecl)
+        let blockId = findChildKind(view.nodes, funcId, NodeKind.Block)
+        let stmtId = findChildKind(view.nodes, blockId, NodeKind.ExprStmt)
+        if stmtId == NO_NODE {
+            return 122
+        }
+        const derefId = firstChildOf(view.nodes, stmtId)
+        if derefId == NO_NODE || view.nodes[derefId.toUsize()].kind != NodeKind.PostfixDerefExpr {
+            return 123
+        }
+        const idxId = firstChildOf(view.nodes, derefId)
+        if idxId == NO_NODE || view.nodes[idxId.toUsize()].kind != NodeKind.IndexOrSliceExpr {
+            return 124
+        }
+        const callId = firstChildOf(view.nodes, idxId)
+        if callId == NO_NODE || view.nodes[callId.toUsize()].kind != NodeKind.CallExpr {
+            return 125
+        }
+        const fieldId = firstChildOf(view.nodes, callId)
+        if fieldId == NO_NODE || view.nodes[fieldId.toUsize()].kind != NodeKind.FieldExpr {
+            return 126
+        }
+        const identId = firstChildOf(view.nodes, fieldId)
+        if IdentExprAst.cast(view, identId) == null {
+            return 127
+        }
+    }
+    {
+        const src = "module t\nfunc f(x: i32): i32 {\n    x.\n}\n"
+        const tree = parseFile(src, inout interner)
+        if !verifyTreeInvariants(tree) {
+            return 131
+        }
+        const view = AstView { src: src, toks: tree.tokens.asSlice(), nodes: tree.nodes.asSlice() }
+        let funcId = findChildKind(view.nodes, 0, NodeKind.FuncDecl)
+        let blockId = findChildKind(view.nodes, funcId, NodeKind.Block)
+        let stmtId = findChildKind(view.nodes, blockId, NodeKind.ExprStmt)
+        if stmtId == NO_NODE {
+            return 132
+        }
+        const fieldId = firstChildOf(view.nodes, stmtId)
+        if const fld = FieldExprAst.cast(view, fieldId) {
+            if !isGhostField(view, fld) {
+                return 133
+            }
+        } else {
+            return 134
+        }
+    }
+    {
+        const src = "module t\nfunc g(x: i32): i32 {\n    const a = x +\n    return x * 2\n}\n"
+        const tree = parseFile(src, inout interner)
+        if !verifyTreeInvariants(tree) {
+            return 141
+        }
+        const view = AstView { src: src, toks: tree.tokens.asSlice(), nodes: tree.nodes.asSlice() }
+        let funcId = findChildKind(view.nodes, 0, NodeKind.FuncDecl)
+        let blockId = findChildKind(view.nodes, funcId, NodeKind.Block)
+        if findChildKind(view.nodes, blockId, NodeKind.ReturnStmt) == NO_NODE {
+            return 142
+        }
+        let plusByte: u32 = 0xFFFFFFFF
+        for i in 0..src.len {
+            if src[i] == b'+' {
+                plusByte = i.toU32()
+                break
+            }
+        }
+        let found105 = false
+        let codes = tree.diagCodes.asSlice()
+        let starts = tree.diagStarts.asSlice()
+        for i in 0..codes.len {
+            if codes[i] == 105 {
+                found105 = true
+                if starts[i] != plusByte {
+                    return 144
+                }
+            }
+        }
+        if !found105 {
+            return 143
+        }
+    }
+    {
+        let corpusRoot = "kor1"
+        if !isDir(corpusRoot) {
+            corpusRoot = "../../kor1"
+        }
+        const listing = listKrFiles(corpusRoot) catch ByteBuf.withLen(0)
+        defer {
+            (move listing).free()
+        }
+        const text = listing.asSlice()
+        let count: i32 = 0
+        let start0: usize = 0
+        let start = start0
+        let i0: usize = 0
+        let i = i0
+        while i <= text.len {
+            if i == text.len || text[i] == b'\n' {
+                if i > start {
+                    const path = text[start..i]
+                    const buf = readFile(path) catch ByteBuf.withLen(0)
+                    const fsrc = buf.asSlice()
+                    const tree = parseFile(fsrc, inout interner)
+                    if !verifyLossless(fsrc, tree) {
+                        return 151
+                    }
+                    if !verifyTreeInvariants(tree) {
+                        return 152
+                    }
+                    (move buf).free()
+                    count += 1
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if count == 0 {
+            return 150
+        }
+    }
+    {
+        const srcA = "module t\nfunc f(): i32 {\n    return -1\n}\n"
+        let outA = StrBuf.new()
+        if !formatSource(inout outA, srcA, inout interner) {
+            return 161
+        }
+        if !testContains(outA.asStr(), "return -1") {
+            return 162
+        }
+        let outA2 = StrBuf.new()
+        if !formatSource(inout outA2, outA.asStr(), inout interner) {
+            return 163
+        }
+        if !strEq(outA.asStr(), outA2.asStr()) {
+            return 164
+        }
+        (move outA2).free()
+        (move outA).free()
+        const srcB = "module t\nfunc g(): i32 {\n    emitTok(inout c, .TypeMismatch, 0, 0)\n    return -evalX\n}\n"
+        let outB = StrBuf.new()
+        if !formatSource(inout outB, srcB, inout interner) {
+            return 165
+        }
+        if !testContains(outB.asStr(), ".TypeMismatch") {
+            return 166
+        }
+        if !testContains(outB.asStr(), "-evalX") || testContains(outB.asStr(), "- evalX") {
+            return 167
+        }
+        let outB2 = StrBuf.new()
+        if !formatSource(inout outB2, outB.asStr(), inout interner) {
+            return 168
+        }
+        if !strEq(outB.asStr(), outB2.asStr()) {
+            return 169
+        }
+        (move outB2).free()
+        (move outB).free()
+    }
+    return 0
+}
+
+func selftest(): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
         (move interner).free()
@@ -861,6 +1111,10 @@ func selftest(): i32 ! Alloc + Io {
     }
     if checkKirEmit(inout interner) != 0 {
         return 98
+    }
+    const hcResult = checkHierarchicalCst(inout interner)
+    if hcResult != 0 {
+        return hcResult
     }
     println("KOR1_SELFTEST_OK")
     return 42
