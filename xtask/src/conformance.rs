@@ -551,6 +551,7 @@ fn run_stage1_check_only(
     let actual = Command::new(kor1)
         .current_dir(root)
         .arg("check")
+        .arg("--machine")
         .arg(&fixture.sanitized)
         .output()
         .map_err(|error| format!("failed to run kor1 check: {error}"))?;
@@ -578,6 +579,7 @@ fn run_stage1_negative(
 ) -> Result<(), String> {
     let output = Command::new(kor1)
         .arg("check")
+        .arg("--machine")
         .arg(&fixture.sanitized)
         .output()
         .map_err(|error| format!("failed to run kor1: {error}"))?;
@@ -654,6 +656,7 @@ fn run_v2_positive(kor1: &Path, root: &Path, fixture: &PreparedFixture) -> Resul
         let output = Command::new(kor1)
             .current_dir(root)
             .arg("check")
+            .arg("--machine")
             .arg(&fixture.sanitized)
             .output()
             .map_err(|error| format!("failed to run kor1: {error}"))?;

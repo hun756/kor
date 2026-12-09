@@ -7,6 +7,7 @@ import sys.backend { JitOutcome, aotBuildKbcBytes, jitRunKbcBytes, verifyKbcByte
 import std.list { List }
 import std.interner { Interner }
 import std.str { strEq }
+import std.fmt { StrBuf }
 import std.map { SymMap }
 import syntax.kind { NodeKind }
 import syntax.parser { parseFile }
@@ -14,12 +15,21 @@ import syntax.tree { SyntaxTree, verifyLossless }
 import hir.types { HirItem, HirModule }
 import hir.lower { lowerToHir }
 import ws.manifest { parseWorkspace }
-import sema.diag { DiagKind, SemaDiag, diagCode }
+import sema.diag {
+    DiagKind,
+    DiagSpan,
+    SemaDiag,
+    diagCode,
+    diagMessage,
+    inferSpanLen,
+    renderRichDiag
+}
 import sema.check { SemaProgram, ingestModule, checkWorkspace }
 import sema.body { checkModuleBodies }
 import kir.types { KirModule }
 import kir.lower { lowerProgramToKir }
 import kir.encode { encodeKbc2 }
+import fmt.format { formatSource }
 import app.loader {
     loadSourceText,
     runAndCheck,
@@ -151,6 +161,10 @@ func runWs(path: Str): i32 ! Alloc + Fs + FsErr + Io {
 }
 
 func runCheck(path: Str): i32 ! Alloc + Fs + Io {
+    return runCheckMode(path, false)
+}
+
+func runCheckMode(path: Str, machine: bool): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
         (move interner).free()
@@ -180,19 +194,48 @@ func runCheck(path: Str): i32 ! Alloc + Fs + Io {
         return 0
     }
     const diags = result.diags.asSlice()
-    for i in 0..diags.len {
-        const d = diags[i]
-        print("KOR1_DIAG ")
-        print(diagCode(d.kind))
-        print(" ")
-        print(interner.resolve(d.modSym))
-        print(" ")
-        print(if d.subjectSym != 0 {
-            interner.resolve(d.subjectSym)
-        } else {
-            "-"
-        })
-        println("")
+    if machine {
+        for i in 0..diags.len {
+            const d = diags[i]
+            print("KOR1_DIAG ")
+            print(diagCode(d.kind))
+            print(" ")
+            print(interner.resolve(d.modSym))
+            print(" ")
+            print(if d.subjectSym != 0 {
+                interner.resolve(d.subjectSym)
+            } else {
+                "-"
+            })
+            println("")
+        }
+    } else {
+        const srcBuf = readFile(path) catch ByteBuf.withLen(0)
+        defer {
+            (move srcBuf).free()
+        }
+        const src = srcBuf.asSlice()
+        let line = StrBuf.new()
+        defer {
+            (move line).free()
+        }
+        for i in 0..diags.len {
+            const d = diags[i]
+            line.clear()
+            renderRichDiag(
+                inout line,
+                path,
+                src,
+                diagCode(d.kind),
+                diagMessage(d.kind),
+                DiagSpan {
+                    modIdx: 0xFFFFFFFF,
+                    byteStart: d.tokStart.toU32(),
+                    byteLen: inferSpanLen(src, d.tokStart)
+                }
+            )
+            print(line.asStr())
+        }
     }
     if result.parseFailed {
         println("KOR1_CHECK_PARSE_FAIL")
@@ -857,6 +900,74 @@ func selftest(): i32 ! Alloc + Io {
     return 42
 }
 
+// `kor1 fmt [--check|--stdout] <file>`: the self-hosted v0.2 formatter.
+func runFmtFile(path: Str, check: bool, toStdout: bool): i32 ! Alloc + Fs + Io {
+    const buf = readFile(path) catch ByteBuf.withLen(0)
+    defer {
+        (move buf).free()
+    }
+    const src = buf.asSlice()
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let formatted = StrBuf.new()
+    defer {
+        (move formatted).free()
+    }
+    if !formatSource(inout formatted, src, inout interner) {
+        print("KOR1_FMT_FAIL ")
+        println(path)
+        return 1
+    }
+    const text = formatted.asStr()
+    if toStdout {
+        print(text)
+        return 0
+    }
+    if check {
+        if strEq(text, src) {
+            return 0
+        }
+        println(path)
+        return 1
+    }
+    if !strEq(text, src) {
+        if !writeFile(path, text) {
+            return 1
+        }
+    }
+    return 0
+}
+
+func runFmtArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    let check = false
+    let toStdout = false
+    let at: usize = 2
+    while at < args.len {
+        if strEq(args[at], "--check") {
+            check = true
+            at += 1
+        } else if strEq(args[at], "--stdout") {
+            toStdout = true
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at >= args.len {
+        return 1
+    }
+    const path = args[at]
+    const code = runFmtFile(path, check, toStdout)
+    if check && code == 0 {
+        print("KOR1_FMT_OK ")
+        printI32(1)
+        println("")
+    }
+    return code
+}
+
 export func main(args: Str[]): i32 ! Alloc + Fs + Io {
     if args.len < 3 {
         return selftest()
@@ -868,8 +979,12 @@ export func main(args: Str[]): i32 ! Alloc + Fs + Io {
         return runHir(args[2]) catch 1
         "ws" =>
         return runWs(args[2]) catch 1
-        "check" =>
-        return runCheck(args[2])
+        "check" => {
+            if args.len >= 4 && strEq(args[2], "--machine") {
+                return runCheckMode(args[3], true)
+            }
+            return runCheck(args[2])
+        }
         "emit" =>
         return runEmitArgs(args)
         "verify" =>
@@ -878,6 +993,8 @@ export func main(args: Str[]): i32 ! Alloc + Fs + Io {
         return runRun(args[2])
         "build" =>
         return runBuildArgs(args)
+        "fmt" =>
+        return runFmtArgs(args)
         _ =>
         return 1
     }

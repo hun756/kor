@@ -33,8 +33,13 @@ workspace "kor1" {
         allow = ["std", "syntax", "hir", "sema"]
         ceilings = ["-Io", "-Fs"]
     }
+    layer fmt {
+        modules = ["fmt.format"]
+        allow = ["std", "syntax"]
+        ceilings = ["-Io", "-Fs"]
+    }
     layer app {
         modules = ["app.loader", "app.main"]
-        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "kir"]
+        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "kir", "fmt"]
     }
 }
