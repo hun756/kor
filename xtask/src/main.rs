@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only]]|bootstrap|promote-seed [--from-genesis]|fmt-kor1 [--check]>"
+                "usage: cargo xtask <codegen [--check]|check-layers|conformance [--stage1 [--report] [--positive-only] [--jobs N]]|bootstrap|promote-seed [--from-genesis]|fmt-kor1 [--check]>"
             );
             return ExitCode::from(2);
         }

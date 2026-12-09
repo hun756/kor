@@ -199,21 +199,39 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let positive_only = arguments
         .iter()
         .any(|argument| argument == "--positive-only");
-    for argument in arguments {
-        if argument != "--stage1" && argument != "--report" && argument != "--positive-only" {
-            return Err(format!("unknown conformance option: {argument}"));
+    let mut jobs: Option<usize> = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        match argument.as_str() {
+            "--stage1" | "--report" | "--positive-only" => index += 1,
+            "--jobs" => {
+                let Some(value) = arguments.get(index + 1) else {
+                    return Err("--jobs requires a value".into());
+                };
+                jobs = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --jobs value: {value}"))?,
+                );
+                if jobs == Some(0) {
+                    return Err("--jobs must be at least 1".into());
+                }
+                index += 2;
+            }
+            other => return Err(format!("unknown conformance option: {other}")),
         }
     }
     if (report || positive_only) && !stage1 {
         return Err("--report and --positive-only require --stage1".into());
     }
     if stage1 {
-        return run_stage1(report, positive_only);
+        return run_stage1(report, positive_only, jobs);
     }
-    run_stage0()
+    run_stage0(jobs)
 }
 
-fn run_stage0() -> Result<(), String> {
+fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
     let root = crate::workspace_root();
     let binary = stage0_binary(&root)?;
     let fixtures = root.join("tests/conformance");
@@ -232,9 +250,10 @@ fn run_stage0() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(prepared.len());
+    let workers = jobs
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
+        .min(prepared.len())
+        .max(1);
 
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -317,7 +336,7 @@ struct Stage1Failure {
     reason: String,
 }
 
-fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
+fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<(), String> {
     let root = crate::workspace_root();
     let kor = stage0_binary(&root)?;
     let kor1 = build_stage1_binary(&root, &kor)?;
@@ -345,6 +364,115 @@ fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
         .map(|path| prepare_fixture(path, &root, &fixtures))
         .collect::<Result<Vec<_>, _>>()?;
 
+    #[derive(Clone, Copy)]
+    enum Stage1Job {
+        V1Pos(usize),
+        V1Neg(usize),
+        V2Pos(usize),
+        V2Neg(usize),
+    }
+
+    let mut job_list: Vec<Stage1Job> = Vec::new();
+    for (index, fixture) in v1_prepared.iter().enumerate() {
+        if fixture.expected.is_none() {
+            job_list.push(Stage1Job::V1Pos(index));
+        }
+    }
+    if !positive_only {
+        for (index, fixture) in v1_prepared.iter().enumerate() {
+            if fixture.expected.is_some() {
+                job_list.push(Stage1Job::V1Neg(index));
+            }
+        }
+    }
+    for index in 0..v2_pos_prepared.len() {
+        job_list.push(Stage1Job::V2Pos(index));
+    }
+    if !positive_only {
+        for (index, fixture) in v2_neg_prepared.iter().enumerate() {
+            if fixture.expected.is_some() {
+                job_list.push(Stage1Job::V2Neg(index));
+            }
+        }
+    }
+
+    let workers = jobs
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+        })
+        .min(job_list.len())
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let work_root = root.join("target/conformance-stage1");
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let kor = &kor;
+            let kor1 = &kor1;
+            let work_root = &work_root;
+            let v1_prepared = &v1_prepared;
+            let v2_pos_prepared = &v2_pos_prepared;
+            let v2_neg_prepared = &v2_neg_prepared;
+            let job_list = &job_list;
+            let next = &next;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = job_list.get(index) else {
+                        break;
+                    };
+                    let work_dir = work_root.join(format!("work_{index}"));
+                    if let Err(error) = fs::create_dir_all(&work_dir) {
+                        results
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((
+                                index,
+                                Err(format!("failed to create {}: {error}", work_dir.display())),
+                            ));
+                        continue;
+                    }
+                    let result = match job {
+                        Stage1Job::V1Pos(fixture_index) => {
+                            let fixture = &v1_prepared[*fixture_index];
+                            run_stage1_positive(kor, kor1, &work_dir, fixture)
+                        }
+                        Stage1Job::V1Neg(fixture_index) => {
+                            let fixture = &v1_prepared[*fixture_index];
+                            match &fixture.expected {
+                                Some(expected) => run_stage1_negative(kor1, fixture, expected),
+                                None => Err("internal: negative job without expected codes".into()),
+                            }
+                        }
+                        Stage1Job::V2Pos(fixture_index) => {
+                            let fixture = &v2_pos_prepared[*fixture_index];
+                            run_v2_positive(kor1, &work_dir, fixture)
+                        }
+                        Stage1Job::V2Neg(fixture_index) => {
+                            let fixture = &v2_neg_prepared[*fixture_index];
+                            match &fixture.expected {
+                                Some(expected) => run_stage1_negative(kor1, fixture, expected),
+                                None => Err("internal: negative job without expected codes".into()),
+                            }
+                        }
+                    };
+                    results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((index, result));
+                }
+            });
+        }
+    });
+
+    let mut results = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    results.sort_by_key(|(index, _)| *index);
+
     let mut v1_pos_total = 0;
     let mut v1_pos_passed = 0;
     let mut v1_neg_total = 0;
@@ -355,61 +483,55 @@ fn run_stage1(report: bool, positive_only: bool) -> Result<(), String> {
     let mut v2_neg_passed = 0;
     let mut failures = Vec::new();
 
-    for fixture in &v1_prepared {
-        if fixture.expected.is_some() {
-            continue;
-        }
-        v1_pos_total += 1;
-        match run_stage1_positive(&kor, &kor1, &root, fixture) {
-            Ok(()) => v1_pos_passed += 1,
-            Err(reason) => failures.push(Stage1Failure {
-                category: "v0.1 Positive - parse/sema/emit/run",
-                path: fixture.original.clone(),
-                reason,
-            }),
-        }
-    }
-    if !positive_only {
-        for fixture in &v1_prepared {
-            let Some(expected) = &fixture.expected else {
-                continue;
-            };
-            v1_neg_total += 1;
-            match run_stage1_negative(&kor1, fixture, expected) {
-                Ok(()) => v1_neg_passed += 1,
-                Err(reason) => failures.push(Stage1Failure {
-                    category: "v0.1 Compile-Fail - expected EXXXX",
-                    path: fixture.original.clone(),
-                    reason,
-                }),
+    for (index, result) in results {
+        let (category, path) = match job_list[index] {
+            Stage1Job::V1Pos(fixture_index) => {
+                v1_pos_total += 1;
+                if result.is_ok() {
+                    v1_pos_passed += 1;
+                }
+                (
+                    "v0.1 Positive - parse/sema/emit/run",
+                    v1_prepared[fixture_index].original.clone(),
+                )
             }
-        }
-    }
-    for fixture in &v2_pos_prepared {
-        v2_pos_total += 1;
-        match run_v2_positive(&kor1, &root, fixture) {
-            Ok(()) => v2_pos_passed += 1,
-            Err(reason) => failures.push(Stage1Failure {
-                category: "v0.2 Positive - expectation headers",
-                path: fixture.original.clone(),
-                reason,
-            }),
-        }
-    }
-    if !positive_only {
-        for fixture in &v2_neg_prepared {
-            let Some(expected) = &fixture.expected else {
-                continue;
-            };
-            v2_neg_total += 1;
-            match run_stage1_negative(&kor1, fixture, expected) {
-                Ok(()) => v2_neg_passed += 1,
-                Err(reason) => failures.push(Stage1Failure {
-                    category: "v0.2 Compile-Fail - expected EXXXX",
-                    path: fixture.original.clone(),
-                    reason,
-                }),
+            Stage1Job::V1Neg(fixture_index) => {
+                v1_neg_total += 1;
+                if result.is_ok() {
+                    v1_neg_passed += 1;
+                }
+                (
+                    "v0.1 Compile-Fail - expected EXXXX",
+                    v1_prepared[fixture_index].original.clone(),
+                )
             }
+            Stage1Job::V2Pos(fixture_index) => {
+                v2_pos_total += 1;
+                if result.is_ok() {
+                    v2_pos_passed += 1;
+                }
+                (
+                    "v0.2 Positive - expectation headers",
+                    v2_pos_prepared[fixture_index].original.clone(),
+                )
+            }
+            Stage1Job::V2Neg(fixture_index) => {
+                v2_neg_total += 1;
+                if result.is_ok() {
+                    v2_neg_passed += 1;
+                }
+                (
+                    "v0.2 Compile-Fail - expected EXXXX",
+                    v2_neg_prepared[fixture_index].original.clone(),
+                )
+            }
+        };
+        if let Err(reason) = result {
+            failures.push(Stage1Failure {
+                category,
+                path,
+                reason,
+            });
         }
     }
 
