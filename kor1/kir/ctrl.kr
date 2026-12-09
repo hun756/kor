@@ -3960,6 +3960,9 @@ func lowerGuardedStmtExpr(
         c.voidVal
     }
     const keepTop = bindScope(c)
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
     setResults2(inout m, thenReg, thenV, c.state)
     endRegion(inout c)
     c.state = st0
@@ -4598,6 +4601,9 @@ func lowerIfForm(
     }
     skipTrivia(mv.toks, inout pos)
     const ownedBeforeThen = c.ownedCount
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     let t1 = badE()
     if pos < mv.toks.len && pos <= c.endTok && tokIs(mv.src, mv.toks, pos, "{") {
@@ -4641,6 +4647,9 @@ func lowerIfForm(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -4649,6 +4658,9 @@ func lowerIfForm(
     skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
         skipTrivia(mv.toks, inout pos)
@@ -4703,6 +4715,9 @@ func lowerIfForm(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
@@ -4768,6 +4783,9 @@ func lowerIfConst(
     }
     skipTrivia(mv.toks, inout pos)
     const ownedBeforeThen = c.ownedCount
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     if nameSym != 0 {
         const unwrapped = optionUnwrap(inout m, inout c, opt.v)
@@ -4824,6 +4842,9 @@ func lowerIfConst(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
@@ -4832,6 +4853,9 @@ func lowerIfConst(
     skipTrivia(mv.toks, inout alt)
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     if alt < mv.toks.len && alt <= c.endTok && tokIs(mv.src, mv.toks, alt, "else") {
         pos = alt + 1
         skipTrivia(mv.toks, inout pos)
@@ -4886,6 +4910,9 @@ func lowerIfConst(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
@@ -5058,6 +5085,26 @@ func clearFlags(inout m: KirModule, inout c: LCtx, brk: u32, cont: u32) ! Alloc 
     storeSlotIdx(inout m, inout c, cont, off)
 }
 
+// Bitmask of escape keywords in a token span: 1 = return/throw/try,
+// 2 = break, 4 = continue. Loop bodies pre-scan with it so their first
+// statements are gated correctly even when the escape only appears later
+// in the body (the body region runs once per iteration).
+func escapeScan(mv: ModView, from: usize, to: usize): u32 {
+    let flags: u32 = 0
+    let i = from
+    while i < to && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "return") || tokIs(mv.src, mv.toks, i, "throw") || tokIs(mv.src, mv.toks, i, "try") {
+            flags = flags | 1
+        } else if tokIs(mv.src, mv.toks, i, "break") {
+            flags = flags | 2
+        } else if tokIs(mv.src, mv.toks, i, "continue") {
+            flags = flags | 4
+        }
+        i += 1
+    }
+    return flags
+}
+
 func runLoopBody(
     inout m: KirModule,
     inout c: LCtx,
@@ -5066,6 +5113,19 @@ func runLoopBody(
     brk: u32,
     cont: u32
     , mv: ModView) ! Alloc {
+    const savedRet = c.mayReturn
+    const savedBrk = c.mayBreak
+    const savedCont = c.mayContinue
+    const scan = escapeScan(mv, pos, c.endTok)
+    if (scan & 1) != 0 {
+        c.mayReturn = true
+    }
+    if (scan & 2) != 0 {
+        c.mayBreak = true
+    }
+    if (scan & 4) != 0 {
+        c.mayContinue = true
+    }
     const scope = bindScope(c)
     loopPush(inout c, brk, cont)
     skipTrivia(mv.toks, inout pos)
@@ -5076,6 +5136,9 @@ func runLoopBody(
     }
     loopPop(inout c)
     bindRestore(inout c, scope)
+    c.mayBreak = savedBrk
+    c.mayContinue = savedCont
+    c.mayReturn = savedRet || c.mayReturn
 }
 
 // Theta tail: body results are [state, continue] with the Bool at index 1, so the
@@ -5424,6 +5487,9 @@ func switchChain(
     const st0 = c.state
     const scope = bindScope(c)
     const ownedBeforeArm = c.ownedCount
+    const mayRet0 = c.mayReturn
+    const mayBrk0 = c.mayBreak
+    const mayCont0 = c.mayContinue
     const thenReg = beginStateRegion(inout m, inout c)
     bindVariantPayloads(
         inout m,
@@ -5440,12 +5506,18 @@ func switchChain(
     } else {
         c.voidVal
     }
+    const thenMayRet = c.mayReturn
+    const thenMayBrk = c.mayBreak
+    const thenMayCont = c.mayContinue
     setResults2(inout m, thenReg, thenV, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeArm)
+    c.mayReturn = mayRet0
+    c.mayBreak = mayBrk0
+    c.mayContinue = mayCont0
     const rest = switchChain(
         inout m,
         inout c,
@@ -5468,6 +5540,9 @@ func switchChain(
     bindRestore(inout c, scope)
     endRegion(inout c)
     c.state = st0
+    c.mayReturn = c.mayReturn || thenMayRet
+    c.mayBreak = c.mayBreak || thenMayBrk
+    c.mayContinue = c.mayContinue || thenMayCont
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
