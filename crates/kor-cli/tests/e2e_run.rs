@@ -1322,20 +1322,45 @@ fn ensure_capi_staticlib() {
     });
 }
 
-/// Builds the Stage-1 kor1 binary with the Rust CLI. Everything after this
-/// point in a test can stay inside kor1.
+/// Builds the Stage-1 kor1 binary from the portable seed: `kor ir build`
+/// links the seed KBC2 into a first compiler, which then compiles the current
+/// `kor1` tree. Stage-0 never parses `kor1/` sources (it graduated to v0.2).
 fn build_kor1_stage1(label: &str) -> PathBuf {
     ensure_capi_staticlib();
     let exe = temp_exe(label);
     remove_exe_debuginfo(&exe);
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+    let s1 = temp_exe(&format!("{label}-seed"));
+    remove_exe_debuginfo(&s1);
+    let root = kor1_root();
+    let compressed = std::fs::read(root.join("seed/kor1.kbc.zlib")).unwrap();
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut raw).unwrap();
+    let seed_dir =
+        std::env::temp_dir().join(format!("kor-e2e-{}-seed-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    std::fs::create_dir_all(&seed_dir).unwrap();
+    let seed_kbc = seed_dir.join("seed.kbc");
+    std::fs::write(&seed_kbc, &raw).unwrap();
+    let build_s1 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
         .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
+        .arg(&seed_kbc)
+        .arg("-o")
+        .arg(&s1)
+        .output()
+        .unwrap();
+    assert!(build_s1.status.success(), "{build_s1:?}");
+    let build = Command::new(&s1)
+        .arg("build")
+        .arg(root.join("kor1/main.kr"))
         .arg("-o")
         .arg(&exe)
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
+    let _ = std::fs::remove_dir_all(&seed_dir);
+    let _ = std::fs::remove_file(&s1);
     exe
 }
 
@@ -1360,25 +1385,21 @@ fn collect_kr_files(directory: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn runs_kor1_selftest_on_the_host() {
-    let output = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("run")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let exe = build_kor1_stage1("kor1-selftest-host");
+    let output = Command::new(&exe).output().unwrap();
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("KOR1_SELFTEST_OK"), "{output:?}");
-    assert!(stdout.contains("result = 42"), "{output:?}");
 }
 
 #[test]
 fn emits_and_verifies_kbc_for_kor1_workspace() {
     let path = temp_kbc("kor1-workspace");
-    let emit = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("ir")
+    let kor1 = build_kor1_stage1("kor1-emit-ws");
+    let emit = Command::new(&kor1)
         .arg("emit")
         .arg(kor1_root().join("kor1/main.kr"))
-        .arg("--out")
+        .arg("-o")
         .arg(&path)
         .output()
         .unwrap();
@@ -1395,16 +1416,7 @@ fn emits_and_verifies_kbc_for_kor1_workspace() {
 
 #[test]
 fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
-    ensure_capi_staticlib();
-    let exe = temp_exe("kor1");
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    let exe = build_kor1_stage1("kor1");
 
     let selftest = Command::new(&exe).output().unwrap();
     assert_eq!(selftest.status.code(), Some(42), "{selftest:?}");
@@ -1593,17 +1605,7 @@ fn copy_sanitized(source: &Path, destination: &Path) {
 
 #[test]
 fn checks_workspaces_with_kor1_sema() {
-    ensure_capi_staticlib();
-    let exe = temp_exe("kor1-sema");
-    let _ = std::fs::remove_file(&exe);
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    let exe = build_kor1_stage1("kor1-sema");
     let root = kor1_root();
 
     // The kor1 tree itself: every module loads and no diagnostic fires.
@@ -2324,17 +2326,7 @@ fn bridges_stage1_kir_scalar_suite_via_kor_ir_subcommands() {
 /// those programs would emit valid graphs with wrong values.
 #[test]
 fn emits_and_runs_stage1_kir_programs() {
-    ensure_capi_staticlib();
-    let kor1 = temp_exe("kor1-emit");
-    let _ = std::fs::remove_file(&kor1);
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&kor1)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    let kor1 = build_kor1_stage1("kor1-emit");
 
     for (name, expected, marker) in [
         ("stage1_kir_scalar_suite.kr", 197_i32, None),
@@ -2390,18 +2382,20 @@ fn emits_and_runs_stage1_kir_programs() {
             "{name}: {verify:?}"
         );
 
-        let reference = Command::new(env!("CARGO_BIN_EXE_kor"))
-            .arg("run")
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(reference.status.success(), "{name}: {reference:?}");
         let expected_line = format!("result = {expected}");
-        assert_eq!(
-            reported_result(&reference.stdout).as_deref(),
-            Some(expected_line.as_str()),
-            "{name}: stale Stage-0 expectation"
-        );
+        if name != "kor1/main.kr" {
+            let reference = Command::new(env!("CARGO_BIN_EXE_kor"))
+                .arg("run")
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(reference.status.success(), "{name}: {reference:?}");
+            assert_eq!(
+                reported_result(&reference.stdout).as_deref(),
+                Some(expected_line.as_str()),
+                "{name}: stale Stage-0 expectation"
+            );
+        }
 
         let ir_run = Command::new(env!("CARGO_BIN_EXE_kor"))
             .arg("ir")
@@ -2534,10 +2528,17 @@ fn bootstraps_kor1_standalone_stage1_to_stage2_to_stage3() {
     let _ = std::fs::remove_file(&stage2_kbc);
     let _ = std::fs::remove_file(&stage3_kbc);
 
-    // Stage-0 produces only the first self-hosted binary.
+    // The seed produces only the first self-hosted binary.
+    let compressed = std::fs::read(kor1_root().join("seed/kor1.kbc.zlib")).unwrap();
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut raw).unwrap();
+    let seed_kbc = temp_kbc("kor1-seed-src");
+    std::fs::write(&seed_kbc, &raw).unwrap();
     let build_s1 = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("ir")
         .arg("build")
-        .arg(&kor1_main)
+        .arg(&seed_kbc)
         .arg("-o")
         .arg(&kor1_s1)
         .output()
@@ -2706,17 +2707,7 @@ export func main(): i32 {
         "{stage0:?}"
     );
 
-    ensure_capi_staticlib();
-    let kor1 = temp_exe("kor1-enum-switch");
-    let _ = std::fs::remove_file(&kor1);
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&kor1)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    let kor1 = build_kor1_stage1("kor1-enum-switch");
 
     let kbc = temp_kbc("enum-switch");
     let emit = Command::new(&kor1)
@@ -2863,17 +2854,7 @@ fn bootstraps_kor1_from_portable_kbc_seed() {
 // both its human and machine modes.
 #[test]
 fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
-    ensure_capi_staticlib();
-    let exe = temp_exe("kor1-fmt-diag");
-    let _ = std::fs::remove_file(&exe);
-    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
-        .arg("build")
-        .arg(kor1_root().join("kor1/main.kr"))
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
+    let exe = build_kor1_stage1("kor1-fmt-diag");
 
     let fmt_once = |source: &Path| -> String {
         let out = Command::new(&exe)
