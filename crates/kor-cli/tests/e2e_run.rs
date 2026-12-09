@@ -1465,11 +1465,11 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    // Eight layers since the `kir` layer joined; twelve ceilings are the six
-    // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir).
-    assert_eq!(ws_tokens.get(1), Some(&"8"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"34"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(3), Some(&"12"), "{ws_stdout}");
+    // Nine layers since the `fmt` layer joined; fourteen ceilings are the seven
+    // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir, fmt).
+    assert_eq!(ws_tokens.get(1), Some(&"9"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"35"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"14"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
     let missing = Command::new(&exe)
@@ -1618,8 +1618,9 @@ fn checks_workspaces_with_kor1_sema() {
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
     // `moduleCount` is the transitively loaded set, not the manifest size: the seven
-    // `kir` modules reach it only through `app.main`'s import list.
-    assert_eq!(tokens.get(1), Some(&"33"), "{stdout}");
+    // `kir` modules reach it only through `app.main`'s import list, and `fmt`
+    // through its own.
+    assert_eq!(tokens.get(1), Some(&"35"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2855,4 +2856,152 @@ fn bootstraps_kor1_from_portable_kbc_seed() {
     let _ = std::fs::remove_file(&stage2_kbc);
     let _ = std::fs::remove_file(&stage3_kbc);
     let _ = std::fs::remove_dir_all(&seed_dir);
+}
+
+// The self-hosted formatter must be lossless and strictly idempotent over the
+// whole kor1 tree and the v0.2 corpus, and `kor1 check` must render spans in
+// both its human and machine modes.
+#[test]
+fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
+    ensure_capi_staticlib();
+    let exe = temp_exe("kor1-fmt-diag");
+    let _ = std::fs::remove_file(&exe);
+    let build = Command::new(env!("CARGO_BIN_EXE_kor"))
+        .arg("build")
+        .arg(kor1_root().join("kor1/main.kr"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let fmt_once = |source: &Path| -> String {
+        let out = Command::new(&exe)
+            .arg("fmt")
+            .arg("--stdout")
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{source:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let scratch = std::env::temp_dir().join(format!("kor-e2e-{}-fmt", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut checked = 0;
+    let mut sources = Vec::new();
+    fn collect_kr(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_kr(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "kr") {
+                out.push(path);
+            }
+        }
+    }
+    collect_kr(&kor1_root().join("kor1"), &mut sources);
+    collect_kr(
+        &kor1_root().join("tests/conformance/v02/positive"),
+        &mut sources,
+    );
+    for source in &sources {
+        let first = fmt_once(source);
+        let second_path = scratch.join(format!("pass2_{checked}.kr"));
+        std::fs::write(&second_path, &first).unwrap();
+        let second = fmt_once(&second_path);
+        assert_eq!(first, second, "not idempotent: {}", source.display());
+        checked += 1;
+    }
+    assert!(checked >= 40, "formatted only {checked} files");
+
+    // v0.2 syntax survives byte-for-byte where it is literal text.
+    let fmt_fixture =
+        kor1_root().join("tests/conformance/v02/positive/fmt_numbers_and_edge_cases/main.kr");
+    let fmt_text = fmt_once(&fmt_fixture);
+    assert!(
+        fmt_text.contains(
+            "f\"min={-9223372036854775808} hex={255:04X} pi={3.14159:.2} fill={hi:.>6} pick={if ok { 7 } else { 8 }}\""
+        ),
+        "{fmt_text}"
+    );
+    let fs_text = fmt_once(&kor1_root().join("kor1/sys/fs.kr"));
+    assert!(fs_text.contains("u8 ro*"), "{fs_text}");
+
+    // A deliberately messy v0.2 file: format, then prove the comments and the
+    // v0.2 syntax survived and the formatted program still runs.
+    let ugly = scratch.join("ugly.kr");
+    std::fs::write(
+        &ugly,
+        "@profile(.native)\nmodule main\n\n\n// keep me\n/* block */\nowned class T {\n    export id: i32\n    export inout func drop() { this.id=0 }\n}\nview struct V {\n    export left: i32[]\n}\nenum First { A, Shared }\nfunc main(): i32 {\n    let a: i32[2] = [1;2]\n    {\n        let t = T { id: 7 }\n    }\n    const f: First = First.Shared\n    if f==.Shared { return a[0]+6 }\n    return 0\n}\n",
+    )
+    .unwrap();
+    let formatted = fmt_once(&ugly);
+    for needle in [
+        "// keep me",
+        "/* block */",
+        "owned class T {",
+        "view struct V {",
+        "f == .Shared",
+    ] {
+        assert!(
+            formatted.contains(needle),
+            "missing {needle:?} in\n{formatted}"
+        );
+    }
+    let formatted_path = scratch.join("ugly_formatted.kr");
+    std::fs::write(&formatted_path, &formatted).unwrap();
+    assert_eq!(fmt_once(&formatted_path), formatted);
+    let run = Command::new(&exe)
+        .arg("run")
+        .arg(&formatted_path)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("result = 7"),
+        "{run:?}"
+    );
+
+    // Rich diagnostics keep the span: header, arrow, line:col, source line and
+    // carets; `--machine` keeps the single-line contract the harness parses.
+    let fixture_dir =
+        kor1_root().join("tests/conformance/v02/compile_fail/fmt_intlit_precision_err");
+    let copied = scratch.join("rich");
+    copy_sanitized(&fixture_dir, &copied);
+    let target = copied.join("main.kr");
+    let rich = Command::new(&exe)
+        .arg("check")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert_eq!(rich.status.code(), Some(1), "{rich:?}");
+    let rich_text = String::from_utf8_lossy(&rich.stdout);
+    for needle in [
+        "error[E0201]:",
+        "-->",
+        ":8:",
+        "fmtTo(inout w, f\"{1:.2}\")",
+        "^",
+    ] {
+        assert!(
+            rich_text.contains(needle),
+            "missing {needle:?} in\n{rich_text}"
+        );
+    }
+    let machine = Command::new(&exe)
+        .arg("check")
+        .arg("--machine")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(machine.status.code() == Some(1), "{machine:?}");
+    assert!(
+        String::from_utf8_lossy(&machine.stdout).contains("KOR1_DIAG E0201"),
+        "{machine:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    let _ = std::fs::remove_file(&exe);
 }

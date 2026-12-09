@@ -1,0 +1,506 @@
+@profile(.native)
+module fmt.format
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.interner { Interner }
+import std.fmt { StrBuf }
+import syntax.kind { NodeKind, TokKind, Token }
+import syntax.parser { parseFile }
+import syntax.tree { SyntaxTree }
+import syntax.parser_core { prevLooksLikeType }
+
+meta const NO_PREV: usize = 0xFFFFFFFFFFFFFFFF
+
+func tokText(src: Str, t: Token): Str => src[t.start..t.start + t.len]
+
+func isTrivia(k: TokKind): bool => switch k {
+    .Whitespace,
+    .Newline,
+    .LineComment,
+    .DocComment,
+    .BlockComment => true
+    _ => false
+}
+
+func prevNonTrivia(toks: Token[], from: usize): usize {
+    let i = from
+    while i > 0 {
+        i -= 1
+        if !isTrivia(toks[i].kind) {
+            return i
+        }
+    }
+    return NO_PREV
+}
+
+func nextNonTrivia(toks: Token[], from: usize): usize {
+    let i = from + 1
+    while i < toks.len {
+        if !isTrivia(toks[i].kind) {
+            return i
+        }
+        i += 1
+    }
+    return NO_PREV
+}
+
+func writeIndent(inout out: StrBuf, level: u32) ! Alloc {
+    for i in 0..level {
+        out.writeBytes("    ")
+    }
+}
+
+func endsValue(text: Str): bool {
+    if text.len == 0 {
+        return false
+    }
+    const b = text[text.len - 1]
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b')' || b == b']' || b == b'}' || b == b'"' || b == b'?'
+}
+
+func isBinaryOpText(text: Str): bool => switch text {
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "&",
+    "|",
+    "^",
+    "<<",
+    ">>",
+    "+%",
+    "-%",
+    "*%",
+    "+|",
+    "-|",
+    "*|",
+    "+?",
+    "-?",
+    "*?",
+    "/?",
+    "=",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<=",
+    ">>=",
+    "=>" => true
+    _ => false
+}
+
+func matchAngle(src: Str, toks: Token[], open: usize): usize {
+    let depth: i32 = 1
+    let i = open + 1
+    while i < toks.len && depth > 0 {
+        const t = tokText(src, toks[i])
+        if strEq(t, "<") {
+            depth += 1
+        } else if strEq(t, ">") {
+            depth -= 1
+        } else if strEq(t, ">>") {
+            depth -= 2
+        } else if strEq(t, ">=") {
+            depth -= 1
+        }
+        if depth <= 0 {
+            return i
+        }
+        i += 1
+    }
+    return NO_PREV
+}
+
+func followsGenericUse(src: Str, toks: Token[], close: usize): bool {
+    const nx = nextNonTrivia(toks, close)
+    if nx == NO_PREV {
+        return false
+    }
+    const t = tokText(src, toks[nx])
+    return switch t {
+        "(",
+        ".",
+        ",",
+        ")",
+        ">",
+        ">>",
+        "[",
+        "?",
+        "{",
+        "]",
+        ":" => true
+        _ => false
+    }
+}
+
+func isPrimitiveTypeName(text: Str): bool => switch text {
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f32",
+    "f64",
+    "bool",
+    "Str",
+    "void" => true
+    _ => false
+}
+
+func isTypeStartTok(src: Str, toks: Token[], idx: usize): bool {
+    if idx >= toks.len {
+        return false
+    }
+    const t = toks[idx]
+    if t.kind ==.Keyword {
+        return isPrimitiveTypeName(tokText(src, t))
+    }
+    if t.kind !=.Ident || t.len == 0 {
+        return false
+    }
+    const text = tokText(src, t)
+    if isPrimitiveTypeName(text) {
+        return true
+    }
+    const c = src[t.start]
+    return c >= b'A' && c <= b'Z'
+}
+
+// `<` is a generic argument list when the base looks like a type, or when the
+// matching `>` is followed by a use that only a generic can precede and the
+// first argument starts like a type. A comparison (`i < a.len`) has neither.
+func isGenericOpen(src: Str, toks: Token[], prevIdx: usize, curIdx: usize): bool {
+    if prevIdx == NO_PREV {
+        return false
+    }
+    if prevLooksLikeType(src, toks, prevIdx) {
+        return true
+    }
+    const first = nextNonTrivia(toks, curIdx)
+    if first == NO_PREV || !isTypeStartTok(src, toks, first) {
+        return false
+    }
+    const close = matchAngle(src, toks, curIdx)
+    if close == NO_PREV {
+        return false
+    }
+    return followsGenericUse(src, toks, close)
+}
+
+func newlineBetween(toks: Token[], from: usize, to: usize): bool {
+    let i = from + 1
+    while i < to && i < toks.len {
+        if toks[i].kind ==.Newline {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+export func needsSpace(
+    src: Str,
+    toks: Token[],
+    prevIdx: usize,
+    curIdx: usize,
+    angle: u32
+): bool {
+    const pt = toks[prevIdx]
+    const ct = toks[curIdx]
+    const p = tokText(src, pt)
+    const q = tokText(src, ct)
+    const pk = pt.kind
+    const qk = ct.kind // Format-string segments are atomic: the literal bytes are never touched,
+    // and the interpolated expression starts and ends flush against them.
+    if pk ==.FmtStrStart || pk ==.FmtStrMid {
+        return false
+    }
+    if pk ==.FmtSpecTok {
+        return false
+    }
+    if qk ==.FmtStrMid || qk ==.FmtStrEnd || qk ==.FmtSpecTok {
+        return false
+    }
+    // Left-tight tokens: nothing may follow an opening delimiter, a member
+    // dot or an attribute marker with a space.
+    if strEq(p, "(") || strEq(p, "[") || strEq(p, ".") || strEq(p, ".*") || strEq(
+        p,
+        "@"
+    ) {
+        return false
+    }
+    if strEq(p, "..") || strEq(p, "..=") {
+        return false
+    }
+    if strEq(q, ".") {
+        // Member access hugs its receiver, but a leading-dot literal keeps the
+        // space after a binary operator (`f == .Shared`).
+        return isBinaryOpText(p)
+    }
+    // Right-tight tokens.
+    if strEq(q, ",") || strEq(q, ";") || strEq(q, ")") || strEq(q, "]") || strEq(
+        q,
+        ".*"
+    ) || strEq(q, "?") || strEq(q, ":") || strEq(q, "..") || strEq(q, "..=") {
+        return false
+    }
+    if strEq(q, "}") {
+        return !strEq(p, "{")
+    }
+    if strEq(q, "{") {
+        return !(strEq(p, "(") || strEq(p, "[") || strEq(p, "{"))
+    }
+    if strEq(q, "<") {
+        return !isGenericOpen(src, toks, prevIdx, curIdx)
+    }
+    if strEq(q, ">") {
+        return angle == 0
+    }
+    if strEq(q, ">>") {
+        return angle < 2
+    }
+    if strEq(q, "(") {
+        if pk ==.Ident || strEq(p, ")") || strEq(p, "]") || strEq(p, ">") || strEq(
+            p,
+            "?"
+        ) || strEq(p, ".*") {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "[") {
+        if pk ==.Ident || strEq(p, ")") || strEq(p, "]") || strEq(p, ">") || strEq(
+            p,
+            "?"
+        ) {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "*") {
+        // Pointer suffix (`u8*`, `T ro*`) hugs its type; multiplication does not.
+        const nx = nextNonTrivia(toks, curIdx)
+        if nx == NO_PREV {
+            return false
+        }
+        const nt = tokText(src, toks[nx])
+        if newlineBetween(toks, curIdx, nx) || strEq(nt, ")") || strEq(nt, ",") || strEq(
+            nt,
+            "]"
+        ) || strEq(nt, ";") || strEq(nt, "=") || strEq(nt, "!") || strEq(nt, ">") || strEq(
+            nt,
+            ">>"
+        ) || strEq(nt, "{") || strEq(nt, "?") || strEq(nt, "}") {
+            return false
+        }
+        return true
+    }
+    if strEq(q, "!") {
+        if strEq(p, "(") || strEq(p, "[") || strEq(p, "{") || strEq(p, ",") || strEq(
+            p,
+            "."
+        ) || strEq(p, "@") {
+            return false
+        }
+        return true
+    }
+    // After a generic open, the first argument hugs it; after a comparison
+    // operator the operand keeps its space.
+    if strEq(p, "<") {
+        return angle == 0
+    }
+    if strEq(p, ":") {
+        return true
+    }
+    if strEq(p, "!") {
+        // Effect clause (`! Alloc`) after a type, unary not (`!ok`) elsewhere.
+        if q.len > 0 && src[ct.start] >= b'A' && src[ct.start] <= b'Z' {
+            return true
+        }
+        return false
+    }
+    if strEq(p, "-") || strEq(p, "~") {
+        const pp = prevNonTrivia(toks, prevIdx)
+        if pp == NO_PREV || !endsValue(tokText(src, toks[pp])) {
+            return false
+        }
+        return true
+    }
+    if strEq(p, "*") {
+        if strEq(q, ")") || strEq(q, "]") || strEq(q, ",") || strEq(q, ";") || strEq(
+            q,
+            "?"
+        ) || strEq(q, "{") || strEq(q, ">") || strEq(q, ">>") {
+            return false
+        }
+        return true
+    }
+    if strEq(p, "?") {
+        return false
+    }
+    if isBinaryOpText(q) {
+        return true
+    }
+    if isBinaryOpText(p) {
+        return true
+    }
+    if strEq(p, ",") || strEq(p, ";") {
+        return true
+    }
+    if strEq(p, "{") || strEq(p, "}") {
+        return true
+    }
+    return true
+}
+// Formats one source file. Returns false (and leaves `out` untouched) when the
+// input does not parse, so the caller never writes half-broken code back.
+export func formatSource(inout out: StrBuf, src: Str, inout interner: Interner): bool ! Alloc {
+    const tree = parseFile(src, inout interner)
+    defer {
+        (move tree).free()
+    }
+    if tree.diagCodes.len() > 0 || tree.errorCount > 0 {
+        return false
+    }
+    const toks = tree.tokens.asSlice()
+    let indent: u32 = 0
+    let paren: u32 = 0
+    let angle: u32 = 0
+    let nl: u32 = 0
+    let prev: usize = NO_PREV
+    let i: usize = 0
+    while i < toks.len {
+        const t = toks[i]
+        if t.kind ==.Whitespace {
+            i += 1
+            continue
+        }
+        if t.kind ==.Newline {
+            // The lexer merges a run of newlines into one token, so a blank
+            // line is counted from the line breaks in its text, not per token.
+            const txt = tokText(src, t)
+            let breaks: u32 = 0
+            for j in 0..txt.len {
+                if txt[j] == b'\n' {
+                    breaks += 1
+                } else if txt[j] == b'\r' && (j + 1 >= txt.len || txt[j + 1] != b'\n') {
+                    breaks += 1
+                }
+            }
+            nl += if breaks == 0 {
+                1
+            } else {
+                breaks
+            }
+            i += 1
+            continue
+        }
+        if t.kind ==.LineComment || t.kind ==.DocComment {
+            if nl > 0 && prev != NO_PREV {
+                out.writeBytes("\n")
+                if nl >= 2 && !strEq(tokText(src, toks[prev]), "{") {
+                    out.writeBytes("\n")
+                }
+                writeIndent(inout out, indent + (if paren > 0 {
+                    1
+                } else {
+                    0
+                }))
+            } else if prev != NO_PREV {
+                out.writeBytes(" ")
+            }
+            out.writeBytes(tokText(src, t))
+            nl = 0
+            prev = i
+            i += 1
+            continue
+        }
+        if t.kind ==.BlockComment {
+            if nl > 0 && prev != NO_PREV {
+                out.writeBytes("\n")
+                if nl >= 2 && !strEq(tokText(src, toks[prev]), "{") {
+                    out.writeBytes("\n")
+                }
+                writeIndent(inout out, indent)
+            } else if prev != NO_PREV {
+                out.writeBytes(" ")
+            }
+            out.writeBytes(tokText(src, t))
+            nl = 0
+            prev = i
+            i += 1
+            continue
+        }
+        const text = tokText(src, t) // `else` and `catch` attach to the closing brace of the branch.
+        if nl > 0 && (strEq(text, "else") || strEq(text, "catch")) {
+            nl = 0
+        }
+        if strEq(text, "}") {
+            if indent > 0 {
+                indent -= 1
+            }
+        }
+        if strEq(text, ")") || strEq(text, "]") {
+            if paren > 0 {
+                paren -= 1
+            }
+        }
+        const effIndent = indent + (if paren > 0 {
+            1
+        } else {
+            0
+        })
+        if nl > 0 && prev != NO_PREV {
+            out.writeBytes("\n")
+            const prevText = tokText(src, toks[prev])
+            if nl >= 2 && !strEq(prevText, "{") && !strEq(text, "}") {
+                out.writeBytes("\n")
+            }
+            writeIndent(inout out, effIndent)
+        } else if prev != NO_PREV {
+            if needsSpace(src, toks, prev, i, angle) {
+                out.writeBytes(" ")
+            }
+        }
+        out.writeBytes(text)
+        if strEq(text, "{") {
+            indent += 1
+        }
+        if strEq(text, "(") || strEq(text, "[") {
+            paren += 1
+        }
+        if strEq(text, "<") && prev != NO_PREV && isGenericOpen(src, toks, prev, i) {
+            angle += 1
+        }
+        if strEq(text, ">") && angle > 0 {
+            angle -= 1
+        }
+        if strEq(text, ">>") && angle >= 2 {
+            angle -= 2
+        }
+        prev = i
+        nl = 0
+        i += 1
+    }
+    out.writeBytes("\n")
+    return true
+}
