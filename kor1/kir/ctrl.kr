@@ -6003,6 +6003,54 @@ func lowerExprNode(
             want,
             exprPos, mv)
     }
+    if kind == NodeKind.CallExpr {
+        const calleeId = firstChildOf(mv.nodes, nodeId)
+        if calleeId == NO_NODE {
+            return badE()
+        }
+        const argListId = nextSiblingOf(mv.nodes, calleeId)
+        if mv.nodes[calleeId.toUsize()].kind == NodeKind.IdentExpr {
+            const csym = mv.toks[mv.nodes[calleeId.toUsize()].firstTok].sym
+            if csym != 0 {
+                const nm = interner.resolve(csym)
+                let isFmtCall = strEq(nm, "fmtTo")
+                if !isFmtCall && (strEq(nm, "println") || strEq(nm, "print")) {
+                    if argListId != NO_NODE {
+                        const firstArg = firstChildOf(mv.nodes, argListId)
+                        if firstArg != NO_NODE {
+                            const fan = mv.nodes[firstArg.toUsize()]
+                            if fan.firstTok < mv.toks.len && mv.toks[fan.firstTok].kind == TokKind.FmtStrStart {
+                                isFmtCall = true
+                            }
+                        }
+                    }
+                }
+                if isFmtCall {
+                    return lowerExprNodeSpan(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        nodeId,
+                        want,
+                        exprPos, mv)
+                }
+            }
+        }
+        let callee = lowerCalleeNode(
+            inout m,
+            inout c,
+            inout interner,
+            calleeId,
+            want,
+            exprPos, mv)
+        return lowerCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            callee,
+            argListId,
+            want, mv)
+    }
     if kind == NodeKind.BinaryExpr || kind == NodeKind.CatchExpr {
         const leftId = firstChildOf(mv.nodes, nodeId)
         if leftId == NO_NODE {
@@ -6562,6 +6610,741 @@ func lowerCatchNode(
     const g = gammaTy(inout m, inout c, isOk, st0, thenReg, elseReg, okTy)
     c.state = valOf(inout m, g, 1)
     return valE(okTy, valOf(inout m, g, 0))
+}
+
+func lowerCalleeNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    calleeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const cn = mv.nodes[calleeId.toUsize()]
+    if cn.kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return badE()
+        }
+        let base = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            baseId,
+            want,
+            exprPos, mv)
+        return withMember(base, fieldNameSym(mv, calleeId, baseId))
+    }
+    if cn.kind == NodeKind.TypeInstExpr {
+        const innerId = firstChildOf(mv.nodes, calleeId)
+        if innerId == NO_NODE {
+            return badE()
+        }
+        let v = badE()
+        if mv.nodes[innerId.toUsize()].kind == NodeKind.FieldExpr {
+            const fBaseId = firstChildOf(mv.nodes, innerId)
+            if fBaseId == NO_NODE {
+                return badE()
+            }
+            let base = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                fBaseId,
+                want,
+                exprPos, mv)
+            v = withMember(base, fieldNameSym(mv, innerId, fBaseId))
+        } else {
+            v = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                innerId,
+                want,
+                exprPos, mv)
+        }
+        const talId = nextSiblingOf(mv.nodes, innerId)
+        if talId != NO_NODE && v.lit == LIT_NONE {
+            const tal = mv.nodes[talId.toUsize()]
+            v.lo = (tal.firstTok + 1).toU64()
+            v.hi = lastSigTokOf(mv, talId).toU64()
+        }
+        return v
+    }
+    return lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        calleeId,
+        want,
+        exprPos, mv)
+}
+
+func lowerCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    if callee.member != 0 {
+        const tag = castTag(interner.resolve(callee.member))
+        if tag != NO_TY {
+            const target = scalarOf(c, tag)
+            return valE(target, coerce(inout m, inout c, callee, target))
+        }
+        if strEq(interner.resolve(callee.member), "truncToI32") {
+            return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
+        }
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const aliasMod = moduleAliasTarget(c, callee.sym)
+            if aliasMod >= 0 {
+                const hit = findModuleFunc(c, aliasMod.toU32(), callee.member)
+                if hit != NO_ITEM {
+                    return finishItemCallNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        hit,
+                        NONE_MONO,
+                        callee,
+                        argListId,
+                        want, mv)
+                }
+            }
+        }
+        let owner = NO_ITEM
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const en = findTypeItem(c, callee.sym)
+            if en != NO_ITEM && itemKindOf(c, en) == 2 && enumVariantTag(
+                c,
+                en,
+                callee.member
+            ) != 0xFFFFFFFF {
+                return lowerVariantConstructNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    en,
+                    callee.member,
+                    argListId, mv)
+            }
+        }
+        let ownerMono = NONE_MONO
+        if callee.v == NO_VAL && callee.sym != 0 {
+            owner = findTypeItem(c, callee.sym)
+            if owner != NO_ITEM && c.items[owner.toUsize()].genericCount > 0 {
+                if callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    let gargs = List<TyId>.withCapacity(4)
+                    defer (move gargs).free()
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        callee.lo.toUsize(),
+                        callee.hi.toUsize(),
+                        inout interner,
+                        inout gargs, mv)
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        gargs.asSlice(),
+                        inout interner
+                    )
+                } else if c.activeSubst.len() > 0 {
+                    const active = c.activeSubst.asSlice()
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        active,
+                        inout interner
+                    )
+                }
+            }
+        } else if callee.ty != NO_TY {
+            ownerMono = c.mono.findTypeByKir(callee.ty)
+            if ownerMono != NONE_MONO {
+                owner = c.mono.types.asSlice()[ownerMono.toUsize()].baseItemIdx
+            } else {
+                owner = structOwner(m, c, callee.ty)
+            }
+        }
+        const mitem = methodItemOf(c, owner, callee.member)
+        if mitem == NO_ITEM {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+        let monoMIdx = NONE_MONO
+        if ownerMono != NONE_MONO {
+            const me = c.mono.types.asSlice()[ownerMono.toUsize()]
+            let margs = List<TyId>.withCapacity(me.argCount)
+            defer (move margs).free()
+            const flat = c.mono.monoArgs.asSlice()
+            for ai in 0..me.argCount {
+                margs.push(flat[me.argStart + ai])
+            }
+            monoMIdx = ensureMonoMethod(
+                inout m,
+                inout c,
+                mitem,
+                ownerMono,
+                margs.asSlice(),
+                inout interner
+            )
+        }
+        return finishItemCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            mitem,
+            monoMIdx,
+            callee,
+            argListId,
+            want, mv)
+    }
+    if callee.sym != 0 && callee.member == 0 {
+        const ti = findTypeItem(c, callee.sym)
+        if ti != NO_ITEM && isUnitItem(c, ti) {
+            return lowerUnitConstructNode(
+                inout m,
+                inout c,
+                inout interner,
+                ti,
+                argListId, mv)
+        }
+    }
+    if callee.sym != 0 {
+        const intr = lowerIntrinsicCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            callee,
+            argListId,
+            want, mv)
+        if intr.ty != NO_TY || intr.v != NO_VAL {
+            return intr
+        }
+    }
+    let item = NO_ITEM
+    if callee.sym != 0 {
+        if strEq(interner.resolve(callee.sym), "consume") {
+            if argListId != NO_NODE {
+                let argId = firstChildOf(mv.nodes, argListId)
+                while argId != NO_NODE {
+                    const _ = lowerExprNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        argId,
+                        NO_TY,
+                        true, mv)
+                    argId = nextSiblingOf(mv.nodes, argId)
+                }
+            }
+            return badE()
+        }
+        item = findFuncItem(c, callee.sym)
+    }
+    if item == NO_ITEM {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    let freeMonoMIdx = NONE_MONO
+    if c.items[item.toUsize()].genericCount > 0 {
+        freeMonoMIdx = resolveFreeMonoCall(
+            inout m,
+            inout c,
+            item,
+            callee,
+            inout interner, mv)
+    }
+    return finishItemCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        freeMonoMIdx,
+        callee,
+        argListId,
+        want, mv)
+}
+
+func finishItemCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const isExt = itemKindOf(c, item) == 4
+    let wantLambda = lambdaOf(c, item)
+    let sretStruct = sretOf(c, item)
+    let itemThisTy = thisOf(c, item)
+    if monoMIdx != NONE_MONO {
+        const mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+        wantLambda = mm.kirFuncIdx
+        sretStruct = mm.kirSretTy
+        itemThisTy = mm.kirThisTy
+    }
+    const sretSlot = if sretStruct != NO_TY {
+        stackSlot(inout m, inout c, sretStruct)
+    } else {
+        NO_VAL
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretSlot != NO_VAL {
+        vals.push(sretSlot)
+    }
+    if callee.member != 0 && !itemIsStatic(c, item) && itemThisTy != NO_TY {
+        const recv = if callee.ptr != NO_VAL {
+            callee.ptr
+        } else {
+            callee.v
+        }
+        vals.push(recv)
+    }
+    let argCount: usize = 0
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        monoMIdx,
+        argListId,
+        inout vals,
+        inout argTys,
+        inout argCount, mv)
+    if wantLambda == NO_VAL && c.activeSubst.len() == 0 && item.toUsize() < c.items.len {
+        const genItem = c.items[item.toUsize()]
+        if genItem.genericCount > 0 && genItem.ownerItemIdx == NO_ITEM {
+            const genCount = genItem.genericCount
+            let subst = List<TyId>.withCapacity(genCount)
+            defer {
+                (move subst).free()
+            }
+            let set = List<bool>.withCapacity(genCount)
+            defer {
+                (move set).free()
+            }
+            for i in 0..genCount {
+                subst.push(TY_NONE)
+                set.push(false)
+            }
+            const pend = if genItem.paramStart + genItem.paramCount > c.sparams.len {
+                c.sparams.len
+            } else {
+                genItem.paramStart + genItem.paramCount
+            }
+            for j in genItem.paramStart..pend {
+                const aIdx = j - genItem.paramStart
+                if aIdx >= argTys.len() {
+                    break
+                }
+                const pat = c.sparams[j].tyId
+                const act = argTys.asSlice()[aIdx]
+                inferPatternSubst(inout c, pat, act, inout subst, inout set)
+            }
+            let complete = true
+            for i in 0..genCount {
+                if !set.asSlice()[i] {
+                    complete = false
+                }
+            }
+            if complete {
+                const mono = ensureMonoFreeFunc(
+                    inout m,
+                    inout c,
+                    item,
+                    subst.asSlice(),
+                    inout interner
+                )
+                if mono != NONE_MONO {
+                    wantLambda = c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+                }
+            }
+        }
+    }
+    if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if isExt {
+        const esig = externSigOf(m, wantLambda)
+        const eret = sigResult(inout m, esig, 0)
+        vals.push(c.state)
+        const rv = callExtern(inout m, inout c, wantLambda, vals, esig)
+        if eret == voidOf(c) || eret == NO_TY {
+            return valE(voidOf(c), c.voidVal)
+        }
+        return valE(eret, rv)
+    }
+    const lamSig = lambdaSigOf(inout m, wantLambda)
+    let retTy = sigResult(inout m, lamSig, 0)
+    if retTy == NO_TY {
+        retTy = retOf(c, item)
+    }
+    if retTy == NO_TY {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    vals.push(c.state)
+    const n = callRet(inout m, inout c, wantLambda, vals, retTy)
+    c.state = valOf(inout m, n, 1)
+    if sretSlot != NO_VAL {
+        if retTy == boolOf(c) {
+            const flag = valOf(inout m, n, 0)
+            const ptrTy = internPtr(inout m, sretStruct, true)
+            const optTy = internOption(inout m, ptrTy)
+            const st0 = c.state
+            const scope = bindScope(c)
+            const thenReg = beginStateRegion(inout m, inout c)
+            const someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+            setResults2(inout m, thenReg, someV, c.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.state = st0
+            const elseReg = beginStateRegion(inout m, inout c)
+            const noneV = optionNone(inout m, inout c, ptrTy)
+            setResults2(inout m, elseReg, noneV, c.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.state = st0
+            const g = gammaTy(
+                inout m,
+                inout c,
+                flag,
+                st0,
+                thenReg,
+                elseReg,
+                optTy
+            )
+            c.state = valOf(inout m, g, 1)
+            return valE(optTy, valOf(inout m, g, 0))
+        }
+        if typeTagOf(m, retTy) == KTY_RESULT {
+            return placeE(
+                retTy,
+                valOf(inout m, n, 0),
+                sretSlot,
+                sretStruct,
+                true
+            )
+        }
+        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+    }
+    if retTy == voidOf(c) || retTy == NO_TY {
+        return valE(voidOf(c), c.voidVal)
+    }
+    let out = valE(retTy, valOf(inout m, n, 0))
+    const declRet = c.items[item.toUsize()].retTy
+    out.placeId = applySubst(inout c, declRet)
+    return out
+}
+
+func collectArgsCountedNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    argListId: u32,
+    inout vals: List<u32>,
+    inout argTys: List<u32>,
+    inout argCount: usize, mv: ModView) ! Alloc {
+    if argListId == NO_NODE {
+        return
+    }
+    let argId = firstChildOf(mv.nodes, argListId)
+    while argId != NO_NODE {
+        const hintTy = paramValueTyForCall(
+            inout m,
+            inout c,
+            item,
+            monoMIdx,
+            argCount
+        )
+        const hintSema = paramSemaTyForCall(inout c, item, monoMIdx, argCount)
+        const savedHint = c.declHint
+        if enumItemOfTy(c, hintSema) != NO_ITEM {
+            c.declHint = hintSema
+        }
+        const a = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            argId,
+            hintTy,
+            true, mv)
+        c.declHint = savedHint
+        argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+        if paramIsInout(c, item, argCount) && a.ptr != NO_VAL && !isAggregateKir(
+            m,
+            hintTy
+        ) && typeTagOf(m, hintTy) != KTY_SLICE {
+            vals.push(a.ptr)
+        } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+            vals.push(a.v)
+        } else {
+            vals.push(coerce(inout m, inout c, a, hintTy))
+        }
+        if paramIsMove(c, item, argCount) {
+            ownedDisarmSym(inout m, inout c, a.sym)
+        }
+        argCount += 1
+        argId = nextSiblingOf(mv.nodes, argId)
+    }
+}
+
+func lowerIntrinsicCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const name = interner.resolve(callee.sym)
+    let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
+        name,
+        "ptrCast"
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf")
+    if !isIntrin {
+        return badE()
+    }
+    let genTy = NO_TY
+    if callee.lit == LIT_NONE && callee.hi > callee.lo {
+        genTy = typeKirFromToks(
+            inout m,
+            inout c,
+            callee.lo.toUsize(),
+            callee.hi.toUsize(),
+            inout interner, mv)
+    }
+    let args = List<EVal>.new()
+    defer {
+        (move args).free()
+    }
+    if argListId != NO_NODE {
+        let argId = firstChildOf(mv.nodes, argListId)
+        while argId != NO_NODE {
+            args.push(lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                argId,
+                NO_TY,
+                true, mv))
+            argId = nextSiblingOf(mv.nodes, argId)
+        }
+    }
+    const sl = args.asSlice()
+    if strEq(name, "ptrNull") {
+        let pt = if genTy != NO_TY {
+            genTy
+        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            pointeeOf(m, want)
+        } else {
+            u8Of(c)
+        }
+        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            ptrIsMut(m, want)
+        } else {
+            true
+        }
+        return valE(
+            internPtr(inout m, pt, isMut),
+            nullPtr(inout m, inout c, pt, isMut)
+        )
+    }
+    if strEq(name, "ptrIsNull") && sl.len >= 1 {
+        return valE(boolOf(c), emitPtrIsNull(inout m, inout c, sl[0].v))
+    }
+    if strEq(name, "ptrCast") && sl.len >= 1 {
+        const dstPt = if genTy != NO_TY {
+            genTy
+        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            pointeeOf(m, want)
+        } else {
+            u8Of(c)
+        }
+        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            ptrIsMut(m, want)
+        } else {
+            ptrIsMut(m, sl[0].ty)
+        }
+        const dstPtrTy = internPtr(inout m, dstPt, isMut)
+        return valE(dstPtrTy, castPtr(inout m, inout c, sl[0].v, dstPtrTy))
+    }
+    if strEq(name, "ptrAdd") && sl.len >= 2 {
+        const idx = coerce(inout m, inout c, sl[1], usizeOf(c))
+        return valE(
+            sl[0].ty,
+            elemPtr(
+            inout m,
+            inout c,
+            sl[0].v,
+            idx,
+            ptrIsMut(m, sl[0].ty)
+            )
+        )
+    }
+    if strEq(name, "ptrRead") && sl.len >= 1 {
+        const pt = pointeeOf(m, sl[0].ty)
+        if isAggregateKir(m, pt) || typeTagOf(m, pt) == KTY_ARRAY {
+            return valE(
+                pt,
+                loadAggregate(inout m, inout c, sl[0].v, pt, 0)
+            )
+        }
+        return valE(pt, memLoad(inout m, inout c, sl[0].v, pt))
+    }
+    if strEq(name, "ptrWrite") && sl.len >= 2 {
+        const pt = pointeeOf(m, sl[0].ty)
+        if isAggregateKir(m, pt) || typeTagOf(m, pt) == KTY_ARRAY {
+            copyAggregate(inout m, inout c, sl[0].v, sl[1].v, pt)
+        } else {
+            memStore(
+                inout m,
+                inout c,
+                sl[0].v,
+                coerce(inout m, inout c, sl[1], pt)
+            )
+        }
+        return valE(voidOf(c), c.voidVal)
+    }
+    if isPtrSliceName(name) && sl.len >= 2 {
+        const pt = pointeeOf(m, sl[0].ty)
+        const isMut = ptrIsMut(m, sl[0].ty)
+        const len = coerce(inout m, inout c, sl[1], usizeOf(c))
+        const st = internSlice(inout m, pt, isMut)
+        return valE(
+            st,
+            sliceMake(inout m, inout c, sl[0].v, len, pt, isMut)
+        )
+    }
+    if strEq(name, "sizeOf") {
+        const sz = if genTy != NO_TY {
+            kirTypeSizeOf(m, genTy)
+        } else {
+            0
+        }
+        return valE(
+            usizeOf(c),
+            constInt(inout m, inout c, usizeOf(c), sz, 0)
+        )
+    }
+    if strEq(name, "alignOf") {
+        const al = if genTy != NO_TY {
+            kirTypeAlignOf(m, genTy)
+        } else {
+            1
+        }
+        return valE(
+            usizeOf(c),
+            constInt(inout m, inout c, usizeOf(c), al, 0)
+        )
+    }
+    return badE()
+}
+
+func lowerVariantConstructNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    enumItem: u32,
+    variantSym: u32,
+    argListId: u32, mv: ModView): EVal ! Alloc {
+    const variant = enumVariantTag(c, enumItem, variantSym)
+    if variant == 0xFFFFFFFF {
+        return badE()
+    }
+    const vi = variant.toU32()
+    const structTy = enumStructTyOf(inout m, inout c, enumItem)
+    const base = stackSlot(inout m, inout c, structTy)
+    if base == NO_VAL {
+        return badE()
+    }
+    const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
+    const tagTy = u8Of(c)
+    memStore(
+        inout m,
+        inout c,
+        tagPtr,
+        constInt(inout m, inout c, tagTy, vi.toU64(), 0)
+    )
+    const fieldBase = enumVariantBase(c, enumItem, vi)
+    const fieldCount = enumVariantFieldCount(c, enumItem, vi)
+    let argIdx: u32 = 0
+    if argListId != NO_NODE {
+        let argId = firstChildOf(mv.nodes, argListId)
+        while argId != NO_NODE {
+            const hint = if argIdx < fieldCount {
+                fieldTypeAt(m, structTy, fieldBase + argIdx + 1)
+            } else {
+                NO_TY
+            }
+            const a = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                argId,
+                hint,
+                true, mv)
+            if argIdx < fieldCount {
+                const fIdx = fieldBase + argIdx + 1
+                const fTy = fieldTypeAt(m, structTy, fIdx)
+                if fTy != NO_TY {
+                    const fp = fieldPtr(inout m, inout c, base, fIdx, true)
+                    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                        if a.v != NO_VAL {
+                            copyAggregate(inout m, inout c, fp, a.v, fTy)
+                        }
+                    } else {
+                        memStore(
+                            inout m,
+                            inout c,
+                            fp,
+                            coerce(inout m, inout c, a, fTy)
+                        )
+                    }
+                }
+            }
+            argIdx += 1
+            argId = nextSiblingOf(mv.nodes, argId)
+        }
+    }
+    return placeE(structTy, base, base, structTy, true)
+}
+
+func lowerUnitConstructNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    unitItem: u32,
+    argListId: u32, mv: ModView): EVal ! Alloc {
+    const bt = unitBackingOf(inout m, inout c, unitItem)
+    let arg = badE()
+    if argListId != NO_NODE {
+        let argId = firstChildOf(mv.nodes, argListId)
+        while argId != NO_NODE {
+            const a = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                argId,
+                bt,
+                true, mv)
+            if arg.v == NO_VAL {
+                arg = a
+            }
+            argId = nextSiblingOf(mv.nodes, argId)
+        }
+    }
+    return valE(bt, coerce(inout m, inout c, arg, bt))
 }
 
 func lowerExpr(
