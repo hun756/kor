@@ -281,7 +281,8 @@ import std.str {
     strEq,
 }
 
-import syntax.kind { TokKind }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf, findChildKind, nodeEnd }
 
 import syntax.parser_core {
     binPrec,
@@ -496,7 +497,7 @@ func emitIntLit(inout m: KirModule, inout c: LCtx, lo: u64, hi: u64, want: u32):
 }
 
 // ------------------------------------------------------------------ expression walk
-func lowerExpr(
+func lowerExprTok(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
@@ -5007,6 +5008,34 @@ export func retFlag(c: LCtx): u32 => c.retFlag
 export func retVal(c: LCtx): u32 => c.retVal // ------------------------------------------------------------------ entry points
 
 // Lowers the whole body of one function, block-shaped or `=> expr`.
+// Node-based body entry: Block/ArrowBody child id in, token walk confined
+// to that node's span (the Phase B expr conversion replaces the interior).
+export func lowerFuncBodyNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    bodyId: u32,
+    isArrow: bool, mv: ModView): EVal ! Alloc {
+    const bnode = mv.nodes[bodyId.toUsize()]
+    const fEnd = bnode.firstTok + bnode.tokCount
+    if isArrow {
+        return lowerFuncBody(
+            inout m,
+            inout c,
+            inout interner,
+            bnode.firstTok + 1,
+            true,
+            fEnd, mv)
+    }
+    return lowerFuncBody(
+        inout m,
+        inout c,
+        inout interner,
+        bnode.firstTok,
+        false,
+        fEnd, mv)
+}
+
 export func lowerFuncBody(
     inout m: KirModule,
     inout c: LCtx,
@@ -5055,4 +5084,798 @@ export func selectEarlyReturn(inout m: KirModule, inout c: LCtx, tail: EVal): u3
     const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, fnRet(c))
     c.state = valOf(inout m, n, 1)
     return valOf(inout m, n, 0)
+}
+
+// ------------------------------------------------------------------ node entry
+// Bounded token fallback for constructs not yet converted: lowers one CST
+// subtree with the legacy token walker confined to the node's token span.
+func lowerExprSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[nodeId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        1,
+        want,
+        exprPos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerBlockNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    blockId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const scope = bindScope(c)
+    const dmark = deferMark(c)
+    const omark = c.ownedCount
+    let tail = badE()
+    let child = firstChildOf(mv.nodes, blockId)
+    while child != NO_NODE {
+        tail = lowerGuardedStmtNode(
+            inout m,
+            inout c,
+            inout interner,
+            child,
+            want,
+            exprPos, mv)
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    if c.deferCount > dmark {
+        if needGuard(c) {
+            const run = runCondition(inout m, inout c)
+            const st0 = c.state
+            const keepTop = bindScope(c)
+            const thenReg = beginStateRegion(inout m, inout c)
+            const ownedBeforeDefer = c.ownedCount
+            const snap0 = ownedStateSnapshot(inout c)
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            const snapThen = ownedStateSnapshot(inout c)
+            setResults2(inout m, thenReg, c.voidVal, c.state)
+            bindRestore(inout c, keepTop)
+            endRegion(inout c)
+            c.state = st0
+            const elseReg = beginStateRegion(inout m, inout c)
+            emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeDefer)
+            ownedStateRestorePrefix(inout c, snap0)
+            setResults2(inout m, elseReg, c.voidVal, c.state)
+            bindRestore(inout c, keepTop)
+            endRegion(inout c)
+            c.state = st0
+            ownedStateJoinSnap(inout c, snapThen)
+            const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
+            c.state = valOf(inout m, nv, 1)
+        } else {
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+        }
+        deferPop(inout c, dmark)
+    }
+    if c.ownedCount > omark {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, omark)
+        c.ownedCount = omark
+    }
+    bindRestore(inout c, scope)
+    return tail
+}
+
+func lowerGuardedStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    if !needGuard(c) {
+        return lowerStmtNode(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            want,
+            exprPos, mv)
+    }
+    const run = runCondition(inout m, inout c)
+    const st0 = c.state
+    const ownedBefore = c.ownedCount
+    const snap0 = ownedStateSnapshot(inout c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const inner = lowerStmtNode(
+        inout m,
+        inout c,
+        inout interner,
+        stmtId,
+        want,
+        exprPos, mv)
+    let origTy = NO_TY
+    let valTy = NO_TY
+    let innerTy = if inner.ty != NO_TY {
+        inner.ty
+    } else if inner.lit == LIT_BOOL {
+        boolOf(c)
+    } else {
+        NO_TY
+    }
+    if inner.v != NO_VAL && innerTy != NO_TY && innerTy != voidOf(c) {
+        origTy = innerTy
+        valTy = if isAggregateKir(m, innerTy) {
+            internPtr(inout m, innerTy, true)
+        } else {
+            innerTy
+        }
+    }
+    const thenV = if valTy != NO_TY {
+        inner.v
+    } else {
+        c.voidVal
+    }
+    const keepTop = bindScope(c)
+    const snapThen = ownedStateSnapshot(inout c)
+    setResults2(inout m, thenReg, thenV, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBefore)
+    ownedStateRestorePrefix(inout c, snap0)
+    const elseV = if valTy != NO_TY {
+        zeroOf(inout m, inout c, valTy)
+    } else {
+        c.voidVal
+    }
+    setResults2(inout m, elseReg, elseV, c.state)
+    endRegion(inout c)
+    bindRestore(inout c, keepTop)
+    c.state = st0
+    ownedStateJoinSnap(inout c, snapThen)
+    if valTy == NO_TY {
+        const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
+        c.state = valOf(inout m, nv, 1)
+        return badE()
+    }
+    const n = gammaTy(inout m, inout c, run, st0, thenReg, elseReg, valTy)
+    c.state = valOf(inout m, n, 1)
+    return valE(origTy, valOf(inout m, n, 0))
+}
+
+func lowerStmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[stmtId.toUsize()]
+    const kind = node.kind
+    if kind == NodeKind.Block {
+        if exprPos {
+            return lowerBlockNode(
+                inout m,
+                inout c,
+                inout interner,
+                stmtId,
+                want,
+                true, mv)
+        }
+        const _ = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            NO_TY,
+            false, mv)
+        return badE()
+    }
+    if kind == NodeKind.VarStmt {
+        return lowerVarSpan(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.ReturnStmt {
+        return lowerReturnSpan(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt {
+        if loopTop(c) == 0 {
+            return badE()
+        }
+        const isBreak = kind == NodeKind.BreakStmt
+        if isBreak {
+            c.mayBreak = true
+        } else {
+            c.mayContinue = true
+        }
+        emitOwnedDropsAboveLoop(inout m, inout c, inout interner, loopTop(c))
+        const slot = if isBreak {
+            curBrk(c)
+        } else {
+            curCont(c)
+        }
+        storeSlotIdx(inout m, inout c, slot, constBool(inout m, inout c, true))
+        return badE()
+    }
+    if kind == NodeKind.GuardStmt {
+        return lowerGuardSpan(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.WhileStmt {
+        return lowerWhileSpan(inout m, inout c, inout interner, stmtId, false, mv)
+    }
+    if kind == NodeKind.LoopExpr {
+        return lowerWhileSpan(inout m, inout c, inout interner, stmtId, true, mv)
+    }
+    if kind == NodeKind.ForStmt {
+        return lowerForSpan(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.IfExpr {
+        return lowerIfSpan(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.SwitchExpr {
+        return lowerSwitchSpan(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.DeferStmt {
+        const kwTok = node.firstTok
+        const dkind: u32 = if tokIs(mv.src, mv.toks, kwTok, "errdefer") {
+            1
+        } else if tokIs(mv.src, mv.toks, kwTok, "okdefer") {
+            2
+        } else {
+            0
+        }
+        const childId = firstChildOf(mv.nodes, stmtId)
+        if childId != NO_NODE {
+            const cn = mv.nodes[childId.toUsize()]
+            deferPush(inout c, cn.firstTok, cn.firstTok + cn.tokCount, dkind)
+        }
+        return badE()
+    }
+    if kind == NodeKind.ThrowStmt {
+        return lowerThrowSpan(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.ExprStmt {
+        const exprId = firstChildOf(mv.nodes, stmtId)
+        if exprId == NO_NODE {
+            return badE()
+        }
+        return lowerExprSpan(
+            inout m,
+            inout c,
+            inout interner,
+            exprId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.ErrorNode || kind == NodeKind.Missing {
+        return badE()
+    }
+    return lowerExprSpan(
+        inout m,
+        inout c,
+        inout interner,
+        stmtId,
+        want,
+        exprPos, mv)
+}
+
+func lowerStmtSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerStmtExpr(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        want,
+        exprPos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerVarSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerVar(inout m, inout c, inout interner, inout pos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerReturnSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerReturn(inout m, inout c, inout interner, inout pos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerGuardSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerGuard(inout m, inout c, inout interner, inout pos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerWhileSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    isLoop: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerWhile(inout m, inout c, inout interner, inout pos, isLoop, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerForSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerFor(inout m, inout c, inout interner, inout pos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerIfSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerIfForm(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        want,
+        exprPos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerSwitchSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerSwitchForm(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        want,
+        exprPos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerThrowSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[stmtId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerThrow(inout m, inout c, inout interner, inout pos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+// Lowers a whole function body from its Block or ArrowBody child node.
+
+// True when the subtree rooted at nodeId contains a ReturnStmt, ThrowStmt
+// or TryExpr -- the node-level replacement for the old token scan.
+export func escapeScanNode(mv: ModView, nodeId: u32): bool {
+    const k = mv.nodes[nodeId.toUsize()].kind
+    if k == NodeKind.ReturnStmt || k == NodeKind.ThrowStmt || k == NodeKind.TryExpr {
+        return true
+    }
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        if escapeScanNode(mv, child) {
+            return true
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ node exprs
+// Lowering entry for one expression subtree. Token-position callers land
+// here via exprNodeAt; unconverted kinds fall back to the token walker
+// confined to the node's span.
+func exprNodeAt(c: LCtx, mv: ModView, tok: usize): u32 {
+    // Nodes are stored in creation (pre-order) sequence, so among the nodes
+    // starting at tok the FIRST one is the outermost expression spanning
+    // tok -- a CallExpr/FieldExpr, not its IdentExpr callee/base child.
+    // Returning the innermost would cut postfix handling short.
+    let lo: usize = 0
+    let hi = mv.nodes.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if mv.nodes[mid].firstTok < tok {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= mv.nodes.len {
+        return NO_NODE
+    }
+    if mv.nodes[lo].firstTok == tok {
+        return lo.toU32()
+    }
+    return NO_NODE
+}
+
+func lowerExprNodeSpan(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const savedEnd = c.endTok
+    const node = mv.nodes[nodeId.toUsize()]
+    c.endTok = node.firstTok + node.tokCount
+    let pos = node.firstTok
+    const r = lowerExprTok(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        1,
+        want,
+        exprPos, mv)
+    c.endTok = savedEnd
+    return r
+}
+
+func lowerExprNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    const kind = node.kind
+    if kind == NodeKind.LiteralExpr {
+        return lowerExprNodeSpan(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+        const tokIdx = node.firstTok
+        const t = mv.toks[tokIdx]
+        if t.kind == TokKind.IntLit {
+            const mag = tokMagnitude(c, tokIdx, mv)
+            return emitIntLit(inout m, inout c, mag, 0, want)
+        }
+        if t.kind == TokKind.ByteLit {
+            const bv = tokByte(c, tokIdx, mv)
+            let ty = want
+            if ty == NO_TY || !isIntTy(inout m, ty) {
+                ty = u8Of(c)
+            }
+            return intLitE(ty, constInt(inout m, inout c, ty, bv, 0), bv, 0)
+        }
+        if t.kind == TokKind.FloatLit {
+            const fty = f64Of(c)
+            return valE(fty, floatConst(inout m, inout c, fty, f64Bits(tokText(mv.src, t))))
+        }
+        if tokIs(mv.src, mv.toks, tokIdx, "true") {
+            return boolLitE(constBool(inout m, inout c, true), true)
+        }
+        if tokIs(mv.src, mv.toks, tokIdx, "false") {
+            return boolLitE(constBool(inout m, inout c, false), false)
+        }
+        if tokIs(mv.src, mv.toks, tokIdx, "null") {
+            if want != NO_TY && typeTagOf(m, want) == KTY_OPTION {
+                return valE(
+                    want,
+                    optionNone(inout m, inout c, optInnerOf(m, want))
+                )
+            }
+            return badE()
+        }
+        if t.kind == TokKind.StringLit {
+            const sv = rodataStringLit(inout m, inout c, inout interner, tokIdx, mv)
+            return valE(internSlice(inout m, u8Of(c), false), sv)
+        }
+        return badE()
+    }
+    if kind == NodeKind.IdentExpr || kind == NodeKind.ThisExpr {
+        const sym = mv.toks[node.firstTok].sym
+        const slot = bindFind(c, sym)
+        if slot != NO_SLOT {
+            return slotEVal(inout m, inout c, slot, sym)
+        }
+        const mi = metaFind(c, sym)
+        if mi != 0xFFFFFFFF {
+            const mt = metaTyOf(c, mi)
+            const lo = metaLoAt(c, mi)
+            const hi = metaHiAt(c, mi)
+            return intLitE(mt, constInt(inout m, inout c, mt, lo, hi), lo, hi)
+        }
+        const gp = activeGenIndex(c, sym)
+        if gp >= 0 && gp.toUsize() < c.activeSubst.len() {
+            const arg = c.activeSubst.asSlice()[gp.toUsize()]
+            const an = c.pool.get(arg)
+            if an.kind == TyKind.ConstIntArg {
+                let cty = want
+                if cty == NO_TY || !isIntTy(inout m, cty) {
+                    cty = usizeOf(c)
+                }
+                const cv = an.data.toU64()
+                return intLitE(
+                    cty,
+                    constInt(inout m, inout c, cty, cv, 0),
+                    cv,
+                    0
+                )
+            }
+        }
+        return namedE(sym)
+    }
+    if kind == NodeKind.DotVariantExpr {
+        let vt = node.firstTok
+        while vt < node.firstTok + node.tokCount && vt < mv.toks.len && !tokIs(mv.src, mv.toks, vt, ".") {
+            vt += 1
+        }
+        vt += 1
+        while vt < node.firstTok + node.tokCount && vt < mv.toks.len && (mv.toks[vt].kind == TokKind.Whitespace || mv.toks[vt].kind == TokKind.Newline || mv.toks[vt].kind == TokKind.LineComment || mv.toks[vt].kind == TokKind.DocComment || mv.toks[vt].kind == TokKind.BlockComment) {
+            vt += 1
+        }
+        if vt >= node.firstTok + node.tokCount || vt >= mv.toks.len {
+            return badE()
+        }
+        if vt + 1 < node.firstTok + node.tokCount && tokIs(mv.src, mv.toks, vt + 1, "(") {
+            return lowerExprNodeSpan(
+                inout m,
+                inout c,
+                inout interner,
+                nodeId,
+                want,
+                exprPos, mv)
+        }
+        const vsym = mv.toks[vt].sym
+        let ei = NO_ITEM
+        const hinted = enumItemOfTy(c, c.declHint)
+        if hinted != NO_ITEM && enumVariantTag(c, hinted, vsym) != 0xFFFFFFFF {
+            ei = hinted
+        } else {
+            ei = findEnumItemWithVariant(c, vsym)
+        }
+        if ei == NO_ITEM {
+            return badE()
+        }
+        if enumIsTagged(c, ei) {
+            let tv = variantTagOnly(inout m, inout c, ei, vsym)
+            tv.dotSym = vsym
+            tv.placeId = c.pool.intern(namedTy(TyKind.Enum, ei))
+            return tv
+        }
+        const tag = enumVariantTag(c, ei, vsym)
+        const ety = if want != NO_TY && isIntTy(inout m, want) {
+            want
+        } else {
+            u8Of(c)
+        }
+        let ev = valE(ety, constInt(inout m, inout c, ety, tag, 0))
+        ev.dotSym = vsym
+        ev.placeId = c.pool.intern(namedTy(TyKind.Enum, ei))
+        return ev
+    }
+    if kind == NodeKind.ParenExpr {
+        const innerId = firstChildOf(mv.nodes, nodeId)
+        if innerId == NO_NODE {
+            return badE()
+        }
+        return lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            innerId,
+            want,
+            true, mv)
+    }
+    if kind == NodeKind.UnaryExpr {
+        const opIdx = node.firstTok
+        const op = tokText(mv.src, mv.toks[opIdx])
+        const operandId = firstChildOf(mv.nodes, nodeId)
+        if operandId == NO_NODE {
+            return badE()
+        }
+        if strEq(op, "move") || strEq(op, "inout") || strEq(op, "in") {
+            const wasMove = strEq(op, "move")
+            const inner = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                operandId,
+                want,
+                exprPos, mv)
+            if wasMove && inner.sym != 0 {
+                ownedDisarmSym(inout m, inout c, inner.sym)
+            }
+            return inner
+        }
+        return lowerExprNodeSpan(
+            inout m,
+            inout c,
+            inout interner,
+            nodeId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.TryExpr {
+        const operandId = firstChildOf(mv.nodes, nodeId)
+        if operandId == NO_NODE {
+            return badE()
+        }
+        const inner = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            operandId,
+            want,
+            exprPos, mv)
+        if inner.ty == NO_TY || typeTagOf(m, inner.ty) != KTY_RESULT {
+            return inner
+        }
+        c.mayReturn = true
+        const okTy = resultOkTy(m, inner.ty)
+        const isOk = resultIsOk(inout m, inout c, inner.v)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const unwrapped = resultUnwrapOk(inout m, inout c, inner.v)
+        setResults2(inout m, thenReg, unwrapped, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        if c.errTy != NO_TY {
+            ensureErrSlots(inout m, inout c)
+            const ety = c.errTy
+            const evSlot = c.errVal
+            const ef = c.errFlag
+            const ev = resultUnwrapErr(inout m, inout c, inner.v)
+            slotStoreE(inout m, inout c, evSlot, valE(ety, ev))
+            emitDefers(inout m, inout c, inout interner, 0, true, mv)
+            storeSlotIdx(
+                inout m,
+                inout c,
+                ef,
+                constBool(inout m, inout c, true)
+            )
+        }
+        setResults2(inout m, elseReg, zeroOf(inout m, inout c, okTy), c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        ownedStateDegradeAll(inout c)
+        const g = gammaTy(inout m, inout c, isOk, st0, thenReg, elseReg, okTy)
+        c.state = valOf(inout m, g, 1)
+        if inner.ptr != NO_VAL && inner.placeTy != NO_TY {
+            return placeE(
+                inner.placeTy,
+                inner.ptr,
+                inner.ptr,
+                inner.placeTy,
+                true
+            )
+        }
+        return valE(okTy, valOf(inout m, g, 0))
+    }
+    return lowerExprNodeSpan(
+        inout m,
+        inout c,
+        inout interner,
+        nodeId,
+        want,
+        exprPos, mv)
+}
+
+func lowerExpr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    inout pos: usize,
+    minPrec: i32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    skipTrivia(mv.toks, inout pos)
+    const nid = exprNodeAt(c, mv, pos)
+    // Node dispatch is only exact for full-expression contexts (minPrec<=1):
+    // a bounded caller (binary RHS, range bound, unary operand) expects a
+    // PREFIX of the outermost node starting here, so it stays on tokens.
+    if nid != NO_NODE && minPrec <= 1 {
+        const r = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            nid,
+            want,
+            exprPos, mv)
+        pos = nodeEnd(mv.nodes[nid.toUsize()])
+        return r
+    }
+    return lowerExprTok(
+        inout m,
+        inout c,
+        inout interner,
+        inout pos,
+        minPrec,
+        want,
+        exprPos, mv)
 }
