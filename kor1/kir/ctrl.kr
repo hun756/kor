@@ -5018,22 +5018,106 @@ export func lowerFuncBodyNode(
     isArrow: bool, mv: ModView): EVal ! Alloc {
     const bnode = mv.nodes[bodyId.toUsize()]
     const fEnd = bnode.firstTok + bnode.tokCount
+    const saved = c.endTok
+    c.endTok = fEnd
+    let tail = badE()
     if isArrow {
-        return lowerFuncBody(
+        const exprId = firstChildOf(mv.nodes, bodyId)
+        if exprId != NO_NODE {
+            tail = lowerReturnNode(inout m, inout c, inout interner, exprId, mv)
+        } else {
+            let p = bnode.firstTok + 1
+            tail = lowerReturnValue(
+                inout m,
+                inout c,
+                inout interner,
+                inout p,
+                true, mv)
+        }
+    } else {
+        tail = lowerBlockNode(
             inout m,
             inout c,
             inout interner,
-            bnode.firstTok + 1,
-            true,
-            fEnd, mv)
+            bodyId,
+            fnRet(c),
+            fnRet(c) != voidOf(c), mv)
     }
-    return lowerFuncBody(
-        inout m,
-        inout c,
-        inout interner,
-        bnode.firstTok,
-        false,
-        fEnd, mv)
+    c.endTok = saved
+    return tail
+}
+
+// Node form of lowerReturnValue: the arrow body's single expression child
+// exits through exactly the same ABI path as an explicit `return`.
+func lowerReturnNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    exprId: u32, mv: ModView): EVal ! Alloc {
+    const savedHint = c.declHint
+    if c.curItem != NO_ITEM && c.curItem.toUsize() < c.items.len {
+        const rawRet = c.items[c.curItem.toUsize()].retTy
+        const retSema = applySubst(inout c, rawRet)
+        if enumItemOfTy(c, retSema) != NO_ITEM {
+            c.declHint = retSema
+        }
+    }
+    if c.fnOptSret && c.sretVal != NO_VAL {
+        const v = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            exprId,
+            NO_TY,
+            true, mv)
+        storeOptionSret(inout m, inout c, v)
+        ownedDisarmSym(inout m, inout c, v.sym)
+    } else if c.sretVal != NO_VAL {
+        const sret = c.sretVal
+        const dstTy = pointeeOf(m, valueType(m, sret))
+        const v = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            exprId,
+            dstTy,
+            true, mv)
+        if dstTy != NO_TY && v.v != NO_VAL {
+            copyAggregate(inout m, inout c, sret, v.v, dstTy)
+        }
+        ownedDisarmSym(inout m, inout c, v.sym)
+    } else if c.fnRetTy != NO_TY && c.fnRetTy != voidOf(c) {
+        ensureRetValue(inout m, inout c)
+        const v = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            exprId,
+            fnRet(c),
+            true, mv)
+        const rt = fnRet(c)
+        const stored = coerce(inout m, inout c, v, rt)
+        slotStoreE(inout m, inout c, retVal(c), valE(rt, stored))
+        ownedDisarmSym(inout m, inout c, v.sym)
+    } else {
+        const _ = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            exprId,
+            NO_TY,
+            true, mv)
+    }
+    c.declHint = savedHint
+    c.mayReturn = true
+    emitDefers(inout m, inout c, inout interner, 0, false, mv)
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    ensureRetFlag(inout m, inout c)
+    const on = constBool(inout m, inout c, true)
+    storeSlotIdx(inout m, inout c, retFlag(c), on)
+    return badE()
 }
 
 export func lowerFuncBody(
@@ -5607,13 +5691,6 @@ func lowerExprNode(
     const node = mv.nodes[nodeId.toUsize()]
     const kind = node.kind
     if kind == NodeKind.LiteralExpr {
-        return lowerExprNodeSpan(
-            inout m,
-            inout c,
-            inout interner,
-            nodeId,
-            want,
-            exprPos, mv)
         const tokIdx = node.firstTok
         const t = mv.toks[tokIdx]
         if t.kind == TokKind.IntLit {
@@ -5776,6 +5853,23 @@ func lowerExprNode(
             nodeId,
             want,
             exprPos, mv)
+    }
+    if kind == NodeKind.RawBlockExpr {
+        // The node span starts at `{` (the `raw` keyword is outside it), so
+        // enter the token block walker exactly where the `raw` branch of
+        // lowerPrimary would, confined to the raw block's own span.
+        const savedEnd = c.endTok
+        c.endTok = node.firstTok + node.tokCount
+        let p = node.firstTok
+        const r = lowerBlockExpr(
+            inout m,
+            inout c,
+            inout interner,
+            inout p,
+            want,
+            exprPos, mv)
+        c.endTok = savedEnd
+        return r
     }
     if kind == NodeKind.TryExpr {
         const operandId = firstChildOf(mv.nodes, nodeId)
