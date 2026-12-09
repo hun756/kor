@@ -1,0 +1,594 @@
+@profile(.native)
+module sema.model
+
+import hir.types {
+    HirItemKind,
+    Visibility,
+}
+
+import sema.diag { SemaDiag }
+
+import sema.ty {
+    TY_NONE,
+    TY_UNKNOWN,
+    TyId,
+    TyKind,
+    TyPool,
+    namedTy,
+    primitiveTyId,
+}
+
+import std.interner { Interner }
+
+import std.list { List }
+
+import std.map { SymMap }
+
+import syntax.kind { SyntaxNode }
+
+export meta const NONE_ITEM: u32 = 0xFFFFFFFF
+
+export meta const NO_SPEC: u32 = 0xFFFFFFFF
+
+export struct ModMeta {
+    export modSym: u32
+    export layerIdx: i32
+    export itemStart: usize
+    export itemCount: usize
+    export importStart: usize
+    export importCount: usize
+    export duplicateCount: i32 // Bits from any `@profile(...)` attribute in the module: 1 native, 2 gpu,
+    // 4 wasm, 8 freestanding (the same order as kir's PROFILE_* constants).
+    export profileMask: u32
+}
+export enum ParamMode: u8 {
+    In,
+    Inout,
+    Move
+}
+
+// Flat, CST-shaped description of one TypeRef, captured while the node array is
+// still available and resolved into the TyPool by Pass 2.5.
+export struct TypeRefSpec {
+    export baseSym: u32
+    export hasSlice: bool
+    export sliceMut: bool
+    export hasArray: bool // Length of an `[N]` suffix: a literal in arrLen, or a generic-parameter
+    // spelling in arrLenSym (resolved against the owner/item generic spans).
+    export arrLen: u32
+    export arrLenSym: u32
+    export hasPtr: bool
+    export ptrMut: bool
+    export hasOption: bool
+    export isUnknown: bool
+    export argStart: usize
+    export argCount: usize
+}
+export struct SemaParam {
+    export nameSym: u32
+    export mode: ParamMode
+    export tyId: TyId
+    export specIdx: u32
+}
+
+export struct SemaField {
+    export nameSym: u32
+    export vis: Visibility
+    export tyId: TyId
+    export specIdx: u32
+}
+
+export struct SemaItem {
+    export modIdx: u32
+    export kind: HirItemKind
+    export vis: Visibility
+    export nameSym: u32
+    export ownerItemIdx: u32
+    export declaredEff: u32
+    export transEff: u32
+    export tokStart: usize
+    export recvMode: ParamMode
+    export isStatic: bool
+    export retTy: TyId
+    export paramStart: usize
+    export paramCount: usize
+    export fieldStart: usize
+    export fieldCount: usize
+    export aliasTy: TyId
+    export retSpecIdx: u32
+    export aliasSpecIdx: u32
+    export errTy: TyId
+    export errSpecIdx: u32
+    export genericStart: usize
+    export genericCount: usize
+}
+
+export struct SemaImport {
+    export fromModIdx: u32
+    export targetModSym: u32
+    export targetModIdx: i32
+    export aliasSym: u32
+    export selStart: usize
+    export selCount: usize
+    export tokStart: usize
+}
+
+export struct CallSite {
+    export callerItemIdx: u32
+    export qualifierSym: u32
+    export calleeSym: u32
+    export tokStart: usize
+}
+
+export linear class SemaProgram {
+    export modules: List<ModMeta>
+    export items: List<SemaItem>
+    export imports: List<SemaImport>
+    export selectors: List<u32> // Parallel to selectors: the local alias of each selector, or 0.
+    export selectorAliases: List<u32>
+    export calls: List<CallSite>
+    export modBySym: SymMap<u32>
+    export pool: TyPool
+    export params: List<SemaParam>
+    export fields: List<SemaField>
+    export typeSpecs: List<TypeRefSpec>
+    export typeArgSpecs: List<u32>
+    export genericParams: List<u32> // Module-level `meta const` values, and diagnostics raised where no diags
+    // list was threaded (drained by checkWorkspace).
+    export metaSyms: List<u32>
+    export metaVals: List<i64>
+    export deferred: List<SemaDiag> // Declared conformances: item index -> interface name symbol.
+    export conformOwner: List<u32>
+    export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
+    // index, interface name symbol.
+    export boundOwner: List<u32>
+    export boundIndex: List<u32>
+    export boundIfaceSym: List<u32>
+    export static func new(): SemaProgram ! Alloc {
+        return SemaProgram {
+            modules: List<ModMeta>.withCapacity(8),
+            items: List<SemaItem>.withCapacity(32),
+            imports: List<SemaImport>.withCapacity(8),
+            selectors: List<u32>.withCapacity(8),
+            selectorAliases: List<u32>.withCapacity(8),
+            calls: List<CallSite>.withCapacity(16),
+            modBySym: SymMap<u32>.new(),
+            pool: TyPool.new(),
+            params: List<SemaParam>.withCapacity(32),
+            fields: List<SemaField>.withCapacity(32),
+            typeSpecs: List<TypeRefSpec>.withCapacity(32),
+            typeArgSpecs: List<u32>.withCapacity(32),
+            genericParams: List<u32>.withCapacity(16),
+            metaSyms: List<u32>.withCapacity(8),
+            metaVals: List<i64>.withCapacity(8),
+            deferred: List<SemaDiag>.withCapacity(4),
+            conformOwner: List<u32>.withCapacity(8),
+            conformIface: List<u32>.withCapacity(8),
+            boundOwner: List<u32>.withCapacity(8),
+            boundIndex: List<u32>.withCapacity(8),
+            boundIfaceSym: List<u32>.withCapacity(8)
+        }
+    }
+    export move func free() {
+        (move this.modules).free()
+        (move this.items).free()
+        (move this.imports).free()
+        (move this.selectors).free()
+        (move this.selectorAliases).free()
+        (move this.calls).free()
+        (move this.genericParams).free()
+        (move this.typeArgSpecs).free()
+        (move this.typeSpecs).free()
+        (move this.fields).free()
+        (move this.params).free()
+        (move this.metaSyms).free()
+        (move this.metaVals).free()
+        (move this.deferred).free()
+        (move this.conformOwner).free()
+        (move this.conformIface).free()
+        (move this.boundOwner).free()
+        (move this.boundIndex).free()
+        (move this.boundIfaceSym).free()
+        consume(move this)
+    }
+}
+export func isContainerKind(k: HirItemKind): bool => switch k {
+    .Struct,
+    .Class,
+    .LinearClass,
+    .OwnedClass,
+    .ViewStruct => true
+    _ => false
+}
+
+export struct ArenaSpan {
+    export start: usize
+    export count: usize
+}
+
+export func emptySpan(): ArenaSpan => ArenaSpan { start: 0, count: 0 }
+
+export struct FuncScan {
+    export recvMode: ParamMode
+    export isStatic: bool
+    export generics: ArenaSpan
+    export params: ArenaSpan
+    export retSpecIdx: u32
+    export errSpecIdx: u32
+}
+
+export func findUnitItemByName(prog: SemaProgram, nameSym: u32): u32 {
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        if items[i].kind == HirItemKind.Unit && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+// Interface name symbol bounding type parameter `paramIdx` of `itemIdx`, or 0.
+export func boundIfaceOfItem(prog: SemaProgram, itemIdx: u32, paramIdx: u32): u32 {
+    const owners = prog.boundOwner.asSlice()
+    const idxs = prog.boundIndex.asSlice()
+    const ifaces = prog.boundIfaceSym.asSlice()
+    for i in 0..owners.len {
+        if owners[i] == itemIdx && i < idxs.len && i < ifaces.len && idxs[i] == paramIdx {
+            return ifaces[i]
+        }
+    }
+    return 0
+}
+
+export func itemWithTransEff(it: SemaItem, transEff: u32): SemaItem => SemaItem {
+    modIdx: it.modIdx,
+    kind: it.kind,
+    vis: it.vis,
+    nameSym: it.nameSym,
+    ownerItemIdx: it.ownerItemIdx,
+    declaredEff: it.declaredEff,
+    transEff,
+    tokStart: it.tokStart,
+    recvMode: it.recvMode,
+    isStatic: it.isStatic,
+    retTy: it.retTy,
+    paramStart: it.paramStart,
+    paramCount: it.paramCount,
+    fieldStart: it.fieldStart,
+    fieldCount: it.fieldCount,
+    aliasTy: it.aliasTy,
+    retSpecIdx: it.retSpecIdx,
+    aliasSpecIdx: it.aliasSpecIdx,
+    errTy: it.errTy,
+    errSpecIdx: it.errSpecIdx,
+    genericStart: it.genericStart,
+    genericCount: it.genericCount
+}
+
+export func itemWithRetTy(it: SemaItem, retTy: TyId): SemaItem => SemaItem {
+    modIdx: it.modIdx,
+    kind: it.kind,
+    vis: it.vis,
+    nameSym: it.nameSym,
+    ownerItemIdx: it.ownerItemIdx,
+    declaredEff: it.declaredEff,
+    transEff: it.transEff,
+    tokStart: it.tokStart,
+    recvMode: it.recvMode,
+    isStatic: it.isStatic,
+    retTy,
+    paramStart: it.paramStart,
+    paramCount: it.paramCount,
+    fieldStart: it.fieldStart,
+    fieldCount: it.fieldCount,
+    aliasTy: it.aliasTy,
+    retSpecIdx: it.retSpecIdx,
+    aliasSpecIdx: it.aliasSpecIdx,
+    errTy: it.errTy,
+    errSpecIdx: it.errSpecIdx,
+    genericStart: it.genericStart,
+    genericCount: it.genericCount
+}
+
+export func itemWithAliasTy(it: SemaItem, aliasTy: TyId): SemaItem => SemaItem {
+    modIdx: it.modIdx,
+    kind: it.kind,
+    vis: it.vis,
+    nameSym: it.nameSym,
+    ownerItemIdx: it.ownerItemIdx,
+    declaredEff: it.declaredEff,
+    transEff: it.transEff,
+    tokStart: it.tokStart,
+    recvMode: it.recvMode,
+    isStatic: it.isStatic,
+    retTy: it.retTy,
+    paramStart: it.paramStart,
+    paramCount: it.paramCount,
+    fieldStart: it.fieldStart,
+    fieldCount: it.fieldCount,
+    aliasTy,
+    retSpecIdx: it.retSpecIdx,
+    aliasSpecIdx: it.aliasSpecIdx,
+    errTy: it.errTy,
+    errSpecIdx: it.errSpecIdx,
+    genericStart: it.genericStart,
+    genericCount: it.genericCount
+}
+
+export func itemWithErrTy(it: SemaItem, errTy: TyId): SemaItem => SemaItem {
+    modIdx: it.modIdx,
+    kind: it.kind,
+    vis: it.vis,
+    nameSym: it.nameSym,
+    ownerItemIdx: it.ownerItemIdx,
+    declaredEff: it.declaredEff,
+    transEff: it.transEff,
+    tokStart: it.tokStart,
+    recvMode: it.recvMode,
+    isStatic: it.isStatic,
+    retTy: it.retTy,
+    paramStart: it.paramStart,
+    paramCount: it.paramCount,
+    fieldStart: it.fieldStart,
+    fieldCount: it.fieldCount,
+    aliasTy: it.aliasTy,
+    retSpecIdx: it.retSpecIdx,
+    aliasSpecIdx: it.aliasSpecIdx,
+    errTy,
+    errSpecIdx: it.errSpecIdx,
+    genericStart: it.genericStart,
+    genericCount: it.genericCount
+}
+
+export func findTopItem(prog: SemaProgram, start: usize, count: usize, nameSym: u32): u32 {
+    const items = prog.items.asSlice()
+    const end = if start + count > items.len {
+        items.len
+    } else {
+        start + count
+    }
+    for i in start..end {
+        if items[i].ownerItemIdx == NONE_ITEM && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+export func findLocalTopItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    return findTopItem(prog, mm.itemStart, mm.itemCount, nameSym)
+}
+
+export func findMethodOf(prog: SemaProgram, typeItemIdx: u32, nameSym: u32): u32 {
+    if typeItemIdx == NONE_ITEM {
+        return NONE_ITEM
+    }
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        if items[i].ownerItemIdx == typeItemIdx && items[i].nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+// The name an import selector introduces into the caller's scope: its alias
+// when it has one, otherwise the original symbol.
+export func selectorLocalName(prog: SemaProgram, selIdx: usize): u32 {
+    const alias = if selIdx < prog.selectorAliases.len() {
+        prog.selectorAliases.asSlice()[selIdx]
+    } else {
+        0
+    }
+    if alias != 0 {
+        return alias
+    }
+    const sels = prog.selectors.asSlice()
+    if selIdx < sels.len {
+        return sels[selIdx]
+    }
+    return 0
+}
+
+export func selectorsContain(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
+    for i in 0..imp.selCount {
+        if selectorLocalName(prog, imp.selStart + i) == sym {
+            return true
+        }
+    }
+    return false
+}
+
+// Original-symbol membership: for questions about what the import *is*, not
+// what name the caller sees it under.
+func selectorsContainOrig(prog: SemaProgram, imp: SemaImport, sym: u32): bool {
+    const sels = prog.selectors.asSlice()
+    for i in 0..imp.selCount {
+        const at = imp.selStart + i
+        if at < sels.len && sels[at] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+// The target-module symbol behind a local selector name, or 0 when the name is
+// not one of this import's selectors.
+export func selectorOrigOf(prog: SemaProgram, imp: SemaImport, localSym: u32): u32 {
+    const sels = prog.selectors.asSlice()
+    for i in 0..imp.selCount {
+        const at = imp.selStart + i
+        if selectorLocalName(prog, at) == localSym {
+            if at < sels.len {
+                return sels[at]
+            }
+            return 0
+        }
+    }
+    return 0
+}
+
+export func importedTargetHasType(
+    prog: SemaProgram,
+    callerMod: u32,
+    targetModIdx: u32,
+    nameSym: u32
+): bool {
+    const mm = prog.modules.asSlice()[callerMod.toUsize()]
+    const imps = prog.imports.asSlice()
+    for i in 0..mm.importCount {
+        const imp = imps[mm.importStart + i]
+        if imp.targetModIdx == targetModIdx.toI32() {
+            if imp.selCount == 0 || selectorsContainOrig(prog, imp, nameSym) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func lookupGenericParamIdx(
+    prog: SemaProgram,
+    start: usize,
+    count: usize,
+    sym: u32
+): i32 {
+    const g = prog.genericParams.asSlice()
+    const end = if start + count > g.len {
+        g.len
+    } else {
+        start + count
+    }
+    for i in start..end {
+        if g[i] == sym {
+            return (i - start).toI32()
+        }
+    }
+    return - 1
+}
+
+export func isTypeItemKind(k: HirItemKind): bool => switch k {
+    .Struct,
+    .Class,
+    .LinearClass,
+    .OwnedClass,
+    .ViewStruct,
+    HirItemKind.Enum,
+    .Interface,
+    .TypeAlias,
+    .Unit => true
+    _ => false
+}
+
+export func findTypeItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
+    const local = findLocalTopItem(prog, modIdx, nameSym)
+    if local != NONE_ITEM && isTypeItemKind(prog.items.asSlice()[local.toUsize()].kind) {
+        return local
+    }
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    for i in 0..mm.importCount {
+        const imp = prog.imports.asSlice()[mm.importStart + i]
+        if imp.targetModIdx < 0 {
+            continue
+        }
+        if imp.selCount > 0 && !selectorsContain(prog, imp, nameSym) {
+            continue
+        }
+        const orig = selectorOrigOf(prog, imp, nameSym)
+        const lookup = if orig != 0 {
+            orig
+        } else {
+            nameSym
+        }
+        const tm = prog.modules.asSlice()[imp.targetModIdx.toUsize()]
+        const hit = findTopItem(prog, tm.itemStart, tm.itemCount, lookup)
+        if hit != NONE_ITEM && isTypeItemKind(prog.items.asSlice()[hit.toUsize()].kind) {
+            return hit
+        }
+    }
+    return NONE_ITEM
+}
+
+export func resolveBaseTy(
+    inout prog: SemaProgram,
+    modIdx: u32,
+    nameSym: u32,
+    inout interner: Interner
+): TyId ! Alloc {
+    const prim = primitiveTyId(interner.resolve(nameSym))
+    if prim != TY_NONE {
+        return prim
+    }
+    const itemIdx = findTypeItem(prog, modIdx, nameSym)
+    if itemIdx == NONE_ITEM {
+        return TY_UNKNOWN
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .TypeAlias {
+        return it.aliasTy
+    }
+    if it.kind == .Enum {
+        return prog.pool.intern(namedTy(TyKind.Enum, itemIdx))
+    }
+    return prog.pool.intern(namedTy(.Aggregate, itemIdx))
+}
+
+export func firstContainedTypeRef(nodes: SyntaxNode[], n: SyntaxNode): usize {
+    const end = n.firstTok + n.tokCount
+    for i in 0..nodes.len {
+        const c = nodes[i]
+        if c.kind == .TypeRef && c.firstTok >= n.firstTok && c.firstTok < end {
+            return i
+        }
+    }
+    return nodes.len
+}
+
+export func ownerSpanOf(prog: SemaProgram, it: SemaItem): ArenaSpan {
+    if it.ownerItemIdx == NONE_ITEM {
+        return emptySpan()
+    }
+    const oidx = it.ownerItemIdx.toUsize()
+    if oidx >= prog.items.len() {
+        return emptySpan()
+    }
+    const o = prog.items.asSlice()[oidx]
+    return ArenaSpan { start: o.genericStart, count: o.genericCount }
+}
+
+export func paramWithTy(p: SemaParam, tyId: TyId): SemaParam => SemaParam {
+    nameSym: p.nameSym,
+    mode: p.mode,
+    tyId,
+    specIdx: p.specIdx
+}
+
+export func fieldWithTy(f: SemaField, tyId: TyId): SemaField => SemaField {
+    nameSym: f.nameSym,
+    vis: f.vis,
+    tyId,
+    specIdx: f.specIdx
+}
+
+export func specAt(prog: SemaProgram, idx: u32): TypeRefSpec => prog.typeSpecs.asSlice()[idx.toUsize()]
+
+export func modSymOfItem(prog: SemaProgram, it: SemaItem): u32 {
+    const mods = prog.modules.asSlice()
+    const idx = it.modIdx.toUsize()
+    if idx < mods.len {
+        return mods[idx].modSym
+    }
+    return 0
+}
+
+export func countPendingAliases(prog: SemaProgram): usize {
+    const items = prog.items.asSlice()
+    let n: usize = 0
+    for i in 0..items.len {
+        if items[i].kind == .TypeAlias && items[i].aliasTy == TY_NONE {
+            n += 1
+        }
+    }
+    return n
+}

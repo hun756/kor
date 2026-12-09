@@ -1,0 +1,1641 @@
+@profile(.native)
+module kir.tymap
+
+import hir.types { HirItemKind }
+
+import kir.ctx {
+    D_AGGREGATE,
+    D_ARRAY,
+    D_ENUM,
+    D_OPTION,
+    D_PTR,
+    D_SCALAR,
+    D_SLICE,
+    D_UNSUPPORTED,
+    D_VOID,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_TY,
+    RS_OPTION_SRET,
+    RS_REJECT,
+    RS_SRET,
+    RS_VALUE,
+    VarDecl,
+    aggregateDecl,
+    arrayDecl,
+    boolOf,
+    enumFieldEnd,
+    enumIsTagged,
+    f64Of,
+    findTypeItem,
+    isAggregateKir,
+    isUnitItem,
+    kindToTag,
+    optionDecl,
+    pointeeOf,
+    poolKind,
+    scalarDecl,
+    scalarOf,
+    sliceDecl,
+    structOwner,
+    tokMagnitude,
+    typeRecOf,
+    typeTag,
+    typeTagOf,
+    u8Of,
+    voidOf,
+}
+
+import kir.emit {
+    AGG_DEPTH_LIMIT,
+    addLambda,
+    allocDeclSlot,
+    allocVal,
+    baseRec,
+    beginRegion,
+    endRegion,
+    internArray,
+    internFnSig,
+    internOption,
+    internPtr,
+    internSlice,
+    pushAux,
+    withLists,
+}
+
+import kir.layout {
+    fieldOffsets,
+    layoutOf,
+}
+
+import kir.mono {
+    MonoMethodEntry,
+    MonoTypeEntry,
+    NONE_MONO,
+    containsTypeParam,
+    mangleFreeGenericName,
+    mangleGenericBaseSym,
+    mangleMonoMethodName,
+    substTy,
+}
+
+import kir.types {
+    KTY_ARRAY,
+    KTY_BOOL,
+    KTY_F32,
+    KTY_F64,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_I8,
+    KTY_ISIZE,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_SLICE,
+    KTY_STRUCT,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_U8,
+    KTY_USIZE,
+    KTY_VOID,
+    KirModule,
+    KirTypeRec,
+}
+
+import sema.model { ParamMode }
+
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    TY_BOOL,
+    TY_F32,
+    TY_F64,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_ISIZE,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_USIZE,
+    TY_VOID,
+    TyId,
+    TyKind,
+    TyNode,
+    constArg,
+    namedTy,
+    wrappedTy,
+}
+
+import std.interner { Interner }
+
+import std.list { List }
+
+import std.str {
+    Str,
+    strEq,
+}
+
+import syntax.parser_core {
+    skipTrivia,
+    tokIs,
+    tokText,
+}
+
+export func applySubst(inout c: LCtx, id: TyId): TyId ! Alloc {
+    if c.activeSubst.len() == 0 || id == TY_NONE {
+        return id
+    }
+    return substTy(id, c.activeSubst.asSlice(), inout c.pool)
+}
+
+// A pooled TyId -> Kir scalar id. NO_TY means "outside the scalar domain", which
+// is the gate pass 3a uses to leave a signature unregistered, so it must stay
+// scalar-only: widening it here would make registration accept bodies the current
+// kir.ctrl walk cannot lower.
+export func scalarTyOf(c: LCtx, id: TyId): u32 ! Alloc {
+    const resolved = resolveTyId(c, id, 0)
+    if resolved == TY_NONE {
+        return voidOf(c)
+    }
+    const tag = kindToTag(poolKind(c, resolved))
+    if tag == NO_TY {
+        return NO_TY
+    }
+    return scalarOf(c, tag)
+}
+
+export func tyToKir(c: LCtx, id: TyId): u32 ! Alloc => scalarTyOf(c, id) // ------------------------------------------------------------------ type alias transparency
+
+// `type Str = u8[]` and friends. sema already collapses an alias name to its
+// target TyId at resolveNamedType (sema.check:1305), so this hop is normally a
+// no-op; it exists for the paths that intern `.Aggregate` over an alias item
+// before the fixpoint has settled, and for `aliasTy == TY_NONE` placeholders.
+// Bounded because a cyclic alias chain would otherwise recurse forever.
+meta const ALIAS_LIMIT: u32 = 8
+
+func resolveTyId(c: LCtx, id: TyId, depth: u32): TyId {
+    if id == TY_NONE || depth >= ALIAS_LIMIT {
+        return id
+    }
+    const n = c.pool.get(id)
+    if n.kind != .Aggregate && n.kind != TyKind.Enum {
+        return id
+    }
+    const ownerIdx = n.data.toUsize()
+    if ownerIdx >= c.items.len {
+        return id
+    }
+    const owner = c.items[ownerIdx]
+    if owner.kind != HirItemKind.TypeAlias {
+        return id
+    }
+    if owner.aliasTy == TY_NONE || owner.aliasTy == id {
+        return id
+    }
+    return resolveTyId(c, owner.aliasTy, depth + 1)
+}
+
+// The struct memo is keyed by declaring item, which is Stage-0's
+// `mono.kir_structs: BTreeMap<String, KirTypeId>` with the mangled type name
+// replaced by the thing that name was derived from. Keying on the item is what
+// keeps a recursive field resolving to one id instead of an unbounded chain.
+export func structTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc => structTyAtDepth(
+    inout m,
+    inout c,
+    itemIdx,
+    0
+)
+
+func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32): u32 ! Alloc {
+    const keys = c.aggItems.asSlice()
+    const vals = c.aggTys.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == itemIdx {
+            return vals[i]
+        }
+    }
+    const itIdx = itemIdx.toUsize()
+    if itIdx >= c.items.len {
+        return voidOf(c)
+    }
+    if depth >= AGG_DEPTH_LIMIT {
+        return voidOf(c)
+    }
+    const it = c.items[itIdx]
+    if it.genericCount != 0 {
+        return NO_TY
+    }
+    // Reserve the arena slot before touching any field: a field that names this
+    // struct again reads the memo back and finds this id.
+    const id = m.types.len().toU32()
+    m.types.push(baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, it.nameSym))
+    c.aggItems.push(itemIdx)
+    c.aggTys.push(id)
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+        c.sfields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..fend {
+        const decl = c.sfields[f].tyId
+        const ft = fieldTyKir(inout m, inout c, decl, depth + 1)
+        fields.push(ft)
+    }
+    const fs = m.typeAux.len().toU32()
+    pushAux(inout m, fields) // size/align/offsets must be kir.layout's, because that is the pair the KBC2
+    // wire carries and the pair verify/ops_agg.rs:32 compares a FieldPtr
+    // byte_offset against.
+    const rec = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(
+        id.toUsize(),
+        withLists(rec, fs, fields.len().toU32(), 0, 0)
+    )
+    const lay = layoutOf(inout m, id)
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    const _ = fieldOffsets(inout m, id, inout offs)
+    const os = m.typeAux.len().toU32()
+    pushAux(inout m, offs)
+    const cur = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(
+        id.toUsize(),
+        KirTypeRec {
+            tag: KTY_STRUCT,
+            a: 0,
+            b: 0,
+            c: lay.size,
+            d: lay.align,
+            w: 0,
+            nameSym: it.nameSym,
+            listAStart: fs,
+            listACount: fields.len().toU32(),
+            listBStart: os,
+            listBCount: offs.len().toU32(),
+            listCStart: 0,
+            listCCount: 0
+        }
+    )
+    return id
+}
+// The enum item a sema TyId names, or NO_ITEM.
+export func enumItemOfTy(c: LCtx, id: TyId): u32 ! Alloc {
+    if id == TY_NONE {
+        return NO_ITEM
+    }
+    const n = c.pool.get(id)
+    if n.kind == TyKind.Enum {
+        return n.data
+    }
+    return NO_ITEM
+}
+
+export func enumStructTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    const keys = c.aggItems.asSlice()
+    const vals = c.aggTys.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == itemIdx {
+            return vals[i]
+        }
+    }
+    const itIdx = itemIdx.toUsize()
+    if itIdx >= c.items.len {
+        return voidOf(c)
+    }
+    const it = c.items[itIdx] // Reserve the id before touching any payload: a payload that names this enum
+    // again (through Option<T> or a pointer) reads the memo and finds it.
+    const id = m.types.len().toU32()
+    m.types.push(baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, it.nameSym))
+    c.aggItems.push(itemIdx)
+    c.aggTys.push(id)
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(u8Of(c))
+    for j in it.fieldStart..enumFieldEnd(c, it) {
+        if c.sfields[j].nameSym != 0 {
+            continue
+        }
+        const decl = c.sfields[j].tyId
+        const ft = fieldTyKir(inout m, inout c, decl, 1)
+        fields.push(if ft == NO_TY {
+                u8Of(c)
+            } else {
+                ft
+            })
+    }
+    const fs = m.typeAux.len().toU32()
+    pushAux(inout m, fields)
+    const rec = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(
+        id.toUsize(),
+        withLists(rec, fs, fields.len().toU32(), 0, 0)
+    )
+    const lay = layoutOf(inout m, id)
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    const _ = fieldOffsets(inout m, id, inout offs)
+    const os = m.typeAux.len().toU32()
+    pushAux(inout m, offs)
+    const _ = m.types.set(
+        id.toUsize(),
+        KirTypeRec {
+            tag: KTY_STRUCT,
+            a: 0,
+            b: 0,
+            c: lay.size,
+            d: lay.align,
+            w: 0,
+            nameSym: it.nameSym,
+            listAStart: fs,
+            listACount: fields.len().toU32(),
+            listBStart: os,
+            listBCount: offs.len().toU32(),
+            listCStart: 0,
+            listCCount: 0
+        }
+    )
+    return id
+}
+// The value-representation shape of an enum: a tagged enum travels as a pointer
+// to its struct, a plain one as its backing scalar.
+export func enumValueTy(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    if !enumIsTagged(c, itemIdx) {
+        return u8Of(c)
+    }
+    return internPtr(inout m, enumStructTyOf(inout m, inout c, itemIdx), true)
+}
+
+// The inline (kir_field_from_mono) shape: an aggregate stays a struct, so a
+func genericAppStructKir(c: LCtx, id: TyId): u32 {
+    const n = c.pool.get(id)
+    if n.kind != .GenericApp {
+        return NO_TY
+    }
+    const monoIdx = c.mono.findTypeFromPool(n.data, c.pool, id)
+    if monoIdx == NONE_MONO {
+        return NO_TY
+    }
+    return c.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+}
+
+// struct field is nested storage rather than a pointer.
+export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32): u32 ! Alloc {
+    if depth >= AGG_DEPTH_LIMIT {
+        return voidOf(c)
+    }
+    const sub = applySubst(inout c, id)
+    const resolved = resolveTyId(c, sub, 0)
+    if resolved == TY_NONE {
+        return voidOf(c)
+    }
+    const n = c.pool.get(resolved)
+    const tag = kindToTag(n.kind)
+    if tag != NO_TY {
+        return scalarOf(c, tag)
+    }
+    if n.kind == .Slice {
+        return internSlice(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            n.isMut
+        )
+    }
+    if n.kind == .Array {
+        return internArray(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            resolveArrayLen(c, n.data)
+        )
+    }
+    if n.kind == .Ptr {
+        return internPtr(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            n.isMut
+        )
+    }
+    if n.kind == .Option {
+        return internOption(
+            inout m,
+            valueTyKir(inout m, inout c, n.inner, depth + 1)
+        )
+    }
+    if n.kind == .Aggregate {
+        if isUnitItem(c, n.data) {
+            return unitBackingOf(inout m, inout c, n.data)
+        }
+        return structTyAtDepth(inout m, inout c, n.data, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        return genericAppStructKir(c, resolved)
+    }
+    if n.kind == TyKind.Enum {
+        if enumIsTagged(c, n.data) {
+            return enumStructTyOf(inout m, inout c, n.data)
+        }
+        return u8Of(c)
+    }
+    return NO_TY
+}
+
+// The value (kir_type_from_mono) shape: aggregate-like payloads travel by
+// pointer, which is what keeps a KTY_STRUCT out of an ABI slot that Cranelift
+// would reject (lower/signature.rs:109-117).
+export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32): u32 ! Alloc {
+    const sub = applySubst(inout c, id)
+    const resolved = resolveTyId(c, sub, 0)
+    if resolved == TY_NONE {
+        return voidOf(c)
+    }
+    const n = c.pool.get(resolved)
+    const tag = kindToTag(n.kind)
+    if tag != NO_TY {
+        return scalarOf(c, tag)
+    }
+    if n.kind == .Aggregate {
+        if isUnitItem(c, n.data) {
+            return unitBackingOf(inout m, inout c, n.data)
+        }
+        const st = structTyAtDepth(inout m, inout c, n.data, depth)
+        if st == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, st, true)
+    }
+    if n.kind == .GenericApp {
+        const st = genericAppStructKir(c, resolved)
+        if st == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, st, true)
+    }
+    if n.kind == .Slice {
+        return internSlice(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            n.isMut
+        )
+    }
+    if n.kind == .Array {
+        return internArray(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            resolveArrayLen(c, n.data)
+        )
+    }
+    if n.kind == .Ptr {
+        return internPtr(
+            inout m,
+            fieldTyKir(inout m, inout c, n.inner, depth + 1),
+            n.isMut
+        )
+    }
+    if n.kind == .Option {
+        return internOption(
+            inout m,
+            valueTyKir(inout m, inout c, n.inner, depth + 1)
+        )
+    }
+    if n.kind == TyKind.Enum {
+        return enumValueTy(inout m, inout c, n.data)
+    }
+    return NO_TY
+}
+
+// The public value-representation entry point.
+export func tyToKirOf(inout m: KirModule, inout c: LCtx, id: TyId): u32 ! Alloc => valueTyKir(
+    inout m,
+    inout c,
+    id,
+    0
+) // Best-effort reverse of valueTyKir: the sema type a lowered Kir value stands
+
+// for. Used to infer a free generic call's type arguments from its arguments.
+export func semaTyOfKir(inout m: KirModule, inout c: LCtx, kirTy: u32): TyId ! Alloc {
+    const tag = typeTagOf(inout m, kirTy)
+    if tag == NO_TY {
+        return TY_UNKNOWN
+    }
+    if tag == KTY_BOOL {
+        return TY_BOOL
+    }
+    if tag == KTY_I8 {
+        return TY_I8
+    }
+    if tag == KTY_I16 {
+        return TY_I16
+    }
+    if tag == KTY_I32 {
+        return TY_I32
+    }
+    if tag == KTY_I64 {
+        return TY_I64
+    }
+    if tag == KTY_ISIZE {
+        return TY_ISIZE
+    }
+    if tag == KTY_U8 {
+        return TY_U8
+    }
+    if tag == KTY_U16 {
+        return TY_U16
+    }
+    if tag == KTY_U32 {
+        return TY_U32
+    }
+    if tag == KTY_U64 {
+        return TY_U64
+    }
+    if tag == KTY_USIZE {
+        return TY_USIZE
+    }
+    if tag == KTY_F32 {
+        return TY_F32
+    }
+    if tag == KTY_F64 {
+        return TY_F64
+    }
+    const rec = typeRecOf(m, kirTy)
+    if tag == KTY_PTR {
+        return c.pool.intern(wrappedTy(
+            .Ptr,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+            ))
+    }
+    if tag == KTY_SLICE {
+        return c.pool.intern(wrappedTy(
+            .Slice,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+            ))
+    }
+    if tag == KTY_OPTION {
+        return c.pool.intern(wrappedTy(
+            .Option,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            false
+            ))
+    }
+    if tag == KTY_ARRAY {
+        return c.pool.intern(wrappedTy(
+            .Array,
+            semaTyOfKir(inout m, inout c, rec.a),
+            rec.w.toU32(),
+            false
+            ))
+    }
+    if tag == KTY_STRUCT {
+        const monoIdx = c.mono.findTypeByKir(kirTy)
+        if monoIdx != NONE_MONO {
+            return c.mono.types.asSlice()[monoIdx.toUsize()].concreteTyId
+        }
+        const owner = structOwner(m, c, kirTy)
+        if owner != NO_ITEM {
+            if c.items[owner.toUsize()].kind == HirItemKind.Enum {
+                return c.pool.intern(namedTy(TyKind.Enum, owner))
+            }
+            return c.pool.intern(namedTy(.Aggregate, owner))
+        }
+    }
+    if tag == KTY_VOID {
+        return TY_VOID
+    }
+    return TY_UNKNOWN
+}
+
+// The parameter (kir_param_from_mono) shape: an `inout` aggregate is exclusive, an
+// `in` one is read-only, and an `inout` scalar becomes a pointer unless it is
+// already reference-like. `in` is the plain-value case.
+export func paramTyKir(
+    inout m: KirModule,
+    inout c: LCtx,
+    id: TyId,
+    mode: ParamMode
+): u32 ! Alloc {
+    const sub = applySubst(inout c, id)
+    const resolved = resolveTyId(c, sub, 0)
+    if resolved == TY_NONE {
+        return voidOf(c)
+    }
+    const n = c.pool.get(resolved) // Stage-0 uses two different mutability rules: a parameter is pointer-wrapped
+    // only for `inout` (types.rs:280) while a receiver is exclusive for anything but
+    // `in` (plan.rs:253). `move` therefore stays a value parameter here.
+    const mutable = mode == .Inout
+    if n.kind == TyKind.Enum && enumIsTagged(c, n.data) {
+        return internPtr(
+            inout m,
+            enumStructTyOf(inout m, inout c, n.data),
+            mutable
+        )
+    }
+    if n.kind == .Aggregate {
+        if isUnitItem(c, n.data) {
+            const bt = unitBackingOf(inout m, inout c, n.data)
+            if mutable {
+                return internPtr(inout m, bt, true)
+            }
+            return bt
+        }
+        const st = structTyOf(inout m, inout c, n.data)
+        if st == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, st, mutable)
+    }
+    if n.kind == .GenericApp {
+        const st = genericAppStructKir(c, resolved)
+        if st == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, st, mutable)
+    }
+    const value = valueTyKir(inout m, inout c, resolved, 0)
+    if value == NO_TY {
+        return NO_TY
+    }
+    if !mutable {
+        return value
+    }
+    const vtag = typeTag(inout m, value)
+    if vtag == KTY_PTR || vtag == KTY_SLICE {
+        return value
+    }
+    return internPtr(inout m, value, true)
+}
+export func paramTyOf(c: LCtx, itemIdx: u32, argIdx: usize): u32 ! Alloc {
+    if itemIdx == NO_ITEM {
+        return NO_TY
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return NO_TY
+    }
+    const it = c.items[idx]
+    const pidx = it.paramStart + argIdx
+    if pidx >= c.sparams.len {
+        return NO_TY
+    }
+    return tyToKir(c, c.sparams[pidx].tyId)
+}
+
+export func resolveTy(c: LCtx, id: TyId): TyId => resolveTyId(c, id, 0)
+
+export func declKind(c: LCtx, id: TyId): u32 ! Alloc {
+    let cur = id
+    let n = c.pool.get(cur)
+    if n.kind == .TypeParam {
+        const pIdx = n.data.toUsize()
+        if pIdx < c.activeSubst.len() {
+            cur = c.activeSubst.asSlice()[pIdx]
+        }
+    }
+    const resolved = resolveTyId(c, cur, 0)
+    if resolved == TY_NONE {
+        return D_VOID
+    }
+    n = c.pool.get(resolved)
+    if kindToTag(n.kind) != NO_TY {
+        return D_SCALAR
+    }
+    return switch n.kind {
+        .Aggregate,
+        .GenericApp => D_AGGREGATE
+        .Option => D_OPTION
+        .Slice => D_SLICE
+        .Array => D_ARRAY
+        .Ptr => D_PTR
+        TyKind.Enum => D_ENUM
+        _ => D_UNSUPPORTED
+    }
+}
+
+export func declInner(c: LCtx, id: TyId): TyId {
+    const resolved = resolveTyId(c, id, 0)
+    const inn = c.pool.get(resolved).inner
+    if inn != TY_NONE {
+        const inNode = c.pool.get(inn)
+        if inNode.kind == .TypeParam {
+            const pIdx = inNode.data.toUsize()
+            if pIdx < c.activeSubst.len() {
+                return c.activeSubst.asSlice()[pIdx]
+            }
+        }
+    }
+    return inn
+}
+
+export func declData(c: LCtx, id: TyId): u32 {
+    const resolved = resolveTyId(c, id, 0)
+    return c.pool.get(resolved).data
+}
+
+// A TyNode array length may still name a generic parameter
+// (ARRAY_LEN_PARAM | index); the active monomorphization substitution turns it
+// into the concrete count.
+export func resolveArrayLen(c: LCtx, data: u32): u64 {
+    if (data & ARRAY_LEN_PARAM) == 0 {
+        return data.toU64()
+    }
+    const idx = (data & 0x7FFFFFFF).toUsize()
+    if idx >= c.activeSubst.len() {
+        return 0
+    }
+    const arg = c.activeSubst.asSlice()[idx]
+    const n = c.pool.get(arg)
+    if n.kind == .ConstIntArg {
+        return n.data.toU64()
+    }
+    return 0
+}
+
+export func declIsMut(c: LCtx, id: TyId): bool {
+    const resolved = resolveTyId(c, id, 0)
+    return c.pool.get(resolved).isMut
+}
+
+export func declOwner(c: LCtx, id: TyId): u32 {
+    const resolved = resolveTyId(c, id, 0)
+    return c.pool.get(resolved).data
+}
+
+// The Kir type of a unit's backing scalar. `aliasTy` carries the declared
+// backing that sema.check's scanUnitBacking recorded; a derived unit has none
+// and defaults to f64, like Stage-0's build_unit_table.
+export func unitBackingOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    let ty: TyId = TY_NONE
+    if itemIdx.toUsize() < c.items.len {
+        ty = c.items[itemIdx.toUsize()].aliasTy
+    }
+    if ty != TY_NONE && ty != TY_UNKNOWN && ty != TY_VOID {
+        const kir = fieldTyKir(inout m, inout c, ty, 0)
+        if kir != NO_TY {
+            return kir
+        }
+    }
+    return f64Of(c)
+}
+
+export func declIsAggLike(c: LCtx, id: TyId): bool ! Alloc {
+    const kind = declKind(c, id)
+    if kind == D_AGGREGATE {
+        const n = c.pool.get(resolveTyId(c, id, 0))
+        return !isUnitItem(c, n.data)
+    }
+    if kind == D_ENUM {
+        const n = c.pool.get(resolveTyId(c, id, 0))
+        return enumIsTagged(c, n.data)
+    }
+    return false
+}
+
+export func declShape(inout m: KirModule, inout c: LCtx, id: TyId): VarDecl ! Alloc {
+    const kind = declKind(inout c, id)
+    if kind == D_AGGREGATE {
+        const sub = applySubst(inout c, id)
+        const resolved = resolveTyId(c, sub, 0)
+        if resolved != TY_NONE {
+            const owner = c.pool.get(resolved).data
+            if isUnitItem(c, owner) {
+                return scalarDecl(unitBackingOf(inout m, inout c, owner), id)
+            }
+        }
+        const st = if resolved != TY_NONE && c.pool.get(resolved).kind == .GenericApp {
+            genericAppStructKir(c, resolved)
+        } else {
+            structTyOf(inout m, inout c, declOwner(inout c, id))
+        }
+        return aggregateDecl(st, id)
+    }
+    if kind == D_ARRAY {
+        const elem = fieldTyKir(inout m, inout c, declInner(inout c, id), 1)
+        return arrayDecl(
+            internArray(
+            inout m,
+            elem,
+            resolveArrayLen(c, declData(inout c, id))
+            ),
+            id
+        )
+    }
+    if kind == D_SLICE {
+        const elem = fieldTyKir(inout m, inout c, declInner(inout c, id), 1)
+        return sliceDecl(
+            internSlice(inout m, elem, declIsMut(inout c, id)),
+            elem,
+            id
+        )
+    }
+    if kind == D_OPTION {
+        const inner = valueTyKir(inout m, inout c, declInner(inout c, id), 1)
+        return optionDecl(
+            internOption(inout m, inner),
+            inner,
+            isAggregateKir(m, pointeeOf(m, inner)),
+            id
+        )
+    }
+    if kind == D_ENUM {
+        const n = c.pool.get(resolveTyId(c, id, 0))
+        if enumIsTagged(c, n.data) {
+            return aggregateDecl(enumStructTyOf(inout m, inout c, n.data), id)
+        }
+    }
+    return scalarDecl(valueTyKir(inout m, inout c, id, 0), id)
+}
+
+// The declared-type form, used wherever only a sema TyId is at hand.
+export func allocVarSlot(inout m: KirModule, inout c: LCtx, sym: u32, id: TyId): u32 ! Alloc {
+    return allocDeclSlot(inout m, inout c, sym, declShape(inout m, inout c, id))
+}
+
+export func semaFieldTyOf(
+    m: KirModule,
+    inout c: LCtx,
+    structTy: u32,
+    fieldIdx: u32
+): TyId ! Alloc {
+    const owner = structOwner(m, c, structTy)
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+        return TY_NONE
+    }
+    const it = c.items[owner.toUsize()]
+    if fieldIdx.toUsize() >= it.fieldCount {
+        return TY_NONE
+    }
+    const rawTy = c.sfields[(it.fieldStart + fieldIdx.toUsize())].tyId
+    return applySubst(inout c, rawTy)
+}
+
+export func itemTyKir(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! Alloc {
+    if itemIdx == NO_ITEM {
+        return NO_TY
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return NO_TY
+    }
+    const it = c.items[idx]
+    if it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.OwnedClass || it.kind == HirItemKind.ViewStruct {
+        return structTyOf(inout m, inout c, itemIdx)
+    }
+    if it.kind == HirItemKind.Enum {
+        if enumIsTagged(c, itemIdx) {
+            return enumStructTyOf(inout m, inout c, itemIdx)
+        }
+        return u8Of(c)
+    }
+    if it.kind == HirItemKind.TypeAlias {
+        return valueTyKir(inout m, inout c, it.aliasTy, 0)
+    }
+    return NO_TY
+}
+
+export func semaTyFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): TyId ! Alloc {
+    let p = from
+    skipTrivia(mv.toks, inout p)
+    if p >= stop || p >= mv.toks.len {
+        return TY_NONE
+    }
+    const t = mv.toks[p]
+    let base: TyId = TY_NONE
+    if t.kind == .Ident || t.kind == .Keyword {
+        const text = tokText(mv.src, t)
+        const genSyms = c.activeGenSyms.asSlice()
+        const substs = c.activeSubst.asSlice()
+        for gi in 0..genSyms.len {
+            if genSyms[gi] == t.sym && gi < substs.len {
+                base = substs[gi]
+                break
+            }
+        }
+        if base == TY_NONE {
+            const prim = semaPrimTy(text)
+            if prim != TY_NONE {
+                base = prim
+            } else if strEq(text, "Str") {
+                base = c.pool.intern(TyNode {
+                        kind:.Slice,
+                        data: 0,
+                        inner: 7,
+                        isMut: false
+                    })
+            } else {
+                const item = findTypeItem(c, t.sym)
+                if item != NO_ITEM {
+                    const it = c.items[item.toUsize()]
+                    if it.kind == HirItemKind.TypeAlias && it.aliasTy != TY_NONE {
+                        base = it.aliasTy
+                    } else if it.kind == HirItemKind.Enum {
+                        base = c.pool.intern(TyNode {
+                                kind: TyKind.Enum,
+                                data: item,
+                                inner: TY_NONE,
+                                isMut: false
+                            })
+                    } else {
+                        let q = p + 1
+                        skipTrivia(mv.toks, inout q)
+                        if it.genericCount > 0 && q < stop && tokIs(
+                            mv.src,
+                            mv.toks,
+                            q,
+                            "<"
+                        ) {
+                            let endAngle = q
+                            let depth: i32 = 0
+                            while endAngle < stop && endAngle < mv.toks.len {
+                                if tokIs(mv.src, mv.toks, endAngle, "<") {
+                                    depth += 1
+                                } else if tokIs(mv.src, mv.toks, endAngle, ">") {
+                                    depth -= 1
+                                    if depth == 0 {
+                                        break
+                                    }
+                                }
+                                endAngle += 1
+                            }
+                            if endAngle < stop && depth == 0 {
+                                let gargs = List<TyId>.withCapacity(4)
+                                defer (move gargs).free()
+                                parseTypeArgsFromToks(
+                                    inout m,
+                                    inout c,
+                                    q + 1,
+                                    endAngle,
+                                    inout interner,
+                                    inout gargs
+                                    , mv)
+                                const monoIdx = ensureMonoType(
+                                    inout m,
+                                    inout c,
+                                    item,
+                                    gargs.asSlice(),
+                                    inout interner
+                                )
+                                if monoIdx != NONE_MONO {
+                                    base = c.mono.types.asSlice()[monoIdx.toUsize()].concreteTyId
+                                } else {
+                                    base = c.pool.internGenericApp(
+                                        item,
+                                        gargs.asSlice()
+                                    )
+                                }
+                                p = endAngle
+                            }
+                        } else {
+                            base = c.pool.intern(TyNode {
+                                    kind:.Aggregate,
+                                    data: item,
+                                    inner: TY_NONE,
+                                    isMut: false
+                                })
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    if base == TY_NONE {
+        return TY_NONE
+    }
+    while p < stop && p < mv.toks.len {
+        skipTrivia(mv.toks, inout p)
+        if p >= stop || p >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "?") {
+            base = c.pool.intern(TyNode {
+                    kind:.Option,
+                    data: 0,
+                    inner: base,
+                    isMut: false
+                })
+            p += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, p, "*") {
+            base = c.pool.intern(TyNode {
+                    kind:.Ptr,
+                    data: 0,
+                    inner: base,
+                    isMut: true
+                })
+            p += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, p, "ro") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "*") {
+                base = c.pool.intern(TyNode {
+                        kind:.Ptr,
+                        data: 0,
+                        inner: base,
+                        isMut: false
+                    })
+                p = q + 1
+                continue
+            }
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "mut") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "[") {
+                let r = q + 1
+                skipTrivia(mv.toks, inout r)
+                if r < stop && tokIs(mv.src, mv.toks, r, "]") {
+                    base = c.pool.intern(TyNode {
+                            kind:.Slice,
+                            data: 0,
+                            inner: base,
+                            isMut: true
+                        })
+                    p = r + 1
+                    continue
+                }
+            }
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "[") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "]") {
+                base = c.pool.intern(TyNode {
+                        kind:.Slice,
+                        data: 0,
+                        inner: base,
+                        isMut: false
+                    })
+                p = q + 1
+                continue
+            }
+            if q < stop && mv.toks[q].kind == .IntLit {
+                const len = tokMagnitude(c, q, mv)
+                q += 1
+                skipTrivia(mv.toks, inout q)
+                if q < stop && tokIs(mv.src, mv.toks, q, "]") {
+                    base = c.pool.intern(TyNode {
+                            kind:.Array,
+                            data: len.toU32(),
+                            inner: base,
+                            isMut: false
+                        })
+                    p = q + 1
+                    continue
+                }
+            }
+            break
+        }
+        break
+    }
+    return base
+}
+
+func semaPrimTy(name: Str): TyId => switch name {
+    "void" => 0
+    "bool" => 1
+    "i8" => 2
+    "i16" => 3
+    "i32" => 4
+    "i64" => 5
+    "isize" => 6
+    "u8" => 7
+    "u16" => 8
+    "u32" => 9
+    "u64" => 10
+    "usize" => 11
+    "f32" => 12
+    "f64" => 13
+    _ => TY_NONE
+}
+
+export func parseTypeArgsFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner,
+    inout out: List<TyId>
+    , mv: ModView) ! Alloc {
+    let depth: i32 = 0
+    let argFrom = from
+    let i = from
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "<") || tokIs(mv.src, mv.toks, i, "(") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "["
+        ) {
+            depth += 1
+        } else if tokIs(mv.src, mv.toks, i, ">") || tokIs(mv.src, mv.toks, i, ")") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "]"
+        ) {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(mv.src, mv.toks, i, ",") {
+            if argFrom < i {
+                const ty = typeArgFromToks(
+                    inout m,
+                    inout c,
+                    argFrom,
+                    i,
+                    inout interner
+                    , mv)
+                if ty != TY_NONE {
+                    out.push(ty)
+                }
+            }
+            argFrom = i + 1
+        }
+        i += 1
+    }
+    if argFrom < stop {
+        const ty = typeArgFromToks(inout m, inout c, argFrom, stop, inout interner, mv)
+        if ty != TY_NONE {
+            out.push(ty)
+        }
+    }
+}
+
+// One generic argument: an integer literal is a compile-time constant argument
+// (`FixedBuf<i32, 4>`), everything else resolves as a type.
+func typeArgFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): TyId ! Alloc {
+    let p = from
+    skipTrivia(mv.toks, inout p)
+    if p < stop && mv.toks[p].kind == .IntLit {
+        let after = p + 1
+        skipTrivia(mv.toks, inout after)
+        if after >= stop {
+            return c.pool.intern(constArg(tokMagnitude(c, p, mv).toU32()))
+        }
+    }
+    return semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
+}
+
+export func typeKirFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): u32 ! Alloc {
+    const sty = semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
+    if sty == TY_NONE {
+        return NO_TY
+    }
+    ensureMonoForTyId(inout m, inout c, sty, inout interner)
+    return fieldTyKir(inout m, inout c, sty, 0)
+}
+
+export func returnShape(c: LCtx, id: TyId): u32 ! Alloc {
+    const kind = declKind(c, id)
+    if declIsAggLike(c, id) {
+        return RS_SRET
+    }
+    if kind == D_OPTION {
+        return if declIsAggLike(c, declInner(c, id)) {
+            RS_OPTION_SRET
+        } else {
+            RS_VALUE
+        }
+    }
+    if kind == D_ARRAY || kind == D_UNSUPPORTED {
+        return RS_REJECT
+    }
+    return RS_VALUE
+}
+
+export func ensureMonoForTyId(
+    inout m: KirModule,
+    inout c: LCtx,
+    id: TyId,
+    inout interner: Interner
+) ! Alloc {
+    if id == TY_NONE {
+        return
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.pool.get(sub)
+    if n.kind == .Ptr || n.kind == .Slice || n.kind == .Array || n.kind == .Option {
+        ensureMonoForTyId(inout m, inout c, n.inner, inout interner)
+        return
+    }
+    if n.kind == .GenericApp {
+        const count = c.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(count)
+        defer (move args).free()
+        for i in 0..count {
+            const arg = c.pool.genericArgAt(sub, i)
+            ensureMonoForTyId(inout m, inout c, arg, inout interner)
+            args.push(arg)
+        }
+        const _ = ensureMonoType(
+            inout m,
+            inout c,
+            n.data,
+            args.asSlice(),
+            inout interner
+        )
+    }
+}
+
+export func ensureMonoType(
+    inout m: KirModule,
+    inout c: LCtx,
+    baseItemIdx: u32,
+    args: TyId[],
+    inout interner: Interner
+): u32 ! Alloc {
+    for i in 0..args.len {
+        if containsTypeParam(args[i], c.pool) {
+            return NONE_MONO
+        }
+    }
+    const existing = c.mono.findType(baseItemIdx, args)
+    if existing != NONE_MONO {
+        return existing
+    }
+    const itIdx = baseItemIdx.toUsize()
+    if itIdx >= c.items.len {
+        return NONE_MONO
+    }
+    const it = c.items[itIdx]
+    const concreteTyId = c.pool.internGenericApp(baseItemIdx, args)
+    const mangledSym = mangleGenericBaseSym(
+        baseItemIdx,
+        args,
+        c.pool,
+        c.mods,
+        c.items,
+        inout interner
+    )
+    const kirStructTy = m.types.len().toU32()
+    m.types.push(baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, mangledSym))
+    const argStart = c.mono.monoArgs.len()
+    for i in 0..args.len {
+        c.mono.monoArgs.push(args[i])
+    }
+    const monoIdx = c.mono.types.len().toU32()
+    c.mono.types.push(MonoTypeEntry {
+            baseItemIdx,
+            argStart,
+            argCount: args.len,
+            concreteTyId,
+            kirStructTy,
+            mangledSym,
+            fieldsResolved: false
+        })
+    let savedSubst = List<TyId>.withCapacity(c.activeSubst.len())
+    defer (move savedSubst).free()
+    const curSubst = c.activeSubst.asSlice()
+    for i in 0..curSubst.len {
+        savedSubst.push(curSubst[i])
+    }
+    c.activeSubst.clear()
+    for i in 0..args.len {
+        c.activeSubst.push(args[i])
+    }
+    let fields = List<u32>.new()
+    defer (move fields).free()
+    const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+        c.sfields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..fend {
+        const subTy = substTy(c.sfields[f].tyId, args, inout c.pool)
+        ensureMonoForTyId(inout m, inout c, subTy, inout interner)
+        fields.push(fieldTyKir(inout m, inout c, subTy, 0))
+    }
+    c.activeSubst.clear()
+    const savSl = savedSubst.asSlice()
+    for i in 0..savSl.len {
+        c.activeSubst.push(savSl[i])
+    }
+    const fs = m.typeAux.len().toU32()
+    pushAux(inout m, fields)
+    const rec = m.types.asSlice()[kirStructTy.toUsize()]
+    const _ = m.types.set(
+        kirStructTy.toUsize(),
+        withLists(rec, fs, fields.len().toU32(), 0, 0)
+    )
+    const lay = layoutOf(inout m, kirStructTy)
+    let offs = List<u32>.new()
+    defer (move offs).free()
+    const _ = fieldOffsets(inout m, kirStructTy, inout offs)
+    const os = m.typeAux.len().toU32()
+    pushAux(inout m, offs)
+    const _ = m.types.set(
+        kirStructTy.toUsize(),
+        KirTypeRec {
+            tag: KTY_STRUCT,
+            a: 0,
+            b: 0,
+            c: lay.size,
+            d: lay.align,
+            w: 0,
+            nameSym: mangledSym,
+            listAStart: fs,
+            listACount: fields.len().toU32(),
+            listBStart: os,
+            listBCount: offs.len().toU32(),
+            listCStart: 0,
+            listCCount: 0
+        }
+    )
+    const prevEntry = c.mono.types.asSlice()[monoIdx.toUsize()]
+    const _ = c.mono.types.set(
+        monoIdx.toUsize(),
+        MonoTypeEntry {
+            baseItemIdx: prevEntry.baseItemIdx,
+            argStart: prevEntry.argStart,
+            argCount: prevEntry.argCount,
+            concreteTyId: prevEntry.concreteTyId,
+            kirStructTy: prevEntry.kirStructTy,
+            mangledSym: prevEntry.mangledSym,
+            fieldsResolved: true
+        }
+    )
+    return monoIdx
+}
+
+// Demand-driven method instantiation: only a method reached from a real call
+// site (or transitively from one) enters the FIFO queue. Registering a type
+// must never enqueue its whole method set.
+export func ensureMonoMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    methodItemIdx: u32,
+    ownerMonoIdx: u32,
+    args: TyId[],
+    inout interner: Interner
+): u32 ! Alloc {
+    const existing = c.mono.findMethod(methodItemIdx, args)
+    if existing != NONE_MONO {
+        return existing
+    }
+    let ownerMangledSym: u32 = 0
+    if ownerMonoIdx != NONE_MONO && ownerMonoIdx.toUsize() < c.mono.types.len() {
+        ownerMangledSym = c.mono.types.asSlice()[ownerMonoIdx.toUsize()].mangledSym
+    }
+    return registerMonoMethod(
+        inout m,
+        inout c,
+        methodItemIdx,
+        ownerMonoIdx,
+        args,
+        ownerMangledSym,
+        inout interner
+    )
+}
+
+export func ensureMonoFreeFunc(
+    inout m: KirModule,
+    inout c: LCtx,
+    itemIdx: u32,
+    args: TyId[],
+    inout interner: Interner
+): u32 ! Alloc {
+    for i in 0..args.len {
+        if containsTypeParam(args[i], c.pool) {
+            return NONE_MONO
+        }
+    }
+    const existing = c.mono.findMethod(itemIdx, args)
+    if existing != NONE_MONO {
+        return existing
+    }
+    return registerMonoMethod(
+        inout m,
+        inout c,
+        itemIdx,
+        NONE_MONO,
+        args,
+        0,
+        inout interner
+    )
+}
+
+func registerMonoMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    methodItemIdx: u32,
+    ownerMonoIdx: u32,
+    args: TyId[],
+    ownerMangledSym: u32,
+    inout interner: Interner
+): u32 ! Alloc {
+    const existing = c.mono.findMethod(methodItemIdx, args)
+    if existing != NONE_MONO {
+        return existing
+    }
+    const idx = methodItemIdx.toUsize()
+    if idx >= c.items.len {
+        return NONE_MONO
+    }
+    const it = c.items[idx]
+    const nameSym = if ownerMonoIdx != NONE_MONO {
+        mangleMonoMethodName(ownerMangledSym, it.nameSym, inout interner)
+    } else {
+        mangleFreeGenericName(
+            c.mods[it.modIdx.toUsize()].modSym,
+            it.modIdx == c.entryModIdx,
+            it.nameSym,
+            args,
+            c.pool,
+            c.mods,
+            c.items,
+            inout interner
+        )
+    }
+    let savedSubst = List<TyId>.withCapacity(c.activeSubst.len())
+    defer (move savedSubst).free()
+    const curSubst = c.activeSubst.asSlice()
+    for i in 0..curSubst.len {
+        savedSubst.push(curSubst[i])
+    }
+    c.activeSubst.clear()
+    for i in 0..args.len {
+        c.activeSubst.push(args[i])
+    }
+    const subRetSema = substTy(it.retTy, args, inout c.pool)
+    ensureMonoForTyId(inout m, inout c, subRetSema, inout interner)
+    const shape = returnShape(c, subRetSema)
+    let retTy = NO_TY
+    let sretStruct = NO_TY
+    let optSret = false
+    if shape == RS_SRET {
+        const inner = valueTyKir(inout m, inout c, subRetSema, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            c.activeSubst.clear()
+            const savSl = savedSubst.asSlice()
+            for k in 0..savSl.len {
+                c.activeSubst.push(savSl[k])
+            }
+            return NONE_MONO
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        const innerTy = declInner(c, subRetSema)
+        const inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            c.activeSubst.clear()
+            const savSl = savedSubst.asSlice()
+            for k in 0..savSl.len {
+                c.activeSubst.push(savSl[k])
+            }
+            return NONE_MONO
+        }
+        retTy = boolOf(c)
+        optSret = true
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, subRetSema, 0)
+    }
+    if retTy == NO_TY {
+        c.activeSubst.clear()
+        const savSl = savedSubst.asSlice()
+        for k in 0..savSl.len {
+            c.activeSubst.push(savSl[k])
+        }
+        return NONE_MONO
+    }
+    let thisTy = NO_TY
+    if ownerMonoIdx != NONE_MONO && !it.isStatic {
+        const ownerStruct = c.mono.types.asSlice()[ownerMonoIdx.toUsize()].kirStructTy
+        if ownerStruct != NO_TY {
+            thisTy = internPtr(inout m, ownerStruct, it.recvMode != .In)
+        }
+    }
+    let ps = List<u32>.new()
+    defer (move ps).free()
+    let rs = List<u32>.new()
+    defer (move rs).free()
+    let vals = List<u32>.new()
+    defer (move vals).free()
+    if sretStruct != NO_TY {
+        const sp = internPtr(inout m, sretStruct, true)
+        ps.push(sp)
+        vals.push(allocVal(inout m, sp))
+    }
+    if thisTy != NO_TY {
+        ps.push(thisTy)
+        vals.push(allocVal(inout m, thisTy))
+    }
+    const pend = if it.paramStart + it.paramCount > c.sparams.len {
+        c.sparams.len
+    } else {
+        it.paramStart + it.paramCount
+    }
+    for j in it.paramStart..pend {
+        const p = c.sparams[j]
+        const subP = substTy(p.tyId, args, inout c.pool)
+        ensureMonoForTyId(inout m, inout c, subP, inout interner)
+        const t = paramTyKir(inout m, inout c, subP, p.mode)
+        if t == NO_TY {
+            c.activeSubst.clear()
+            const savSl = savedSubst.asSlice()
+            for k in 0..savSl.len {
+                c.activeSubst.push(savSl[k])
+            }
+            return NONE_MONO
+        }
+        ps.push(t)
+        vals.push(allocVal(inout m, t))
+    }
+    c.activeSubst.clear()
+    const savSl = savedSubst.asSlice()
+    for k in 0..savSl.len {
+        c.activeSubst.push(savSl[k])
+    }
+    ps.push(c.kState)
+    vals.push(allocVal(inout m, c.kState))
+    rs.push(retTy)
+    rs.push(c.kState)
+    const sig = internFnSig(inout m, ps, rs)
+    const root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    const kirFuncIdx = addLambda(inout m, nameSym, sig, root)
+    const argStart = c.mono.monoArgs.len()
+    for i in 0..args.len {
+        c.mono.monoArgs.push(args[i])
+    }
+    const monoMIdx = c.mono.methods.len().toU32()
+    c.mono.methods.push(MonoMethodEntry {
+            methodItemIdx,
+            ownerMonoIdx,
+            argStart,
+            argCount: args.len,
+            kirFuncIdx,
+            kirSigTy: sig,
+            kirRetTy: retTy,
+            kirSretTy: sretStruct,
+            kirThisTy: thisTy,
+            optSret,
+            lowered: false
+        })
+    return monoMIdx
+}
+
+export func paramValueTyOf(
+    inout m: KirModule,
+    inout c: LCtx,
+    itemIdx: u32,
+    argIdx: usize
+): u32 ! Alloc {
+    if itemIdx == NO_ITEM {
+        return NO_TY
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return NO_TY
+    }
+    const it = c.items[idx]
+    if argIdx >= it.paramCount {
+        return NO_TY
+    }
+    const pidx = it.paramStart + argIdx
+    if pidx >= c.sparams.len {
+        return NO_TY
+    }
+    const tid = c.sparams[pidx].tyId
+    return valueTyKir(inout m, inout c, tid, 0)
+}
