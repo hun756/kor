@@ -5,9 +5,9 @@ import std.str { Str, strEq }
 import std.list { List }
 import std.interner { Interner }
 import std.fmt { StrBuf }
-import syntax.kind { NodeKind, TokKind, Token }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
 import syntax.parser { parseFile }
-import syntax.tree { SyntaxTree }
+import syntax.tree { SyntaxTree, nodeEnd }
 import syntax.parser_core { prevLooksLikeType }
 
 meta const NO_PREV: usize = 0xFFFFFFFFFFFFFFFF
@@ -217,13 +217,60 @@ func newlineBetween(toks: Token[], from: usize, to: usize): bool {
     return false
 }
 
+// Per-token innermost covering node, computed in one preorder pass so the
+// spacing rules below read CST facts (DotVariantExpr vs FieldExpr, unary vs
+// binary, generic brackets vs comparisons) instead of token guessing.
+func innermostByTok(nodes: SyntaxNode[], tokLen: usize): List<u32> ! Alloc {
+    let inner = List<u32>.withCapacity(tokLen)
+    for i in 0..tokLen {
+        inner.push(NO_NODE)
+    }
+    let stack = List<u32>.new()
+    let depth: usize = 0
+    let ni: usize = 0
+    for tok in 0..tokLen {
+        while depth > 0 && nodeEnd(nodes[stack.asSlice()[depth - 1].toUsize()]) <= tok {
+            depth -= 1
+        }
+        while ni < nodes.len && nodes[ni].firstTok <= tok {
+            if nodes[ni].tokCount > 0 {
+                if depth < stack.len() {
+                    const _ = stack.set(depth, ni.toU32())
+                } else {
+                    stack.push(ni.toU32())
+                }
+                depth += 1
+            }
+            ni += 1
+        }
+        if depth > 0 {
+            const _ = inner.set(tok, stack.asSlice()[depth - 1])
+        }
+    }
+    (move stack).free()
+    return move inner
+}
+
 export func needsSpace(
     src: Str,
     toks: Token[],
+    nodes: SyntaxNode[],
+    inner: List<u32>,
     prevIdx: usize,
     curIdx: usize,
     angle: u32
 ): bool {
+    const innerSlice = inner.asSlice()
+    const curInner: NodeKind = if curIdx < innerSlice.len && innerSlice[curIdx] != NO_NODE {
+        nodes[innerSlice[curIdx].toUsize()].kind
+    } else {
+        NodeKind.SourceFile
+    }
+    const prevInner: NodeKind = if prevIdx < innerSlice.len && innerSlice[prevIdx] != NO_NODE {
+        nodes[innerSlice[prevIdx].toUsize()].kind
+    } else {
+        NodeKind.SourceFile
+    }
     const pt = toks[prevIdx]
     const ct = toks[curIdx]
     const p = tokText(src, pt)
@@ -253,7 +300,15 @@ export func needsSpace(
     }
     if strEq(q, ".") {
         // Member access hugs its receiver, but a leading-dot literal keeps the
-        // space after a binary operator (`f == .Shared`).
+        // space after a binary operator (`f == .Shared`). The CST decides:
+        // DotVariantExpr always separates (unless after an opener), FieldExpr
+        // always hugs.
+        if curInner == NodeKind.DotVariantExpr {
+            return ! (strEq(p, "(") || strEq(p, "[") || strEq(p, "{") || strEq(p, ".") || strEq(p, "@"))
+        }
+        if curInner == NodeKind.FieldExpr || curInner == NodeKind.PostfixDerefExpr {
+            return false
+        }
         return isBinaryOpText(p)
     }
     // Right-tight tokens.
@@ -270,12 +325,21 @@ export func needsSpace(
         return ! (strEq(p, "(") || strEq(p, "[") || strEq(p, "{"))
     }
     if strEq(q, "<") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
         return !isGenericOpen(src, toks, prevIdx, curIdx)
     }
     if strEq(q, ">") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
         return angle == 0
     }
     if strEq(q, ">>") {
+        if curInner == NodeKind.TypeArgList || curInner == NodeKind.GenericParamList {
+            return false
+        }
         return angle < 2
     }
     if strEq(q, "(") {
@@ -297,6 +361,9 @@ export func needsSpace(
         return true
     }
     if strEq(q, "*") {
+        if curInner == NodeKind.TypeRef {
+            return false
+        }
         // Pointer suffix (`u8*`, `T ro*`) hugs its type; multiplication does not.
         const nx = nextNonTrivia(toks, curIdx)
         if nx == NO_PREV {
@@ -326,6 +393,9 @@ export func needsSpace(
     // After a generic open, the first argument hugs it; after a comparison
     // operator the operand keeps its space.
     if strEq(p, "<") {
+        if prevInner == NodeKind.TypeArgList || prevInner == NodeKind.GenericParamList {
+            return false
+        }
         return angle == 0
     }
     if strEq(p, ":") {
@@ -339,6 +409,9 @@ export func needsSpace(
         return false
     }
     if strEq(p, "-") || strEq(p, "~") {
+        if prevInner == NodeKind.UnaryExpr {
+            return false
+        }
         const pp = prevNonTrivia(toks, prevIdx)
         if pp == NO_PREV || !endsValue(tokText(src, toks[pp])) {
             return false
@@ -379,6 +452,8 @@ export func formatSource(inout out: StrBuf, src: Str, inout interner: Interner):
         return false
     }
     const toks = tree.tokens.asSlice()
+    const nodes = tree.nodes.asSlice()
+    let inner = innermostByTok(nodes, toks.len)
     let indent: u32 = 0
     let paren: u32 = 0
     let angle: u32 = 0
@@ -474,7 +549,7 @@ export func formatSource(inout out: StrBuf, src: Str, inout interner: Interner):
             }
             writeIndent(inout out, effIndent)
         } else if prev != NO_PREV {
-            if needsSpace(src, toks, prev, i, angle) {
+            if needsSpace(src, toks, nodes, inner, prev, i, angle) {
                 out.writeBytes(" ")
             }
         }
@@ -499,5 +574,6 @@ export func formatSource(inout out: StrBuf, src: Str, inout interner: Interner):
         i += 1
     }
     out.writeBytes("\n")
+    (move inner).free()
     return true
 }

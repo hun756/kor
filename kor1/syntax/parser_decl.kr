@@ -1,16 +1,13 @@
 @profile(.native)
 module syntax.parser_decl
-
 import std.str { Str }
 import std.list { List }
 import syntax.kind { NodeKind, SyntaxNode, Token }
+import syntax.builder { TreeBuilder }
 import syntax.parser_core {
-    closeNode,
-    openNode,
     skipInline,
     skipParenTokens,
     skipTrivia,
-    spanNode,
     tokIs
 }
 import syntax.parser_expr { parseBlock, parseExprAt, parseTypeRef, parseVarStmt }
@@ -20,19 +17,18 @@ func parseParamList(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     if pos >= toks.len || !tokIs(src, toks, pos, "(") {
-        errors += 1
+        b.errorCount += 1
         return
     }
+    const _pl = b.startNode(NodeKind.ParamList, pos)
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, ")") {
@@ -40,7 +36,7 @@ func parseParamList(
             break
         }
         const pStart = pos
-        const pId = openNode(inout nodes, NodeKind.Param, pStart, parent)
+        const pId = b.startNode(NodeKind.Param, pStart)
         if tokIs(src, toks, pos, "in") || tokIs(src, toks, pos, "inout") || tokIs(
             src,
             toks,
@@ -53,17 +49,17 @@ func parseParamList(
         if pos < toks.len && toks[pos].kind == .Ident {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ":") {
             pos += 1
             skipTrivia(toks, inout pos)
-            parseTypeRef(src, toks, inout pos, inout nodes, inout errors, pId)
+            parseTypeRef(src, toks, inout pos, inout b)
         } else {
-            errors += 1
+            b.errorCount += 1
         }
-        closeNode(inout nodes, pId, NodeKind.Param, pStart, pos, parent)
+        b.finishNode(pos)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ",") {
             pos += 1
@@ -76,21 +72,20 @@ func parseParamList(
         if pos < toks.len && toks[pos].kind == .Newline {
             continue
         }
-        errors += 1
+        b.errorCount += 1
         break
     }
+    b.finishNode(pos)
 }
 
 func parseFuncDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     declStart: usize
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.FuncDecl, declStart, parent)
+    const id = b.startNode(NodeKind.FuncDecl, declStart)
     loop {
         if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
             pos += 1
@@ -103,11 +98,20 @@ func parseFuncDecl(
             pos,
             "inout"
         ) {
+            const modStart = pos
+            const isInout = tokIs(src, toks, pos, "inout")
             pos += 1
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, "(") {
-                skipParenTokens(src, toks, inout pos)
-                skipTrivia(toks, inout pos)
+                if isInout {
+                    const _fp = b.startNode(NodeKind.FieldProj, modStart)
+                    skipParenTokens(src, toks, inout pos)
+                    skipTrivia(toks, inout pos)
+                    b.finishNode(pos)
+                } else {
+                    skipParenTokens(src, toks, inout pos)
+                    skipTrivia(toks, inout pos)
+                }
             }
             continue
         }
@@ -116,57 +120,56 @@ func parseFuncDecl(
     if pos < toks.len && tokIs(src, toks, pos, "func") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    parseGenericParams(src, toks, inout pos, inout nodes, inout errors, id)
+    parseGenericParams(src, toks, inout pos, inout b)
     skipTrivia(toks, inout pos)
-    parseParamList(src, toks, inout pos, inout nodes, inout errors, id)
+    parseParamList(src, toks, inout pos, inout b)
     let sig = pos
     skipTrivia(toks, inout sig)
     if sig < toks.len && tokIs(src, toks, sig, ":") {
+        const _rt = b.startNode(NodeKind.ReturnType, sig)
         pos = sig + 1
         skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, id)
+        parseTypeRef(src, toks, inout pos, inout b)
+        b.finishNode(pos)
     }
     skipTrivia(toks, inout pos)
-    parseEffectList(src, toks, inout pos, inout errors) // Body must start on the same line: `{`, `=>` or a bodiless signature.
+    parseEffectList(src, toks, inout pos, inout b) // Body must start on the same line: `{`, `=>` or a bodiless signature.
     let body = pos
     skipInline(toks, inout body)
     if body < toks.len && tokIs(src, toks, body, "=>") {
+        const _ab = b.startNode(NodeKind.ArrowBody, body)
         pos = body + 1
         skipTrivia(toks, inout pos)
-        parseExprAt(src, toks, inout pos, inout nodes, inout errors, id, 1, true)
+        parseExprAt(src, toks, inout pos, inout b, 1, true)
+        b.finishNode(pos)
     } else if body < toks.len && tokIs(src, toks, body, "{") {
         pos = body
         parseBlock(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            id,
-            NodeKind.Block
+            inout b, NodeKind.Block
         )
     }
-    closeNode(inout nodes, id, NodeKind.FuncDecl, declStart, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseExternFuncDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     declStart: usize
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.ExternFuncDecl, declStart, parent)
+    const id = b.startNode(NodeKind.ExternFuncDecl, declStart)
     if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
         pos += 1
         skipTrivia(toks, inout pos)
@@ -174,13 +177,13 @@ func parseExternFuncDecl(
     if pos < toks.len && tokIs(src, toks, pos, "raw") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "extern") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .StringLit {
@@ -190,49 +193,49 @@ func parseExternFuncDecl(
     if pos < toks.len && tokIs(src, toks, pos, "func") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
-    parseParamList(src, toks, inout pos, inout nodes, inout errors, id)
+    parseParamList(src, toks, inout pos, inout b)
     let ret = pos
     skipTrivia(toks, inout ret)
     if ret < toks.len && tokIs(src, toks, ret, ":") {
+        const _rt = b.startNode(NodeKind.ReturnType, ret)
         pos = ret + 1
         skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, id)
+        parseTypeRef(src, toks, inout pos, inout b)
+        b.finishNode(pos)
     }
     skipTrivia(toks, inout pos)
-    parseEffectList(src, toks, inout pos, inout errors)
-    closeNode(inout nodes, id, NodeKind.ExternFuncDecl, declStart, pos, parent)
+    parseEffectList(src, toks, inout pos, inout b)
+    b.finishNode(pos)
 }
 
 func parseFieldDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     fieldStart: usize
 ) ! Alloc {
-    const fId = openNode(inout nodes, NodeKind.FieldDecl, fieldStart, parent)
+    const fId = b.startNode(NodeKind.FieldDecl, fieldStart)
     if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     let colon = pos
     skipInline(toks, inout colon)
     if colon < toks.len && tokIs(src, toks, colon, ":") {
         pos = colon + 1
         skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, fId)
+        parseTypeRef(src, toks, inout pos, inout b)
         let assign = pos
         skipInline(toks, inout assign)
         if assign < toks.len && tokIs(src, toks, assign, "=") {
@@ -242,36 +245,31 @@ func parseFieldDecl(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                fId,
-                1,
+                inout b, 1,
                 true
             )
         }
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    closeNode(inout nodes, fId, NodeKind.FieldDecl, fieldStart, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseTypeMembers(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     if pos >= toks.len || !tokIs(src, toks, pos, "{") {
-        errors += 1
+        b.errorCount += 1
         return
     }
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, "}") {
@@ -289,11 +287,20 @@ func parseTypeMembers(
             pos,
             "inout"
         ) {
+            const modStart = pos
+            const isInout = tokIs(src, toks, pos, "inout")
             pos += 1
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, "(") {
-                skipParenTokens(src, toks, inout pos)
-                skipTrivia(toks, inout pos)
+                if isInout {
+                    const _fp = b.startNode(NodeKind.FieldProj, modStart)
+                    skipParenTokens(src, toks, inout pos)
+                    skipTrivia(toks, inout pos)
+                    b.finishNode(pos)
+                } else {
+                    skipParenTokens(src, toks, inout pos)
+                    skipTrivia(toks, inout pos)
+                }
             }
         }
         let after = pos
@@ -304,24 +311,18 @@ func parseTypeMembers(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                mStart
+                inout b, mStart
             )
         } else {
             parseFieldDecl(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                mStart
+                inout b, mStart
             )
         }
         if pos == mStart {
-            errors += 1
+            b.errorCount += 1
             pos += 1
         }
     }
@@ -331,12 +332,10 @@ func parseEnumDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     declStart: usize
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.EnumDecl, declStart, parent)
+    const id = b.startNode(NodeKind.EnumDecl, declStart)
     if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
         pos += 1
         skipTrivia(toks, inout pos)
@@ -344,15 +343,15 @@ func parseEnumDecl(
     if pos < toks.len && tokIs(src, toks, pos, "enum") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    parseGenericParams(src, toks, inout pos, inout nodes, inout errors, id) // optional underlying type `: u8`
+    parseGenericParams(src, toks, inout pos, inout b) // optional underlying type `: u8`
     let base = pos
     skipTrivia(toks, inout base)
     if base < toks.len && tokIs(src, toks, base, ":") {
@@ -364,15 +363,15 @@ func parseEnumDecl(
     }
     skipTrivia(toks, inout pos)
     if pos >= toks.len || !tokIs(src, toks, pos, "{") {
-        errors += 1
-        closeNode(inout nodes, id, NodeKind.EnumDecl, declStart, pos, parent)
+        b.errorCount += 1
+        b.finishNode(pos)
         return
     }
     pos += 1
     while pos < toks.len {
         skipTrivia(toks, inout pos)
         if pos >= toks.len {
-            errors += 1
+            b.errorCount += 1
             break
         }
         if tokIs(src, toks, pos, "}") {
@@ -380,15 +379,16 @@ func parseEnumDecl(
             break
         }
         const vStart = pos
-        const vId = openNode(inout nodes, NodeKind.EnumVariant, vStart, id)
+        const vId = b.startNode(NodeKind.EnumVariant, vStart)
         if pos < toks.len && toks[pos].kind == .Ident {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
         let paren = pos
         skipTrivia(toks, inout paren)
         if paren < toks.len && tokIs(src, toks, paren, "(") {
+            const _vp = b.startNode(NodeKind.VariantPayload, paren)
             pos = paren + 1
             skipTrivia(toks, inout pos)
             if pos < toks.len && tokIs(src, toks, pos, ")") {
@@ -396,14 +396,7 @@ func parseEnumDecl(
             } else {
                 loop {
                     skipTrivia(toks, inout pos)
-                    parseTypeRef(
-                        src,
-                        toks,
-                        inout pos,
-                        inout nodes,
-                        inout errors,
-                        vId
-                    )
+                    parseTypeRef(src, toks, inout pos, inout b)
                     skipTrivia(toks, inout pos)
                     if pos < toks.len && tokIs(src, toks, pos, ",") {
                         pos += 1
@@ -412,11 +405,12 @@ func parseEnumDecl(
                     if pos < toks.len && tokIs(src, toks, pos, ")") {
                         pos += 1
                     } else {
-                        errors += 1
+                        b.errorCount += 1
                     }
                     break
                 }
             }
+            b.finishNode(pos)
         }
         let assign = pos
         skipTrivia(toks, inout assign)
@@ -427,30 +421,27 @@ func parseEnumDecl(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                vId,
-                1,
+                inout b, 1,
                 true
             )
         }
-        closeNode(inout nodes, vId, NodeKind.EnumVariant, vStart, pos, id)
+        b.finishNode(pos)
         skipTrivia(toks, inout pos)
         if pos < toks.len && tokIs(src, toks, pos, ",") {
             pos += 1
         }
     }
-    closeNode(inout nodes, id, NodeKind.EnumDecl, declStart, pos, parent)
+    b.finishNode(pos)
 }
 
 export func parseAttrDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     const start = pos
+    const _at = b.startNode(NodeKind.Attr, start)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
@@ -459,10 +450,35 @@ export func parseAttrDecl(
     let paren = pos
     skipTrivia(toks, inout paren)
     if paren < toks.len && tokIs(src, toks, paren, "(") {
-        pos = paren
-        skipParenTokens(src, toks, inout pos)
+        const _aa = b.startNode(NodeKind.AttrArgs, paren)
+        pos = paren + 1
+        loop {
+            skipTrivia(toks, inout pos)
+            if pos >= toks.len {
+                break
+            }
+            if tokIs(src, toks, pos, ")") {
+                pos += 1
+                break
+            }
+            const before = pos
+            parseExprAt(src, toks, inout pos, inout b, 1, true)
+            skipTrivia(toks, inout pos)
+            if pos < toks.len && tokIs(src, toks, pos, ",") {
+                pos += 1
+                continue
+            }
+            if pos < toks.len && tokIs(src, toks, pos, ")") {
+                pos += 1
+                break
+            }
+            if pos == before {
+                pos += 1
+            }
+        }
+        b.finishNode(pos)
     }
-    spanNode(inout nodes, NodeKind.Attr, start, pos, parent)
+    b.finishNode(pos)
 }
 
 func parseToLineEnd(src: Str, toks: Token[], inout pos: usize) {
@@ -491,12 +507,10 @@ func parseLinearClassDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     declStart: usize
 ) ! Alloc {
-    const id = openNode(inout nodes, NodeKind.LinearClassDecl, declStart, parent)
+    const id = b.startNode(NodeKind.LinearClassDecl, declStart)
     if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
         pos += 1
         skipTrivia(toks, inout pos)
@@ -504,24 +518,24 @@ func parseLinearClassDecl(
     if pos < toks.len && tokIs(src, toks, pos, "linear") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, "class") {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    parseGenericParams(src, toks, inout pos, inout nodes, inout errors, id)
+    parseGenericParams(src, toks, inout pos, inout b)
     skipTrivia(toks, inout pos)
-    parseTypeMembers(src, toks, inout pos, inout nodes, inout errors, id)
-    closeNode(inout nodes, id, NodeKind.LinearClassDecl, declStart, pos, parent)
+    parseTypeMembers(src, toks, inout pos, inout b)
+    b.finishNode(pos)
 }
 
 // `owned class` / `view struct`: `owned` and `view` are contextual, so the
@@ -531,48 +545,54 @@ func parseModifiedContainerDecl(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32,
+    inout b: TreeBuilder,
     declStart: usize,
     kind: NodeKind,
     keyword: Str
 ) ! Alloc {
-    const id = openNode(inout nodes, kind, declStart, parent)
+    const id = b.startNode(kind, declStart)
     pos += 1
     skipTrivia(toks, inout pos)
     if pos < toks.len && tokIs(src, toks, pos, keyword) {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
     skipTrivia(toks, inout pos)
     if pos < toks.len && toks[pos].kind == .Ident {
         pos += 1
     } else {
-        errors += 1
+        b.errorCount += 1
     }
-    parseGenericParams(src, toks, inout pos, inout nodes, inout errors, id)
+    parseGenericParams(src, toks, inout pos, inout b)
     skipTrivia(toks, inout pos)
     let conf = pos
     skipTrivia(toks, inout conf)
     if conf < toks.len && tokIs(src, toks, conf, ":") {
+        const _cf = b.startNode(NodeKind.ConformanceList, conf)
         pos = conf + 1
         skipTrivia(toks, inout pos)
-        parseTypeRef(src, toks, inout pos, inout nodes, inout errors, id)
-        skipTrivia(toks, inout pos)
+        loop {
+            parseTypeRef(src, toks, inout pos, inout b)
+            skipTrivia(toks, inout pos)
+            if pos < toks.len && tokIs(src, toks, pos, "+") {
+                pos += 1
+                skipTrivia(toks, inout pos)
+                continue
+            }
+            break
+        }
+        b.finishNode(pos)
     }
-    parseTypeMembers(src, toks, inout pos, inout nodes, inout errors, id)
-    closeNode(inout nodes, id, kind, declStart, pos, parent)
+    parseTypeMembers(src, toks, inout pos, inout b)
+    b.finishNode(pos)
 }
 
 export func parseDeclAt(
     src: Str,
     toks: Token[],
     inout pos: usize,
-    inout nodes: List<SyntaxNode>,
-    inout errors: i32,
-    parent: u32
+    inout b: TreeBuilder,
 ) ! Alloc {
     const declStart = pos
     if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
@@ -580,8 +600,9 @@ export func parseDeclAt(
         skipTrivia(toks, inout pos)
     }
     if pos >= toks.len {
-        errors += 1
-        spanNode(inout nodes, NodeKind.ErrorNode, declStart, pos, parent)
+        b.errorCount += 1
+        const _sp = b.startNode(NodeKind.ErrorNode, declStart)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "owned") {
@@ -592,10 +613,7 @@ export func parseDeclAt(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                declStart,
+                inout b, declStart,
                 NodeKind.OwnedClassDecl,
                 "class"
             )
@@ -610,10 +628,7 @@ export func parseDeclAt(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                declStart,
+                inout b, declStart,
                 NodeKind.ViewStructDecl,
                 "struct"
             )
@@ -621,13 +636,103 @@ export func parseDeclAt(
         }
     }
     if tokIs(src, toks, pos, "module") {
+        const _md = b.startNode(NodeKind.ModuleDecl, declStart)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        const _qi = b.startNode(NodeKind.QualIdent, pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        loop {
+            let dot = pos
+            skipTrivia(toks, inout dot)
+            if dot < toks.len && tokIs(src, toks, dot, ".") {
+                let after = dot + 1
+                skipTrivia(toks, inout after)
+                if after < toks.len && toks[after].kind == .Ident {
+                    pos = after + 1
+                    continue
+                }
+            }
+            break
+        }
+        b.finishNode(pos)
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.ModuleDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "import") {
+        const _id2 = b.startNode(NodeKind.ImportDecl, declStart)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        const _qi = b.startNode(NodeKind.QualIdent, pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        loop {
+            let dot = pos
+            skipTrivia(toks, inout dot)
+            if dot < toks.len && tokIs(src, toks, dot, ".") {
+                let after = dot + 1
+                skipTrivia(toks, inout after)
+                if after < toks.len && toks[after].kind == .Ident {
+                    pos = after + 1
+                    continue
+                }
+            }
+            break
+        }
+        b.finishNode(pos)
+        let asLook = pos
+        skipTrivia(toks, inout asLook)
+        if asLook < toks.len && tokIs(src, toks, asLook, "as") {
+            pos = asLook + 1
+            skipTrivia(toks, inout pos)
+            if pos < toks.len && toks[pos].kind == .Ident {
+                pos += 1
+            }
+        }
+        let braceLook = pos
+        skipTrivia(toks, inout braceLook)
+        if braceLook < toks.len && tokIs(src, toks, braceLook, "{") {
+            pos = braceLook
+            const _il = b.startNode(NodeKind.ImportList, pos)
+            pos += 1
+            loop {
+                skipTrivia(toks, inout pos)
+                if pos >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, pos, "}") {
+                    pos += 1
+                    break
+                }
+                if tokIs(src, toks, pos, ",") {
+                    pos += 1
+                    continue
+                }
+                const iStart = pos
+                const _ii = b.startNode(NodeKind.ImportItem, iStart)
+                if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
+                    pos += 1
+                }
+                skipTrivia(toks, inout pos)
+                if pos < toks.len && tokIs(src, toks, pos, "as") {
+                    pos += 1
+                    skipTrivia(toks, inout pos)
+                    if pos < toks.len && toks[pos].kind == .Ident {
+                        pos += 1
+                    }
+                }
+                if pos == iStart {
+                    pos += 1
+                }
+                b.finishNode(pos)
+            }
+            b.finishNode(pos)
+        }
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.ImportDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "func") {
@@ -635,10 +740,7 @@ export func parseDeclAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            declStart
+            inout b, declStart
         )
         return
     }
@@ -650,16 +752,14 @@ export func parseDeclAt(
                 src,
                 toks,
                 inout pos,
-                inout nodes,
-                inout errors,
-                parent,
-                declStart
+                inout b, declStart
             )
             return
         }
-        errors += 1
+        b.errorCount += 1
         pos += 1
-        spanNode(inout nodes, NodeKind.ErrorNode, declStart, pos, parent)
+        const _sp = b.startNode(NodeKind.ErrorNode, declStart)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "linear") {
@@ -667,10 +767,7 @@ export func parseDeclAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            declStart
+            inout b, declStart
         )
         return
     }
@@ -684,10 +781,7 @@ export func parseDeclAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            declStart
+            inout b, declStart
         )
         return
     }
@@ -704,33 +798,80 @@ export func parseDeclAt(
         } else {
             .InterfaceDecl
         }
-        const id = openNode(inout nodes, kind, declStart, parent)
+        const id = b.startNode(kind, declStart)
         pos += 1
         skipTrivia(toks, inout pos)
         if pos < toks.len && toks[pos].kind == .Ident {
             pos += 1
         } else {
-            errors += 1
+            b.errorCount += 1
         }
-        parseGenericParams(src, toks, inout pos, inout nodes, inout errors, id)
+        parseGenericParams(src, toks, inout pos, inout b)
         skipTrivia(toks, inout pos)
         let conf = pos
         skipTrivia(toks, inout conf)
         if conf < toks.len && tokIs(src, toks, conf, ":") {
+            const _cf = b.startNode(NodeKind.ConformanceList, conf)
             pos = conf + 1
             skipTrivia(toks, inout pos)
-            parseTypeRef(src, toks, inout pos, inout nodes, inout errors, id)
-            skipTrivia(toks, inout pos)
+            loop {
+                parseTypeRef(src, toks, inout pos, inout b)
+                skipTrivia(toks, inout pos)
+                if pos < toks.len && tokIs(src, toks, pos, "+") {
+                    pos += 1
+                    skipTrivia(toks, inout pos)
+                    continue
+                }
+                break
+            }
+            b.finishNode(pos)
         }
-        parseTypeMembers(src, toks, inout pos, inout nodes, inout errors, id)
-        closeNode(inout nodes, id, kind, declStart, pos, parent)
+        parseTypeMembers(src, toks, inout pos, inout b)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "affine") {
+        const _ad = b.startNode(NodeKind.AffineUnitDecl, declStart)
         pos += 1
         skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "unit") {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "delta") {
+            pos += 1
+            skipTrivia(toks, inout pos)
+            const _qi = b.startNode(NodeKind.QualIdent, pos)
+            if pos < toks.len && toks[pos].kind == .Ident {
+                pos += 1
+            }
+            loop {
+                let dot = pos
+                skipTrivia(toks, inout dot)
+                if dot < toks.len && tokIs(src, toks, dot, ".") {
+                    let after = dot + 1
+                    skipTrivia(toks, inout after)
+                    if after < toks.len && toks[after].kind == .Ident {
+                        pos = after + 1
+                        continue
+                    }
+                }
+                break
+            }
+            b.finishNode(pos)
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ":") {
+            pos += 1
+            skipTrivia(toks, inout pos)
+            parseTypeRef(src, toks, inout pos, inout b)
+        }
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.UnitDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "enum") {
@@ -738,29 +879,118 @@ export func parseDeclAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            declStart
+            inout b, declStart
         )
         return
     }
     if tokIs(src, toks, pos, "type") {
+        const _ta2 = b.startNode(NodeKind.TypeAliasDecl, declStart)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        let eqLook = pos
+        skipTrivia(toks, inout eqLook)
+        if eqLook < toks.len && tokIs(src, toks, eqLook, "=") {
+            pos = eqLook + 1
+            skipTrivia(toks, inout pos)
+            parseTypeRef(src, toks, inout pos, inout b)
+        }
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.TypeAliasDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "unit") {
+        const _ud = b.startNode(NodeKind.UnitDecl, declStart)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        let declLook = pos
+        skipInline(toks, inout declLook)
+        if declLook < toks.len && tokIs(src, toks, declLook, ":") {
+            pos = declLook + 1
+            skipTrivia(toks, inout pos)
+            parseTypeRef(src, toks, inout pos, inout b)
+        } else if declLook < toks.len && tokIs(src, toks, declLook, "=") {
+            pos = declLook + 1
+            skipTrivia(toks, inout pos)
+            const _ue = b.startNode(NodeKind.UnitExpr, pos)
+            loop {
+                skipTrivia(toks, inout pos)
+                if pos >= toks.len || (toks[pos].kind != .Ident && toks[pos].kind != .Keyword) {
+                    break
+                }
+                const _uf = b.startNode(NodeKind.UnitFactor, pos)
+                const _qi = b.startNode(NodeKind.QualIdent, pos)
+                pos += 1
+                loop {
+                    let dot = pos
+                    skipTrivia(toks, inout dot)
+                    if dot < toks.len && tokIs(src, toks, dot, ".") {
+                        let after = dot + 1
+                        skipTrivia(toks, inout after)
+                        if after < toks.len && toks[after].kind == .Ident {
+                            pos = after + 1
+                            continue
+                        }
+                    }
+                    break
+                }
+                b.finishNode(pos)
+                let powLook = pos
+                skipInline(toks, inout powLook)
+                if powLook < toks.len && tokIs(src, toks, powLook, "^") {
+                    pos = powLook + 1
+                    skipTrivia(toks, inout pos)
+                    if pos < toks.len && tokIs(src, toks, pos, "-") {
+                        pos += 1
+                        skipTrivia(toks, inout pos)
+                    }
+                    if pos < toks.len && toks[pos].kind == .IntLit {
+                        pos += 1
+                    }
+                }
+                b.finishNode(pos)
+                let opLook = pos
+                skipInline(toks, inout opLook)
+                if opLook < toks.len && (tokIs(src, toks, opLook, "*") || tokIs(src, toks, opLook, "/")) {
+                    pos = opLook + 1
+                    continue
+                }
+                break
+            }
+            b.finishNode(pos)
+        }
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.UnitDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
     if tokIs(src, toks, pos, "meta") {
+        const _mc = b.startNode(NodeKind.MetaConstDecl, declStart)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "const") {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        }
+        let colonLook = pos
+        skipTrivia(toks, inout colonLook)
+        if colonLook < toks.len && tokIs(src, toks, colonLook, ":") {
+            pos = colonLook + 1
+            skipTrivia(toks, inout pos)
+            parseTypeRef(src, toks, inout pos, inout b)
+        }
         parseToLineEnd(src, toks, inout pos)
-        spanNode(inout nodes, NodeKind.MetaConstDecl, declStart, pos, parent)
+        b.finishNode(pos)
         return
     }
-    // A top-level var statement is not a declaration, but it is still a
+    // A top-level let statement is not a declaration, but it is still a
     // statement the parser understands, and its own diagnostics (a missing
     // initializer expression) must come from that path rather than a generic
     // unexpected-token error.
@@ -769,14 +999,12 @@ export func parseDeclAt(
             src,
             toks,
             inout pos,
-            inout nodes,
-            inout errors,
-            parent,
-            declStart
+            inout b, declStart
         )
         return
     }
-    errors += 1
+    b.errorCount += 1
     pos += 1
-    spanNode(inout nodes, NodeKind.ErrorNode, declStart, pos, parent)
+    const _sp = b.startNode(NodeKind.ErrorNode, declStart)
+    b.finishNode(pos)
 }

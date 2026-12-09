@@ -1,0 +1,283 @@
+@profile(.native)
+module syntax.builder
+
+import std.list { List }
+import syntax.kind { 1, NF_GHOST, NO_NODE, NodeKind, SyntaxNode, Token }
+import syntax.tree { SyntaxTree }
+
+export meta const EV_START: u8 = 0
+export meta const EV_FINISH: u8 = 1
+export meta const EV_TOMBSTONE: u8 = 2
+
+// Rowan / rust-analyzer style event-stream CST builder. The parser appends
+// start/finish events in one linear pass; postfix and binary wrappers are
+// retroactively wrapped around an already-emitted subtree by linking the
+// checkpoint's forward chain (`startNodeAt`) instead of moving events.
+export owned class TreeBuilder {
+    export evKind: List<u8>
+    export evNodeKind: List<NodeKind>
+    export evTok: List<usize>
+    export evFwd: List<u32>
+    export evFlags: List<u8>
+    export diagCodes: List<u32>
+    export diagStarts: List<u32>
+    export errorCount: i32
+    export static func new(): TreeBuilder ! Alloc {
+        return TreeBuilder {
+            evKind: List<u8>.new(),
+            evNodeKind: List<NodeKind>.new(),
+            evTok: List<usize>.new(),
+            evFwd: List<u32>.new(),
+            evFlags: List<u8>.new(),
+            diagCodes: List<u32>.new(),
+            diagStarts: List<u32>.new(),
+            errorCount: 0
+        }
+    }
+    export func checkpoint(): u32 => this.evKind.len().toU32()
+    export inout func startNode(kind: NodeKind, firstTok: usize): u32 ! Alloc {
+        const id = this.evKind.len().toU32()
+        this.evKind.push(EV_START)
+        this.evNodeKind.push(kind)
+        this.evTok.push(firstTok)
+        this.evFwd.push(NO_NODE)
+        this.evFlags.push(0)
+        return id
+    }
+    // Wraps the subtree rooted at `cp` in a new node of `kind` without moving
+    // any events: the new start is appended at the end of the checkpoint's
+    // forward chain, so repeated wrapping (`a.b(c)[0].*`) chains outward.
+    export inout func startNodeAt(cp: u32, kind: NodeKind): u32 ! Alloc {
+        const len = this.evKind.len()
+        if cp.toUsize() >= len || this.evKind.asSlice()[cp.toUsize()] != EV_START {
+            const ft = if cp.toUsize() < len {
+                this.evTok.asSlice()[cp.toUsize()]
+            } else {
+                0
+            }
+            return this.startNode(kind, ft)
+        }
+        const ft0 = this.evTok.asSlice()[cp.toUsize()]
+        const id = this.startNode(kind, ft0)
+        let cur = cp
+        while this.evFwd.asSlice()[cur.toUsize()] != NO_NODE {
+            cur = this.evFwd.asSlice()[cur.toUsize()]
+        }
+        const _ = this.evFwd.set(cur.toUsize(), id)
+        return id
+    }
+    export inout func finishNode(endTok: usize) ! Alloc {
+        this.evKind.push(EV_FINISH)
+        this.evNodeKind.push(NodeKind.SourceFile)
+        this.evTok.push(endTok)
+        this.evFwd.push(NO_NODE)
+        this.evFlags.push(0)
+    }
+    // Zero-width Missing node (`obj.` with no member name): a ghost completion
+    // the rest of the compiler can see without inventing a token.
+    export inout func emitGhost(tokIdx: usize) ! Alloc {
+        const id = this.startNode(NodeKind.Missing, tokIdx)
+        const _ = this.evFlags.set(id.toUsize(), NF_GHOST)
+        this.finishNode(tokIdx)
+    }
+    export inout func emitDiag(code: u32, byteStart: u32) ! Alloc {
+        this.diagCodes.push(code)
+        this.diagStarts.push(byteStart)
+        this.errorCount += 1
+    }
+    // Resolves every forward chain into a grounded preorder arena in one pass:
+    // wrappers materialize outermost-first around their checkpoint subtree,
+    // consumed wrapper starts are tombstoned, and parent/child/sibling links
+    // are bound in O(1) per node through the open-stack frames.
+    export move func finish(toks: List<Token>): SyntaxTree ! Alloc {
+        let nodes = List<SyntaxNode>.withCapacity(this.evKind.len())
+        let openStk = List<u32>.new()
+        let lastChild = List<u32>.new()
+        let depth: usize = 0
+        let i0: usize = 0
+        let i: usize = i0
+        let evLen = this.evKind.len()
+        while i < evLen {
+            const k = this.evKind.asSlice()[i]
+            if k == EV_TOMBSTONE {
+                i += 1
+                continue
+            }
+            if k == EV_START {
+                let chain = List<u32>.new()
+                let cur = i.toU32()
+                chain.push(cur)
+                while this.evFwd.asSlice()[cur.toUsize()] != NO_NODE {
+                    cur = this.evFwd.asSlice()[cur.toUsize()]
+                    chain.push(cur)
+                }
+                const cs = chain.asSlice()
+                let ci = cs.len
+                while ci > 0 {
+                    ci -= 1
+                    const ev = cs[ci]
+                    const kind = this.evNodeKind.asSlice()[ev.toUsize()]
+                    let flags = this.evFlags.asSlice()[ev.toUsize()]
+                    if kind == NodeKind.ErrorNode {
+                        flags = flags | NF_ERROR
+                    }
+                    let parent: u32 = NO_NODE
+                    if depth > 0 {
+                        parent = openStk.asSlice()[depth - 1]
+                    }
+                    const nodeId = nodes.len().toU32()
+                    nodes.push(SyntaxNode {
+                            kind: kind,
+                            flags: flags,
+                            firstTok: this.evTok.asSlice()[ev.toUsize()],
+                            tokCount: 0,
+                            parent: parent,
+                            firstChild: NO_NODE,
+                            nextSibling: NO_NODE
+                        })
+                    if parent != NO_NODE {
+                        const top = depth - 1
+                        const prevChild = lastChild.asSlice()[top]
+                        const prec = nodes.asSlice()[parent.toUsize()]
+                        if prevChild == NO_NODE {
+                            const _ = nodes.set(parent.toUsize(), SyntaxNode {
+                                    kind: prec.kind,
+                                    flags: prec.flags,
+                                    firstTok: prec.firstTok,
+                                    tokCount: prec.tokCount,
+                                    parent: prec.parent,
+                                    firstChild: nodeId,
+                                    nextSibling: prec.nextSibling
+                                })
+                        } else {
+                            const sib = nodes.asSlice()[prevChild.toUsize()]
+                            const _ = nodes.set(prevChild.toUsize(), SyntaxNode {
+                                    kind: sib.kind,
+                                    flags: sib.flags,
+                                    firstTok: sib.firstTok,
+                                    tokCount: sib.tokCount,
+                                    parent: sib.parent,
+                                    firstChild: sib.firstChild,
+                                    nextSibling: nodeId
+                                })
+                        }
+                        const _ = lastChild.set(top, nodeId)
+                    }
+                    if depth < openStk.len() {
+                        const _ = openStk.set(depth, nodeId)
+                        const _ = lastChild.set(depth, NO_NODE)
+                    } else {
+                        openStk.push(nodeId)
+                        lastChild.push(NO_NODE)
+                    }
+                    depth += 1
+                    if ev != i.toU32() {
+                        const _ = this.evKind.set(ev.toUsize(), EV_TOMBSTONE)
+                    }
+                }
+                (move chain).free()
+                i += 1
+                continue
+            }
+            // EV_FINISH: close the innermost open node and propagate error flags.
+            if depth > 0 {
+                const top = depth - 1
+                const nodeId = openStk.asSlice()[top]
+                const rec = nodes.asSlice()[nodeId.toUsize()]
+                const endTok = this.evTok.asSlice()[i]
+                const count = if endTok >= rec.firstTok {
+                    endTok - rec.firstTok
+                } else {
+                    0
+                }
+                const _ = nodes.set(nodeId.toUsize(), SyntaxNode {
+                        kind: rec.kind,
+                        flags: rec.flags,
+                        firstTok: rec.firstTok,
+                        tokCount: count,
+                        parent: rec.parent,
+                        firstChild: rec.firstChild,
+                        nextSibling: rec.nextSibling
+                    })
+                depth -= 1
+                if (rec.flags & (NF_ERROR | NF_GHOST)) != 0 && depth > 0 {
+                    const pId = openStk.asSlice()[depth - 1]
+                    const prec = nodes.asSlice()[pId.toUsize()]
+                    const _ = nodes.set(pId.toUsize(), SyntaxNode {
+                            kind: prec.kind,
+                            flags: prec.flags | NF_ERROR,
+                            firstTok: prec.firstTok,
+                            tokCount: prec.tokCount,
+                            parent: prec.parent,
+                            firstChild: prec.firstChild,
+                            nextSibling: prec.nextSibling
+                        })
+                }
+            }
+            i += 1
+        }
+        // Defensive drain: a conforming parser balances its starts, but a
+        // truncated tree must still close every open node at end of input.
+        while depth > 0 {
+            const top2 = depth - 1
+            const nodeId2 = openStk.asSlice()[top2]
+            const rec2 = nodes.asSlice()[nodeId2.toUsize()]
+            const count2 = if toks.len() >= rec2.firstTok {
+                toks.len() - rec2.firstTok
+            } else {
+                0
+            }
+            const _ = nodes.set(nodeId2.toUsize(), SyntaxNode {
+                    kind: rec2.kind,
+                    flags: rec2.flags,
+                    firstTok: rec2.firstTok,
+                    tokCount: count2,
+                    parent: rec2.parent,
+                    firstChild: rec2.firstChild,
+                    nextSibling: rec2.nextSibling
+                })
+            depth -= 1
+            if (rec2.flags & (NF_ERROR | NF_GHOST)) != 0 && depth > 0 {
+                const pId2 = openStk.asSlice()[depth - 1]
+                const prec2 = nodes.asSlice()[pId2.toUsize()]
+                const _ = nodes.set(pId2.toUsize(), SyntaxNode {
+                        kind: prec2.kind,
+                        flags: prec2.flags | NF_ERROR,
+                        firstTok: prec2.firstTok,
+                        tokCount: prec2.tokCount,
+                        parent: prec2.parent,
+                        firstChild: prec2.firstChild,
+                        nextSibling: prec2.nextSibling
+                    })
+            }
+        }
+        (move openStk).free()
+        (move lastChild).free()
+        const dc = move this.diagCodes
+        const ds = move this.diagStarts
+        const ec = this.errorCount + 0 // + 0 forces materialization (plain field loads into struct literals are dropped by the gen12 kir backend)
+        (move this.evKind).free()
+        (move this.evNodeKind).free()
+        (move this.evTok).free()
+        (move this.evFwd).free()
+        (move this.evFlags).free()
+        consume(move this)
+        return SyntaxTree {
+            tokens: move toks,
+            nodes: move nodes,
+            errorCount: ec,
+            diagCodes: move dc,
+            diagStarts: move ds
+        }
+    }
+    export move func free() {
+        (move this.evKind).free()
+        (move this.evNodeKind).free()
+        (move this.evTok).free()
+        (move this.evFwd).free()
+        (move this.evFlags).free()
+        (move this.diagCodes).free()
+        (move this.diagStarts).free()
+        consume(move this)
+    }
+}

@@ -4,27 +4,12 @@ module syntax.parser
 import std.str { Str }
 import std.list { List }
 import std.interner { Interner }
-import syntax.kind { NodeKind, SyntaxNode, Token, TokKind }
+import syntax.kind { NodeKind, Token }
 import syntax.tree { SyntaxTree }
 import syntax.lexer { lexLossless }
-import syntax.parser_core { NO_PARENT, closeNode, openNode, skipTrivia, tokIs }
-import syntax.parser_decl {
-    parseAttrDecl,
-    parseDeclAt
-}
-
-// KOR has no re-export form, so the facade restates the public helpers that
-// moved to syntax.parser_core; bodies must stay identical to the core versions.
-export func tokText(src: Str, tok: Token): Str => src[tok.start..tok.start + tok.len]
-
-export func isTrivia(k: TokKind): bool => switch k {
-    .Whitespace,
-    .Newline,
-    .LineComment,
-    .DocComment,
-    .BlockComment => true
-    _ => false
-}
+import syntax.builder { TreeBuilder }
+import syntax.parser_core { skipTrivia, tokIs }
+import syntax.parser_decl { parseAttrDecl, parseDeclAt }
 
 export func parseFile(src: Str, inout interner: Interner): SyntaxTree ! Alloc {
     let tokens = List<Token>.withCapacity(256)
@@ -37,10 +22,15 @@ export func parseFile(src: Str, inout interner: Interner): SyntaxTree ! Alloc {
         inout diagCodes,
         inout diagStarts
     )
+    let b = TreeBuilder.new()
+    for i in 0..diagCodes.len() {
+        b.diagCodes.push(diagCodes.asSlice()[i])
+        b.diagStarts.push(diagStarts.asSlice()[i])
+    }
+    (move diagCodes).free()
+    (move diagStarts).free()
     const toks = tokens.asSlice()
-    let nodes = List<SyntaxNode>.withCapacity(64)
-    let errors: i32 = 0
-    const root = openNode(inout nodes, NodeKind.SourceFile, 0, NO_PARENT)
+    const root = b.startNode(NodeKind.SourceFile, 0)
     let pos: usize = 0
     while pos < toks.len {
         skipTrivia(toks, inout pos)
@@ -49,33 +39,15 @@ export func parseFile(src: Str, inout interner: Interner): SyntaxTree ! Alloc {
         }
         const before = pos
         if tokIs(src, toks, pos, "@") {
-            parseAttrDecl(src, toks, inout pos, inout nodes, root)
+            parseAttrDecl(src, toks, inout pos, inout b)
         } else {
-            parseDeclAt(src, toks, inout pos, inout nodes, inout errors, root)
+            parseDeclAt(src, toks, inout pos, inout b)
         }
         if pos == before {
-            errors += 1
+            b.errorCount += 1
             pos += 1
         }
     }
-    closeNode(inout nodes, root, NodeKind.SourceFile, 0, toks.len, NO_PARENT) // Zero-width Diag markers hold one numeric code each in firstTok.
-    const built = nodes.asSlice()
-    for i in 0..built.len {
-        if built[i].kind == NodeKind.Diag {
-            diagCodes.push(built[i].firstTok.toU32())
-            const ft = built[i].firstTok
-            diagStarts.push(if ft < toks.len {
-                    toks[ft].start.toU32()
-                } else {
-                    0
-                })
-        }
-    }
-    return SyntaxTree {
-        tokens: move tokens,
-        nodes: move nodes,
-        errorCount: errors,
-        diagCodes: move diagCodes,
-        diagStarts: move diagStarts
-    }
+    b.finishNode(toks.len)
+    return (move b).finish(move tokens)
 }

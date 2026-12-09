@@ -1480,7 +1480,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Nine layers since the `fmt` layer joined; fourteen ceilings are the seven
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, kir, fmt).
     assert_eq!(ws_tokens.get(1), Some(&"9"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"43"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"46"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"14"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1622,7 +1622,7 @@ fn checks_workspaces_with_kor1_sema() {
     // `moduleCount` is the transitively loaded set, not the manifest size: the twelve
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
     // through its own.
-    assert_eq!(tokens.get(1), Some(&"43"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"46"), "{stdout}");
     assert!(
         tokens
             .get(2)
