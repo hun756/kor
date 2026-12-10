@@ -50,7 +50,9 @@ import kir.ctx {
     isAggregateKir,
     isAggregatePtr,
     metaFind,
+    fieldDefaultLambdaOf,
     fieldTypeAt,
+    lambdaSigOf,
     metaTrack,
     newCtx,
     pointeeOf,
@@ -64,6 +66,7 @@ import kir.ctx {
     scalarOf,
     setItemPlan,
     setItemRet,
+    sigResult,
     slotP,
     sretOf,
     thisOf,
@@ -103,6 +106,8 @@ import kir.emit {
     internResult,
     loadSlotIdx,
     memStore,
+    optionIsSome,
+    optionUnwrap,
     resultErr,
     resultOk,
     setResults2,
@@ -126,7 +131,7 @@ import kir.tymap {
     tyToKir,
     valueTyKir,
 }
-import kir.ctrl { ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeBitfieldValue, storeOptionSret }
+import kir.ctrl { callFieldDefaultGetter, ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeBitfieldValue, storeOptionSret }
 import kir.types { KCC_C, KTY_ARRAY, KirModule }
 
 meta const PROFILE_NATIVE: u32 = 1
@@ -272,6 +277,7 @@ export func lowerProgramToKir(
     seedGenericTypes(inout m, inout c, inout interner)
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
     registerSyntheticSignatures(inout m, inout c, modIdx, inout interner)
+    registerFieldDefaultGetters(inout m, inout c, inout interner)
     c.endTok = mv.toks.len
     trackMetaConsts(inout c, mv)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)
@@ -333,6 +339,7 @@ func registerWorkspace(
         )
     }
     registerSyntheticSignatures(inout m, inout c, entryModIdx, inout interner)
+    registerFieldDefaultGetters(inout m, inout c, inout interner)
 }
 
 func registerModuleSignatures(
@@ -459,6 +466,155 @@ func registerSyntheticSignatures(
     }
 }
 // ------------------------------------------------------------------ pass 3b
+func lowerDefaultGetterBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32,
+    paramIdx: u32, mv: ModView) ! Alloc {
+    if paramIdx.toUsize() >= c.paramDefaultLambda.len() {
+        return
+    }
+    let lam = c.paramDefaultLambda.asSlice()[paramIdx.toUsize()]
+    if lam == NO_VAL {
+        return
+    }
+    let it = c.items[itemIdx.toUsize()]
+    let prm = c.sparams[paramIdx.toUsize()]
+    let sig = lambdaSigOf(inout m, lam)
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    let retTyFinal = sigResult(inout m, sig, 0)
+    let errTy = errTyFor(inout m, inout c, itemIdx)
+    let bodyRetTy = if errTy != NO_TY {
+        resultOkTy(m, retTyFinal)
+    } else {
+        retTyFinal
+    }
+    resetFrame(inout c, root, stateParam, bodyRetTy, c.endTok)
+    c.curItem = itemIdx
+    if errTy != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let shape = returnShape(c, prm.tyId)
+    let paramKir = valueTyKir(inout m, inout c, prm.tyId, 0)
+    let sretVal = NO_VAL
+    let sretStruct = NO_TY
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        sretVal = m.regionParams.asSlice()[rrec.paramStart.toUsize()]
+        if shape == RS_SRET {
+            sretStruct = pointeeOf(m, paramKir)
+        } else {
+            let innerTy2 = declInner(inout c, prm.tyId)
+            sretStruct = pointeeOf(m, valueTyKir(inout m, inout c, innerTy2, 0))
+        }
+    }
+    let dv = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        prm.defaultExprNode,
+        paramKir,
+        true, mv)
+    let okVal: u32 = c.voidVal
+    if shape == RS_SRET {
+        let srcPtr = if dv.ptr != NO_VAL {
+            dv.ptr
+        } else {
+            dv.v
+        }
+        if srcPtr != NO_VAL && sretVal != NO_VAL && sretStruct != NO_TY {
+            copyAggregate(inout m, inout c, sretVal, srcPtr, sretStruct)
+        }
+        okVal = c.voidVal
+    } else if shape == RS_OPTION_SRET {
+        if dv.v != NO_VAL && sretVal != NO_VAL && sretStruct != NO_TY {
+            let payload = optionUnwrap(inout m, inout c, dv.v)
+            if payload != NO_VAL {
+                copyAggregate(inout m, inout c, sretVal, payload, sretStruct)
+            }
+            okVal = optionIsSome(inout m, inout c, dv.v)
+        }
+    } else {
+        okVal = coerce(inout m, inout c, dv, paramKir)
+    }
+    let finalVal = if errTy != NO_TY {
+        selectResultExit(inout m, inout c, inout interner, okVal, retTyFinal)
+    } else {
+        okVal
+    }
+    setResults2(inout m, root, finalVal, c.state)
+    endRegion(inout c)
+}
+
+func lowerFieldDefaultGetterBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ownerIdx: u32,
+    fieldIdx: u32, mv: ModView) ! Alloc {
+    if fieldIdx.toUsize() >= c.fieldDefaultLambda.len() {
+        return
+    }
+    let lam = c.fieldDefaultLambda.asSlice()[fieldIdx.toUsize()]
+    if lam == NO_VAL {
+        return
+    }
+    let fld = c.sfields[fieldIdx.toUsize()]
+    let sig = lambdaSigOf(inout m, lam)
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    let retTyFinal = sigResult(inout m, sig, 0)
+    resetFrame(inout c, root, stateParam, retTyFinal, c.endTok)
+    c.curItem = ownerIdx
+    let shape = returnShape(c, fld.tyId)
+    let paramKir = valueTyKir(inout m, inout c, fld.tyId, 0)
+    let sretVal = NO_VAL
+    let sretStruct = NO_TY
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        sretVal = m.regionParams.asSlice()[rrec.paramStart.toUsize()]
+        if shape == RS_SRET {
+            sretStruct = pointeeOf(m, paramKir)
+        } else {
+            let innerTy2 = declInner(inout c, fld.tyId)
+            sretStruct = pointeeOf(m, valueTyKir(inout m, inout c, innerTy2, 0))
+        }
+    }
+    let dv = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        fld.defaultExprNode,
+        paramKir,
+        true, mv)
+    let okVal: u32 = c.voidVal
+    if shape == RS_SRET {
+        let srcPtr = if dv.ptr != NO_VAL {
+            dv.ptr
+        } else {
+            dv.v
+        }
+        if srcPtr != NO_VAL && sretVal != NO_VAL && sretStruct != NO_TY {
+            copyAggregate(inout m, inout c, sretVal, srcPtr, sretStruct)
+        }
+        okVal = c.voidVal
+    } else if shape == RS_OPTION_SRET {
+        if dv.v != NO_VAL && sretVal != NO_VAL && sretStruct != NO_TY {
+            let payload = optionUnwrap(inout m, inout c, dv.v)
+            if payload != NO_VAL {
+                copyAggregate(inout m, inout c, sretVal, payload, sretStruct)
+            }
+            okVal = optionIsSome(inout m, inout c, dv.v)
+        }
+    } else {
+        okVal = coerce(inout m, inout c, dv, paramKir)
+    }
+    setResults2(inout m, root, okVal, c.state)
+    endRegion(inout c)
+}
+
 func lowerModuleFunctions(
     inout m: KirModule,
     inout c: LCtx,
@@ -483,6 +639,40 @@ func lowerModuleFunctions(
             continue
         }
         lowerOneFunction(inout m, inout c, inout interner, i.toU32(), mv)
+    }
+    for i in 0..c.items.len {
+        let it3 = c.items[i]
+        if it3.kind != HirItemKind.Func || it3.bodyModIdx != modIdx {
+            continue
+        }
+        let pend3 = if it3.paramStart + it3.paramCount > c.sparams.len {
+            c.sparams.len
+        } else {
+            it3.paramStart + it3.paramCount
+        }
+        for pj in it3.paramStart..pend3 {
+            let prm2 = c.sparams[pj]
+            if prm2.hasDefault && prm2.defaultExprNode != NO_NODE && prm2.defaultExprModIdx == modIdx && pj < c.paramDefaultLambda.len() && c.paramDefaultLambda.asSlice()[pj] != NO_VAL {
+                lowerDefaultGetterBody(inout m, inout c, inout interner, i.toU32(), pj.toU32(), mv)
+            }
+        }
+    }
+    for i in 0..c.items.len {
+        let it4 = c.items[i]
+        let k4 = it4.kind
+        if (k4 == HirItemKind.Struct || k4 == HirItemKind.Class || k4 == HirItemKind.LinearClass || k4 == HirItemKind.ViewStruct || k4 == HirItemKind.SealedStruct || k4 == HirItemKind.Mixin) && it4.bodyModIdx == modIdx {
+            let fend4 = if it4.fieldStart + it4.fieldCount > c.sfields.len {
+                c.sfields.len
+            } else {
+                it4.fieldStart + it4.fieldCount
+            }
+            for fj in it4.fieldStart..fend4 {
+                let fld4 = c.sfields[fj]
+                if fld4.hasDefault && fld4.defaultExprModIdx == modIdx && fld4.defaultExprModIdx != it4.modIdx && fj < c.fieldDefaultLambda.len() && c.fieldDefaultLambda.asSlice()[fj] != NO_VAL {
+                    lowerFieldDefaultGetterBody(inout m, inout c, inout interner, i.toU32(), fj.toU32(), mv)
+                }
+            }
+        }
     }
 }
 
@@ -632,6 +822,168 @@ func declareExternNamed(
 // regCount/regStart/regWrite in step, and assembleRegions indexes them by region
 // id. It is also what `kor ir verify` walks, so a placeholder region would be a
 // dead entry rather than a free reservation.
+func declareFieldDefaultGetter(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ownerIdx: u32,
+    fieldSym: u32,
+    tyId: TyId
+): u32 ! Alloc {
+    let shape = returnShape(c, tyId)
+    let sretStruct = NO_TY
+    let retTy = NO_TY
+    if shape == RS_SRET {
+        let inner = valueTyKir(inout m, inout c, tyId, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        let innerTy = declInner(inout c, tyId)
+        let inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = boolOf(c)
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, tyId, 0)
+        if retTy == NO_TY {
+            return NO_VAL
+        }
+    } else {
+        return NO_VAL
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretStruct != NO_TY {
+        let sp = internPtr(inout m, sretStruct, true)
+        ps.push(sp)
+        vals.push(allocVal(inout m, sp))
+    }
+    ps.push(c.kState)
+    vals.push(allocVal(inout m, c.kState))
+    rs.push(retTy)
+    rs.push(c.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    let gname = fieldSym
+    let root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    return addLambda(inout m, gname, sig, root)
+}
+
+func registerFieldDefaultGetters(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner
+) ! Alloc {
+    for oi in 0..c.items.len {
+        let it = c.items[oi]
+        let k = it.kind
+        if k != HirItemKind.Struct && k != HirItemKind.Class && k != HirItemKind.LinearClass && k != HirItemKind.ViewStruct && k != HirItemKind.SealedStruct && k != HirItemKind.Mixin {
+            continue
+        }
+        let fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+            c.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for fj in it.fieldStart..fend {
+            let fld = c.sfields[fj]
+            if fld.hasDefault && fld.defaultExprModIdx != it.modIdx && fj < c.fieldDefaultLambda.len() && c.fieldDefaultLambda.asSlice()[fj] == NO_VAL {
+                let glam = declareFieldDefaultGetter(inout m, inout c, inout interner, oi.toU32(), fld.defaultNameSym, fld.tyId)
+                if glam != NO_VAL {
+                    let _ = c.fieldDefaultLambda.set(fj, glam)
+                }
+            }
+        }
+    }
+}
+
+func declareDefaultGetter(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32,
+    paramIdx: u32,
+    baseNameSym: u32
+): u32 ! Alloc {
+    let it = c.items[itemIdx.toUsize()]
+    let prm = c.sparams[paramIdx.toUsize()]
+    let shape = returnShape(c, prm.tyId)
+    let sretStruct = NO_TY
+    let retTy = NO_TY
+    if shape == RS_SRET {
+        let inner = valueTyKir(inout m, inout c, prm.tyId, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        let innerTy = declInner(inout c, prm.tyId)
+        let inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = boolOf(c)
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, prm.tyId, 0)
+        if retTy == NO_TY {
+            return NO_VAL
+        }
+    } else {
+        return NO_VAL
+    }
+    let eTy = errTyFor(inout m, inout c, itemIdx)
+    if eTy != NO_TY {
+        retTy = internResult(inout m, retTy, eTy)
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretStruct != NO_TY {
+        let sp = internPtr(inout m, sretStruct, true)
+        ps.push(sp)
+        vals.push(allocVal(inout m, sp))
+    }
+    ps.push(c.kState)
+    vals.push(allocVal(inout m, c.kState))
+    rs.push(retTy)
+    rs.push(c.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    let gname = if prm.defaultNameSym != 0 {
+        prm.defaultNameSym
+    } else {
+        baseNameSym
+    }
+    let root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    return addLambda(inout m, gname, sig, root)
+}
+
 func declareItemSignature(
     inout m: KirModule,
     inout c: LCtx,
@@ -727,7 +1079,17 @@ func declareItemSignature(
     const _ = c.itemSig.set(idx, sig)
     const root = beginRegion(inout m, inout c, vals)
     endRegion(inout c)
-    return addLambda(inout m, nameSym, sig, root)
+    let li0 = addLambda(inout m, nameSym, sig, root)
+    for pj in it.paramStart..pend {
+        let prm = c.sparams[pj]
+        if prm.hasDefault && prm.defaultExprNode != NO_NODE && pj < c.paramDefaultLambda.len() && c.paramDefaultLambda.asSlice()[pj] == NO_VAL {
+            let glam = declareDefaultGetter(inout m, inout c, inout interner, itemIdx, pj.toU32(), nameSym)
+            if glam != NO_VAL {
+                let _ = c.paramDefaultLambda.set(pj, glam)
+            }
+        }
+    }
+    return li0
 }
 // plan.rs:208-232. `monoty_is_aggregate_like` is the whole direct/indirect
 // Stage-0 wraps the return in KirType::Result only when an allowed effect names a
@@ -955,13 +1317,18 @@ func lowerFunctionBodyWithPlan(
                     }
                     const fieldKir = fieldTyKir(inout m, inout c, fsema, 0)
                     c.emplaceDst = fp
-                    const dv = lowerExprNode(
-                        inout m,
-                        inout c,
-                        inout interner,
-                        c.sfields[f].defaultExprNode,
-                        fieldKir,
-                        true, mv)
+                    let crossLam3 = fieldDefaultLambdaOf(c, f.toU32())
+                    let dv: EVal = if c.sfields[f].defaultExprModIdx != c.modIdx && crossLam3 != NO_VAL {
+                        callFieldDefaultGetter(inout m, inout c, inout interner, crossLam3, c.sfields[f].tyId)
+                    } else {
+                        lowerExprNode(
+                            inout m,
+                            inout c,
+                            inout interner,
+                            c.sfields[f].defaultExprNode,
+                            fieldKir,
+                            true, mv)
+                    }
                     if c.emplaceDst != NO_VAL {
                         c.emplaceDst = NO_VAL
                         if dv.v != NO_VAL {
