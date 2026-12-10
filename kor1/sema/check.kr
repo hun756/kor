@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.check
 
-import hir.types { HirItemKind }
+import hir.types { FN_INIT, HirItemKind, MOD_PINNED }
 
 import sema.diag {
     DiagKind,
@@ -480,6 +480,80 @@ func needsDropDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u3
     return false
 }
 
+// Address-stable transitivity (decl-time twin of bctx.isPinnedTy): pinned
+// when the item carries MOD_PINNED or any field is pinned (GenericApp args
+// substituted). Ptr/Slice break the chain.
+func isPinnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool ! Alloc {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return isPinnedDeclSubst(prog, ty, empty.asSlice(), depth)
+}
+
+func isPinnedDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isPinnedDeclSubst(prog, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return isPinnedDeclSubst(prog, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(prog.pool.genericArgAt(ty, i))
+        }
+        return isPinnedDeclItem(prog, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return isPinnedDeclItem(prog, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return isPinnedDeclItem(prog, n.data, subst, depth + 1)
+}
+
+func isPinnedDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[idx]
+    if (it.classMods & MOD_PINNED) != 0 {
+        return true
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+        return false
+    }
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        if isPinnedDeclSubst(prog, prog.fields.asSlice()[f].tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
 func isViewDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
     if depth > 16 || ty == TY_NONE {
         return false
@@ -578,6 +652,26 @@ func checkOwnedAndView(
                     diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
                 }
             }
+        }
+        if it.kind == .Struct || it.kind == .ViewStruct || it.kind == .SealedStruct || it.kind == .LinearClass || (it.kind == .Class && (it.classMods & MOD_PINNED) == 0) {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isPinnedDecl(prog, fld.tyId, 0) {
+                    diags.push(ownedViewDiag(prog, it, .PinnedFieldInUnpinned, fld.nameSym))
+                }
+            }
+        }
+        if it.kind == .Func && (it.fnFlags & FN_INIT) != 0 && it.ownerItemIdx != NONE_ITEM {
+            const oidx2 = it.ownerItemIdx.toUsize()
+            if oidx2 < items.len {
+                const okind = items[oidx2].kind
+                if okind == .Struct || okind == .ViewStruct || okind == .SealedStruct {
+                    diags.push(ownedViewDiag(prog, it, .TypeMismatch, it.nameSym))
+                }
+            }
+        }
+        if it.kind == .Func && (it.fnFlags & FN_INIT) == 0 && isPinnedDecl(prog, it.retTy, 0) {
+            diags.push(ownedViewDiag(prog, it, .MoveOfPinnedClass, it.nameSym))
         }
         if it.kind == .Struct || it.kind == .Class || it.kind == .LinearClass {
             for f in it.fieldStart..fend {

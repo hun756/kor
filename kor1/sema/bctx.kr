@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.bctx
 
-import hir.types { HirItemKind }
+import hir.types { FN_INIT, HirItemKind, MOD_PINNED }
 
 import sema.diag {
     DiagKind,
@@ -134,6 +134,7 @@ export struct EInfo {
     export fallible: bool
     export prov: Provenance
     export moved: bool
+    export isFreshInit: bool
 }
 // `ty` is the value a block yields; TY_NONE means the statement produced none,
 // so a trailing declaration or control-flow node leaves the block valueless.
@@ -244,6 +245,15 @@ export linear class BCtx {
     export writeBytesSym: u32
     export writeToSym: u32
     export destroySym: u32
+    export initSym: u32 // Two-phase init state (E0324): per-field completion bytes
+    // for the owner currently being constructed (0 = pending, 1 = ready).
+    export inInit: bool
+    export initOwnerItem: u32
+    export initFieldState: List<u8> // Field index of the plain-`=` this.f assignment
+    // currently being walked (NO_ITEM when none); suppresses the LHS read check.
+    export initAssignField: u32 // True while walking the base of a FieldExpr, so a
+    // bare `this` there is not treated as an escaping use.
+    export initFieldBase: bool
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
@@ -253,6 +263,7 @@ export linear class BCtx {
         (move this.boundIface).free()
         (move this.provDep).free()
         (move this.provOwner).free()
+        (move this.initFieldState).free()
         consume(move this)
     }
 }
@@ -701,7 +712,132 @@ func needsDropItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! All
     return false
 }
 
-func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => needsDropTySub(c, ty, 0) // A `view struct` borrows its slice/pointer fields from locals and may only
+func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => needsDropTySub(c, ty, 0)
+
+// Address-stable (pinned) transitivity, mirroring needsDropTySubst: a type
+// is pinned when its item carries MOD_PINNED or any field is pinned.
+// Ptr/Slice do not propagate pinning.
+export func isPinnedTy(c: BCtx, ty: TyId): bool ! Alloc => isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+
+func isPinnedTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth > 16 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isPinnedTySubst(c, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return isPinnedTySubst(c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = appArgCount(c, ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(appArgAt(c, ty, i))
+        }
+        return isPinnedItem(c, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return isPinnedItem(c, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return isPinnedItem(c, n.data, subst, depth + 1)
+}
+
+func isPinnedItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    if (it.classMods & MOD_PINNED) != 0 {
+        return true
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+        return false
+    }
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if isPinnedTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// Every field of the owner under construction has been assigned (or carries
+// a default). Vacuously true outside an init.
+export func allInitFieldsReady(c: BCtx): bool {
+    if !c.inInit {
+        return true
+    }
+    for i in 0..c.initFieldState.len() {
+        if c.initFieldState.asSlice()[i] == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// Positional field index of `member` on `ownerItem`, or NO_ITEM.
+export func thisFieldIndexOf(c: BCtx, ownerItem: u32, member: u32): u32 {
+    const idx = ownerItem.toUsize()
+    if idx >= c.items.len {
+        return NO_ITEM
+    }
+    const it = c.items[idx]
+    const end = fieldSpan(c, it)
+    let f = it.fieldStart
+    while f < end {
+        if c.fields[f].nameSym == member {
+            return (f - it.fieldStart).toU32()
+        }
+        f += 1
+    }
+    return NO_ITEM
+}
+
+export func restoreInitState(inout c: BCtx, src: List<u8>) ! Alloc {
+    c.initFieldState.clear()
+    for i in 0..src.len() {
+        c.initFieldState.push(src.asSlice()[i])
+    }
+}
+
+// Pointwise AND of two init snapshots written back into the live state.
+export func andInitState(inout c: BCtx, a: List<u8>, b: List<u8>) ! Alloc {
+    c.initFieldState.clear()
+    for i in 0..a.len() {
+        let fv: u8 = 0
+        if a.asSlice()[i] == 1 && b.asSlice()[i] == 1 {
+            fv = 1
+        }
+        c.initFieldState.push(fv)
+    }
+}
+
+export func copyInitState(c: BCtx): List<u8> ! Alloc {
+    let out = List<u8>.withCapacity(c.initFieldState.len())
+    for i in 0..c.initFieldState.len() {
+        out.push(c.initFieldState.asSlice()[i])
+    }
+    return move out
+}
+
+// A `view struct` borrows its slice/pointer fields from locals and may only
 
 // travel downward through parameters.
 func isViewTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
@@ -1731,7 +1867,8 @@ export func blankE(): EInfo => EInfo {
     placeRoot: false,
     fallible: false,
     prov: .Global,
-    moved: false
+    moved: false,
+    isFreshInit: false
 }
 
 export func litE(ty: TyId): EInfo => EInfo {
@@ -1744,7 +1881,8 @@ export func litE(ty: TyId): EInfo => EInfo {
     placeRoot: false,
     fallible: false,
     prov: .Global,
-    moved: false
+    moved: false,
+    isFreshInit: false
 }
 
 export func tempOf(src: EInfo, ty: TyId): EInfo => EInfo {
@@ -1757,7 +1895,8 @@ export func tempOf(src: EInfo, ty: TyId): EInfo => EInfo {
     placeRoot: false,
     fallible: src.fallible,
     prov: src.prov,
-    moved: src.moved
+    moved: src.moved,
+    isFreshInit: src.isFreshInit
 }
 
 export func boolE(): EInfo => litE(TY_BOOL) // ------------------------------------------------------------------ expressions
@@ -2203,6 +2342,27 @@ export func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
             0
         )
         c.depth = 1
+    }
+    c.initAssignField = NO_ITEM
+    c.initFieldBase = false
+    if (it.fnFlags & FN_INIT) != 0 {
+        c.inInit = true
+        c.initOwnerItem = it.ownerItemIdx
+        c.initFieldState.clear()
+        if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len {
+            const owner = c.items[it.ownerItemIdx.toUsize()]
+            const fend2 = fieldSpan(c, owner)
+            for f in owner.fieldStart..fend2 {
+                let fv: u8 = 0
+                if c.fields[f].hasDefault {
+                    fv = 1
+                }
+                c.initFieldState.push(fv)
+            }
+        }
+    } else {
+        c.inInit = false
+        c.initFieldState.clear()
     }
     const pend = paramSpan(c, it)
     for j in it.paramStart..pend {

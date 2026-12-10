@@ -2,6 +2,7 @@
 module sema.body
 
 import hir.types {
+    FN_INIT,
     HirItemKind,
     Visibility,
 }
@@ -26,15 +27,18 @@ import sema.bctx {
     arrayLitCount,
     bindLocal,
     bindLocalRaw,
+    allInitFieldsReady,
     blankE,
     boolE,
     boundIfaceOf,
     castTy,
     checkFmtSpecForTy,
     checkScopeExit,
+    andInitState,
     checkUnitOperands,
     compat,
     condOk,
+    copyInitState,
     constIndexValue,
     countTypeArgs,
     distinctCount,
@@ -68,6 +72,7 @@ import sema.bctx {
     isLogicOp,
     isMoveOnlyTy,
     isNumLike,
+    isPinnedTy,
     isPtrTy,
     isRangeOp,
     isRawPtrOp,
@@ -93,6 +98,7 @@ import sema.bctx {
     refreshPool,
     requireLive,
     requireMutable,
+    restoreInitState,
     restoreStates,
     scanPattern,
     scanProjection,
@@ -101,6 +107,7 @@ import sema.bctx {
     snapshotStates,
     strLike,
     tempOf,
+    thisFieldIndexOf,
     typeImplements,
     unitItemOfTy,
 }
@@ -276,6 +283,9 @@ func walkExprNode(
         return blankE()
     }
     if kind == NodeKind.IdentExpr || kind == NodeKind.ThisExpr {
+        if c.inInit && !c.initFieldBase && c.toks[node.firstTok].sym == c.thisSym && !allInitFieldsReady(c) {
+            emitTok(inout c, .UseBeforeInitComplete, c.thisSym, node.firstTok)
+        }
         return resolveName(inout c, node.firstTok)
     }
     if kind == NodeKind.DotVariantExpr {
@@ -343,6 +353,9 @@ func walkExprNode(
             c.inMove = strEq(op, "move")
             let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
             c.inMove = savedMove
+            if strEq(op, "move") && isPinnedTy(c, rhs.ty) {
+                emitTok(inout c, .MoveOfPinnedClass, rhs.sym, opIdx)
+            }
             if strEq(op, "move") {
                 if rhs.bare {
                     const slot = findLocal(c, rhs.sym)
@@ -399,7 +412,12 @@ func walkExprNode(
         const rhsId = kids.asSlice()[1]
         const opIdx = opTokBetween(c, lhsId, rhsId)
         const op = tokText(c.src, c.toks[opIdx])
+        const savedAssignField = c.initAssignField
+        if c.inInit && strEq(op, "=") {
+            c.initAssignField = thisAssignFieldOf(c, lhsId)
+        }
         let lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
+        c.initAssignField = savedAssignField
         const lhsDot = c.lastDotSym
         c.lastDotSym = 0
         if isCmpOp(op) && kindOf(c, lhs.ty) == TyKind.Enum && c.nodes[rhsId.toUsize()].kind == NodeKind.DotVariantExpr {
@@ -482,7 +500,10 @@ func walkExprNode(
         if baseId == NO_NODE {
             return blankE()
         }
+        const savedFieldBase = c.initFieldBase
+        c.initFieldBase = true
         let base = walkExprNode(inout prog, inout interner, inout c, baseId)
+        c.initFieldBase = savedFieldBase
         // Silent-missing-import lock: a bare root that is neither a local,
         // a type, a module alias, nor a resolvable value is undefined (E0203).
         if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN {
@@ -491,6 +512,16 @@ func walkExprNode(
             }
         }
         const member = fieldNameSymOf(c, exprId, baseId)
+        if c.inInit && base.bare && base.sym == c.thisSym && member != 0 {
+            const fIdx = thisFieldIndexOf(c, c.initOwnerItem, member)
+            if fIdx != NO_ITEM {
+                if fIdx.toUsize() < c.initFieldState.len() && c.initFieldState.asSlice()[fIdx.toUsize()] == 0 && c.initAssignField != fIdx {
+                    emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
+                }
+            } else if findMethodOf(c, c.initOwnerItem, member) != NO_ITEM && !allInitFieldsReady(c) {
+                emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
+            }
+        }
         if member == c.ptrSym && isSlicey(c, base.ty) {
             const sn = poolGet(c, base.ty)
             const pt = internTy(
@@ -648,6 +679,30 @@ func fieldNameSymOf(c: BCtx, exprId: u32, baseId: u32): u32 {
     return 0
 }
 
+// Field index when `lhsId` is exactly `this.<field>`, else NO_ITEM.
+func thisAssignFieldOf(c: BCtx, lhsId: u32): u32 {
+    const ln = c.nodes[lhsId.toUsize()]
+    if ln.kind != NodeKind.FieldExpr {
+        return NO_ITEM
+    }
+    const baseId = firstChildOf(c.nodes, lhsId)
+    if baseId == NO_NODE {
+        return NO_ITEM
+    }
+    const bk = c.nodes[baseId.toUsize()].kind
+    if bk != NodeKind.IdentExpr && bk != NodeKind.ThisExpr {
+        return NO_ITEM
+    }
+    if c.toks[c.nodes[baseId.toUsize()].firstTok].sym != c.thisSym {
+        return NO_ITEM
+    }
+    const member = fieldNameSymOf(c, lhsId, baseId)
+    if member == 0 {
+        return NO_ITEM
+    }
+    return thisFieldIndexOf(c, c.initOwnerItem, member)
+}
+
 func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
     const t = c.toks[idx]
     const sym = t.sym
@@ -682,7 +737,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
             placeRoot: true,
             fallible: false,
             prov: v.prov,
-            moved: false
+            moved: false,
+            isFreshInit: false
         }
     }
     const asType = findNamed(c, sym, true)
@@ -697,7 +753,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
             placeRoot: false,
             fallible: false,
             prov: .Global,
-            moved: false
+            moved: false,
+            isFreshInit: false
         }
     }
     return EInfo {
@@ -710,7 +767,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
         placeRoot: false,
         fallible: false,
         prov: .Global,
-        moved: false
+        moved: false,
+        isFreshInit: false
     }
 }
 func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
@@ -724,7 +782,8 @@ func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
         placeRoot: false,
         fallible: base.fallible,
         prov: .Global,
-        moved: base.moved
+        moved: base.moved,
+        isFreshInit: false
     }
 }
 func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
@@ -935,6 +994,9 @@ func checkCallArg(
         requireMutable(inout c, arg.sym, at)
         requireLive(inout c, arg.sym, at)
     }
+    if p.mode == .Move && isPinnedTy(c, arg.ty) {
+        emitTok(inout c, .MoveOfPinnedClass, arg.sym, at)
+    }
     if p.mode == .Move && arg.bare {
         const slot = findLocal(c, arg.sym)
         noteConsume(inout c, slot)
@@ -1037,7 +1099,16 @@ func finishCall(
             out.member = callee.member
         }
     }
-    out.fallible = it.errTy != TY_NONE // A slice or pointer returned by a method on an owned local is a view into
+    out.fallible = it.errTy != TY_NONE
+    if (it.fnFlags & FN_INIT) != 0 {
+        out.isFreshInit = true
+        const oty = poolGet(c, callee.ty)
+        if oty.kind == .Aggregate || oty.kind == .GenericApp {
+            out.ty = callee.ty
+        } else if it.ownerItemIdx != NO_ITEM {
+            out.ty = aggregateOf(inout prog, inout c, it.ownerItemIdx)
+        }
+    } // A slice or pointer returned by a method on an owned local is a view into
     // it; a view into a borrowed receiver (`this` in an `in` method) is not.
     if callee.member != 0 && callee.sym != 0 {
         const rtag = kindOf(c, ty)
@@ -1153,6 +1224,27 @@ func checkAssignment(
     if lhs.sym == 0 && lhs.member == 0 {
         return
     }
+    // Pinned assignment ban: only a fresh emplace into a not-yet-initialized
+    // pinned field of `this` inside its own init may write a pinned value.
+    if isPinnedTy(c, lhs.ty) {
+        let pinOk = false
+        if c.inInit && lhs.sym == c.thisSym && rhs.isFreshInit && lhs.member != 0 {
+            const pfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
+            if pfIdx != NO_ITEM && pfIdx.toUsize() < c.initFieldState.len() && c.initFieldState.asSlice()[pfIdx.toUsize()] == 0 {
+                pinOk = true
+            }
+        }
+        if !pinOk {
+            emitTok(inout c, .MoveOfPinnedClass, lhs.sym, at)
+        }
+    }
+    // Two-phase init: a direct this.f assignment completes the field.
+    if c.inInit && lhs.sym == c.thisSym && lhs.member != 0 && !lhs.bare {
+        const mfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
+        if mfIdx != NO_ITEM && mfIdx.toUsize() < c.initFieldState.len() {
+            const _ = c.initFieldState.set(mfIdx.toUsize(), 1)
+        }
+    }
     requireMutable(inout c, lhs.sym, at)
     requireLive(inout c, lhs.sym, at)
     if lhs.ty != TY_NONE && !isVague(c, lhs.ty) && !compat(
@@ -1245,7 +1337,21 @@ func walkCallNode(
     argListId: u32,
     at: usize
 ): EInfo ! Alloc {
-    const itemIdx = resolveCallee(c, callee)
+    let itemIdx = resolveCallee(c, callee)
+    if callee.typeName != NO_ITEM && callee.typeName.toUsize() < c.items.len {
+        let initItem = NO_ITEM
+        if callee.member == 0 {
+            initItem = findMethodOf(c, callee.typeName, c.initSym)
+        } else {
+            const cand = findMethodOf(c, callee.typeName, callee.member)
+            if cand != NO_ITEM && (c.items[cand.toUsize()].fnFlags & FN_INIT) != 0 {
+                initItem = cand
+            }
+        }
+        if initItem != NO_ITEM {
+            itemIdx = initItem
+        }
+    }
     const calleeName = if callee.member != 0 {
         interner.resolve(callee.member)
     } else if callee.sym != 0 {
@@ -1471,6 +1577,15 @@ func walkStructLitNode(
         if idx < c.items.len && c.items[idx].genericCount == 0 {
             ty = aggregateOf(inout prog, inout c, base.typeName)
         }
+        if idx < c.items.len && (c.items[idx].kind == HirItemKind.Class || c.items[idx].kind == HirItemKind.LinearClass) {
+            for mi in 0..c.items.len {
+                const mit = c.items[mi]
+                if mit.ownerItemIdx == itemIdx && (mit.fnFlags & FN_INIT) != 0 {
+                    emitTok(inout c, .UseBeforeInitComplete, c.items[idx].nameSym, c.nodes[litId.toUsize()].firstTok)
+                    break
+                }
+            }
+        }
     }
     let subst = List<TyId>.new()
     defer {
@@ -1568,6 +1683,10 @@ func walkLoopBodyNode(
     defer {
         (move snap).free()
     }
+    const initSaved = copyInitState(c)
+    defer {
+        (move initSaved).free()
+    }
     c.loopDepth += 1
     if bodyId != NO_NODE && c.nodes[bodyId.toUsize()].kind == NodeKind.Block {
         const _ = walkBlockNode(inout prog, inout interner, inout c, bodyId)
@@ -1578,6 +1697,9 @@ func walkLoopBodyNode(
     checkScopeExit(inout c, base)
     c.localTop = base
     restoreStates(inout c, snap)
+    if c.inInit {
+        restoreInitState(inout c, initSaved)
+    }
 }
 
 func walkStmtNode(
@@ -1730,6 +1852,9 @@ func walkVarNode(
         const init = walkExprNode(inout prog, inout interner, inout c, initId)
         initTy = init.ty
         initProv = init.prov
+        if isPinnedTy(c, init.ty) && !init.isFreshInit {
+            emitTok(inout c, .MoveOfPinnedClass, nameSym, kwIdx)
+        }
         if init.fallible {
             emitTok(inout c, .UnhandledErrorCall, nameSym, kwIdx)
         }
@@ -1784,9 +1909,15 @@ func walkReturnNode(
     }
     const exprId = firstChildOf(c.nodes, stmtId)
     let hasVal = false
+    if c.inInit && !allInitFieldsReady(c) {
+        emitTok(inout c, .UseBeforeInitComplete, 0, kwIdx)
+    }
     if exprId != NO_NODE {
         hasVal = true
         const v = walkExprNode(inout prog, inout interner, inout c, exprId)
+        if isPinnedTy(c, v.ty) {
+            emitTok(inout c, .MoveOfPinnedClass, v.sym, kwIdx)
+        }
         if v.fallible {
             emitTok(inout c, .UnhandledErrorCall, 0, kwIdx)
         }
@@ -1951,6 +2082,10 @@ func walkIfNode(
     defer {
         (move pre).free()
     }
+    const initPre = copyInitState(c)
+    defer {
+        (move initPre).free()
+    }
     if binding {
         let ty = TY_UNKNOWN
         if kindOf(c, condE.ty) == .Option {
@@ -1976,7 +2111,14 @@ func walkIfNode(
     defer {
         (move thenStates).free()
     }
+    const initThen = copyInitState(c)
+    defer {
+        (move initThen).free()
+    }
     restoreStates(inout c, pre)
+    if c.inInit {
+        restoreInitState(inout c, initPre)
+    }
     let elseTy = TY_UNKNOWN
     let elseDiv = true
     let hasElse = false
@@ -1998,7 +2140,26 @@ func walkIfNode(
     defer {
         (move elseStates).free()
     }
+    const initElse = copyInitState(c)
+    defer {
+        (move initElse).free()
+    }
     joinIfStates(inout c, pre, thenStates, elseStates, thenDiv, elseDiv)
+    if c.inInit {
+        if thenDiv && !elseDiv {
+            restoreInitState(inout c, initElse)
+        } else if elseDiv && !thenDiv {
+            if hasElse {
+                restoreInitState(inout c, initThen)
+            } else {
+                andInitState(inout c, initPre, initThen)
+            }
+        } else if !thenDiv && !elseDiv {
+            andInitState(inout c, initThen, initElse)
+        } else {
+            restoreInitState(inout c, initPre)
+        }
+    }
     if !hasElse && !thenDiv {
         for i in 0..nTrack {
             const a = thenStates.asSlice()[i]
@@ -2081,6 +2242,15 @@ func walkSwitchNode(
     defer {
         (move pre).free()
     }
+    const initPre = copyInitState(c)
+    defer {
+        (move initPre).free()
+    }
+    let initJoined = List<u8>.new()
+    defer {
+        (move initJoined).free()
+    }
+    let initJoinedSet = false
     let covered = List<u32>.new()
     defer {
         (move covered).free()
@@ -2356,8 +2526,26 @@ func walkSwitchNode(
                         const _ = armLive.set(i, 1)
                     }
                 }
+                if c.inInit && !r.diverges {
+                    if !initJoinedSet {
+                        initJoined.clear()
+                        for ii in 0..c.initFieldState.len() {
+                            initJoined.push(c.initFieldState.asSlice()[ii])
+                        }
+                        initJoinedSet = true
+                    } else {
+                        for ii in 0..initJoined.len() {
+                            if ii < c.initFieldState.len() && c.initFieldState.asSlice()[ii] == 0 {
+                                const _ = initJoined.set(ii, 0)
+                            }
+                        }
+                    }
+                }
                 c.localTop = base
                 restoreStates(inout c, pre)
+                if c.inInit {
+                    restoreInitState(inout c, initPre)
+                }
                 c.patBinds.truncate(patBase)
                 c.depth -= 1
             } else {
@@ -2386,6 +2574,28 @@ func walkSwitchNode(
             emitTok(inout c, .NonExhaustiveSwitch, 0, switchTok)
         }
     }
+    if c.inInit {
+        let exhaustiveNoWild = false
+        if !hasWild {
+            if scrutKind == 1 && enumItem != NO_ITEM && distinctCount(covered) >= enumVariantTotal(c, enumItem) {
+                exhaustiveNoWild = true
+            } else if scrutKind == 2 && seenTrue && seenFalse {
+                exhaustiveNoWild = true
+            }
+        }
+        if initJoinedSet && !exhaustiveNoWild {
+            for ii in 0..initJoined.len() {
+                if initPre.asSlice()[ii] == 0 {
+                    const _ = initJoined.set(ii, 0)
+                }
+            }
+        }
+        if initJoinedSet {
+            restoreInitState(inout c, initJoined)
+        } else {
+            restoreInitState(inout c, initPre)
+        }
+    }
     const diverges = armCount > 0 && divergingArms == armCount
     const ty = if diverges {
         TY_UNKNOWN
@@ -2412,7 +2622,10 @@ func checkFunctionBody(
     setupSignature(inout prog, inout c)
     const bodyId = findChildKind(c.nodes, nodeIdx.toU32(), NodeKind.Block)
     if bodyId != NO_NODE {
-        const _ = walkBlockNode(inout prog, inout interner, inout c, bodyId)
+        const r = walkBlockNode(inout prog, inout interner, inout c, bodyId)
+        if c.inInit && !r.diverges && !allInitFieldsReady(c) {
+            emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
+        }
         return true
     }
     const arrowId = findChildKind(c.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
@@ -2502,7 +2715,10 @@ export func checkModuleBodies(
         lastDotSym: 0,
         writeBytesSym: interner.intern("writeBytes"),
         writeToSym: interner.intern("writeTo"),
-        destroySym: interner.intern("__destroy")
+        destroySym: interner.intern("__destroy"),
+        initSym: interner.intern("__init"),
+        initFieldState: List<u8>.new(),
+        initAssignField: NO_ITEM
     }
     defer {
         (move ctx).free()
