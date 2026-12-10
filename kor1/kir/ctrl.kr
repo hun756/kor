@@ -99,6 +99,7 @@ import kir.ctx {
     placeEId,
     pointeeOf,
     ptrIsMut,
+    resultErrTy,
     resultOkTy,
     retOf,
     scalarOf,
@@ -169,6 +170,7 @@ import kir.emit {
     copyAggregate,
     elemPtr,
     emitBswap,
+    emitTrap,
     emitPtrIsNull,
     endRegion,
     ensureErrSlots,
@@ -1145,6 +1147,17 @@ func emitDefers(
         if dnode == NO_NODE {
             continue
         }
+        let bindScopeD: u32 = 0xFFFFFFFF
+        if kind == 1 {
+            let bindSymE = deferBindAt(c, i)
+            if bindSymE != 0 && c.errTy != NO_TY {
+                ensureErrSlots(inout m, inout c)
+                if c.errVal != NO_SLOT {
+                    bindScopeD = bindScope(c)
+                    bindPush(inout c, bindSymE, c.errVal)
+                }
+            }
+        }
         if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
             const _ = lowerBlockNode(
                 inout m,
@@ -1161,6 +1174,9 @@ func emitDefers(
                 dnode,
                 NO_TY,
                 false, mv)
+        }
+        if bindScopeD != 0xFFFFFFFF {
+            bindRestore(inout c, bindScopeD)
         }
     }
 }
@@ -1921,6 +1937,18 @@ func lowerStmtNode(
     }
     if kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt {
         if c.inLoopBodyCb {
+            if kind == NodeKind.BreakStmt {
+                let cbValId = firstChildOf(mv.nodes, stmtId)
+                if cbValId != NO_NODE {
+                    let _cbv = lowerExprNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        cbValId,
+                        NO_TY,
+                        true, mv)
+                }
+            }
             let sigC = constInt(inout m, inout c, i32Of(c), if kind == NodeKind.BreakStmt {
                     1
                 } else {
@@ -2035,7 +2063,32 @@ func lowerStmtNode(
         }
         const childId = firstChildOf(mv.nodes, stmtId)
         if childId != NO_NODE {
-            deferPushNode(inout c, childId, dkind)
+            let bindSymD: u32 = 0
+            if dkind == 1 {
+                let dn = mv.nodes[stmtId.toUsize()]
+                let di = dn.firstTok + 1
+                let dstop = dn.firstTok + dn.tokCount
+                while di < dstop && di < mv.toks.len {
+                    if tokIs(mv.src, mv.toks, di, "(") {
+                        let ni = di + 1
+                        skipTrivia(mv.toks, inout ni)
+                        if ni < dstop && ni < mv.toks.len && mv.toks[ni].kind == TokKind.Ident {
+                            let qi = ni + 1
+                            skipTrivia(mv.toks, inout qi)
+                            if qi < dstop && qi < mv.toks.len && tokIs(mv.src, mv.toks, qi, ")") {
+                                bindSymD = mv.toks[ni].sym
+                            }
+                        }
+                        break
+                    }
+                    di += 1
+                }
+            }
+            if bindSymD != 0 {
+                deferPushNodeBind(inout c, childId, dkind, bindSymD)
+            } else {
+                deferPushNode(inout c, childId, dkind)
+            }
         }
         return badE()
     }
@@ -2601,7 +2654,8 @@ export func lowerExprNode(
                 inout c,
                 inout interner,
                 acc,
-                rightId, mv)
+                rightId,
+                catchBindSymOf(mv, nodeId), mv)
         }
         if strEq(op, "=") && acc.ptr != NO_VAL {
             let peekItem = NO_ITEM
@@ -2669,6 +2723,28 @@ export func lowerExprNode(
             exprPos, mv)
         c.endTok = savedEnd
         return r
+    }
+    if kind == NodeKind.TrapExpr {
+        let tChild = firstChildOf(mv.nodes, nodeId)
+        if tChild != NO_NODE {
+            let _tv = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                tChild,
+                NO_TY,
+                true, mv)
+        }
+        emitTrap(inout m, inout c, 1)
+        let tty: u32 = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+        return valE(tty, zeroOf(inout m, inout c, tty))
+    }
+    if kind == NodeKind.OptFieldExpr || kind == NodeKind.OptCallExpr || kind == NodeKind.OptIndexExpr {
+        return lowerOptChainNode(inout m, inout c, inout interner, nodeId, mv)
     }
     if kind == NodeKind.TryExpr {
         const operandId = firstChildOf(mv.nodes, nodeId)
@@ -3115,12 +3191,235 @@ func lowerCoalesceAggNode(
     return placeE(aggTy, dst, dst, aggTy, true)
 }
 
+func optMemberSymKir(mv: ModView, nodeId: u32, baseId: u32): u32 {
+    const bn = mv.nodes[baseId.toUsize()]
+    let i = bn.firstTok + bn.tokCount
+    let stop = mv.nodes[nodeId.toUsize()].firstTok + mv.nodes[nodeId.toUsize()].tokCount
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "?.") {
+            let ni = i + 1
+            skipTrivia(mv.toks, inout ni)
+            if ni < stop && ni < mv.toks.len {
+                return mv.toks[ni].sym
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+func optFieldAccess(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cur: EVal,
+    mSym: u32, mv: ModView): EVal ! Alloc {
+    let mname: Str = ""
+    if mSym != 0 {
+        mname = interner.resolve(mSym)
+    }
+    if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_ARRAY {
+        if strEq(mname, "len") {
+            return valE(usizeOf(c), constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, cur.ty), 0))
+        }
+    }
+    if mSym != 0 && cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_SLICE {
+        if strEq(mname, "len") {
+            return valE(usizeOf(c), sliceLen(inout m, inout c, cur.v))
+        }
+        if strEq(mname, "ptr") {
+            let pty = internPtr(inout m, sliceElemOf(m, cur.ty), false)
+            return valE(pty, slicePtr(inout m, inout c, cur.v))
+        }
+    }
+    if mSym != 0 && cur.ty != NO_TY && isAggregateKir(m, cur.ty) {
+        let basePtr = if cur.ptr != NO_VAL {
+            cur.ptr
+        } else {
+            cur.v
+        }
+        let fIdx = fieldIndexByName(m, c, cur.ty, mSym)
+        if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+            let fTy = fieldTypeAt(m, cur.ty, fIdx)
+            let fp = fieldPtr(inout m, inout c, basePtr, fIdx, cur.placeMut)
+            if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                return placeE(fTy, fp, fp, fTy, cur.placeMut)
+            }
+            return placeE(fTy, memLoad(inout m, inout c, fp, fTy), fp, fTy, cur.placeMut)
+        }
+    }
+    return withMember(cur, mSym)
+}
+
+func lowerOptChainNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    const kind = node.kind
+    const baseId = firstChildOf(mv.nodes, nodeId)
+    if baseId == NO_NODE {
+        return badE()
+    }
+    let base = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        baseId,
+        NO_TY,
+        true, mv)
+    if base.ty == NO_TY || typeTagOf(m, base.ty) != KTY_OPTION || base.v == NO_VAL {
+        return badE()
+    }
+    const inner = optInnerOf(m, base.ty)
+    const isSome = optionIsSome(inout m, inout c, base.v)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let unwrapped = optionUnwrap(inout m, inout c, base.v)
+    let innerE = valE(inner, unwrapped)
+    if isAggregateKir(m, inner) {
+        innerE = placeE(inner, unwrapped, unwrapped, inner, true)
+    } else if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
+        // Option<Ptr<Agg>> shape (aggregate options travel as payload
+        // pointers): dereference to the aggregate place for field access.
+        let pointee = pointeeOf(m, inner)
+        innerE = placeE(pointee, unwrapped, unwrapped, pointee, true)
+    }
+    let resTy: u32 = NO_TY
+    let thenV: u32 = NO_VAL
+    if kind == NodeKind.OptFieldExpr {
+        let mSymF = optMemberSymKir(mv, nodeId, baseId)
+        let fe = optFieldAccess(inout m, inout c, inout interner, innerE, mSymF, mv)
+        resTy = fe.ty
+        thenV = fe.v
+    } else if kind == NodeKind.OptCallExpr {
+        let mSymC = optMemberSymKir(mv, nodeId, baseId)
+        let callee = withMember(innerE, mSymC)
+        let argListId = nextSiblingOf(mv.nodes, baseId)
+        let res = lowerCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            callee,
+            argListId,
+            NO_TY, mv)
+        resTy = res.ty
+        thenV = res.v
+    } else {
+        let idxId = nextSiblingOf(mv.nodes, baseId)
+        let tagI = typeTagOf(m, inner)
+        if (tagI == KTY_SLICE || tagI == KTY_ARRAY) && idxId != NO_NODE {
+            let utI = usizeOf(c)
+            let elemI = if tagI == KTY_SLICE {
+                sliceElemOf(m, inner)
+            } else {
+                arrayElemOf(m, inner)
+            }
+            let mutI = if tagI == KTY_SLICE {
+                sliceIsMut(m, inner)
+            } else {
+                innerE.placeMut
+            }
+            let baseLenI = if tagI == KTY_SLICE {
+                sliceLen(inout m, inout c, innerE.v)
+            } else {
+                constInt(inout m, inout c, utI, arrayLenOf(m, inner), 0)
+            }
+            let basePtrI = if tagI == KTY_SLICE {
+                slicePtr(inout m, inout c, innerE.v)
+            } else {
+                innerE.v
+            }
+            let idxE = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                idxId,
+                utI,
+                true, mv)
+            let idxV = coerce(inout m, inout c, idxE, utI)
+            boundsCheck(inout m, inout c, idxV, baseLenI)
+            let ep = elemPtr(inout m, inout c, basePtrI, idxV, mutI)
+            resTy = elemI
+            if isAggregateKir(m, elemI) || typeTagOf(m, elemI) == KTY_ARRAY {
+                thenV = ep
+            } else {
+                thenV = memLoad(inout m, inout c, ep, elemI)
+            }
+        }
+    }
+    if resTy == NO_TY {
+        resTy = i32Of(c)
+        if thenV == NO_VAL {
+            thenV = constInt(inout m, inout c, resTy, 0, 0)
+        }
+    }
+    let flat = typeTagOf(m, resTy) == KTY_OPTION
+    let outTy: u32 = if flat {
+        resTy
+    } else {
+        internOption(inout m, resTy)
+    }
+    let someV: u32 = if flat {
+        thenV
+    } else {
+        optionSome(inout m, inout c, thenV, resTy)
+    }
+    setResults2(inout m, thenReg, someV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    let noneV: u32 = if flat {
+        optionNone(inout m, inout c, optInnerOf(m, outTy))
+    } else {
+        optionNone(inout m, inout c, resTy)
+    }
+    setResults2(inout m, elseReg, noneV, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateDegradeAll(inout c)
+    let g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, outTy)
+    c.state = valOf(inout m, g, 1)
+    return valE(outTy, valOf(inout m, g, 0))
+}
+
+func catchBindSymOf(mv: ModView, nodeId: u32): u32 {
+    const n = mv.nodes[nodeId.toUsize()]
+    let i = n.firstTok
+    let stop = n.firstTok + n.tokCount
+    let seenCatch = false
+    while i < stop && i < mv.toks.len {
+        if !seenCatch && tokIs(mv.src, mv.toks, i, "catch") {
+            seenCatch = true
+        } else if seenCatch && tokIs(mv.src, mv.toks, i, "(") {
+            let ni = i + 1
+            skipTrivia(mv.toks, inout ni)
+            if ni < stop && ni < mv.toks.len && mv.toks[ni].kind == TokKind.Ident {
+                let qi = ni + 1
+                skipTrivia(mv.toks, inout qi)
+                if qi < stop && qi < mv.toks.len && tokIs(mv.src, mv.toks, qi, ")") {
+                    return mv.toks[ni].sym
+                }
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
 func lowerCatchNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     lhs: EVal,
-    rightId: u32, mv: ModView): EVal ! Alloc {
+    rightId: u32,
+    bindSym: u32, mv: ModView): EVal ! Alloc {
     if lhs.ty == NO_TY || typeTagOf(m, lhs.ty) != KTY_RESULT {
         return lowerExprNode(
             inout m,
@@ -3141,6 +3440,14 @@ func lowerCatchNode(
         endRegion(inout c)
         c.state = st0
         const elseReg = beginStateRegion(inout m, inout c)
+        if bindSym != 0 {
+            let errKirA = resultErrTy(m, lhs.ty)
+            if errKirA != NO_TY {
+                let eslotA = allocSlotIdx(inout m, inout c, 0, errKirA)
+                storeSlotIdx(inout m, inout c, eslotA, resultUnwrapErr(inout m, inout c, lhs.v))
+                bindPush(inout c, bindSym, eslotA)
+            }
+        }
         const rhs = lowerExprNode(
             inout m,
             inout c,
@@ -3167,6 +3474,14 @@ func lowerCatchNode(
     endRegion(inout c)
     c.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
+    if bindSym != 0 {
+        let errKirB = resultErrTy(m, lhs.ty)
+        if errKirB != NO_TY {
+            let eslotB = allocSlotIdx(inout m, inout c, 0, errKirB)
+            storeSlotIdx(inout m, inout c, eslotB, resultUnwrapErr(inout m, inout c, lhs.v))
+            bindPush(inout c, bindSym, eslotB)
+        }
+    }
     const rhs = lowerExprNode(
         inout m,
         inout c,
@@ -5452,7 +5767,8 @@ func lowerForIterNode(
     forInout: bool,
     iterId: u32,
     bodyId: u32,
-    item: u32, mv: ModView): EVal ! Alloc {
+    item: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
     let it = c.items[item.toUsize()]
     let calleeId = firstChildOf(mv.nodes, iterId)
     let argListId = if calleeId != NO_NODE {
@@ -5866,7 +6182,65 @@ func lowerForIterNode(
         c.state = valOf(inout m, g3, 1)
     }
     c.mayReturn = true
-    return badE()
+    let elseIdIt: u32 = NO_NODE
+    if bodyId != NO_NODE {
+        elseIdIt = nextSiblingOf(mv.nodes, bodyId)
+    }
+    if elseIdIt == NO_NODE || elseIdIt.toUsize() >= mv.nodes.len || mv.nodes[elseIdIt.toUsize()].kind != NodeKind.Block {
+        return badE()
+    }
+    // `for ... else`: the else block runs only on natural completion
+    // (sig 0) and only when no earlier escape is already in flight.
+    let condN = cmpOp(inout m, inout c, KOP_CMP_EQ, sigVal, constInt(inout m, inout c, i32Of(c), 0, 0))
+    let condRun = runCondition(inout m, inout c)
+    let condElse = boolAnd(inout m, inout c, condN, condRun)
+    let stE = c.state
+    let scopeE = bindScope(c)
+    if want == NO_TY {
+        let thenE = beginStateRegion(inout m, inout c)
+        let _evE = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            elseIdIt,
+            NO_TY,
+            false, mv)
+        setResults2(inout m, thenE, c.voidVal, c.state)
+        bindRestore(inout c, scopeE)
+        endRegion(inout c)
+        c.state = stE
+        let elseE = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseE, c.voidVal, c.state)
+        bindRestore(inout c, scopeE)
+        endRegion(inout c)
+        c.state = stE
+        ownedStateDegradeAll(inout c)
+        let gE = gammaVoid(inout m, inout c, condElse, stE, thenE, elseE)
+        c.state = valOf(inout m, gE, 1)
+        return badE()
+    }
+    let thenE2 = beginStateRegion(inout m, inout c)
+    let evE2 = lowerBlockNode(
+        inout m,
+        inout c,
+        inout interner,
+        elseIdIt,
+        want,
+        true, mv)
+    let evcE = coerce(inout m, inout c, evE2, want)
+    setResults2(inout m, thenE2, evcE, c.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.state = stE
+    let elseE2 = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseE2, zeroOf(inout m, inout c, want), c.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.state = stE
+    ownedStateDegradeAll(inout c)
+    let gE2 = gammaTy(inout m, inout c, condElse, stE, thenE2, elseE2, want)
+    c.state = valOf(inout m, gE2, 1)
+    return valE(want, valOf(inout m, gE2, 0))
 }
 
 func lowerForNode(
@@ -5914,7 +6288,7 @@ func lowerForNode(
                     }
                     scanTi += 1
                 }
-                return lowerForIterNode(inout m, inout c, inout interner, nodeId, nameSym, forInout2, iterId, bodyId, iterItem, mv)
+                return lowerForIterNode(inout m, inout c, inout interner, nodeId, nameSym, forInout2, iterId, bodyId, iterItem, want, mv)
             }
         }
     }
