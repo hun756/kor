@@ -384,6 +384,91 @@ func isLinearDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
     return false
 }
 
+func hasDestroyLikeDecl(prog: SemaProgram, itemIdx: u32, dropSym: u32, destroySym: u32): bool {
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        const mit = items[i]
+        if mit.ownerItemIdx == itemIdx && mit.kind == .Func && (mit.nameSym == destroySym || mit.nameSym == dropSym) {
+            return true
+        }
+    }
+    return false
+}
+
+func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, dropSym: u32, destroySym: u32): bool {
+    if depth > 8 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind == HirItemKind.OwnedClass {
+            return true
+        }
+        if it.kind == HirItemKind.Class {
+            if hasDestroyLikeDecl(prog, n.data, dropSym, destroySym) {
+                return true
+            }
+            const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+                prog.fields.len()
+            } else {
+                it.fieldStart + it.fieldCount
+            }
+            for f in it.fieldStart..end {
+                if needsDropDecl(prog, prog.fields.asSlice()[f].tyId, depth + 1, dropSym, destroySym) {
+                    return true
+                }
+            }
+            return false
+        }
+        if it.kind == HirItemKind.SealedStruct {
+            const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+                prog.fields.len()
+            } else {
+                it.fieldStart + it.fieldCount
+            }
+            for f in it.fieldStart..end {
+                const fld = prog.fields.asSlice()[f]
+                if fld.nameSym == 0 && needsDropDecl(prog, fld.tyId, depth + 1, dropSym, destroySym) {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+    if n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind != HirItemKind.SealedStruct {
+            return false
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym == 0 && needsDropDecl(prog, fld.tyId, depth + 1, dropSym, destroySym) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return needsDropDecl(prog, n.inner, depth + 1, dropSym, destroySym)
+    }
+    return false
+}
+
 func isOwnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
     if depth > 16 || ty == TY_NONE {
         return false
@@ -452,6 +537,7 @@ func checkOwnedAndView(
     inout diags: List<SemaDiag>
 ) ! Alloc {
     const dropSym = interner.intern("drop")
+    const destroySym = interner.intern("__destroy")
     const items = prog.items.asSlice()
     for idx in 0..items.len {
         const it = items[idx]
@@ -460,13 +546,29 @@ func checkOwnedAndView(
         } else {
             it.fieldStart + it.fieldCount
         }
-        if it.kind == .OwnedClass {
+        let destroyCount: u32 = 0
+        for m in 0..items.len {
+            const mit0 = items[m]
+            if mit0.ownerItemIdx == idx.toU32() && mit0.kind == .Func && mit0.nameSym == destroySym {
+                destroyCount += 1
+            }
+        }
+        if destroyCount > 1 {
+            diags.push(ownedViewDiag(prog, it, .DuplicateSymbol, destroySym))
+        }
+        if destroyCount >= 1 && (it.kind == .Struct || it.kind == .ViewStruct || it.kind == .LinearClass || it.kind == .Interface) {
+            diags.push(ownedViewDiag(prog, it, .DestroyOnValueStruct, destroySym))
+        }
+        const raiiClass = it.kind == .OwnedClass || (it.kind == .Class && (destroyCount >= 1 || hasDestroyLikeDecl(prog, idx.toU32(), dropSym, destroySym)))
+        if raiiClass {
             for f in it.fieldStart..fend {
                 const fld = prog.fields.asSlice()[f]
                 if isLinearDecl(prog, fld.tyId, 0) {
                     diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
                 }
             }
+        }
+        if it.kind == .OwnedClass {
             // At most one drop; its shape is fixed by the language.
             for m in 0..items.len {
                 const mit = items[m]
@@ -485,7 +587,7 @@ func checkOwnedAndView(
         if it.kind == .ViewStruct {
             for f in it.fieldStart..fend {
                 const fld = prog.fields.asSlice()[f]
-                if isLinearDecl(prog, fld.tyId, 0) || isOwnedDecl(prog, fld.tyId, 0) {
+                if isLinearDecl(prog, fld.tyId, 0) || isOwnedDecl(prog, fld.tyId, 0) || needsDropDecl(prog, fld.tyId, 0, dropSym, destroySym) {
                     diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
                 }
             }
