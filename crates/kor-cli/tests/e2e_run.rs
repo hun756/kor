@@ -1324,7 +1324,7 @@ fn ensure_capi_staticlib() {
 
 /// Builds the Stage-1 kor1 binary from the portable seed: `kor ir build`
 /// links the seed KBC2 into a first compiler, which then compiles the current
-/// `kor1` tree. Stage-0 never parses `kor1/` sources (it graduated to v0.2).
+/// `kor1` tree. Stage-0 never parses `kor1/` sources (it graduated to 0.0.2).
 fn build_kor1_stage1(label: &str) -> PathBuf {
     ensure_capi_staticlib();
     let exe = temp_exe(label);
@@ -2850,10 +2850,10 @@ fn bootstraps_kor1_from_portable_kbc_seed() {
 }
 
 // The self-hosted formatter must be lossless and strictly idempotent over the
-// whole kor1 tree and the v0.2 corpus, and `kor1 check` must render spans in
+// whole kor1 tree and the 0.0.2 corpus, and `kor1 check` must render spans in
 // both its human and machine modes.
 #[test]
-fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
+fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
     let exe = build_kor1_stage1("kor1-fmt-diag");
 
     let fmt_once = |source: &Path| -> String {
@@ -2884,7 +2884,7 @@ fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
     }
     collect_kr(&kor1_root().join("kor1"), &mut sources);
     collect_kr(
-        &kor1_root().join("tests/conformance/v02/positive"),
+        &kor1_root().join("tests/conformance/0.0.2/positive"),
         &mut sources,
     );
     for source in &sources {
@@ -2897,9 +2897,9 @@ fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
     }
     assert!(checked >= 40, "formatted only {checked} files");
 
-    // v0.2 syntax survives byte-for-byte where it is literal text.
+    // 0.0.2 syntax survives byte-for-byte where it is literal text.
     let fmt_fixture =
-        kor1_root().join("tests/conformance/v02/positive/fmt_numbers_and_edge_cases/main.kr");
+        kor1_root().join("tests/conformance/0.0.2/positive/fmt_numbers_and_edge_cases/main.kr");
     let fmt_text = fmt_once(&fmt_fixture);
     assert!(
         fmt_text.contains(
@@ -2910,8 +2910,8 @@ fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
     let fs_text = fmt_once(&kor1_root().join("kor1/sys/fs.kr"));
     assert!(fs_text.contains("u8 ro*"), "{fs_text}");
 
-    // A deliberately messy v0.2 file: format, then prove the comments and the
-    // v0.2 syntax survived and the formatted program still runs.
+    // A deliberately messy 0.0.2 file: format, then prove the comments and the
+    // 0.0.2 syntax survived and the formatted program still runs.
     let ugly = scratch.join("ugly.kr");
     std::fs::write(
         &ugly,
@@ -2948,7 +2948,7 @@ fn formats_kor1_and_v02_corpus_idempotently_and_renders_spans() {
     // Rich diagnostics keep the span: header, arrow, line:col, source line and
     // carets; `--machine` keeps the single-line contract the harness parses.
     let fixture_dir =
-        kor1_root().join("tests/conformance/v02/compile_fail/fmt_intlit_precision_err");
+        kor1_root().join("tests/conformance/0.0.2/compile_fail/fmt_intlit_precision_err");
     let copied = scratch.join("rich");
     copy_sanitized(&fixture_dir, &copied);
     let target = copied.join("main.kr");
