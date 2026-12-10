@@ -342,6 +342,11 @@ func typeSpanEnd(src: Str, toks: Token[], from: usize, limit: usize): usize {
     }
     let depth: i32 = 0
     let i = from
+    let parenStart = false
+    let firstTok = nextSig(toks, from)
+    if firstTok < stop && tokIs(src, toks, firstTok, "(") {
+        parenStart = true
+    }
     while i < stop {
         const d = delimDelta(src, toks, i)
         if d != 0 {
@@ -349,6 +354,10 @@ func typeSpanEnd(src: Str, toks: Token[], from: usize, limit: usize): usize {
             if depth < 0 {
                 depth = 0
             }
+            i += 1
+            continue
+        }
+        if depth == 0 && parenStart && tokIs(src, toks, i, "=>") {
             i += 1
             continue
         }
@@ -372,7 +381,9 @@ func unknownSpec(): TypeRefSpec => TypeRefSpec {
     hasOption: false,
     isUnknown: true,
     argStart: 0,
-    argCount: 0
+    argCount: 0,
+    isFn: false,
+    fnRetSpec: 0xFFFFFFFF
 }
 
 // Mirrors the TypeRef production (QualIdent TypeArgList? TypeSuffix*).
@@ -380,6 +391,35 @@ func pushUnknownSpec(inout prog: SemaProgram): u32 ! Alloc {
     const idx = prog.typeSpecs.len().toU32()
     prog.typeSpecs.push(unknownSpec())
     return idx
+}
+
+func fnParamSpecOf(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    let tyFrom = nextSig(toks, from)
+    if tyFrom < to && (tokIs(src, toks, tyFrom, "in") || tokIs(src, toks, tyFrom, "inout") || tokIs(src, toks, tyFrom, "move")) {
+        tyFrom = nextSig(toks, tyFrom + 1)
+    }
+    let depth: i32 = 0
+    let i = tyFrom
+    while i < to {
+        if tokIs(src, toks, i, "<") || tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") {
+            depth += 1
+        } else if tokIs(src, toks, i, ">") || tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(src, toks, i, ":") {
+            tyFrom = nextSig(toks, i + 1)
+            break
+        }
+        i += 1
+    }
+    return pushTypeSpec(src, toks, tyFrom, to, inout prog)
 }
 
 export func pushTypeSpec(
@@ -395,7 +435,70 @@ export func pushTypeSpec(
         to
     }
     const headTok = nextSig(toks, from)
-    if headTok >= stop || !isTypeTok(toks[headTok]) {
+    if headTok >= stop {
+        return pushUnknownSpec(inout prog)
+    }
+    if tokIs(src, toks, headTok, "(") {
+        const close = matchDelim(src, toks, headTok, stop, "(", ")")
+        if close >= toks.len {
+            return pushUnknownSpec(inout prog)
+        }
+        const arrow = nextSig(toks, close + 1)
+        if arrow >= stop || !tokIs(src, toks, arrow, "=>") {
+            return pushUnknownSpec(inout prog)
+        }
+        let paramIds = List<u32>.withCapacity(4)
+        defer {
+            (move paramIds).free()
+        }
+        let depth: i32 = 0
+        let segFrom = nextSig(toks, headTok + 1)
+        let ai = headTok + 1
+        while ai < close {
+            if tokIs(src, toks, ai, "<") || tokIs(src, toks, ai, "(") || tokIs(src, toks, ai, "[") {
+                depth += 1
+            } else if tokIs(src, toks, ai, ">") || tokIs(src, toks, ai, ")") || tokIs(src, toks, ai, "]") {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokIs(src, toks, ai, ",") {
+                if segFrom < ai {
+                    paramIds.push(fnParamSpecOf(src, toks, segFrom, ai, inout prog))
+                }
+                segFrom = nextSig(toks, ai + 1)
+            }
+            ai += 1
+        }
+        if segFrom < close {
+            paramIds.push(fnParamSpecOf(src, toks, segFrom, close, inout prog))
+        }
+        const retSpec = pushTypeSpec(src, toks, nextSig(toks, arrow + 1), stop, inout prog)
+        const fnArgStart = prog.typeArgSpecs.len()
+        const fnArgCount = paramIds.len()
+        const pslice = paramIds.asSlice()
+        for k in 0..pslice.len {
+            prog.typeArgSpecs.push(pslice[k])
+        }
+        const fidx = prog.typeSpecs.len().toU32()
+        prog.typeSpecs.push(TypeRefSpec {
+                baseSym: 0,
+                hasSlice: false,
+                sliceMut: false,
+                hasArray: false,
+                arrLen: 0,
+                arrLenSym: 0,
+                hasPtr: false,
+                ptrMut: false,
+                hasOption: false,
+                isUnknown: false,
+                argStart: fnArgStart,
+                argCount: fnArgCount,
+                isFn: true,
+                fnRetSpec: retSpec
+            })
+        return fidx
+    }
+    if !isTypeTok(toks[headTok]) {
         return pushUnknownSpec(inout prog)
     }
     let head = headTok
@@ -554,7 +657,9 @@ export func pushTypeSpec(
             hasOption,
             isUnknown: false,
             argStart,
-            argCount
+            argCount,
+            isFn: false,
+            fnRetSpec: 0xFFFFFFFF
         })
     return idx
 }
@@ -950,7 +1055,9 @@ func scanFieldMember(
                     hasOption: false,
                     isUnknown: false,
                     argStart: 0,
-                    argCount: 0
+                    argCount: 0,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF
                 })
         }
     }

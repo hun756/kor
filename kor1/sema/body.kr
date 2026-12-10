@@ -3,6 +3,7 @@ module sema.body
 
 import hir.types {
     FN_INIT,
+    FN_ITER,
     HirItemKind,
     LAYOUT_PACKED,
     Visibility,
@@ -31,6 +32,9 @@ import sema.bctx {
     allInitFieldsReady,
     blankE,
     boolE,
+    captureModeForTy,
+    recordCapture,
+    upgradeCapture,
     boundIfaceOf,
     castTy,
     checkFmtSpecForTy,
@@ -120,9 +124,13 @@ import sema.check { resolveTypeRefNode }
 import sema.effects {
     EFF_ALLOC,
     EFF_IO,
+    effectBit,
 }
 
 import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
     SemaProgram,
     boundIfaceOfItem,
 }
@@ -155,6 +163,7 @@ import std.list { List }
 
 import std.str {
     Str,
+    StrBuf,
     strEq,
 }
 
@@ -310,6 +319,9 @@ func walkExprNode(
         inner.bare = false
         return inner
     }
+    if kind == NodeKind.ClosureExpr {
+        return walkClosureNode(inout prog, inout interner, inout c, exprId)
+    }
     if kind == NodeKind.ArrayLitExpr {
         const elems = childList(c, exprId)
         defer {
@@ -424,6 +436,9 @@ func walkExprNode(
         }
         let lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
         c.initAssignField = savedAssignField
+        if isAssignOp(op) && lhs.sym != 0 {
+            upgradeCapture(inout c, lhs.sym)
+        }
         const lhsDot = c.lastDotSym
         c.lastDotSym = 0
         if isCmpOp(op) && kindOf(c, lhs.ty) == TyKind.Enum && c.nodes[rhsId.toUsize()].kind == NodeKind.DotVariantExpr {
@@ -781,6 +796,9 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
     const ln = findLocal(c, sym)
     if ln < c.localTop {
         const v = c.locals.asSlice()[ln]
+        if c.capCloId != 0xFFFFFFFF && c.capBarrier >= 0 && ln.toI32() < c.capBarrier {
+            recordCapture(inout c, sym, v.tyId, captureModeForTy(c, v.tyId, c.capIsMove), ln.toU32())
+        }
         if v.state == .Dangling {
             emitTok(inout c, .SliceEscape, sym, idx)
         }
@@ -1589,6 +1607,38 @@ func joinIfStates(
 }
 
 // ------------------------------------------------------------------ calls
+func checkFnSigCompat(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    expTy: TyId,
+    paramTys: TyId[],
+    retTy: TyId,
+    effMask: u32,
+    at: usize,
+    subjectSym: u32
+) ! Alloc {
+    if kindOf(c, expTy) != TyKind.FnType {
+        return
+    }
+    let sig = prog.pool.fnSigOf(expTy)
+    if paramTys.len != sig.paramCount.toUsize() {
+        emitTok(inout c, .TypeMismatch, subjectSym, at)
+        return
+    }
+    for pi in 0..paramTys.len {
+        let expP = prog.pool.fnParamAt(expTy, pi)
+        if !isVague(c, expP) && !isVague(c, paramTys[pi]) && !compat(inout prog, c, expP, paramTys[pi]) {
+            emitTok(inout c, .TypeMismatch, subjectSym, at)
+        }
+    }
+    if !isVague(c, sig.retTy) && !isVague(c, retTy) && !compat(inout prog, c, sig.retTy, retTy) {
+        emitTok(inout c, .TypeMismatch, subjectSym, at)
+    }
+    if (effMask & ~sig.effMask) != 0 {
+        emitTok(inout c, .UnhandledEffect, subjectSym, at)
+    }
+}
+
 func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -1651,6 +1701,7 @@ func walkCallNode(
         (move valTy).free()
     }
     if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].recvMode == .Inout && callee.sym != 0 {
+        upgradeCapture(inout c, callee.sym)
         inoutRoots.push(callee.sym)
         inoutMembers.push(if callee.member != 0 && !c.items[itemIdx.toUsize()].isStatic {
                 0
@@ -1756,7 +1807,24 @@ func walkCallNode(
                     emitTok(inout c, .TypeMismatch, callee.sym, at)
                 }
             } else {
+                let mappedP0: i32 = if ai < mapParam.len() {
+                    mapParam.asSlice()[ai]
+                } else {
+                    -1
+                }
+                const savedExp = c.expectedFnTy
+                if argNode.kind == NodeKind.ClosureExpr && mappedP0 >= 0 && itemIdx != NO_ITEM {
+                    const callItem0 = c.items[itemIdx.toUsize()]
+                    let pidx0 = callItem0.paramStart + mappedP0.toUsize()
+                    if pidx0 < paramSpan(c, callItem0) {
+                        let pty0 = c.params[pidx0].tyId
+                        if kindOf(c, pty0) == TyKind.FnType {
+                            c.expectedFnTy = pty0
+                        }
+                    }
+                }
                 arg = walkExprNode(inout prog, inout interner, inout c, argId)
+                c.expectedFnTy = savedExp
             }
             if isFmtTo && argc == 0 {
                 fmtWriter = arg
@@ -1782,7 +1850,50 @@ func walkCallNode(
                 if itemIdx == NO_ITEM {
                     checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
                 } else if mappedP >= 0 {
-                    checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                    const callItemC = c.items[itemIdx.toUsize()]
+                    let pidxC = callItemC.paramStart + mappedP.toUsize()
+                    let ptyC: TyId = TY_NONE
+                    if pidxC < paramSpan(c, callItemC) {
+                        ptyC = c.params[pidxC].tyId
+                    }
+                    if kindOf(c, ptyC) == TyKind.FnType && argNode.kind == NodeKind.ClosureExpr {
+                        // Bidirectionally checked against the expected FnType during the walk.
+                    } else if kindOf(c, ptyC) == TyKind.FnType && kindOf(c, arg.ty) == TyKind.Closure {
+                        const cid = poolGet(c, arg.ty).data
+                        if cid.toUsize() < prog.cloParamTy.len() {
+                            let tmpTys = List<TyId>.new()
+                            defer {
+                                (move tmpTys).free()
+                            }
+                            let cstart = prog.cloParamStart.asSlice()[cid.toUsize()]
+                            let ccount = prog.cloParamCount.asSlice()[cid.toUsize()]
+                            for qi in 0..ccount {
+                                tmpTys.push(prog.cloParamTy.asSlice()[cstart + qi])
+                            }
+                            let cloRetC = prog.cloRetTy.asSlice()[cid.toUsize()]
+                            let cloEffC = prog.cloEffMask.asSlice()[cid.toUsize()]
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys.asSlice(), cloRetC, cloEffC, at, arg.sym)
+                        }
+                    } else if kindOf(c, ptyC) == TyKind.FnType && arg.sym != 0 && arg.member == 0 && arg.typeName == NO_ITEM {
+                        let fitem = findAnyTopItem(c, arg.sym)
+                        if fitem != NO_ITEM && c.items[fitem.toUsize()].kind == HirItemKind.Func {
+                            let fit = c.items[fitem.toUsize()]
+                            let tmpTys2 = List<TyId>.new()
+                            defer {
+                                (move tmpTys2).free()
+                            }
+                            for qi in 0..fit.paramCount {
+                                tmpTys2.push(c.params[fit.paramStart + qi].tyId)
+                            }
+                            let fitRet = fit.retTy
+                            let fitEff = fit.declaredEff
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitRet, fitEff, at, arg.sym)
+                        } else {
+                            checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                        }
+                    } else {
+                        checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                    }
                 }
             }
             let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
@@ -1810,6 +1921,7 @@ func walkCallNode(
                 }
             }
             if isInoutArg {
+                upgradeCapture(inout c, arg.sym)
                 let idxCode: u32 = NO_IDX_CODE
                 const argStop = nodeEnd(argNode)
                 for t in argStart..argStop {
@@ -1935,6 +2047,261 @@ func walkCallNode(
         argc,
         at
     )
+}
+
+func closureEffOf(c: BCtx, nodeId: u32): u32 {
+    const effId = findChildKind(c.nodes, nodeId, NodeKind.EffectClause)
+    if effId == NO_NODE {
+        return 0
+    }
+    const en = c.nodes[effId.toUsize()]
+    let eff: u32 = 0
+    let signAdd = true
+    let i = en.firstTok
+    let stop = en.firstTok + en.tokCount
+    while i < stop && i < c.toks.len {
+        if tokIs(c.src, c.toks, i, "!") {
+            signAdd = true
+        } else if tokIs(c.src, c.toks, i, "+") {
+            signAdd = true
+        } else if tokIs(c.src, c.toks, i, "-") {
+            signAdd = false
+        } else if c.toks[i].kind == TokKind.Ident || c.toks[i].kind == TokKind.Keyword {
+            const bit = effectBit(tokText(c.src, c.toks[i]))
+            if signAdd {
+                eff = eff | bit
+            } else {
+                eff = eff & ~bit
+            }
+        }
+        i += 1
+    }
+    return eff
+}
+
+func walkClosureNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    nodeId: u32
+): EInfo ! Alloc {
+    const node = c.nodes[nodeId.toUsize()]
+    const isMove = tokIs(c.src, c.toks, node.firstTok, "move")
+    const cloId = prog.cloModIdx.len().toU32()
+    prog.cloModIdx.push(c.modIdx)
+    prog.cloNodeId.push(nodeId)
+    prog.cloOwnerFuncItem.push(c.itemIdx)
+    prog.cloIsMove.push(isMove)
+    prog.cloNameSym.push(0)
+    prog.cloParamStart.push(prog.cloParamNameSym.len())
+    prog.cloParamCount.push(0)
+    prog.cloRetTy.push(TY_UNKNOWN)
+    prog.cloErrTy.push(TY_NONE)
+    prog.cloEffMask.push(0)
+    prog.cloCapStart.push(0)
+    prog.cloCapCount.push(0)
+    prog.cloHasRef.push(false)
+    const expected = c.expectedFnTy
+    let expParamCount: usize = 0
+    let expRet: TyId = TY_NONE
+    let expEff: u32 = 0
+    if expected != TY_NONE && kindOf(c, expected) == TyKind.FnType {
+        expParamCount = prog.pool.fnParamCount(expected)
+        let esig = prog.pool.fnSigOf(expected)
+        expRet = esig.retTy
+        expEff = esig.effMask
+    }
+    const outerTop = c.localTop
+    const savedBarrier = c.capBarrier
+    const savedCloId = c.capCloId
+    const savedIsMove = c.capIsMove
+    const savedRetTy = c.fnRetTy
+    const savedEff = c.fnDeclaredEff
+    const savedDepth = c.depth
+    const capBase = c.capSyms.len()
+    c.capBarrier = outerTop.toI32()
+    c.capCloId = cloId
+    c.capIsMove = isMove
+    let paramCount: usize = 0
+    const plId = findChildKind(c.nodes, nodeId, NodeKind.ClosureParamList)
+    if plId != NO_NODE {
+        let pc = firstChildOf(c.nodes, plId)
+        while pc != NO_NODE {
+            const pn = c.nodes[pc.toUsize()]
+            if pn.kind == NodeKind.ClosureParam {
+                let nameSym: u32 = 0
+                let nameTok: usize = pn.firstTok
+                let mode: u32 = 0
+                let i = pn.firstTok
+                let stop2 = pn.firstTok + pn.tokCount
+                while i < stop2 && i < c.toks.len {
+                    if tokIs(c.src, c.toks, i, "inout") {
+                        mode = 1
+                    } else if tokIs(c.src, c.toks, i, "move") {
+                        mode = 2
+                    }
+                    if nameSym == 0 && c.toks[i].kind == TokKind.Ident {
+                        nameSym = c.toks[i].sym
+                        nameTok = i
+                    }
+                    i += 1
+                }
+                let ty: TyId = TY_UNKNOWN
+                const trId = findChildKind(c.nodes, pc, NodeKind.TypeRef)
+                if trId != NO_NODE {
+                    ty = resolveTypeRefNode(inout prog, c.src, c.toks, c.nodes, trId.toUsize(), c.itemIdx, inout interner)
+                    refreshPool(inout prog, inout c)
+                } else if expected != TY_NONE && kindOf(c, expected) == TyKind.FnType && paramCount < expParamCount {
+                    ty = prog.pool.fnParamAt(expected, paramCount)
+                }
+                prog.cloParamNameSym.push(nameSym)
+                prog.cloParamMode.push(mode)
+                prog.cloParamTy.push(ty)
+                if nameSym != 0 {
+                    bindLocal(inout c, nameSym, ty, mode != 0, .Local, c.toks[nameTok].start)
+                }
+                paramCount += 1
+            }
+            pc = nextSiblingOf(c.nodes, pc)
+        }
+    }
+    let _ = prog.cloParamCount.set(cloId.toUsize(), paramCount)
+    const cloEff = closureEffOf(c, nodeId)
+    let _ = prog.cloEffMask.set(cloId.toUsize(), cloEff)
+    c.fnDeclaredEff = cloEff
+    let explicitRet: TyId = TY_NONE
+    const rtId = findChildKind(c.nodes, nodeId, NodeKind.ReturnType)
+    if rtId != NO_NODE {
+        const trId2 = findChildKind(c.nodes, rtId, NodeKind.TypeRef)
+        if trId2 != NO_NODE {
+            explicitRet = resolveTypeRefNode(inout prog, c.src, c.toks, c.nodes, trId2.toUsize(), c.itemIdx, inout interner)
+            refreshPool(inout prog, inout c)
+        }
+    }
+    let retTy: TyId = TY_UNKNOWN
+    if explicitRet != TY_NONE {
+        retTy = explicitRet
+    } else if expRet != TY_NONE {
+        retTy = expRet
+    }
+    c.fnRetTy = retTy
+    c.depth += 1
+    let bodyTy: TyId = TY_UNKNOWN
+    let child = firstChildOf(c.nodes, nodeId)
+    let lastChild: u32 = NO_NODE
+    while child != NO_NODE {
+        lastChild = child
+        child = nextSiblingOf(c.nodes, child)
+    }
+    if lastChild != NO_NODE {
+        if c.nodes[lastChild.toUsize()].kind == NodeKind.Block {
+            const r = walkBlockNode(inout prog, inout interner, inout c, lastChild)
+            bodyTy = r.ty
+            if explicitRet == TY_NONE && expRet == TY_NONE {
+                retTy = if r.ty == TY_NONE {
+                    TY_VOID
+                } else {
+                    r.ty
+                }
+            }
+        } else {
+            const v = walkExprNode(inout prog, inout interner, inout c, lastChild)
+            bodyTy = v.ty
+            if explicitRet == TY_NONE && expRet == TY_NONE {
+                retTy = v.ty
+            }
+        }
+    }
+    c.depth = savedDepth
+    if explicitRet != TY_NONE && bodyTy != TY_UNKNOWN && bodyTy != TY_NONE && !isVague(c, bodyTy) {
+        if !compat(inout prog, c, explicitRet, bodyTy) {
+            emitTok(inout c, .TypeMismatch, 0, node.firstTok)
+        }
+    }
+    if expected != TY_NONE && kindOf(c, expected) == TyKind.FnType {
+        if paramCount != expParamCount {
+            emitTok(inout c, .TypeMismatch, 0, node.firstTok)
+        }
+        for pi in 0..paramCount {
+            if pi < expParamCount {
+                let cloTyP = prog.cloParamTy.asSlice()[prog.cloParamStart.asSlice()[cloId.toUsize()] + pi]
+                let expTyP = prog.pool.fnParamAt(expected, pi)
+                if !isVague(c, cloTyP) && !isVague(c, expTyP) && !compat(inout prog, c, expTyP, cloTyP) {
+                    emitTok(inout c, .TypeMismatch, 0, node.firstTok)
+                }
+            }
+        }
+        if expRet != TY_NONE && retTy != TY_UNKNOWN && !isVague(c, retTy) && !compat(inout prog, c, expRet, retTy) {
+            emitTok(inout c, .TypeMismatch, 0, node.firstTok)
+        }
+        if (cloEff & ~expEff) != 0 {
+            emitTok(inout c, .UnhandledEffect, 0, node.firstTok)
+        }
+    }
+    for ci in capBase..c.capSyms.len() {
+        if c.capModes.asSlice()[ci] == CAP_MOVE {
+            let capTyM = c.capTys.asSlice()[ci]
+            if isLinearTy(c, capTyM) || isMoveOnlyTy(c, capTyM) {
+                noteConsume(inout c, c.capSlots.asSlice()[ci].toUsize())
+            }
+        }
+    }
+    let capStart = prog.cloCapSym.len()
+    let hasRef = false
+    for ci in capBase..c.capSyms.len() {
+        let cm = c.capModes.asSlice()[ci]
+        if cm == CAP_REF_IN || cm == CAP_REF_INOUT {
+            hasRef = true
+        }
+        prog.cloCapSym.push(c.capSyms.asSlice()[ci])
+        prog.cloCapTy.push(c.capTys.asSlice()[ci])
+        prog.cloCapMode.push(cm)
+    }
+    let _ = prog.cloCapStart.set(cloId.toUsize(), capStart)
+    let _ = prog.cloCapCount.set(cloId.toUsize(), c.capSyms.len() - capBase)
+    let _ = prog.cloHasRef.set(cloId.toUsize(), hasRef)
+    let _ = prog.cloRetTy.set(cloId.toUsize(), retTy)
+    let buf = StrBuf.new()
+    buf.pushStr("__clo_")
+    let mid = c.modIdx
+    let mdone = false
+    while !mdone {
+        let mdig = mid % 10
+        let mch: u8 = mdig.toU8()
+        buf.pushByte(mch + 48)
+        mid = mid / 10
+        if mid == 0 {
+            mdone = true
+        }
+    }
+    buf.pushByte(95)
+    let cid = cloId
+    let cdone = false
+    while !cdone {
+        let mdig2 = cid % 10
+        let mch2: u8 = mdig2.toU8()
+        buf.pushByte(mch2 + 48)
+        cid = cid / 10
+        if cid == 0 {
+            cdone = true
+        }
+    }
+    let cloName = interner.intern(buf.asStr())
+    (move buf).free()
+    let _ = prog.cloNameSym.set(cloId.toUsize(), cloName)
+    c.capSyms.truncate(capBase)
+    c.capTys.truncate(capBase)
+    c.capModes.truncate(capBase)
+    c.capSlots.truncate(capBase)
+    c.capBarrier = savedBarrier
+    c.capCloId = savedCloId
+    c.capIsMove = savedIsMove
+    c.fnRetTy = savedRetTy
+    c.fnDeclaredEff = savedEff
+    c.localTop = outerTop
+    const cloTy = prog.pool.internClosure(cloId)
+    refreshPool(inout prog, inout c)
+    return litE(cloTy)
 }
 
 func walkStructLitNode(
@@ -2143,6 +2510,33 @@ func walkStmtNode(
     if kind == NodeKind.ForStmt {
         return walkForNode(inout prog, inout interner, inout c, stmtId)
     }
+    if kind == NodeKind.YieldStmt {
+        const kwIdx = node.firstTok
+        let isIter = false
+        if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].fnFlags & FN_ITER) != 0 {
+            isIter = true
+        }
+        if !isIter {
+            emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        }
+        const exprId = firstChildOf(c.nodes, stmtId)
+        if exprId != NO_NODE {
+            let nextTok = kwIdx + 1
+            skipTrivia(c.toks, inout nextTok)
+            let yieldInout = nextTok < c.toks.len && tokIs(c.src, c.toks, nextTok, "inout")
+            const v = walkExprNode(inout prog, inout interner, inout c, exprId)
+            if isIter {
+                if yieldInout {
+                    if !v.placeRoot && v.sym == 0 {
+                        emitTok(inout c, .TypeMismatch, v.sym, kwIdx)
+                    }
+                } else if c.fnRetTy != TY_UNKNOWN && !isVague(c, v.ty) && !compat(inout prog, c, c.fnRetTy, v.ty) {
+                    emitTok(inout c, .TypeMismatch, v.sym, kwIdx)
+                }
+            }
+        }
+        return noDiv()
+    }
     if kind == NodeKind.IfExpr {
         const r = walkIfNode(inout prog, inout interner, inout c, stmtId)
         return SRes { ty: TY_NONE, diverges: r.diverges }
@@ -2224,7 +2618,12 @@ func walkVarNode(
         if annTy == TY_NONE && tokIs(c.src, c.toks, c.nodes[initId.toUsize()].firstTok, ".") {
             emitTok(inout c, .TypeMismatch, nameSym, c.nodes[initId.toUsize()].firstTok)
         }
+        const savedExpV = c.expectedFnTy
+        if kindOf(c, annTy) == TyKind.FnType {
+            c.expectedFnTy = annTy
+        }
         const init = walkExprNode(inout prog, inout interner, inout c, initId)
+        c.expectedFnTy = savedExpV
         initTy = init.ty
         initProv = init.prov
         if isPinnedTy(c, init.ty) && !init.isFreshInit {
@@ -2242,7 +2641,14 @@ func walkVarNode(
                 }
             }
         }
-        if annTy != TY_NONE && annTy != TY_UNKNOWN && !compat(
+        if annTy != TY_NONE && annTy != TY_UNKNOWN && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
+            // Bidirectionally checked against the annotated FnType during the walk.
+        } else if kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.FnType {
+            // Identical FnType ids are compatible; differing sigs are not.
+            if annTy != initTy {
+                emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
+            }
+        } else if annTy != TY_NONE && annTy != TY_UNKNOWN && !compat(
             inout prog,
             c,
             annTy,
@@ -2251,7 +2657,9 @@ func walkVarNode(
             emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
         }
     }
-    const declared = if annTy != TY_NONE {
+    const declared = if annTy != TY_NONE && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
+        initTy
+    } else if annTy != TY_NONE {
         annTy
     } else {
         initTy
@@ -2289,7 +2697,16 @@ func walkReturnNode(
     }
     if exprId != NO_NODE {
         hasVal = true
+        if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].fnFlags & FN_ITER) != 0 {
+            emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        }
         const v = walkExprNode(inout prog, inout interner, inout c, exprId)
+        if kindOf(c, v.ty) == TyKind.Closure {
+            const cid9 = poolGet(c, v.ty).data
+            if cid9.toUsize() < prog.cloHasRef.len() && prog.cloHasRef.asSlice()[cid9.toUsize()] {
+                emitTok(inout c, .ScopedClosureEscape, v.sym, kwIdx)
+            }
+        }
         if isPinnedTy(c, v.ty) {
             emitTok(inout c, .MoveOfPinnedClass, v.sym, kwIdx)
         }
@@ -2297,7 +2714,9 @@ func walkReturnNode(
             emitTok(inout c, .UnhandledErrorCall, 0, kwIdx)
         }
         if c.fnRetTy != TY_VOID {
-            if !compat(inout prog, c, c.fnRetTy, v.ty) {
+            if kindOf(c, c.fnRetTy) == TyKind.FnType && kindOf(c, v.ty) == TyKind.Closure {
+                // Scoped-escape check above is the only diagnostic for this shape.
+            } else if !compat(inout prog, c, c.fnRetTy, v.ty) {
                 emitTok(inout c, .TypeMismatch, 0, kwIdx)
             }
             const valueTy = isSlicey(c, v.ty) || isPtrTy(c, v.ty) || strLike(c, v.ty)
@@ -2311,7 +2730,13 @@ func walkReturnNode(
         }
     }
     if !hasVal && c.fnRetTy != TY_VOID && c.fnRetTy != TY_UNKNOWN {
-        emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        let iterBareOk = false
+        if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].fnFlags & FN_ITER) != 0 {
+            iterBareOk = true
+        }
+        if !iterBareOk {
+            emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        }
     }
     return SRes { ty: TY_NONE, diverges: true }
 }
@@ -2404,17 +2829,36 @@ func walkForNode(
     }
     const iterId = firstChildOf(c.nodes, stmtId)
     let bodyId: u32 = NO_NODE
+    let bindTy: TyId = TY_UNKNOWN
+    let forInout = false
+    if node.firstTok + 1 < c.toks.len {
+        let afterFor = node.firstTok + 1
+        skipTrivia(c.toks, inout afterFor)
+        if afterFor < c.toks.len && tokIs(c.src, c.toks, afterFor, "inout") {
+            forInout = true
+        }
+    }
     if iterId != NO_NODE {
         if c.nodes[iterId.toUsize()].kind == NodeKind.Block {
             bodyId = iterId
         } else {
+            if c.nodes[iterId.toUsize()].kind == NodeKind.CallExpr {
+                const calleeId = firstChildOf(c.nodes, iterId)
+                if calleeId != NO_NODE {
+                    let calleeE = walkExprNode(inout prog, inout interner, inout c, calleeId)
+                    let calleeItem = resolveCallee(c, calleeE)
+                    if calleeItem != NO_ITEM && calleeItem.toUsize() < c.items.len && (c.items[calleeItem.toUsize()].fnFlags & FN_ITER) != 0 {
+                        bindTy = c.items[calleeItem.toUsize()].retTy
+                    }
+                }
+            }
             const _ = walkExprNode(inout prog, inout interner, inout c, iterId)
             bodyId = nextSiblingOf(c.nodes, iterId)
         }
     }
     const outerTop = c.localTop
     if nameSym != 0 {
-        bindLocal(inout c, nameSym, TY_UNKNOWN, false, .Global, bindByte)
+        bindLocal(inout c, nameSym, bindTy, forInout, .Global, bindByte)
     }
     walkLoopBodyNode(inout prog, inout interner, inout c, bodyId)
     c.localTop = outerTop
@@ -3102,7 +3546,15 @@ export func checkModuleBodies(
         destroySym: interner.intern("__destroy"),
         initSym: interner.intern("__init"),
         initFieldState: List<u8>.new(),
-        initAssignField: NO_ITEM
+        initAssignField: NO_ITEM,
+        capBarrier: -1,
+        capCloId: 0xFFFFFFFF,
+        capIsMove: false,
+        capSyms: List<u32>.new(),
+        capTys: List<TyId>.new(),
+        capModes: List<u32>.new(),
+        capSlots: List<u32>.new(),
+        expectedFnTy: TY_NONE
     }
     defer {
         (move ctx).free()
