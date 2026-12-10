@@ -65,6 +65,7 @@ import kir.ctx {
 }
 
 import kir.layout {
+    alignUp,
     fieldOffsetOf,
     typeAlignOf,
     typeSizeOf,
@@ -79,6 +80,8 @@ import kir.types {
     KOP_CMP_NE,
     KOP_CONST_BOOL,
     KOP_CONST_FLOAT,
+    KOP_BIT_AND,
+    KOP_BIT_OR,
     KOP_CONST_INT,
     KOP_ELEM_PTR,
     KOP_EXTERN_CALL,
@@ -101,6 +104,9 @@ import kir.types {
     KOP_RESULT_ERR,
     KOP_RESULT_IS_OK,
     KOP_RESULT_OK,
+    KOP_SHL_EXACT,
+    KOP_SHR_EXACT,
+    KOP_SUB_WRAP,
     KOP_RESULT_UNWRAP_ERR,
     KOP_RESULT_UNWRAP_OK,
     KOP_SLICE_BOUNDS_CHECK,
@@ -120,6 +126,9 @@ import kir.types {
     KTY_SLICE,
     KTY_STATE,
     KTY_STRUCT,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
     KirLambdaRec,
     KirModule,
     KirNodeRec,
@@ -165,7 +174,9 @@ export func baseRec(
     listBStart: 0,
     listBCount: 0,
     listCStart: 0,
-    listCCount: 0
+    listCCount: 0,
+    layoutKind: 0,
+    cacheAligned: false
 }
 
 export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirTypeRec => KirTypeRec {
@@ -181,7 +192,27 @@ export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirT
     listBStart: lb,
     listBCount: lbc,
     listCStart: 0,
-    listCCount: 0
+    listCCount: 0,
+    layoutKind: r.layoutKind,
+    cacheAligned: r.cacheAligned
+}
+
+export func withLayout(r: KirTypeRec, layoutKind: u32, cacheAligned: bool): KirTypeRec => KirTypeRec {
+    tag: r.tag,
+    a: r.a,
+    b: r.b,
+    c: r.c,
+    d: r.d,
+    w: r.w,
+    nameSym: r.nameSym,
+    listAStart: r.listAStart,
+    listACount: r.listACount,
+    listBStart: r.listBStart,
+    listBCount: r.listBCount,
+    listCStart: r.listCStart,
+    listCCount: r.listCCount,
+    layoutKind,
+    cacheAligned
 }
 
 // KOP ordering is a linear first-wins scan, exactly kor_kir::KirBuilder's
@@ -254,7 +285,7 @@ func internRec(inout m: KirModule, rec: KirTypeRec): u32 ! Alloc {
     return insertIndexedType(inout m, h, rec)
 }
 
-func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount
+func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount && x.layoutKind == y.layoutKind && x.cacheAligned == y.cacheAligned
 
 export func internSlice(inout m: KirModule, elem: u32, isMut: bool): u32 ! Alloc {
     if elem == NO_TY {
@@ -390,7 +421,9 @@ export func internFnSig(
             listBStart: bStart,
             listBCount: results.len().toU32(),
             listCStart: 0,
-            listCCount: 0
+            listCCount: 0,
+            layoutKind: 0,
+            cacheAligned: false
         })
 }
 
@@ -1269,9 +1302,67 @@ export func boolAndNot(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
     boolNot(inout m, inout c, b)
 ) // ------------------------------------------------------------------ slots and memory
 
+func bytePtrAt(
+    inout m: KirModule,
+    inout c: LCtx,
+    ptr: u32,
+    offset: u32,
+    dstTy: u32
+): u32 ! Alloc {
+    if ptr == NO_VAL || dstTy == NO_TY {
+        return NO_VAL
+    }
+    let isMut = ptrIsMut(m, valueType(m, ptr))
+    let bytePtrTy = internPtr(inout m, u8Of(c), isMut)
+    let bp = castPtr(inout m, inout c, ptr, bytePtrTy)
+    if bp == NO_VAL {
+        return NO_VAL
+    }
+    let idx = constInt(inout m, inout c, usizeOf(c), offset.toU64(), 0)
+    let off = elemPtr(inout m, inout c, bp, idx, isMut)
+    let dstPtrTy = internPtr(inout m, dstTy, isMut)
+    return castPtr(inout m, inout c, off, dstPtrTy)
+}
+
+func optionPayloadOffset(m: KirModule, ty: u32): u32 {
+    let inner = optInnerOf(m, ty)
+    return alignUp(1, typeAlignOf(m, inner))
+}
+
 export func memLoad(inout m: KirModule, inout c: LCtx, ptr: u32, ty: u32): u32 ! Alloc {
     if ptr == NO_VAL || ty == NO_TY {
         return NO_VAL
+    }
+    if typeTagOf(m, ty) == KTY_OPTION {
+        let inner = optInnerOf(m, ty)
+        if inner == NO_TY {
+            return NO_VAL
+        }
+        let flagPtr = bytePtrAt(inout m, inout c, ptr, 0, boolOf(c))
+        let payloadPtr = bytePtrAt(inout m, inout c, ptr, optionPayloadOffset(m, ty), inner)
+        let flag = memLoad(inout m, inout c, flagPtr, boolOf(c))
+        let st0 = c.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let payload = if isAggregateKir(m, inner) {
+            loadAggregate(inout m, inout c, payloadPtr, inner, 0)
+        } else {
+            memLoad(inout m, inout c, payloadPtr, inner)
+        }
+        let someV = optionSome(inout m, inout c, payload, inner)
+        setResults2(inout m, thenReg, someV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        let noneV = optionNone(inout m, inout c, inner)
+        setResults2(inout m, elseReg, noneV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let g = gammaTy(inout m, inout c, flag, st0, thenReg, elseReg, ty)
+        c.state = valOf(inout m, g, 1)
+        return valOf(inout m, g, 0)
     }
     const st = c.state
     const n = emit12(inout m, inout c, KOP_MEM_LOAD, st, ptr, ty, c.kState)
@@ -1281,6 +1372,43 @@ export func memLoad(inout m: KirModule, inout c: LCtx, ptr: u32, ty: u32): u32 !
 
 export func memStore(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32) ! Alloc {
     if ptr == NO_VAL || val == NO_VAL {
+        return
+    }
+    let optTy = pointeeOf(m, valueType(m, ptr))
+    if optTy != NO_TY && typeTagOf(m, optTy) == KTY_OPTION {
+        let inner = optInnerOf(m, optTy)
+        if inner == NO_TY {
+            return
+        }
+        let src = if valueType(m, val) == optTy {
+            val
+        } else {
+            coerce(inout m, inout c, valE(valueType(m, val), val), optTy)
+        }
+        let tagPtr = bytePtrAt(inout m, inout c, ptr, 0, boolOf(c))
+        let payloadPtr = bytePtrAt(inout m, inout c, ptr, optionPayloadOffset(m, optTy), inner)
+        let on = optionIsSome(inout m, inout c, src)
+        memStore(inout m, inout c, tagPtr, on)
+        let st0 = c.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let payload = optionUnwrap(inout m, inout c, src)
+        if isAggregateKir(m, inner) {
+            copyAggregate(inout m, inout c, payloadPtr, payload, inner)
+        } else {
+            memStore(inout m, inout c, payloadPtr, payload)
+        }
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
         return
     }
     const st = c.state
@@ -1436,6 +1564,175 @@ export func bitNotOp(inout m: KirModule, inout c: LCtx, a: u32, ty: u32): u32 ! 
         ),
         0
     )
+}
+
+export func emitBswap(inout m: KirModule, inout c: LCtx, v: u32, ty: u32): u32 ! Alloc {
+    let tag = typeTagOf(m, ty)
+    let ff = constInt(inout m, inout c, ty, 0xFF, 0)
+    if tag == KTY_U16 {
+        let lo = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let hi = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let moved = shiftOp(inout m, inout c, KOP_SHL_EXACT, lo, constInt(inout m, inout c, ty, 8, 0), ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, moved, hi, ty)
+    }
+    if tag == KTY_U32 {
+        let b0 = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let b1 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let b2 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 16, 0), ty),
+            ff,
+            ty
+        )
+        let b3 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 24, 0), ty),
+            ff,
+            ty
+        )
+        let r0 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b0, constInt(inout m, inout c, ty, 24, 0), ty)
+        let r1 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b1, constInt(inout m, inout c, ty, 16, 0), ty)
+        let r2 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b2, constInt(inout m, inout c, ty, 8, 0), ty)
+        let r01 = binOp(inout m, inout c, KOP_BIT_OR, r0, r1, ty)
+        let r012 = binOp(inout m, inout c, KOP_BIT_OR, r01, r2, ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, r012, b3, ty)
+    }
+    if tag == KTY_U64 {
+        let b0 = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let b1 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let b2 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 16, 0), ty),
+            ff,
+            ty
+        )
+        let b3 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 24, 0), ty),
+            ff,
+            ty
+        )
+        let b4 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 32, 0), ty),
+            ff,
+            ty
+        )
+        let b5 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 40, 0), ty),
+            ff,
+            ty
+        )
+        let b6 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 48, 0), ty),
+            ff,
+            ty
+        )
+        let b7 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 56, 0), ty),
+            ff,
+            ty
+        )
+        let r0 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b0, constInt(inout m, inout c, ty, 56, 0), ty)
+        let r1 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b1, constInt(inout m, inout c, ty, 48, 0), ty)
+        let r2 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b2, constInt(inout m, inout c, ty, 40, 0), ty)
+        let r3 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b3, constInt(inout m, inout c, ty, 32, 0), ty)
+        let r4 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b4, constInt(inout m, inout c, ty, 24, 0), ty)
+        let r5 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b5, constInt(inout m, inout c, ty, 16, 0), ty)
+        let r6 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b6, constInt(inout m, inout c, ty, 8, 0), ty)
+        let acc = binOp(inout m, inout c, KOP_BIT_OR, r0, r1, ty)
+        let acc2 = binOp(inout m, inout c, KOP_BIT_OR, acc, r2, ty)
+        let acc3 = binOp(inout m, inout c, KOP_BIT_OR, acc2, r3, ty)
+        let acc4 = binOp(inout m, inout c, KOP_BIT_OR, acc3, r4, ty)
+        let acc5 = binOp(inout m, inout c, KOP_BIT_OR, acc4, r5, ty)
+        let acc6 = binOp(inout m, inout c, KOP_BIT_OR, acc5, r6, ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, acc6, b7, ty)
+    }
+    return v
+}
+
+export func signExtendBits(
+    inout m: KirModule,
+    inout c: LCtx,
+    v: u32,
+    ty: u32,
+    width: u32,
+    bits: u32
+): u32 ! Alloc {
+    if width == 0 || width >= bits {
+        return v
+    }
+    let mask: u64 = if width >= 64 {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        (1.toU64() << width.toU64()) - 1
+    }
+    let signPos = width - 1
+    let sign = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, signPos.toU64(), 0), ty),
+        constInt(inout m, inout c, ty, 1, 0),
+        ty
+    )
+    let neg = binOp(
+        inout m,
+        inout c,
+        KOP_SUB_WRAP,
+        constInt(inout m, inout c, ty, 0, 0),
+        sign,
+        ty
+    )
+    let ext = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        neg,
+        constInt(inout m, inout c, ty, ~mask, 0),
+        ty
+    )
+    return binOp(inout m, inout c, KOP_BIT_OR, v, ext, ty)
 }
 
 // Declares the storage a VarDesc asks for. A slice takes a pointer slot and a
