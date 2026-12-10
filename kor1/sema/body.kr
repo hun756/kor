@@ -4,6 +4,7 @@ module sema.body
 import hir.types {
     FN_INIT,
     HirItemKind,
+    LAYOUT_PACKED,
     Visibility,
 }
 
@@ -365,6 +366,9 @@ func walkExprNode(
                 rhs.bare = false
                 return rhs
             }
+            if isPackedUnalignedField(c, operandId) {
+                emitTok(inout c, .UnalignedPackedBorrow, rhs.member, opIdx)
+            }
             if rhs.bare {
                 requireMutable(inout c, rhs.sym, opIdx)
             }
@@ -493,7 +497,60 @@ func walkExprNode(
         } else {
             node.firstTok
         }
+        let calleeItem = resolveCallee(c, callee)
+        if calleeItem != NO_ITEM && c.items[calleeItem.toUsize()].recvMode == .Inout && !c.items[calleeItem.toUsize()].isStatic && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            let recvId = firstChildOf(c.nodes, calleeId)
+            if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
+                emitTok(inout c, .UnalignedPackedBorrow, callee.member, node.firstTok)
+            }
+        }
         return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
+    }
+    if kind == NodeKind.QualCallExpr {
+        let qsym: u32 = 0
+        if node.firstTok < c.toks.len {
+            qsym = c.toks[node.firstTok].sym
+        }
+        let member: u32 = 0
+        let ti = node.firstTok
+        while ti < nodeEnd(node) && ti < c.toks.len {
+            if tokIs(c.src, c.toks, ti, "::") {
+                let ni = firstSigTok(c, ti + 1, nodeEnd(node))
+                if ni < c.toks.len {
+                    member = c.toks[ni].sym
+                }
+                break
+            }
+            ti += 1
+        }
+        let argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
+        let owner: u32 = NO_ITEM
+        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+            owner = c.items[c.itemIdx.toUsize()].ownerItemIdx
+        }
+        let mixin: u32 = NO_ITEM
+        if owner != NO_ITEM && qsym != 0 {
+            mixin = findNamed(c, qsym, true)
+        }
+        let synth: u32 = NO_ITEM
+        if mixin != NO_ITEM && member != 0 {
+            for i in 0..c.mixinImplOwner.len {
+                if c.mixinImplOwner[i] == owner && i < c.mixinImplMixin.len && c.mixinImplMixin[i] == mixin && i < c.mixinImplMethodSym.len && c.mixinImplMethodSym[i] == member && i < c.mixinImplItem.len {
+                    synth = c.mixinImplItem[i]
+                }
+            }
+        }
+        if synth == NO_ITEM {
+            emitTok(inout c, .UnresolvedImport, qsym, node.firstTok)
+            return blankE()
+        }
+        let base = blankE()
+        base.sym = c.thisSym
+        base.bare = true
+        base.placeRoot = true
+        let callMember = c.items[synth.toUsize()].nameSym
+        let calleeInfo = pathE(base, TY_UNKNOWN, callMember, owner)
+        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok)
     }
     if kind == NodeKind.FieldExpr {
         const baseId = firstChildOf(c.nodes, exprId)
@@ -786,6 +843,141 @@ func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
         isFreshInit: false
     }
 }
+func naturalAlignOf(c: BCtx, ty: TyId, depth: u32): u32 {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return 1
+    }
+    let n = poolGet(c, ty)
+    if n.kind == TyKind.Bool || n.kind == TyKind.I8 || n.kind == TyKind.U8 {
+        return 1
+    }
+    if n.kind == TyKind.I16 || n.kind == TyKind.U16 {
+        return 2
+    }
+    if n.kind == TyKind.I32 || n.kind == TyKind.U32 || n.kind == TyKind.F32 {
+        return 4
+    }
+    if n.kind == TyKind.I64 || n.kind == TyKind.U64 || n.kind == TyKind.F64 || n.kind == TyKind.Isize || n.kind == TyKind.Usize || n.kind == TyKind.Ptr || n.kind == TyKind.Slice {
+        return 8
+    }
+    if n.kind == TyKind.Option {
+        return naturalAlignOf(c, n.inner, depth + 1)
+    }
+    if n.kind == TyKind.Array {
+        return if n.data == 0 {
+            1
+        } else {
+            naturalAlignOf(c, n.inner, depth + 1)
+        }
+    }
+    if n.kind == TyKind.Aggregate || n.kind == TyKind.GenericApp || n.kind == TyKind.Enum {
+        let owner = n.data
+        if owner.toUsize() >= c.items.len {
+            return 1
+        }
+        let oit = c.items[owner.toUsize()]
+        if oit.layoutKind == LAYOUT_PACKED {
+            return 1
+        }
+        let fend = fieldSpan(c, oit)
+        let best: u32 = 1
+        for f in oit.fieldStart..fend {
+            let a = naturalAlignOf(c, c.fields[f].tyId, depth + 1)
+            if a > best {
+                best = a
+            }
+        }
+        return best
+    }
+    return 1
+}
+
+func packedFieldInfoOfNode(c: BCtx, nodeId: u32): EInfo {
+    let nid = nodeId
+    while nid != NO_NODE && c.nodes[nid.toUsize()].kind == NodeKind.ParenExpr {
+        nid = firstChildOf(c.nodes, nid)
+    }
+    if nid == NO_NODE || c.nodes[nid.toUsize()].kind != NodeKind.FieldExpr {
+        return blankE()
+    }
+    let baseId = firstChildOf(c.nodes, nid)
+    if baseId == NO_NODE {
+        return blankE()
+    }
+    let member = fieldNameSymOf(c, nid, baseId)
+    if member == 0 {
+        return blankE()
+    }
+    let baseTy: TyId = TY_UNKNOWN
+    if c.nodes[baseId.toUsize()].kind == NodeKind.FieldExpr {
+        let inner = packedFieldInfoOfNode(c, baseId)
+        if inner.owner == NO_ITEM {
+            return blankE()
+        }
+        baseTy = inner.ty
+    } else if c.nodes[baseId.toUsize()].kind == NodeKind.IdentExpr || c.nodes[baseId.toUsize()].kind == NodeKind.ThisExpr {
+        let sym = c.toks[c.nodes[baseId.toUsize()].firstTok].sym
+        let slot = findLocal(c, sym)
+        if slot >= c.localTop {
+            return blankE()
+        }
+        baseTy = c.locals.asSlice()[slot].tyId
+    } else {
+        return blankE()
+    }
+    let bn = poolGet(c, baseTy)
+    let elemTy = if bn.kind == TyKind.Ptr {
+        bn.inner
+    } else {
+        baseTy
+    }
+    let owner = ownerItemOf(c, elemTy)
+    if owner == NO_ITEM {
+        return blankE()
+    }
+    let oit = c.items[owner.toUsize()]
+    let fend = fieldSpan(c, oit)
+    for f in oit.fieldStart..fend {
+        if c.fields[f].nameSym == member {
+            let e = blankE()
+            e.ty = c.fields[f].tyId
+            e.member = member
+            e.owner = owner
+            return e
+        }
+    }
+    return blankE()
+}
+
+func isPackedUnalignedField(c: BCtx, nodeId: u32): bool {
+    let info = packedFieldInfoOfNode(c, nodeId)
+    if info.owner == NO_ITEM {
+        return false
+    }
+    let oit = c.items[info.owner.toUsize()]
+    if oit.layoutKind != LAYOUT_PACKED {
+        return false
+    }
+    return naturalAlignOf(c, info.ty, 0) > 1
+}
+
+func isPackedUnalignedInfo(c: BCtx, e: EInfo): bool {
+    if e.owner == NO_ITEM || e.member == 0 || e.owner.toUsize() >= c.items.len {
+        return false
+    }
+    let oit = c.items[e.owner.toUsize()]
+    if oit.layoutKind != LAYOUT_PACKED {
+        return false
+    }
+    let fend = fieldSpan(c, oit)
+    for f in oit.fieldStart..fend {
+        if c.fields[f].nameSym == e.member {
+            return naturalAlignOf(c, c.fields[f].tyId, 0) > 1
+        }
+    }
+    return false
+}
+
 func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
     if kindOf(c, base.ty) == .TypeParam {
         const tp = poolGet(c, base.ty).data
@@ -1061,7 +1253,9 @@ func finishCall(
     }
     if !it.isStatic && it.ownerItemIdx != NO_ITEM {
         if it.recvMode == .Inout {
-            requireMutable(inout c, callee.sym, at)
+            if !rootIsMutPtr(c, callee.sym) {
+                requireMutable(inout c, callee.sym, at)
+            }
             requireLive(inout c, callee.sym, at)
         }
         if it.recvMode == .Move {
@@ -1121,6 +1315,18 @@ func finishCall(
     }
     return out
 }
+func rootIsMutPtr(c: BCtx, sym: u32): bool {
+    if sym == 0 {
+        return false
+    }
+    let slot = findLocal(c, sym)
+    if slot >= c.localTop {
+        return false
+    }
+    let n = poolGet(c, c.locals.asSlice()[slot].tyId)
+    return n.kind == TyKind.Ptr && n.isMut
+}
+
 export func applyBinary(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -1245,7 +1451,9 @@ func checkAssignment(
             const _ = c.initFieldState.set(mfIdx.toUsize(), 1)
         }
     }
-    requireMutable(inout c, lhs.sym, at)
+    if lhs.bare || !rootIsMutPtr(c, lhs.sym) {
+        requireMutable(inout c, lhs.sym, at)
+    }
     requireLive(inout c, lhs.sym, at)
     if lhs.ty != TY_NONE && !isVague(c, lhs.ty) && !compat(
         inout prog,
@@ -1447,6 +1655,9 @@ func walkCallNode(
                 if pidx < paramSpan(c, callItem) && c.params[pidx].mode == .Inout {
                     isInoutArg = true
                 }
+            }
+            if isInoutArg && argNode.kind != NodeKind.UnaryExpr && isPackedUnalignedInfo(c, arg) {
+                emitTok(inout c, .UnalignedPackedBorrow, arg.member, argStart)
             }
             if isInoutArg {
                 let idxCode: u32 = NO_IDX_CODE
@@ -2683,6 +2894,10 @@ export func checkModuleBodies(
         poolAppArgs: prog.pool.appArgs.asSlice(),
         poolAppArgStarts: prog.pool.appArgStarts.asSlice(),
         poolAppArgCounts: prog.pool.appArgCounts.asSlice(),
+        mixinImplOwner: prog.mixinImplOwner.asSlice(),
+        mixinImplMixin: prog.mixinImplMixin.asSlice(),
+        mixinImplMethodSym: prog.mixinImplMethodSym.asSlice(),
+        mixinImplItem: prog.mixinImplItem.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
         patBinds: List<u32>.withCapacity(8),
         diags: List<SemaDiag>.withCapacity(8),
@@ -2724,8 +2939,11 @@ export func checkModuleBodies(
         (move ctx).free()
     }
     refreshPool(inout prog, inout ctx)
-    for k in mm.itemStart..itemEnd {
+    for k in 0..items.len {
         if items[k].kind != HirItemKind.Func {
+            continue
+        }
+        if items[k].bodyModIdx != modIdx {
             continue
         }
         const nodeIdx = items[k].cstNodeId.toUsize()
