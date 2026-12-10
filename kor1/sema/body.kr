@@ -479,6 +479,13 @@ func walkExprNode(
             return blankE()
         }
         let base = walkExprNode(inout prog, inout interner, inout c, baseId)
+        // Silent-missing-import lock: a bare root that is neither a local,
+        // a type, a module alias, nor a resolvable value is undefined (E0203).
+        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN {
+            if findLocal(c, base.sym) >= c.localTop && !importAliasExists(c, base.sym) && findNamed(c, base.sym, false) == NO_ITEM {
+                emitTok(inout c, .UnresolvedImport, base.sym, c.nodes[baseId.toUsize()].firstTok)
+            }
+        }
         const member = fieldNameSymOf(c, exprId, baseId)
         if member == c.ptrSym && isSlicey(c, base.ty) {
             const sn = poolGet(c, base.ty)
@@ -818,6 +825,42 @@ func fmtWriterSupports(c: BCtx, e: EInfo): bool {
     }
     return false
 }
+func isBuiltinCallName(name: Str): bool => switch name {
+    "consume" => true
+    "ptrNull" => true
+    "ptrIsNull" => true
+    "ptrCast" => true
+    "ptrAdd" => true
+    "ptrRead" => true
+    "ptrWrite" => true
+    "ptrSlice" => true
+    "sizeOf" => true
+    "alignOf" => true
+    "fmtTo" => true
+    "print" => true
+    "println" => true
+    _ => false
+}
+
+func importAliasExists(c: BCtx, sym: u32): bool {
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    for i in mm.importStart..iend {
+        if c.imports[i].aliasSym == sym {
+            return true
+        }
+    }
+    return false
+}
+
 func resolveCallee(c: BCtx, e: EInfo): u32 {
     if e.member != 0 && e.owner != NO_ITEM {
         return findMethodOf(c, e.owner, e.member)
@@ -903,6 +946,14 @@ func finishCall(
         const cast = castTy(interner.resolve(name))
         if cast != TY_NONE {
             return litE(cast)
+        }
+        // Silent-missing-import lock: a bare call that resolves to no item,
+        // no local and no builtin is an undefined symbol (E0203), never a
+        // silent zero. Builtin names stay exempt (kir lowers them specially).
+        if callee.member == 0 && callee.typeName == NO_ITEM && callee.sym != 0 {
+            if findLocal(c, callee.sym) >= c.localTop && !isBuiltinCallName(interner.resolve(callee.sym)) {
+                emitTok(inout c, .UnresolvedImport, callee.sym, at)
+            }
         }
         return blankE()
     }
