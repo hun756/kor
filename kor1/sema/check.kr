@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.check
 
-import hir.types { FN_INIT, HirItemKind, MOD_PINNED }
+import hir.types { BF_MSB, FN_INIT, HirItemKind, LAYOUT_BITFIELD, MOD_PINNED }
 
 import sema.diag {
     DiagKind,
@@ -27,6 +27,7 @@ import sema.model {
     TypeRefSpec,
     countPendingAliases,
     fieldWithTy,
+    fieldWithBits,
     findLocalTopItem,
     findMethodOf,
     findTopItem,
@@ -36,6 +37,9 @@ import sema.model {
     isContainerKind,
     itemWithAliasTy,
     itemWithErrTy,
+    itemWithFieldSpan,
+    itemWithLayout,
+    itemWithOwnerBody,
     itemWithRetTy,
     itemWithTransEff,
     lookupGenericParamIdx,
@@ -52,7 +56,16 @@ import sema.scan { pushTypeSpec }
 
 import sema.ty {
     ARRAY_LEN_PARAM,
+    TY_BOOL,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
     TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
     TY_UNKNOWN,
     TY_VOID,
     TyId,
@@ -60,6 +73,8 @@ import sema.ty {
     isFloatKind,
     isIntKind,
     namedTy,
+    primitiveTyId,
+    tyCompatible,
     wrappedTy,
 }
 
@@ -69,7 +84,7 @@ import std.list { List }
 
 import std.map { SymMap }
 
-import std.str { Str }
+import std.str { Str, strEq }
 
 import syntax.kind {
     SyntaxNode,
@@ -222,6 +237,168 @@ func checkProfiles(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
     }
 }
 
+func bitfieldWidthOf(name: Str, spec: TypeRefSpec, inout signed: bool): u32 {
+    if strEq(name, "bool") {
+        signed = false
+        return 1
+    }
+    if strEq(name, "bits") {
+        signed = false
+        return spec.arrLen
+    }
+    if name.len < 2 {
+        return 0
+    }
+    let head = name[0]
+    if head != b'u' && head != b'i' {
+        return 0
+    }
+    let val: u32 = 0
+    for k in 1..name.len {
+        const b = name[k]
+        if b < b'0' || b > b'9' {
+            return 0
+        }
+        val = val *% 10 +% (b - b'0').toU32()
+    }
+    signed = head == b'i'
+    return val
+}
+
+func bitfieldAccessTy(signed: bool, width: u32): TyId {
+    if width <= 8 {
+        return if signed { TY_I8 } else { TY_U8 }
+    }
+    if width <= 16 {
+        return if signed { TY_I16 } else { TY_U16 }
+    }
+    if width <= 32 {
+        return if signed { TY_I32 } else { TY_U32 }
+    }
+    return if signed { TY_I64 } else { TY_U64 }
+}
+
+func backingWidthOf(name: Str): u32 {
+    if strEq(name, "u8") || strEq(name, "i8") {
+        return 8
+    }
+    if strEq(name, "u16") || strEq(name, "i16") {
+        return 16
+    }
+    if strEq(name, "u32") || strEq(name, "i32") {
+        return 32
+    }
+    if strEq(name, "u64") || strEq(name, "i64") {
+        return 64
+    }
+    return 0
+}
+
+// Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
+// type spec; resolve them to a width, an offset and the smallest standard
+// access type here, once every signature is a TyId.
+func checkLayouts(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.layoutKind != LAYOUT_BITFIELD {
+            continue
+        }
+        let backingName = if it.bfBackingSpec != NO_SPEC && it.bfBackingSpec != 0 {
+            interner.resolve(it.bfBackingSpec)
+        } else {
+            "u32"
+        }
+        let bw = backingWidthOf(backingName)
+        if bw == 0 {
+            diags.push(SemaDiag {
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                })
+            continue
+        }
+        let backingTy = primitiveTyId(backingName)
+        let _ = prog.items.set(
+            i,
+            itemWithLayout(it, it.layoutKind, it.cacheAligned, it.bfFlags, it.bfBackingSpec, if backingTy == TY_NONE {
+                TY_U32
+            } else {
+                backingTy
+            })
+        )
+        it = prog.items.asSlice()[i]
+        let acc: u32 = 0
+        let bad = false
+        let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            let fld = prog.fields.asSlice()[f]
+            let spec = specAt(prog, fld.specIdx)
+            let signed = false
+            let w = bitfieldWidthOf(interner.resolve(spec.baseSym), spec, inout signed)
+            if w == 0 || w > 64 {
+                bad = true
+                continue
+            }
+            let access = if strEq(interner.resolve(spec.baseSym), "bool") {
+                TY_BOOL
+            } else {
+                bitfieldAccessTy(signed, w)
+            }
+            let offset: u32 = 0
+            if (it.bfFlags & BF_MSB) != 0 {
+                acc += w
+                offset = bw - acc
+            } else {
+                offset = acc
+                acc += w
+            }
+            if acc > bw {
+                bad = true
+            }
+            let _ = prog.fields.set(f, fieldWithBits(fld, access, w.toU8(), offset.toU8(), signed))
+        }
+        if bad {
+            diags.push(SemaDiag {
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                })
+        }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A type that declares it conforms to an interface must define every method
 // that interface requires.
 func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
@@ -247,21 +424,46 @@ func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
             continue
         }
         let missing = false
-        const tend = if tit.fieldStart + tit.fieldCount > fields.len {
-            fields.len
-        } else {
-            tit.fieldStart + tit.fieldCount
-        }
-        for f in tit.fieldStart..tend {
-            const fld = fields[f]
-            if fld.nameSym == 0 {
+        let mismatch = false
+        for ii in 0..items.len {
+            let im = items[ii]
+            if im.ownerItemIdx != target || im.kind != HirItemKind.Func {
                 continue
             }
-            if findMethodOf(prog, owner.toU32(), fld.nameSym) == NONE_ITEM {
-                missing = true
+            let m = findMethodOf(prog, owner.toU32(), im.nameSym)
+            if m == NONE_ITEM {
+                if !im.hasBody {
+                    missing = true
+                }
+                continue
+            }
+            let mm = items[m.toUsize()]
+            if mm.isStatic != im.isStatic || mm.recvMode != im.recvMode || mm.paramCount != im.paramCount {
+                mismatch = true
+                continue
+            }
+            for p in 0..im.paramCount {
+                let ip = prog.params.asSlice()[im.paramStart + p].tyId
+                let mp = prog.params.asSlice()[mm.paramStart + p].tyId
+                if !tyCompatible(prog.pool, ip, mp) {
+                    mismatch = true
+                }
+            }
+            if !tyCompatible(prog.pool, im.retTy, mm.retTy) {
+                mismatch = true
+            }
+            if (mm.declaredEff & ~im.declaredEff) != 0 {
+                mismatch = true
             }
         }
-        if missing {
+        if mismatch {
+            diags.push(SemaDiag {
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: oit.nameSym,
+                    tokStart: oit.tokStart
+                })
+        } else if missing {
             diags.push(SemaDiag {
                     kind: .InterfaceMethodMissing,
                     modSym: modSymOfItem(prog, oit),
@@ -708,7 +910,7 @@ func checkDuplicates(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
             mm.itemStart + mm.itemCount
         }
         for si in mm.itemStart..end {
-            if items[si].ownerItemIdx == NONE_ITEM && !seen.insert(
+            if items[si].ownerItemIdx == NONE_ITEM && items[si].kind != HirItemKind.Extend && !seen.insert(
                 items[si].nameSym,
                 1
             ) {
@@ -1405,6 +1607,7 @@ export func checkWorkspace(
     checkDuplicates(prog, inout diags)
     resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
     resolveAllSignatures(inout prog, inout interner, inout diags)
+    checkLayouts(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)
     checkInterfaces(prog, inout diags)
