@@ -18,6 +18,7 @@ import kir.ctx {
     enumIsTagged,
     enumVariantBase,
     enumVariantTag,
+    fieldIndexByName,
     fieldTypeAt,
     findEnumItemWithVariant,
     findTypeItem,
@@ -26,12 +27,14 @@ import kir.ctx {
     isIntTy,
     negHi,
     negLo,
+    placeE,
     pointeeOf,
     slotP,
     structOwner,
     tokByte,
     tokMagnitude,
     typeTagOf,
+    valE,
     valueType,
 }
 
@@ -108,7 +111,10 @@ meta const PAT_RANGE: u32 = 4
 
 meta const PAT_STR: u32 = 5
 
-meta const PAT_VARIANT: u32 = 6 // `PAT_VARIANT` reuses the numeric fields: lo = variant index, hi = first entry
+meta const PAT_VARIANT: u32 = 6
+meta const PAT_STRUCT: u32 = 7 // lo = StructPattern node id; fields are re-read from the CST node.
+
+// `PAT_VARIANT` reuses the numeric fields: lo = variant index, hi = first entry
 
 // in the arm's binding list, top = binding count. Every other kind leaves them 0.
 export struct Pat {
@@ -183,6 +189,8 @@ export func patternCond(
                     )
                 }
             }
+        } else if p.kind == PAT_STRUCT && scrut.v != NO_VAL {
+            one = structPatCond(inout m, inout c, inout interner, scrut, p.lo.toU32(), mv)
         } else if p.kind == PAT_STR && scrut.v != NO_VAL && typeTagOf(m, scrut.ty) == KTY_SLICE {
             const patS = rodataStringLit(
                 inout m,
@@ -206,6 +214,233 @@ export func patternCond(
     }
     return any
 }
+func structFieldOf(
+    inout m: KirModule,
+    inout c: LCtx,
+    scrut: EVal,
+    patId: u32,
+    fieldId: u32,
+    mv: ModView): EVal ! Alloc {
+    let aggTy = scrut.ty
+    if typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    let nt = patSigTok(mv, fieldId, 0)
+    let nameSym: u32 = 0
+    if nt < mv.toks.len {
+        nameSym = mv.toks[nt].sym
+    }
+    let fIdx = fieldIndexByName(m, c, aggTy, nameSym)
+    if fIdx == 0xFFFFFFFF {
+        return badEV()
+    }
+    let fTy = fieldTypeAt(m, aggTy, fIdx)
+    let fp = fieldPtr(inout m, inout c, scrut.v, fIdx, true)
+    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+        return placeE(fTy, fp, fp, fTy, true)
+    }
+    return placeE(fTy, memLoad(inout m, inout c, fp, fTy), fp, fTy, true)
+}
+
+func badEV(): EVal ! Alloc => valE(NO_TY, NO_VAL)
+
+func structSubCond(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    subE: EVal,
+    subId: u32, mv: ModView): u32 ! Alloc {
+    let sk = mv.nodes[subId.toUsize()].kind
+    if sk == NodeKind.WildcardPattern || sk == NodeKind.IdentPattern {
+        return constBool(inout m, inout c, true)
+    }
+    if sk == NodeKind.BindingPattern {
+        let innerId = firstChildOf(mv.nodes, subId)
+        if innerId == NO_NODE {
+            return constBool(inout m, inout c, true)
+        }
+        return structSubCond(inout m, inout c, inout interner, subE, innerId, mv)
+    }
+    if sk == NodeKind.StructPattern {
+        return structPatCond(inout m, inout c, inout interner, subE, subId, mv)
+    }
+    let tp = List<Pat>.new()
+    defer {
+        (move tp).free()
+    }
+    let tb = List<u32>.new()
+    defer {
+        (move tb).free()
+    }
+    onePatternNode(c, subId, NO_ITEM, inout tp, inout tb, mv)
+    if tp.len() == 0 {
+        return constBool(inout m, inout c, false)
+    }
+    return patternCond(inout m, inout c, inout interner, subE, tp, 0, tp.len().toU32(), mv)
+}
+
+func structPatCond(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    patId: u32, mv: ModView): u32 ! Alloc {
+    let aggTy = scrut.ty
+    if typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if aggTy == NO_TY || !isAggregateKir(m, aggTy) {
+        return constBool(inout m, inout c, false)
+    }
+    let result = constBool(inout m, inout c, true)
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            let subId = firstChildOf(mv.nodes, fieldId)
+            if subId != NO_NODE {
+                let subE = structFieldOf(inout m, inout c, scrut, patId, fieldId, mv)
+                if subE.ty == NO_TY {
+                    return constBool(inout m, inout c, false)
+                }
+                let sc = structSubCond(inout m, inout c, inout interner, subE, subId, mv)
+                result = boolAnd(inout m, inout c, result, sc)
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+    return result
+}
+
+func bindStructFieldValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sym: u32,
+    fp: u32,
+    fTy: u32,
+    swMode: u32
+) ! Alloc {
+    if sym == 0 || strEq(interner.resolve(sym), "_") {
+        return
+    }
+    if swMode == 2 {
+        let fSema = semaTyOfKir(inout m, inout c, fTy)
+        if isOwnedTyId(inout m, inout c, inout interner, fSema) {
+            let slot = allocKirSlot(inout m, inout c, sym, fTy)
+            copyAggregate(inout m, inout c, slotP(c, slot), fp, fTy)
+            bindPush(inout c, sym, slot)
+            ownedPush(inout m, inout c, slot, fSema)
+            return
+        }
+    }
+    let ptrTy = valueType(m, fp)
+    let kind2 = if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+        SK_AGGREGATE
+    } else {
+        SK_SCALAR
+    }
+    let slot2 = bindAliasSlot(
+        inout c,
+        sym,
+        fTy,
+        ptrTy,
+        fp,
+        TY_NONE,
+        kind2
+    )
+    bindPush(inout c, sym, slot2)
+}
+
+func bindStructSub(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    subE: EVal,
+    fp: u32,
+    fTy: u32,
+    subId: u32,
+    swMode: u32, mv: ModView
+) ! Alloc {
+    let sk = mv.nodes[subId.toUsize()].kind
+    if sk == NodeKind.WildcardPattern {
+        return
+    }
+    if sk == NodeKind.IdentPattern {
+        let nt = patSigTok(mv, subId, 0)
+        if nt < mv.toks.len {
+            bindStructFieldValue(inout m, inout c, inout interner, mv.toks[nt].sym, fp, fTy, swMode)
+        }
+        return
+    }
+    if sk == NodeKind.BindingPattern {
+        let nt2 = patSigTok(mv, subId, 0)
+        if nt2 < mv.toks.len {
+            bindStructFieldValue(inout m, inout c, inout interner, mv.toks[nt2].sym, fp, fTy, swMode)
+        }
+        let innerId = firstChildOf(mv.nodes, subId)
+        if innerId != NO_NODE {
+            bindStructSub(inout m, inout c, inout interner, subE, fp, fTy, innerId, swMode, mv)
+        }
+        return
+    }
+    if sk == NodeKind.StructPattern {
+        bindStructPatFields(inout m, inout c, inout interner, subE, subId, swMode, mv)
+        return
+    }
+    if sk == NodeKind.VariantPattern {
+        let tp = List<Pat>.new()
+        defer {
+            (move tp).free()
+        }
+        let tb = List<u32>.new()
+        defer {
+            (move tb).free()
+        }
+        onePatternNode(c, subId, NO_ITEM, inout tp, inout tb, mv)
+        bindVariantPayloads(
+            inout m,
+            inout c,
+            inout interner,
+            subE,
+            tp,
+            tb,
+            0,
+            tp.len().toU32(),
+            swMode, mv
+        )
+        return
+    }
+}
+
+func bindStructPatFields(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    patId: u32,
+    swMode: u32, mv: ModView
+) ! Alloc {
+    let fieldId = firstChildOf(mv.nodes, patId)
+    while fieldId != NO_NODE {
+        if mv.nodes[fieldId.toUsize()].kind == NodeKind.StructPatField {
+            let subE = structFieldOf(inout m, inout c, scrut, patId, fieldId, mv)
+            if subE.ty != NO_TY {
+                let subId = firstChildOf(mv.nodes, fieldId)
+                if subId == NO_NODE {
+                    let nt = patSigTok(mv, fieldId, 0)
+                    if nt < mv.toks.len {
+                        let fp = subE.ptr
+                        bindStructFieldValue(inout m, inout c, inout interner, mv.toks[nt].sym, fp, subE.ty, swMode)
+                    }
+                } else {
+                    bindStructSub(inout m, inout c, inout interner, subE, subE.ptr, subE.ty, subId, swMode, mv)
+                }
+            }
+        }
+        fieldId = nextSiblingOf(mv.nodes, fieldId)
+    }
+}
+
 // Binds `.Variant(a, b)` payload names to the arm's field pointers. The enum is
 // encoded as a struct (tag first, then every variant's payload), so a binding is
 // a field projection: a scalar loads through the alias, an aggregate uses it as
@@ -219,7 +454,7 @@ export func bindVariantPayloads(
     binds: List<u32>,
     start: u32,
     count: u32,
-    swMode: u32
+    swMode: u32, mv: ModView
 ) ! Alloc {
     if scrut.v == NO_VAL {
         return
@@ -256,6 +491,10 @@ export func bindVariantPayloads(
     const base = start.toUsize()
     for k in 0..count.toUsize() {
         const p = sl[base + k]
+        if p.kind == PAT_STRUCT {
+            bindStructPatFields(inout m, inout c, inout interner, scrut, p.lo.toU32(), swMode, mv)
+            continue
+        }
         if p.kind != PAT_VARIANT {
             continue
         }
@@ -785,6 +1024,18 @@ func onePatternNode(
             }
         }
         pushPatNone(inout pats)
+        return
+    }
+    if kind == NodeKind.StructPattern {
+        pats.push(Pat {
+                kind: PAT_STRUCT,
+                lo: patId.toU64(),
+                hi: 0,
+                top: 0,
+                topHi: 0,
+                incl: false,
+                bindSym: 0
+            })
         return
     }
     if kind == NodeKind.RangePattern {

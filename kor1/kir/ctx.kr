@@ -385,6 +385,9 @@ export class LCtx {
     export btop: u32
     export loopBrk: List<u32>
     export loopCont: List<u32>
+    export loopLbl: List<u32> // Per-loop label symbol (0 = unlabeled), break-value slot and value type.
+    export loopVal: List<u32>
+    export loopValTy: List<u32>
     export ltop: u32
     export slotCount: u32
     export slotSym: List<u32>
@@ -541,7 +544,8 @@ export class LCtx {
     export deferStart: List<u32>
     export deferEnd: List<u32> /// CST node id of the defer body (block or statement), or NO_NODE for token-span entries.
     export deferNode: List<u32> /// Per-defer kind: 0 = defer (always), 1 = errdefer (error path), 2 = okdefer (success path).
-    export deferKind: List<u32>
+    export deferKind: List<u32> // Bound error identifier symbol of an `errdefer (err)` entry, else 0.
+    export deferBind: List<u32>
     export deferCount: u32 // Emplace target for the next init call: consumed (reset to
     // NO_VAL) by lowerInitCall on entry so nested arguments never steal it.
     export emplaceDst: u32 // Fallible-init partial-construction rollback tracking.
@@ -591,6 +595,9 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
         btop: 0,
         loopBrk: sizedU32(16, 0),
         loopCont: sizedU32(16, 0),
+        loopLbl: sizedU32(16, 0),
+        loopVal: sizedU32(16, NO_SLOT),
+        loopValTy: sizedU32(16, NO_TY),
         ltop: 0,
         slotCount: 0,
         slotSym: List<u32>.withCapacity(32),
@@ -719,6 +726,7 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
         deferEnd: List<u32>.withCapacity(8),
         deferNode: List<u32>.withCapacity(8),
         deferKind: List<u32>.withCapacity(8),
+        deferBind: List<u32>.withCapacity(8),
         deferCount: 0,
         emplaceDst: NO_VAL,
         inInitFunc: false,
@@ -1378,6 +1386,56 @@ export func curCont(c: LCtx): u32 ! Alloc {
         return NO_SLOT
     }
     return c.loopCont.asSlice()[(c.ltop - 1).toUsize()]
+}
+
+export func loopPushEx(inout c: LCtx, brk: u32, cont: u32, lbl: u32, val: u32, valTy: u32) ! Alloc {
+    stackPut(inout c.loopBrk, c.ltop, brk)
+    stackPut(inout c.loopCont, c.ltop, cont)
+    stackPut(inout c.loopLbl, c.ltop, lbl)
+    stackPut(inout c.loopVal, c.ltop, val)
+    stackPut(inout c.loopValTy, c.ltop, valTy)
+    c.ltop += 1
+}
+
+export func loopBrkAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.ltop {
+        return NO_SLOT
+    }
+    return c.loopBrk.asSlice()[absIdx.toUsize()]
+}
+
+export func loopContAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.ltop {
+        return NO_SLOT
+    }
+    return c.loopCont.asSlice()[absIdx.toUsize()]
+}
+
+export func loopValAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.ltop {
+        return NO_SLOT
+    }
+    return c.loopVal.asSlice()[absIdx.toUsize()]
+}
+
+export func loopValTyAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.ltop {
+        return NO_TY
+    }
+    return c.loopValTy.asSlice()[absIdx.toUsize()]
+}
+
+// Depth from the innermost loop (0 = innermost) of the loop named `sym`,
+// or 0xFFFFFFFF when no enclosing loop carries that label.
+export func loopLabelDepth(c: LCtx, sym: u32): u32 ! Alloc {
+    let i: u32 = c.ltop
+    while i > 0 {
+        i -= 1
+        if c.loopLbl.asSlice()[i.toUsize()] == sym {
+            return c.ltop - 1 - i
+        }
+    }
+    return 0xFFFFFFFF
 }
 
 // ------------------------------------------------------------------ literal text
@@ -2454,6 +2512,7 @@ export func deferPush(inout c: LCtx, startTok: usize, endTok: usize, kind: u32) 
     listPut(inout c.deferEnd, idx, endTok.toU32())
     listPut(inout c.deferNode, idx, 0xFFFFFFFF)
     listPut(inout c.deferKind, idx, kind)
+    listPut(inout c.deferBind, idx, 0)
     c.deferCount = idx + 1
 }
 
@@ -2463,8 +2522,21 @@ export func deferPushNode(inout c: LCtx, nodeId: u32, kind: u32) ! Alloc {
     listPut(inout c.deferEnd, idx, 0)
     listPut(inout c.deferNode, idx, nodeId)
     listPut(inout c.deferKind, idx, kind)
+    listPut(inout c.deferBind, idx, 0)
     c.deferCount = idx + 1
 }
+
+export func deferPushNodeBind(inout c: LCtx, nodeId: u32, kind: u32, bindSym: u32) ! Alloc {
+    const idx = c.deferCount
+    listPut(inout c.deferStart, idx, 0)
+    listPut(inout c.deferEnd, idx, 0)
+    listPut(inout c.deferNode, idx, nodeId)
+    listPut(inout c.deferKind, idx, kind)
+    listPut(inout c.deferBind, idx, bindSym)
+    c.deferCount = idx + 1
+}
+
+export func deferBindAt(c: LCtx, i: u32): u32 => c.deferBind.asSlice()[i.toUsize()]
 
 export func deferNodeAt(c: LCtx, i: u32): u32 => c.deferNode.asSlice()[i.toUsize()]
 
