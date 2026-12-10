@@ -18,7 +18,7 @@ import std.interner { Interner }
 import syntax.kind { NodeKind, TokKind, NO_NODE }
 import syntax.tree { SyntaxTree, findChildKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import hir.types { HirItemKind }
+import hir.types { FN_INIT, HirItemKind }
 import sema.model { ParamMode, SemaProgram }
 import sema.ty { TyId, TY_NONE, TY_VOID }
 import kir.mono { MonoMethodEntry, NONE_MONO }
@@ -44,12 +44,16 @@ import kir.ctx {
     badE,
     bindAliasSlot,
     bindPush,
+    bindRestore,
+    bindScope,
     boolOf,
+    isAggregateKir,
     isAggregatePtr,
     metaFind,
     metaTrack,
     newCtx,
     pointeeOf,
+    placeE,
     primTag,
     resetFrame,
     resultErrTy,
@@ -62,11 +66,13 @@ import kir.ctx {
     sretOf,
     thisOf,
     tokMagnitude,
+    typeTagOf,
     valE,
     valueType,
     voidOf,
 }
 import kir.drop {
+    emitDropValue,
     emitOwnedDropsFrom,
     isOwnedTyId,
     ownedPush,
@@ -78,11 +84,16 @@ import kir.emit {
     assembleRegions,
     beginRegion,
     beginStateRegion,
+    boolNot,
     coerce,
+    constBool,
     copyAggregate,
     endRegion,
     ensureErrSlots,
+    fieldPtr,
     gammaTy,
+    gammaVoid,
+    initSlotFalse,
     initTypes,
     internFnSig,
     internPtr,
@@ -93,6 +104,8 @@ import kir.emit {
     resultOk,
     setResults2,
     slotStoreE,
+    storePlace,
+    storeSlotIdx,
     valOf,
 }
 import kir.tymap {
@@ -103,14 +116,15 @@ import kir.tymap {
     declKind,
     declOwner,
     ensureMonoForTyId,
+    fieldTyKir,
     paramTyKir,
     returnShape,
     structTyOf,
     tyToKir,
     valueTyKir,
 }
-import kir.ctrl { ensureRetFlag, escapeScanNode, lowerFuncBodyNode, selectEarlyReturn, storeOptionSret }
-import kir.types { KirModule, KCC_C }
+import kir.ctrl { ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeOptionSret }
+import kir.types { KCC_C, KTY_ARRAY, KirModule }
 
 meta const PROFILE_NATIVE: u32 = 1
 
@@ -867,9 +881,11 @@ func lowerFunctionBodyWithPlan(
         c.sretVal = vals0[(rrec.paramStart + off).toUsize()]
         off += 1
     }
+    let thisPtrVal = NO_VAL
     if thisTy != NO_TY {
         const vals1 = m.regionParams.asSlice()
         const pv = vals1[(rrec.paramStart + off).toUsize()]
+        thisPtrVal = pv
         const selfSym = interner.intern("this") // The receiver's aggregate is the pointee of the registered parameter type;
         // re-resolving through the item would be a second source of truth for it.
         const selfTy = pointeeOf(inout m, thisTy)
@@ -886,6 +902,65 @@ func lowerFunctionBodyWithPlan(
         off += 1
     }
     bindParams(inout m, inout c, inout interner, idx, rrec.paramStart + off)
+    const it = c.items[idx]
+    if (it.fnFlags & FN_INIT) != 0 {
+        c.inInitFunc = true
+        c.initThisPtr = thisPtrVal
+        c.initOwnerItem = it.ownerItemIdx
+        if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len {
+            const owner = c.items[it.ownerItemIdx.toUsize()]
+            const fendI = if owner.fieldStart + owner.fieldCount > c.sfields.len {
+                c.sfields.len
+            } else {
+                owner.fieldStart + owner.fieldCount
+            }
+            for f in owner.fieldStart..fendI {
+                const fsema = applySubst(inout c, c.sfields[f].tyId)
+                if errTy != NO_TY && isOwnedTyId(inout m, inout c, inout interner, fsema) {
+                    const fl = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+                    initSlotFalse(inout m, inout c, fl)
+                    c.initFieldFlag.push(fl)
+                    c.initFieldTy.push(fsema)
+                } else {
+                    c.initFieldFlag.push(NO_SLOT)
+                    c.initFieldTy.push(TY_NONE)
+                }
+                if c.sfields[f].hasDefault {
+                    const fp = fieldPtr(inout m, inout c, c.initThisPtr, (f - owner.fieldStart).toU32(), true)
+                    const fieldKir = fieldTyKir(inout m, inout c, fsema, 0)
+                    c.emplaceDst = fp
+                    const dv = lowerExprNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        c.sfields[f].defaultExprNode,
+                        fieldKir,
+                        true, mv)
+                    if c.emplaceDst != NO_VAL {
+                        c.emplaceDst = NO_VAL
+                        if dv.v != NO_VAL {
+                            if isAggregateKir(m, fieldKir) {
+                                copyAggregate(inout m, inout c, fp, dv.v, pointeeOf(m, fieldKir))
+                            } else if typeTagOf(m, fieldKir) == KTY_ARRAY {
+                                copyAggregate(inout m, inout c, fp, dv.v, fieldKir)
+                            } else {
+                                const pl = placeE(fieldKir, fp, fp, fieldKir, true)
+                                storePlace(inout m, inout c, pl, dv)
+                            }
+                        }
+                    }
+                    const fl2 = c.initFieldFlag.asSlice()[(f - owner.fieldStart).toUsize()]
+                    if fl2 != NO_SLOT {
+                        let fv2 = constBool(inout m, inout c, true)
+                        if c.errFlag != NO_SLOT {
+                            fv2 = boolNot(inout m, inout c, loadSlotIdx(inout m, inout c, c.errFlag))
+                        }
+                        storeSlotIdx(inout m, inout c, fl2, fv2)
+                    }
+                }
+            }
+        }
+    }
     // unconditionally would gate every single statement through a Gamma.
     if hasBody && bodyNeedsEscape(c, nodeIdx, mv) {
         ensureRetFlag(inout m, inout c)
@@ -913,7 +988,7 @@ func lowerFunctionBodyWithPlan(
         }
     }
     let finalVal = c.voidVal
-    if c.sretVal != NO_VAL && !c.fnOptSret && tail.v != NO_VAL {
+    if c.sretVal != NO_VAL && !c.fnOptSret && tail.v != NO_VAL && tail.v != c.sretVal {
         const sret = c.sretVal
         const dstTy = pointeeOf(inout m, valueType(m, sret))
         if dstTy != NO_TY {
@@ -926,7 +1001,7 @@ func lowerFunctionBodyWithPlan(
         } else {
             c.voidVal
         }
-        finalVal = selectResultExit(inout m, inout c, okV, retTy)
+        finalVal = selectResultExit(inout m, inout c, inout interner, okV, retTy)
     } else if retTy != NO_TY && retTy != voidOf(c) {
         finalVal = coerce(
             inout m,
@@ -941,7 +1016,7 @@ func lowerFunctionBodyWithPlan(
     setResults2(inout m, root, finalVal, c.state)
     endRegion(inout c)
 }
-func selectResultExit(inout m: KirModule, inout c: LCtx, okVal: u32, resTy: u32): u32 ! Alloc {
+func selectResultExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, okVal: u32, resTy: u32): u32 ! Alloc {
     if c.errFlag == NO_SLOT {
         return resultOk(inout m, inout c, okVal, resTy)
     }
@@ -949,6 +1024,35 @@ func selectResultExit(inout m: KirModule, inout c: LCtx, okVal: u32, resTy: u32)
     const isErr = loadSlotIdx(inout m, inout c, ef)
     const st0 = c.state
     const thenReg = beginStateRegion(inout m, inout c)
+    if c.inInitFunc && c.errTy != NO_TY {
+        // Partial-throw rollback: destroy only the fields already completed,
+        // LIFO, each under its flag gamma. The class's own destroy never runs.
+        let ri = c.initFieldFlag.len()
+        while ri > 0 {
+            ri -= 1
+            const rflag = c.initFieldFlag.asSlice()[ri]
+            if rflag != NO_SLOT {
+                const rfp = fieldPtr(inout m, inout c, c.initThisPtr, ri.toU32(), true)
+                const ron = loadSlotIdx(inout m, inout c, rflag)
+                const rst0 = c.state
+                const rscope = bindScope(c)
+                const rThen = beginStateRegion(inout m, inout c)
+                const rty = c.initFieldTy.asSlice()[ri]
+                emitDropValue(inout m, inout c, inout interner, rfp, rty, 0, false)
+                setResults2(inout m, rThen, c.voidVal, c.state)
+                bindRestore(inout c, rscope)
+                endRegion(inout c)
+                c.state = rst0
+                const rElse = beginStateRegion(inout m, inout c)
+                setResults2(inout m, rElse, c.voidVal, c.state)
+                bindRestore(inout c, rscope)
+                endRegion(inout c)
+                c.state = rst0
+                const rg = gammaVoid(inout m, inout c, ron, rst0, rThen, rElse)
+                c.state = valOf(inout m, rg, 1)
+            }
+        }
+    }
     const evSlot = c.errVal
     const ev = loadSlotIdx(inout m, inout c, evSlot)
     const errRes = resultErr(inout m, inout c, ev, resTy)

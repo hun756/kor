@@ -53,11 +53,16 @@ import std.str {
 }
 
 import syntax.kind {
+    NO_NODE,
+    NodeKind,
+    SyntaxNode,
     TokKind,
     Token,
 }
 
 import syntax.parser_core { skipTrivia }
+
+import syntax.tree { firstChildOf, nextSiblingOf, nodeEnd }
 
 func isTrivia(k: TokKind): bool => switch k {
     .Whitespace,
@@ -750,7 +755,16 @@ func scanFuncSig(
     let paramSpan = emptySpan()
     let retSpecIdx = NO_SPEC
     let errSpecIdx = NO_SPEC
-    const funcIdx = findKeyword(src, toks, from, stop, "func")
+    let funcIdx = findKeyword(src, toks, from, stop, "func")
+    let isInit = false
+    if funcIdx >= stop {
+        const initIdx = findKeyword(src, toks, from, stop, "init")
+        if initIdx < stop {
+            isInit = true
+            funcIdx = initIdx
+            mode = .Inout
+        }
+    }
     if funcIdx < stop {
         let k = from
         while k < funcIdx {
@@ -789,6 +803,8 @@ func scanFuncSig(
             paramSpan = ArenaSpan {
                 start: pStart,
                 count: prog.params.len() - pStart
+            }
+            if paramSpan.count > 0 {
             }
             cursor = pEnd + 1
         }
@@ -891,7 +907,7 @@ func scanFieldMember(
         return
     }
     const specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
-    prog.fields.push(SemaField { nameSym, vis, tyId: TY_NONE, specIdx })
+    prog.fields.push(SemaField { nameSym, vis, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0 })
 }
 
 func scanFields(
@@ -938,6 +954,8 @@ func containerKeyword(k: HirItemKind): Str => switch k {
 func scanContainerFields(
     src: Str,
     toks: Token[],
+    nodes: SyntaxNode[],
+    ownerNodeId: u32,
     bodyStart: usize,
     inout prog: SemaProgram
 ): ArenaSpan ! Alloc {
@@ -952,7 +970,46 @@ func scanContainerFields(
     }
     const start = prog.fields.len()
     scanFields(src, toks, bodyStart, stop, inout prog)
-    return ArenaSpan { start, count: prog.fields.len() - start }
+    const count = prog.fields.len() - start
+    if false {
+        return ArenaSpan { start, count }
+    }
+    // Zip field defaults from the CST: the i-th FieldDecl child carries the
+    // i-th scanned field; its `=` token introduces the default expression
+    // child node.
+    let fi = start
+    let child = firstChildOf(nodes, ownerNodeId)
+    while child != NO_NODE {
+        const cn = nodes[child.toUsize()]
+        if cn.kind == .FieldDecl && fi < start + count {
+            const fEnd = nodeEnd(cn)
+            let eqTok = fEnd
+            let ti = cn.firstTok
+            while ti < fEnd && ti < toks.len {
+                if tokIs(src, toks, ti, "=") {
+                    eqTok = ti
+                    break
+                }
+                ti += 1
+            }
+            if eqTok < fEnd {
+                let ec = firstChildOf(nodes, child)
+                while ec != NO_NODE {
+                    if nodes[ec.toUsize()].firstTok > eqTok {
+                        let fld = prog.fields.asSlice()[fi]
+                        fld.hasDefault = true
+                        fld.defaultExprNode = ec
+                        const _ = prog.fields.set(fi, fld)
+                        break
+                    }
+                    ec = nextSiblingOf(nodes, ec)
+                }
+            }
+            fi += 1
+        }
+        child = nextSiblingOf(nodes, child)
+    }
+    return ArenaSpan { start, count }
 }
 
 // One field per variant name, followed by one unnamed field per payload type in
@@ -988,7 +1045,9 @@ export func scanEnumVariants(
                 nameSym: toks[i].sym,
                 vis: Visibility.Export,
                 tyId: TY_UNKNOWN,
-                specIdx: NO_SPEC
+                specIdx: NO_SPEC,
+                hasDefault: false,
+                defaultExprNode: 0
             })
         i += 1
         let probe = nextSig(toks, i)
@@ -1010,7 +1069,9 @@ export func scanEnumVariants(
                         nameSym: 0,
                         vis: Visibility.Export,
                         tyId: TY_NONE,
-                        specIdx
+                        specIdx,
+                        hasDefault: false,
+                        defaultExprNode: 0
                     })
                 p = tyTo
                 const after = nextSig(toks, p)
@@ -1085,7 +1146,9 @@ export func scanSealedCases(
                         nameSym: toks[p].sym,
                         vis: Visibility.Export,
                         tyId: TY_UNKNOWN,
-                        specIdx: NO_SPEC
+                        specIdx: NO_SPEC,
+                        hasDefault: false,
+                        defaultExprNode: 0
                     })
                 p += 1
                 let probe = nextSig(toks, p)
@@ -1116,7 +1179,9 @@ export func scanSealedCases(
                                 nameSym: 0,
                                 vis: Visibility.Export,
                                 tyId: TY_NONE,
-                                specIdx
+                                specIdx,
+                                hasDefault: false,
+                                defaultExprNode: 0
                             })
                         q = tyTo
                         let after = nextSig(toks, q)
@@ -1336,7 +1401,9 @@ func scanInterfaceMethods(
                 nameSym,
                 vis: Visibility.Export,
                 tyId: TY_NONE,
-                specIdx
+                specIdx,
+                hasDefault: false,
+                defaultExprNode: 0
             })
         i = if lineEnd > i {
             lineEnd
@@ -1538,6 +1605,7 @@ export func ingestModule(
     inout prog: SemaProgram,
     src: Str,
     toks: Token[],
+    nodes: SyntaxNode[],
     hir: HirModule
 ) ! Alloc {
     const modIdx = prog.modules.len().toU32()
@@ -1677,7 +1745,7 @@ export func ingestModule(
                 containerKeyword(it.kind),
                 inout prog
             )
-            fieldSpan = scanContainerFields(src, toks, it.bodyStartTok, inout prog)
+            fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, inout prog)
             scanConformances(
                 src,
                 toks,
@@ -1739,7 +1807,9 @@ export func ingestModule(
                 errSpecIdx,
                 genericStart: genSpan.start,
                 genericCount: genSpan.count,
-                cstNodeId: it.cstNodeId
+                cstNodeId: it.cstNodeId,
+                classMods: it.classMods,
+                fnFlags: it.fnFlags
             })
         if it.kind == .Func || it.kind == .ExternFunc {
             const callerIdx = prog.items.len().toU32() - 1

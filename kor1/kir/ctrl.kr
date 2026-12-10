@@ -301,7 +301,7 @@ import kir.fmt {
     lowerFmtLiteral,
 }
 
-import hir.types { HirItemKind }
+import hir.types { FN_INIT, HirItemKind }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -781,7 +781,22 @@ func lowerAssign(
                 )
                 ownedStateSet(inout c, oe, 1)
             }
-            storePlace(inout m, inout c, lhs, rhs)
+            if rhs.ptr == NO_VAL || rhs.ptr != lhs.ptr {
+                storePlace(inout m, inout c, lhs, rhs)
+            }
+            if c.inInitFunc && c.assignFieldIdx != NO_ITEM {
+                const ifIdx = c.assignFieldIdx
+                if ifIdx != NO_TY && ifIdx.toUsize() < c.initFieldFlag.len() {
+                    const iflag = c.initFieldFlag.asSlice()[ifIdx.toUsize()]
+                    if iflag != NO_SLOT {
+                        let ifv = constBool(inout m, inout c, true)
+                        if c.errFlag != NO_SLOT {
+                            ifv = boolNot(inout m, inout c, loadSlotIdx(inout m, inout c, c.errFlag))
+                        }
+                        storeSlotIdx(inout m, inout c, iflag, ifv)
+                    }
+                }
+            }
             if rhs.sym != 0 && rhs.sym != lhs.sym {
                 ownedDisarmSym(inout m, inout c, rhs.sym)
             }
@@ -1442,6 +1457,20 @@ func lowerReturnNode(
     } else if c.sretVal != NO_VAL {
         const sret = c.sretVal
         const dstTy = pointeeOf(m, valueType(m, sret))
+        {
+            let peekItem = NO_ITEM
+            let peekMono = NONE_MONO
+            let peekStruct = NO_TY
+            initCallInfo(
+                inout m,
+                inout c,
+                inout interner,
+                exprId, mv,
+                inout peekItem, inout peekMono, inout peekStruct)
+            if peekItem != NO_ITEM {
+                c.emplaceDst = sret
+            }
+        }
         const v = lowerExprNode(
             inout m,
             inout c,
@@ -1449,7 +1478,10 @@ func lowerReturnNode(
             exprId,
             dstTy,
             true, mv)
-        if dstTy != NO_TY && v.v != NO_VAL {
+        if c.emplaceDst != NO_VAL {
+            c.emplaceDst = NO_VAL
+        }
+        if dstTy != NO_TY && v.v != NO_VAL && v.v != sret {
             copyAggregate(inout m, inout c, sret, v.v, dstTy)
         }
         ownedDisarmSym(inout m, inout c, v.sym)
@@ -1793,7 +1825,7 @@ export func escapeScanNode(mv: ModView, nodeId: u32): bool {
 // here via exprNodeAt; unconverted kinds fall back to the token walker
 // confined to the node's span.
 
-func lowerExprNode(
+export func lowerExprNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
@@ -2287,6 +2319,24 @@ func lowerExprNode(
                 acc,
                 rightId, mv)
         }
+        if strEq(op, "=") && acc.ptr != NO_VAL {
+            let peekItem = NO_ITEM
+            let peekMono = NONE_MONO
+            let peekStruct = NO_TY
+            initCallInfo(
+                inout m,
+                inout c,
+                inout interner,
+                rightId, mv,
+                inout peekItem, inout peekMono, inout peekStruct)
+            if peekItem != NO_ITEM {
+                c.emplaceDst = acc.ptr
+            }
+        }
+        const savedAssignField = c.assignFieldIdx
+        if strEq(op, "=") && c.inInitFunc {
+            c.assignFieldIdx = thisFieldIndexOfNode(inout c, inout interner, leftId, mv)
+        }
         const savedHint = c.declHint
         if isCmpOp(op) && enumItemOfTy(c, acc.placeId) != NO_ITEM {
             const rn = mv.nodes[rightId.toUsize()]
@@ -2316,7 +2366,9 @@ func lowerExprNode(
                 acc = nv
             }
         }
-        return applyBinary(inout m, inout c, inout interner, acc, op, rhs)
+        const applied = applyBinary(inout m, inout c, inout interner, acc, op, rhs)
+        c.assignFieldIdx = savedAssignField
+        return applied
     }
     if kind == NodeKind.RawBlockExpr {
         // The node span starts at `{` (the `raw` keyword is outside it);
@@ -2916,6 +2968,272 @@ func lowerCalleeNode(
         exprPos, mv)
 }
 
+// True when the subtree rooted at nodeId contains a TryExpr (used to gate
+// the errFlag drop-flag lock in lowerVarNode).
+func containsTryNode(mv: ModView, nodeId: u32): bool {
+    if nodeId == NO_NODE {
+        return false
+    }
+    if mv.nodes[nodeId.toUsize()].kind == NodeKind.TryExpr {
+        return true
+    }
+    let ch = firstChildOf(mv.nodes, nodeId)
+    while ch != NO_NODE {
+        if containsTryNode(mv, ch) {
+            return true
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return false
+}
+
+// Zero-copy emplace init call: `this` (param 0) is the caller's destination
+// slot/field/sret slot when one was published in c.emplaceDst, else a fresh
+// stack slot. The destination is consumed on entry so nested arguments can
+// never steal it. Returns a place EVal rooted at the destination.
+func lowerInitCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const extDst = c.emplaceDst
+    c.emplaceDst = NO_VAL
+    let wantLambda = lambdaOf(c, item)
+    let thisTy = thisOf(c, item)
+    if monoMIdx != NONE_MONO {
+        const mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+        wantLambda = mm.kirFuncIdx
+        thisTy = mm.kirThisTy
+    }
+    let structTy = NO_TY
+    if thisTy != NO_TY {
+        structTy = pointeeOf(m, thisTy)
+    }
+    if structTy == NO_TY {
+        return badE()
+    }
+    const dstPtr = if extDst != NO_VAL {
+        extDst
+    } else {
+        stackSlot(inout m, inout c, structTy)
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(dstPtr)
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    let argCount: usize = 0
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        monoMIdx,
+        argListId,
+        inout vals,
+        inout argTys,
+        inout argCount, mv)
+    if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
+        return placeE(structTy, dstPtr, dstPtr, structTy, true)
+    }
+    const lamSig = lambdaSigOf(inout m, wantLambda)
+    let retTy = sigResult(inout m, lamSig, 0)
+    if retTy == NO_TY {
+        retTy = retOf(c, item)
+    }
+    vals.push(c.state)
+    const n = callRet(inout m, inout c, wantLambda, vals, retTy)
+    c.state = valOf(inout m, n, 1)
+    if typeTagOf(m, retTy) == KTY_RESULT {
+        return placeE(retTy, valOf(inout m, n, 0), dstPtr, structTy, true)
+    }
+    return placeE(structTy, dstPtr, dstPtr, structTy, true)
+}
+
+// Resolves an init call buried under try/catch wrappers for emplace
+// pre-allocation: peels TryExpr/CatchExpr to the CallExpr, then resolves the
+// owner, init item, monomorphization and destination Kir struct type.
+func initCallInfo(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    exprId: u32, mv: ModView,
+    inout itemOut: u32, inout monoOut: u32, inout structTyOut: u32
+) ! Alloc {
+    itemOut = NO_ITEM
+    monoOut = NONE_MONO
+    structTyOut = NO_TY
+    let callId = exprId
+    let peelSteps = 0
+    while peelSteps < 16 {
+        const k = mv.nodes[callId.toUsize()].kind
+        if k == NodeKind.TryExpr || k == NodeKind.CatchExpr {
+            const ch = firstChildOf(mv.nodes, callId)
+            if ch == NO_NODE {
+                return
+            }
+            callId = ch
+            peelSteps += 1
+            continue
+        }
+        break
+    }
+    if mv.nodes[callId.toUsize()].kind != NodeKind.CallExpr {
+        return
+    }
+    const calleeId = firstChildOf(mv.nodes, callId)
+    if calleeId == NO_NODE {
+        return
+    }
+    const ck = mv.nodes[calleeId.toUsize()].kind
+    let typeSym: u32 = 0
+    let memberSym: u32 = 0
+    let talId = NO_NODE
+    if ck == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return
+        }
+        memberSym = fieldNameSym(mv, calleeId, baseId)
+        if mv.nodes[baseId.toUsize()].kind == NodeKind.TypeInstExpr {
+            const innerId = firstChildOf(mv.nodes, baseId)
+            if innerId == NO_NODE {
+                return
+            }
+            typeSym = mv.toks[mv.nodes[innerId.toUsize()].firstTok].sym
+            talId = nextSiblingOf(mv.nodes, innerId)
+        } else {
+            typeSym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+        }
+    } else if ck == NodeKind.TypeInstExpr {
+        const innerId = firstChildOf(mv.nodes, calleeId)
+        if innerId == NO_NODE {
+            return
+        }
+        if mv.nodes[innerId.toUsize()].kind == NodeKind.FieldExpr {
+            const fBaseId = firstChildOf(mv.nodes, innerId)
+            if fBaseId == NO_NODE {
+                return
+            }
+            memberSym = fieldNameSym(mv, innerId, fBaseId)
+            typeSym = mv.toks[mv.nodes[fBaseId.toUsize()].firstTok].sym
+        } else {
+            typeSym = mv.toks[mv.nodes[innerId.toUsize()].firstTok].sym
+        }
+        talId = nextSiblingOf(mv.nodes, innerId)
+    } else if ck == NodeKind.IdentExpr {
+        typeSym = mv.toks[mv.nodes[calleeId.toUsize()].firstTok].sym
+    } else {
+        return
+    }
+    if typeSym == 0 {
+        return
+    }
+    const owner = findTypeItem(c, typeSym)
+    if owner == NO_ITEM {
+        return
+    }
+    const okind = c.items[owner.toUsize()].kind
+    if okind != HirItemKind.Class && okind != HirItemKind.LinearClass {
+        return
+    }
+    let item = NO_ITEM
+    if memberSym == 0 {
+        item = methodItemOf(c, owner, interner.intern("__init"))
+    } else {
+        const cand = methodItemOf(c, owner, memberSym)
+        if cand != NO_ITEM && (c.items[cand.toUsize()].fnFlags & FN_INIT) != 0 {
+            item = cand
+        }
+    }
+    if item == NO_ITEM {
+        return
+    }
+    itemOut = item
+    if c.items[owner.toUsize()].genericCount > 0 && talId != NO_NODE {
+        const tal = mv.nodes[talId.toUsize()]
+        let gargs = List<TyId>.withCapacity(4)
+        defer {
+            (move gargs).free()
+        }
+        parseTypeArgsFromToks(
+            inout m,
+            inout c,
+            (tal.firstTok + 1).toUsize(),
+            lastSigTokOf(mv, talId),
+            inout interner,
+            inout gargs, mv)
+        const ownerMono = ensureMonoType(
+            inout m,
+            inout c,
+            owner,
+            gargs.asSlice(),
+            inout interner
+        )
+        if ownerMono != NONE_MONO {
+            monoOut = ensureMonoMethod(
+                inout m,
+                inout c,
+                item,
+                ownerMono,
+                gargs.asSlice(),
+                inout interner
+            )
+            structTyOut = c.mono.types.asSlice()[ownerMono.toUsize()].kirStructTy
+        }
+        return
+    }
+    structTyOut = structTyOf(inout m, inout c, owner)
+}
+
+// Field index when `lhsId` is exactly `this.<field>` of the init owner.
+func thisFieldIndexOfNode(inout c: LCtx, inout interner: Interner, lhsId: u32, mv: ModView): u32 ! Alloc {
+    const ln = mv.nodes[lhsId.toUsize()]
+    if ln.kind != NodeKind.FieldExpr {
+        return NO_ITEM
+    }
+    const baseId = firstChildOf(mv.nodes, lhsId)
+    if baseId == NO_NODE {
+        return NO_ITEM
+    }
+    const bk = mv.nodes[baseId.toUsize()].kind
+    if bk != NodeKind.IdentExpr && bk != NodeKind.ThisExpr {
+        return NO_ITEM
+    }
+    if mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym != interner.intern("this") {
+        return NO_ITEM
+    }
+    const member = fieldNameSym(mv, lhsId, baseId)
+    if member == 0 {
+        return NO_ITEM
+    }
+    const oidx = c.initOwnerItem.toUsize()
+    if oidx >= c.items.len {
+        return NO_ITEM
+    }
+    const owner = c.items[oidx]
+    const fend = if owner.fieldStart + owner.fieldCount > c.sfields.len {
+        c.sfields.len
+    } else {
+        owner.fieldStart + owner.fieldCount
+    }
+    let f = owner.fieldStart
+    while f < fend {
+        if c.sfields[f].nameSym == member {
+            return (f - owner.fieldStart).toU32()
+        }
+        f += 1
+    }
+    return NO_ITEM
+}
+
 func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -3028,6 +3346,16 @@ func lowerCallNode(
                 inout interner
             )
         }
+        if (c.items[mitem.toUsize()].fnFlags & FN_INIT) != 0 {
+            return lowerInitCall(
+                inout m,
+                inout c,
+                inout interner,
+                mitem,
+                monoMIdx,
+                argListId,
+                want, mv)
+        }
         return finishItemCallNode(
             inout m,
             inout c,
@@ -3047,6 +3375,48 @@ func lowerCallNode(
                 inout interner,
                 ti,
                 argListId, mv)
+        }
+        if ti != NO_ITEM && (c.items[ti.toUsize()].kind == HirItemKind.Class || c.items[ti.toUsize()].kind == HirItemKind.LinearClass) {
+            const initItem = methodItemOf(c, ti, interner.intern("__init"))
+            if initItem != NO_ITEM {
+                let monoMIdx2 = NONE_MONO
+                if c.items[ti.toUsize()].genericCount > 0 && callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    let gargs2 = List<TyId>.withCapacity(4)
+                    defer (move gargs2).free()
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        callee.lo.toUsize(),
+                        callee.hi.toUsize(),
+                        inout interner,
+                        inout gargs2, mv)
+                    const ownerMono2 = ensureMonoType(
+                        inout m,
+                        inout c,
+                        ti,
+                        gargs2.asSlice(),
+                        inout interner
+                    )
+                    if ownerMono2 != NONE_MONO {
+                        monoMIdx2 = ensureMonoMethod(
+                            inout m,
+                            inout c,
+                            initItem,
+                            ownerMono2,
+                            gargs2.asSlice(),
+                            inout interner
+                        )
+                    }
+                }
+                return lowerInitCall(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    initItem,
+                    monoMIdx2,
+                    argListId,
+                    want, mv)
+            }
         }
     }
     if callee.sym != 0 {
@@ -4703,6 +5073,26 @@ func lowerVarNode(
         }
         child = nextSiblingOf(mv.nodes, child)
     }
+    let slot = NO_SLOT
+    let preStructTy = NO_TY
+    if initId != NO_NODE {
+        let peekItem = NO_ITEM
+        let peekMono = NONE_MONO
+        let peekStruct = NO_TY
+        initCallInfo(
+            inout m,
+            inout c,
+            inout interner,
+            initId, mv,
+            inout peekItem, inout peekMono, inout peekStruct)
+        if peekItem != NO_ITEM && peekStruct != NO_TY {
+            preStructTy = peekStruct
+            slot = allocKirSlot(inout m, inout c, nameSym, preStructTy)
+            if slot != NO_SLOT {
+                c.emplaceDst = slotP(c, slot)
+            }
+        }
+    }
     let init = badE()
     if initId != NO_NODE {
         const savedHint = c.declHint
@@ -4722,6 +5112,8 @@ func lowerVarNode(
     if ty == NO_TY {
         ty = if init.lit == LIT_BOOL {
             boolOf(c)
+        } else if preStructTy != NO_TY {
+            preStructTy
         } else {
             init.ty
         }
@@ -4729,8 +5121,16 @@ func lowerVarNode(
     if ty == NO_TY {
         return badE()
     }
-    const slot = allocKirSlot(inout m, inout c, nameSym, ty)
-    if init.v == NO_VAL {
+    if slot == NO_SLOT {
+        slot = allocKirSlot(inout m, inout c, nameSym, ty)
+    }
+    let emplacedVar = slot != NO_SLOT && preStructTy != NO_TY && c.emplaceDst == NO_VAL && init.ptr == slotP(c, slot)
+    if c.emplaceDst != NO_VAL {
+        c.emplaceDst = NO_VAL
+    }
+    if emplacedVar {
+        // Zero-copy emplace: the init call already built the value in place.
+    } else if init.v == NO_VAL {
         let zero = zeroOf(inout m, inout c, ty)
         storeSlotIdx(inout m, inout c, slot, zero)
     } else {
@@ -4748,6 +5148,15 @@ func lowerVarNode(
     }
     if isOwnedTyId(inout m, inout c, inout interner, declSema) && !initPlaceIsBorrowed(inout m, inout c, init) {
         ownedPush(inout m, inout c, slot, declSema)
+        if c.errFlag != NO_SLOT && initId != NO_NODE && containsTryNode(mv, initId) {
+            const oe2 = ownedEntryForSlot(c, slot)
+            if oe2 < c.ownedCount {
+                const nf = boolNot(inout m, inout c, loadSlotIdx(inout m, inout c, c.errFlag))
+                const oflag2 = c.ownedFlag.asSlice()[oe2.toUsize()]
+                storeSlotIdx(inout m, inout c, oflag2, nf)
+                ownedStateSet(inout c, oe2, 0)
+            }
+        }
     }
     setSlotDecl(inout c, slot, declSema)
     return badE()

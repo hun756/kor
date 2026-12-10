@@ -30,7 +30,7 @@ import sema.model { SemaProgram }
 import sema.scan { ingestModule }
 import sema.check { checkWorkspace }
 import sema.body { checkModuleBodies }
-import kir.types { KirModule }
+import kir.types { KOP_MEM_COPY, KirModule }
 import kir.lower { lowerProgramToKir }
 import kir.ctx { ModView }
 import kir.encode { encodeKbc2 }
@@ -510,7 +510,9 @@ func checkSymMaps(): i32 ! Alloc {
             bodyStartTok: k.toUsize() + 2,
             bodyEndTok: k.toUsize() + 3,
             nodeIdx: k.toU32() + 100,
-            cstNodeId: NO_NODE
+            cstNodeId: NO_NODE,
+            classMods: 0,
+            fnFlags: 0
         }
         if !items.insert(k.toU32(), item) {
             return 8
@@ -839,7 +841,7 @@ func checkKirEmit(inout interner: Interner): i32 ! Alloc + Io {
     defer {
         (move prog).free()
     }
-    ingestModule(inout prog, src, tree.tokens.asSlice(), hir)
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
     const ws = parseWorkspace("", inout interner)
     defer {
         (move ws).free()
@@ -1155,6 +1157,73 @@ func checkHierarchicalCst(inout interner: Interner): i32 ! Alloc + Fs + Io {
     return 0
 }
 
+// Zero-copy emplace proof (RFC-0004 §5): a pinned class built by init, a
+// nested pinned field emplaced in place, and inout mutation must lower with
+// exactly zero MemCopy nodes — construction happens at the destination.
+func checkEmplaceZeroCopy(inout interner: Interner): i32 ! Alloc {
+    const src = "module pinself\nexport pinned class PinBox {\n    v: i32\n    export init(v: i32) {\n        this.v = v\n    }\n    export inout func bump() {\n        this.v += 1\n    }\n}\nexport pinned class OuterPin {\n    inner: PinBox\n    export init() {\n        this.inner = PinBox(7)\n    }\n    export inout func bumpInner() {\n        this.inner.bump()\n    }\n}\nexport func main(): i32 {\n    let n = PinBox(41)\n    let o = OuterPin()\n    n.bump()\n    o.bumpInner()\n    return n.v + o.inner.v\n}\n"
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    const kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    let copies: u32 = 0
+    for i in 0..kir.nodes.len() {
+        if kir.nodes.asSlice()[i].op == KOP_MEM_COPY {
+            copies += 1
+        }
+    }
+    if copies != 0 {
+        return 90
+    }
+    return 0
+}
+
 func selftest(): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
@@ -1193,6 +1262,9 @@ func selftest(): i32 ! Alloc + Fs + Io {
     }
     if checkKirEmit(inout interner) != 0 {
         return 98
+    }
+    if checkEmplaceZeroCopy(inout interner) != 0 {
+        return 99
     }
     const hcResult = checkHierarchicalCst(inout interner)
     if hcResult != 0 {
