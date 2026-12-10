@@ -709,7 +709,6 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "StructDecl",
     "ClassDecl",
     "LinearClassDecl",
-    "OwnedClassDecl",
     "ViewStructDecl",
     "EnumDecl",
     "InterfaceDecl",
