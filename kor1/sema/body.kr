@@ -84,6 +84,7 @@ import sema.bctx {
     ownerItemOf,
     paramSpan,
     parseFmtSpec,
+    patBindContainsText,
     poolGet,
     projectionAllows,
     recordViewDeps,
@@ -482,7 +483,7 @@ func walkExprNode(
         // Silent-missing-import lock: a bare root that is neither a local,
         // a type, a module alias, nor a resolvable value is undefined (E0203).
         if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN {
-            if findLocal(c, base.sym) >= c.localTop && !importAliasExists(c, base.sym) && findNamed(c, base.sym, false) == NO_ITEM {
+            if findLocal(c, base.sym) >= c.localTop && !patBindContainsText(inout c, base.sym, inout interner) && !importAliasExists(c, base.sym) && !importedBySelector(c, base.sym, inout interner) && findNamed(c, base.sym, false) == NO_ITEM {
                 emitTok(inout c, .UnresolvedImport, base.sym, c.nodes[baseId.toUsize()].firstTok)
             }
         }
@@ -861,6 +862,39 @@ func importAliasExists(c: BCtx, sym: u32): bool {
     return false
 }
 
+func importedBySelector(c: BCtx, sym: u32, inout interner: Interner): bool {
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    let want: Str = interner.resolve(sym)
+    for i in mm.importStart..iend {
+        const imp = c.imports[i]
+        for si in 0..imp.selCount {
+            const at = imp.selStart + si
+            if at >= c.selectors.len {
+                continue
+            }
+            if strEq(interner.resolve(c.selectors[at]), want) {
+                return true
+            }
+            if at < c.selectorAliases.len {
+                const al = c.selectorAliases[at]
+                if al != 0 && strEq(interner.resolve(al), want) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 func resolveCallee(c: BCtx, e: EInfo): u32 {
     if e.member != 0 && e.owner != NO_ITEM {
         return findMethodOf(c, e.owner, e.member)
@@ -951,7 +985,7 @@ func finishCall(
         // no local and no builtin is an undefined symbol (E0203), never a
         // silent zero. Builtin names stay exempt (kir lowers them specially).
         if callee.member == 0 && callee.typeName == NO_ITEM && callee.sym != 0 {
-            if findLocal(c, callee.sym) >= c.localTop && !isBuiltinCallName(interner.resolve(callee.sym)) {
+            if findLocal(c, callee.sym) >= c.localTop && !patBindContainsText(inout c, callee.sym, inout interner) && !importedBySelector(c, callee.sym, inout interner) && !isBuiltinCallName(interner.resolve(callee.sym)) {
                 emitTok(inout c, .UnresolvedImport, callee.sym, at)
             }
         }
@@ -2073,6 +2107,7 @@ func walkSwitchNode(
         if armNode.kind == NodeKind.SwitchArm {
             const armStart = armNode.firstTok
             const base = c.localTop
+            const patBase = c.patBinds.len()
             c.depth += 1
             let armWild = false
             let armTrue = false
@@ -2145,6 +2180,9 @@ func walkSwitchNode(
                                         beforePat
                                     )
                                 }
+                                if !discarded {
+                                    c.patBinds.push(bindSym)
+                                }
                             }
                         }
                     }
@@ -2198,8 +2236,10 @@ func walkSwitchNode(
                 }
                 c.localTop = base
                 restoreStates(inout c, pre)
+                c.patBinds.truncate(patBase)
                 c.depth -= 1
             } else {
+                c.patBinds.truncate(patBase)
                 c.depth -= 1
             }
         }
@@ -2309,6 +2349,7 @@ export func checkModuleBodies(
         poolAppArgStarts: prog.pool.appArgStarts.asSlice(),
         poolAppArgCounts: prog.pool.appArgCounts.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
+        patBinds: List<u32>.withCapacity(8),
         diags: List<SemaDiag>.withCapacity(8),
         modIdx: modIdx,
         itemIdx: NO_ITEM,
