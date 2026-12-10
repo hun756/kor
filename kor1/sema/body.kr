@@ -505,6 +505,19 @@ func walkExprNode(
             if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
                 emitTok(inout c, .UnalignedPackedBorrow, callee.member, node.firstTok)
             }
+            if recvId != NO_NODE && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                let curIt4 = c.items[c.itemIdx.toUsize()]
+                if curIt4.hasProj && curIt4.ownerItemIdx != NO_ITEM {
+                    let rbase = firstChildOf(c.nodes, recvId)
+                    if rbase != NO_NODE && (c.nodes[rbase.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[rbase.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[rbase.toUsize()].firstTok].sym == c.thisSym)) {
+                        let rmember = fieldNameSymOf(c, recvId, rbase)
+                        let rbit = projFieldBit(c, curIt4.ownerItemIdx, rmember)
+                        if rbit != 0 && (curIt4.projWriteMask & rbit) == 0 {
+                            emitTok(inout c, .OverlappingViewAccess, rmember, node.firstTok)
+                        }
+                    }
+                }
+            }
         }
         return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
     }
@@ -1191,6 +1204,15 @@ func checkCallArg(
     if p.mode == .Move && isPinnedTy(c, arg.ty) {
         emitTok(inout c, .MoveOfPinnedClass, arg.sym, at)
     }
+    if p.mode == .Inout && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && arg.sym == c.thisSym && arg.member != 0 {
+        let curIt2 = c.items[c.itemIdx.toUsize()]
+        if curIt2.hasProj {
+            let bit2 = projFieldBit(c, curIt2.ownerItemIdx, arg.member)
+            if bit2 != 0 && (curIt2.projWriteMask & bit2) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, arg.member, at)
+            }
+        }
+    }
     if p.mode == .Move && arg.bare {
         const slot = findLocal(c, arg.sym)
         noteConsume(inout c, slot)
@@ -1258,6 +1280,12 @@ func finishCall(
                 requireMutable(inout c, callee.sym, at)
             }
             requireLive(inout c, callee.sym, at)
+            if callee.sym == c.thisSym && callee.member != 0 && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                let curIt3 = c.items[c.itemIdx.toUsize()]
+                if curIt3.hasProj && (!it.hasProj || (it.projWriteMask & ~curIt3.projWriteMask) != 0) {
+                    emitTok(inout c, .OverlappingViewAccess, callee.member, at)
+                }
+            }
         }
         if it.recvMode == .Move {
             if callee.placeRoot {
@@ -1316,6 +1344,17 @@ func finishCall(
     }
     return out
 }
+func projFieldBit(c: BCtx, ownerIdx: u32, member: u32): u64 {
+    if ownerIdx == NO_ITEM || member == 0 {
+        return 0
+    }
+    let fidx = thisFieldIndexOf(c, ownerIdx, member)
+    if fidx == NO_ITEM || fidx >= 64 {
+        return 0
+    }
+    return 1.toU64() << fidx.toU64()
+}
+
 func rootIsMutPtr(c: BCtx, sym: u32): bool {
     if sym == 0 {
         return false
@@ -1450,6 +1489,15 @@ func checkAssignment(
         const mfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
         if mfIdx != NO_ITEM && mfIdx.toUsize() < c.initFieldState.len() {
             const _ = c.initFieldState.set(mfIdx.toUsize(), 1)
+        }
+    }
+    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && lhs.sym == c.thisSym && lhs.member != 0 && !lhs.bare {
+        let curIt = c.items[c.itemIdx.toUsize()]
+        if curIt.hasProj {
+            let bit = projFieldBit(c, curIt.ownerItemIdx, lhs.member)
+            if bit != 0 && (curIt.projWriteMask & bit) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, lhs.member, at)
+            }
         }
     }
     if lhs.bare || !rootIsMutPtr(c, lhs.sym) {
@@ -1748,6 +1796,15 @@ func walkCallNode(
             }
             if isInoutArg && argNode.kind != NodeKind.UnaryExpr && isPackedUnalignedInfo(c, arg) {
                 emitTok(inout c, .UnalignedPackedBorrow, arg.member, argStart)
+            }
+            if isInoutArg && itemIdx != NO_ITEM && callee.sym != 0 && arg.sym == callee.sym && arg.member != 0 {
+                let calleeIt9 = c.items[itemIdx.toUsize()]
+                if calleeIt9.hasProj && calleeIt9.ownerItemIdx != NO_ITEM {
+                    let bit9 = projFieldBit(c, calleeIt9.ownerItemIdx, arg.member)
+                    if bit9 != 0 && (calleeIt9.projWriteMask & bit9) == 0 {
+                        emitTok(inout c, .OverlappingViewAccess, arg.member, argStart)
+                    }
+                }
             }
             if isInoutArg {
                 let idxCode: u32 = NO_IDX_CODE
@@ -3002,6 +3059,11 @@ export func checkModuleBodies(
         mixinImplMixin: prog.mixinImplMixin.asSlice(),
         mixinImplMethodSym: prog.mixinImplMethodSym.asSlice(),
         mixinImplItem: prog.mixinImplItem.asSlice(),
+        vgOwner: prog.vgOwner.asSlice(),
+        vgNameSym: prog.vgNameSym.asSlice(),
+        vgEntrySym: prog.vgEntrySym.asSlice(),
+        vgItemStart: prog.vgItemStart.asSlice(),
+        vgItemCount: prog.vgItemCount.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
         patBinds: List<u32>.withCapacity(8),
         diags: List<SemaDiag>.withCapacity(8),

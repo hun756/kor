@@ -1820,6 +1820,150 @@ func scanExtendHeader(
     }
 }
 
+func scanViewGroups(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    ownerItemIdx: u32,
+    modIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    let stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    let depth: i32 = 1
+    let i: usize = bodyStart + 1
+    while i < stop {
+        const d = memberDelta(src, toks, i)
+        if d != 0 {
+            depth += d
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "view") {
+            let nm = nextSig(toks, i + 1)
+            if nm < stop && isTypeTok(toks[nm]) {
+                let eq = nextSig(toks, nm + 1)
+                if eq < stop && tokIs(src, toks, eq, "=") {
+                    let ob = nextSig(toks, eq + 1)
+                    if ob < stop && tokIs(src, toks, ob, "{") {
+                        let entryStart = prog.vgEntrySym.len()
+                        let j0 = nextSig(toks, ob + 1)
+                        let edepth: i32 = 1
+                        let j = j0
+                        while j < stop {
+                            if tokIs(src, toks, j, "{") {
+                                edepth += 1
+                                j += 1
+                                continue
+                            }
+                            if tokIs(src, toks, j, "}") {
+                                edepth -= 1
+                                if edepth == 0 {
+                                    break
+                                }
+                                j += 1
+                                continue
+                            }
+                            if edepth == 1 && isTypeTok(toks[j]) {
+                                let nx = nextSig(toks, j + 1)
+                                if !(nx < stop && tokIs(src, toks, nx, ".")) {
+                                    prog.vgEntrySym.push(toks[j].sym)
+                                    prog.vgEntryMut.push(false)
+                                }
+                            }
+                            j += 1
+                        }
+                        prog.vgOwner.push(ownerItemIdx)
+                        prog.vgNameSym.push(toks[nm].sym)
+                        prog.vgModIdx.push(modIdx)
+                        prog.vgItemStart.push(entryStart)
+                        prog.vgItemCount.push(prog.vgEntrySym.len() - entryStart)
+                        prog.vgReadMask.push(0)
+                        prog.vgWriteMask.push(0)
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+func scanProjections(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let depth: i32 = 0
+    let seenFunc = false
+    let i: usize = from
+    while i < stop {
+        if !seenFunc && (tokIs(src, toks, i, "func") || tokIs(src, toks, i, "init")) {
+            seenFunc = true
+            i += 1
+            continue
+        }
+        if seenFunc && depth == 0 && tokIs(src, toks, i, "(") {
+            break
+        }
+        if !seenFunc {
+            let kind: u32 = if tokIs(src, toks, i, "inout") {
+                0
+            } else if tokIs(src, toks, i, "in") {
+                1
+            } else if tokIs(src, toks, i, "on") {
+                2
+            } else {
+                0xFFFFFFFF
+            }
+            if kind != 0xFFFFFFFF {
+                let ob = nextSig(toks, i + 1)
+                if ob < stop && tokIs(src, toks, ob, "(") {
+                    let cb = matchDelim(src, toks, ob, stop, "(", ")")
+                    let cend = if cb < toks.len {
+                        cb
+                    } else {
+                        stop
+                    }
+                    let j0 = nextSig(toks, ob + 1)
+                    let j = j0
+                    while j < cend {
+                        if isTypeTok(toks[j]) {
+                            let nx = nextSig(toks, j + 1)
+                            if !(nx < cend && tokIs(src, toks, nx, ".")) {
+                                prog.projItem.push(itemIdx)
+                                prog.projNameSym.push(toks[j].sym)
+                                prog.projKind.push(kind)
+                            }
+                        }
+                        j += 1
+                    }
+                    i = cend + 1
+                    continue
+                }
+            }
+        }
+        depth += delimDelta(src, toks, i)
+        i += 1
+    }
+}
+
 // Declared conformances of one container: `struct S: A, B {` records (S, A)
 // and (S, B). Generic parameter bounds are skipped by jumping over `<...>`.
 func scanConformances(
@@ -2170,6 +2314,14 @@ export func ingestModule(
                     }
                 }
             }
+            scanProjections(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
         } else if it.kind == .TypeAlias {
             genSpan = scanGenericSpan(
                 src,
@@ -2239,6 +2391,14 @@ export func ingestModule(
                 fld0.defaultExprModIdx = modIdx
                 let _ = prog.fields.set(fi, fld0)
             }
+            scanViewGroups(
+                src,
+                toks,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                modIdx,
+                inout prog
+            )
             scanConformances(
                 src,
                 toks,
@@ -2326,7 +2486,10 @@ export func ingestModule(
                 bfBackingSpec,
                 bfBackingTy,
                 bodyModIdx: modIdx,
-                hasBody
+                hasBody,
+                hasProj: false,
+                projReadMask: 0,
+                projWriteMask: 0
             })
         if it.kind == .Func || it.kind == .ExternFunc {
             const callerIdx = prog.items.len().toU32() - 1

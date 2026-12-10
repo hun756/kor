@@ -41,6 +41,7 @@ import sema.model {
     itemWithFieldSpan,
     itemWithLayout,
     itemWithOwnerBody,
+    itemWithProj,
     itemWithRetTy,
     itemWithTransEff,
     lookupGenericParamIdx,
@@ -1039,6 +1040,230 @@ func expandMixinsAndExtends(
         }
     }
     buildProgramIndices(inout prog)
+}
+
+func viewFieldIndexOf(prog: SemaProgram, ownerIdx: u32, nameSym: u32): i32 {
+    if ownerIdx.toUsize() >= prog.items.len() {
+        return -1
+    }
+    let oit = prog.items.asSlice()[ownerIdx.toUsize()]
+    let fend = if oit.fieldStart + oit.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        oit.fieldStart + oit.fieldCount
+    }
+    let idx: i32 = 0
+    for f in oit.fieldStart..fend {
+        if prog.fields.asSlice()[f].nameSym == nameSym {
+            return idx
+        }
+        idx += 1
+    }
+    return -1
+}
+
+func viewGroupIndexOf(prog: SemaProgram, ownerIdx: u32, nameSym: u32): u32 {
+    let owners = prog.vgOwner.asSlice()
+    let names = prog.vgNameSym.asSlice()
+    for gi in 0..owners.len {
+        if owners[gi] == ownerIdx && gi < names.len && names[gi] == nameSym {
+            return gi.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func resolveViewGroupMask(
+    inout prog: SemaProgram,
+    gi: u32,
+    inout stack: List<u32>,
+    inout done: List<u8>,
+    inout diags: List<SemaDiag>
+): u64 ! Alloc {
+    let gidx = gi.toUsize()
+    if gidx < done.len() && done.asSlice()[gidx] != 0 {
+        return prog.vgReadMask.asSlice()[gidx]
+    }
+    for si in 0..stack.len() {
+        if stack.asSlice()[si] == gi {
+            let oit0 = prog.items.asSlice()[prog.vgOwner.asSlice()[gidx].toUsize()]
+            diags.push(SemaDiag {
+                    kind: .CyclicDefinition,
+                    modSym: modSymOfItem(prog, oit0),
+                    subjectSym: prog.vgNameSym.asSlice()[gidx],
+                    tokStart: oit0.tokStart
+                })
+            return 0
+        }
+    }
+    stack.push(gi)
+    let owner = prog.vgOwner.asSlice()[gidx]
+    let estart = prog.vgItemStart.asSlice()[gidx]
+    let ecount = prog.vgItemCount.asSlice()[gidx]
+    let mask: u64 = 0
+    for ei in estart..(estart + ecount) {
+        let sym = prog.vgEntrySym.asSlice()[ei]
+        let fidx = viewFieldIndexOf(prog, owner, sym)
+        if fidx >= 0 {
+            if fidx >= 64 {
+                let oit1 = prog.items.asSlice()[owner.toUsize()]
+                diags.push(SemaDiag {
+                        kind: .TypeMismatch,
+                        modSym: modSymOfItem(prog, oit1),
+                        subjectSym: sym,
+                        tokStart: oit1.tokStart
+                    })
+            } else {
+                mask = mask | (1.toU64() << fidx.toU64())
+            }
+        } else {
+            let sub = viewGroupIndexOf(prog, owner, sym)
+            if sub != NONE_ITEM {
+                mask = mask | resolveViewGroupMask(inout prog, sub, inout stack, inout done, inout diags)
+            } else {
+                let oit2 = prog.items.asSlice()[owner.toUsize()]
+                diags.push(SemaDiag {
+                        kind: .UnresolvedImport,
+                        modSym: modSymOfItem(prog, oit2),
+                        subjectSym: sym,
+                        tokStart: oit2.tokStart
+                    })
+            }
+        }
+    }
+    if stack.len() > 0 {
+        stack.truncate(stack.len() - 1)
+    }
+    if gidx < done.len() {
+        let _ = done.set(gidx, 1)
+    }
+    let _ = prog.vgReadMask.set(gidx, mask)
+    let _ = prog.vgWriteMask.set(gidx, mask)
+    return mask
+}
+
+func checkViewGroupsAndProjections(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let done = List<u8>.new()
+    defer {
+        (move done).free()
+    }
+    for gi in 0..prog.vgOwner.len() {
+        done.push(0)
+    }
+    let stack = List<u32>.new()
+    defer {
+        (move stack).free()
+    }
+    for gi in 0..prog.vgOwner.len() {
+        let owner = prog.vgOwner.asSlice()[gi]
+        let gname = prog.vgNameSym.asSlice()[gi]
+        for gj in 0..gi {
+            if prog.vgOwner.asSlice()[gj] == owner && prog.vgNameSym.asSlice()[gj] == gname {
+                let oit = prog.items.asSlice()[owner.toUsize()]
+                diags.push(SemaDiag {
+                        kind: .DuplicateSymbol,
+                        modSym: modSymOfItem(prog, oit),
+                        subjectSym: gname,
+                        tokStart: oit.tokStart
+                    })
+            }
+        }
+        if viewFieldIndexOf(prog, owner, gname) >= 0 {
+            let oit2 = prog.items.asSlice()[owner.toUsize()]
+            diags.push(SemaDiag {
+                    kind: .DuplicateSymbol,
+                    modSym: modSymOfItem(prog, oit2),
+                    subjectSym: gname,
+                    tokStart: oit2.tokStart
+                })
+        }
+        let _ = resolveViewGroupMask(inout prog, gi.toU32(), inout stack, inout done, inout diags)
+    }
+    for mi in 0..prog.items.len() {
+        let mit = prog.items.asSlice()[mi]
+        if mit.kind != HirItemKind.Func || mit.ownerItemIdx == NO_ITEM {
+            continue
+        }
+        let owner = mit.ownerItemIdx
+        if owner.toUsize() >= prog.items.len() {
+            continue
+        }
+        let okind = prog.items.asSlice()[owner.toUsize()].kind
+        if okind != HirItemKind.Struct && okind != HirItemKind.Class && okind != HirItemKind.LinearClass && okind != HirItemKind.ViewStruct && okind != HirItemKind.SealedStruct && okind != HirItemKind.Mixin {
+            continue
+        }
+        let readMask: u64 = 0
+        let writeMask: u64 = 0
+        let hasAny = false
+        for pi in 0..prog.projItem.len() {
+            if prog.projItem.asSlice()[pi] != mi.toU32() {
+                continue
+            }
+        hasAny = true
+            let nm = prog.projNameSym.asSlice()[pi]
+            let kind = prog.projKind.asSlice()[pi]
+            if kind == 2 {
+                let gi2 = viewGroupIndexOf(prog, owner, nm)
+                if gi2 == NONE_ITEM {
+                    let oit3 = prog.items.asSlice()[owner.toUsize()]
+                    diags.push(SemaDiag {
+                            kind: .UnresolvedImport,
+                            modSym: modSymOfItem(prog, oit3),
+                            subjectSym: nm,
+                            tokStart: oit3.tokStart
+                        })
+                } else {
+                    let gm = prog.vgReadMask.asSlice()[gi2.toUsize()]
+                    readMask = readMask | gm
+                    if mit.recvMode == ParamMode.Inout {
+                        writeMask = writeMask | gm
+                    }
+                }
+            } else {
+                let gi3 = viewGroupIndexOf(prog, owner, nm)
+                if gi3 != NONE_ITEM {
+                    let gm2 = prog.vgReadMask.asSlice()[gi3.toUsize()]
+                    readMask = readMask | gm2
+                    if kind == 0 {
+                        writeMask = writeMask | gm2
+                    }
+                } else {
+                    let fidx = viewFieldIndexOf(prog, owner, nm)
+                    if fidx < 0 {
+                        let oit4 = prog.items.asSlice()[owner.toUsize()]
+                        diags.push(SemaDiag {
+                                kind: .UnresolvedImport,
+                                modSym: modSymOfItem(prog, oit4),
+                                subjectSym: nm,
+                                tokStart: oit4.tokStart
+                            })
+                    } else if fidx >= 64 {
+                        let oit5 = prog.items.asSlice()[owner.toUsize()]
+                        diags.push(SemaDiag {
+                                kind: .TypeMismatch,
+                                modSym: modSymOfItem(prog, oit5),
+                                subjectSym: nm,
+                                tokStart: oit5.tokStart
+                            })
+                    } else {
+                        let bit = 1.toU64() << fidx.toU64()
+                        readMask = readMask | bit
+                        if kind == 0 {
+                            writeMask = writeMask | bit
+                        }
+                    }
+                }
+            }
+        }
+        if hasAny {
+            let cur = prog.items.asSlice()[mi]
+            let _ = prog.items.set(mi, itemWithProj(cur, true, readMask, writeMask))
+        }
+    }
 }
 
 // A type that declares it conforms to an interface must define every method
@@ -2253,6 +2478,7 @@ export func checkWorkspace(
     nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
+    checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)
     checkInterfaces(prog, inout diags)
