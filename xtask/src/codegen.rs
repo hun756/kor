@@ -796,6 +796,8 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "ImplementsClause",
     "AttrArg",
     "QualCallExpr",
+    "Arg",
+    "ViewDecl",
     "Missing",
 ];
 

@@ -46,6 +46,7 @@ import kir.ctx {
     f64Bits,
     f64Of,
     fieldCountOf,
+    fieldDefaultLambdaOf,
     fieldIndexByName,
     fieldTypeAt,
     findEnumItemWithVariant,
@@ -77,7 +78,10 @@ import kir.ctx {
     negHi,
     negLo,
     optInnerOf,
+    RS_OPTION_SRET,
+    RS_SRET,
     paramCountOf,
+    paramDefaultLambdaOf,
     paramIsInout,
     paramIsMove,
     placeE,
@@ -210,6 +214,7 @@ import kir.pat {
 
 import kir.tymap {
     applySubst,
+    declInner,
     ensureMonoFreeFunc,
     ensureMonoMethod,
     ensureMonoType,
@@ -219,6 +224,7 @@ import kir.tymap {
     itemTyKir,
     paramValueTyOf,
     parseTypeArgsFromToks,
+    returnShape,
     semaFieldTyOf,
     semaTyFromToks,
     semaTyOfKir,
@@ -290,6 +296,8 @@ import std.str {
     Str,
     strEq,
 }
+
+import syntax.ast { argNameSymOf, argValueOf }
 
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind, nodeEnd }
@@ -2357,21 +2365,22 @@ export func lowerExprNode(
                     if wId != NO_NODE {
                         const fmtId = nextSiblingOf(mv.nodes, wId)
                         if fmtId != NO_NODE {
-                            const fan = mv.nodes[fmtId.toUsize()]
+                            let fmtVal = argValueOf(mv.nodes, fmtId)
+                            const fan = mv.nodes[fmtVal.toUsize()]
                             if fan.firstTok < mv.toks.len && mv.toks[fan.firstTok].kind == TokKind.FmtStrStart {
                                 return lowerFmtToNode(
                                     inout m,
                                     inout c,
                                     inout interner,
-                                    wId,
-                                    fmtId, mv)
+                                    argValueOf(mv.nodes, wId),
+                                    fmtVal, mv)
                             }
                         }
                         const _ = lowerExprNode(
                             inout m,
                             inout c,
                             inout interner,
-                            wId,
+                            argValueOf(mv.nodes, wId),
                             NO_TY,
                             true, mv)
                     }
@@ -2381,13 +2390,14 @@ export func lowerExprNode(
                     if argListId != NO_NODE {
                         const firstArg = firstChildOf(mv.nodes, argListId)
                         if firstArg != NO_NODE {
-                            const fan = mv.nodes[firstArg.toUsize()]
+                            let firstVal = argValueOf(mv.nodes, firstArg)
+                            const fan = mv.nodes[firstVal.toUsize()]
                             if fan.firstTok < mv.toks.len && mv.toks[fan.firstTok].kind == TokKind.FmtStrStart {
                                 return lowerPrintFmtNode(
                                     inout m,
                                     inout c,
                                     inout interner,
-                                    firstArg,
+                                    firstVal,
                                     nm, mv)
                             }
                         }
@@ -3630,7 +3640,7 @@ func lowerCallNode(
                         inout m,
                         inout c,
                         inout interner,
-                        argId,
+                        argValueOf(mv.nodes, argId),
                         NO_TY,
                         true, mv)
                     argId = nextSiblingOf(mv.nodes, argId)
@@ -3842,6 +3852,169 @@ func finishItemCallNode(
     return out
 }
 
+export func callFieldDefaultGetter(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lam: u32,
+    tyId: TyId
+): EVal ! Alloc {
+    if lam == NO_VAL {
+        return badE()
+    }
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let shape = returnShape(c, tyId)
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        let sretStruct = if shape == RS_SRET {
+            pointeeOf(m, valueTyKir(inout m, inout c, tyId, 0))
+        } else {
+            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, tyId), 0))
+        }
+        if sretStruct == NO_TY {
+            return badE()
+        }
+        let sretSlot = stackSlot(inout m, inout c, sretStruct)
+        let gvals = List<u32>.new()
+        defer {
+            (move gvals).free()
+        }
+        gvals.push(sretSlot)
+        gvals.push(c.state)
+        let n = callRet(inout m, inout c, lam, gvals, retTy)
+        c.state = valOf(inout m, n, 1)
+        let resVal = valOf(inout m, n, 0)
+        if shape == RS_SRET {
+            return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+        }
+        let ptrTy = internPtr(inout m, sretStruct, true)
+        let optTy = internOption(inout m, ptrTy)
+        let st0 = c.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+        setResults2(inout m, thenReg, someV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        let noneV = optionNone(inout m, inout c, ptrTy)
+        setResults2(inout m, elseReg, noneV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let g = gammaTy(inout m, inout c, resVal, st0, thenReg, elseReg, optTy)
+        c.state = valOf(inout m, g, 1)
+        return valE(optTy, valOf(inout m, g, 0))
+    }
+    let gvals2 = List<u32>.new()
+    defer {
+        (move gvals2).free()
+    }
+    gvals2.push(c.state)
+    let n2 = callRet(inout m, inout c, lam, gvals2, retTy)
+    c.state = valOf(inout m, n2, 1)
+    return valE(retTy, valOf(inout m, n2, 0))
+}
+
+func noteDefaultCallErr(
+    inout m: KirModule,
+    inout c: LCtx,
+    retTy: u32,
+    resVal: u32
+): u32 ! Alloc {
+    if retTy == NO_TY || typeTagOf(m, retTy) != KTY_RESULT {
+        return resVal
+    }
+    if c.errFlag != NO_SLOT {
+        let isOk = resultIsOk(inout m, inout c, resVal)
+        storeSlotIdx(inout m, inout c, c.errFlag, boolNot(inout m, inout c, isOk))
+        if c.errVal != NO_SLOT {
+            storeSlotIdx(inout m, inout c, c.errVal, resultUnwrapErr(inout m, inout c, resVal))
+        }
+    }
+    return resultUnwrapOk(inout m, inout c, resVal)
+}
+
+func defaultValueForParam(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    paramIdx: usize,
+    hintTy: u32, mv: ModView): EVal ! Alloc {
+    let it = c.items[item.toUsize()]
+    let prm = c.sparams[it.paramStart + paramIdx]
+    if monoMIdx != NONE_MONO || prm.defaultExprModIdx == c.modIdx {
+        return lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            prm.defaultExprNode,
+            hintTy,
+            true, mv)
+    }
+    let lam = paramDefaultLambdaOf(c, (it.paramStart + paramIdx).toU32())
+    if lam == NO_VAL {
+        return valE(hintTy, zeroOf(inout m, inout c, hintTy))
+    }
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let shape = returnShape(c, prm.tyId)
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        let sretStruct = if shape == RS_SRET {
+            pointeeOf(m, valueTyKir(inout m, inout c, prm.tyId, 0))
+        } else {
+            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, prm.tyId), 0))
+        }
+        if sretStruct == NO_TY {
+            return valE(hintTy, zeroOf(inout m, inout c, hintTy))
+        }
+        let sretSlot = stackSlot(inout m, inout c, sretStruct)
+        let gvals = List<u32>.new()
+        defer {
+            (move gvals).free()
+        }
+        gvals.push(sretSlot)
+        gvals.push(c.state)
+        let n = callRet(inout m, inout c, lam, gvals, retTy)
+        c.state = valOf(inout m, n, 1)
+        let resVal = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, n, 0))
+        if shape == RS_SRET {
+            return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+        }
+        let ptrTy = internPtr(inout m, sretStruct, true)
+        let optTy = internOption(inout m, ptrTy)
+        let st0 = c.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+        setResults2(inout m, thenReg, someV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        let noneV = optionNone(inout m, inout c, ptrTy)
+        setResults2(inout m, elseReg, noneV, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        let g = gammaTy(inout m, inout c, resVal, st0, thenReg, elseReg, optTy)
+        c.state = valOf(inout m, g, 1)
+        return valE(optTy, valOf(inout m, g, 0))
+    }
+    let gvals2 = List<u32>.new()
+    defer {
+        (move gvals2).free()
+    }
+    gvals2.push(c.state)
+    let n2 = callRet(inout m, inout c, lam, gvals2, retTy)
+    c.state = valOf(inout m, n2, 1)
+    let resVal2 = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, n2, 0))
+    return valE(retTy, resVal2)
+}
+
 func collectArgsCountedNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -3852,48 +4025,145 @@ func collectArgsCountedNode(
     inout vals: List<u32>,
     inout argTys: List<u32>,
     inout argCount: usize, mv: ModView) ! Alloc {
-    if argListId == NO_NODE {
+    let itemIdx = item.toUsize()
+    if itemIdx >= c.items.len {
         return
     }
-    let argId = firstChildOf(mv.nodes, argListId)
-    while argId != NO_NODE {
-        const hintTy = paramValueTyForCall(
-            inout m,
-            inout c,
-            item,
-            monoMIdx,
-            argCount
-        )
-        const hintSema = paramSemaTyForCall(inout c, item, monoMIdx, argCount)
-        const savedHint = c.declHint
+    let it = c.items[itemIdx]
+    let paramTotal = paramCountOf(c, item)
+    let pCount: usize = if paramTotal == 0xFFFFFFFF {
+        0
+    } else {
+        paramTotal
+    }
+    let providedArgs = List<u32>.new()
+    defer {
+        (move providedArgs).free()
+    }
+    let providedVals = List<u32>.new()
+    defer {
+        (move providedVals).free()
+    }
+    if argListId != NO_NODE {
+        let a0 = firstChildOf(mv.nodes, argListId)
+        let ac = a0
+        while ac != NO_NODE {
+            providedArgs.push(ac)
+            providedVals.push(argValueOf(mv.nodes, ac))
+            ac = nextSiblingOf(mv.nodes, ac)
+        }
+    }
+    let slotNode = List<u32>.new()
+    defer {
+        (move slotNode).free()
+    }
+    let slotFilled = List<u8>.new()
+    defer {
+        (move slotFilled).free()
+    }
+    for j in 0..pCount {
+        slotNode.push(NO_NODE)
+        slotFilled.push(0)
+    }
+    let slotParam = List<i32>.new()
+    defer {
+        (move slotParam).free()
+    }
+    let seenNamed = false
+    let posCounter: usize = 0
+    for ai in 0..providedArgs.len() {
+        let aChild = providedArgs.asSlice()[ai]
+        let nm = argNameSymOf(mv.src, mv.toks, mv.nodes, aChild)
+        if nm != 0 {
+            seenNamed = true
+            let foundP: i32 = -1
+            for pj in 0..pCount {
+                if c.sparams[it.paramStart + pj].nameSym == nm {
+                    foundP = pj.toI32()
+                }
+            }
+            if foundP >= 0 && slotFilled.asSlice()[foundP.toUsize()] == 0 {
+                let _ = slotFilled.set(foundP.toUsize(), 1)
+                let _ = slotNode.set(foundP.toUsize(), providedVals.asSlice()[ai])
+                slotParam.push(foundP)
+            } else {
+                slotParam.push(-1)
+            }
+        } else {
+            if posCounter < pCount && slotFilled.asSlice()[posCounter] == 0 {
+                let _ = slotFilled.set(posCounter, 1)
+                let _ = slotNode.set(posCounter, providedVals.asSlice()[ai])
+                slotParam.push(posCounter.toI32())
+            } else {
+                slotParam.push(-1)
+            }
+            posCounter += 1
+        }
+    }
+    let slotVals = List<EVal>.new()
+    defer {
+        (move slotVals).free()
+    }
+    for j in 0..pCount {
+        slotVals.push(badE())
+    }
+    for ai in 0..providedVals.len() {
+        let pj = slotParam.asSlice()[ai]
+        if pj < 0 {
+            continue
+        }
+        let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, pj.toUsize())
+        let hintSema = paramSemaTyForCall(inout c, item, monoMIdx, pj.toUsize())
+        let savedHint = c.declHint
         if enumItemOfTy(c, hintSema) != NO_ITEM {
             c.declHint = hintSema
         }
-        const a = lowerExprNode(
+        let a = lowerExprNode(
             inout m,
             inout c,
             inout interner,
-            argId,
+            providedVals.asSlice()[ai],
             hintTy,
             true, mv)
         c.declHint = savedHint
-        argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-        if paramIsInout(c, item, argCount) && a.ptr != NO_VAL && !isAggregateKir(
-            m,
-            hintTy
-        ) && typeTagOf(m, hintTy) != KTY_SLICE {
-            vals.push(a.ptr)
-        } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
-            vals.push(a.v)
-        } else {
-            vals.push(coerce(inout m, inout c, a, hintTy))
-        }
-        if paramIsMove(c, item, argCount) {
+        let _ = slotVals.set(pj.toUsize(), a)
+        if paramIsMove(c, item, pj.toUsize()) {
             ownedDisarmSym(inout m, inout c, a.sym)
         }
-        argCount += 1
-        argId = nextSiblingOf(mv.nodes, argId)
     }
+    for j in 0..pCount {
+        let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, j)
+        if slotFilled.asSlice()[j] != 0 {
+            let a = slotVals.asSlice()[j]
+            argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+            if paramIsInout(c, item, j) && a.ptr != NO_VAL && !isAggregateKir(
+                m,
+                hintTy
+            ) && typeTagOf(m, hintTy) != KTY_SLICE {
+                vals.push(a.ptr)
+            } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                vals.push(a.v)
+            } else {
+                vals.push(coerce(inout m, inout c, a, hintTy))
+            }
+        } else {
+            argTys.push(paramSemaTyForCall(inout c, item, monoMIdx, j))
+            let da = defaultValueForParam(
+                inout m,
+                inout c,
+                inout interner,
+                item,
+                monoMIdx,
+                j,
+                hintTy, mv)
+            if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                vals.push(da.v)
+            } else {
+                vals.push(coerce(inout m, inout c, da, hintTy))
+            }
+        }
+    }
+    argCount = pCount
 }
 
 func lowerIntrinsicCallNode(
@@ -3931,7 +4201,7 @@ func lowerIntrinsicCallNode(
                 inout m,
                 inout c,
                 inout interner,
-                argId,
+                argValueOf(mv.nodes, argId),
                 NO_TY,
                 true, mv))
             argId = nextSiblingOf(mv.nodes, argId)
@@ -4087,7 +4357,7 @@ func lowerVariantConstructNode(
                 inout m,
                 inout c,
                 inout interner,
-                argId,
+                argValueOf(mv.nodes, argId),
                 hint,
                 true, mv)
             if argIdx < fieldCount {
@@ -4131,7 +4401,7 @@ func lowerUnitConstructNode(
                 inout m,
                 inout c,
                 inout interner,
-                argId,
+                argValueOf(mv.nodes, argId),
                 bt,
                 true, mv)
             if arg.v == NO_VAL {
@@ -5077,13 +5347,18 @@ func lowerBitfieldStructLitNode(
         let fld = c.sfields[owner.fieldStart + f]
         if fld.hasDefault && fld.defaultExprNode != NO_NODE && fld.defaultExprNode.toUsize() < mv.nodes.len {
             let accessTy = fieldTyKir(inout m, inout c, fld.tyId, 0)
-            let dv = lowerExprNode(
-                inout m,
-                inout c,
-                inout interner,
-                fld.defaultExprNode,
-                accessTy,
-                true, mv)
+            let crossLam2 = fieldDefaultLambdaOf(c, (owner.fieldStart + f).toU32())
+            let dv: EVal = if fld.defaultExprModIdx != c.modIdx && crossLam2 != NO_VAL {
+                callFieldDefaultGetter(inout m, inout c, inout interner, crossLam2, fld.tyId)
+            } else {
+                lowerExprNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    fld.defaultExprNode,
+                    accessTy,
+                    true, mv)
+            }
             acc = packBitfieldValue(inout m, inout c, acc, backingTy, ownerIdx, f.toU32(), dv)
         }
     }
@@ -5263,13 +5538,18 @@ func lowerStructLitNode(
             let sfield = c.sfields[oc.fieldStart + f]
             if sfield.hasDefault && sfield.defaultExprNode != NO_NODE && sfield.defaultExprNode.toUsize() < mv.nodes.len {
                 c.emplaceDst = fp
-                let dv = lowerExprNode(
-                    inout m,
-                    inout c,
-                    inout interner,
-                    sfield.defaultExprNode,
-                    fTy2,
-                    true, mv)
+                let crossLam = fieldDefaultLambdaOf(c, (oc.fieldStart + f).toU32())
+                let dv: EVal = if sfield.defaultExprModIdx != c.modIdx && crossLam != NO_VAL {
+                    callFieldDefaultGetter(inout m, inout c, inout interner, crossLam, sfield.tyId)
+                } else {
+                    lowerExprNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        sfield.defaultExprNode,
+                        fTy2,
+                        true, mv)
+                }
                 if c.emplaceDst != NO_VAL {
                     c.emplaceDst = NO_VAL
                     if dv.v != NO_VAL {

@@ -168,6 +168,8 @@ import syntax.parser_core {
     tokText,
 }
 
+import syntax.ast { argNameSymOf, argValueOf }
+
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 // ------------------------------------------------------------------ node walks
 // Expressions and statements are walked over CST node ids (child chains),
@@ -417,7 +419,7 @@ func walkExprNode(
         const opIdx = opTokBetween(c, lhsId, rhsId)
         const op = tokText(c.src, c.toks[opIdx])
         const savedAssignField = c.initAssignField
-        if c.inInit && strEq(op, "=") {
+        if isAssignOp(op) {
             c.initAssignField = thisAssignFieldOf(c, lhsId)
         }
         let lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
@@ -502,6 +504,19 @@ func walkExprNode(
             let recvId = firstChildOf(c.nodes, calleeId)
             if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
                 emitTok(inout c, .UnalignedPackedBorrow, callee.member, node.firstTok)
+            }
+            if recvId != NO_NODE && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                let curIt4 = c.items[c.itemIdx.toUsize()]
+                if curIt4.hasProj && curIt4.ownerItemIdx != NO_ITEM {
+                    let rbase = firstChildOf(c.nodes, recvId)
+                    if rbase != NO_NODE && (c.nodes[rbase.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[rbase.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[rbase.toUsize()].firstTok].sym == c.thisSym)) {
+                        let rmember = fieldNameSymOf(c, recvId, rbase)
+                        let rbit = projFieldBit(c, curIt4.ownerItemIdx, rmember)
+                        if rbit != 0 && (curIt4.projWriteMask & rbit) == 0 {
+                            emitTok(inout c, .OverlappingViewAccess, rmember, node.firstTok)
+                        }
+                    }
+                }
             }
         }
         return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
@@ -1017,7 +1032,10 @@ func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
                 c,
                 member
             ) {
-                emitTok(inout c, .FieldProjectionViolation, member, 0)
+                let isAssignLhs = c.initAssignField != NO_ITEM && (i - oit.fieldStart).toU32() == c.initAssignField
+                if !isAssignLhs {
+                    emitTok(inout c, .FieldProjectionViolation, member, 0)
+                }
             }
             if !isMethod && f.vis == Visibility.Private && oit.modIdx != c.modIdx {
                 emitTok(inout c, .PrivateImport, member, 0)
@@ -1189,6 +1207,15 @@ func checkCallArg(
     if p.mode == .Move && isPinnedTy(c, arg.ty) {
         emitTok(inout c, .MoveOfPinnedClass, arg.sym, at)
     }
+    if p.mode == .Inout && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && arg.sym == c.thisSym && arg.member != 0 {
+        let curIt2 = c.items[c.itemIdx.toUsize()]
+        if curIt2.hasProj {
+            let bit2 = projFieldBit(c, curIt2.ownerItemIdx, arg.member)
+            if bit2 != 0 && (curIt2.projWriteMask & bit2) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, arg.member, at)
+            }
+        }
+    }
     if p.mode == .Move && arg.bare {
         const slot = findLocal(c, arg.sym)
         noteConsume(inout c, slot)
@@ -1248,15 +1275,20 @@ func finishCall(
     if it.kind == HirItemKind.ExternFunc && c.rawDepth == 0 {
         emitTok(inout c, .RawRequiresRawContext, it.nameSym, at)
     }
-    if argc != it.paramCount {
-        emitTok(inout c, .TypeMismatch, it.nameSym, at)
-    }
+    // Arity (incl. omitted defaults) is diagnosed by walkCallNode's argument
+    // mapping; the raw source count no longer needs to equal paramCount here.
     if !it.isStatic && it.ownerItemIdx != NO_ITEM {
         if it.recvMode == .Inout {
             if !rootIsMutPtr(c, callee.sym) {
                 requireMutable(inout c, callee.sym, at)
             }
             requireLive(inout c, callee.sym, at)
+            if callee.sym == c.thisSym && callee.member != 0 && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                let curIt3 = c.items[c.itemIdx.toUsize()]
+                if curIt3.hasProj && (!it.hasProj || (it.projWriteMask & ~curIt3.projWriteMask) != 0) {
+                    emitTok(inout c, .OverlappingViewAccess, callee.member, at)
+                }
+            }
         }
         if it.recvMode == .Move {
             if callee.placeRoot {
@@ -1315,6 +1347,17 @@ func finishCall(
     }
     return out
 }
+func projFieldBit(c: BCtx, ownerIdx: u32, member: u32): u64 {
+    if ownerIdx == NO_ITEM || member == 0 {
+        return 0
+    }
+    let fidx = thisFieldIndexOf(c, ownerIdx, member)
+    if fidx == NO_ITEM || fidx >= 64 {
+        return 0
+    }
+    return 1.toU64() << fidx.toU64()
+}
+
 func rootIsMutPtr(c: BCtx, sym: u32): bool {
     if sym == 0 {
         return false
@@ -1449,6 +1492,15 @@ func checkAssignment(
         const mfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
         if mfIdx != NO_ITEM && mfIdx.toUsize() < c.initFieldState.len() {
             const _ = c.initFieldState.set(mfIdx.toUsize(), 1)
+        }
+    }
+    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && lhs.sym == c.thisSym && lhs.member != 0 && !lhs.bare {
+        let curIt = c.items[c.itemIdx.toUsize()]
+        if curIt.hasProj {
+            let bit = projFieldBit(c, curIt.ownerItemIdx, lhs.member)
+            if bit != 0 && (curIt.projWriteMask & bit) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, lhs.member, at)
+            }
         }
     }
     if lhs.bare || !rootIsMutPtr(c, lhs.sym) {
@@ -1613,8 +1665,84 @@ func walkCallNode(
         defer {
             (move args).free()
         }
+        let mapParam = List<i32>.new()
+        defer {
+            (move mapParam).free()
+        }
+        let filledParams = List<u32>.new()
+        defer {
+            (move filledParams).free()
+        }
+        let seenNamed = false
+        let posCounter: usize = 0
+        for ai0 in 0..args.len() {
+            let aId0 = args.asSlice()[ai0]
+            if itemIdx == NO_ITEM {
+                mapParam.push(-1)
+                continue
+            }
+            let callItem0 = c.items[itemIdx.toUsize()]
+            let nm = argNameSymOf(c.src, c.toks, c.nodes, aId0)
+            if nm != 0 {
+                seenNamed = true
+                let foundP: i32 = -1
+                for pj in 0..callItem0.paramCount {
+                    if c.params[callItem0.paramStart + pj].nameSym == nm {
+                        foundP = pj.toI32()
+                    }
+                }
+                if foundP < 0 {
+                    emitTok(inout c, .UnresolvedImport, nm, c.nodes[aId0.toUsize()].firstTok)
+                    mapParam.push(-1)
+                } else {
+                    let dupP = false
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == foundP.toU32() {
+                            dupP = true
+                        }
+                    }
+                    if dupP {
+                        emitTok(inout c, .TypeMismatch, nm, c.nodes[aId0.toUsize()].firstTok)
+                        mapParam.push(-1)
+                    } else {
+                        filledParams.push(foundP.toU32())
+                        mapParam.push(foundP)
+                    }
+                }
+            } else {
+                if seenNamed {
+                    emitTok(
+                        inout c,
+                        .TypeMismatch,
+                        if callee.member != 0 {
+                            callee.member
+                        } else {
+                            callee.sym
+                        },
+                        c.nodes[aId0.toUsize()].firstTok
+                    )
+                }
+                if posCounter < callItem0.paramCount {
+                    let dupP2 = false
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == posCounter.toU32() {
+                            dupP2 = true
+                        }
+                    }
+                    if dupP2 {
+                        mapParam.push(-1)
+                    } else {
+                        filledParams.push(posCounter.toU32())
+                        mapParam.push(posCounter.toI32())
+                    }
+                } else {
+                    mapParam.push(-1)
+                }
+                posCounter += 1
+            }
+        }
         for ai in 0..args.len() {
-            const argId = args.asSlice()[ai]
+            const argId = argValueOf(c.nodes, args.asSlice()[ai])
             const argNode = c.nodes[argId.toUsize()]
             const argStart = argNode.firstTok
             const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
@@ -1645,19 +1773,41 @@ func walkCallNode(
             ) == .Ptr && !poolGet(c, arg.ty).isMut {
                 emitTok(inout c, .InvalidPointerOp, arg.sym, at)
             }
+            let mappedP: i32 = if ai < mapParam.len() {
+                mapParam.asSlice()[ai]
+            } else {
+                -1
+            }
             if !isFmtArg {
-                checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+                if itemIdx == NO_ITEM {
+                    checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+                } else if mappedP >= 0 {
+                    checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                }
             }
             let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
             if itemIdx != NO_ITEM {
                 const callItem = c.items[itemIdx.toUsize()]
-                const pidx = callItem.paramStart + argc
+                const pidx = callItem.paramStart + if mappedP >= 0 {
+                    mappedP.toUsize()
+                } else {
+                    argc
+                }
                 if pidx < paramSpan(c, callItem) && c.params[pidx].mode == .Inout {
                     isInoutArg = true
                 }
             }
             if isInoutArg && argNode.kind != NodeKind.UnaryExpr && isPackedUnalignedInfo(c, arg) {
                 emitTok(inout c, .UnalignedPackedBorrow, arg.member, argStart)
+            }
+            if isInoutArg && itemIdx != NO_ITEM && callee.sym != 0 && arg.sym == callee.sym && arg.member != 0 {
+                let calleeIt9 = c.items[itemIdx.toUsize()]
+                if calleeIt9.hasProj && calleeIt9.ownerItemIdx != NO_ITEM {
+                    let bit9 = projFieldBit(c, calleeIt9.ownerItemIdx, arg.member)
+                    if bit9 != 0 && (calleeIt9.projWriteMask & bit9) == 0 {
+                        emitTok(inout c, .OverlappingViewAccess, arg.member, argStart)
+                    }
+                }
             }
             if isInoutArg {
                 let idxCode: u32 = NO_IDX_CODE
@@ -1694,6 +1844,20 @@ func walkCallNode(
                 valTy.push(arg.ty)
             }
             argc += 1
+        }
+        if itemIdx != NO_ITEM {
+            let callItem9 = c.items[itemIdx.toUsize()]
+            for pj in 0..callItem9.paramCount {
+                let filled9 = false
+                for fi in 0..filledParams.len() {
+                    if filledParams.asSlice()[fi] == pj.toU32() {
+                        filled9 = true
+                    }
+                }
+                if !filled9 && !c.params[callItem9.paramStart + pj].hasDefault {
+                    emitTok(inout c, .TypeMismatch, callItem9.nameSym, at)
+                }
+            }
         }
     }
     let exclusivityBad = false
@@ -2898,6 +3062,11 @@ export func checkModuleBodies(
         mixinImplMixin: prog.mixinImplMixin.asSlice(),
         mixinImplMethodSym: prog.mixinImplMethodSym.asSlice(),
         mixinImplItem: prog.mixinImplItem.asSlice(),
+        vgOwner: prog.vgOwner.asSlice(),
+        vgNameSym: prog.vgNameSym.asSlice(),
+        vgEntrySym: prog.vgEntrySym.asSlice(),
+        vgItemStart: prog.vgItemStart.asSlice(),
+        vgItemCount: prog.vgItemCount.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
         patBinds: List<u32>.withCapacity(8),
         diags: List<SemaDiag>.withCapacity(8),
@@ -2951,6 +3120,34 @@ export func checkModuleBodies(
             continue
         }
         ctx.itemIdx = k.toU32()
+        ctx.localTop = 0
+        ctx.depth = 0
+        ctx.inInit = false
+        ctx.initFieldState.clear()
+        ctx.projectionActive = false
+        ctx.fnDeclaredEff = items[k].declaredEff
+        ctx.fnErrTy = items[k].errTy
+        ctx.fnRetTy = if items[k].retTy == TY_NONE {
+            TY_UNKNOWN
+        } else {
+            items[k].retTy
+        }
+        let pendD = paramSpan(ctx, items[k])
+        for pj in items[k].paramStart..pendD {
+            let prm = prog.params.asSlice()[pj]
+            if prm.hasDefault && prm.defaultExprNode != NO_NODE && prm.defaultExprNode.toUsize() < nodes.len {
+                let de = walkExprNode(inout prog, inout interner, inout ctx, prm.defaultExprNode)
+                if prm.tyId != TY_NONE && prm.tyId != TY_UNKNOWN && !isVague(ctx, de.ty) && !compat(inout prog, ctx, prm.tyId, de.ty) && !literalAssignOk(ctx, prm.tyId, de.ty) {
+                    emitTok(
+                        inout ctx,
+                        .TypeMismatch,
+                        prm.nameSym,
+                        nodes[prm.defaultExprNode.toUsize()].firstTok
+                    )
+                }
+                ctx.localTop = 0
+            }
+        }
         const base = ctx.diagTop
         if !checkFunctionBody(inout prog, inout interner, inout ctx, nodeIdx) {
             ctx.diagTop = base
