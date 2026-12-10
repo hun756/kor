@@ -16,10 +16,10 @@ import std.str { Str, StrBuf }
 import std.list { List }
 import std.interner { Interner }
 import syntax.kind { NodeKind, TokKind, NO_NODE }
-import syntax.tree { SyntaxTree, findChildKind }
+import syntax.tree { SyntaxTree, findChildKind, firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
 import hir.types { FN_INIT, HirItemKind, LAYOUT_BITFIELD }
-import sema.model { ParamMode, SemaProgram }
+import sema.model { CAP_MOVE, CAP_REF_IN, CAP_REF_INOUT, CAP_VAL, ParamMode, SemaProgram }
 import sema.ty { TyId, TY_NONE, TY_VOID }
 import kir.mono { MonoMethodEntry, NONE_MONO }
 import kir.ctx {
@@ -47,11 +47,17 @@ import kir.ctx {
     bindRestore,
     bindScope,
     boolOf,
+    i32Of,
     isAggregateKir,
     isAggregatePtr,
     metaFind,
+    cloEnvTyOf,
+    cloLambdaOf,
     fieldDefaultLambdaOf,
+    setCloEnvTy,
+    setCloLambda,
     fieldTypeAt,
+    lambdaOf,
     lambdaSigOf,
     metaTrack,
     newCtx,
@@ -63,6 +69,7 @@ import kir.ctx {
     resultErrTy,
     resultOkTy,
     retOf,
+    scalarDecl,
     scalarOf,
     setItemPlan,
     setItemRet,
@@ -85,6 +92,7 @@ import kir.drop {
 }
 import kir.emit {
     addLambda,
+    allocDeclSlot,
     allocSlotIdx,
     allocVal,
     assembleRegions,
@@ -105,7 +113,9 @@ import kir.emit {
     internPtr,
     internResult,
     loadSlotIdx,
+    memLoad,
     memStore,
+    stackSlot,
     optionIsSome,
     optionUnwrap,
     resultErr,
@@ -124,6 +134,7 @@ import kir.tymap {
     declKind,
     declOwner,
     ensureMonoForTyId,
+    envStructTyOf,
     fieldTyKir,
     paramTyKir,
     returnShape,
@@ -278,6 +289,7 @@ export func lowerProgramToKir(
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
     registerSyntheticSignatures(inout m, inout c, modIdx, inout interner)
     registerFieldDefaultGetters(inout m, inout c, inout interner)
+    registerClosureSignatures(inout m, inout c, inout interner)
     c.endTok = mv.toks.len
     trackMetaConsts(inout c, mv)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)
@@ -340,6 +352,7 @@ func registerWorkspace(
     }
     registerSyntheticSignatures(inout m, inout c, entryModIdx, inout interner)
     registerFieldDefaultGetters(inout m, inout c, inout interner)
+    registerClosureSignatures(inout m, inout c, inout interner)
 }
 
 func registerModuleSignatures(
@@ -702,6 +715,12 @@ func lowerModuleFunctions(
             }
         }
     }
+    for ci in 0..c.cloModIdx.len {
+        if c.cloModIdx[ci] == modIdx {
+            lowerClosureBody(inout m, inout c, inout interner, ci.toU32(), mv)
+        }
+    }
+    lowerPendingSpecs(inout m, inout c, inout interner, modIdx, mv)
 }
 
 func spanEnd(c: LCtx, start: usize, count: usize): usize {
@@ -951,6 +970,511 @@ func registerFieldDefaultGetters(
                 }
             }
         }
+    }
+}
+
+func declareClosureLambda(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cloId: u32
+): u32 ! Alloc {
+    let idx = cloId.toUsize()
+    if idx >= c.cloRetTy.len {
+        return NO_VAL
+    }
+    let retSema = c.cloRetTy[idx]
+    let shape = returnShape(c, retSema)
+    let sretStruct = NO_TY
+    let retTy = NO_TY
+    if shape == RS_SRET {
+        let inner = valueTyKir(inout m, inout c, retSema, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        let innerTy = declInner(inout c, retSema)
+        let inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = boolOf(c)
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, retSema, 0)
+        if retTy == NO_TY {
+            return NO_VAL
+        }
+    } else {
+        retTy = voidOf(c)
+    }
+    let errSema = c.cloErrTy[idx]
+    if errSema != TY_NONE && errSema != TY_VOID {
+        let errKir = valueTyKir(inout m, inout c, errSema, 0)
+        if errKir != NO_TY {
+            retTy = internResult(inout m, retTy, errKir)
+        }
+    }
+    let envTy = envStructTyOf(inout m, inout c, cloId)
+    let envPtrTy = internPtr(inout m, envTy, true)
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretStruct != NO_TY {
+        let sp = internPtr(inout m, sretStruct, true)
+        ps.push(sp)
+        vals.push(allocVal(inout m, sp))
+    }
+    ps.push(envPtrTy)
+    vals.push(allocVal(inout m, envPtrTy))
+    let pStart = c.cloParamStart[idx]
+    let pCount = c.cloParamCount[idx]
+    for pj in 0..pCount {
+        let pty = c.cloParamTy[pStart + pj]
+        let modeRaw = c.cloParamMode[pStart + pj]
+        let pm: ParamMode = if modeRaw == 1 {
+            .Inout
+        } else if modeRaw == 2 {
+            .Move
+        } else {
+            .In
+        }
+        let t = paramTyKir(inout m, inout c, pty, pm)
+        if t == NO_TY {
+            return NO_VAL
+        }
+        ps.push(t)
+        vals.push(allocVal(inout m, t))
+    }
+    ps.push(c.kState)
+    vals.push(allocVal(inout m, c.kState))
+    rs.push(retTy)
+    rs.push(c.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    let gname = c.cloNameSym[idx]
+    let root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    let lam = addLambda(inout m, gname, sig, root)
+    setCloLambda(inout c, cloId, lam)
+    return lam
+}
+
+func registerClosureSignatures(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner
+) ! Alloc {
+    for ci in 0..c.cloModIdx.len {
+        if cloLambdaOf(c, ci.toU32()) == NO_VAL {
+            let _ = declareClosureLambda(inout m, inout c, inout interner, ci.toU32())
+        }
+    }
+}
+
+func lowerClosureBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cloId: u32, mv: ModView) ! Alloc {
+    let idx = cloId.toUsize()
+    if idx >= c.cloRetTy.len || idx >= c.cloNodeId.len {
+        return
+    }
+    let lam = cloLambdaOf(c, cloId)
+    if lam == NO_VAL {
+        return
+    }
+    let retSema = c.cloRetTy[idx]
+    let sig = lambdaSigOf(inout m, lam)
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    let retTyFinal = sigResult(inout m, sig, 0)
+    let errSema = if idx < c.cloErrTy.len {
+        c.cloErrTy[idx]
+    } else {
+        TY_NONE
+    }
+    let errKir = if errSema != TY_NONE && errSema != TY_VOID {
+        valueTyKir(inout m, inout c, errSema, 0)
+    } else {
+        NO_TY
+    }
+    let bodyRetTy = if errKir != NO_TY {
+        resultOkTy(m, retTyFinal)
+    } else {
+        retTyFinal
+    }
+    resetFrame(inout c, root, stateParam, bodyRetTy, c.endTok)
+    c.curItem = c.cloOwnerFuncItem[idx]
+    c.errTy = errKir
+    if errKir != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let shape = returnShape(c, retSema)
+    c.fnOptSret = shape == RS_OPTION_SRET
+    let paramKir = valueTyKir(inout m, inout c, retSema, 0)
+    let sretVal = NO_VAL
+    let sretStruct = NO_TY
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        sretVal = m.regionParams.asSlice()[rrec.paramStart.toUsize()]
+        if shape == RS_SRET {
+            sretStruct = pointeeOf(m, paramKir)
+        } else {
+            let innerTy2 = declInner(inout c, retSema)
+            sretStruct = pointeeOf(m, valueTyKir(inout m, inout c, innerTy2, 0))
+        }
+    }
+    c.sretVal = sretVal
+    let off: u32 = if sretVal != NO_VAL {
+        1
+    } else {
+        0
+    }
+    let envTy = cloEnvTyOf(c, cloId)
+    let envPtrVal = m.regionParams.asSlice()[(rrec.paramStart + off).toUsize()]
+    off += 1
+    let capStart = c.cloCapStart[idx]
+    let capCount = c.cloCapCount[idx]
+    for ci in 0..capCount {
+        let capIdx = capStart + ci
+        let sym = c.cloCapSym[capIdx]
+        let capTy = c.cloCapTy[capIdx]
+        let mode = c.cloCapMode[capIdx]
+        let base = fieldTyKir(inout m, inout c, capTy, 0)
+        let fp = fieldPtr(inout m, inout c, envPtrVal, ci.toU32(), true)
+        let kind: u32 = if isAggregateKir(m, base) {
+            SK_AGGREGATE
+        } else {
+            SK_SCALAR
+        }
+        if mode == CAP_VAL || mode == CAP_MOVE {
+            const ptrTy = internPtr(inout m, base, true)
+            let slot = bindAliasSlot(inout c, sym, base, ptrTy, fp, capTy, kind)
+            bindPush(inout c, sym, slot)
+        } else {
+            let fTy = fieldTypeAt(m, envTy, ci.toU32())
+            let loaded = memLoad(inout m, inout c, fp, fTy)
+            let slot2 = bindAliasSlot(inout c, sym, base, fTy, loaded, capTy, kind)
+            bindPush(inout c, sym, slot2)
+        }
+    }
+    let pStart = c.cloParamStart[idx]
+    let pCount = c.cloParamCount[idx]
+    for pj in 0..pCount {
+        let pty = c.cloParamTy[pStart + pj]
+        let modeRaw = c.cloParamMode[pStart + pj]
+        let nameSym = c.cloParamNameSym[pStart + pj]
+        let pv = m.regionParams.asSlice()[(rrec.paramStart + off + pj.toU32()).toUsize()]
+        if modeRaw == 1 {
+            let value = valueTyKir(inout m, inout c, pty, 0)
+            let paramTy = paramTyKir(inout m, inout c, pty, .Inout)
+            let isAgg = declIsAggLike(c, pty)
+            let stored = if isAgg {
+                pointeeOf(inout m, value)
+            } else {
+                value
+            }
+            let slot3 = bindAliasSlot(
+                inout c,
+                nameSym,
+                stored,
+                paramTy,
+                pv,
+                pty,
+                if isAgg {
+                    SK_AGGREGATE
+                } else {
+                    SK_SCALAR
+                }
+            )
+            bindPush(inout c, nameSym, slot3)
+        } else {
+            let slot4 = allocVarSlot(inout m, inout c, nameSym, pty)
+            if slot4 != NO_SLOT {
+                let again = m.regionParams.asSlice()
+                let v2 = again[(rrec.paramStart + off + pj.toU32()).toUsize()]
+                let value2 = valueTyKir(inout m, inout c, pty, 0)
+                slotStoreE(inout m, inout c, slot4, valE(value2, v2))
+                bindPush(inout c, nameSym, slot4)
+                if modeRaw == 2 && isOwnedTyId(inout m, inout c, inout interner, pty) {
+                    ownedPush(inout m, inout c, slot4, pty)
+                }
+            }
+        }
+    }
+    let nodeId = c.cloNodeId[idx]
+    let mutBlock: u32 = NO_NODE
+    let mutExpr: u32 = NO_NODE
+    if nodeId.toUsize() < mv.nodes.len {
+        let child = firstChildOf(mv.nodes, nodeId)
+        let cur = child
+        while cur != NO_NODE {
+            let ck = mv.nodes[cur.toUsize()].kind
+            if ck == NodeKind.Block {
+                mutBlock = cur
+            } else if ck != NodeKind.ClosureParamList && ck != NodeKind.ReturnType && ck != NodeKind.EffectClause {
+                mutExpr = cur
+            }
+            cur = nextSiblingOf(mv.nodes, cur)
+        }
+    }
+    let tail: EVal = if mutBlock != NO_NODE {
+        lowerFuncBodyNode(inout m, inout c, inout interner, mutBlock, false, mv)
+    } else if mutExpr != NO_NODE {
+        lowerExprNode(inout m, inout c, inout interner, mutExpr, paramKir, true, mv)
+    } else {
+        badE()
+    }
+    let finalVal = c.voidVal
+    if c.sretVal != NO_VAL && !c.fnOptSret && tail.v != NO_VAL && tail.v != c.sretVal {
+        const sret = c.sretVal
+        const dstTy = pointeeOf(inout m, valueType(m, sret))
+        if dstTy != NO_TY {
+            copyAggregate(inout m, inout c, sret, tail.v, dstTy)
+        }
+    }
+    if errKir != NO_TY {
+        const okV = if bodyRetTy != NO_TY && bodyRetTy != voidOf(c) {
+            selectEarlyReturn(inout m, inout c, tail)
+        } else {
+            c.voidVal
+        }
+        finalVal = selectResultExit(inout m, inout c, inout interner, okV, retTyFinal)
+    } else if retTyFinal != NO_TY && retTyFinal != voidOf(c) {
+        if mutBlock == NO_NODE {
+            finalVal = coerce(inout m, inout c, tail, bodyRetTy)
+        } else {
+            finalVal = coerce(
+                inout m,
+                inout c,
+                valE(retTyFinal, selectEarlyReturn(inout m, inout c, tail)),
+                retTyFinal
+            )
+        }
+    }
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    setResults2(inout m, root, finalVal, c.state)
+    endRegion(inout c)
+}
+
+func lowerSpecBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    specIdx: u32, mv: ModView) ! Alloc {
+    let sidx = specIdx.toUsize()
+    if sidx >= c.specLambda.len() {
+        return
+    }
+    if sidx < c.specKey.len && (c.specKey.asSlice()[sidx] & 0x80000000) != 0 {
+        return
+    }
+    let itemIdx = c.specCallee.asSlice()[sidx]
+    let lam = c.specLambda.asSlice()[sidx]
+    if lam != NO_VAL && lam.toUsize() < m.lambdas.len() {
+        let root0 = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+        if root0.toUsize() < m.regions.len && m.regions.asSlice()[root0.toUsize()].resultCount > 0 {
+            return
+        }
+    }
+    let idx = itemIdx.toUsize()
+    if idx >= c.items.len || lam == NO_VAL {
+        return
+    }
+    let it = c.items[idx]
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let errTy = errTyFor(inout m, inout c, itemIdx)
+    let bodyRetTy = if errTy != NO_TY {
+        resultOkTy(m, retTy)
+    } else {
+        retTy
+    }
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    resetFrame(inout c, root, stateParam, bodyRetTy, c.endTok)
+    c.curItem = itemIdx
+    c.fnOptSret = returnShape(c, it.retTy) == RS_OPTION_SRET
+    c.errTy = errTy
+    if errTy != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let savedHofActive = c.hofActive
+    let savedHofLen = c.hofParamIdx.len()
+    c.hofActive = true
+    let off: u32 = 0
+    let sretStruct = sretOf(c, itemIdx)
+    if sretStruct != NO_TY {
+        const vals0 = m.regionParams.asSlice()
+        c.sretVal = vals0[(rrec.paramStart + off).toUsize()]
+        off += 1
+    }
+    let thisTy = thisOf(c, itemIdx)
+    if thisTy != NO_TY {
+        const vals1 = m.regionParams.asSlice()
+        let pv = vals1[(rrec.paramStart + off).toUsize()]
+        let selfSym = interner.intern("this")
+        let selfTy = pointeeOf(inout m, thisTy)
+        let slot0 = bindAliasSlot(inout c, selfSym, selfTy, thisTy, pv, TY_NONE, SK_AGGREGATE)
+        bindPush(inout c, selfSym, slot0)
+        off += 1
+    }
+    let pend = paramEnd(c, idx)
+    let bStart = c.specBindStart.asSlice()[sidx]
+    let bCount = c.specBindCount.asSlice()[sidx]
+    for j in it.paramStart..pend {
+        let p = c.sparams[j]
+        let pj = (j - it.paramStart).toU32()
+        let pv2 = m.regionParams.asSlice()[(rrec.paramStart + off + pj).toUsize()]
+        let bindAt: i32 = -1
+        for bi in 0..bCount {
+            if c.specBindParam.asSlice()[bStart + bi] == pj {
+                bindAt = bi.toI32()
+            }
+        }
+        if bindAt >= 0 {
+            let bIdx = bStart + bindAt.toUsize()
+            let bKind = c.specBindKind.asSlice()[bIdx]
+            let bTarget = c.specBindTarget.asSlice()[bIdx]
+            let slot = if bKind == 0 {
+                let envTyB = envStructTyOf(inout m, inout c, bTarget)
+                bindAliasSlot(inout c, p.nameSym, envTyB, internPtr(inout m, envTyB, true), pv2, p.tyId, SK_AGGREGATE)
+            } else {
+                let slotF = allocDeclSlot(inout m, inout c, p.nameSym, scalarDecl(i32Of(c), p.tyId))
+                slotStoreE(inout m, inout c, slotF, valE(i32Of(c), pv2))
+                slotF
+            }
+            bindPush(inout c, p.nameSym, slot)
+            let targetLam = if bKind == 0 {
+                cloLambdaOf(c, bTarget)
+            } else {
+                lambdaOf(c, bTarget)
+            }
+            c.hofParamIdx.push(pj)
+            c.hofKind.push(bKind)
+            c.hofTargetLam.push(targetLam)
+            c.hofEnvSlot.push(slot)
+        } else {
+            let pty = applySubst(inout c, p.tyId)
+            let kind = declKind(c, pty)
+            let value = valueTyKir(inout m, inout c, pty, 0)
+            let paramTy = paramTyKir(inout m, inout c, pty, p.mode)
+            let isAgg = declIsAggLike(c, pty)
+            let moveOwnedAgg = p.mode == ParamMode.Move && isAgg && isOwnedTyId(inout m, inout c, inout interner, pty)
+            if value != NO_TY && paramTy != NO_TY && kind != D_SLICE && (isAgg || p.mode == ParamMode.Inout) && !moveOwnedAgg {
+                let stored = if isAgg {
+                    pointeeOf(inout m, value)
+                } else {
+                    value
+                }
+                let slot2 = bindAliasSlot(
+                    inout c,
+                    p.nameSym,
+                    stored,
+                    paramTy,
+                    pv2,
+                    pty,
+                    if isAgg {
+                        SK_AGGREGATE
+                    } else {
+                        SK_SCALAR
+                    }
+                )
+                bindPush(inout c, p.nameSym, slot2)
+            } else if value != NO_TY {
+                let slot3 = allocVarSlot(inout m, inout c, p.nameSym, pty)
+                if slot3 != NO_SLOT {
+                    let again = m.regionParams.asSlice()
+                    let v2 = again[(rrec.paramStart + off + pj).toUsize()]
+                    slotStoreE(inout m, inout c, slot3, valE(value, v2))
+                    bindPush(inout c, p.nameSym, slot3)
+                    if p.mode == ParamMode.Move && isOwnedTyId(inout m, inout c, inout interner, pty) {
+                        ownedPush(inout m, inout c, slot3, pty)
+                    }
+                }
+            }
+        }
+    }
+    let tail: EVal = badE()
+    let nodeIdx = funcNodeForItem(c, itemIdx, mv)
+    if nodeIdx < mv.nodes.len {
+        const bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
+        if bodyId != NO_NODE {
+            tail = lowerFuncBodyNode(inout m, inout c, inout interner, bodyId, false, mv)
+        } else {
+            const arrowId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
+            if arrowId != NO_NODE {
+                tail = lowerFuncBodyNode(inout m, inout c, inout interner, arrowId, true, mv)
+            }
+        }
+    }
+    let finalVal = c.voidVal
+    if c.sretVal != NO_VAL && !c.fnOptSret && tail.v != NO_VAL && tail.v != c.sretVal {
+        const sret = c.sretVal
+        const dstTy = pointeeOf(inout m, valueType(m, sret))
+        if dstTy != NO_TY {
+            copyAggregate(inout m, inout c, sret, tail.v, dstTy)
+        }
+    }
+    if errTy != NO_TY {
+        const okV = if bodyRetTy != NO_TY && bodyRetTy != voidOf(c) {
+            selectEarlyReturn(inout m, inout c, tail)
+        } else {
+            c.voidVal
+        }
+        finalVal = selectResultExit(inout m, inout c, inout interner, okV, retTy)
+    } else if retTy != NO_TY && retTy != voidOf(c) {
+        finalVal = coerce(
+            inout m,
+            inout c,
+            valE(retTy, selectEarlyReturn(inout m, inout c, tail)),
+            retTy
+        )
+    }
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    c.hofParamIdx.truncate(savedHofLen)
+    c.hofKind.truncate(savedHofLen)
+    c.hofTargetLam.truncate(savedHofLen)
+    c.hofEnvSlot.truncate(savedHofLen)
+    c.hofActive = savedHofActive
+    if sidx < c.specKey.len {
+        let _ = c.specKey.set(sidx, c.specKey.asSlice()[sidx] | 0x80000000)
+    }
+    setResults2(inout m, root, finalVal, c.state)
+    endRegion(inout c)
+}
+
+func lowerPendingSpecs(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    modIdx: u32, mv: ModView) ! Alloc {
+    let si: usize = 0
+    let nSpec = c.specCallee.len()
+    while si < nSpec {
+        let callee = c.specCallee.asSlice()[si]
+        if callee.toUsize() < c.items.len && c.items[callee.toUsize()].bodyModIdx == modIdx {
+            lowerSpecBody(inout m, inout c, inout interner, si.toU32(), mv)
+        }
+        si += 1
+        nSpec = c.specCallee.len()
     }
 }
 
