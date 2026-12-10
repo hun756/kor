@@ -3803,22 +3803,6 @@ func lowerClosureExprNode(
     let capCount = c.cloCapCount[idx]
     let cloTyId = c.pool.internClosure(cloId)
     let envPtrVal = stackSlot(inout m, inout c, envTy)
-    let isMoveClo = idx < c.cloIsMove.len && c.cloIsMove[idx]
-    if isMoveClo && capCount > 0 {
-        let needDrop = false
-        for ci in 0..capCount {
-            let capIdx = capStart + ci
-            let capMode = c.cloCapMode[capIdx]
-            if (capMode == 0 || capMode == 3) && needsDropTyId(inout m, inout c, inout interner, c.cloCapTy[capIdx], 0) {
-                needDrop = true
-            }
-        }
-        if needDrop {
-            let slot = allocDeclSlot(inout m, inout c, 0, aggregateDecl(envTy, cloTyId))
-            envPtrVal = slotP(c, slot)
-            ownedPush(inout m, inout c, slot, cloTyId)
-        }
-    }
     let thisSym = interner.intern("this")
     let envPtrTy = internPtr(inout m, envTy, true)
     for ci in 0..capCount {
@@ -5354,13 +5338,13 @@ func lowerForIterNode(
                 if sym != nameSym {
                     let slot = bindFind(c, sym)
                     if slot != NO_SLOT {
-                        let seen = false
+                        let seenIdx: i32 = -1
                         for ci in 0..capSyms.len() {
                             if capSyms.asSlice()[ci] == sym {
-                                seen = true
+                                seenIdx = ci.toI32()
                             }
                         }
-                        if !seen {
+                        {
                             let mode: u32 = 1
                             let pv = prevSigTokIdx(mv.toks, ti)
                             if pv < ti && tokIs(mv.src, mv.toks, pv, "inout") {
@@ -5423,9 +5407,15 @@ func lowerForIterNode(
                             } else {
                                 slotDeclOf(c, slot)
                             }
-                            capSyms.push(sym)
-                            capTys.push(capTy)
-                            capModes.push(mode)
+                            if seenIdx >= 0 {
+                                if mode == 2 {
+                                    let _ = capModes.set(seenIdx.toUsize(), 2)
+                                }
+                            } else {
+                                capSyms.push(sym)
+                                capTys.push(capTy)
+                                capModes.push(mode)
+                            }
                         }
                     }
                 }
@@ -5485,12 +5475,16 @@ func lowerForIterNode(
     let errFieldIdx = (capCount + 1).toU32()
     ctxFields.push(internPtr(inout m, retKirOuter, true))
     ctxFields.push(internPtr(inout m, errKirOuter, true))
+    let yieldCtxFieldIdx = (capCount + 2).toU32()
+    if c.inYieldSpec {
+        ctxFields.push(valueType(m, c.iterCtxPtr))
+    }
     let ctxTy = plainStructTyOf(inout m, ctxName, ctxFields)
     let ctxPtrTy = internPtr(inout m, ctxTy, true)
     let elemSema = applySubst(inout c, it.retTy)
     let elemBaseTy = fieldTyKir(inout m, inout c, elemSema, 0)
     let elemParamTy = if forInout {
-        internPtr(inout m, elemBaseTy, true)
+        internPtr(inout m, elemBaseTy, false)
     } else {
         valueTyKir(inout m, inout c, elemSema, 0)
     }
@@ -5524,7 +5518,7 @@ func lowerForIterNode(
     let broot = beginRegion(inout m, inout c, bvals)
     endRegion(inout c)
     let bodyLam = addLambda(inout m, bodyName, bsig, broot)
-    let pbIdx = c.pbRec.len() / 14
+    let pbIdx = c.pbRec.len() / 17
     c.pbRec.push(bodyLam)
     c.pbRec.push(ctxTy)
     c.pbRec.push(bodyId)
@@ -5543,6 +5537,21 @@ func lowerForIterNode(
     c.pbRec.push(c.pbCapSym.len().toU32())
     c.pbRec.push(capCount.toU32())
     c.pbRec.push(c.modIdx)
+    c.pbRec.push(if c.inYieldSpec {
+            c.iterBodyLam
+        } else {
+            NO_VAL
+        })
+    c.pbRec.push(if c.inYieldSpec {
+            yieldCtxFieldIdx
+        } else {
+            0xFFFFFFFF
+        })
+    c.pbRec.push(if c.inYieldSpec {
+            c.iterElemTy
+        } else {
+            NO_TY
+        })
     let _ = pbIdx
     for ci in 0..capCount {
         c.pbCapSym.push(capSyms.asSlice()[ci])
@@ -5642,6 +5651,10 @@ func lowerForIterNode(
         slotP(c, dummy2)
     }
     memStore(inout m, inout c, errFieldPtr, errSlotPtrVal)
+    if c.inYieldSpec {
+        let yfp = fieldPtr(inout m, inout c, ctxSlotVal, yieldCtxFieldIdx, true)
+        memStore(inout m, inout c, yfp, c.iterCtxPtr)
+    }
     let vals = List<u32>.new()
     defer {
         (move vals).free()
