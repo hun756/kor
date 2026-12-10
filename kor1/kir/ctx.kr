@@ -47,6 +47,7 @@ import sema.model {
     SemaItem,
     SemaParam,
     SemaProgram,
+    hashPairU32,
 }
 
 import sema.ty {
@@ -409,8 +410,16 @@ export owned class LCtx {
     export itemThis: List<u32> // Struct/class item index -> interned KTY_STRUCT id. This is the mirror of
     // Stage-0's `mono.kir_structs` BTreeMap, keyed by declaring item because a
     // non-generic kor1 type has exactly one KirType::Struct.
-    export aggItems: List<u32>
-    export aggTys: List<u32> // meta const fold table, consumed by kir.ctrl. Entries are appended while
+    export methodBuckets: u32[] // Borrowed SemaProgram flat-bucket indices (0-copy slices).
+    export methodNext: u32[]
+    export methodMask: u32
+    export topBuckets: u32[]
+    export topNext: u32[]
+    export topMask: u32 // Struct/class item index -> interned KTY_STRUCT id and back. This is the mirror of
+    // Stage-0's `mono.kir_structs` BTreeMap, keyed by declaring item because a
+    // non-generic kor1 type has exactly one KirType::Struct.
+    export aggByItem: SymMap<u32>
+    export aggByKirTy: SymMap<u32> // meta const fold table, consumed by kir.ctrl. Entries are appended while
     // a module's CST is attached, so a lookup only succeeds in that module's pass.
     export metaSyms: List<u32>
     export metaItems: List<u32>
@@ -508,8 +517,14 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
         itemRet: sizedU32(itemCount, NO_TY),
         itemSret: sizedU32(itemCount, NO_TY),
         itemThis: sizedU32(itemCount, NO_TY),
-        aggItems: List<u32>.withCapacity(8),
-        aggTys: List<u32>.withCapacity(8),
+        methodBuckets: List<u32>.new().asSlice(),
+        methodNext: List<u32>.new().asSlice(),
+        methodMask: 0,
+        topBuckets: List<u32>.new().asSlice(),
+        topNext: List<u32>.new().asSlice(),
+        topMask: 0,
+        aggByItem: SymMap<u32>.new(),
+        aggByKirTy: SymMap<u32>.new(),
         metaSyms: List<u32>.withCapacity(8),
         metaItems: List<u32>.withCapacity(8),
         metaLo: List<u64>.withCapacity(8),
@@ -531,6 +546,12 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
 // Program-wide views only. Pass 3a registers signatures from `SemaItem` data
 // alone, so the CST-backed fields stay empty until a module body is lowered.
 export func attachProgram(inout c: LCtx, prog: SemaProgram, modIdx: u32) ! Alloc {
+    c.methodBuckets = prog.methodBuckets.asSlice()
+    c.methodNext = prog.methodNext.asSlice()
+    c.methodMask = prog.methodMask
+    c.topBuckets = prog.topBuckets.asSlice()
+    c.topNext = prog.topNext.asSlice()
+    c.topMask = prog.topMask
     c.items = prog.items.asSlice()
     c.sparams = prog.params.asSlice()
     c.sfields = prog.fields.asSlice()
@@ -1275,7 +1296,7 @@ export func findFuncItem(c: LCtx, nameSym: u32): u32 ! Alloc {
         return NO_ITEM
     }
     const mm = c.mods[midx]
-    const local = findFuncIn(c, mm.itemStart, mm.itemCount, nameSym)
+    const local = findFuncIn(c, c.modIdx, nameSym)
     if local != NO_ITEM {
         return local
     }
@@ -1307,8 +1328,7 @@ export func findFuncItem(c: LCtx, nameSym: u32): u32 ! Alloc {
         if !selected {
             continue
         }
-        const tm = c.mods[imp.targetModIdx.toUsize()]
-        const hit = findFuncIn(c, tm.itemStart, tm.itemCount, lookup)
+        const hit = findFuncIn(c, imp.targetModIdx.toU32(), lookup)
         if hit != NO_ITEM {
             return hit
         }
@@ -1316,13 +1336,29 @@ export func findFuncItem(c: LCtx, nameSym: u32): u32 ! Alloc {
     return NO_ITEM
 }
 
-func findFuncIn(c: LCtx, start: usize, count: usize, nameSym: u32): u32 {
-    const end = if start + count > c.items.len {
+func findFuncIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    if c.topBuckets.len > 0 {
+        let cur = c.topBuckets[(hashPairU32(modIdx, nameSym) & c.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym && (it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc) {
+                return cur
+            }
+            cur = c.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const idx = modIdx.toUsize()
+    if idx >= c.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.mods[idx]
+    const end = if mm.itemStart + mm.itemCount > c.items.len {
         c.items.len
     } else {
-        start + count
+        mm.itemStart + mm.itemCount
     }
-    for i in start..end {
+    for i in mm.itemStart..end {
         const it = c.items[i]
         if it.ownerItemIdx != NO_ITEM {
             continue
@@ -1368,8 +1404,7 @@ export func findModuleFunc(c: LCtx, modIdx: u32, nameSym: u32): u32 {
     if idx >= c.mods.len {
         return NO_ITEM
     }
-    const mm = c.mods[idx]
-    return findFuncIn(c, mm.itemStart, mm.itemCount, nameSym)
+    return findFuncIn(c, modIdx, nameSym)
 }
 
 // ------------------------------------------------------------------ aggregate ABI plan
@@ -1582,14 +1617,10 @@ export func isUnitItem(c: LCtx, itemIdx: u32): bool {
 }
 
 // ------------------------------------------------------------------ struct introspection
-// Reverse of the aggItems memo: the declaring item behind an interned struct.
+// Reverse of the aggByItem memo: the declaring item behind an interned struct.
 export func structOwner(m: KirModule, c: LCtx, structTy: u32): u32 {
-    const keys = c.aggItems.asSlice()
-    const vals = c.aggTys.asSlice()
-    for i in 0..keys.len {
-        if vals[i] == structTy {
-            return keys[i]
-        }
+    if const owner = c.aggByKirTy.get(structTy) {
+        return owner
     }
     const monoIdx = c.mono.findTypeByKir(structTy)
     if monoIdx != NONE_MONO {
@@ -1875,6 +1906,17 @@ export func methodItemOf(c: LCtx, ownerItem: u32, nameSym: u32): u32 {
     if ownerItem == NO_ITEM || nameSym == 0 {
         return NO_ITEM
     }
+    if c.methodBuckets.len > 0 {
+        let cur = c.methodBuckets[(hashPairU32(ownerItem, nameSym) & c.methodMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.items[cur.toUsize()]
+            if it.ownerItemIdx == ownerItem && it.kind == HirItemKind.Func && it.nameSym == nameSym {
+                return cur
+            }
+            cur = c.methodNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
     const items = c.items
     for i in 0..items.len {
         const it = items[i]
@@ -1936,13 +1978,29 @@ export func itemIsStatic(c: LCtx, itemIdx: u32): bool {
 
 func isTypeKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.OwnedClass || k == HirItemKind.ViewStruct || k == HirItemKind.Enum || k == HirItemKind.Unit || k == HirItemKind.TypeAlias
 
-func findTypeIn(c: LCtx, start: usize, count: usize, nameSym: u32): u32 {
-    const end = if start + count > c.items.len {
+func findTypeIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    if c.topBuckets.len > 0 {
+        let cur = c.topBuckets[(hashPairU32(modIdx, nameSym) & c.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym && isTypeKind(it.kind) {
+                return cur
+            }
+            cur = c.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const idx = modIdx.toUsize()
+    if idx >= c.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.mods[idx]
+    const end = if mm.itemStart + mm.itemCount > c.items.len {
         c.items.len
     } else {
-        start + count
+        mm.itemStart + mm.itemCount
     }
-    for i in start..end {
+    for i in mm.itemStart..end {
         const it = c.items[i]
         if it.ownerItemIdx != NO_ITEM {
             continue
@@ -1963,7 +2021,7 @@ export func findTypeItem(c: LCtx, nameSym: u32): u32 ! Alloc {
         return NO_ITEM
     }
     const mm = c.mods[midx]
-    const local = findTypeIn(c, mm.itemStart, mm.itemCount, nameSym)
+    const local = findTypeIn(c, c.modIdx, nameSym)
     if local != NO_ITEM {
         return local
     }
@@ -1995,8 +2053,7 @@ export func findTypeItem(c: LCtx, nameSym: u32): u32 ! Alloc {
         if !selected {
             continue
         }
-        const tm = c.mods[imp.targetModIdx.toUsize()]
-        const hit = findTypeIn(c, tm.itemStart, tm.itemCount, lookup)
+        const hit = findTypeIn(c, imp.targetModIdx.toU32(), lookup)
         if hit != NO_ITEM {
             return hit
         }
