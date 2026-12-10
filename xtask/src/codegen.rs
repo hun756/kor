@@ -798,6 +798,12 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "QualCallExpr",
     "Arg",
     "ViewDecl",
+    "ClosureExpr",
+    "ClosureParamList",
+    "ClosureParam",
+    "FnTypeRef",
+    "FnParam",
+    "YieldStmt",
     "Missing",
 ];
 
