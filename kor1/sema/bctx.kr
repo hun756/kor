@@ -9,6 +9,10 @@ import sema.diag {
 }
 
 import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
+    CAP_VAL,
     ModMeta,
     SemaField,
     SemaImport,
@@ -263,6 +267,14 @@ export linear class BCtx {
     export initAssignField: u32 // True while walking the base of a FieldExpr, so a
     // bare `this` there is not treated as an escaping use.
     export initFieldBase: bool
+    export capBarrier: i32
+    export capCloId: u32
+    export capIsMove: bool
+    export capSyms: List<u32>
+    export capTys: List<TyId>
+    export capModes: List<u32>
+    export capSlots: List<u32>
+    export expectedFnTy: TyId
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
@@ -273,6 +285,10 @@ export linear class BCtx {
         (move this.provDep).free()
         (move this.provOwner).free()
         (move this.initFieldState).free()
+        (move this.capSyms).free()
+        (move this.capTys).free()
+        (move this.capModes).free()
+        (move this.capSlots).free()
         consume(move this)
     }
 }
@@ -1561,6 +1577,65 @@ func declareLocal(
     const at = c.localTop
     c.localTop += 1
     return at
+}
+
+export func captureModeForTy(c: BCtx, tyId: TyId, isMoveClo: bool): u32 ! Alloc {
+    if isMoveClo {
+        return CAP_MOVE
+    }
+    const k = kindOf(c, tyId)
+    if k == .Aggregate || k == .Enum {
+        const itemIdx = poolGet(c, tyId).data
+        if itemIdx.toUsize() < c.items.len {
+            const ik = c.items[itemIdx.toUsize()].kind
+            if ik == HirItemKind.Class || ik == HirItemKind.LinearClass {
+                return CAP_REF_IN
+            }
+        }
+    }
+    if isOwnedTy(c, tyId) || isLinearTy(c, tyId) {
+        return CAP_REF_IN
+    }
+    return CAP_VAL
+}
+
+export func recordCapture(inout c: BCtx, sym: u32, tyId: TyId, mode: u32, slot: u32) ! Alloc {
+    if c.capCloId == 0xFFFFFFFF || sym == 0 {
+        return
+    }
+    for i in 0..c.capSyms.len() {
+        if c.capSyms.asSlice()[i] == sym {
+            let cur = c.capModes.asSlice()[i]
+            let upgraded = cur
+            if mode == CAP_REF_INOUT {
+                upgraded = CAP_REF_INOUT
+            } else if mode == CAP_REF_IN && cur == CAP_VAL {
+                upgraded = CAP_REF_IN
+            } else if mode == CAP_MOVE {
+                upgraded = CAP_MOVE
+            }
+            if upgraded != cur {
+                let _ = c.capModes.set(i, upgraded)
+            }
+            return
+        }
+    }
+    c.capSyms.push(sym)
+    c.capTys.push(tyId)
+    c.capModes.push(mode)
+    c.capSlots.push(slot)
+}
+
+export func upgradeCapture(inout c: BCtx, sym: u32) ! Alloc {
+    if c.capCloId == 0xFFFFFFFF || sym == 0 {
+        return
+    }
+    for i in 0..c.capSyms.len() {
+        if c.capSyms.asSlice()[i] == sym && c.capModes.asSlice()[i] != CAP_MOVE {
+            let _ = c.capModes.set(i, CAP_REF_INOUT)
+            return
+        }
+    }
 }
 
 export func bindLocalRaw(

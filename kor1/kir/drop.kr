@@ -98,7 +98,7 @@ export func isOwnedTyId(inout m: KirModule, inout c: LCtx, inout interner: Inter
     return needsDropTyId(inout m, inout c, inout interner, id, 0)
 }
 
-func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool ! Alloc {
+export func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool ! Alloc {
     if id == TY_NONE || depth >= 8 {
         return false
     }
@@ -178,6 +178,20 @@ func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, 
     }
     if n.kind == .Option || n.kind == .Array {
         return needsDropTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Closure {
+        let cid = n.data.toUsize()
+        if cid < c.cloCapCount.len {
+            let cstart = c.cloCapStart[cid]
+            let ccount = c.cloCapCount[cid]
+            for ci in 0..ccount {
+                let capIdx = cstart + ci
+                if capIdx < c.cloCapTy.len && needsDropTyId(inout m, inout c, inout interner, c.cloCapTy[capIdx], depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
     }
     return false
 }
@@ -335,6 +349,35 @@ export func emitDropValue(
     }
     const sub = applySubst(inout c, id)
     const n = c.pool.get(sub)
+    if n.kind == .Closure {
+        let cid = n.data.toUsize()
+        let envPtrTy = valueTyKir(inout m, inout c, id, 0)
+        let envPtr = memLoad(inout m, inout c, ptr, envPtrTy)
+        if cid < c.cloCapCount.len {
+            let cstart = c.cloCapStart[cid]
+            let ccount = c.cloCapCount[cid]
+            let ci = ccount
+            while ci > 0 {
+                ci -= 1
+                let capIdx = cstart + ci
+                if capIdx < c.cloCapTy.len {
+                    let capTy = c.cloCapTy[capIdx]
+                    let capMode = if capIdx < c.cloCapMode.len {
+                        c.cloCapMode[capIdx]
+                    } else {
+                        0
+                    }
+                    if capMode == 0 || capMode == 3 {
+                        if isOwnedTyId(inout m, inout c, inout interner, capTy) {
+                            const fp = fieldPtr(inout m, inout c, envPtr, ci.toU32(), true)
+                            emitDropValue(inout m, inout c, inout interner, fp, capTy, depth + 1, false)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const item = n.data
         if item.toUsize() >= c.items.len {

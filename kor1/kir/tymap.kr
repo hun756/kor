@@ -37,6 +37,9 @@ import kir.ctx {
     poolKind,
     scalarDecl,
     scalarOf,
+    cloEnvTyOf,
+    setCloEnvTy,
+    i32Of,
     sliceDecl,
     structOwner,
     tokMagnitude,
@@ -107,7 +110,7 @@ import kir.types {
     pushUnindexedType,
 }
 
-import sema.model { ParamMode }
+import sema.model { CAP_MOVE, CAP_REF_IN, CAP_REF_INOUT, CAP_VAL, ParamMode }
 
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -303,6 +306,125 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
     )
     return id
 }
+export func envStructTyOf(inout m: KirModule, inout c: LCtx, cloId: u32): u32 ! Alloc {
+    let idx = cloId.toUsize()
+    if idx >= c.cloCapCount.len {
+        return i32Of(c)
+    }
+    let existing = cloEnvTyOf(c, cloId)
+    if existing != NO_TY {
+        return existing
+    }
+    let capCount = c.cloCapCount[idx]
+    if capCount == 0 {
+        let dummy = i32Of(c)
+        setCloEnvTy(inout c, cloId, dummy)
+        return dummy
+    }
+    let capStart = c.cloCapStart[idx]
+    let nameSym = if idx < c.cloNameSym.len {
+        c.cloNameSym[idx]
+    } else {
+        0
+    }
+    let id = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, nameSym))
+    setCloEnvTy(inout c, cloId, id)
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    for ci in 0..capCount {
+        let capIdx = capStart + ci
+        let capTy = c.cloCapTy[capIdx]
+        let mode = c.cloCapMode[capIdx]
+        let base = fieldTyKir(inout m, inout c, capTy, 0)
+        let fty = if mode == CAP_REF_IN {
+            internPtr(inout m, base, false)
+        } else if mode == CAP_REF_INOUT {
+            internPtr(inout m, base, true)
+        } else {
+            base
+        }
+        fields.push(fty)
+    }
+    const fs = m.typeAux.len().toU32()
+    pushAux(inout m, fields)
+    const rec = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(
+        id.toUsize(),
+        withLists(rec, fs, fields.len().toU32(), 0, 0)
+    )
+    const lay = layoutOf(inout m, id)
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    const _ = fieldOffsets(inout m, id, inout offs)
+    const os = m.typeAux.len().toU32()
+    pushAux(inout m, offs)
+    const _ = m.types.set(
+        id.toUsize(),
+        KirTypeRec {
+            tag: KTY_STRUCT,
+            a: 0,
+            b: 0,
+            c: lay.size,
+            d: lay.align,
+            w: 0,
+            nameSym: nameSym,
+            listAStart: fs,
+            listACount: fields.len().toU32(),
+            listBStart: os,
+            listBCount: offs.len().toU32(),
+            listCStart: 0,
+            listCCount: 0,
+            layoutKind: 0,
+            cacheAligned: false
+        }
+    )
+    return id
+}
+
+export func plainStructTyOf(inout m: KirModule, nameSym: u32, fields: List<u32>): u32 ! Alloc {
+    let id = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, nameSym))
+    const fs = m.typeAux.len().toU32()
+    pushAux(inout m, fields)
+    const rec = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(
+        id.toUsize(),
+        withLists(rec, fs, fields.len().toU32(), 0, 0)
+    )
+    const lay = layoutOf(inout m, id)
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    const _ = fieldOffsets(inout m, id, inout offs)
+    const os = m.typeAux.len().toU32()
+    pushAux(inout m, offs)
+    const _ = m.types.set(
+        id.toUsize(),
+        KirTypeRec {
+            tag: KTY_STRUCT,
+            a: 0,
+            b: 0,
+            c: lay.size,
+            d: lay.align,
+            w: 0,
+            nameSym: nameSym,
+            listAStart: fs,
+            listACount: fields.len().toU32(),
+            listBStart: os,
+            listBCount: offs.len().toU32(),
+            listCStart: 0,
+            listCCount: 0,
+            layoutKind: 0,
+            cacheAligned: false
+        }
+    )
+    return id
+}
+
 // The enum item a sema TyId names, or NO_ITEM.
 export func enumItemOfTy(c: LCtx, id: TyId): u32 ! Alloc {
     if id == TY_NONE {
@@ -461,6 +583,12 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         }
         return u8Of(c)
     }
+    if n.kind == .Closure {
+        return internPtr(inout m, envStructTyOf(inout m, inout c, n.data), true)
+    }
+    if n.kind == .FnType {
+        return internPtr(inout m, i32Of(c), true)
+    }
     return NO_TY
 }
 
@@ -524,6 +652,12 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
     }
     if n.kind == TyKind.Enum {
         return enumValueTy(inout m, inout c, n.data)
+    }
+    if n.kind == .Closure {
+        return internPtr(inout m, envStructTyOf(inout m, inout c, n.data), true)
+    }
+    if n.kind == .FnType {
+        return internPtr(inout m, i32Of(c), true)
     }
     return NO_TY
 }
@@ -733,7 +867,9 @@ export func declKind(c: LCtx, id: TyId): u32 ! Alloc {
         .Option => D_OPTION
         .Slice => D_SLICE
         .Array => D_ARRAY
-        .Ptr => D_PTR
+        .Ptr,
+        .FnType,
+        .Closure => D_PTR
         TyKind.Enum => D_ENUM
         _ => D_UNSUPPORTED
     }
