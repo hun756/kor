@@ -25,6 +25,7 @@ import sema.bctx {
     aggregateOf,
     arrayLitCount,
     bindLocal,
+    bindLocalRaw,
     blankE,
     boolE,
     boundIfaceOf,
@@ -2036,6 +2037,10 @@ func walkSwitchNode(
         return noDiv()
     }
     let scrutMoved = false
+    let swMode: u32 = 0 // 0 = in, 1 = inout, 2 = move (from the leading token)
+    if switchTok < c.toks.len && tokIs(c.src, c.toks, switchTok, "inout") {
+        swMode = 1
+    }
     {
         let ti = switchTok
         const tend = c.nodes[scrutId.toUsize()].firstTok
@@ -2047,7 +2052,20 @@ func walkSwitchNode(
             ti += 1
         }
     }
+    if scrutMoved {
+        swMode = 2
+    }
     const scrut = walkExprNode(inout prog, inout interner, inout c, scrutId)
+    if swMode == 1 && scrut.sym != 0 {
+        requireMutable(inout c, scrut.sym, switchTok)
+        requireLive(inout c, scrut.sym, switchTok)
+    }
+    if swMode == 2 && scrut.bare && scrut.sym != 0 {
+        const slot = findLocal(c, scrut.sym)
+        if slot < c.localTop {
+            noteConsume(inout c, slot)
+        }
+    }
     let scrutKind: u32 = 0
     let enumItem: u32 = NO_ITEM
     if kindOf(c, scrut.ty) == TyKind.Enum {
@@ -2097,6 +2115,43 @@ func walkSwitchNode(
             const armStart = armNode.firstTok
             const base = c.localTop
             const patBase = c.patBinds.len()
+            let whenTok: usize = 0xFFFFFFFF
+            let eqTok2: usize = 0xFFFFFFFF
+            let gDepth: i32 = 0
+            let gti = armStart
+            let gEnd = nodeEnd(armNode)
+            while gti < gEnd && gti < c.toks.len {
+                if tokIs(c.src, c.toks, gti, "(") || tokIs(c.src, c.toks, gti, "[") || tokIs(c.src, c.toks, gti, "{") {
+                    gDepth += 1
+                } else if tokIs(c.src, c.toks, gti, ")") || tokIs(c.src, c.toks, gti, "]") || tokIs(c.src, c.toks, gti, "}") {
+                    gDepth -= 1
+                } else if gDepth == 0 && tokIs(c.src, c.toks, gti, "when") && whenTok == 0xFFFFFFFF {
+                    whenTok = gti
+                } else if gDepth == 0 && tokIs(c.src, c.toks, gti, "=>") {
+                    eqTok2 = gti
+                    break
+                }
+                gti += 1
+            }
+            let guardId: u32 = NO_NODE
+            if whenTok != 0xFFFFFFFF {
+                let gc = firstChildOf(c.nodes, armId)
+                while gc != NO_NODE {
+                    const gn = c.nodes[gc.toUsize()]
+                    if gn.firstTok > whenTok && (eqTok2 == 0xFFFFFFFF || gn.firstTok < eqTok2) && gn.kind != NodeKind.Block {
+                        guardId = gc
+                        break
+                    }
+                    gc = nextSiblingOf(c.nodes, gc)
+                }
+            }
+            let hasGuard = guardId != NO_NODE
+            let firstAltBinds = List<u32>.new()
+            defer {
+                (move firstAltBinds).free()
+            }
+            let haveFirstAlt = false
+            let orMismatchDone = false
             c.depth += 1
             let armWild = false
             let armTrue = false
@@ -2105,14 +2160,77 @@ func walkSwitchNode(
             let patId = firstChildOf(c.nodes, armId)
             while patId != NO_NODE {
                 const pk = c.nodes[patId.toUsize()].kind
-                if pk == NodeKind.LiteralPattern || pk == NodeKind.RangePattern || pk == NodeKind.VariantPattern || pk == NodeKind.WildcardPattern || pk == NodeKind.IdentPattern || pk == NodeKind.ErrorNode {
+                if patId == guardId {
+                    // Guard expression: walked after the pattern scan below.
+                } else if pk == NodeKind.LiteralPattern || pk == NodeKind.RangePattern || pk == NodeKind.VariantPattern || pk == NodeKind.WildcardPattern || pk == NodeKind.IdentPattern || pk == NodeKind.ErrorNode || pk == NodeKind.BindingPattern {
                     const beforePat = c.nodes[patId.toUsize()].firstTok
+                    let atBindSym: u32 = 0
+                    let patNodeId = patId
+                    if pk == NodeKind.BindingPattern {
+                        const nt = firstSigTok(c, beforePat, nodeEnd(c.nodes[patId.toUsize()]))
+                        if nt < c.toks.len {
+                            atBindSym = c.toks[nt].sym
+                        }
+                        const innerId2 = firstChildOf(c.nodes, patId)
+                        if innerId2 != NO_NODE {
+                            patNodeId = innerId2
+                        }
+                    }
                     let ps = emptyPat()
                     const savedEnd = c.endTok
-                    c.endTok = nodeEnd(c.nodes[patId.toUsize()])
-                    let ppos = beforePat
+                    c.endTok = nodeEnd(c.nodes[patNodeId.toUsize()])
+                    let ppos = c.nodes[patNodeId.toUsize()].firstTok
                     scanPattern(inout c, inout ppos, inout ps, inout binds)
                     c.endTok = savedEnd
+                    let curBinds = List<u32>.new()
+                    defer {
+                        (move curBinds).free()
+                    }
+                    if atBindSym != 0 {
+                        curBinds.push(atBindSym)
+                    }
+                    if ps.kind == SP_VARIANT {
+                        for bi2 in 0..ps.bindCount.toUsize() {
+                            const bindAt2 = ps.bindStart.toUsize() + bi2
+                            if bindAt2 < binds.len() {
+                                curBinds.push(binds.asSlice()[bindAt2])
+                            }
+                        }
+                    }
+                    if !haveFirstAlt {
+                        for bi3 in 0..curBinds.len() {
+                            firstAltBinds.push(curBinds.asSlice()[bi3])
+                        }
+                        haveFirstAlt = true
+                    } else if !orMismatchDone {
+                        let mismatch = curBinds.len() != firstAltBinds.len()
+                        if !mismatch {
+                            for bi4 in 0..firstAltBinds.len() {
+                                let fsym = firstAltBinds.asSlice()[bi4]
+                                let seenSym = false
+                                for bi5 in 0..curBinds.len() {
+                                    if curBinds.asSlice()[bi5] == fsym {
+                                        seenSym = true
+                                    }
+                                }
+                                if !seenSym {
+                                    mismatch = true
+                                }
+                            }
+                        }
+                        if mismatch {
+                            emitTok(inout c, .OrPatternBindingMismatch, atBindSym, beforePat)
+                            orMismatchDone = true
+                        }
+                    }
+                    if atBindSym != 0 {
+                        c.patBinds.push(atBindSym)
+                        if swMode == 1 {
+                            bindLocalRaw(inout c, atBindSym, scrut.ty, true, false, false, scrut.prov, c.toks[beforePat].start)
+                        } else if swMode == 2 {
+                            bindLocal(inout c, atBindSym, scrut.ty, false, scrut.prov, c.toks[beforePat].start)
+                        }
+                    }
                     if ps.kind == SP_WILD {
                         armWild = true
                     }
@@ -2129,7 +2247,9 @@ func walkSwitchNode(
                     if ps.kind == SP_VARIANT && enumItem != NO_ITEM {
                         const vi = enumVariantIndexOf(c, enumItem, ps.variantSym)
                         if vi != NO_ITEM {
-                            covered.push(vi)
+                            if !hasGuard {
+                                covered.push(vi)
+                            }
                             const payload = enumVariantPayloadCount(c, enumItem, vi)
                             if ps.bindCount != payload {
                                 emitTok(
@@ -2171,6 +2291,11 @@ func walkSwitchNode(
                                 }
                                 if !discarded {
                                     c.patBinds.push(bindSym)
+                                    if swMode == 1 {
+                                        bindLocalRaw(inout c, bindSym, fldTy, true, false, false, scrut.prov, c.toks[beforePat].start)
+                                    } else if swMode == 2 {
+                                        bindLocal(inout c, bindSym, fldTy, false, scrut.prov, c.toks[beforePat].start)
+                                    }
                                 }
                             }
                         }
@@ -2183,14 +2308,20 @@ func walkSwitchNode(
             if hasWild {
                 emitTok(inout c, .UnreachableSwitchArm, 0, armStart)
             }
-            if armWild {
+            if armWild && !hasGuard {
                 hasWild = true
             }
-            if armTrue {
+            if armTrue && !hasGuard {
                 seenTrue = true
             }
-            if armFalse {
+            if armFalse && !hasGuard {
                 seenFalse = true
+            }
+            if hasGuard {
+                const ge = walkExprNode(inout prog, inout interner, inout c, guardId)
+                if !condOk(c, ge.ty) {
+                    emitTok(inout c, .CondNotBool, ge.sym, whenTok)
+                }
             }
             if bodyId != NO_NODE {
                 const bk = c.nodes[bodyId.toUsize()].kind
