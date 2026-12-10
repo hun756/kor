@@ -168,6 +168,8 @@ import syntax.parser_core {
     tokText,
 }
 
+import syntax.ast { argNameSymOf, argValueOf }
+
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 // ------------------------------------------------------------------ node walks
 // Expressions and statements are walked over CST node ids (child chains),
@@ -1248,9 +1250,8 @@ func finishCall(
     if it.kind == HirItemKind.ExternFunc && c.rawDepth == 0 {
         emitTok(inout c, .RawRequiresRawContext, it.nameSym, at)
     }
-    if argc != it.paramCount {
-        emitTok(inout c, .TypeMismatch, it.nameSym, at)
-    }
+    // Arity (incl. omitted defaults) is diagnosed by walkCallNode's argument
+    // mapping; the raw source count no longer needs to equal paramCount here.
     if !it.isStatic && it.ownerItemIdx != NO_ITEM {
         if it.recvMode == .Inout {
             if !rootIsMutPtr(c, callee.sym) {
@@ -1613,8 +1614,84 @@ func walkCallNode(
         defer {
             (move args).free()
         }
+        let mapParam = List<i32>.new()
+        defer {
+            (move mapParam).free()
+        }
+        let filledParams = List<u32>.new()
+        defer {
+            (move filledParams).free()
+        }
+        let seenNamed = false
+        let posCounter: usize = 0
+        for ai0 in 0..args.len() {
+            let aId0 = args.asSlice()[ai0]
+            if itemIdx == NO_ITEM {
+                mapParam.push(-1)
+                continue
+            }
+            let callItem0 = c.items[itemIdx.toUsize()]
+            let nm = argNameSymOf(c.src, c.toks, c.nodes, aId0)
+            if nm != 0 {
+                seenNamed = true
+                let foundP: i32 = -1
+                for pj in 0..callItem0.paramCount {
+                    if c.params[callItem0.paramStart + pj].nameSym == nm {
+                        foundP = pj.toI32()
+                    }
+                }
+                if foundP < 0 {
+                    emitTok(inout c, .UnresolvedImport, nm, c.nodes[aId0.toUsize()].firstTok)
+                    mapParam.push(-1)
+                } else {
+                    let dupP = false
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == foundP.toU32() {
+                            dupP = true
+                        }
+                    }
+                    if dupP {
+                        emitTok(inout c, .TypeMismatch, nm, c.nodes[aId0.toUsize()].firstTok)
+                        mapParam.push(-1)
+                    } else {
+                        filledParams.push(foundP.toU32())
+                        mapParam.push(foundP)
+                    }
+                }
+            } else {
+                if seenNamed {
+                    emitTok(
+                        inout c,
+                        .TypeMismatch,
+                        if callee.member != 0 {
+                            callee.member
+                        } else {
+                            callee.sym
+                        },
+                        c.nodes[aId0.toUsize()].firstTok
+                    )
+                }
+                if posCounter < callItem0.paramCount {
+                    let dupP2 = false
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == posCounter.toU32() {
+                            dupP2 = true
+                        }
+                    }
+                    if dupP2 {
+                        mapParam.push(-1)
+                    } else {
+                        filledParams.push(posCounter.toU32())
+                        mapParam.push(posCounter.toI32())
+                    }
+                } else {
+                    mapParam.push(-1)
+                }
+                posCounter += 1
+            }
+        }
         for ai in 0..args.len() {
-            const argId = args.asSlice()[ai]
+            const argId = argValueOf(c.nodes, args.asSlice()[ai])
             const argNode = c.nodes[argId.toUsize()]
             const argStart = argNode.firstTok
             const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
@@ -1645,13 +1722,26 @@ func walkCallNode(
             ) == .Ptr && !poolGet(c, arg.ty).isMut {
                 emitTok(inout c, .InvalidPointerOp, arg.sym, at)
             }
+            let mappedP: i32 = if ai < mapParam.len() {
+                mapParam.asSlice()[ai]
+            } else {
+                -1
+            }
             if !isFmtArg {
-                checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+                if itemIdx == NO_ITEM {
+                    checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+                } else if mappedP >= 0 {
+                    checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                }
             }
             let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
             if itemIdx != NO_ITEM {
                 const callItem = c.items[itemIdx.toUsize()]
-                const pidx = callItem.paramStart + argc
+                const pidx = callItem.paramStart + if mappedP >= 0 {
+                    mappedP.toUsize()
+                } else {
+                    argc
+                }
                 if pidx < paramSpan(c, callItem) && c.params[pidx].mode == .Inout {
                     isInoutArg = true
                 }
@@ -1694,6 +1784,20 @@ func walkCallNode(
                 valTy.push(arg.ty)
             }
             argc += 1
+        }
+        if itemIdx != NO_ITEM {
+            let callItem9 = c.items[itemIdx.toUsize()]
+            for pj in 0..callItem9.paramCount {
+                let filled9 = false
+                for fi in 0..filledParams.len() {
+                    if filledParams.asSlice()[fi] == pj.toU32() {
+                        filled9 = true
+                    }
+                }
+                if !filled9 && !c.params[callItem9.paramStart + pj].hasDefault {
+                    emitTok(inout c, .TypeMismatch, callItem9.nameSym, at)
+                }
+            }
         }
     }
     let exclusivityBad = false
@@ -2951,6 +3055,34 @@ export func checkModuleBodies(
             continue
         }
         ctx.itemIdx = k.toU32()
+        ctx.localTop = 0
+        ctx.depth = 0
+        ctx.inInit = false
+        ctx.initFieldState.clear()
+        ctx.projectionActive = false
+        ctx.fnDeclaredEff = items[k].declaredEff
+        ctx.fnErrTy = items[k].errTy
+        ctx.fnRetTy = if items[k].retTy == TY_NONE {
+            TY_UNKNOWN
+        } else {
+            items[k].retTy
+        }
+        let pendD = paramSpan(ctx, items[k])
+        for pj in items[k].paramStart..pendD {
+            let prm = prog.params.asSlice()[pj]
+            if prm.hasDefault && prm.defaultExprNode != NO_NODE && prm.defaultExprNode.toUsize() < nodes.len {
+                let de = walkExprNode(inout prog, inout interner, inout ctx, prm.defaultExprNode)
+                if prm.tyId != TY_NONE && prm.tyId != TY_UNKNOWN && !isVague(ctx, de.ty) && !compat(inout prog, ctx, prm.tyId, de.ty) && !literalAssignOk(ctx, prm.tyId, de.ty) {
+                    emitTok(
+                        inout ctx,
+                        .TypeMismatch,
+                        prm.nameSym,
+                        nodes[prm.defaultExprNode.toUsize()].firstTok
+                    )
+                }
+                ctx.localTop = 0
+            }
+        }
         const base = ctx.diagTop
         if !checkFunctionBody(inout prog, inout interner, inout ctx, nodeIdx) {
             ctx.diagTop = base

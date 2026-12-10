@@ -20,6 +20,7 @@ import sema.model {
     hashPairU32,
     ModMeta,
     NONE_ITEM,
+    ParamMode,
     NO_SPEC,
     SemaImport,
     SemaItem,
@@ -292,6 +293,85 @@ func backingWidthOf(name: Str): u32 {
         return 64
     }
     return 0
+}
+
+// Defaulted parameters must be `in` and trail every required parameter:
+// once a default appears, every later parameter needs one too.
+func checkParamRules(inout prog: SemaProgram, inout interner: Interner, inout diags: List<SemaDiag>) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.kind != HirItemKind.Func && it.kind != HirItemKind.ExternFunc {
+            continue
+        }
+        let pend = if it.paramStart + it.paramCount > prog.params.len() {
+            prog.params.len()
+        } else {
+            it.paramStart + it.paramCount
+        }
+        let seenDefault = false
+        for j in it.paramStart..pend {
+            let p = prog.params.asSlice()[j]
+            if p.hasDefault {
+                if p.defaultNameSym == 0 {
+                    let buf = StrBuf.new()
+                    buf.pushStr(interner.resolve(it.nameSym))
+                    buf.pushStr("__def__")
+                    buf.pushStr(interner.resolve(p.nameSym))
+                    let dn = interner.intern(buf.asStr())
+                    (move buf).free()
+                    let p2 = prog.params.asSlice()[j]
+                    p2.defaultNameSym = dn
+                    let _ = prog.params.set(j, p2)
+                }
+                if p.mode != ParamMode.In {
+                    diags.push(SemaDiag {
+                            kind: .TypeMismatch,
+                            modSym: modSymOfItem(prog, it),
+                            subjectSym: p.nameSym,
+                            tokStart: it.tokStart
+                        })
+                }
+                seenDefault = true
+            } else if seenDefault {
+                diags.push(SemaDiag {
+                        kind: .TypeMismatch,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: p.nameSym,
+                        tokStart: it.tokStart
+                    })
+            }
+        }
+    }
+}
+
+func nameFieldDefaults(inout prog: SemaProgram, inout interner: Interner) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        let k = it.kind
+        if k != HirItemKind.Struct && k != HirItemKind.Class && k != HirItemKind.LinearClass && k != HirItemKind.ViewStruct && k != HirItemKind.SealedStruct && k != HirItemKind.Mixin {
+            continue
+        }
+        let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for fj in it.fieldStart..fend {
+            let fld = prog.fields.asSlice()[fj]
+            if fld.hasDefault && fld.defaultNameSym == 0 {
+                let buf = StrBuf.new()
+                buf.pushStr(interner.resolve(it.nameSym))
+                buf.pushStr("__")
+                buf.pushStr(interner.resolve(fld.nameSym))
+                buf.pushStr("__def")
+                let dn = interner.intern(buf.asStr())
+                (move buf).free()
+                let fld2 = prog.fields.asSlice()[fj]
+                fld2.defaultNameSym = dn
+                let _ = prog.fields.set(fj, fld2)
+            }
+        }
+    }
 }
 
 // Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
@@ -2169,6 +2249,8 @@ export func checkWorkspace(
     checkDuplicates(prog, inout diags)
     resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
     resolveAllSignatures(inout prog, inout interner, inout diags)
+    checkParamRules(inout prog, inout interner, inout diags)
+    nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
