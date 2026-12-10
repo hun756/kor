@@ -2128,7 +2128,7 @@ fn tail_countdown_module() -> Omega {
                 callee: countdown,
                 args: vec![next],
             },
-            Vec::new(),
+            vec![i64_ty],
         )
         .unwrap();
     let dummy = builder.emit_const_int(i64_ty, 0).unwrap();

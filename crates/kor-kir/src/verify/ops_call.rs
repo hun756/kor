@@ -118,18 +118,26 @@ pub(super) fn call_indirect(
 
 pub(super) fn tail_call(ctx: &mut NodeCheckCtx<'_>, callee: KirLambdaId, args: Vec<KirValId>) {
     let omega = ctx.omega;
-    if !ctx.results.is_empty() {
-        ctx.fail("TailCall must not produce results");
-        return;
-    }
     let Some(lambda) = omega.lambdas.get(callee) else {
         ctx.fail("unknown tail-call target");
         return;
     };
-    let Some(KirType::FnSig { params, .. }) = omega.types.get(lambda.sig) else {
+    let Some(KirType::FnSig {
+        params,
+        results: signature_results,
+    }) = omega.types.get(lambda.sig)
+    else {
         ctx.fail("tail-call target has no function signature");
         return;
     };
+    // A tail call never returns, but it still *declares* the callee's result
+    // row (dead values): the state result is produced (and then yielded by
+    // the enclosing region) exactly like a direct call's, keeping the linear
+    // state chain single-use.
+    let node_result_types = ctx.result_types();
+    if !same_type_signature(omega, &node_result_types, signature_results) {
+        ctx.fail("tail-call result types do not match the signature");
+    }
     if args.len() != params.len() {
         ctx.fail("tail-call argument arity does not match the signature");
     } else {

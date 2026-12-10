@@ -2486,6 +2486,9 @@ func walkBlockNode(
     let diverges = false
     let child = firstChildOf(c.nodes, blockId)
     while child != NO_NODE {
+        if c.nodes[child.toUsize()].kind == NodeKind.BecomeStmt && nextSiblingOf(c.nodes, child) != NO_NODE {
+            emitTok(inout c, .BecomeNotTail, 0, c.nodes[child.toUsize()].firstTok)
+        }
         const r = walkStmtNode(inout prog, inout interner, inout c, child)
         if r.ty == TY_NONE {
             lastTy = TY_VOID
@@ -2702,6 +2705,97 @@ func walkLoopExprNode(
     return SRes { ty: brkTy, diverges: false }
 }
 
+func walkBecomeNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32
+): SRes ! Alloc {
+    const node = c.nodes[stmtId.toUsize()]
+    const kwIdx = node.firstTok
+    let badCtx = c.deferMode != DEF_NORMAL || c.inInit
+    if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+        let fl = c.items[c.itemIdx.toUsize()].fnFlags
+        if (fl & FN_ITER) != 0 || (fl & FN_DESTROY) != 0 {
+            badCtx = true
+        }
+    }
+    if badCtx {
+        emitTok(inout c, .BecomeEscapesFrame, 0, kwIdx)
+    }
+    let callId = firstChildOf(c.nodes, stmtId)
+    if callId == NO_NODE {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        return divRes()
+    }
+    let ck = c.nodes[callId.toUsize()].kind
+    if ck != NodeKind.CallExpr && ck != NodeKind.QualCallExpr {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        const _ = walkExprNode(inout prog, inout interner, inout c, callId)
+        return divRes()
+    }
+    if ck == NodeKind.QualCallExpr {
+        const _ = walkExprNode(inout prog, inout interner, inout c, callId)
+        return divRes()
+    }
+    let calleeId = firstChildOf(c.nodes, callId)
+    if calleeId == NO_NODE {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        return divRes()
+    }
+    let argListId = findChildKind(c.nodes, callId, NodeKind.ArgList)
+    // E0532: an `inout` argument naming a bare local would dangle once this
+    // frame is replaced by the tail call.
+    if argListId != NO_NODE {
+        let argId = firstChildOf(c.nodes, argListId)
+        while argId != NO_NODE {
+            let aNode = c.nodes[argId.toUsize()]
+            let aStart = aNode.firstTok
+            if tokIs(c.src, c.toks, aStart, "inout") {
+                let ni = aStart + 1
+                let nt = firstSigTok(c, ni, nodeEnd(aNode))
+                if nt < c.toks.len && c.toks[nt].kind == TokKind.Ident {
+                    let slot = findLocal(c, c.toks[nt].sym)
+                    if slot < c.localTop {
+                        emitTok(inout c, .BecomeEscapesFrame, c.toks[nt].sym, aStart)
+                    }
+                }
+            }
+            argId = nextSiblingOf(c.nodes, argId)
+        }
+    }
+    let callee = walkExprNode(inout prog, inout interner, inout c, calleeId)
+    let at = if argListId != NO_NODE {
+        c.nodes[argListId.toUsize()].firstTok
+    } else {
+        node.firstTok
+    }
+    let itemIdx = resolveCallee(c, callee)
+    if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+        let it = c.items[itemIdx.toUsize()]
+        let subj = if callee.member != 0 {
+            callee.member
+        } else {
+            callee.sym
+        }
+        if c.fnRetTy != TY_UNKNOWN && it.retTy != TY_UNKNOWN && it.retTy != TY_NONE && !compat(inout prog, c, c.fnRetTy, it.retTy) {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        } else if c.fnRetTy != TY_UNKNOWN && it.retTy != TY_UNKNOWN && it.retTy != TY_NONE && !compat(inout prog, c, it.retTy, c.fnRetTy) {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+        if it.errTy != TY_NONE && c.fnErrTy != TY_NONE && it.errTy != c.fnErrTy {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        } else if it.errTy != TY_NONE && c.fnErrTy == TY_NONE {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+        if (it.declaredEff & ~c.fnDeclaredEff) != 0 {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+    }
+    const _res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
+    return divRes()
+}
+
 func walkStmtNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -2719,6 +2813,9 @@ func walkStmtNode(
     }
     if kind == NodeKind.ReturnStmt {
         return walkReturnNode(inout prog, inout interner, inout c, stmtId)
+    }
+    if kind == NodeKind.BecomeStmt {
+        return walkBecomeNode(inout prog, inout interner, inout c, stmtId)
     }
     if kind == NodeKind.ThrowStmt {
         const kwIdx = node.firstTok
@@ -3867,7 +3964,7 @@ func walkSwitchNode(
                 let r = noDiv()
                 if bk == NodeKind.Block {
                     r = walkBlockNode(inout prog, inout interner, inout c, bodyId)
-                } else if bk == NodeKind.ReturnStmt || bk == NodeKind.ThrowStmt || bk == NodeKind.BreakStmt || bk == NodeKind.ContinueStmt {
+                } else if bk == NodeKind.ReturnStmt || bk == NodeKind.BecomeStmt || bk == NodeKind.ThrowStmt || bk == NodeKind.BreakStmt || bk == NodeKind.ContinueStmt {
                     r = walkStmtNode(inout prog, inout interner, inout c, bodyId)
                 } else {
                     const e = walkExprNode(inout prog, inout interner, inout c, bodyId)

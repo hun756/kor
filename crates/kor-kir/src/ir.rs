@@ -192,9 +192,12 @@ pub enum KirOp {
         fn_ptr: KirValId,
         args: Vec<KirValId>,
     },
-    /// Guaranteed tail call: produces no results; the callee's results are
-    /// the enclosing lambda's results. Both sides must use the tail calling
-    /// convention (enforced again by the Cranelift verifier).
+    /// Guaranteed tail call: the callee's results are the enclosing lambda's
+    /// results. The node declares the callee's full result row (dead at
+    /// runtime — the call never returns) so the linear state chain stays
+    /// single-use through the enclosing region's yield. Both sides must use
+    /// the tail calling convention (enforced again by the Cranelift
+    /// verifier).
     TailCall {
         callee: KirLambdaId,
         args: Vec<KirValId>,
