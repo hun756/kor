@@ -12,6 +12,8 @@ import kir.ctx {
     SK_SCALAR,
     bindAliasSlot,
     bindPush,
+    bindRestore,
+    bindScope,
     boolOf,
     enumIsTagged,
     enumVariantBase,
@@ -19,6 +21,7 @@ import kir.ctx {
     fieldTypeAt,
     findEnumItemWithVariant,
     findTypeItem,
+    NO_SLOT,
     isAggregateKir,
     isIntTy,
     negHi,
@@ -41,16 +44,23 @@ import kir.tymap { semaTyOfKir }
 
 import kir.emit {
     allocKirSlot,
+    beginStateRegion,
     boolAnd,
     boolOr,
     cmpOp,
     constBool,
     constInt,
     copyAggregate,
+    endRegion,
     fieldPtr,
+    gammaVoid,
     memLoad,
     rodataStringLit,
+    setResults2,
+    storeSlotIdx,
     strSliceEq,
+    valOf,
+    zeroOf,
 }
 
 import kir.types {
@@ -225,6 +235,22 @@ export func bindVariantPayloads(
     if enumItem == NO_ITEM {
         return
     }
+    if count > 1 {
+        bindVariantPayloadsOr(
+            inout m,
+            inout c,
+            inout interner,
+            scrut,
+            pats,
+            binds,
+            start,
+            count,
+            swMode,
+            aggTy,
+            enumItem
+        )
+        return
+    }
     const sl = pats.asSlice()
     const bl = binds.asSlice()
     const base = start.toUsize()
@@ -276,6 +302,218 @@ export func bindVariantPayloads(
             )
             bindPush(inout c, sym, slot)
         }
+    }
+}
+
+// Whether `sym` is already bound by an earlier pattern of the same arm.
+// Or-pattern alternatives bind the same names under different variants, so
+// the first occurrence owns the shared slot and later alternatives
+// gamma-store into it.
+func patBindsSymBefore(
+    pats: List<Pat>,
+    binds: List<u32>,
+    start: u32,
+    upto: u32,
+    sym: u32
+): bool ! Alloc {
+    const sl = pats.asSlice()
+    const bl = binds.asSlice()
+    let k: u32 = 0
+    while k < upto {
+        const p = sl[(start + k).toUsize()]
+        if p.kind == PAT_VARIANT {
+            let i: u32 = 0
+            while i < p.top.toU32() {
+                const at = (p.hi.toU32() + i).toUsize()
+                if at < bl.len && bl[at] == sym {
+                    return true
+                }
+                i += 1
+            }
+        }
+        k += 1
+    }
+    return false
+}
+
+// Copies one payload into its shared slot, but only on the branch where the
+// scrutinee tag selects this alternative; the sibling branch keeps whatever
+// an earlier alternative (or the zero-init) stored.
+func gammaStorePayload(
+    inout m: KirModule,
+    inout c: LCtx,
+    slot: u32,
+    fp: u32,
+    fTy: u32,
+    cond: u32
+) ! Alloc {
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    copyAggregate(inout m, inout c, slotP(c, slot), fp, fTy)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+}
+
+// Multi-pattern arms (or-patterns) share one slot per bound name: the first
+// occurrence allocates it, then every alternative gamma-stores its payload
+// conditioned on its variant tag, so the body reads the payload of the
+// alternative that actually matched instead of the last alternative bound.
+func bindOrPayloadSlot(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    pats: List<Pat>,
+    binds: List<u32>,
+    start: u32,
+    count: u32,
+    swMode: u32,
+    aggTy: u32,
+    enumItem: u32,
+    sym: u32,
+    tagVal: u32,
+    tagTy: u32
+) ! Alloc {
+    const sl = pats.asSlice()
+    const bl = binds.asSlice()
+    const base = start.toUsize()
+    let slot = NO_SLOT
+    let slotTy = NO_TY
+    let isAgg = false
+    let k: u32 = 0
+    while k < count {
+        const p = sl[base + k.toUsize()]
+        if p.kind == PAT_VARIANT {
+            let i: u32 = 0
+            while i < p.top.toU32() {
+                const at = (p.hi.toU32() + i).toUsize()
+                if at < bl.len && bl[at] == sym && slot == NO_SLOT {
+                    const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
+                    const fTy = fieldTypeAt(m, aggTy, fIdx)
+                    if fTy != NO_TY {
+                        slotTy = fTy
+                        isAgg = isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY
+                        slot = allocKirSlot(inout m, inout c, sym, fTy)
+                    }
+                }
+                i += 1
+            }
+        }
+        if slot != NO_SLOT {
+            break
+        }
+        k += 1
+    }
+    if slot == NO_SLOT {
+        return
+    }
+    if !isAgg {
+        storeSlotIdx(inout m, inout c, slot, zeroOf(inout m, inout c, slotTy))
+    }
+    let j: u32 = 0
+    while j < count {
+        const p = sl[base + j.toUsize()]
+        if p.kind == PAT_VARIANT {
+            let i: u32 = 0
+            while i < p.top.toU32() {
+                const at = (p.hi.toU32() + i).toUsize()
+                if at < bl.len && bl[at] == sym {
+                    const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
+                    const fTy = fieldTypeAt(m, aggTy, fIdx)
+                    if fTy != NO_TY {
+                        const fp = fieldPtr(inout m, inout c, scrut.v, fIdx, true)
+                        if tagVal == NO_VAL || tagTy == NO_TY {
+                            copyAggregate(inout m, inout c, slotP(c, slot), fp, fTy)
+                        } else {
+                            const cond = cmpOp(
+                                inout m,
+                                inout c,
+                                KOP_CMP_EQ,
+                                tagVal,
+                                constInt(inout m, inout c, tagTy, p.lo, 0)
+                            )
+                            gammaStorePayload(inout m, inout c, slot, fp, fTy, cond)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        j += 1
+    }
+    bindPush(inout c, sym, slot)
+    if swMode == 2 {
+        const fSema = semaTyOfKir(inout m, inout c, slotTy)
+        if isOwnedTyId(inout m, inout c, inout interner, fSema) {
+            ownedPush(inout m, inout c, slot, fSema)
+        }
+    }
+}
+
+func bindVariantPayloadsOr(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    pats: List<Pat>,
+    binds: List<u32>,
+    start: u32,
+    count: u32,
+    swMode: u32,
+    aggTy: u32,
+    enumItem: u32
+) ! Alloc {
+    let tagVal = NO_VAL
+    let tagTy = fieldTypeAt(m, aggTy, 0)
+    if tagTy != NO_TY {
+        const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
+        tagVal = memLoad(inout m, inout c, tp, tagTy)
+    }
+    const sl = pats.asSlice()
+    const bl = binds.asSlice()
+    const base = start.toUsize()
+    let k: u32 = 0
+    while k < count {
+        const p = sl[base + k.toUsize()]
+        if p.kind == PAT_VARIANT {
+            let i: u32 = 0
+            while i < p.top.toU32() {
+                const at = (p.hi.toU32() + i).toUsize()
+                if at < bl.len {
+                    const sym = bl[at]
+                    if !patBindsSymBefore(pats, binds, start, k, sym) {
+                        bindOrPayloadSlot(
+                            inout m,
+                            inout c,
+                            inout interner,
+                            scrut,
+                            pats,
+                            binds,
+                            start,
+                            count,
+                            swMode,
+                            aggTy,
+                            enumItem,
+                            sym,
+                            tagVal,
+                            tagTy
+                        )
+                    }
+                }
+                i += 1
+            }
+        }
+        k += 1
     }
 }
 
