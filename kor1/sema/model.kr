@@ -144,7 +144,13 @@ export linear class SemaProgram {
     // index, interface name symbol.
     export boundOwner: List<u32>
     export boundIndex: List<u32>
-    export boundIfaceSym: List<u32>
+    export boundIfaceSym: List<u32> // Flat-bucket indices, built once by buildProgramIndices: (ownerItemIdx, nameSym) -> itemIdx.
+    export methodBuckets: List<u32>
+    export methodNext: List<u32>
+    export methodMask: u32 // (modIdx, nameSym) -> itemIdx for top-level items.
+    export topBuckets: List<u32>
+    export topNext: List<u32>
+    export topMask: u32
     export static func new(): SemaProgram ! Alloc {
         return SemaProgram {
             modules: List<ModMeta>.withCapacity(8),
@@ -167,7 +173,13 @@ export linear class SemaProgram {
             conformIface: List<u32>.withCapacity(8),
             boundOwner: List<u32>.withCapacity(8),
             boundIndex: List<u32>.withCapacity(8),
-            boundIfaceSym: List<u32>.withCapacity(8)
+            boundIfaceSym: List<u32>.withCapacity(8),
+            methodBuckets: List<u32>.new(),
+            methodNext: List<u32>.new(),
+            methodMask: 0,
+            topBuckets: List<u32>.new(),
+            topNext: List<u32>.new(),
+            topMask: 0
         }
     }
     export move func free() {
@@ -190,9 +202,84 @@ export linear class SemaProgram {
         (move this.boundOwner).free()
         (move this.boundIndex).free()
         (move this.boundIfaceSym).free()
+        (move this.methodBuckets).free()
+        (move this.methodNext).free()
+        (move this.topBuckets).free()
+        (move this.topNext).free()
         consume(move this)
     }
 }
+export func hashPairU32(a: u32, b: u32): u32 {
+    let h = (a ^ 0x811C9DC5) *% 0x85EBCA6B
+    h = (h ^ b) *% 0xC2B2AE35
+    return h ^ (h >> 16)
+}
+
+func nextPow2AtLeast(n: usize, minCap: usize): usize {
+    let cap = minCap
+    while cap < n {
+        cap = cap * 2
+    }
+    return cap
+}
+
+// Builds the method/top flat-bucket indices exactly once, after all modules
+// are ingested (checkWorkspace entry). Reverse insertion keeps every bucket
+// chain in strictly increasing itemIdx order, so bucket walks are identical
+// to the old linear first-wins scans.
+export func buildProgramIndices(inout prog: SemaProgram) ! Alloc {
+    const items = prog.items.asSlice()
+    const n = items.len
+    if n == 0 {
+        return
+    }
+    let methodCount: usize = 0
+    let topCount: usize = 0
+    for i in 0..n {
+        if items[i].ownerItemIdx == NONE_ITEM {
+            topCount += 1
+        } else {
+            methodCount += 1
+        }
+    }
+    const mCap = nextPow2AtLeast(methodCount * 2 + 1, 16)
+    const tCap = nextPow2AtLeast(topCount * 2 + 1, 16)
+    prog.methodBuckets.clear()
+    prog.methodNext.clear()
+    prog.topBuckets.clear()
+    prog.topNext.clear()
+    for i in 0..mCap {
+        prog.methodBuckets.push(NONE_ITEM)
+    }
+    for i in 0..tCap {
+        prog.topBuckets.push(NONE_ITEM)
+    }
+    for i in 0..n {
+        prog.methodNext.push(NONE_ITEM)
+        prog.topNext.push(NONE_ITEM)
+    }
+    const mMask = (mCap - 1).toU32()
+    const tMask = (tCap - 1).toU32()
+    prog.methodMask = mMask
+    prog.topMask = tMask
+    let i = n
+    while i > 0 {
+        i -= 1
+        const it = items[i]
+        if it.ownerItemIdx == NONE_ITEM {
+            const b = (hashPairU32(it.modIdx, it.nameSym) & tMask).toUsize()
+            const prev = prog.topBuckets.asSlice()[b]
+            const _ = prog.topNext.set(i, prev)
+            const _ = prog.topBuckets.set(b, i.toU32())
+        } else {
+            const b = (hashPairU32(it.ownerItemIdx, it.nameSym) & mMask).toUsize()
+            const prev = prog.methodBuckets.asSlice()[b]
+            const _ = prog.methodNext.set(i, prev)
+            const _ = prog.methodBuckets.set(b, i.toU32())
+        }
+    }
+}
+
 export func isContainerKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
@@ -361,6 +448,20 @@ export func findTopItem(prog: SemaProgram, start: usize, count: usize, nameSym: 
 }
 
 export func findLocalTopItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
+    if prog.topBuckets.len() > 0 {
+        const items = prog.items.asSlice()
+        const buckets = prog.topBuckets.asSlice()
+        const nexts = prog.topNext.asSlice()
+        let cur = buckets[(hashPairU32(modIdx, nameSym) & prog.topMask).toUsize()]
+        while cur != NONE_ITEM {
+            const it = items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NONE_ITEM && it.nameSym == nameSym {
+                return cur
+            }
+            cur = nexts[cur.toUsize()]
+        }
+        return NONE_ITEM
+    }
     const mm = prog.modules.asSlice()[modIdx.toUsize()]
     return findTopItem(prog, mm.itemStart, mm.itemCount, nameSym)
 }
@@ -370,6 +471,19 @@ export func findMethodOf(prog: SemaProgram, typeItemIdx: u32, nameSym: u32): u32
         return NONE_ITEM
     }
     const items = prog.items.asSlice()
+    if prog.methodBuckets.len() > 0 {
+        const buckets = prog.methodBuckets.asSlice()
+        const nexts = prog.methodNext.asSlice()
+        let cur = buckets[(hashPairU32(typeItemIdx, nameSym) & prog.methodMask).toUsize()]
+        while cur != NONE_ITEM {
+            const it = items[cur.toUsize()]
+            if it.ownerItemIdx == typeItemIdx && it.nameSym == nameSym {
+                return cur
+            }
+            cur = nexts[cur.toUsize()]
+        }
+        return NONE_ITEM
+    }
     for i in 0..items.len {
         if items[i].ownerItemIdx == typeItemIdx && items[i].nameSym == nameSym {
             return i.toU32()
@@ -506,8 +620,7 @@ export func findTypeItem(prog: SemaProgram, modIdx: u32, nameSym: u32): u32 {
         } else {
             nameSym
         }
-        const tm = prog.modules.asSlice()[imp.targetModIdx.toUsize()]
-        const hit = findTopItem(prog, tm.itemStart, tm.itemCount, lookup)
+        const hit = findLocalTopItem(prog, imp.targetModIdx.toU32(), lookup)
         if hit != NONE_ITEM && isTypeItemKind(prog.items.asSlice()[hit.toUsize()].kind) {
             return hit
         }

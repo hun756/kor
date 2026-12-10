@@ -48,6 +48,7 @@ import sema.bctx {
     enumVariantTotal,
     fieldSpan,
     fieldTyByName,
+    findAnyTopItem,
     findLocal,
     findMethodOf,
     findNamed,
@@ -84,6 +85,7 @@ import sema.bctx {
     ownerItemOf,
     paramSpan,
     parseFmtSpec,
+    patBindContainsText,
     poolGet,
     projectionAllows,
     recordViewDeps,
@@ -479,6 +481,13 @@ func walkExprNode(
             return blankE()
         }
         let base = walkExprNode(inout prog, inout interner, inout c, baseId)
+        // Silent-missing-import lock: a bare root that is neither a local,
+        // a type, a module alias, nor a resolvable value is undefined (E0203).
+        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN {
+            if findLocal(c, base.sym) >= c.localTop && !patBindContainsText(inout c, base.sym, inout interner) && !importAliasExists(c, base.sym) && !importedBySelector(c, base.sym, inout interner) && findAnyTopItem(c, base.sym) == NO_ITEM && findNamed(c, base.sym, false) == NO_ITEM {
+                emitTok(inout c, .UnresolvedImport, base.sym, c.nodes[baseId.toUsize()].firstTok)
+            }
+        }
         const member = fieldNameSymOf(c, exprId, baseId)
         if member == c.ptrSym && isSlicey(c, base.ty) {
             const sn = poolGet(c, base.ty)
@@ -818,6 +827,75 @@ func fmtWriterSupports(c: BCtx, e: EInfo): bool {
     }
     return false
 }
+func isBuiltinCallName(name: Str): bool => switch name {
+    "consume" => true
+    "ptrNull" => true
+    "ptrIsNull" => true
+    "ptrCast" => true
+    "ptrAdd" => true
+    "ptrRead" => true
+    "ptrWrite" => true
+    "ptrSlice" => true
+    "sizeOf" => true
+    "alignOf" => true
+    "fmtTo" => true
+    "print" => true
+    "println" => true
+    _ => false
+}
+
+func importAliasExists(c: BCtx, sym: u32): bool {
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    for i in mm.importStart..iend {
+        if c.imports[i].aliasSym == sym {
+            return true
+        }
+    }
+    return false
+}
+
+func importedBySelector(c: BCtx, sym: u32, inout interner: Interner): bool {
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    let want: Str = interner.resolve(sym)
+    for i in mm.importStart..iend {
+        const imp = c.imports[i]
+        for si in 0..imp.selCount {
+            const at = imp.selStart + si
+            if at >= c.selectors.len {
+                continue
+            }
+            if strEq(interner.resolve(c.selectors[at]), want) {
+                return true
+            }
+            if at < c.selectorAliases.len {
+                const al = c.selectorAliases[at]
+                if al != 0 && strEq(interner.resolve(al), want) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 func resolveCallee(c: BCtx, e: EInfo): u32 {
     if e.member != 0 && e.owner != NO_ITEM {
         return findMethodOf(c, e.owner, e.member)
@@ -903,6 +981,14 @@ func finishCall(
         const cast = castTy(interner.resolve(name))
         if cast != TY_NONE {
             return litE(cast)
+        }
+        // Silent-missing-import lock: a bare call that resolves to no item,
+        // no local and no builtin is an undefined symbol (E0203), never a
+        // silent zero. Builtin names stay exempt (kir lowers them specially).
+        if callee.member == 0 && callee.typeName == NO_ITEM && callee.sym != 0 {
+            if findLocal(c, callee.sym) >= c.localTop && !patBindContainsText(inout c, callee.sym, inout interner) && !importedBySelector(c, callee.sym, inout interner) && !isBuiltinCallName(interner.resolve(callee.sym)) {
+                emitTok(inout c, .UnresolvedImport, callee.sym, at)
+            }
         }
         return blankE()
     }
@@ -2022,6 +2108,7 @@ func walkSwitchNode(
         if armNode.kind == NodeKind.SwitchArm {
             const armStart = armNode.firstTok
             const base = c.localTop
+            const patBase = c.patBinds.len()
             c.depth += 1
             let armWild = false
             let armTrue = false
@@ -2094,6 +2181,9 @@ func walkSwitchNode(
                                         beforePat
                                     )
                                 }
+                                if !discarded {
+                                    c.patBinds.push(bindSym)
+                                }
                             }
                         }
                     }
@@ -2147,8 +2237,10 @@ func walkSwitchNode(
                 }
                 c.localTop = base
                 restoreStates(inout c, pre)
+                c.patBinds.truncate(patBase)
                 c.depth -= 1
             } else {
+                c.patBinds.truncate(patBase)
                 c.depth -= 1
             }
         }
@@ -2248,10 +2340,17 @@ export func checkModuleBodies(
         selectors: prog.selectors.asSlice(),
         selectorAliases: prog.selectorAliases.asSlice(),
         tyNodes: prog.pool.nodes.asSlice(),
+        methodBuckets: prog.methodBuckets.asSlice(),
+        methodNext: prog.methodNext.asSlice(),
+        methodMask: prog.methodMask,
+        topBuckets: prog.topBuckets.asSlice(),
+        topNext: prog.topNext.asSlice(),
+        topMask: prog.topMask,
         poolAppArgs: prog.pool.appArgs.asSlice(),
         poolAppArgStarts: prog.pool.appArgStarts.asSlice(),
         poolAppArgCounts: prog.pool.appArgCounts.asSlice(),
         locals: List<LocalVar>.withCapacity(32),
+        patBinds: List<u32>.withCapacity(8),
         diags: List<SemaDiag>.withCapacity(8),
         modIdx: modIdx,
         itemIdx: NO_ITEM,

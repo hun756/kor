@@ -16,6 +16,8 @@ import sema.effects {
 import sema.model {
     ArenaSpan,
     CallSite,
+    buildProgramIndices,
+    hashPairU32,
     ModMeta,
     NONE_ITEM,
     NO_SPEC,
@@ -594,12 +596,7 @@ func resolveImportsAndWalls(
         const sels = prog.selectors.asSlice()
         for s in 0..imp.selCount {
             const selSym = sels[imp.selStart + s]
-            const hit = findTopItem(
-                prog,
-                toMeta.itemStart,
-                toMeta.itemCount,
-                selSym
-            )
+            const hit = findLocalTopItem(prog, targetIdx.toU32(), selSym)
             if hit == NONE_ITEM {
                 diags.push(SemaDiag {
                         kind: .UnresolvedImport,
@@ -663,7 +660,7 @@ func checkImportCycles(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
     }
 }
 
-func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
+func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite, byNameBuckets: u32[], byNameNext: u32[], byNameMask: u32): u32 {
     let gain: u32 = 0
     const mm = prog.modules.asSlice()[callerMod.toUsize()]
     const imps = prog.imports.asSlice()
@@ -682,11 +679,9 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
                 cs.calleeSym
             ) {
                 const orig = selectorOrigOf(prog, imp, cs.calleeSym)
-                const tm = mods[imp.targetModIdx.toUsize()]
-                const hit = findTopItem(
+                const hit = findLocalTopItem(
                     prog,
-                    tm.itemStart,
-                    tm.itemCount,
+                    imp.targetModIdx.toU32(),
                     if orig != 0 {
                         orig
                     } else {
@@ -704,11 +699,9 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
     for i in 0..mm.importCount {
         const imp = imps[mm.importStart + i]
         if imp.aliasSym == cs.qualifierSym && imp.targetModIdx >= 0 {
-            const tm = mods[imp.targetModIdx.toUsize()]
-            const hit = findTopItem(
+            const hit = findLocalTopItem(
                 prog,
-                tm.itemStart,
-                tm.itemCount,
+                imp.targetModIdx.toU32(),
                 cs.calleeSym
             )
             if hit != NONE_ITEM && items[hit.toUsize()].vis == .Export {
@@ -729,11 +722,9 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
         if imp.targetModIdx < 0 {
             continue
         }
-        const tm = mods[imp.targetModIdx.toUsize()]
-        const t = findTopItem(
+        const t = findLocalTopItem(
             prog,
-            tm.itemStart,
-            tm.itemCount,
+            imp.targetModIdx.toU32(),
             cs.qualifierSym
         )
         if t != NONE_ITEM && isContainerKind(items[t.toUsize()].kind) {
@@ -744,23 +735,25 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite): u32 {
         }
     }
     // 3. Receiver variable method call: obj.method(...) — propagates full transitive effects.
-    for i in 0..items.len {
-        const it = items[i]
-        if it.ownerItemIdx == NONE_ITEM || it.nameSym != cs.calleeSym || it.kind != .Func {
-            continue
+    // Only the calleeSym bucket walks here; buckets are built in increasing
+    // itemIdx order, matching the old full scan.
+    let cur = byNameBuckets[(hashPairU32(0, cs.calleeSym) & byNameMask).toUsize()]
+    while cur != NONE_ITEM {
+        const it = items[cur.toUsize()]
+        if it.kind == .Func {
+            const owner = items[it.ownerItemIdx.toUsize()]
+            if isContainerKind(owner.kind) {
+                if owner.modIdx == callerMod || importedTargetHasType(
+                    prog,
+                    callerMod,
+                    owner.modIdx,
+                    owner.nameSym
+                ) {
+                    gain = gain | it.transEff
+                }
+            }
         }
-        const owner = items[it.ownerItemIdx.toUsize()]
-        if !isContainerKind(owner.kind) {
-            continue
-        }
-        if owner.modIdx == callerMod || importedTargetHasType(
-            prog,
-            callerMod,
-            owner.modIdx,
-            owner.nameSym
-        ) {
-            gain = gain | it.transEff
-        }
+        cur = byNameNext[cur.toUsize()]
     }
     return gain
 }
@@ -770,6 +763,45 @@ func propagateAndCheckCeilings(
     hasWs: bool,
     inout diags: List<SemaDiag>
 ) ! Alloc {
+    // Method-by-name buckets for resolveCallGain step 3: owner items'
+    // Func-kind methods grouped by nameSym, built in reverse so each chain
+    // walks in increasing itemIdx order (first-wins identical to a full scan).
+    let byNameBuckets = List<u32>.new()
+    let byNameNext = List<u32>.new()
+    defer {
+        (move byNameBuckets).free()
+        (move byNameNext).free()
+    }
+    let byNameMask: u32 = 0
+    const items0 = prog.items.asSlice()
+    let mCount: usize = 0
+    for i in 0..items0.len {
+        if items0[i].ownerItemIdx != NONE_ITEM && items0[i].kind == .Func {
+            mCount += 1
+        }
+    }
+    let cap: usize = 16
+    while cap < mCount * 2 + 1 {
+        cap = cap * 2
+    }
+    for i in 0..cap {
+        byNameBuckets.push(NONE_ITEM)
+    }
+    for i in 0..items0.len {
+        byNameNext.push(NONE_ITEM)
+    }
+    byNameMask = (cap - 1).toU32()
+    let ri = items0.len
+    while ri > 0 {
+        ri -= 1
+        const it = items0[ri]
+        if it.ownerItemIdx != NONE_ITEM && it.kind == .Func {
+            const b = (hashPairU32(0, it.nameSym) & byNameMask).toUsize()
+            const prev = byNameBuckets.asSlice()[b]
+            const _ = byNameNext.set(ri, prev)
+            const _ = byNameBuckets.set(b, ri.toU32())
+        }
+    }
     let changed = true
     while changed {
         changed = false
@@ -777,7 +809,7 @@ func propagateAndCheckCeilings(
             const cs = prog.calls.asSlice()[ci]
             const callerIdx = cs.callerItemIdx.toUsize()
             const caller = prog.items.asSlice()[callerIdx]
-            const gain = resolveCallGain(prog, caller.modIdx, cs)
+            const gain = resolveCallGain(prog, caller.modIdx, cs, byNameBuckets.asSlice(), byNameNext.asSlice(), byNameMask)
             const nextEff = caller.transEff | gain
             if nextEff != caller.transEff {
                 const _ = prog.items.set(
@@ -1178,6 +1210,7 @@ export func checkWorkspace(
     resolveImports: bool,
     inout interner: Interner
 ): List<SemaDiag> ! Alloc {
+    buildProgramIndices(inout prog)
     let diags = List<SemaDiag>.withCapacity(8)
     let layerCeil = List<u32>.withCapacity(8)
     defer {
