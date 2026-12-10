@@ -109,7 +109,7 @@ import kir.tymap {
     tyToKir,
     valueTyKir,
 }
-import kir.ctrl { ensureRetFlag, lowerFuncBody, selectEarlyReturn, storeOptionSret }
+import kir.ctrl { ensureRetFlag, escapeScanNode, lowerFuncBodyNode, selectEarlyReturn, storeOptionSret }
 import kir.types { KirModule, KCC_C }
 
 meta const PROFILE_NATIVE: u32 = 1
@@ -887,31 +887,28 @@ func lowerFunctionBodyWithPlan(
     }
     bindParams(inout m, inout c, idx, rrec.paramStart + off)
     // unconditionally would gate every single statement through a Gamma.
-    if hasBody && bodyNeedsEscape(c, nodeIdx, fEnd, mv) {
+    if hasBody && bodyNeedsEscape(c, nodeIdx, mv) {
         ensureRetFlag(inout m, inout c)
     }
     let tail = badE()
     if hasBody {
-        const bodyNode = firstChildBlock(c, nodeIdx, mv)
-        if bodyNode < mv.nodes.len {
-            const bodyTok = mv.nodes[bodyNode].firstTok
-            tail = lowerFuncBody(
+        const bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
+        if bodyId != NO_NODE {
+            tail = lowerFuncBodyNode(
                 inout m,
                 inout c,
                 inout interner,
-                bodyTok,
-                false,
-                fEnd, mv)
+                bodyId,
+                false, mv)
         } else {
-            const eq = arrowTok(c, nodeIdx, mv)
-            if eq < fEnd {
-                tail = lowerFuncBody(
+            const arrowId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
+            if arrowId != NO_NODE {
+                tail = lowerFuncBodyNode(
                     inout m,
                     inout c,
                     inout interner,
-                    eq + 1,
-                    true,
-                    fEnd, mv)
+                    arrowId,
+                    true, mv)
             }
         }
     }
@@ -1035,30 +1032,16 @@ func bindParams(inout m: KirModule, inout c: LCtx, idx: usize, pStart: u32) ! Al
         k += 1
     }
 }
-// A scan of the function's token span. Any return/throw/try forces the
+// A scan of the function's CST subtree. Any return/throw/try forces the
 // retFlag slot to exist (initialized false) before the first statement, so
 // the flag is initialised exactly once on the unconditional path. Functions
 // without one never allocate the slot: statements are gated only by the
 // mayReturn/mayBreak/mayContinue compile-time tracking in kir.ctrl.
-func bodyNeedsEscape(c: LCtx, nodeIdx: usize, endTok: usize, mv: ModView): bool ! Alloc {
-    let i = mv.nodes[nodeIdx].firstTok
-    while i < endTok && i < mv.toks.len {
-        const t = mv.toks[i]
-        if t.kind == .Keyword {
-            if returnTok(tokText(mv.src, t)) {
-                return true
-            }
-        }
-        i += 1
+func bodyNeedsEscape(c: LCtx, nodeIdx: usize, mv: ModView): bool ! Alloc {
+    if nodeIdx >= mv.nodes.len {
+        return false
     }
-    return false
-}
-
-func returnTok(w: Str): bool => switch w {
-    "return" => true
-    "throw" => true
-    "try" => true
-    _ => false
+    return escapeScanNode(mv, nodeIdx.toU32())
 }
 
 // ------------------------------------------------------------------ CST lookup
@@ -1150,32 +1133,4 @@ func itemByName(c: LCtx, nameSym: u32): u32 {
     return NO_ITEM
 }
 
-func firstChildBlock(c: LCtx, parentIdx: usize, mv: ModView): usize ! Alloc {
-    const hit = findChildKind(mv.nodes, parentIdx.toU32(), NodeKind.Block)
-    return if hit == NO_NODE {
-        mv.nodes.len
-    } else {
-        hit.toUsize()
-    }
-}
-
 // Index of the depth-zero `=>` in an expression-bodied function, else the end.
-func arrowTok(c: LCtx, nodeIdx: usize, mv: ModView): usize ! Alloc {
-    const n = mv.nodes[nodeIdx]
-    let depth: i32 = 0
-    let i = n.firstTok
-    const stop = n.firstTok + n.tokCount
-    while i < stop && i < mv.toks.len {
-        if tokIs(mv.src, mv.toks, i, "(") || tokIs(mv.src, mv.toks, i, "[") {
-            depth += 1
-        } else if tokIs(mv.src, mv.toks, i, ")") || tokIs(mv.src, mv.toks, i, "]") {
-            if depth > 0 {
-                depth -= 1
-            }
-        } else if depth == 0 && tokIs(mv.src, mv.toks, i, "=>") {
-            return i
-        }
-        i += 1
-    }
-    return stop
-}

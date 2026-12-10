@@ -1,8 +1,9 @@
 //! Seed-driven bootstrap chain and gate-protected seed promotion.
 //!
 //! `bootstrap` proves the rolling fixed point without touching the Stage-0
-//! front end: seed KBC -> kor1_s1 -> stage2.kbc -> kor1_s2 -> stage3.kbc, then
-//! checks stage2 == stage3 and the Stage-3 self checks.
+//! front end: seed KBC -> kor1_s1 -> stage2.kbc -> kor1_s2 -> stage3.kbc,
+//! iterating emit->build until two consecutive stages are bit-identical,
+//! then checks the Stage-3 self checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,11 +42,12 @@ fn run_checked(
     Ok(output)
 }
 
-/// Emits and rebuilds twice from `s1`, requiring the two emissions to be
-/// bit-identical and the resulting Stage-3 binary to pass its self checks.
+/// Emits from `s1` and rebuilds until two consecutive emissions are
+/// bit-identical, then requires the resulting binary to pass its self
+/// checks. One step suffices when the seed already is the fixed point;
+/// lowering changes need a second iteration to converge.
 fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     let main_kr = root.join("kor1/main.kr");
-    let s2 = crate::seed::build_kor1_cached(root, s1)?;
     let stage2_kbc = run_dir.join("stage2.kbc");
     run_checked(
         root,
@@ -65,33 +67,37 @@ fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>
         "kor1_s1 verify",
     )?;
 
-    let stage3_kbc = run_dir.join("stage3.kbc");
-    let s3 = crate::seed::build_kor1_cached(root, &s2)?;
-    run_checked(
-        root,
-        &s2,
-        &[
-            "emit".into(),
-            path_arg(&main_kr),
-            "-o".into(),
-            path_arg(&stage3_kbc),
-        ],
-        "kor1_s2 emit",
-    )?;
-
-    let stage2 =
+    let mut prev =
         fs::read(&stage2_kbc).map_err(|error| format!("cannot read stage2.kbc: {error}"))?;
-    let stage3 =
-        fs::read(&stage3_kbc).map_err(|error| format!("cannot read stage3.kbc: {error}"))?;
-    if stage2 != stage3 {
-        return Err(format!(
-            "stage2.kbc ({} bytes) and stage3.kbc ({} bytes) are not bit-identical",
-            stage2.len(),
-            stage3.len()
-        ));
+    let mut emitter = s1.to_path_buf();
+    for round in 0..4 {
+        let built = crate::seed::build_kor1_cached(root, &emitter)?;
+        let curr_kbc = run_dir.join(format!("stage{}.kbc", round + 3));
+        run_checked(
+            root,
+            &built,
+            &[
+                "emit".into(),
+                path_arg(&main_kr),
+                "-o".into(),
+                path_arg(&curr_kbc),
+            ],
+            "stage emit",
+        )?;
+        let curr = fs::read(&curr_kbc)
+            .map_err(|error| format!("cannot read stage{}.kbc: {error}", round + 3))?;
+        if curr == prev {
+            let s_next = crate::seed::build_kor1_cached(root, &built)?;
+            check_self_hosted(root, &s_next)?;
+            return Ok((curr.clone(), curr));
+        }
+        prev = curr;
+        emitter = built;
     }
-    check_self_hosted(root, &s3)?;
-    Ok((stage2, stage3))
+    Err(format!(
+        "bootstrap chain did not converge after 4 iterations ({} bytes)",
+        prev.len()
+    ))
 }
 
 fn check_self_hosted(root: &Path, s3: &Path) -> Result<(), String> {

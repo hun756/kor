@@ -71,6 +71,10 @@ import syntax.parser_core {
     tokText,
 }
 
+import syntax.kind { NodeKind, NO_NODE }
+
+import syntax.tree { firstChildOf, nextSiblingOf }
+
 export meta const NO_OP: u32 = 0xFFFFFFFF
 
 meta const PAT_NONE: u32 = 0
@@ -102,6 +106,7 @@ export struct Arm {
     export patCount: u32
     export bodyStart: usize
     export bodyEnd: usize
+    export bodyNode: u32
 }
 
 // ------------------------------------------------------------------ token helpers
@@ -579,4 +584,401 @@ func onePattern(
             incl: inclusive
         })
     return b
+}
+
+// ------------------------------------------------------------------ node patterns
+// Node form of collectPatterns: converts every pattern child of one
+// SwitchArm (all children except the last, which is the body) into Pat
+// records, mirroring onePattern's token semantics per pattern kind.
+// Returns the body node id (NO_NODE when the arm has no children).
+export func collectPatternsNode(
+    c: LCtx,
+    armId: u32,
+    hintItem: u32,
+    inout pats: List<Pat>,
+    inout binds: List<u32>, mv: ModView): u32 ! Alloc {
+    let child = firstChildOf(mv.nodes, armId)
+    if child == NO_NODE {
+        return NO_NODE
+    }
+    // The body is the first child after the arm's `=>` token (sibling order
+    // alone is not reliable for where payload bindings land).
+    const armNode = mv.nodes[armId.toUsize()]
+    let eqTok = armNode.firstTok + armNode.tokCount
+    let ti2 = armNode.firstTok
+    let aStop = armNode.firstTok + armNode.tokCount
+    while ti2 < aStop && ti2 < mv.toks.len {
+        if tokIs(mv.src, mv.toks, ti2, "=>") {
+            eqTok = ti2
+            break
+        }
+        ti2 += 1
+    }
+    let lastId = NO_NODE
+    let scan0 = child
+    while scan0 != NO_NODE {
+        if mv.nodes[scan0.toUsize()].firstTok > eqTok {
+            lastId = scan0
+            break
+        }
+        scan0 = nextSiblingOf(mv.nodes, scan0)
+    }
+    let p = child
+    let steps: usize = 0
+    while p != NO_NODE && p != lastId && steps < 512 {
+        steps += 1
+        if mv.nodes[p.toUsize()].kind == NodeKind.IdentExpr {
+            p = nextSiblingOf(mv.nodes, p)
+            continue
+        }
+        if mv.nodes[p.toUsize()].kind == NodeKind.VariantPattern {
+            const tagged = variantPatNode(c, p, hintItem, inout pats, inout binds, mv)
+            const _ = tagged
+            p = nextSiblingOf(mv.nodes, p)
+            continue
+        }
+        onePatternNode(c, p, hintItem, inout pats, inout binds, mv)
+        p = nextSiblingOf(mv.nodes, p)
+    }
+    return lastId
+}
+
+func variantPatNode(
+    c: LCtx,
+    patId: u32,
+    hintItem: u32,
+    inout pats: List<Pat>,
+    inout binds: List<u32>, mv: ModView): bool ! Alloc {
+    const t0 = patSigTok(mv, patId, 0)
+    if t0 < mv.toks.len && tokIs(mv.src, mv.toks, t0, ".") {
+        const vn = patSigTok(mv, patId, 1)
+        if vn < mv.toks.len {
+            const vsym = mv.toks[vn].sym
+            let ei = NO_ITEM
+            if hintItem != NO_ITEM && enumVariantTag(c, hintItem, vsym) != 0xFFFFFFFF {
+                ei = hintItem
+            } else {
+                ei = findEnumItemWithVariant(c, vsym)
+            }
+            if ei != NO_ITEM {
+                pushVariantPatNode(c, ei, vsym, patId, vn, inout pats, inout binds, mv)
+                return enumIsTagged(c, ei)
+            }
+        }
+        pushPatNone(inout pats)
+        return false
+    }
+    if t0 < mv.toks.len {
+        const ti = findTypeItem(c, mv.toks[t0].sym)
+        const vn = patSigTok(mv, patId, 2)
+        if ti != NO_ITEM && vn < mv.toks.len {
+            const vsym = mv.toks[vn].sym
+            if enumVariantTag(c, ti, vsym) != 0xFFFFFFFF {
+                pushVariantPatNode(c, ti, vsym, patId, vn, inout pats, inout binds, mv)
+                return enumIsTagged(c, ti)
+            }
+        }
+    }
+    pushPatNone(inout pats)
+    return false
+}
+
+func patSigTok(mv: ModView, nodeId: u32, skip: usize): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    let seen: usize = 0
+    while i < stop && i < mv.toks.len {
+        const k = mv.toks[i].kind
+        if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+            if seen == skip {
+                return i
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    return stop
+}
+
+func patIntValue(c: LCtx, mv: ModView, tokIdx: usize): u64 ! Alloc {
+    if tokIdx >= mv.toks.len {
+        return 0
+    }
+    if mv.toks[tokIdx].kind == .ByteLit {
+        return tokByte(c, tokIdx, mv)
+    }
+    return tokMagnitude(c, tokIdx, mv)
+}
+
+func pushPatNone(inout pats: List<Pat>) ! Alloc {
+    pats.push(Pat {
+            kind: PAT_NONE,
+            lo: 0,
+            hi: 0,
+            top: 0,
+            topHi: 0,
+            incl: false
+        })
+}
+
+func onePatternNode(
+    c: LCtx,
+    patId: u32,
+    hintItem: u32,
+    inout pats: List<Pat>,
+    inout binds: List<u32>, mv: ModView) ! Alloc {
+    const kind = mv.nodes[patId.toUsize()].kind
+    if kind == NodeKind.WildcardPattern {
+        pats.push(Pat {
+                kind: PAT_WILD,
+                lo: 0,
+                hi: 0,
+                top: 0,
+                topHi: 0,
+                incl: false
+            })
+        return
+    }
+    if kind == NodeKind.VariantPattern {
+        let t0 = patSigTok(mv, patId, 0)
+        let ei = NO_ITEM
+        let bindParent = patId
+        if t0 < mv.toks.len && tokIs(mv.src, mv.toks, t0, ".") {
+            const vn = patSigTok(mv, patId, 1)
+            if vn < mv.toks.len {
+                const vsym = mv.toks[vn].sym
+                if hintItem != NO_ITEM && enumVariantTag(c, hintItem, vsym) != 0xFFFFFFFF {
+                    ei = hintItem
+                } else {
+                    ei = findEnumItemWithVariant(c, vsym)
+                }
+                if ei != NO_ITEM {
+                    pushVariantPatNode(c, ei, vsym, bindParent, vn, inout pats, inout binds, mv)
+                    return
+                }
+            }
+            pushPatNone(inout pats)
+            return
+        }
+        if t0 < mv.toks.len {
+            const ti = findTypeItem(c, mv.toks[t0].sym)
+            const vn = patSigTok(mv, patId, 2)
+            if ti != NO_ITEM && vn < mv.toks.len {
+                const vsym = mv.toks[vn].sym
+                if enumVariantTag(c, ti, vsym) != 0xFFFFFFFF {
+                    pushVariantPatNode(c, ti, vsym, bindParent, vn, inout pats, inout binds, mv)
+                    return
+                }
+            }
+        }
+        pushPatNone(inout pats)
+        return
+    }
+    if kind == NodeKind.RangePattern {
+        patRangeNode(c, patId, inout pats, mv)
+        return
+    }
+    if kind == NodeKind.LiteralPattern {
+        const t0 = patSigTok(mv, patId, 0)
+        if t0 >= mv.toks.len {
+            pushPatNone(inout pats)
+            return
+        }
+        if tokIs(mv.src, mv.toks, t0, "true") || tokIs(mv.src, mv.toks, t0, "false") {
+            pats.push(Pat {
+                    kind: PAT_BOOL,
+                    lo: if tokIs(mv.src, mv.toks, t0, "true") {
+                        1
+                    } else {
+                        0
+                    },
+                    hi: 0,
+                    top: 0,
+                    topHi: 0,
+                    incl: false
+                })
+            return
+        }
+        if mv.toks[t0].kind == .StringLit {
+            pats.push(Pat {
+                    kind: PAT_STR,
+                    lo: t0.toU64(),
+                    hi: 0,
+                    top: 0,
+                    topHi: 0,
+                    incl: false
+                })
+            return
+        }
+        if tokIs(mv.src, mv.toks, t0, "-") {
+            const t1 = patSigTok(mv, patId, 1)
+            if t1 < mv.toks.len && (mv.toks[t1].kind == .IntLit || mv.toks[t1].kind == .ByteLit) {
+                let lo = patIntValue(c, mv, t1)
+                let hi = negHi(lo, 0)
+                lo = negLo(lo)
+                pats.push(Pat {
+                        kind: PAT_INT,
+                        lo: lo,
+                        hi: hi,
+                        top: 0,
+                        topHi: 0,
+                        incl: false
+                    })
+                return
+            }
+            pushPatNone(inout pats)
+            return
+        }
+        if mv.toks[t0].kind == .IntLit || mv.toks[t0].kind == .ByteLit {
+            pats.push(Pat {
+                    kind: PAT_INT,
+                    lo: patIntValue(c, mv, t0),
+                    hi: 0,
+                    top: 0,
+                    topHi: 0,
+                    incl: false
+                })
+            return
+        }
+        pushPatNone(inout pats)
+        return
+    }
+    pushPatNone(inout pats)
+}
+
+func pushVariantPatNode(
+    c: LCtx,
+    enumItem: u32,
+    vsym: u32,
+    patId: u32,
+    nameTok: usize,
+    inout pats: List<Pat>,
+    inout binds: List<u32>, mv: ModView) ! Alloc {
+    const variant = enumVariantTag(c, enumItem, vsym)
+    if enumIsTagged(c, enumItem) {
+        const bindStart = binds.len().toU32()
+        const pn = mv.nodes[patId.toUsize()]
+        let stop = pn.firstTok + pn.tokCount
+        let p2 = nameTok + 1
+        while p2 < stop && p2 < mv.toks.len {
+            const k = mv.toks[p2].kind
+            if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+                break
+            }
+            p2 += 1
+        }
+        if p2 < stop && p2 < mv.toks.len && tokIs(mv.src, mv.toks, p2, "(") {
+            p2 += 1
+            while p2 < stop && p2 < mv.toks.len {
+                const txt = tokText(mv.src, mv.toks[p2])
+                if strEq(txt, ")") {
+                    break
+                }
+                if strEq(txt, ",") {
+                    p2 += 1
+                    continue
+                }
+                const kk = mv.toks[p2].kind
+                if kk == .Ident || kk == .Keyword {
+                    binds.push(mv.toks[p2].sym)
+                }
+                p2 += 1
+            }
+        }
+        pats.push(Pat {
+                kind: PAT_VARIANT,
+                lo: variant,
+                hi: bindStart.toU64(),
+                top: (binds.len().toU32() - bindStart).toU64(),
+                topHi: 0,
+                incl: false
+            })
+        return
+    }
+    pats.push(Pat {
+            kind: PAT_INT,
+            lo: variant,
+            hi: 0,
+            top: 0,
+            topHi: 0,
+            incl: false
+        })
+}
+
+func patRangeNode(c: LCtx, patId: u32, inout pats: List<Pat>, mv: ModView) ! Alloc {
+    const n = mv.nodes[patId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let top: u64 = 0
+    let topHi: u64 = 0
+    let incl = false
+    let i = n.firstTok
+    let phase: u32 = 0
+    while i < stop && i < mv.toks.len {
+        const txt = tokText(mv.src, mv.toks[i])
+        if phase == 0 && strEq(txt, "-") {
+            let nx = i + 1
+            while nx < stop && nx < mv.toks.len {
+                const k = mv.toks[nx].kind
+                if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+                    break
+                }
+                nx += 1
+            }
+            if nx < stop && nx < mv.toks.len && (mv.toks[nx].kind == .IntLit || mv.toks[nx].kind == .ByteLit) {
+                lo = patIntValue(c, mv, nx)
+                hi = negHi(lo, 0)
+                lo = negLo(lo)
+                i = nx + 1
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if phase == 0 && (mv.toks[i].kind == .IntLit || mv.toks[i].kind == .ByteLit) {
+            lo = patIntValue(c, mv, i)
+            i += 1
+            continue
+        }
+        if phase == 0 && isRangeOp(txt) {
+            incl = strEq(txt, "..=")
+            phase = 1
+            i += 1
+            continue
+        }
+        if phase == 1 && strEq(txt, "-") {
+            let j = i + 1
+            while j < stop && j < mv.toks.len {
+                const k = mv.toks[j].kind
+                if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+                    if mv.toks[j].kind == .IntLit || mv.toks[j].kind == .ByteLit {
+                        top = patIntValue(c, mv, j)
+                        topHi = negHi(top, 0)
+                        top = negLo(top)
+                        j += 1
+                    }
+                    break
+                }
+                j += 1
+            }
+            i = j
+            continue
+        }
+        if phase == 1 && (mv.toks[i].kind == .IntLit || mv.toks[i].kind == .ByteLit) {
+            top = patIntValue(c, mv, i)
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    pats.push(Pat {
+            kind: PAT_RANGE,
+            lo: lo,
+            hi: hi,
+            top: top,
+            topHi: topHi,
+            incl: incl
+        })
 }
