@@ -18,7 +18,7 @@ import std.interner { Interner }
 import syntax.kind { NodeKind, TokKind, NO_NODE }
 import syntax.tree { SyntaxTree, findChildKind, firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import hir.types { FN_INIT, HirItemKind, LAYOUT_BITFIELD }
+import hir.types { FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD }
 import sema.model { CAP_MOVE, CAP_REF_IN, CAP_REF_INOUT, CAP_VAL, ParamMode, SemaProgram }
 import sema.ty { TyId, TY_NONE, TY_VOID }
 import kir.mono { MonoMethodEntry, NONE_MONO }
@@ -144,7 +144,7 @@ import kir.tymap {
     tyToKir,
     valueTyKir,
 }
-import kir.ctrl { callFieldDefaultGetter, ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeBitfieldValue, storeOptionSret }
+import kir.ctrl { callFieldDefaultGetter, ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, lowerReturnNode, selectEarlyReturn, storeBitfieldValue, storeOptionSret }
 import kir.types { KCC_C, KTY_ARRAY, KirModule }
 
 meta const PROFILE_NATIVE: u32 = 1
@@ -431,6 +431,9 @@ func registerItemMethod(
 ) ! Alloc {
     const idx = itemIdx.toUsize()
     const it = c.items[idx]
+    if (it.fnFlags & FN_PROP_YIELD) != 0 {
+        return
+    }
     const ownerIdx = it.ownerItemIdx.toUsize()
     if ownerIdx >= c.items.len {
         return
@@ -2057,6 +2060,31 @@ func lowerOneFunction(
         optSret, mv)
 }
 
+func propKwTokKir(mv: ModView, propNodeId: u32, kw: Str): usize {
+    let n = mv.nodes[propNodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, kw) {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+func propBlockAfterKwKir(mv: ModView, propNodeId: u32, kwTok: usize): u32 {
+    let child = firstChildOf(mv.nodes, propNodeId)
+    while child != NO_NODE {
+        let cn = mv.nodes[child.toUsize()]
+        if cn.kind == NodeKind.Block && cn.firstTok > kwTok {
+            return child
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return NO_NODE
+}
+
 func lowerFunctionBodyWithPlan(
     inout m: KirModule,
     inout c: LCtx,
@@ -2071,7 +2099,7 @@ func lowerFunctionBodyWithPlan(
     const root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
     const rrec = m.regions.asSlice()[root.toUsize()]
     const nodeIdx = funcNodeForItem(c, itemIdx, mv)
-    const hasBody = nodeIdx < mv.nodes.len // The signature was reserved from SemaItem data in pass 3a, so a module can be
+    const hasBody = nodeIdx < mv.nodes.len && (c.items[idx].fnFlags & FN_PROP_YIELD) == 0 // Yield-inout accessors are inlined at their use sites, never lowered as lambdas. The signature was reserved from SemaItem data in pass 3a, so a module can be
     // registered without its CST being attached. If this pass finds no node the
     // region still has to close: an open root region is invalid KIR, a
     // zero-yielding one verifies and simply never runs.
@@ -2198,7 +2226,17 @@ func lowerFunctionBodyWithPlan(
     }
     let tail = badE()
     if hasBody {
-        const bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
+        let bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
+        if (it.fnFlags & FN_PROP_GET) != 0 {
+            let kwTok = propKwTokKir(mv, nodeIdx.toU32(), "get")
+            let yTok = propKwTokKir(mv, nodeIdx.toU32(), "yield")
+            let blk = propBlockAfterKwKir(mv, nodeIdx.toU32(), kwTok)
+            if blk != NO_NODE && mv.nodes[blk.toUsize()].firstTok < yTok {
+                bodyId = blk
+            } else {
+                bodyId = NO_NODE
+            }
+        }
         if bodyId != NO_NODE {
             tail = lowerFuncBodyNode(
                 inout m,
@@ -2206,6 +2244,17 @@ func lowerFunctionBodyWithPlan(
                 inout interner,
                 bodyId,
                 false, mv)
+        } else if (it.fnFlags & FN_PROP_GET) != 0 {
+            let kwTok2 = propKwTokKir(mv, nodeIdx.toU32(), "get")
+            let ec = firstChildOf(mv.nodes, nodeIdx.toU32())
+            while ec != NO_NODE {
+                let en = mv.nodes[ec.toUsize()]
+                if en.firstTok > kwTok2 && en.kind != NodeKind.TypeRef && en.kind != NodeKind.Block {
+                    tail = lowerReturnNode(inout m, inout c, inout interner, ec, mv)
+                    break
+                }
+                ec = nextSiblingOf(mv.nodes, ec)
+            }
         } else {
             const arrowId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
             if arrowId != NO_NODE {
