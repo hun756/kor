@@ -13,11 +13,15 @@ import kir.ctx {
     bindRestore,
     bindScope,
     boolOf,
+    enumVariantBase,
+    enumVariantFieldCount,
     lambdaOf,
     listPut,
     loopTop,
     methodItemOf,
+    slotAuxOf,
     slotP,
+    u8Of,
     usizeOf,
     voidOf,
 }
@@ -25,7 +29,9 @@ import kir.ctx {
 import kir.emit {
     allocSlotIdx,
     beginStateRegion,
+    boolAnd,
     callRet,
+    cmpOp,
     constBool,
     constInt,
     elemPtr,
@@ -33,6 +39,9 @@ import kir.emit {
     fieldPtr,
     gammaVoid,
     loadSlotIdx,
+    memLoad,
+    optionIsSome,
+    optionUnwrap,
     setResults2,
     storeSlotIdx,
     valOf,
@@ -47,9 +56,11 @@ import kir.tymap {
     applySubst,
     ensureMonoMethod,
     ensureMonoType,
+    valueTyKir,
 }
 
 import kir.types {
+    KOP_CMP_EQ,
     KOP_ELEM_PTR,
     KOP_FIELD_PTR,
     KirModule,
@@ -67,21 +78,106 @@ import std.interner { Interner }
 import std.list { List }
 
 // ------------------------------------------------------------------ owned lifecycle
-// An `owned class` value is dropped exactly once, at the end of its scope or
+// An RAII class value is dropped exactly once, at the end of its scope or
 // before it is overwritten. Each live binding carries a bool StackSlot so a move
 // on one branch only clears that branch's flag.
-export func isOwnedTyId(inout c: LCtx, id: TyId): bool ! Alloc {
-    if id == TY_NONE {
+func hasDropLikeKir(c: LCtx, itemIdx: u32, destroySym: u32): bool {
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == itemIdx && it.kind == HirItemKind.Func && it.nameSym == destroySym {
+            return true
+        }
+    }
+    return false
+}
+
+// Unified RAII predicate mirroring sema's needsDropTy: a class is RAII only
+// with a destroy method or a needs-drop field; sealed structs only with a
+// needs-drop payload. Option/array recurse.
+export func isOwnedTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId): bool ! Alloc {
+    return needsDropTyId(inout m, inout c, inout interner, id, 0)
+}
+
+func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool ! Alloc {
+    if id == TY_NONE || depth >= 8 {
         return false
     }
     const sub = applySubst(inout c, id)
     const n = c.pool.get(sub)
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const idx = n.data.toUsize()
-        return idx < c.items.len && c.items[idx].kind == HirItemKind.OwnedClass
+        if idx >= c.items.len {
+            return false
+        }
+        const it = c.items[idx]
+        if it.kind == HirItemKind.Class {
+            if hasDropLikeKir(c, n.data, interner.intern("__destroy")) {
+                return true
+            }
+            // GenericApp fields resolve through the instantiation args, so a
+            // `Box<Tracked>` is RAII even outside a monomorphized context
+            // where applySubst has no active substitution.
+            let gargs = List<TyId>.new()
+            defer {
+                (move gargs).free()
+            }
+            if n.kind == .GenericApp {
+                const argc = c.pool.genericArgCount(sub)
+                for gi in 0..argc {
+                    gargs.push(c.pool.genericArgAt(sub, gi))
+                }
+            }
+            const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+                c.sfields.len
+            } else {
+                it.fieldStart + it.fieldCount
+            }
+            for f in it.fieldStart..fend {
+                const fty = dropFieldTy(inout c, c.sfields[f].tyId, gargs.asSlice())
+                if needsDropTyId(inout m, inout c, inout interner, fty, depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        if it.kind == HirItemKind.SealedStruct {
+            const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+                c.sfields.len
+            } else {
+                it.fieldStart + it.fieldCount
+            }
+            for f in it.fieldStart..fend {
+                if c.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.sfields[f].tyId, depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+    if n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx >= c.items.len {
+            return false
+        }
+        const it = c.items[idx]
+        if it.kind != HirItemKind.SealedStruct {
+            return false
+        }
+        const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+            c.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            if c.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.sfields[f].tyId, depth + 1) {
+                return true
+            }
+        }
+        return false
     }
     if n.kind == .Option || n.kind == .Array {
-        return isOwnedTyId(inout c, n.inner)
+        return needsDropTyId(inout m, inout c, inout interner, n.inner, depth + 1)
     }
     return false
 }
@@ -190,8 +286,7 @@ func emitDropMethod(
     args: TyId[],
     ptr: u32
 ) ! Alloc {
-    const sym = interner.intern("drop")
-    const mit = methodItemOf(c, ownerItem, sym)
+    let mit = methodItemOf(c, ownerItem, interner.intern("__destroy"))
     if mit == NO_ITEM {
         return
     }
@@ -232,7 +327,8 @@ func emitDropValue(
     inout interner: Interner,
     ptr: u32,
     id: TyId,
-    depth: u32
+    depth: u32,
+    inlineOpt: bool
 ) ! Alloc {
     if ptr == NO_VAL || id == TY_NONE || depth >= 8 {
         return
@@ -262,7 +358,21 @@ func emitDropValue(
                 inout interner
             )
         }
-        if c.items[item.toUsize()].kind == HirItemKind.OwnedClass {
+        const itemKind = c.items[item.toUsize()].kind
+        if itemKind == HirItemKind.SealedStruct {
+            emitSealedDrop(
+                inout m,
+                inout c,
+                inout interner,
+                ptr,
+                item,
+                ownerMono,
+                gargs.asSlice(),
+                depth
+            )
+            return
+        }
+        if itemKind == HirItemKind.Class {
             emitDropMethod(
                 inout m,
                 inout c,
@@ -284,7 +394,7 @@ func emitDropValue(
             f -= 1
             const fdecl = c.sfields[f].tyId
             const fty = dropFieldTy(inout c, fdecl, gargs.asSlice())
-            if isOwnedTyId(inout c, fty) {
+            if isOwnedTyId(inout m, inout c, inout interner, fty) {
                 const fp = fieldPtr(
                     inout m,
                     inout c,
@@ -292,9 +402,61 @@ func emitDropValue(
                     (f - it.fieldStart).toU32(),
                     true
                 )
-                emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1)
+                emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
             }
         }
+        return
+    }
+    if n.kind == .Enum {
+        const item = n.data
+        if item.toUsize() < c.items.len && c.items[item.toUsize()].kind == HirItemKind.SealedStruct {
+            let emptyArgs = List<TyId>.new()
+            defer {
+                (move emptyArgs).free()
+            }
+            emitSealedDrop(
+                inout m,
+                inout c,
+                inout interner,
+                ptr,
+                item,
+                NONE_MONO,
+                emptyArgs.asSlice(),
+                depth
+            )
+        }
+        return
+    }
+    if n.kind == .Option {
+        if !isOwnedTyId(inout m, inout c, inout interner, n.inner) {
+            return
+        }
+        if !inlineOpt {
+            // Local-slot representation: the caller already resolved the
+            // payload pointer (aux slot load in emitConditionalDrop), so the
+            // payload drops directly with no is_some test.
+            emitDropValue(inout m, inout c, inout interner, ptr, n.inner, depth + 1, false)
+            return
+        }
+        const optKirTy = valueTyKir(inout m, inout c, id, 0)
+        const optVal = memLoad(inout m, inout c, ptr, optKirTy)
+        const isSome = optionIsSome(inout m, inout c, optVal)
+        const st0 = c.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const payloadPtr = optionUnwrap(inout m, inout c, optVal)
+        emitDropValue(inout m, inout c, inout interner, payloadPtr, n.inner, depth + 1, false)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
+        c.state = valOf(inout m, g, 1)
         return
     }
     if n.kind == .Array {
@@ -303,7 +465,7 @@ func emitDropValue(
             return
         }
         const elem = n.inner
-        if !isOwnedTyId(inout c, elem) {
+        if !isOwnedTyId(inout m, inout c, inout interner, elem) {
             return
         }
         const ut = usizeOf(c)
@@ -312,9 +474,192 @@ func emitDropValue(
             i -= 1
             const idx = constInt(inout m, inout c, ut, i.toU64(), 0)
             const ep = elemPtr(inout m, inout c, ptr, idx, true)
-            emitDropValue(inout m, inout c, inout interner, ep, elem, depth + 1)
+            emitDropValue(inout m, inout c, inout interner, ep, elem, depth + 1, true)
         }
     }
+}
+
+func emitSealedDrop(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ptr: u32,
+    item: u32,
+    ownerMono: u32,
+    args: TyId[],
+    depth: u32
+) ! Alloc {
+    if methodItemOf(c, item, interner.intern("__destroy")) != NO_ITEM {
+        emitDropMethod(
+            inout m,
+            inout c,
+            inout interner,
+            item,
+            ownerMono,
+            args,
+            ptr
+        )
+        return
+    }
+    const tagPtr = fieldPtr(inout m, inout c, ptr, 0, true)
+    const tagTy = u8Of(c)
+    const tagVal = memLoad(inout m, inout c, tagPtr, tagTy)
+    emitSealedFrom(
+        inout m,
+        inout c,
+        inout interner,
+        ptr,
+        item,
+        tagVal,
+        tagTy,
+        0,
+        args,
+        depth
+    )
+}
+
+// Drops only the active variant's RAII payloads: a chain of gammaVoid
+// branches on the tag, one per variant that carries a needs-drop payload.
+// Variants without one emit nothing.
+func emitSealedFrom(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ptr: u32,
+    item: u32,
+    tagVal: u32,
+    tagTy: u32,
+    vi: u32,
+    args: TyId[],
+    depth: u32
+) ! Alloc {
+    const it = c.items[item.toUsize()]
+    let seen: u32 = 0
+    let found = false
+    for f in it.fieldStart..fieldSpanEnd(c, item) {
+        if c.sfields[f].nameSym != 0 {
+            if seen == vi {
+                found = true
+                break
+            }
+            seen += 1
+        }
+    }
+    if !found {
+        return
+    }
+    const base = enumVariantBase(c, item, vi)
+    const count = enumVariantFieldCount(c, item, vi)
+    let hasRaii = false
+    let pi: u32 = 0
+    while pi < count {
+        const fty = dropFieldTy(inout c, payloadSemaTy(c, item, vi, pi), args)
+        if isOwnedTyId(inout m, inout c, inout interner, fty) {
+            hasRaii = true
+            break
+        }
+        pi += 1
+    }
+    if !hasRaii {
+        emitSealedFrom(
+            inout m,
+            inout c,
+            inout interner,
+            ptr,
+            item,
+            tagVal,
+            tagTy,
+            vi + 1,
+            args,
+            depth
+        )
+        return
+    }
+    const cond = cmpOp(
+        inout m,
+        inout c,
+        KOP_CMP_EQ,
+        tagVal,
+        constInt(inout m, inout c, tagTy, vi.toU64(), 0)
+    )
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let rp = count
+    while rp > 0 {
+        rp -= 1
+        const fty = dropFieldTy(inout c, payloadSemaTy(c, item, vi, rp), args)
+        if isOwnedTyId(inout m, inout c, inout interner, fty) {
+            const fp = fieldPtr(
+                inout m,
+                inout c,
+                ptr,
+                1 + base + rp,
+                true
+            )
+            emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
+        }
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitSealedFrom(
+        inout m,
+        inout c,
+        inout interner,
+        ptr,
+        item,
+        tagVal,
+        tagTy,
+        vi + 1,
+        args,
+        depth
+    )
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+}
+
+func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
+    const it = c.items[itemIdx.toUsize()]
+    const end = it.fieldStart + it.fieldCount
+    return if end > c.sfields.len {
+        c.sfields.len
+    } else {
+        end
+    }
+}
+
+func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
+    const it = c.items[itemIdx.toUsize()]
+    let seen: u32 = 0
+    let inVar = false
+    let unnamed: u32 = 0
+    for f in it.fieldStart..fieldSpanEnd(c, itemIdx) {
+        const fld = c.sfields[f]
+        if fld.nameSym != 0 {
+            if inVar {
+                break
+            }
+            if seen == vi {
+                inVar = true
+            }
+            seen += 1
+            continue
+        }
+        if inVar {
+            if unnamed == pi {
+                return fld.tyId
+            }
+            unnamed += 1
+        }
+    }
+    return TY_NONE
 }
 
 export func emitConditionalDrop(
@@ -326,20 +671,44 @@ export func emitConditionalDrop(
     flag: u32,
     state: u32
 ) ! Alloc {
+    // Option locals decompose: the main slot is the tag, the aux slot holds
+    // the payload pointer. The aux slot is only written on the Some path, so
+    // the payload load must stay inside the flag-gated branch below — never
+    // on the provably-armed fast path.
+    let effTy = ty
+    const subTy = applySubst(inout c, ty)
+    const tn = c.pool.get(subTy)
+    let optLocal = false
+    if tn.kind == .Option {
+        optLocal = true
+        effTy = tn.inner
+    }
     // Tri-state fast paths: provably armed drops run inline with no gamma,
     // provably disarmed drops emit nothing at all.
-    if state == 1 {
-        emitDropValue(inout m, inout c, inout interner, slotP(c, slot), ty, 0)
+    if state == 1 && !optLocal {
+        emitDropValue(inout m, inout c, inout interner, slotP(c, slot), effTy, 0, false)
         return
     }
     if state == 2 {
         return
     }
-    const on = loadSlotIdx(inout m, inout c, flag)
+    const onFlag = loadSlotIdx(inout m, inout c, flag)
+    let on = onFlag
+    if optLocal {
+        // The owned flag is armed by ownedPush regardless of presence; the
+        // option tag slot carries the actual Some-ness.
+        const tagVal = memLoad(inout m, inout c, slotP(c, slot), boolOf(c))
+        on = boolAnd(inout m, inout c, onFlag, tagVal)
+    }
     const st0 = c.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
-    emitDropValue(inout m, inout c, inout interner, slotP(c, slot), ty, 0)
+    let effPtr = slotP(c, slot)
+    if optLocal {
+        const innerKirTy = valueTyKir(inout m, inout c, effTy, 0)
+        effPtr = memLoad(inout m, inout c, slotAuxOf(c, slot), innerKirTy)
+    }
+    emitDropValue(inout m, inout c, inout interner, effPtr, effTy, 0, false)
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)

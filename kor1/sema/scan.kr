@@ -931,7 +931,6 @@ func containerKeyword(k: HirItemKind): Str => switch k {
     .Struct => "struct"
     .Class => "class"
     .LinearClass => "class"
-    .OwnedClass => "class"
     .ViewStruct => "struct"
     _ => ""
 }
@@ -1037,6 +1036,108 @@ export func scanEnumVariants(
             }
             continue
         }
+    }
+    return ArenaSpan { start, count: prog.fields.len() - start }
+}
+
+// Sealed-struct cases share the enum field encoding: one named field per
+// variant (Export, TY_UNKNOWN) followed by one unnamed field per payload,
+// so every enumVariant* helper works for both via isAdtKind. Only direct
+// `case` members at brace depth 1 are variants; methods/destroy/fields are
+// scanned elsewhere (or ignored here).
+export func scanSealedCases(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    inout prog: SemaProgram
+): ArenaSpan ! Alloc {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return emptySpan()
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    const start = prog.fields.len()
+    let i = bodyStart + 1
+    let depth: i32 = 1
+    while i < stop {
+        if isTrivia(toks[i].kind) {
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "}") {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "case") {
+            let p = nextSig(toks, i + 1)
+            if p < stop && toks[p].kind == .Ident {
+                prog.fields.push(SemaField {
+                        nameSym: toks[p].sym,
+                        vis: Visibility.Export,
+                        tyId: TY_UNKNOWN,
+                        specIdx: NO_SPEC
+                    })
+                p += 1
+                let probe = nextSig(toks, p)
+                if probe < stop && tokIs(src, toks, probe, "(") {
+                    const pclose = matchDelim(src, toks, probe, stop, "(", ")")
+                    let q = probe + 1
+                    while q < pclose {
+                        q = nextSig(toks, q)
+                        if q >= pclose {
+                            break
+                        }
+                        if toks[q].kind == .Ident {
+                            let afterN = nextSig(toks, q + 1)
+                            if afterN < pclose && tokIs(src, toks, afterN, ":") {
+                                q = nextSig(toks, afterN + 1)
+                                if q >= pclose {
+                                    break
+                                }
+                            }
+                        }
+                        const tyTo = typeSpanEnd(src, toks, q, pclose)
+                        if tyTo <= q {
+                            q += 1
+                            continue
+                        }
+                        const specIdx = pushTypeSpec(src, toks, q, tyTo, inout prog)
+                        prog.fields.push(SemaField {
+                                nameSym: 0,
+                                vis: Visibility.Export,
+                                tyId: TY_NONE,
+                                specIdx
+                            })
+                        q = tyTo
+                        let after = nextSig(toks, q)
+                        if after < pclose && tokIs(src, toks, after, ",") {
+                            q = after + 1
+                        } else {
+                            q = pclose
+                        }
+                    }
+                    i = if pclose < stop {
+                        pclose + 1
+                    } else {
+                        stop
+                    }
+                    continue
+                }
+                i = probe
+                continue
+            }
+        }
+        i += 1
     }
     return ArenaSpan { start, count: prog.fields.len() - start }
 }
@@ -1493,23 +1594,27 @@ export func ingestModule(
         let errTy = TY_NONE
         let aliasTy = TY_VOID
         if it.kind == .Func || it.kind == .ExternFunc {
-            const sig = scanFuncSig(
-                src,
-                toks,
-                it.sigStartTok,
-                it.sigEndTok,
-                inout prog
-            )
-            recvMode = sig.recvMode
-            isStatic = sig.isStatic
-            genSpan = sig.generics
-            paramSpan = sig.params
-            retSpecIdx = sig.retSpecIdx
-            errSpecIdx = sig.errSpecIdx
-            retTy = if retSpecIdx == NO_SPEC {
-                TY_VOID
+            if it.sigStartTok < toks.len && tokIs(src, toks, it.sigStartTok, "destroy") {
+                recvMode = .Inout
             } else {
-                TY_NONE
+                const sig = scanFuncSig(
+                    src,
+                    toks,
+                    it.sigStartTok,
+                    it.sigEndTok,
+                    inout prog
+                )
+                recvMode = sig.recvMode
+                isStatic = sig.isStatic
+                genSpan = sig.generics
+                paramSpan = sig.params
+                retSpecIdx = sig.retSpecIdx
+                errSpecIdx = sig.errSpecIdx
+                retTy = if retSpecIdx == NO_SPEC {
+                    TY_VOID
+                } else {
+                    TY_NONE
+                }
             }
         } else if it.kind == .TypeAlias {
             genSpan = scanGenericSpan(
@@ -1545,6 +1650,24 @@ export func ingestModule(
             } else {
                 TY_NONE
             }
+        } else if it.kind == .SealedStruct {
+            genSpan = scanDeclGenerics(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                "struct",
+                inout prog
+            )
+            fieldSpan = scanSealedCases(src, toks, it.bodyStartTok, inout prog)
+            scanConformances(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
         } else if isContainerKind(it.kind) {
             genSpan = scanDeclGenerics(
                 src,

@@ -243,6 +243,7 @@ export linear class BCtx {
     export lastDotSym: u32
     export writeBytesSym: u32
     export writeToSym: u32
+    export destroySym: u32
     export move func free() {
         (move this.locals).free()
         (move this.diags).free()
@@ -572,6 +573,12 @@ func isLinearTySub(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
         }
         return isLinearItem(c, itemIdx, sub2.asSlice(), depth + 1)
     }
+    if n.kind == .Enum {
+        if itemIdx.toUsize() < c.items.len && c.items[itemIdx.toUsize()].kind == HirItemKind.SealedStruct {
+            return isLinearItem(c, itemIdx, subst, depth + 1)
+        }
+        return false
+    }
     if n.kind != .Aggregate {
         return false
     }
@@ -587,7 +594,7 @@ func isLinearItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Allo
     if it.kind == HirItemKind.LinearClass {
         return true
     }
-    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class {
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.SealedStruct {
         return false
     }
     const end = fieldSpan(c, it)
@@ -599,24 +606,102 @@ func isLinearItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Allo
     return false
 }
 
-// An `owned class` value is auto-dropped at scope exit; Option/array wrappers
+// An RAII class value is auto-dropped at scope exit; Option/array wrappers
 // carry the same obligation to their element type.
-func isOwnedTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
-    if ty == TY_NONE || depth >= 8 {
+func hasDestroyLikeMethod(c: BCtx, itemIdx: u32): bool {
+    if itemIdx.toUsize() >= c.items.len {
         return false
     }
-    const n = poolGet(c, ty)
-    if n.kind == .Aggregate || n.kind == .GenericApp {
-        const idx = n.data.toUsize()
-        return idx < c.items.len && c.items[idx].kind == HirItemKind.OwnedClass
-    }
-    if n.kind == .Option || n.kind == .Array {
-        return isOwnedTySub(c, n.inner, depth + 1)
+    for i in 0..c.items.len {
+        const it = c.items[i]
+        if it.ownerItemIdx == itemIdx && it.kind == HirItemKind.Func && it.nameSym == c.destroySym {
+            return true
+        }
     }
     return false
 }
 
-func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => isOwnedTySub(c, ty, 0) // A `view struct` borrows its slice/pointer fields from locals and may only
+// Unified RAII predicate: a class is RAII only with a destroy method or a
+// needs-drop field; sealed structs only with a
+// needs-drop payload. Option/array recurse. Everything else is false, so a
+// plain class keeps its zero-cost move-only behavior. GenericApp fields
+// resolve through the instantiation args, mirroring isLinearTySub.
+func needsDropTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc => needsDropTySubst(
+    c,
+    ty,
+    emptyTyArgs(),
+    depth
+)
+
+func needsDropTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth >= 8 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return needsDropTySubst(c, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return needsDropTySubst(c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = appArgCount(c, ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(appArgAt(c, ty, i))
+        }
+        return needsDropItem(c, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return needsDropItem(c, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return needsDropItem(c, n.data, subst, depth + 1)
+}
+
+func needsDropItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    if it.kind == HirItemKind.Class {
+        if hasDestroyLikeMethod(c, itemIdx) {
+            return true
+        }
+        const end = fieldSpan(c, it)
+        for f in it.fieldStart..end {
+            if needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if it.kind == HirItemKind.SealedStruct {
+        const end = fieldSpan(c, it)
+        for f in it.fieldStart..end {
+            if c.fields[f].nameSym == 0 && needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => needsDropTySub(c, ty, 0) // A `view struct` borrows its slice/pointer fields from locals and may only
 
 // travel downward through parameters.
 func isViewTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
@@ -930,7 +1015,7 @@ export func aggregateOf(inout prog: SemaProgram, inout c: BCtx, itemIdx: u32): T
     if idx >= c.items.len {
         return TY_UNKNOWN
     }
-    const kind: TyKind = if c.items[idx].kind == HirItemKind.Enum {
+    const kind: TyKind = if c.items[idx].kind == HirItemKind.Enum || c.items[idx].kind == HirItemKind.SealedStruct {
         TyKind.Enum
     } else {
         .Aggregate
@@ -1014,12 +1099,12 @@ export func isTypeItemKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
     .LinearClass,
-    .OwnedClass,
     .ViewStruct,
     HirItemKind.Enum,
     .Interface,
     .TypeAlias,
-    .Unit => true
+    .Unit,
+    .SealedStruct => true
     _ => false
 }
 
@@ -1029,8 +1114,8 @@ export func isContainerKind(k: HirItemKind): bool => switch k {
     .Struct,
     .Class,
     .LinearClass,
-    .OwnedClass,
-    .ViewStruct => true
+    .ViewStruct,
+    .SealedStruct => true
     _ => false
 }
 
@@ -1103,6 +1188,9 @@ export func selectorLocalName(c: BCtx, at: usize): u32 {
     return 0
 }
 
+// A selector matches a local name when either its original symbol or its
+// alias symbol equals it. Matching on the raw arrays (not the resolved
+// local name) keeps findNamed correct regardless of alias-array state.
 export func selectorsContain(c: BCtx, start: usize, count: usize, sym: u32): bool {
     const end = if start + count > c.selectors.len {
         c.selectors.len
@@ -1110,7 +1198,10 @@ export func selectorsContain(c: BCtx, start: usize, count: usize, sym: u32): boo
         start + count
     }
     for i in start..end {
-        if selectorLocalName(c, i) == sym {
+        if c.selectors[i] == sym {
+            return true
+        }
+        if sym != 0 && i < c.selectorAliases.len && c.selectorAliases[i] == sym {
             return true
         }
     }
@@ -1124,7 +1215,10 @@ export func selectorOrigOf(c: BCtx, start: usize, count: usize, localSym: u32): 
         start + count
     }
     for i in start..end {
-        if selectorLocalName(c, i) == localSym {
+        if c.selectors[i] == localSym {
+            return c.selectors[i]
+        }
+        if localSym != 0 && i < c.selectorAliases.len && c.selectorAliases[i] == localSym {
             return c.selectors[i]
         }
     }
@@ -1320,6 +1414,28 @@ func declareLocal(
     const at = c.localTop
     c.localTop += 1
     return at
+}
+
+export func bindLocalRaw(
+    inout c: BCtx,
+    sym: u32,
+    tyId: TyId,
+    mutable: bool,
+    isLinear: bool,
+    isOwned: bool,
+    prov: Provenance,
+    tokStart: usize
+) ! Alloc {
+    const _ = declareLocal(
+        inout c,
+        sym,
+        tyId,
+        mutable,
+        isLinear,
+        isOwned,
+        prov,
+        tokStart
+    )
 }
 
 export func bindLocal(
@@ -1982,7 +2098,30 @@ export func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
         const idx = n.data.toUsize()
         if idx < c.items.len {
             const k = c.items[idx].kind
-            return k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.OwnedClass
+            if k == HirItemKind.Class || k == HirItemKind.LinearClass {
+                return true
+            }
+            if k == HirItemKind.SealedStruct {
+                const it = c.items[idx]
+                const end = fieldSpan(c, it)
+                for f in it.fieldStart..end {
+                    if c.fields[f].nameSym == 0 && isMoveOnlyTy(c, c.fields[f].tyId) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx < c.items.len && c.items[idx].kind == HirItemKind.SealedStruct {
+            const it = c.items[idx]
+            const end = fieldSpan(c, it)
+            for f in it.fieldStart..end {
+                if c.fields[f].nameSym == 0 && isMoveOnlyTy(c, c.fields[f].tyId) {
+                    return true
+                }
+            }
         }
     }
     return false

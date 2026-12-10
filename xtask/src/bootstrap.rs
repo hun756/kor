@@ -192,11 +192,11 @@ pub(crate) fn bootstrap(root: &Path) -> Result<(), String> {
 }
 
 /// Promotes a new seed only after the fixed point and the full Stage-1
-/// conformance (v0.1 + v0.2) are green.
+/// conformance (0.0.1 + 0.0.2) are green.
 pub(crate) fn promote_seed(root: &Path, from_genesis: bool) -> Result<(), String> {
     if from_genesis {
         return Err(
-            "kor1 graduated to v0.2 at gen 5; use rolling 'cargo xtask promote-seed' from seed/."
+            "kor1 graduated to 0.0.2 at gen 5; use rolling 'cargo xtask promote-seed' from seed/."
                 .to_string(),
         );
     }
@@ -237,7 +237,7 @@ pub(crate) fn promote_seed(root: &Path, from_genesis: bool) -> Result<(), String
 }
 
 /// Formats the kor1 tree with the seed-built Stage-1 compiler. This is the
-/// official formatter for `kor1/` since Stage-0 graduated it to v0.2.
+/// official formatter for `kor1/` since Stage-0 graduated it to 0.0.2.
 pub(crate) fn fmt_kor1(root: &Path, check: bool) -> Result<(), String> {
     let kor = stage0_binary(root)?;
     let kor1 = crate::conformance::build_stage1_binary(root, &kor)?;
