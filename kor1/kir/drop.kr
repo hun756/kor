@@ -19,6 +19,7 @@ import kir.ctx {
     listPut,
     loopTop,
     methodItemOf,
+    slotAuxOf,
     slotP,
     u8Of,
     usizeOf,
@@ -28,6 +29,7 @@ import kir.ctx {
 import kir.emit {
     allocSlotIdx,
     beginStateRegion,
+    boolAnd,
     callRet,
     cmpOp,
     constBool,
@@ -54,6 +56,7 @@ import kir.tymap {
     applySubst,
     ensureMonoMethod,
     ensureMonoType,
+    valueTyKir,
 }
 
 import kir.types {
@@ -316,7 +319,8 @@ func emitDropValue(
     inout interner: Interner,
     ptr: u32,
     id: TyId,
-    depth: u32
+    depth: u32,
+    inlineOpt: bool
 ) ! Alloc {
     if ptr == NO_VAL || id == TY_NONE || depth >= 8 {
         return
@@ -390,7 +394,7 @@ func emitDropValue(
                     (f - it.fieldStart).toU32(),
                     true
                 )
-                emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1)
+                emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
             }
         }
         return
@@ -419,12 +423,21 @@ func emitDropValue(
         if !isOwnedTyId(inout m, inout c, inout interner, n.inner) {
             return
         }
-        const isSome = optionIsSome(inout m, inout c, ptr)
+        if !inlineOpt {
+            // Local-slot representation: the caller already resolved the
+            // payload pointer (aux slot load in emitConditionalDrop), so the
+            // payload drops directly with no is_some test.
+            emitDropValue(inout m, inout c, inout interner, ptr, n.inner, depth + 1, false)
+            return
+        }
+        const optKirTy = valueTyKir(inout m, inout c, id, 0)
+        const optVal = memLoad(inout m, inout c, ptr, optKirTy)
+        const isSome = optionIsSome(inout m, inout c, optVal)
         const st0 = c.state
         const scope = bindScope(c)
         const thenReg = beginStateRegion(inout m, inout c)
-        const payloadPtr = optionUnwrap(inout m, inout c, ptr)
-        emitDropValue(inout m, inout c, inout interner, payloadPtr, n.inner, depth + 1)
+        const payloadPtr = optionUnwrap(inout m, inout c, optVal)
+        emitDropValue(inout m, inout c, inout interner, payloadPtr, n.inner, depth + 1, false)
         setResults2(inout m, thenReg, c.voidVal, c.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
@@ -453,7 +466,7 @@ func emitDropValue(
             i -= 1
             const idx = constInt(inout m, inout c, ut, i.toU64(), 0)
             const ep = elemPtr(inout m, inout c, ptr, idx, true)
-            emitDropValue(inout m, inout c, inout interner, ep, elem, depth + 1)
+            emitDropValue(inout m, inout c, inout interner, ep, elem, depth + 1, true)
         }
     }
 }
@@ -576,7 +589,7 @@ func emitSealedFrom(
                 1 + base + rp,
                 true
             )
-            emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1)
+            emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
         }
     }
     setResults2(inout m, thenReg, c.voidVal, c.state)
@@ -650,20 +663,44 @@ export func emitConditionalDrop(
     flag: u32,
     state: u32
 ) ! Alloc {
+    // Option locals decompose: the main slot is the tag, the aux slot holds
+    // the payload pointer. The aux slot is only written on the Some path, so
+    // the payload load must stay inside the flag-gated branch below — never
+    // on the provably-armed fast path.
+    let effTy = ty
+    const subTy = applySubst(inout c, ty)
+    const tn = c.pool.get(subTy)
+    let optLocal = false
+    if tn.kind == .Option {
+        optLocal = true
+        effTy = tn.inner
+    }
     // Tri-state fast paths: provably armed drops run inline with no gamma,
     // provably disarmed drops emit nothing at all.
-    if state == 1 {
-        emitDropValue(inout m, inout c, inout interner, slotP(c, slot), ty, 0)
+    if state == 1 && !optLocal {
+        emitDropValue(inout m, inout c, inout interner, slotP(c, slot), effTy, 0, false)
         return
     }
     if state == 2 {
         return
     }
-    const on = loadSlotIdx(inout m, inout c, flag)
+    const onFlag = loadSlotIdx(inout m, inout c, flag)
+    let on = onFlag
+    if optLocal {
+        // The owned flag is armed by ownedPush regardless of presence; the
+        // option tag slot carries the actual Some-ness.
+        const tagVal = memLoad(inout m, inout c, slotP(c, slot), boolOf(c))
+        on = boolAnd(inout m, inout c, onFlag, tagVal)
+    }
     const st0 = c.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
-    emitDropValue(inout m, inout c, inout interner, slotP(c, slot), ty, 0)
+    let effPtr = slotP(c, slot)
+    if optLocal {
+        const innerKirTy = valueTyKir(inout m, inout c, effTy, 0)
+        effPtr = memLoad(inout m, inout c, slotAuxOf(c, slot), innerKirTy)
+    }
+    emitDropValue(inout m, inout c, inout interner, effPtr, effTy, 0, false)
     setResults2(inout m, thenReg, c.voidVal, c.state)
     bindRestore(inout c, scope)
     endRegion(inout c)

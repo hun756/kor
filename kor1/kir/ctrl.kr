@@ -11,12 +11,15 @@ import kir.ctx {
     NO_SLOT,
     NO_TY,
     NO_VAL,
+    SK_AGGREGATE,
     SK_OPTION,
+    SK_SCALAR,
     SK_OPT_AGG,
     SK_SLICE,
     arrayElemOf,
     arrayLenOf,
     badE,
+    bindAliasSlot,
     bindFind,
     bindPush,
     bindRestore,
@@ -1120,6 +1123,52 @@ func loopContinue(inout m: KirModule, inout c: LCtx, brk: u32, keep: u32): u32 !
 
 // ------------------------------------------------------------------ switch
 
+func bindAtSymbols(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    pats: List<Pat>,
+    arm: Arm,
+    swMode: u32
+) ! Alloc {
+    const sl = pats.asSlice()
+    for k in 0..arm.patCount.toUsize() {
+        const p = sl[arm.patStart.toUsize() + k]
+        if p.bindSym == 0 {
+            continue
+        }
+        if swMode == 1 && scrut.ptr != NO_VAL {
+            const ptrTy = valueType(m, scrut.ptr)
+            const kind = if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
+                SK_AGGREGATE
+            } else {
+                SK_SCALAR
+            }
+            const slot = bindAliasSlot(
+                inout c,
+                p.bindSym,
+                scrut.ty,
+                ptrTy,
+                scrut.ptr,
+                semaTyOfKir(inout m, inout c, scrut.ty),
+                kind
+            )
+            bindPush(inout c, p.bindSym, slot)
+        } else if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
+            const slot = allocKirSlot(inout m, inout c, p.bindSym, scrut.ty)
+            if scrut.v != NO_VAL {
+                copyAggregate(inout m, inout c, slotP(c, slot), scrut.v, scrut.ty)
+            }
+            bindPush(inout c, p.bindSym, slot)
+        } else {
+            const slot = allocKirSlot(inout m, inout c, p.bindSym, scrut.ty)
+            slotStoreE(inout m, inout c, slot, valE(scrut.ty, scrut.v))
+            bindPush(inout c, p.bindSym, slot)
+        }
+    }
+}
+
 // Right-nested Gamma chain: arm i runs when one of its patterns matches,
 // otherwise control falls through the not-taken branch to arm i+1.
 func switchChain(
@@ -1133,7 +1182,8 @@ func switchChain(
     idx: usize,
     resTy: u32,
     exprPos: bool,
-    outTy: u32, mv: ModView): EVal ! Alloc {
+    outTy: u32,
+    swMode: u32, mv: ModView): EVal ! Alloc {
     const asl = arms.asSlice()
     if idx >= asl.len {
         if !exprPos {
@@ -1161,16 +1211,100 @@ func switchChain(
     bindVariantPayloads(
         inout m,
         inout c,
+        inout interner,
         scrut,
         pats,
         binds,
         arm.patStart,
-        arm.patCount
+        arm.patCount,
+        swMode
     )
-    const armVal = if arm.bodyNode != NO_NODE {
-        armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
-    } else {
-        badE()
+    bindAtSymbols(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        pats,
+        arm,
+        swMode
+    )
+    let armVal = badE()
+    if arm.guardNode != NO_NODE {
+        const guardE = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            arm.guardNode,
+            boolOf(c),
+            true, mv)
+        const guardVal = coerce(inout m, inout c, guardE, boolOf(c))
+        const gSt0 = c.state
+        const gScope = bindScope(c)
+        const gOwned = c.ownedCount
+        const gSnap0 = ownedStateSnapshot(inout c)
+        const gMayR = c.mayReturn
+        const gMayB = c.mayBreak
+        const gMayC = c.mayContinue
+        const gThen = beginStateRegion(inout m, inout c)
+        const gv = if arm.bodyNode != NO_NODE {
+            armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
+        } else {
+            badE()
+        }
+        const gThenV = if exprPos {
+            coerce(inout m, inout c, gv, resTy)
+        } else {
+            c.voidVal
+        }
+        const gThenMayR = c.mayReturn
+        const gThenMayB = c.mayBreak
+        const gThenMayC = c.mayContinue
+        const gSnapThen = ownedStateSnapshot(inout c)
+        setResults2(inout m, gThen, gThenV, c.state)
+        bindRestore(inout c, gScope)
+        endRegion(inout c)
+        c.state = gSt0
+        const gElse = beginStateRegion(inout m, inout c)
+        emitOwnedFlagInitFalse(inout m, inout c, gOwned)
+        ownedStateRestorePrefix(inout c, gSnap0)
+        c.mayReturn = gMayR
+        c.mayBreak = gMayB
+        c.mayContinue = gMayC
+        const rest2 = switchChain(
+            inout m,
+            inout c,
+            inout interner,
+            scrut,
+            arms,
+            pats,
+            binds,
+            idx + 1,
+            resTy,
+            exprPos,
+            outTy,
+            swMode, mv)
+        const gElseV = if exprPos {
+            coerce(inout m, inout c, rest2, resTy)
+        } else {
+            c.voidVal
+        }
+        setResults2(inout m, gElse, gElseV, c.state)
+        bindRestore(inout c, gScope)
+        endRegion(inout c)
+        c.state = gSt0
+        c.mayReturn = c.mayReturn || gThenMayR
+        c.mayBreak = c.mayBreak || gThenMayB
+        c.mayContinue = c.mayContinue || gThenMayC
+        ownedStateJoinSnap(inout c, gSnapThen)
+        const gg = gammaTy(inout m, inout c, guardVal, gSt0, gThen, gElse, outTy)
+        c.state = valOf(inout m, gg, 1)
+        armVal = if exprPos {
+            valE(resTy, valOf(inout m, gg, 0))
+        } else {
+            badE()
+        }
+    } else if arm.bodyNode != NO_NODE {
+        armVal = armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
     }
     const thenV = if exprPos {
         coerce(inout m, inout c, armVal, resTy)
@@ -1202,7 +1336,8 @@ func switchChain(
         idx + 1,
         resTy,
         exprPos,
-        outTy, mv)
+        outTy,
+        swMode, mv)
     const elseV = if exprPos {
         coerce(inout m, inout c, rest, resTy)
     } else {
@@ -4402,6 +4537,21 @@ func lowerSwitchNode(
     if scrutId == NO_NODE {
         return badE()
     }
+    let swMode: u32 = 0
+    const swNode = mv.nodes[nodeId.toUsize()]
+    if swNode.firstTok < mv.toks.len && tokIs(mv.src, mv.toks, swNode.firstTok, "inout") {
+        swMode = 1
+    } else {
+        let ti3 = swNode.firstTok
+        const tend3 = mv.nodes[scrutId.toUsize()].firstTok
+        while ti3 < tend3 && ti3 < mv.toks.len {
+            if tokIs(mv.src, mv.toks, ti3, "move") {
+                swMode = 2
+                break
+            }
+            ti3 += 1
+        }
+    }
     const scrut = lowerExprNode(
         inout m,
         inout c,
@@ -4409,6 +4559,9 @@ func lowerSwitchNode(
         scrutId,
         NO_TY,
         true, mv)
+    if swMode == 2 && scrut.sym != 0 {
+        ownedDisarmSym(inout m, inout c, scrut.sym)
+    }
     let pats = List<Pat>.new()
     defer {
         (move pats).free()
@@ -4425,18 +4578,21 @@ func lowerSwitchNode(
     let armId = nextSiblingOf(mv.nodes, scrutId)
     while armId != NO_NODE {
         const patStart = pats.len()
+        let guardId: u32 = NO_NODE
         const bodyNodeId = collectPatternsNode(
             c,
             armId,
             patHint,
             inout pats,
-            inout binds, mv)
+            inout binds,
+            inout guardId, mv)
         arms.push(Arm {
                 patStart: patStart.toU32(),
                 patCount: (pats.len() - patStart).toU32(),
                 bodyStart: 0,
                 bodyEnd: 0,
-                bodyNode: bodyNodeId
+                bodyNode: bodyNodeId,
+                guardNode: guardId
             })
         armId = nextSiblingOf(mv.nodes, armId)
     }
@@ -4467,7 +4623,8 @@ func lowerSwitchNode(
         0,
         resTy,
         exprPos,
-        outTy, mv)
+        outTy,
+        swMode, mv)
 }
 
 func armBodyNode(
