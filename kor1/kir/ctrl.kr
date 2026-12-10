@@ -784,8 +784,8 @@ func lowerAssign(
             if rhs.ptr == NO_VAL || rhs.ptr != lhs.ptr {
                 storePlace(inout m, inout c, lhs, rhs)
             }
-            if c.inInitFunc && lhs.sym == interner.intern("this") && lhs.member != 0 {
-                const ifIdx = fieldIndexByName(m, c, pointeeOf(m, valueType(m, c.initThisPtr)), lhs.member)
+            if c.inInitFunc && c.assignFieldIdx != NO_ITEM {
+                const ifIdx = c.assignFieldIdx
                 if ifIdx != NO_TY && ifIdx.toUsize() < c.initFieldFlag.len() {
                     const iflag = c.initFieldFlag.asSlice()[ifIdx.toUsize()]
                     if iflag != NO_SLOT {
@@ -2333,6 +2333,10 @@ export func lowerExprNode(
                 c.emplaceDst = acc.ptr
             }
         }
+        const savedAssignField = c.assignFieldIdx
+        if strEq(op, "=") && c.inInitFunc {
+            c.assignFieldIdx = thisFieldIndexOfNode(inout c, inout interner, leftId, mv)
+        }
         const savedHint = c.declHint
         if isCmpOp(op) && enumItemOfTy(c, acc.placeId) != NO_ITEM {
             const rn = mv.nodes[rightId.toUsize()]
@@ -2362,7 +2366,9 @@ export func lowerExprNode(
                 acc = nv
             }
         }
-        return applyBinary(inout m, inout c, inout interner, acc, op, rhs)
+        const applied = applyBinary(inout m, inout c, inout interner, acc, op, rhs)
+        c.assignFieldIdx = savedAssignField
+        return applied
     }
     if kind == NodeKind.RawBlockExpr {
         // The node span starts at `{` (the `raw` keyword is outside it);
@@ -3185,6 +3191,47 @@ func initCallInfo(
         return
     }
     structTyOut = structTyOf(inout m, inout c, owner)
+}
+
+// Field index when `lhsId` is exactly `this.<field>` of the init owner.
+func thisFieldIndexOfNode(inout c: LCtx, inout interner: Interner, lhsId: u32, mv: ModView): u32 ! Alloc {
+    const ln = mv.nodes[lhsId.toUsize()]
+    if ln.kind != NodeKind.FieldExpr {
+        return NO_ITEM
+    }
+    const baseId = firstChildOf(mv.nodes, lhsId)
+    if baseId == NO_NODE {
+        return NO_ITEM
+    }
+    const bk = mv.nodes[baseId.toUsize()].kind
+    if bk != NodeKind.IdentExpr && bk != NodeKind.ThisExpr {
+        return NO_ITEM
+    }
+    if mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym != interner.intern("this") {
+        return NO_ITEM
+    }
+    const member = fieldNameSym(mv, lhsId, baseId)
+    if member == 0 {
+        return NO_ITEM
+    }
+    const oidx = c.initOwnerItem.toUsize()
+    if oidx >= c.items.len {
+        return NO_ITEM
+    }
+    const owner = c.items[oidx]
+    const fend = if owner.fieldStart + owner.fieldCount > c.sfields.len {
+        c.sfields.len
+    } else {
+        owner.fieldStart + owner.fieldCount
+    }
+    let f = owner.fieldStart
+    while f < fend {
+        if c.sfields[f].nameSym == member {
+            return (f - owner.fieldStart).toU32()
+        }
+        f += 1
+    }
+    return NO_ITEM
 }
 
 func lowerCallNode(
