@@ -237,9 +237,10 @@ fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
     let fixtures = root.join("tests/conformance");
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
-    // The v0.2 corpus is Stage-1 only: it carries its own expectation headers.
+    // The v0.2/v0.3 corpora are Stage-1 only: they carry their own expectation headers.
     let v2 = fixtures.join("v02");
-    paths.retain(|path| !path.starts_with(&v2));
+    let v3 = fixtures.join("v03");
+    paths.retain(|path| !path.starts_with(&v2) && !path.starts_with(&v3));
     if paths.is_empty() {
         return Err(format!("no .kor fixtures found in {}", fixtures.display()));
     }
@@ -343,13 +344,17 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
 
     let fixtures = root.join("tests/conformance");
     let v2 = fixtures.join("v02");
+    let v3 = fixtures.join("v03");
     let mut v1_paths = Vec::new();
     collect_files(&fixtures, &mut v1_paths)?;
-    v1_paths.retain(|path| !path.starts_with(&v2));
+    v1_paths.retain(|path| !path.starts_with(&v2) && !path.starts_with(&v3));
+    // v0.2 and v0.3 share the Stage-1-only expectation-header machinery.
     let mut v2_pos_paths = Vec::new();
     collect_files(&v2.join("positive"), &mut v2_pos_paths)?;
+    collect_files(&v3.join("positive"), &mut v2_pos_paths)?;
     let mut v2_neg_paths = Vec::new();
     collect_files(&v2.join("compile_fail"), &mut v2_neg_paths)?;
+    collect_files(&v3.join("compile_fail"), &mut v2_neg_paths)?;
 
     let v1_prepared = v1_paths
         .iter()
