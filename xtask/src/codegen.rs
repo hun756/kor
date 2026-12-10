@@ -783,6 +783,7 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "LiteralPattern",
     "IdentPattern",
     "DestroyDecl",
+    "InitDecl",
     "SealedStructDecl",
     "CaseDecl",
     "CasePayload",
