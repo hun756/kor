@@ -395,60 +395,64 @@ func hasDestroyLikeDecl(prog: SemaProgram, itemIdx: u32, dropSym: u32, destroySy
     return false
 }
 
-func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, dropSym: u32, destroySym: u32): bool {
+func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, dropSym: u32, destroySym: u32): bool ! Alloc {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return needsDropDeclSubst(prog, ty, empty.asSlice(), depth, dropSym, destroySym)
+}
+
+func needsDropDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32, dropSym: u32, destroySym: u32): bool ! Alloc {
     if depth > 8 || ty == TY_NONE {
         return false
     }
     const n = prog.pool.get(ty)
-    if n.kind == .Aggregate || n.kind == .GenericApp {
+    if n.kind == .TypeParam {
         const idx = n.data.toUsize()
-        if idx >= prog.items.len() {
-            return false
-        }
-        const it = prog.items.asSlice()[idx]
-        if it.kind == HirItemKind.OwnedClass {
-            return true
-        }
-        if it.kind == HirItemKind.Class {
-            if hasDestroyLikeDecl(prog, n.data, dropSym, destroySym) {
-                return true
-            }
-            const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
-                prog.fields.len()
-            } else {
-                it.fieldStart + it.fieldCount
-            }
-            for f in it.fieldStart..end {
-                if needsDropDecl(prog, prog.fields.asSlice()[f].tyId, depth + 1, dropSym, destroySym) {
-                    return true
-                }
-            }
-            return false
-        }
-        if it.kind == HirItemKind.SealedStruct {
-            const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
-                prog.fields.len()
-            } else {
-                it.fieldStart + it.fieldCount
-            }
-            for f in it.fieldStart..end {
-                const fld = prog.fields.asSlice()[f]
-                if fld.nameSym == 0 && needsDropDecl(prog, fld.tyId, depth + 1, dropSym, destroySym) {
-                    return true
-                }
-            }
-            return false
+        if idx < subst.len {
+            return needsDropDeclSubst(prog, subst[idx], subst, depth + 1, dropSym, destroySym)
         }
         return false
     }
-    if n.kind == .Enum {
-        const idx = n.data.toUsize()
-        if idx >= prog.items.len() {
-            return false
+    if n.kind == .Option || n.kind == .Array {
+        return needsDropDeclSubst(prog, n.inner, subst, depth + 1, dropSym, destroySym)
+    }
+    if n.kind == .GenericApp {
+        const count = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
         }
-        const it = prog.items.asSlice()[idx]
-        if it.kind != HirItemKind.SealedStruct {
-            return false
+        for i in 0..count {
+            sub2.push(prog.pool.genericArgAt(ty, i))
+        }
+        return needsDropDeclItem(prog, n.data, sub2.asSlice(), depth + 1, dropSym, destroySym)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return needsDropDeclItem(prog, n.data, subst, depth + 1, dropSym, destroySym)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return needsDropDeclItem(prog, n.data, subst, depth + 1, dropSym, destroySym)
+}
+
+func needsDropDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32, dropSym: u32, destroySym: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[idx]
+    if it.kind == HirItemKind.OwnedClass {
+        return true
+    }
+    if it.kind == HirItemKind.Class {
+        if hasDestroyLikeDecl(prog, itemIdx, dropSym, destroySym) {
+            return true
         }
         const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
             prog.fields.len()
@@ -456,15 +460,25 @@ func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, dropSym: u32, destro
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..end {
-            const fld = prog.fields.asSlice()[f]
-            if fld.nameSym == 0 && needsDropDecl(prog, fld.tyId, depth + 1, dropSym, destroySym) {
+            if needsDropDeclSubst(prog, prog.fields.asSlice()[f].tyId, subst, depth + 1, dropSym, destroySym) {
                 return true
             }
         }
         return false
     }
-    if n.kind == .Option || n.kind == .Array {
-        return needsDropDecl(prog, n.inner, depth + 1, dropSym, destroySym)
+    if it.kind == HirItemKind.SealedStruct {
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym == 0 && needsDropDeclSubst(prog, fld.tyId, subst, depth + 1, dropSym, destroySym) {
+                return true
+            }
+        }
+        return false
     }
     return false
 }

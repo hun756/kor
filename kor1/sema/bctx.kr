@@ -625,60 +625,82 @@ func hasDestroyLikeMethod(c: BCtx, itemIdx: u32): bool {
 // Unified RAII predicate: owned classes always; plain classes only with a
 // destroy/drop method or a needs-drop field; sealed structs only with a
 // needs-drop payload. Option/array recurse. Everything else is false, so a
-// plain class keeps its zero-cost move-only behavior.
-func needsDropTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
+// plain class keeps its zero-cost move-only behavior. GenericApp fields
+// resolve through the instantiation args, mirroring isLinearTySub.
+func needsDropTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc => needsDropTySubst(
+    c,
+    ty,
+    emptyTyArgs(),
+    depth
+)
+
+func needsDropTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
     if ty == TY_NONE || depth >= 8 {
         return false
     }
     const n = poolGet(c, ty)
-    if n.kind == .Aggregate || n.kind == .GenericApp {
+    if n.kind == .TypeParam {
         const idx = n.data.toUsize()
-        if idx >= c.items.len {
-            return false
-        }
-        const it = c.items[idx]
-        if it.kind == HirItemKind.OwnedClass {
-            return true
-        }
-        if it.kind == HirItemKind.Class {
-            if hasDestroyLikeMethod(c, n.data) {
-                return true
-            }
-            const end = fieldSpan(c, it)
-            for f in it.fieldStart..end {
-                if needsDropTySub(c, c.fields[f].tyId, depth + 1) {
-                    return true
-                }
-            }
-            return false
-        }
-        if it.kind == HirItemKind.SealedStruct {
-            const end = fieldSpan(c, it)
-            for f in it.fieldStart..end {
-                if c.fields[f].nameSym == 0 && needsDropTySub(c, c.fields[f].tyId, depth + 1) {
-                    return true
-                }
-            }
-            return false
-        }
-        return false
-    }
-    if n.kind == .Enum {
-        const idx = n.data.toUsize()
-        if idx >= c.items.len || c.items[idx].kind != HirItemKind.SealedStruct {
-            return false
-        }
-        const it = c.items[idx]
-        const end = fieldSpan(c, it)
-        for f in it.fieldStart..end {
-            if c.fields[f].nameSym == 0 && needsDropTySub(c, c.fields[f].tyId, depth + 1) {
-                return true
-            }
+        if idx < subst.len {
+            return needsDropTySubst(c, subst[idx], subst, depth + 1)
         }
         return false
     }
     if n.kind == .Option || n.kind == .Array {
-        return needsDropTySub(c, n.inner, depth + 1)
+        return needsDropTySubst(c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = appArgCount(c, ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(appArgAt(c, ty, i))
+        }
+        return needsDropItem(c, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return needsDropItem(c, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return needsDropItem(c, n.data, subst, depth + 1)
+}
+
+func needsDropItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    if it.kind == HirItemKind.OwnedClass {
+        return true
+    }
+    if it.kind == HirItemKind.Class {
+        if hasDestroyLikeMethod(c, itemIdx) {
+            return true
+        }
+        const end = fieldSpan(c, it)
+        for f in it.fieldStart..end {
+            if needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if it.kind == HirItemKind.SealedStruct {
+        const end = fieldSpan(c, it)
+        for f in it.fieldStart..end {
+            if c.fields[f].nameSym == 0 && needsDropTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+                return true
+            }
+        }
+        return false
     }
     return false
 }
