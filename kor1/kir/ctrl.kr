@@ -30,6 +30,7 @@ import kir.ctx {
     castTag,
     curBrk,
     curCont,
+    deferBindAt,
     deferEndAt,
     deferKindAt,
     deferMark,
@@ -37,6 +38,7 @@ import kir.ctx {
     deferPop,
     deferPush,
     deferPushNode,
+    deferPushNodeBind,
     deferStartAt,
     elemTy,
     enumIsTagged,
@@ -68,9 +70,15 @@ import kir.ctx {
     cloLambdaOf,
     lambdaOf,
     lambdaSigOf,
+    loopBrkAt,
+    loopContAt,
+    loopLabelDepth,
     loopPop,
     loopPush,
+    loopPushEx,
     loopTop,
+    loopValAt,
+    loopValTyAt,
     metaFind,
     metaHiAt,
     metaLoAt,
@@ -1924,31 +1932,79 @@ func lowerStmtNode(
             return badE()
         }
         const isBreak = kind == NodeKind.BreakStmt
+        let lblSym = labelSymOfNodeKir(mv, stmtId)
+        let depth: u32 = 0
+        if lblSym != 0 {
+            depth = loopLabelDepth(c, lblSym)
+            if depth == 0xFFFFFFFF {
+                depth = 0
+            }
+        }
+        let absIdx = loopTop(c) - 1 - depth
         if isBreak {
             c.mayBreak = true
         } else {
             c.mayContinue = true
+            if depth > 0 {
+                // A labeled continue also breaks every inner loop on the way
+                // out, so later statements in those bodies must gate on the
+                // break flag even when the body contains no `break`.
+                c.mayBreak = true
+            }
         }
-        emitOwnedDropsAboveLoop(inout m, inout c, inout interner, loopTop(c))
-        const slot = if isBreak {
-            curBrk(c)
-        } else {
-            curCont(c)
+        let valE2 = badE()
+        let hasVal = false
+        if isBreak {
+            let valId = firstChildOf(mv.nodes, stmtId)
+            if valId != NO_NODE {
+                hasVal = true
+                valE2 = lowerExprNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    valId,
+                    loopValTyAt(c, absIdx),
+                    true, mv)
+            }
         }
-        storeSlotIdx(inout m, inout c, slot, constBool(inout m, inout c, true))
+        emitOwnedDropsAboveLoop(inout m, inout c, inout interner, absIdx + 1)
+        if isBreak && hasVal {
+            let vslot = loopValAt(c, absIdx)
+            if vslot != NO_SLOT {
+                let vty = loopValTyAt(c, absIdx)
+                if vty != NO_TY {
+                    storeSlotIdx(inout m, inout c, vslot, coerce(inout m, inout c, valE2, vty))
+                } else {
+                    storeSlotIdx(inout m, inout c, vslot, valE2.v)
+                }
+            }
+        }
+        let d: u32 = 0
+        while d <= depth {
+            let ai = loopTop(c) - 1 - d
+            let flagSlot = if isBreak || d < depth {
+                loopBrkAt(c, ai)
+            } else {
+                loopContAt(c, ai)
+            }
+            if flagSlot != NO_SLOT {
+                storeSlotIdx(inout m, inout c, flagSlot, constBool(inout m, inout c, true))
+            }
+            d += 1
+        }
         return badE()
     }
     if kind == NodeKind.GuardStmt {
         return lowerGuardNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.WhileStmt {
-        return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, want, mv)
     }
     if kind == NodeKind.LoopExpr {
-        return lowerWhileNode(inout m, inout c, inout interner, stmtId, true, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, true, want, mv)
     }
     if kind == NodeKind.ForStmt {
-        return lowerForNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerForNode(inout m, inout c, inout interner, stmtId, want, mv)
     }
     if kind == NodeKind.IfExpr {
         return lowerIfNode(
@@ -5065,13 +5121,37 @@ func escapeFlagsNode(mv: ModView, nodeId: u32): u32 {
     return flags
 }
 
+func labelSymOfNodeKir(mv: ModView, nodeId: u32): u32 {
+    // A loop's label is its first significant token; a break's label is the
+    // second (after the keyword). Scanning deeper would find labels that
+    // belong to nested loops or breaks inside the span.
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    let seen: u32 = 0
+    while i < stop && i < mv.toks.len && seen < 2 {
+        let tk = mv.toks[i].kind
+        if tk != TokKind.Whitespace && tk != TokKind.Newline && tk != TokKind.LineComment && tk != TokKind.DocComment && tk != TokKind.BlockComment {
+            if tk == TokKind.Label {
+                return mv.toks[i].sym
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    return 0
+}
+
 func runLoopBodyNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     bodyId: u32,
     brk: u32,
-    cont: u32, mv: ModView) ! Alloc {
+    cont: u32,
+    lbl: u32,
+    valSlot: u32,
+    valTy: u32, mv: ModView) ! Alloc {
     const savedRet = c.mayReturn
     const savedBrk = c.mayBreak
     const savedCont = c.mayContinue
@@ -5087,7 +5167,7 @@ func runLoopBodyNode(
         c.mayContinue = true
     }
     const scope = bindScope(c)
-    loopPush(inout c, brk, cont)
+    loopPushEx(inout c, brk, cont, lbl, valSlot, valTy)
     if mv.nodes[bodyId.toUsize()].kind == NodeKind.Block {
         const _ = lowerBlockNode(
             inout m,
@@ -5118,14 +5198,24 @@ func lowerWhileNode(
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
-    bareLoop: bool, mv: ModView): EVal ! Alloc {
+    bareLoop: bool,
+    want: u32, mv: ModView): EVal ! Alloc {
     ensureRetFlag(inout m, inout c)
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    let valTy: u32 = want
+    if valTy == NO_TY {
+        valTy = i32Of(c)
+    }
+    const valSlot = allocSlotIdx(inout m, inout c, 0, valTy)
     clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
+    const lblSym = labelSymOfNodeKir(mv, nodeId)
+    let elseId: u32 = NO_NODE
     const baseState = c.state
     const bodyReg = beginStateRegion(inout m, inout c)
     clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
     if bareLoop {
         const bodyId = firstChildOf(mv.nodes, nodeId)
         if bodyId != NO_NODE {
@@ -5135,7 +5225,10 @@ func lowerWhileNode(
                 inout interner,
                 bodyId,
                 brk,
-                cont, mv)
+                cont,
+                lblSym,
+                valSlot,
+                valTy, mv)
         }
         const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
         setResults2(inout m, bodyReg, c.state, bareNext)
@@ -5165,7 +5258,11 @@ func lowerWhileNode(
                 inout interner,
                 bodyId,
                 brk,
-                cont, mv)
+                cont,
+                lblSym,
+                valSlot,
+                valTy, mv)
+            elseId = nextSiblingOf(mv.nodes, bodyId)
         }
         const snapThen = ownedStateSnapshot(inout c)
         setResults2(inout m, thenReg, c.voidVal, c.state)
@@ -5188,7 +5285,61 @@ func lowerWhileNode(
     endRegion(inout c)
     const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
     c.state = valOf(inout m, th, 0)
-    return badE()
+    if elseId == NO_NODE || elseId.toUsize() >= mv.nodes.len || mv.nodes[elseId.toUsize()].kind != NodeKind.Block {
+        if want != NO_TY {
+            return valE(valTy, loadSlotIdx(inout m, inout c, valSlot))
+        }
+        return badE()
+    }
+    let broke = loadSlotIdx(inout m, inout c, brk)
+    let st1 = c.state
+    let scope1 = bindScope(c)
+    if want == NO_TY {
+        let thenReg2 = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenReg2, c.voidVal, c.state)
+        bindRestore(inout c, scope1)
+        endRegion(inout c)
+        c.state = st1
+        let elseReg2 = beginStateRegion(inout m, inout c)
+        const _ev = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            elseId,
+            NO_TY,
+            false, mv)
+        setResults2(inout m, elseReg2, c.voidVal, c.state)
+        bindRestore(inout c, scope1)
+        endRegion(inout c)
+        c.state = st1
+        ownedStateDegradeAll(inout c)
+        let g2 = gammaVoid(inout m, inout c, broke, st1, thenReg2, elseReg2)
+        c.state = valOf(inout m, g2, 1)
+        return badE()
+    }
+    let thenReg3 = beginStateRegion(inout m, inout c)
+    let bv = loadSlotIdx(inout m, inout c, valSlot)
+    setResults2(inout m, thenReg3, bv, c.state)
+    bindRestore(inout c, scope1)
+    endRegion(inout c)
+    c.state = st1
+    let elseReg3 = beginStateRegion(inout m, inout c)
+    let ev3 = lowerBlockNode(
+        inout m,
+        inout c,
+        inout interner,
+        elseId,
+        valTy,
+        true, mv)
+    let evc = coerce(inout m, inout c, ev3, valTy)
+    setResults2(inout m, elseReg3, evc, c.state)
+    bindRestore(inout c, scope1)
+    endRegion(inout c)
+    c.state = st1
+    ownedStateDegradeAll(inout c)
+    let g3 = gammaTy(inout m, inout c, broke, st1, thenReg3, elseReg3, valTy)
+    c.state = valOf(inout m, g3, 1)
+    return valE(valTy, valOf(inout m, g3, 0))
 }
 
 func rangeOpTokOf(mv: ModView, nodeId: u32): usize {
@@ -5722,7 +5873,8 @@ func lowerForNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    nodeId: u32, mv: ModView): EVal ! Alloc {
+    nodeId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     let nameSym: u32 = 0
     let ti = node.firstTok + 1
@@ -5739,15 +5891,29 @@ func lowerForNode(
         return badE()
     }
     const bodyId = nextSiblingOf(mv.nodes, iterId)
+    let elseId: u32 = NO_NODE
+    if bodyId != NO_NODE {
+        elseId = nextSiblingOf(mv.nodes, bodyId)
+    }
     if mv.nodes[iterId.toUsize()].kind == NodeKind.CallExpr {
         let calleeId2 = firstChildOf(mv.nodes, iterId)
         if calleeId2 != NO_NODE {
             let iterItem = resolveIterItemPure(c, mv, calleeId2)
             if iterItem != NO_ITEM && iterItem.toUsize() < c.items.len && (c.items[iterItem.toUsize()].fnFlags & 4) != 0 {
-                let afterFor = node.firstTok + 1
-                let af2 = afterFor
-                skipTrivia(mv.toks, inout af2)
-                let forInout2 = af2 < mv.toks.len && tokIs(mv.src, mv.toks, af2, "inout")
+                let forInout2 = false
+                let scanTi = node.firstTok
+                while scanTi < stop && scanTi < mv.toks.len {
+                    if tokIs(mv.src, mv.toks, scanTi, "for") {
+                        let af2 = scanTi + 1
+                        let af3 = af2
+                        skipTrivia(mv.toks, inout af3)
+                        if af3 < mv.toks.len && tokIs(mv.src, mv.toks, af3, "inout") {
+                            forInout2 = true
+                        }
+                        break
+                    }
+                    scanTi += 1
+                }
                 return lowerForIterNode(inout m, inout c, inout interner, nodeId, nameSym, forInout2, iterId, bodyId, iterItem, mv)
             }
         }
@@ -5816,14 +5982,22 @@ func lowerForNode(
     ensureRetFlag(inout m, inout c)
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    let valTyF: u32 = want
+    if valTyF == NO_TY {
+        valTyF = i32Of(c)
+    }
+    const valSlotF = allocSlotIdx(inout m, inout c, 0, valTyF)
     const cur = allocSlotIdx(inout m, inout c, 0, loopTy)
     const bind = allocSlotIdx(inout m, inout c, nameSym, loopTy)
     storeSlotIdx(inout m, inout c, cur, startV)
     storeSlotIdx(inout m, inout c, bind, startV)
     clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, valTyF))
+    const lblSymF = labelSymOfNodeKir(mv, nodeId)
     const baseState = c.state
     const bodyReg = beginStateRegion(inout m, inout c)
     clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlotF, zeroOf(inout m, inout c, valTyF))
     const scope = bindScope(c)
     if nameSym != 0 {
         bindPush(inout c, nameSym, bind)
@@ -5852,7 +6026,10 @@ func lowerForNode(
             inout interner,
             bodyId,
             brk,
-            cont, mv)
+            cont,
+            lblSymF,
+            valSlotF,
+            valTyF, mv)
     }
     const snapThen = ownedStateSnapshot(inout c)
     setResults2(inout m, thenReg, c.voidVal, c.state)
@@ -5890,7 +6067,61 @@ func lowerForNode(
     endRegion(inout c)
     const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
     c.state = valOf(inout m, th, 0)
-    return badE()
+    if elseId == NO_NODE || elseId.toUsize() >= mv.nodes.len || mv.nodes[elseId.toUsize()].kind != NodeKind.Block {
+        if want != NO_TY {
+            return valE(valTyF, loadSlotIdx(inout m, inout c, valSlotF))
+        }
+        return badE()
+    }
+    let brokeF = loadSlotIdx(inout m, inout c, brk)
+    let stF = c.state
+    let scopeF = bindScope(c)
+    if want == NO_TY {
+        let thenRegF = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenRegF, c.voidVal, c.state)
+        bindRestore(inout c, scopeF)
+        endRegion(inout c)
+        c.state = stF
+        let elseRegF = beginStateRegion(inout m, inout c)
+        const _evF = lowerBlockNode(
+            inout m,
+            inout c,
+            inout interner,
+            elseId,
+            NO_TY,
+            false, mv)
+        setResults2(inout m, elseRegF, c.voidVal, c.state)
+        bindRestore(inout c, scopeF)
+        endRegion(inout c)
+        c.state = stF
+        ownedStateDegradeAll(inout c)
+        let gF = gammaVoid(inout m, inout c, brokeF, stF, thenRegF, elseRegF)
+        c.state = valOf(inout m, gF, 1)
+        return badE()
+    }
+    let thenRegF2 = beginStateRegion(inout m, inout c)
+    let bvF = loadSlotIdx(inout m, inout c, valSlotF)
+    setResults2(inout m, thenRegF2, bvF, c.state)
+    bindRestore(inout c, scopeF)
+    endRegion(inout c)
+    c.state = stF
+    let elseRegF2 = beginStateRegion(inout m, inout c)
+    let evF2 = lowerBlockNode(
+        inout m,
+        inout c,
+        inout interner,
+        elseId,
+        valTyF,
+        true, mv)
+    let evcF = coerce(inout m, inout c, evF2, valTyF)
+    setResults2(inout m, elseRegF2, evcF, c.state)
+    bindRestore(inout c, scopeF)
+    endRegion(inout c)
+    c.state = stF
+    ownedStateDegradeAll(inout c)
+    let gF2 = gammaTy(inout m, inout c, brokeF, stF, thenRegF2, elseRegF2, valTyF)
+    c.state = valOf(inout m, gF2, 1)
+    return valE(valTyF, valOf(inout m, gF2, 0))
 }
 
 func constBindingName(mv: ModView, bindId: u32): u32 {
