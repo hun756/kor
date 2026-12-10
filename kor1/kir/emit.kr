@@ -187,15 +187,71 @@ export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirT
 // KOP ordering is a linear first-wins scan, exactly kor_kir::KirBuilder's
 // HashMap<KirType, id> behaviour (builder.rs:115-122): an equal structure maps to
 // the lowest existing id and is never replaced.
+func mixU32(h: u32, x: u32): u32 {
+    let v = (h ^ x) *% 0x85EBCA6B
+    v = (v ^ (v >> 13)) *% 0xC2B2AE35
+    return v ^ (v >> 16)
+}
+
+func hashTypeRec(r: KirTypeRec): u32 {
+    let h: u32 = 0x811C9DC5
+    h = mixU32(h, r.tag)
+    h = mixU32(h, r.a)
+    h = mixU32(h, r.b)
+    h = mixU32(h, r.c)
+    h = mixU32(h, r.d)
+    h = mixU32(h, (r.w & 0xFFFFFFFF).toU32())
+    h = mixU32(h, (r.w >> 32).toU32())
+    h = mixU32(h, r.nameSym)
+    return h
+}
+
+func hashFnSig(params: List<u32>, results: List<u32>): u32 {
+    let h: u32 = mixU32(0x811C9DC5, KTY_FNSIG)
+    const ps = params.asSlice()
+    h = mixU32(h, ps.len.toU32())
+    for i in 0..ps.len {
+        h = mixU32(h, ps[i])
+    }
+    const rs = results.asSlice()
+    h = mixU32(h, rs.len.toU32())
+    for i in 0..rs.len {
+        h = mixU32(h, rs[i])
+    }
+    return h
+}
+
+func insertIndexedType(inout m: KirModule, h: u32, rec: KirTypeRec): u32 ! Alloc {
+    const id = m.types.len().toU32()
+    m.types.push(rec)
+    const prev = if const head = m.typeHead.get(h) {
+        head
+    } else {
+        NO_TY
+    }
+    m.typeNext.push(prev)
+    const _ = m.typeHead.insert(h, id)
+    return id
+}
+
 func internRec(inout m: KirModule, rec: KirTypeRec): u32 ! Alloc {
-    const types = m.types.asSlice()
-    for i in 0..types.len {
-        if typeRecEq(types[i], rec) {
-            return i.toU32()
+    const h = hashTypeRec(rec)
+    if const head = m.typeHead.get(h) {
+        let cur = head
+        let steps: usize = 0
+        const bound = m.types.len() + 1
+        while cur != NO_TY {
+            if steps >= bound {
+                break
+            }
+            steps += 1
+            if typeRecEq(m.types.asSlice()[cur.toUsize()], rec) {
+                return cur
+            }
+            cur = m.typeNext.asSlice()[cur.toUsize()]
         }
     }
-    m.types.push(rec)
-    return (m.types.len() - 1).toU32()
+    return insertIndexedType(inout m, h, rec)
 }
 
 func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount
@@ -256,54 +312,11 @@ export func initTypes(inout m: KirModule, inout c: LCtx) ! Alloc {
 }
 
 func internScalar(inout m: KirModule, tag: u32): u32 ! Alloc {
-    const types = m.types.asSlice()
-    for i in 0..types.len {
-        if types[i].tag == tag {
-            return i.toU32()
-        }
-    }
-    m.types.push(KirTypeRec {
-            tag: tag,
-            a: 0,
-            b: 0,
-            c: 0,
-            d: 0,
-            w: 0,
-            nameSym: 0,
-            listAStart: 0,
-            listACount: 0,
-            listBStart: 0,
-            listBCount: 0,
-            listCStart: 0,
-            listCCount: 0
-        })
-    return (m.types.len() - 1).toU32()
+    return internRec(inout m, baseRec(tag, 0, 0, 0, 0, 0, 0))
 }
 
 func internState(inout m: KirModule): u32 ! Alloc {
-    const types = m.types.asSlice()
-    for i in 0..types.len {
-        const t = types[i]
-        if t.tag == KTY_STATE && t.b == KSTATE_MEM {
-            return i.toU32()
-        }
-    }
-    m.types.push(KirTypeRec {
-            tag: KTY_STATE,
-            a: 0,
-            b: KSTATE_MEM,
-            c: 0,
-            d: 0,
-            w: 0,
-            nameSym: 0,
-            listAStart: 0,
-            listACount: 0,
-            listBStart: 0,
-            listBCount: 0,
-            listCStart: 0,
-            listCCount: 0
-        })
-    return (m.types.len() - 1).toU32()
+    return internRec(inout m, baseRec(KTY_STATE, 0, KSTATE_MEM, 0, 0, 0, 0))
 }
 
 export func internPtr(inout m: KirModule, pointee: u32, isMut: bool): u32 ! Alloc {
@@ -315,29 +328,7 @@ export func internPtr(inout m: KirModule, pointee: u32, isMut: bool): u32 ! Allo
     } else {
         0
     }
-    const types = m.types.asSlice()
-    for i in 0..types.len {
-        const t = types[i]
-        if t.tag == KTY_PTR && t.a == pointee && t.b == b {
-            return i.toU32()
-        }
-    }
-    m.types.push(KirTypeRec {
-            tag: KTY_PTR,
-            a: pointee,
-            b: b,
-            c: 0,
-            d: 0,
-            w: 0,
-            nameSym: 0,
-            listAStart: 0,
-            listACount: 0,
-            listBStart: 0,
-            listBCount: 0,
-            listCStart: 0,
-            listCCount: 0
-        })
-    return (m.types.len() - 1).toU32()
+    return internRec(inout m, baseRec(KTY_PTR, pointee, b, 0, 0, 0, 0))
 }
 
 func auxEq(aux: u32[], start: u32, count: u32, src: List<u32>): bool ! Alloc {
@@ -359,27 +350,34 @@ export func internFnSig(
     params: List<u32>,
     results: List<u32>
 ): u32 ! Alloc {
-    const types = m.types.asSlice()
-    const aux = m.typeAux.asSlice()
-    for i in 0..types.len {
-        const t = types[i]
-        if t.tag != KTY_FNSIG {
-            continue
-        }
-        if auxEq(aux, t.listAStart, t.listACount, params) && auxEq(
-            aux,
-            t.listBStart,
-            t.listBCount,
-            results
-        ) {
-            return i.toU32()
+    const h = hashFnSig(params, results)
+    if const head = m.typeHead.get(h) {
+        let cur = head
+        let steps: usize = 0
+        const bound = m.types.len() + 1
+        while cur != NO_TY {
+            if steps >= bound {
+                break
+            }
+            steps += 1
+            const rt = m.types.asSlice()[cur.toUsize()]
+            if rt.tag == KTY_FNSIG {
+                const aux = m.typeAux.asSlice()
+                if auxEq(aux, rt.listAStart, rt.listACount, params) && auxEq(aux, rt.listBStart, rt.listBCount, results) {
+                    return cur
+                }
+            }
+            cur = m.typeNext.asSlice()[cur.toUsize()]
         }
     }
     const aStart = m.typeAux.len().toU32()
     pushAux(inout m, params)
     const bStart = m.typeAux.len().toU32()
     pushAux(inout m, results)
-    m.types.push(KirTypeRec {
+    return insertIndexedType(
+        inout m,
+        h,
+        KirTypeRec {
             tag: KTY_FNSIG,
             a: 0,
             b: 0,
@@ -394,7 +392,6 @@ export func internFnSig(
             listCStart: 0,
             listCCount: 0
         })
-    return (m.types.len() - 1).toU32()
 }
 
 export func pushAux(inout m: KirModule, src: List<u32>) ! Alloc {
