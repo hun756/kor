@@ -53,6 +53,7 @@ import kir.ctx {
     slotKindOf,
     slotP,
     slotPut,
+    structOwner,
     typeRecOf,
     typeTagOf,
     u8Of,
@@ -63,6 +64,8 @@ import kir.ctx {
     voidOf,
     withSym,
 }
+
+import hir.types { LAYOUT_PACKED }
 
 import kir.layout {
     alignUp,
@@ -93,6 +96,11 @@ import kir.types {
     KOP_INT_CAST,
     KOP_MEM_COPY,
     KOP_MEM_LOAD,
+    KOP_MEM_LOAD_UNALIGNED,
+    KOP_MEM_STORE_UNALIGNED,
+    KOP_FUNC_ADDR,
+    KOP_CALL_INDIRECT,
+    KOP_TAIL_CALL,
     KOP_MEM_STORE,
     KOP_OPTION_IS_SOME,
     KOP_OPTION_NONE,
@@ -177,7 +185,8 @@ export func baseRec(
     listCStart: 0,
     listCCount: 0,
     layoutKind: 0,
-    cacheAligned: false
+    cacheAligned: false,
+    explicitAlign: 0
 }
 
 export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirTypeRec => KirTypeRec {
@@ -195,10 +204,11 @@ export func withLists(r: KirTypeRec, la: u32, lac: u32, lb: u32, lbc: u32): KirT
     listCStart: 0,
     listCCount: 0,
     layoutKind: r.layoutKind,
-    cacheAligned: r.cacheAligned
+    cacheAligned: r.cacheAligned,
+    explicitAlign: r.explicitAlign
 }
 
-export func withLayout(r: KirTypeRec, layoutKind: u32, cacheAligned: bool): KirTypeRec => KirTypeRec {
+export func withLayout(r: KirTypeRec, layoutKind: u32, cacheAligned: bool, explicitAlign: u32): KirTypeRec => KirTypeRec {
     tag: r.tag,
     a: r.a,
     b: r.b,
@@ -213,7 +223,8 @@ export func withLayout(r: KirTypeRec, layoutKind: u32, cacheAligned: bool): KirT
     listCStart: r.listCStart,
     listCCount: r.listCCount,
     layoutKind,
-    cacheAligned
+    cacheAligned,
+    explicitAlign
 }
 
 // KOP ordering is a linear first-wins scan, exactly kor_kir::KirBuilder's
@@ -286,7 +297,7 @@ func internRec(inout m: KirModule, rec: KirTypeRec): u32 ! Alloc {
     return insertIndexedType(inout m, h, rec)
 }
 
-func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount && x.layoutKind == y.layoutKind && x.cacheAligned == y.cacheAligned
+func typeRecEq(x: KirTypeRec, y: KirTypeRec): bool => x.tag == y.tag && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.w == y.w && x.nameSym == y.nameSym && x.listAStart == y.listAStart && x.listACount == y.listACount && x.listBStart == y.listBStart && x.listBCount == y.listBCount && x.listCStart == y.listCStart && x.listCCount == y.listCCount && x.layoutKind == y.layoutKind && x.cacheAligned == y.cacheAligned && x.explicitAlign == y.explicitAlign
 
 export func internSlice(inout m: KirModule, elem: u32, isMut: bool): u32 ! Alloc {
     if elem == NO_TY {
@@ -424,7 +435,8 @@ export func internFnSig(
             listCStart: 0,
             listCCount: 0,
             layoutKind: 0,
-            cacheAligned: false
+            cacheAligned: false,
+            explicitAlign: 0
         })
 }
 
@@ -936,6 +948,131 @@ export func emitCall(
         0,
         r1,
         r2
+    )
+}
+
+export func memLoadUnaligned(inout m: KirModule, inout c: LCtx, ptr: u32, ty: u32): u32 ! Alloc {
+    if ptr == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    if typeTagOf(m, ty) == KTY_OPTION {
+        return memLoad(inout m, inout c, ptr, ty)
+    }
+    const st = c.state
+    const n = emit12(inout m, inout c, KOP_MEM_LOAD_UNALIGNED, st, ptr, ty, c.kState)
+    c.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func memStoreUnaligned(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32) ! Alloc {
+    if ptr == NO_VAL || val == NO_VAL {
+        return
+    }
+    const optTy = pointeeOf(m, valueType(m, ptr))
+    if optTy != NO_TY && typeTagOf(m, optTy) == KTY_OPTION {
+        memStore(inout m, inout c, ptr, val)
+        return
+    }
+    const st = c.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_MEM_STORE_UNALIGNED,
+        st,
+        ptr,
+        val,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.kState,
+        NO_TY
+    )
+    c.state = valOf(inout m, n, 0)
+}
+
+export func funcAddr(inout m: KirModule, inout c: LCtx, callee: u32, ptrTy: u32): u32 ! Alloc {
+    const n = emit1(inout m, inout c, KOP_FUNC_ADDR, callee, ptrTy)
+    return valOf(inout m, n, 0)
+}
+
+export func emitCallIndirect(
+    inout m: KirModule,
+    inout c: LCtx,
+    sig: u32,
+    fnPtr: u32,
+    args: List<u32>,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.len().toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    for i in 0..sl.len {
+        m.nodeOperands.push(clampId(sl[i]))
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_CALL_INDIRECT,
+        sig,
+        fnPtr,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
+
+export func emitTailCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.len().toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    for i in 0..sl.len {
+        m.nodeOperands.push(clampId(sl[i]))
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_TAIL_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        NO_TY,
+        NO_TY
     )
 }
 
@@ -1911,6 +2048,29 @@ export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! All
     )
 }
 // Writes through an addressable place produced by a projection.
+func placeIsPackedField(m: KirModule, c: LCtx, dst: EVal): bool {
+    if dst.ptr == NO_VAL || dst.ptr.toUsize() >= m.values.len() {
+        return false
+    }
+    let prod = m.values.asSlice()[dst.ptr.toUsize()].producer
+    if prod == NONE_INDEX || prod.toUsize() >= m.nodes.len() {
+        return false
+    }
+    let node = m.nodes.asSlice()[prod.toUsize()]
+    if node.op != KOP_FIELD_PTR {
+        return false
+    }
+    let structTy = pointeeOf(m, valueType(m, node.v1))
+    if structTy == NO_TY {
+        return false
+    }
+    let owner = structOwner(m, c, structTy)
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+        return false
+    }
+    return c.items[owner.toUsize()].layoutKind == LAYOUT_PACKED
+}
+
 export func storePlace(inout m: KirModule, inout c: LCtx, dst: EVal, src: EVal) ! Alloc {
     if dst.ptr == NO_VAL || dst.placeTy == NO_TY {
         return
@@ -1920,6 +2080,15 @@ export func storePlace(inout m: KirModule, inout c: LCtx, dst: EVal, src: EVal) 
             return
         }
         copyAggregate(inout m, inout c, dst.ptr, src.v, dst.placeTy)
+        return
+    }
+    if placeIsPackedField(m, c, dst) {
+        memStoreUnaligned(
+            inout m,
+            inout c,
+            dst.ptr,
+            coerce(inout m, inout c, src, dst.placeTy)
+        )
         return
     }
     memStore(

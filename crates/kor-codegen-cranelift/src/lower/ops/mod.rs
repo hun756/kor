@@ -76,7 +76,9 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::PtrIsNull(..)
             | KirOp::PtrCast { .. }
             | KirOp::MemLoad { .. }
+            | KirOp::MemLoadUnaligned { .. }
             | KirOp::MemStore { .. }
+            | KirOp::MemStoreUnaligned { .. }
             | KirOp::MemCopy { .. }
             | KirOp::ElemPtr { .. }
             | KirOp::BoundsCheck { .. }
@@ -93,9 +95,12 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::OptionNone { .. }
             | KirOp::OptionIsSome(..)
             | KirOp::OptionUnwrap(..) => self.lower_agg(op, results),
-            KirOp::Call { .. } | KirOp::ExternCall { .. } | KirOp::Trap { .. } => {
-                self.lower_call_family(op, results)
-            }
+            KirOp::Call { .. }
+            | KirOp::ExternCall { .. }
+            | KirOp::FuncAddr { .. }
+            | KirOp::CallIndirect { .. }
+            | KirOp::TailCall { .. }
+            | KirOp::Trap { .. } => self.lower_call_family(op, results),
             KirOp::Consume(value) => {
                 let _ = self.value(*value)?;
                 Ok(NodeOutcome {

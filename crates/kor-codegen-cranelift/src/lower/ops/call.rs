@@ -1,7 +1,7 @@
 //! Direct and extern calls, traps, and aborts.
 
 use cranelift_codegen::ir::{InstBuilder, TrapCode};
-use kor_kir::{KirLambdaId, KirOp, KirType, KirValId};
+use kor_kir::{KirLambdaId, KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
 use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
@@ -14,6 +14,11 @@ impl FunctionLowerer<'_, '_, '_> {
     ) -> Result<NodeOutcome, CodegenError> {
         match op {
             KirOp::Call { callee, args } => self.lower_call(*callee, args, results),
+            KirOp::FuncAddr { callee } => self.lower_func_addr(*callee, results),
+            KirOp::CallIndirect { sig, fn_ptr, args } => {
+                self.lower_call_indirect(*sig, *fn_ptr, args, results)
+            }
+            KirOp::TailCall { callee, args } => self.lower_tail_call(*callee, args, results),
             KirOp::ExternCall { callee, args } => self.lower_extern_call(*callee, args, results),
             KirOp::Trap { code } => {
                 let trap_code = u8::try_from(*code)
@@ -67,6 +72,109 @@ impl FunctionLowerer<'_, '_, '_> {
         Ok(NodeOutcome {
             values,
             terminated: false,
+        })
+    }
+
+    fn lower_func_addr(
+        &mut self,
+        callee: KirLambdaId,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.single_result(results)?;
+        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
+            CodegenError::UnsupportedOp("func-addr target is not declared in this module".into())
+        })?;
+        let address = self.builder.ins().func_addr(self.pointer_type, func_ref);
+        Ok(super::single_scalar(address))
+    }
+
+    fn lower_call_indirect(
+        &mut self,
+        sig: KirTypeId,
+        fn_ptr: KirValId,
+        args: &[KirValId],
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let sig_ref = match self.sig_refs.get(&sig) {
+            Some(sig_ref) => *sig_ref,
+            None => {
+                let call_conv = self.builder.func.signature.call_conv;
+                let signature = super::super::signature::build_signature_of(
+                    self.omega,
+                    sig,
+                    call_conv,
+                    self.pointer_type,
+                )?;
+                let sig_ref = self.builder.import_signature(signature);
+                self.sig_refs.insert(sig, sig_ref);
+                sig_ref
+            }
+        };
+        let target = self.eval_operand(fn_ptr)?;
+        let mut call_args = Vec::new();
+        for arg in args {
+            let lowered = self.value(*arg)?;
+            call_args.extend(self.abi_flatten(*arg, lowered)?);
+        }
+        let call = self
+            .builder
+            .ins()
+            .call_indirect(sig_ref, target, &call_args);
+        let call_results = self.builder.inst_results(call).to_vec();
+        let mut values = Vec::with_capacity(results.len());
+        let mut next = 0usize;
+        for result in results {
+            let components = self.abi_component_types(*result)?;
+            let end = next + components.len();
+            let slice = call_results.get(next..end).ok_or_else(|| {
+                CodegenError::UnsupportedOp("indirect call result arity mismatch".into())
+            })?;
+            values.push(self.abi_unpack(*result, slice)?);
+            next = end;
+        }
+        if next != call_results.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "indirect call result arity mismatch".into(),
+            ));
+        }
+        Ok(NodeOutcome {
+            values,
+            terminated: false,
+        })
+    }
+
+    fn lower_tail_call(
+        &mut self,
+        callee: KirLambdaId,
+        args: &[KirValId],
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
+            CodegenError::UnsupportedOp("tail-call target is not declared in this module".into())
+        })?;
+        let mut call_args = Vec::new();
+        for arg in args {
+            let lowered = self.value(*arg)?;
+            call_args.extend(self.abi_flatten(*arg, lowered)?);
+        }
+        let callee_is_tail = self.tail_lambdas.contains(&callee.into_usize());
+        if self.builder.func.signature.call_conv == cranelift_codegen::isa::CallConv::Tail
+            && callee_is_tail
+        {
+            self.builder.ins().return_call(func_ref, &call_args);
+        } else {
+            // The caller is not on the tail convention (e.g. an entry point
+            // invoked through a C shim): a `return_call` would be rejected,
+            // so fall back to a normal call whose results are returned
+            // directly. Semantically identical; only the stack guarantee
+            // for this edge is lost.
+            let call = self.builder.ins().call(func_ref, &call_args);
+            let call_results = self.builder.inst_results(call).to_vec();
+            self.builder.ins().return_(&call_results);
+        }
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: true,
         })
     }
 

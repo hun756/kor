@@ -61,6 +61,11 @@ pub struct KirLambda {
 pub struct KirDelta {
     pub name: String,
     pub bytes: Vec<u8>,
+    /// Required alignment of the data object in bytes (1 = default).
+    pub align: u32,
+    /// `(byte_offset, lambda)` relocations: a function address is written at
+    /// `byte_offset` — the vtable shape consumed by `GlobalDataAddr` readers.
+    pub relocs: Vec<(u32, KirLambdaId)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +167,37 @@ pub enum KirOp {
         mem: KirValId,
         ptr: KirValId,
         value: KirValId,
+    },
+    /// Like `MemLoad`, but the pointer may be under-aligned (packed fields):
+    /// lowered without an alignment assumption.
+    MemLoadUnaligned {
+        mem: KirValId,
+        ptr: KirValId,
+    },
+    /// Like `MemStore`, but the pointer may be under-aligned.
+    MemStoreUnaligned {
+        mem: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+    },
+    /// Address of a static lambda as a pointer value.
+    FuncAddr {
+        callee: KirLambdaId,
+    },
+    /// Call through a function pointer under an explicit signature type.
+    /// `args` follows the direct-`Call` convention (signature params,
+    /// state token included where the signature declares it).
+    CallIndirect {
+        sig: KirTypeId,
+        fn_ptr: KirValId,
+        args: Vec<KirValId>,
+    },
+    /// Guaranteed tail call: produces no results; the callee's results are
+    /// the enclosing lambda's results. Both sides must use the tail calling
+    /// convention (enforced again by the Cranelift verifier).
+    TailCall {
+        callee: KirLambdaId,
+        args: Vec<KirValId>,
     },
     // Copies the pointee of `src` into `dst`. `dst` must be an exclusive
     // pointer; `src` may be read-only. Yields the next memory state.
@@ -274,6 +310,14 @@ impl KirOp {
             }
             Self::Theta { init_args, .. } => init_args.clone(),
             Self::Call { args, .. } => args.clone(),
+            Self::FuncAddr { .. } => Vec::new(),
+            Self::CallIndirect { fn_ptr, args, .. } => {
+                let mut operands = Vec::with_capacity(args.len() + 1);
+                operands.push(*fn_ptr);
+                operands.extend(args.iter().copied());
+                operands
+            }
+            Self::TailCall { args, .. } => args.clone(),
             Self::FieldPtr { base_ptr, .. } => vec![*base_ptr],
             Self::TagPtr { base_ptr } => vec![*base_ptr],
             Self::VariantFieldPtr { base_ptr, .. } => vec![*base_ptr],
@@ -283,6 +327,8 @@ impl KirOp {
             Self::BitNot(value) => vec![*value],
             Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
+            Self::MemLoadUnaligned { mem, ptr } => vec![*mem, *ptr],
+            Self::MemStoreUnaligned { mem, ptr, value } => vec![*mem, *ptr, *value],
             Self::MemStore { mem, ptr, value } => vec![*mem, *ptr, *value],
             Self::MemCopy { mem, dst, src } => vec![*mem, *dst, *src],
             Self::Consume(value) | Self::OpaqueBarrier(value) => vec![*value],

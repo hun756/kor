@@ -32,8 +32,14 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::GlobalDataAddr { delta } => self.lower_global_data(*delta, results),
             KirOp::PtrNull { ptr_ty } => self.lower_ptr_null(*ptr_ty, results),
             KirOp::PtrIsNull(value) => self.lower_ptr_is_null(*value, results),
-            KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results),
-            KirOp::MemStore { mem, ptr, value } => self.lower_store(*mem, *ptr, *value, results),
+            KirOp::MemLoad { mem, ptr } => self.lower_load(*mem, *ptr, results, true),
+            KirOp::MemLoadUnaligned { mem, ptr } => self.lower_load(*mem, *ptr, results, false),
+            KirOp::MemStore { mem, ptr, value } => {
+                self.lower_store(*mem, *ptr, *value, results, true)
+            }
+            KirOp::MemStoreUnaligned { mem, ptr, value } => {
+                self.lower_store(*mem, *ptr, *value, results, false)
+            }
             KirOp::MemCopy { mem, dst, src } => self.lower_mem_copy(*mem, *dst, *src, results),
             KirOp::PtrCast { ptr, .. } => {
                 let _ = self.single_result(results)?;
@@ -253,7 +259,13 @@ impl FunctionLowerer<'_, '_, '_> {
         mem: KirValId,
         ptr: KirValId,
         results: &[KirValId],
+        aligned: bool,
     ) -> Result<NodeOutcome, CodegenError> {
+        let flags = if aligned {
+            MemFlags::trusted()
+        } else {
+            MemFlags::new()
+        };
         if results.len() != 2 {
             return Err(CodegenError::UnsupportedOp(
                 "MemLoad must produce a value and a state".into(),
@@ -268,14 +280,14 @@ impl FunctionLowerer<'_, '_, '_> {
         if matches!(self.omega.types.get(result_ty), Some(KirType::Slice { .. })) {
             let width = i32::try_from(self.pointer_type.bytes())
                 .map_err(|_| CodegenError::UnsupportedOp("pointer too wide".into()))?;
-            let ptr_val =
-                self.builder
-                    .ins()
-                    .load(self.pointer_type, MemFlags::trusted(), pointer, 0);
-            let len_val =
-                self.builder
-                    .ins()
-                    .load(self.pointer_type, MemFlags::trusted(), pointer, width);
+            let ptr_val = self
+                .builder
+                .ins()
+                .load(self.pointer_type, flags, pointer, 0);
+            let len_val = self
+                .builder
+                .ins()
+                .load(self.pointer_type, flags, pointer, width);
             return Ok(NodeOutcome {
                 values: vec![
                     LoweredVal::Slice {
@@ -290,10 +302,7 @@ impl FunctionLowerer<'_, '_, '_> {
         let load_ty = self.value_type_clif(results[0])?.ok_or_else(|| {
             CodegenError::UnsupportedOp("MemLoad result is not a runtime type".into())
         })?;
-        let value = self
-            .builder
-            .ins()
-            .load(load_ty, MemFlags::trusted(), pointer, 0);
+        let value = self.builder.ins().load(load_ty, flags, pointer, 0);
         Ok(NodeOutcome {
             values: vec![LoweredVal::Scalar(value), LoweredVal::Void],
             terminated: false,
@@ -306,23 +315,23 @@ impl FunctionLowerer<'_, '_, '_> {
         ptr: KirValId,
         value: KirValId,
         results: &[KirValId],
+        aligned: bool,
     ) -> Result<NodeOutcome, CodegenError> {
+        let flags = if aligned {
+            MemFlags::trusted()
+        } else {
+            MemFlags::new()
+        };
         let _ = self.value(mem)?;
         let pointer = self.eval_operand(ptr)?;
         if let LoweredVal::Slice { ptr: data, len } = self.value(value)? {
             let width = i32::try_from(self.pointer_type.bytes())
                 .map_err(|_| CodegenError::UnsupportedOp("pointer too wide".into()))?;
-            self.builder
-                .ins()
-                .store(MemFlags::trusted(), data, pointer, 0);
-            self.builder
-                .ins()
-                .store(MemFlags::trusted(), len, pointer, width);
+            self.builder.ins().store(flags, data, pointer, 0);
+            self.builder.ins().store(flags, len, pointer, width);
         } else {
             let stored = self.eval_operand(value)?;
-            self.builder
-                .ins()
-                .store(MemFlags::trusted(), stored, pointer, 0);
+            self.builder.ins().store(flags, stored, pointer, 0);
         }
         Ok(NodeOutcome {
             values: vec![LoweredVal::Void; results.len()],

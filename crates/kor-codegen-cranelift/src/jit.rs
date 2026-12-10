@@ -10,7 +10,7 @@ use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
 use kor_kir::Omega;
 
 use crate::lower::{declare_lambdas, lower_module, verify_lowered};
-use crate::{CodegenError, host_isa};
+use crate::{CodegenError, host_isa_for};
 
 /// A finalized in-memory module. Keep it alive while calling its functions.
 #[repr(C)]
@@ -32,11 +32,23 @@ impl fmt::Debug for JitCompiledModule {
 }
 
 pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, CodegenError> {
-    let isa = host_isa()?;
+    let isa = host_isa_for(omega)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     builder.symbol("kor_rt_alloc", kor_rt_alloc as *const () as *const u8);
     builder.symbol("kor_rt_realloc", kor_rt_realloc as *const () as *const u8);
     builder.symbol("kor_rt_free", kor_rt_free as *const () as *const u8);
+    builder.symbol(
+        "kor_alloc_aligned",
+        kor_alloc_aligned as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_realloc_aligned",
+        kor_realloc_aligned as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_free_aligned",
+        kor_free_aligned as *const () as *const u8,
+    );
     builder.symbol(
         "kor_rt_write_stdout",
         kor_rt_write_stdout as *const () as *const u8,
@@ -139,6 +151,29 @@ unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
     };
     // SAFETY: `ptr` was allocated with `layout` and is not used afterwards.
     unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+/// Aligned-allocation aliases with the `(size, align)` ABI. `std::alloc::Layout`
+/// guarantees the alignment on every host OS (including Windows MSVC targets,
+/// where it does not go through `_aligned_malloc`).
+unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
+    // SAFETY: forwards to the aligned runtime entry with the same layout.
+    unsafe { kor_rt_alloc(size, align) }
+}
+
+unsafe extern "C" fn kor_realloc_aligned(
+    ptr: *mut u8,
+    old_size: usize,
+    new_size: usize,
+    align: usize,
+) -> *mut u8 {
+    // SAFETY: forwards to the aligned runtime entry with the same layout.
+    unsafe { kor_rt_realloc(ptr, old_size, new_size, align) }
+}
+
+unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
+    // SAFETY: forwards to the aligned runtime entry with the same layout.
+    unsafe { kor_rt_free(ptr, size, align) }
 }
 
 unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
@@ -455,6 +490,26 @@ pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
         return;
     };
     unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
+    unsafe { kor_rt_alloc(size, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_realloc_aligned(
+    ptr: *mut u8,
+    old_size: usize,
+    new_size: usize,
+    align: usize,
+) -> *mut u8 {
+    unsafe { kor_rt_realloc(ptr, old_size, new_size, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
+    unsafe { kor_rt_free(ptr, size, align) }
 }
 
 #[no_mangle]

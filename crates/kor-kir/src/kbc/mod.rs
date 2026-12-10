@@ -36,6 +36,9 @@ pub const SECTION_CAP_MANIFEST: u32 = 0x01;
 pub const SECTION_RVSDG_CODE_BODY: u32 = 0x04;
 pub const SECTION_PROOF_CERTS: u32 = 0x07;
 pub const SECTION_RODATA_AND_VTABLES: u32 = 0x08;
+/// Optional per-delta extension records (align + function relocations).
+/// Absent in gen-26 containers; the legacy 0x08 section is unchanged.
+pub const SECTION_RODATA_EXTENSIONS: u32 = 0x09;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KbcHeader {
@@ -98,6 +101,14 @@ pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErro
     if !omega.deltas.is_empty() {
         sections.push((SECTION_RODATA_AND_VTABLES, encode_deltas(omega)));
     }
+    if omega
+        .deltas
+        .iter()
+        .any(|(_, delta)| delta.align != 1 || !delta.relocs.is_empty())
+    {
+        sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions(omega)));
+    }
+    sections.sort_by_key(|(id, _)| *id);
     encode_container(omega, allowed_cap_mask, sections)
 }
 
@@ -215,6 +226,7 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
     let mut omega = None;
     let mut proof_counts = None;
     let mut deltas = None;
+    let mut delta_patches: Vec<(u32, u32, Vec<(u32, crate::ir::KirLambdaId)>)> = Vec::new();
     for (id, _flags, offset, length) in entries {
         let offset = usize::try_from(offset)
             .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
@@ -235,6 +247,9 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
             }
             SECTION_RODATA_AND_VTABLES => {
                 deltas = Some(decode_deltas(payload)?);
+            }
+            SECTION_RODATA_EXTENSIONS => {
+                delta_patches = decode_delta_extensions(payload)?;
             }
             SECTION_PROOF_CERTS => {
                 if payload.len() != 24 {
@@ -262,6 +277,20 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
         omega.ok_or_else(|| KbcError::MalformedHeader("missing RVSDG_CODE_BODY".into()))?;
     if let Some(deltas) = deltas {
         omega.deltas = deltas;
+    }
+    for (index, align, relocs) in delta_patches {
+        if index as usize >= omega.deltas.len() {
+            return Err(KbcError::MalformedHeader(
+                "delta extension index out of range".into(),
+            ));
+        }
+        let Some(delta_idx) = kor_base::Idx::from_usize(index as usize) else {
+            return Err(KbcError::MalformedHeader(
+                "delta extension index out of range".into(),
+            ));
+        };
+        omega.deltas[delta_idx].align = align.max(1);
+        omega.deltas[delta_idx].relocs = relocs;
     }
     validate_omega_refs(&omega)?;
     let allowed_cap_mask =
@@ -347,9 +376,57 @@ fn decode_deltas(payload: &[u8]) -> Result<Arena<KirDelta>, KbcError> {
         let name = reader.string()?;
         let length = reader.u32()? as usize;
         let bytes = reader.take(length)?.to_vec();
-        deltas.alloc(KirDelta { name, bytes });
+        deltas.alloc(KirDelta {
+            name,
+            bytes,
+            align: 1,
+            relocs: Vec::new(),
+        });
     }
     Ok(deltas)
+}
+
+fn encode_delta_extensions(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut entries: Vec<(u32, &KirDelta)> = omega
+        .deltas
+        .iter()
+        .filter(|(_, delta)| delta.align != 1 || !delta.relocs.is_empty())
+        .map(|(id, delta)| (id.raw_u32(), delta))
+        .collect();
+    entries.sort_by_key(|(id, _)| *id);
+    write_u32(&mut output, entries.len() as u32);
+    for (id, delta) in entries {
+        write_u32(&mut output, id);
+        write_u32(&mut output, delta.align);
+        write_u32(&mut output, delta.relocs.len() as u32);
+        for (offset, lambda) in &delta.relocs {
+            write_u32(&mut output, *offset);
+            write_u32(&mut output, lambda.raw_u32());
+        }
+    }
+    output
+}
+
+fn decode_delta_extensions(
+    payload: &[u8],
+) -> Result<Vec<(u32, u32, Vec<(u32, crate::ir::KirLambdaId)>)>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u32()? as usize;
+    let mut patches = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = reader.u32()?;
+        let align = reader.u32()?;
+        let reloc_count = reader.u32()? as usize;
+        let mut relocs = Vec::with_capacity(reloc_count);
+        for _ in 0..reloc_count {
+            let offset = reader.u32()?;
+            let lambda = read_idx(&mut reader)?;
+            relocs.push((offset, lambda));
+        }
+        patches.push((index, align, relocs));
+    }
+    Ok(patches)
 }
 
 fn encode_omega(omega: &Omega) -> Vec<u8> {

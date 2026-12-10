@@ -1664,8 +1664,13 @@ func scanLayoutAttrs(
     inout layoutKind: u8,
     inout cacheAligned: bool,
     inout bfFlags: u8,
-    inout bfBackingSpec: u32
-) {
+    inout bfBackingSpec: u32,
+    inout explicitAlign: u32,
+    inout prog: SemaProgram,
+    modSym: u32
+) ! Alloc {
+    let alignTokStart: usize = 0
+    let alignVal: u32 = 0
     let end = declStart
     while end > 0 {
         let i = prevSig(toks, end)
@@ -1714,6 +1719,58 @@ func scanLayoutAttrs(
         let aname = tokText(src, toks[nameIdx])
         if strEq(aname, "cacheAligned") {
             cacheAligned = true
+        } else if strEq(aname, "align") && open < argsEnd {
+            let t = open + 1
+            while t < argsEnd {
+                if toks[t].kind == .IntLit {
+                    let txt = tokText(src, toks[t])
+                    let val: u32 = 0
+                    let bad = false
+                    let ci: usize = 0
+                    if txt.len > 2 && txt[0] == b'0' && (txt[1] == b'x' || txt[1] == b'X') {
+                        ci = 2
+                        while ci < txt.len {
+                            let ch = txt[ci]
+                            let digit: u32 = if ch >= b'0' && ch <= b'9' {
+                                (ch - b'0').toU32()
+                            } else if ch >= b'a' && ch <= b'f' {
+                                (ch - b'a' + 10).toU32()
+                            } else if ch >= b'A' && ch <= b'F' {
+                                (ch - b'A' + 10).toU32()
+                            } else {
+                                bad = true
+                                0
+                            }
+                            val = val *% 16 +% digit
+                            ci += 1
+                        }
+                    } else {
+                        while ci < txt.len {
+                            let ch = txt[ci]
+                            if ch >= b'0' && ch <= b'9' {
+                                val = val *% 10 +% (ch - b'0').toU32()
+                            } else if ch != b'_' {
+                                bad = true
+                            }
+                            ci += 1
+                        }
+                    }
+                    if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
+                        prog.deferred.push(SemaDiag {
+                                kind: .InvalidAlign,
+                                modSym,
+                                subjectSym: 0,
+                                tokStart: toks[nameIdx].start
+                            })
+                    } else {
+                        explicitAlign = val
+                        alignVal = val
+                        alignTokStart = toks[nameIdx].start
+                    }
+                    break
+                }
+                t += 1
+            }
         } else if strEq(aname, "layout") && open < argsEnd {
             let t = open + 1
             while t < argsEnd {
@@ -1781,6 +1838,15 @@ func scanLayoutAttrs(
             }
         }
         end = atIdx
+    }
+    if layoutKind == LAYOUT_PACKED && alignVal > 1 {
+        prog.deferred.push(SemaDiag {
+                kind: .InvalidAlign,
+                modSym,
+                subjectSym: 0,
+                tokStart: alignTokStart
+            })
+        explicitAlign = 0
     }
 }
 
@@ -2344,6 +2410,7 @@ export func ingestModule(
         let aliasTy = TY_VOID
         let layoutKind: u8 = it.layoutKind
         let cacheAligned: bool = it.cacheAligned
+        let explicitAlign: u32 = 0
         let bfFlags: u8 = it.bfFlags
         let bfBackingSpec: u32 = it.bfBackingSpec
         let bfBackingTy: TyId = TY_NONE
@@ -2472,7 +2539,7 @@ export func ingestModule(
                 "struct",
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
             fieldSpan = scanSealedCases(src, toks, it.bodyStartTok, inout prog)
             scanConformances(
                 src,
@@ -2491,7 +2558,7 @@ export func ingestModule(
                 containerKeyword(it.kind),
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
             fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, inout prog)
             for fi in fieldSpan.start..(fieldSpan.start + fieldSpan.count) {
                 let fld0 = prog.fields.asSlice()[fi]
@@ -2589,6 +2656,7 @@ export func ingestModule(
                 fnFlags: it.fnFlags,
                 layoutKind,
                 cacheAligned,
+                explicitAlign,
                 bfFlags,
                 bfBackingSpec,
                 bfBackingTy,

@@ -5,11 +5,11 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use kor_kir::Omega;
 
 use crate::CodegenError;
-use crate::host_isa;
+use crate::host_isa_for;
 use crate::lower::{declare_lambdas, lower_module, verify_lowered};
 
 pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
-    let isa = host_isa()?;
+    let isa = host_isa_for(omega)?;
     let builder = ObjectBuilder::new(isa, omega.name.as_bytes().to_vec(), default_libcall_names())
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     let mut module = ObjectModule::new(builder);
