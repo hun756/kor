@@ -45,6 +45,7 @@ import kir.ctx {
     externSigOf,
     f64Bits,
     f64Of,
+    fieldCountOf,
     fieldIndexByName,
     fieldTypeAt,
     findEnumItemWithVariant,
@@ -103,6 +104,7 @@ import kir.ctx {
     valE,
     valueType,
     voidOf,
+    withBitfield,
     withMember,
 }
 
@@ -144,6 +146,7 @@ import kir.emit {
     constInt,
     copyAggregate,
     elemPtr,
+    emitBswap,
     emitPtrIsNull,
     endRegion,
     ensureErrSlots,
@@ -174,6 +177,7 @@ import kir.emit {
     rodataStringLit,
     setResults2,
     shiftOp,
+    signExtendBits,
     sliceBoundsCheck,
     sliceLen,
     sliceMake,
@@ -211,6 +215,7 @@ import kir.tymap {
     ensureMonoType,
     enumItemOfTy,
     enumStructTyOf,
+    fieldTyKir,
     itemTyKir,
     paramValueTyOf,
     parseTypeArgsFromToks,
@@ -301,7 +306,7 @@ import kir.fmt {
     lowerFmtLiteral,
 }
 
-import hir.types { FN_INIT, HirItemKind }
+import hir.types { BF_BIG_ENDIAN, FN_INIT, HirItemKind, LAYOUT_BITFIELD }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -748,6 +753,107 @@ export func applyBinary(
 // copies its payload into it, and the Gamma merges only the memory token. The
 // result is that slot as an aggregate place.
 
+func bitfieldMask(width: u32): u64 {
+    if width >= 64 {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    return (1.toU64() << width.toU64()) - 1
+}
+
+func loadBitfieldValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    dst: EVal
+): u32 ! Alloc {
+    let owner = c.items[dst.bfOwner.toUsize()]
+    let fld = c.sfields[owner.fieldStart + dst.bfIndex.toUsize()]
+    let backingTy = dst.placeTy
+    let rawVal = memLoad(inout m, inout c, dst.ptr, backingTy)
+    let host = if (owner.bfFlags & BF_BIG_ENDIAN) != 0 {
+        emitBswap(inout m, inout c, rawVal, backingTy)
+    } else {
+        rawVal
+    }
+    let width = fld.bitWidth.toU32()
+    let off = fld.bitOffset.toU32()
+    let bits = kirTypeSizeOf(m, backingTy).toU32() << 3
+    let shifted = shiftOp(
+        inout m,
+        inout c,
+        KOP_SHR_EXACT,
+        host,
+        constInt(inout m, inout c, backingTy, off.toU64(), 0),
+        backingTy
+    )
+    let masked = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        shifted,
+        constInt(inout m, inout c, backingTy, bitfieldMask(width), 0),
+        backingTy
+    )
+    let ext = if fld.bitSigned {
+        signExtendBits(inout m, inout c, masked, backingTy, width, bits)
+    } else {
+        masked
+    }
+    return coerce(inout m, inout c, valE(backingTy, ext), dst.ty)
+}
+
+export func storeBitfieldValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    dst: EVal,
+    src: EVal
+) ! Alloc {
+    let owner = c.items[dst.bfOwner.toUsize()]
+    let fld = c.sfields[owner.fieldStart + dst.bfIndex.toUsize()]
+    let backingTy = dst.placeTy
+    let access = coerce(inout m, inout c, src, dst.ty)
+    let backingVal = coerce(inout m, inout c, valE(dst.ty, access), backingTy)
+    let rawVal = memLoad(inout m, inout c, dst.ptr, backingTy)
+    let host = if (owner.bfFlags & BF_BIG_ENDIAN) != 0 {
+        emitBswap(inout m, inout c, rawVal, backingTy)
+    } else {
+        rawVal
+    }
+    let width = fld.bitWidth.toU32()
+    let off = fld.bitOffset.toU32()
+    let mask = bitfieldMask(width)
+    let shifted = shiftOp(
+        inout m,
+        inout c,
+        KOP_SHL_EXACT,
+        backingVal,
+        constInt(inout m, inout c, backingTy, off.toU64(), 0),
+        backingTy
+    )
+    let maskedShift = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        shifted,
+        constInt(inout m, inout c, backingTy, mask << off.toU64(), 0),
+        backingTy
+    )
+    let cleared = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        host,
+        constInt(inout m, inout c, backingTy, ~ (mask << off.toU64()), 0),
+        backingTy
+    )
+    let newHost = binOp(inout m, inout c, KOP_BIT_OR, cleared, maskedShift, backingTy)
+    let stored = if (owner.bfFlags & BF_BIG_ENDIAN) != 0 {
+        emitBswap(inout m, inout c, newHost, backingTy)
+    } else {
+        newHost
+    }
+    memStore(inout m, inout c, dst.ptr, stored)
+}
+
 func lowerAssign(
     inout m: KirModule,
     inout c: LCtx,
@@ -782,7 +888,11 @@ func lowerAssign(
                 ownedStateSet(inout c, oe, 1)
             }
             if rhs.ptr == NO_VAL || rhs.ptr != lhs.ptr {
-                storePlace(inout m, inout c, lhs, rhs)
+                if lhs.bfOwner != NO_ITEM {
+                    storeBitfieldValue(inout m, inout c, lhs, rhs)
+                } else {
+                    storePlace(inout m, inout c, lhs, rhs)
+                }
             }
             if c.inInitFunc && c.assignFieldIdx != NO_ITEM {
                 const ifIdx = c.assignFieldIdx
@@ -816,6 +926,16 @@ func lowerAssign(
         }
         const o = assignId(op)
         if o == NO_OP {
+            return
+        }
+        if lhs.bfOwner != NO_ITEM {
+            let bb = coerce(inout m, inout c, rhs, lhs.ty)
+            let bres = if strEq(op, "<<=") || strEq(op, ">>=") {
+                shiftOp(inout m, inout c, o, lhs.v, bb, lhs.ty)
+            } else {
+                binOp(inout m, inout c, o, lhs.v, bb, lhs.ty)
+            }
+            storeBitfieldValue(inout m, inout c, lhs, valE(lhs.ty, bres))
             return
         }
         const old = memLoad(inout m, inout c, lhs.ptr, lhs.placeTy)
@@ -2071,6 +2191,16 @@ export func lowerExprNode(
             }
             const fIdx = fieldIndexByName(m, c, cur.ty, mSym)
             if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
+                let bfOwner = structOwner(m, c, cur.ty)
+                if bfOwner != NO_ITEM && bfOwner.toUsize() < c.items.len && c.items[bfOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
+                    let bfSema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
+                    let accessTy = fieldTyKir(inout m, inout c, bfSema, 0)
+                    let backingTy = fieldTypeAt(m, cur.ty, 0)
+                    let bp = fieldPtr(inout m, inout c, basePtr, 0, cur.placeMut)
+                    let tmp = withBitfield(placeEId(accessTy, NO_VAL, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
+                    let loaded = loadBitfieldValue(inout m, inout c, tmp)
+                    return withBitfield(placeEId(accessTy, loaded, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
+                }
                 const fTy = fieldTypeAt(m, cur.ty, fIdx)
                 const fsema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
                 const fp = fieldPtr(
@@ -2194,6 +2324,9 @@ export func lowerExprNode(
             inout c,
             inout interner,
             nodeId, mv)
+    }
+    if kind == NodeKind.QualCallExpr {
+        return lowerQualCallNode(inout m, inout c, inout interner, nodeId, want, mv)
     }
     if kind == NodeKind.CallExpr {
         const calleeId = firstChildOf(mv.nodes, nodeId)
@@ -2985,6 +3118,62 @@ func containsTryNode(mv: ModView, nodeId: u32): bool {
         ch = nextSiblingOf(mv.nodes, ch)
     }
     return false
+}
+
+func lowerQualCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    let node = mv.nodes[nodeId.toUsize()]
+    let qsym: u32 = 0
+    if node.firstTok < mv.toks.len {
+        qsym = mv.toks[node.firstTok].sym
+    }
+    let member: u32 = 0
+    let ti = node.firstTok
+    while ti < node.firstTok + node.tokCount && ti < mv.toks.len {
+        if tokIs(mv.src, mv.toks, ti, "::") {
+            let ni = ti + 1
+            while ni < mv.toks.len && (mv.toks[ni].kind == TokKind.Whitespace || mv.toks[ni].kind == TokKind.Newline || mv.toks[ni].kind == TokKind.LineComment || mv.toks[ni].kind == TokKind.DocComment || mv.toks[ni].kind == TokKind.BlockComment) {
+                ni += 1
+            }
+            if ni < mv.toks.len {
+                member = mv.toks[ni].sym
+            }
+            break
+        }
+        ti += 1
+    }
+    let argListId = findChildKind(mv.nodes, nodeId, NodeKind.ArgList)
+    let owner: u32 = NO_ITEM
+    if c.curItem != NO_ITEM && c.curItem.toUsize() < c.items.len {
+        owner = c.items[c.curItem.toUsize()].ownerItemIdx
+    }
+    let mixin: u32 = NO_ITEM
+    if owner != NO_ITEM && qsym != 0 {
+        mixin = findTypeItem(c, qsym)
+    }
+    let synth: u32 = NO_ITEM
+    if mixin != NO_ITEM && member != 0 {
+        for i in 0..c.mixinImplOwner.len {
+            if c.mixinImplOwner[i] == owner && i < c.mixinImplMixin.len && c.mixinImplMixin[i] == mixin && i < c.mixinImplMethodSym.len && c.mixinImplMethodSym[i] == member && i < c.mixinImplItem.len {
+                synth = c.mixinImplItem[i]
+            }
+        }
+    }
+    if synth == NO_ITEM || synth.toUsize() >= c.items.len {
+        return badE()
+    }
+    let thisSym = interner.intern("this")
+    let slot = bindFind(c, thisSym)
+    if slot == NO_SLOT {
+        return badE()
+    }
+    let thisE = slotEVal(inout m, inout c, slot, thisSym)
+    let callee = withMember(thisE, c.items[synth.toUsize()].nameSym)
+    return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv)
 }
 
 // Zero-copy emplace init call: `this` (param 0) is the caller's destination
@@ -4760,6 +4949,154 @@ func lowerArrayLitNode(
     return placeE(arrTy, slotPtr, slotPtr, arrTy, true)
 }
 
+func zeroInitPlace(
+    inout m: KirModule,
+    inout c: LCtx,
+    ptr: u32,
+    ty: u32
+) ! Alloc {
+    if ptr == NO_VAL || ty == NO_TY || kirTypeSizeOf(m, ty) == 0 {
+        return
+    }
+    if isAggregateKir(m, ty) {
+        for i in 0..fieldCountOf(m, ty).toUsize() {
+            let fty = fieldTypeAt(m, ty, i.toU32())
+            let fp = fieldPtr(inout m, inout c, ptr, i.toU32(), true)
+            zeroInitPlace(inout m, inout c, fp, fty)
+        }
+        return
+    }
+    if typeTagOf(m, ty) == KTY_ARRAY {
+        let elem = arrayElemOf(m, ty)
+        let len = arrayLenOf(m, ty)
+        let ut = usizeOf(c)
+        let i: u64 = 0
+        while i < len && i < 1000000 {
+            let iv = constInt(inout m, inout c, ut, i, 0)
+            let ep = elemPtr(inout m, inout c, ptr, iv, true)
+            zeroInitPlace(inout m, inout c, ep, elem)
+            i += 1
+        }
+        return
+    }
+    let pl = placeE(ty, ptr, ptr, ty, true)
+    storePlace(inout m, inout c, pl, valE(ty, zeroOf(inout m, inout c, ty)))
+}
+
+func packBitfieldValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    acc: u32,
+    backingTy: u32,
+    ownerIdx: u32,
+    fIdx: u32,
+    src: EVal
+): u32 ! Alloc {
+    let owner = c.items[ownerIdx.toUsize()]
+    let fld = c.sfields[owner.fieldStart + fIdx.toUsize()]
+    let accessTy = fieldTyKir(inout m, inout c, fld.tyId, 0)
+    let av = coerce(inout m, inout c, src, accessTy)
+    let bv = coerce(inout m, inout c, valE(accessTy, av), backingTy)
+    let width = fld.bitWidth.toU32()
+    let off = fld.bitOffset.toU32()
+    let shifted = shiftOp(
+        inout m,
+        inout c,
+        KOP_SHL_EXACT,
+        bv,
+        constInt(inout m, inout c, backingTy, off.toU64(), 0),
+        backingTy
+    )
+    let maskedShift = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        shifted,
+        constInt(inout m, inout c, backingTy, bitfieldMask(width) << off.toU64(), 0),
+        backingTy
+    )
+    return binOp(inout m, inout c, KOP_BIT_OR, acc, maskedShift, backingTy)
+}
+
+func lowerBitfieldStructLitNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    slotPtr: u32,
+    structTy: u32,
+    ownerIdx: u32, mv: ModView): EVal ! Alloc {
+    let owner = c.items[ownerIdx.toUsize()]
+    let backingTy = fieldTypeAt(m, structTy, 0)
+    let acc = constInt(inout m, inout c, backingTy, 0, 0)
+    let assigned = List<u8>.withCapacity(owner.fieldCount)
+    defer {
+        (move assigned).free()
+    }
+    for i in 0..owner.fieldCount {
+        assigned.push(0)
+    }
+    let initId = firstChildOf(mv.nodes, nodeId)
+    while initId != NO_NODE {
+        if mv.nodes[initId.toUsize()].kind == NodeKind.StructFieldInit {
+            let initNode = mv.nodes[initId.toUsize()]
+            let fsym = if initNode.firstTok < mv.toks.len {
+                mv.toks[initNode.firstTok].sym
+            } else {
+                0
+            }
+            let fIdx = fieldIndexByName(m, c, structTy, fsym)
+            if fIdx != 0xFFFFFFFF && fIdx.toUsize() < owner.fieldCount {
+                let fld = c.sfields[owner.fieldStart + fIdx.toUsize()]
+                let accessTy = fieldTyKir(inout m, inout c, fld.tyId, 0)
+                let fval = badE()
+                let valId = firstChildOf(mv.nodes, initId)
+                if valId != NO_NODE {
+                    let savedHint = c.declHint
+                    if enumItemOfTy(c, fld.tyId) != NO_ITEM {
+                        c.declHint = fld.tyId
+                    }
+                    fval = lowerExprNode(inout m, inout c, inout interner, valId, accessTy, true, mv)
+                    c.declHint = savedHint
+                } else {
+                    let bslot = bindFind(c, fsym)
+                    if bslot != NO_SLOT {
+                        fval = slotEVal(inout m, inout c, bslot, fsym)
+                    }
+                }
+                acc = packBitfieldValue(inout m, inout c, acc, backingTy, ownerIdx, fIdx, fval)
+                let _ = assigned.set(fIdx.toUsize(), 1)
+            }
+        }
+        initId = nextSiblingOf(mv.nodes, initId)
+    }
+    for f in 0..owner.fieldCount {
+        if assigned.asSlice()[f] != 0 {
+            continue
+        }
+        let fld = c.sfields[owner.fieldStart + f]
+        if fld.hasDefault && fld.defaultExprNode != NO_NODE && fld.defaultExprNode.toUsize() < mv.nodes.len {
+            let accessTy = fieldTyKir(inout m, inout c, fld.tyId, 0)
+            let dv = lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                fld.defaultExprNode,
+                accessTy,
+                true, mv)
+            acc = packBitfieldValue(inout m, inout c, acc, backingTy, ownerIdx, f.toU32(), dv)
+        }
+    }
+    let stored = if (owner.bfFlags & BF_BIG_ENDIAN) != 0 {
+        emitBswap(inout m, inout c, acc, backingTy)
+    } else {
+        acc
+    }
+    let bp = fieldPtr(inout m, inout c, slotPtr, 0, true)
+    memStore(inout m, inout c, bp, stored)
+    return placeE(structTy, slotPtr, slotPtr, structTy, true)
+}
+
 func lowerStructLitNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -4835,6 +5172,22 @@ func lowerStructLitNode(
         return badE()
     }
     const slotPtr = stackSlot(inout m, inout c, structTy)
+    let litOwner = structOwner(m, c, structTy)
+    if litOwner != NO_ITEM && litOwner.toUsize() < c.items.len && c.items[litOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
+        return lowerBitfieldStructLitNode(inout m, inout c, inout interner, nodeId, slotPtr, structTy, litOwner, mv)
+    }
+    let semaFieldCount: usize = if litOwner != NO_ITEM && litOwner.toUsize() < c.items.len {
+        c.items[litOwner.toUsize()].fieldCount
+    } else {
+        fieldCountOf(m, structTy).toUsize()
+    }
+    let assigned = List<u8>.withCapacity(semaFieldCount)
+    defer {
+        (move assigned).free()
+    }
+    for ai in 0..semaFieldCount {
+        assigned.push(0)
+    }
     let initId = firstChildOf(mv.nodes, nodeId)
     while initId != NO_NODE {
         if mv.nodes[initId.toUsize()].kind == NodeKind.StructFieldInit {
@@ -4875,6 +5228,9 @@ func lowerStructLitNode(
                 }
             }
             if fIdx != 0xFFFFFFFF && fTy != NO_TY {
+                if fIdx.toUsize() < assigned.len() {
+                    let _ = assigned.set(fIdx.toUsize(), 1)
+                }
                 const fp = fieldPtr(inout m, inout c, slotPtr, fIdx, true)
                 if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                     if fval.v != NO_VAL {
@@ -4892,6 +5248,42 @@ func lowerStructLitNode(
             }
         }
         initId = nextSiblingOf(mv.nodes, initId)
+    }
+    if litOwner != NO_ITEM && litOwner.toUsize() < c.items.len {
+        let oc = c.items[litOwner.toUsize()]
+        for f in 0..oc.fieldCount {
+            if assigned.asSlice()[f] != 0 {
+                continue
+            }
+            let fTy2 = fieldTypeAt(m, structTy, f.toU32())
+            if fTy2 == NO_TY {
+                continue
+            }
+            let fp = fieldPtr(inout m, inout c, slotPtr, f.toU32(), true)
+            let sfield = c.sfields[oc.fieldStart + f]
+            if sfield.hasDefault && sfield.defaultExprNode != NO_NODE && sfield.defaultExprNode.toUsize() < mv.nodes.len {
+                c.emplaceDst = fp
+                let dv = lowerExprNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    sfield.defaultExprNode,
+                    fTy2,
+                    true, mv)
+                if c.emplaceDst != NO_VAL {
+                    c.emplaceDst = NO_VAL
+                    if dv.v != NO_VAL {
+                        if isAggregateKir(m, fTy2) || typeTagOf(m, fTy2) == KTY_ARRAY {
+                            copyAggregate(inout m, inout c, fp, dv.v, fTy2)
+                        } else {
+                            memStore(inout m, inout c, fp, coerce(inout m, inout c, dv, fTy2))
+                        }
+                    }
+                }
+            } else {
+                zeroInitPlace(inout m, inout c, fp, fTy2)
+            }
+        }
     }
     return placeE(structTy, slotPtr, slotPtr, structTy, true)
 }

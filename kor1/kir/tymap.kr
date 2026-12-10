@@ -1,7 +1,7 @@
 @profile(.native)
 module kir.tymap
 
-import hir.types { HirItemKind }
+import hir.types { HirItemKind, LAYOUT_BITFIELD }
 
 import kir.ctx {
     D_AGGREGATE,
@@ -43,6 +43,7 @@ import kir.ctx {
     typeRecOf,
     typeTag,
     typeTagOf,
+    u32Of,
     u8Of,
     voidOf,
 }
@@ -62,6 +63,7 @@ import kir.emit {
     internSlice,
     pushAux,
     withLists,
+    withLayout,
 }
 
 import kir.layout {
@@ -232,6 +234,8 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
     const id = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, it.nameSym))
     const _ = c.aggByItem.insert(itemIdx, id)
     const _ = c.aggByKirTy.insert(id, itemIdx)
+    const placed = m.types.asSlice()[id.toUsize()]
+    const _ = m.types.set(id.toUsize(), withLayout(placed, it.layoutKind.toU32(), it.cacheAligned))
     let fields = List<u32>.new()
     defer {
         (move fields).free()
@@ -241,10 +245,23 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
     } else {
         it.fieldStart + it.fieldCount
     }
-    for f in it.fieldStart..fend {
-        const decl = c.sfields[f].tyId
-        const ft = fieldTyKir(inout m, inout c, decl, depth + 1)
-        fields.push(ft)
+    if it.layoutKind == LAYOUT_BITFIELD {
+        const bt = if it.bfBackingTy != TY_NONE {
+            fieldTyKir(inout m, inout c, it.bfBackingTy, depth + 1)
+        } else {
+            u32Of(c)
+        }
+        fields.push(if bt == NO_TY {
+                u32Of(c)
+            } else {
+                bt
+            })
+    } else {
+        for f in it.fieldStart..fend {
+            const decl = c.sfields[f].tyId
+            const ft = fieldTyKir(inout m, inout c, decl, depth + 1)
+            fields.push(ft)
+        }
     }
     const fs = m.typeAux.len().toU32()
     pushAux(inout m, fields) // size/align/offsets must be kir.layout's, because that is the pair the KBC2
@@ -279,7 +296,9 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
             listBStart: os,
             listBCount: offs.len().toU32(),
             listCStart: 0,
-            listCCount: 0
+            listCCount: 0,
+            layoutKind: it.layoutKind.toU32(),
+            cacheAligned: it.cacheAligned
         }
     )
     return id
@@ -356,7 +375,9 @@ export func enumStructTyOf(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32
             listBStart: os,
             listBCount: offs.len().toU32(),
             listCStart: 0,
-            listCCount: 0
+            listCCount: 0,
+            layoutKind: 0,
+            cacheAligned: false
         }
     )
     return id
@@ -1298,6 +1319,8 @@ export func ensureMonoType(
         inout interner
     )
     const kirStructTy = pushUnindexedType(inout m, baseRec(KTY_STRUCT, 0, 0, 0, 0, 0, mangledSym))
+    const placedMono = m.types.asSlice()[kirStructTy.toUsize()]
+    const _ = m.types.set(kirStructTy.toUsize(), withLayout(placedMono, it.layoutKind.toU32(), it.cacheAligned))
     const argStart = c.mono.monoArgs.len()
     for i in 0..args.len {
         c.mono.monoArgs.push(args[i])
@@ -1329,10 +1352,23 @@ export func ensureMonoType(
     } else {
         it.fieldStart + it.fieldCount
     }
-    for f in it.fieldStart..fend {
-        const subTy = substTy(c.sfields[f].tyId, args, inout c.pool)
-        ensureMonoForTyId(inout m, inout c, subTy, inout interner)
-        fields.push(fieldTyKir(inout m, inout c, subTy, 0))
+    if it.layoutKind == LAYOUT_BITFIELD {
+        const bt = if it.bfBackingTy != TY_NONE {
+            fieldTyKir(inout m, inout c, substTy(it.bfBackingTy, args, inout c.pool), 0)
+        } else {
+            u32Of(c)
+        }
+        fields.push(if bt == NO_TY {
+                u32Of(c)
+            } else {
+                bt
+            })
+    } else {
+        for f in it.fieldStart..fend {
+            const subTy = substTy(c.sfields[f].tyId, args, inout c.pool)
+            ensureMonoForTyId(inout m, inout c, subTy, inout interner)
+            fields.push(fieldTyKir(inout m, inout c, subTy, 0))
+        }
     }
     c.activeSubst.clear()
     const savSl = savedSubst.asSlice()
@@ -1367,7 +1403,9 @@ export func ensureMonoType(
             listBStart: os,
             listBCount: offs.len().toU32(),
             listCStart: 0,
-            listCCount: 0
+            listCCount: 0,
+            layoutKind: it.layoutKind.toU32(),
+            cacheAligned: it.cacheAligned
         }
     )
     const prevEntry = c.mono.types.asSlice()[monoIdx.toUsize()]

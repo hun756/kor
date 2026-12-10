@@ -2,8 +2,14 @@
 module sema.scan
 
 import hir.types {
+    BF_BIG_ENDIAN,
+    BF_MSB,
     HirItemKind,
     HirModule,
+    LAYOUT_BITFIELD,
+    LAYOUT_C,
+    LAYOUT_OPTIMAL,
+    LAYOUT_PACKED,
     Visibility,
 }
 
@@ -525,7 +531,7 @@ export func pushTypeSpec(
                 break
             }
             hasPtr = true
-            ptrMut = tokIs(src, toks, at, "*")
+            ptrMut = tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?")
             hasOption = hasOption || tokIs(src, toks, at, "*?")
             prev = at
             continue
@@ -906,8 +912,32 @@ func scanFieldMember(
     if tyTo <= tyFrom {
         return
     }
-    const specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
-    prog.fields.push(SemaField { nameSym, vis, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0 })
+    let specIdx = NO_SPEC
+    const bitsParen = nextSig(toks, tyFrom + 1)
+    if tokIs(src, toks, tyFrom, "bits") && bitsParen < tyTo && tokIs(src, toks, bitsParen, "(") {
+        const intTok = nextSig(toks, bitsParen + 1)
+        if intTok < tyTo && toks[intTok].kind == .IntLit {
+            specIdx = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: toks[tyFrom].sym,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: intLitU32(src, toks, intTok),
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: 0,
+                    argCount: 0
+                })
+        }
+    }
+    if specIdx == NO_SPEC {
+        specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+    }
+    prog.fields.push(SemaField { nameSym, vis, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0, bitWidth: 0, bitOffset: 0, bitSigned: false })
 }
 
 func scanFields(
@@ -948,6 +978,7 @@ func containerKeyword(k: HirItemKind): Str => switch k {
     .Class => "class"
     .LinearClass => "class"
     .ViewStruct => "struct"
+    .Mixin => "mixin"
     _ => ""
 }
 
@@ -1047,7 +1078,10 @@ export func scanEnumVariants(
                 tyId: TY_UNKNOWN,
                 specIdx: NO_SPEC,
                 hasDefault: false,
-                defaultExprNode: 0
+                defaultExprNode: 0,
+                bitWidth: 0,
+                bitOffset: 0,
+                bitSigned: false
             })
         i += 1
         let probe = nextSig(toks, i)
@@ -1071,7 +1105,10 @@ export func scanEnumVariants(
                         tyId: TY_NONE,
                         specIdx,
                         hasDefault: false,
-                        defaultExprNode: 0
+                        defaultExprNode: 0,
+                        bitWidth: 0,
+                        bitOffset: 0,
+                        bitSigned: false
                     })
                 p = tyTo
                 const after = nextSig(toks, p)
@@ -1148,7 +1185,10 @@ export func scanSealedCases(
                         tyId: TY_UNKNOWN,
                         specIdx: NO_SPEC,
                         hasDefault: false,
-                        defaultExprNode: 0
+                        defaultExprNode: 0,
+                        bitWidth: 0,
+                        bitOffset: 0,
+                        bitSigned: false
                     })
                 p += 1
                 let probe = nextSig(toks, p)
@@ -1181,7 +1221,10 @@ export func scanSealedCases(
                                 tyId: TY_NONE,
                                 specIdx,
                                 hasDefault: false,
-                                defaultExprNode: 0
+                                defaultExprNode: 0,
+                                bitWidth: 0,
+                                bitOffset: 0,
+                                bitSigned: false
                             })
                         q = tyTo
                         let after = nextSig(toks, q)
@@ -1365,6 +1408,7 @@ func scanInterfaceMethods(
         toks.len
     }
     const start = prog.fields.len()
+    return emptySpan()
     let i = bodyStart + 1
     while i < stop {
         if !tokIs(src, toks, i, "func") {
@@ -1403,7 +1447,10 @@ func scanInterfaceMethods(
                 tyId: TY_NONE,
                 specIdx,
                 hasDefault: false,
-                defaultExprNode: 0
+                defaultExprNode: 0,
+                bitWidth: 0,
+                bitOffset: 0,
+                bitSigned: false
             })
         i = if lineEnd > i {
             lineEnd
@@ -1412,6 +1459,335 @@ func scanInterfaceMethods(
         }
     }
     return ArenaSpan { start, count: prog.fields.len() - start }
+}
+
+func consumeTypeHead(src: Str, toks: Token[], inout i: usize, stop: usize): u32 {
+    let end = if stop > toks.len {
+        toks.len
+    } else {
+        stop
+    }
+    let j = nextSig(toks, i)
+    if j >= end || !isTypeTok(toks[j]) {
+        i = j
+        return 0
+    }
+    let last: u32 = toks[j].sym
+    j = nextSig(toks, j + 1)
+    loop {
+        if j < end && tokIs(src, toks, j, ".") {
+            let seg = nextSig(toks, j + 1)
+            if seg < end && isTypeTok(toks[seg]) {
+                last = toks[seg].sym
+                j = nextSig(toks, seg + 1)
+                continue
+            }
+        }
+        break
+    }
+    if j < end && tokIs(src, toks, j, "<") {
+        j = skipGenericArgs(src, toks, j)
+    }
+    loop {
+        let k = nextSig(toks, j)
+        if k >= end {
+            j = k
+            break
+        }
+        if tokIs(src, toks, k, "?") || tokIs(src, toks, k, "*") || tokIs(src, toks, k, "*?") {
+            j = k + 1
+            continue
+        }
+        if tokIs(src, toks, k, "[") {
+            let close = matchDelim(src, toks, k, end, "[", "]")
+            if close >= toks.len {
+                j = k
+                break
+            }
+            j = close + 1
+            continue
+        }
+        if tokIs(src, toks, k, "ro") {
+            let star = nextSig(toks, k + 1)
+            if star < end && (tokIs(src, toks, star, "*") || tokIs(src, toks, star, "*?")) {
+                j = star + 1
+                continue
+            }
+        }
+        break
+    }
+    i = j
+    return last
+}
+
+func scanLayoutAttrs(
+    src: Str,
+    toks: Token[],
+    declStart: usize,
+    inout layoutKind: u8,
+    inout cacheAligned: bool,
+    inout bfFlags: u8,
+    inout bfBackingSpec: u32
+) {
+    let end = declStart
+    while end > 0 {
+        let i = prevSig(toks, end)
+        if i >= toks.len {
+            break
+        }
+        let argsEnd = i
+        let open: usize = toks.len
+        let nameIdx: usize = toks.len
+        if tokIs(src, toks, i, ")") {
+            let depth: i32 = 1
+            let k: usize = i
+            while k > 0 {
+                let p = prevSig(toks, k)
+                if p >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, p, ")") {
+                    depth += 1
+                } else if tokIs(src, toks, p, "(") {
+                    depth -= 1
+                    if depth == 0 {
+                        open = p
+                        break
+                    }
+                }
+                k = p
+            }
+            if open >= toks.len {
+                break
+            }
+            nameIdx = prevSig(toks, open)
+        } else if toks[i].kind == .Ident || toks[i].kind == .Keyword {
+            nameIdx = i
+            open = i
+        } else {
+            break
+        }
+        if nameIdx >= toks.len {
+            break
+        }
+        let atIdx = prevSig(toks, nameIdx)
+        if atIdx >= toks.len || !tokIs(src, toks, atIdx, "@") {
+            break
+        }
+        let aname = tokText(src, toks[nameIdx])
+        if strEq(aname, "cacheAligned") {
+            cacheAligned = true
+        } else if strEq(aname, "layout") && open < argsEnd {
+            let t = open + 1
+            while t < argsEnd {
+                if tokIs(src, toks, t, ".") {
+                    let v = nextSig(toks, t + 1)
+                    if v < argsEnd && isTypeTok(toks[v]) {
+                        let vn = tokText(src, toks[v])
+                        if strEq(vn, "optimal") {
+                            layoutKind = LAYOUT_OPTIMAL
+                        } else if strEq(vn, "c") {
+                            layoutKind = LAYOUT_C
+                        } else if strEq(vn, "packed") {
+                            layoutKind = LAYOUT_PACKED
+                        } else if strEq(vn, "bitfield") {
+                            layoutKind = LAYOUT_BITFIELD
+                            let bp = nextSig(toks, v + 1)
+                            if bp < argsEnd && tokIs(src, toks, bp, "(") {
+                                let bclose = matchDelim(src, toks, bp, argsEnd, "(", ")")
+                                let bend = if bclose < toks.len {
+                                    bclose
+                                } else {
+                                    argsEnd
+                                }
+                                let q = bp + 1
+                                while q < bend {
+                                    if isTypeTok(toks[q]) {
+                                        let key = tokText(src, toks[q])
+                                        if strEq(key, "order") || strEq(key, "endian") || strEq(key, "backing") {
+                                            let colon = nextSig(toks, q + 1)
+                                            if colon < bend && tokIs(src, toks, colon, ":") {
+                                                let val = nextSig(toks, colon + 1)
+                                                if val < bend {
+                                                    if strEq(key, "backing") {
+                                                        if isTypeTok(toks[val]) {
+                                                            bfBackingSpec = toks[val].sym
+                                                        }
+                                                    } else {
+                                                        let dot = val
+                                                        if tokIs(src, toks, dot, ".") {
+                                                            let vv = nextSig(toks, dot + 1)
+                                                            if vv < bend && isTypeTok(toks[vv]) {
+                                                                let word = tokText(src, toks[vv])
+                                                                if strEq(key, "order") && strEq(word, "msb") {
+                                                                    bfFlags = bfFlags | BF_MSB
+                                                                }
+                                                                if strEq(key, "endian") && strEq(word, "bigEndian") {
+                                                                    bfFlags = bfFlags | BF_BIG_ENDIAN
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    q += 1
+                                }
+                            }
+                        }
+                        t = v + 1
+                        continue
+                    }
+                }
+                t += 1
+            }
+        }
+        end = atIdx
+    }
+}
+
+func scanUsesRequires(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let end = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let depth: i32 = 0
+    let i = from
+    while i < end {
+        const text = tokText(src, toks[i])
+        if strEq(text, "<") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if strEq(text, ">") || strEq(text, ">>") {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 0 && strEq(text, "uses") {
+            i += 1
+            let need = true
+            while i < end {
+                let at = nextSig(toks, i)
+                if at >= end {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "implements") || tokIs(src, toks, at, "{") {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, ",") {
+                    need = true
+                    i = at + 1
+                    continue
+                }
+                if need {
+                    let sym = consumeTypeHead(src, toks, inout i, end)
+                    if sym != 0 {
+                        prog.usesOwner.push(itemIdx)
+                        prog.usesTargetSym.push(sym)
+                    }
+                    need = false
+                    continue
+                }
+                i = at + 1
+            }
+            continue
+        }
+        if depth == 0 && strEq(text, "requires") {
+            i += 1
+            let need = true
+            while i < end {
+                let at = nextSig(toks, i)
+                if at >= end {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "{") {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "+") || tokIs(src, toks, at, ",") {
+                    need = true
+                    i = at + 1
+                    continue
+                }
+                if need {
+                    let sym = consumeTypeHead(src, toks, inout i, end)
+                    if sym != 0 {
+                        prog.reqOwner.push(itemIdx)
+                        prog.reqIfaceSym.push(sym)
+                    }
+                    need = false
+                    continue
+                }
+                i = at + 1
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+func scanExtendHeader(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let end = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let i = from
+    while i < end && !tokIs(src, toks, i, "implements") {
+        i += 1
+    }
+    if i >= end {
+        return
+    }
+    i += 1
+    let need = true
+    while i < end {
+        let at = nextSig(toks, i)
+        if at >= end {
+            break
+        }
+        if tokIs(src, toks, at, "{") {
+            break
+        }
+        if tokIs(src, toks, at, "+") || tokIs(src, toks, at, ",") {
+            need = true
+            i = at + 1
+            continue
+        }
+        if need {
+            let sym = consumeTypeHead(src, toks, inout i, end)
+            if sym != 0 {
+                prog.extOwner.push(itemIdx)
+                prog.extIfaceSym.push(sym)
+            }
+            need = false
+            continue
+        }
+        i = at + 1
+    }
 }
 
 // Declared conformances of one container: `struct S: A, B {` records (S, A)
@@ -1430,20 +1806,44 @@ func scanConformances(
         to
     }
     let i = from
-    let seenColon = false
+    let mode: u32 = 0
+    let need = false
     while i < stop {
         if tokIs(src, toks, i, "<") {
             i = skipGenericArgs(src, toks, i)
             continue
         }
-        if tokIs(src, toks, i, ":") {
-            seenColon = true
+        if tokIs(src, toks, i, "uses") {
+            mode = 3
+            need = false
             i += 1
             continue
         }
-        if seenColon && toks[i].kind == .Ident {
-            prog.conformOwner.push(itemIdx)
-            prog.conformIface.push(toks[i].sym)
+        if tokIs(src, toks, i, "implements") {
+            mode = 2
+            need = true
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ":") && mode == 0 {
+            mode = 1
+            need = true
+            i += 1
+            continue
+        }
+        if (mode == 1 || mode == 2) && (tokIs(src, toks, i, "+") || tokIs(src, toks, i, ",")) {
+            need = true
+            i += 1
+            continue
+        }
+        if (mode == 1 || mode == 2) && need && isTypeTok(toks[i]) {
+            let sym = consumeTypeHead(src, toks, inout i, stop)
+            if sym != 0 {
+                prog.conformOwner.push(itemIdx)
+                prog.conformIface.push(sym)
+            }
+            need = false
+            continue
         }
         i += 1
     }
@@ -1661,6 +2061,23 @@ export func ingestModule(
         let retTy = TY_VOID
         let errTy = TY_NONE
         let aliasTy = TY_VOID
+        let layoutKind: u8 = it.layoutKind
+        let cacheAligned: bool = it.cacheAligned
+        let bfFlags: u8 = it.bfFlags
+        let bfBackingSpec: u32 = it.bfBackingSpec
+        let bfBackingTy: TyId = TY_NONE
+        let hasBody = false
+        if it.kind == .Func && it.bodyStartTok < toks.len {
+            let bt = nextSig(toks, it.bodyStartTok)
+            if bt < toks.len && tokIs(src, toks, bt, "{") {
+                hasBody = true
+            } else {
+                let pv = prevSig(toks, it.bodyStartTok)
+                if pv < toks.len && tokIs(src, toks, pv, "=>") {
+                    hasBody = true
+                }
+            }
+        }
         if it.kind == .Func || it.kind == .ExternFunc {
             if it.sigStartTok < toks.len && tokIs(src, toks, it.sigStartTok, "destroy") {
                 recvMode = .Inout
@@ -1727,6 +2144,7 @@ export func ingestModule(
                 "struct",
                 inout prog
             )
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
             fieldSpan = scanSealedCases(src, toks, it.bodyStartTok, inout prog)
             scanConformances(
                 src,
@@ -1745,8 +2163,26 @@ export func ingestModule(
                 containerKeyword(it.kind),
                 inout prog
             )
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
             fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, inout prog)
             scanConformances(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+            scanUsesRequires(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if it.kind == .Extend {
+            scanExtendHeader(
                 src,
                 toks,
                 it.sigStartTok,
@@ -1809,7 +2245,14 @@ export func ingestModule(
                 genericCount: genSpan.count,
                 cstNodeId: it.cstNodeId,
                 classMods: it.classMods,
-                fnFlags: it.fnFlags
+                fnFlags: it.fnFlags,
+                layoutKind,
+                cacheAligned,
+                bfFlags,
+                bfBackingSpec,
+                bfBackingTy,
+                bodyModIdx: modIdx,
+                hasBody
             })
         if it.kind == .Func || it.kind == .ExternFunc {
             const callerIdx = prog.items.len().toU32() - 1

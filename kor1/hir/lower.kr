@@ -124,6 +124,8 @@ func itemKindByte(k: HirItemKind): u8 => switch k {
     .Unit => 9
     .MetaConst => 10
     .SealedStruct => 11
+    .Extend => 13
+    .Mixin => 14
     _ => 0
 }
 
@@ -140,6 +142,8 @@ func isDeclNode(k: NodeKind): bool => switch k {
     .UnitDecl,
     .AffineUnitDecl,
     .MetaConstDecl,
+    .MixinDecl,
+    .ExtendDecl,
     .SealedStructDecl => true
     _ => false
 }
@@ -150,6 +154,8 @@ func isBracedDecl(k: NodeKind): bool => switch k {
     .LinearClassDecl,
     .ViewStructDecl,
     .InterfaceDecl,
+    .MixinDecl,
+    .ExtendDecl,
     .EnumDecl,
     .SealedStructDecl => true
     _ => false
@@ -161,6 +167,8 @@ func isMemberContainer(k: HirItemKind): bool => switch k {
     .LinearClass,
     .ViewStruct,
     .Interface,
+    .Mixin,
+    .Extend,
     .SealedStruct => true
     _ => false
 }
@@ -177,6 +185,8 @@ func declKindOf(k: NodeKind): HirItemKind => switch k {
     .UnitDecl => HirItemKind.Unit
     .AffineUnitDecl => HirItemKind.Unit
     .MetaConstDecl => HirItemKind.MetaConst
+    .MixinDecl => HirItemKind.Mixin
+    .ExtendDecl => HirItemKind.Extend
     .SealedStructDecl => HirItemKind.SealedStruct
     _ => HirItemKind.Func
 }
@@ -187,6 +197,8 @@ func isDeclKeyword(word: Str): bool => switch word {
     "class",
     "enum",
     "interface",
+    "mixin",
+    "extend",
     "type",
     "unit",
     "meta" => true
@@ -283,7 +295,7 @@ func nameSymOfAst(view: AstView, id: u32, inout interner: Interner): u32 ! Alloc
     let seenKw = false
     for i in n.firstTok..stop {
         const t = view.toks[i]
-        if t.kind == .Keyword && isDeclKeyword(tokText(view.src, t)) {
+        if (t.kind == .Keyword || strEq(tokText(view.src, t), "mixin") || strEq(tokText(view.src, t), "extend")) && isDeclKeyword(tokText(view.src, t)) {
             seenKw = true
         } else if t.kind == .Ident && seenKw {
             return interner.intern(tokText(view.src, t))
@@ -342,6 +354,8 @@ func declHandleOk(view: AstView, id: u32): bool {
         if const _h = MetaConstDeclAst.cast(view, id) {
             return true
         }
+    } else if k == NodeKind.MixinDecl || k == NodeKind.ExtendDecl {
+        return true // No generated handle gate yet; kind dispatch already validated.
     } else if k == NodeKind.SealedStructDecl {
         if const _h = SealedStructDeclAst.cast(view, id) {
             return true
@@ -598,7 +612,12 @@ func pushMethodItems(
                     bodyEndTok: nodeEnd(c),
                     nodeIdx: i.toU32(),
                     cstNodeId: i.toU32(),
-                    fnFlags: FN_DESTROY
+                    classMods: 0,
+                    fnFlags: FN_DESTROY,
+                    layoutKind: 0,
+                    cacheAligned: false,
+                    bfFlags: 0,
+                    bfBackingSpec: 0xFFFFFFFF
                 })
         } else if c.kind == .InitDecl {
             const sigEnd = sigEndOf(src, toks, nodes, i, c)
@@ -642,7 +661,12 @@ func pushMethodItems(
                     bodyEndTok: bodyEnd,
                     nodeIdx: i.toU32(),
                     cstNodeId: i.toU32(),
-                    fnFlags: FN_INIT
+                    classMods: 0,
+                    fnFlags: FN_INIT,
+                    layoutKind: 0,
+                    cacheAligned: false,
+                    bfFlags: 0,
+                    bfBackingSpec: 0xFFFFFFFF
                 })
         } else if c.kind == .FuncDecl {
             const sigEnd = sigEndOf(src, toks, nodes, i, c)
@@ -666,7 +690,11 @@ func pushMethodItems(
                     nodeIdx: i.toU32(),
                     cstNodeId: i.toU32(),
                     classMods: 0,
-                    fnFlags: 0
+                    fnFlags: 0,
+                    layoutKind: 0,
+                    cacheAligned: false,
+                    bfFlags: 0,
+                    bfBackingSpec: 0xFFFFFFFF
                 })
         }
         child = nextSiblingOf(nodes, child)
@@ -719,6 +747,53 @@ func itemKriHash(
         return hashChildSigs(src, toks, nodes, idx, h)
     }
     return hashRange(src, toks, n.firstTok, nodeEnd(n), h)
+}
+
+func extendTargetSym(src: Str, toks: Token[], n: SyntaxNode, sigEnd: usize): u32 {
+    let i = n.firstTok
+    while i < sigEnd && i < toks.len && !tokIs(src, toks, i, "extend") {
+        i += 1
+    }
+    if i >= sigEnd {
+        return 0
+    }
+    i += 1
+    while i < sigEnd && i < toks.len && isTrivia(toks[i].kind) {
+        i += 1
+    }
+    if i < sigEnd && tokIs(src, toks, i, "<") {
+        let depth: i32 = 0
+        while i < sigEnd && i < toks.len {
+            if tokIs(src, toks, i, "<") {
+                depth += 1
+            } else if tokIs(src, toks, i, ">") {
+                depth -= 1
+                i += 1
+                if depth == 0 {
+                    break
+                }
+                continue
+            }
+            i += 1
+        }
+        while i < sigEnd && i < toks.len && isTrivia(toks[i].kind) {
+            i += 1
+        }
+    }
+    let sym: u32 = 0
+    while i < sigEnd && i < toks.len {
+        if toks[i].kind == .Ident || toks[i].kind == .Keyword {
+            sym = toks[i].sym
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ".") {
+            i += 1
+            continue
+        }
+        break
+    }
+    return sym
 }
 
 // Borrows `tree` read-only — caller retains ownership and frees via `defer`.
@@ -776,7 +851,11 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                     rawEnd
                 }
                 const vis = visibilityOf(src, toks, n)
-                const nameSym = nameSymOfAst(view, child, inout interner)
+                const nameSym = if kind == .Extend {
+                    extendTargetSym(src, toks, n, sigEnd)
+                } else {
+                    nameSymOfAst(view, child, inout interner)
+                }
                 const effects = if kind == .Func || kind == .ExternFunc {
                     scanEffects(src, toks, n.firstTok, sigEnd)
                 } else {
@@ -811,14 +890,18 @@ export func lowerToHir(src: Str, toks: Token[], nodes: SyntaxNode[], inout inter
                     nodeIdx: idx.toU32(),
                     cstNodeId: idx.toU32(),
                     classMods,
-                    fnFlags: 0
+                    fnFlags: 0,
+                    layoutKind: 0,
+                    cacheAligned: false,
+                    bfFlags: 0,
+                    bfBackingSpec: 0xFFFFFFFF
                 }
                 items.push(item)
                 if vis == .Export {
                     exportCount += 1
                     kriHash = itemKriHash(src, toks, nodes, item, kriHash)
                 }
-                if !names.insert(nameSym, 1) {
+                if kind != .Extend && !names.insert(nameSym, 1) {
                     duplicateCount += 1
                 }
                 if isMemberContainer(kind) {

@@ -18,7 +18,7 @@ import std.interner { Interner }
 import syntax.kind { NodeKind, TokKind, NO_NODE }
 import syntax.tree { SyntaxTree, findChildKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import hir.types { FN_INIT, HirItemKind }
+import hir.types { FN_INIT, HirItemKind, LAYOUT_BITFIELD }
 import sema.model { ParamMode, SemaProgram }
 import sema.ty { TyId, TY_NONE, TY_VOID }
 import kir.mono { MonoMethodEntry, NONE_MONO }
@@ -50,10 +50,12 @@ import kir.ctx {
     isAggregateKir,
     isAggregatePtr,
     metaFind,
+    fieldTypeAt,
     metaTrack,
     newCtx,
     pointeeOf,
     placeE,
+    placeEId,
     primTag,
     resetFrame,
     resultErrTy,
@@ -70,6 +72,7 @@ import kir.ctx {
     valE,
     valueType,
     voidOf,
+    withBitfield,
 }
 import kir.drop {
     emitDropValue,
@@ -123,7 +126,7 @@ import kir.tymap {
     tyToKir,
     valueTyKir,
 }
-import kir.ctrl { ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeOptionSret }
+import kir.ctrl { ensureRetFlag, escapeScanNode, lowerExprNode, lowerFuncBodyNode, selectEarlyReturn, storeBitfieldValue, storeOptionSret }
 import kir.types { KCC_C, KTY_ARRAY, KirModule }
 
 meta const PROFILE_NATIVE: u32 = 1
@@ -219,7 +222,7 @@ export func moduleHasUnloweredMono(inout ctx: KirEmitCtx, modIdx: u32): bool {
         const e = entries[i]
         if !e.lowered {
             const idx = e.methodItemIdx.toUsize()
-            if idx < ctx.c.items.len && ctx.c.items[idx].modIdx == modIdx {
+            if idx < ctx.c.items.len && ctx.c.items[idx].bodyModIdx == modIdx {
                 return true
             }
         }
@@ -268,6 +271,7 @@ export func lowerProgramToKir(
     initTypes(inout m, inout c)
     seedGenericTypes(inout m, inout c, inout interner)
     registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
+    registerSyntheticSignatures(inout m, inout c, modIdx, inout interner)
     c.endTok = mv.toks.len
     trackMetaConsts(inout c, mv)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)
@@ -328,6 +332,7 @@ func registerWorkspace(
             inout interner
         )
     }
+    registerSyntheticSignatures(inout m, inout c, entryModIdx, inout interner)
 }
 
 func registerModuleSignatures(
@@ -436,6 +441,23 @@ func registerItemMethod(
     }
     const _ = c.itemLambda.set(idx, li)
 }
+func registerSyntheticSignatures(
+    inout m: KirModule,
+    inout c: LCtx,
+    entryModIdx: u32,
+    inout interner: Interner
+) ! Alloc {
+    for i in 0..c.items.len {
+        if i >= c.itemLambda.len() || c.itemLambda.asSlice()[i] != NO_VAL {
+            continue
+        }
+        let it = c.items[i]
+        if it.kind != HirItemKind.Func || it.ownerItemIdx == NO_ITEM {
+            continue
+        }
+        registerItemMethod(inout m, inout c, i.toU32(), it.bodyModIdx, entryModIdx, inout interner)
+    }
+}
 // ------------------------------------------------------------------ pass 3b
 func lowerModuleFunctions(
     inout m: KirModule,
@@ -447,9 +469,10 @@ func lowerModuleFunctions(
     if idx >= mods.len {
         return
     }
-    const mm = mods[idx]
-    const end = spanEnd(c, mm.itemStart, mm.itemCount)
-    for i in mm.itemStart..end {
+    for i in 0..c.items.len {
+        if c.items[i].bodyModIdx != modIdx {
+            continue
+        }
         if i >= c.itemLambda.len() {
             continue
         }
@@ -745,7 +768,7 @@ func lowerModuleMonoMethods(
         const e = c.mono.methods.asSlice()[i]
         if !e.lowered {
             const idx = e.methodItemIdx.toUsize()
-            if idx < c.items.len && c.items[idx].modIdx == modIdx {
+            if idx < c.items.len && c.items[idx].bodyModIdx == modIdx {
                 lowerOneMonoMethod(inout m, inout c, inout interner, i.toU32(), mv)
             }
         }
@@ -926,7 +949,10 @@ func lowerFunctionBodyWithPlan(
                     c.initFieldTy.push(TY_NONE)
                 }
                 if c.sfields[f].hasDefault {
-                    const fp = fieldPtr(inout m, inout c, c.initThisPtr, (f - owner.fieldStart).toU32(), true)
+                    let fp = fieldPtr(inout m, inout c, c.initThisPtr, (f - owner.fieldStart).toU32(), true)
+                    if owner.layoutKind == LAYOUT_BITFIELD {
+                        fp = fieldPtr(inout m, inout c, c.initThisPtr, 0, true)
+                    }
                     const fieldKir = fieldTyKir(inout m, inout c, fsema, 0)
                     c.emplaceDst = fp
                     const dv = lowerExprNode(
@@ -939,7 +965,11 @@ func lowerFunctionBodyWithPlan(
                     if c.emplaceDst != NO_VAL {
                         c.emplaceDst = NO_VAL
                         if dv.v != NO_VAL {
-                            if isAggregateKir(m, fieldKir) {
+                            if owner.layoutKind == LAYOUT_BITFIELD && c.sfields[f].bitWidth != 0 {
+                                let backingTy = fieldTypeAt(m, pointeeOf(m, thisTy), 0)
+                                let dst = withBitfield(placeEId(fieldKir, NO_VAL, fp, backingTy, true, fsema), it.ownerItemIdx, (f - owner.fieldStart).toU32())
+                                storeBitfieldValue(inout m, inout c, dst, dv)
+                            } else if isAggregateKir(m, fieldKir) {
                                 copyAggregate(inout m, inout c, fp, dv.v, pointeeOf(m, fieldKir))
                             } else if typeTagOf(m, fieldKir) == KTY_ARRAY {
                                 copyAggregate(inout m, inout c, fp, dv.v, fieldKir)

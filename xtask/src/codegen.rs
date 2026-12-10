@@ -789,6 +789,13 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "CasePayload",
     "CaseField",
     "BindingPattern",
+    "MixinDecl",
+    "ExtendDecl",
+    "UsesClause",
+    "RequiresClause",
+    "ImplementsClause",
+    "AttrArg",
+    "QualCallExpr",
     "Missing",
 ];
 
