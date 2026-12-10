@@ -61,6 +61,16 @@ pub struct DecodedKbc {
     pub proof: ProofCertSummary,
 }
 
+/// One RODATA delta extension (section 0x09): patches the delta at `index`
+/// with an alignment and function-address relocations. Absent from
+/// generation-26 containers, so decoding stays backward compatible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeltaExtension {
+    pub index: u32,
+    pub align: u32,
+    pub relocs: Vec<(u32, crate::ir::KirLambdaId)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KbcError {
     MalformedHeader(String),
@@ -226,7 +236,7 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
     let mut omega = None;
     let mut proof_counts = None;
     let mut deltas = None;
-    let mut delta_patches: Vec<(u32, u32, Vec<(u32, crate::ir::KirLambdaId)>)> = Vec::new();
+    let mut delta_patches: Vec<DeltaExtension> = Vec::new();
     for (id, _flags, offset, length) in entries {
         let offset = usize::try_from(offset)
             .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
@@ -278,7 +288,12 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
     if let Some(deltas) = deltas {
         omega.deltas = deltas;
     }
-    for (index, align, relocs) in delta_patches {
+    for DeltaExtension {
+        index,
+        align,
+        relocs,
+    } in delta_patches
+    {
         if index as usize >= omega.deltas.len() {
             return Err(KbcError::MalformedHeader(
                 "delta extension index out of range".into(),
@@ -408,9 +423,7 @@ fn encode_delta_extensions(omega: &Omega) -> Vec<u8> {
     output
 }
 
-fn decode_delta_extensions(
-    payload: &[u8],
-) -> Result<Vec<(u32, u32, Vec<(u32, crate::ir::KirLambdaId)>)>, KbcError> {
+fn decode_delta_extensions(payload: &[u8]) -> Result<Vec<DeltaExtension>, KbcError> {
     let mut reader = Reader::new(payload);
     let count = reader.u32()? as usize;
     let mut patches = Vec::with_capacity(count);
@@ -424,7 +437,11 @@ fn decode_delta_extensions(
             let lambda = read_idx(&mut reader)?;
             relocs.push((offset, lambda));
         }
-        patches.push((index, align, relocs));
+        patches.push(DeltaExtension {
+            index,
+            align,
+            relocs,
+        });
     }
     Ok(patches)
 }
