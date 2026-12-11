@@ -33,7 +33,8 @@ import sema.body { checkModuleBodies }
 import kir.types { KOP_CALL_INDIRECT, KOP_MEM_COPY, KirModule }
 import kir.lower { lowerProgramToKir }
 import kir.ctx { ModView }
-import kir.encode { encodeKbc2 }
+import kir.encode { encodeKbc2, encodeKbc3 }
+import kir.opt { optimizeKirModule }
 import fmt.format { formatSource }
 import app.loader {
     ingestDbFile,
@@ -1327,6 +1328,94 @@ func checkSealedDevirtAndVTable(inout interner: Interner): i32 ! Alloc {
     return 0
 }
 
+// Sprint 29: the optimizer must drop the dead function, promote the scalar
+// local out of its stack slot (fewer nodes), and KBC3 output must carry the
+// KBC3 magic while being smaller than KBC2 for the same raw module.
+func checkOptAndKbc3(inout interner: Interner): i32 ! Alloc {
+    const src = "module optself\nfunc deadFn(x: i32): i32 => x * 3 + 1\nexport func main(): i32 {\n    let x = 1\n    x = x + 2\n    let unused = 99\n    return x\n}\n"
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 410
+    }
+    if tree.errorCount > 0 {
+        return 411
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 412
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 413
+    }
+    let kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    let rawLambdas = kir.lambdaCount()
+    let rawNodes = kir.nodeCount()
+    const bytes2 = encodeKbc2(kir, interner, 0xFFFFFFFFFFFFFFFF)
+    defer {
+        (move bytes2).free()
+    }
+    const opt: KirModule = optimizeKirModule(inout kir, inout interner)
+    defer {
+        (move opt).free()
+    }
+    if opt.lambdaCount() >= rawLambdas {
+        return 414
+    }
+    if opt.nodeCount() >= rawNodes {
+        return 415
+    }
+    const bytes3 = encodeKbc3(opt, interner, 0xFFFFFFFFFFFFFFFF)
+    defer {
+        (move bytes3).free()
+    }
+    if bytes3.len() < 4 {
+        return 416
+    }
+    let b3 = bytes3.asSlice()
+    if b3[0].toU32() != 0x4B || b3[1].toU32() != 0x42 || b3[2].toU32() != 0x43 || b3[3].toU32() != 0x33 {
+        return 417
+    }
+    if bytes3.len() >= bytes2.len() {
+        return 418
+    }
+    return 0
+}
+
 func selftest(): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
@@ -1371,6 +1460,9 @@ func selftest(): i32 ! Alloc + Fs + Io {
     }
     if checkSealedDevirtAndVTable(inout interner) != 0 {
         return 97
+    }
+    if checkOptAndKbc3(inout interner) != 0 {
+        return 96
     }
     const hcResult = checkHierarchicalCst(inout interner)
     if hcResult != 0 {
