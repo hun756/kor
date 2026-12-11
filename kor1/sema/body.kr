@@ -660,14 +660,48 @@ func walkExprNode(
         c.initFieldBase = savedFieldBase
         // Silent-missing-import lock: a bare root that is neither a local,
         // a type, a module alias, nor a resolvable value is undefined (E0203).
-        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN {
+        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN && !tokIs(c.src, c.toks, c.nodes[baseId.toUsize()].firstTok, "super") {
             if findLocal(c, base.sym) >= c.localTop && !patBindContainsText(inout c, base.sym, inout interner) && !importAliasExists(c, base.sym) && !importedBySelector(c, base.sym) && findAnyTopItem(c, base.sym) == NO_ITEM && findNamed(c, base.sym, false) == NO_ITEM {
                 emitTok(inout c, .UnresolvedImport, base.sym, c.nodes[baseId.toUsize()].firstTok)
             }
         }
         const member = fieldNameSymOf(c, exprId, baseId)
+        if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && tokIs(c.src, c.toks, c.nodes[baseId.toUsize()].firstTok, "super") {
+            let supOwner = c.items[c.itemIdx.toUsize()].ownerItemIdx
+            let supItem: u32 = NO_ITEM
+            if supOwner != NO_ITEM && supOwner.toUsize() < c.items.len {
+                supItem = c.items[supOwner.toUsize()].superItemIdx
+            }
+            if supItem == NO_ITEM {
+                emitTok(inout c, .UnresolvedImport, member, node.firstTok)
+                return blankE()
+            }
+            if member == interner.intern("init") {
+                c.initSuperDone = true
+                if c.initOwnerItem.toUsize() < c.items.len {
+                    let inhOwner = c.items[c.initOwnerItem.toUsize()]
+                    let inhCount = inhOwner.ownFieldStart.toUsize() - inhOwner.fieldStart
+                    for hi in 0..inhCount {
+                        if hi < c.initFieldState.len() {
+                            let _ = c.initFieldState.set(hi, 1)
+                        }
+                    }
+                }
+            }
+            let sbase = blankE()
+            sbase.sym = c.thisSym
+            sbase.bare = true
+            sbase.placeRoot = true
+            return pathE(sbase, TY_UNKNOWN, member, supItem)
+        }
         if c.inInit && base.bare && base.sym == c.thisSym && member != 0 {
             const fIdx = thisFieldIndexOf(c, c.initOwnerItem, member)
+            if fIdx != NO_ITEM && !c.initSuperDone && c.initOwnerItem.toUsize() < c.items.len {
+                let iOwner = c.items[c.initOwnerItem.toUsize()]
+                if iOwner.superItemIdx != NO_ITEM && iOwner.ownFieldStart.toUsize() > iOwner.fieldStart && fIdx.toUsize() + iOwner.fieldStart < iOwner.ownFieldStart.toUsize() {
+                    emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
+                }
+            }
             if fIdx != NO_ITEM {
                 if fIdx.toUsize() < c.initFieldState.len() && c.initFieldState.asSlice()[fIdx.toUsize()] == 0 && c.initAssignField != fIdx {
                     emitTok(inout c, .UseBeforeInitComplete, member, node.firstTok)
@@ -4111,10 +4145,12 @@ func walkSwitchNode(
 }
 
 export func findPropItem(c: BCtx, owner: u32, nameSym: u32, flag: u8): u32 {
-    for i in 0..c.items.len {
-        let it = c.items[i]
+    let idxs = c.propItemIdxs.asSlice()
+    for j in 0..idxs.len {
+        let i = idxs[j]
+        let it = c.items[i.toUsize()]
         if it.ownerItemIdx == owner && it.nameSym == nameSym && (it.fnFlags & flag) != 0 {
-            return i.toU32()
+            return i
         }
     }
     return NO_ITEM
@@ -4250,6 +4286,12 @@ func checkFunctionBody(
         if c.inInit && !r.diverges && !allInitFieldsReady(c) {
             emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
         }
+        if c.inInit && !r.diverges && !c.initSuperDone && c.initOwnerItem.toUsize() < c.items.len {
+            let supEnd = c.items[c.initOwnerItem.toUsize()].superItemIdx
+            if supEnd != NO_ITEM && findMethodOf(c, supEnd, c.initSym) != NO_ITEM {
+                emitTok(inout c, .UseBeforeInitComplete, 0, funcNode.firstTok)
+            }
+        }
         return true
     }
     const arrowId = findChildKind(c.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
@@ -4285,6 +4327,12 @@ export func checkModuleBodies(
     }
     if nodes.len == 0 || toks.len == 0 {
         return
+    }
+    let propItemIdxs = List<u32>.new()
+    for pi in 0..items.len {
+        if (items[pi].fnFlags & (FN_PROP_GET | FN_PROP_YIELD)) != 0 {
+            propItemIdxs.push(pi.toU32())
+        }
     }
     let ctx = BCtx {
         src: src,
@@ -4352,6 +4400,7 @@ export func checkModuleBodies(
         initSym: interner.intern("__init"),
         initFieldState: List<u8>.new(),
         initAssignField: NO_ITEM,
+        initSuperDone: false,
         capBarrier: -1,
         capCloId: 0xFFFFFFFF,
         capIsMove: false,
@@ -4362,6 +4411,7 @@ export func checkModuleBodies(
         cloIsLinear: prog.cloIsLinear.asSlice(),
         cloCalled: List<u32>.new(),
         yieldInoutDepth: 0,
+        propItemIdxs: propItemIdxs,
         loopLbl: List<u32>.new(),
         loopBrkTy: List<u32>.new(),
         expectedFnTy: TY_NONE
@@ -4386,6 +4436,7 @@ export func checkModuleBodies(
         ctx.depth = 0
         ctx.inInit = false
         ctx.initFieldState.clear()
+        ctx.initSuperDone = false
         ctx.projectionActive = false
         ctx.fnDeclaredEff = items[k].declaredEff
         ctx.fnErrTy = items[k].errTy

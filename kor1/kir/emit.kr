@@ -54,6 +54,7 @@ import kir.ctx {
     slotP,
     slotPut,
     structOwner,
+    needsVptrHeader,
     typeRecOf,
     typeTagOf,
     u8Of,
@@ -65,11 +66,12 @@ import kir.ctx {
     withSym,
 }
 
-import hir.types { LAYOUT_PACKED }
+import hir.types { LAYOUT_BITFIELD, LAYOUT_PACKED }
 
 import kir.layout {
     alignUp,
     fieldOffsetOf,
+    fieldCountOf,
     typeAlignOf,
     typeSizeOf,
 }
@@ -246,6 +248,15 @@ func hashTypeRec(r: KirTypeRec): u32 {
     h = mixU32(h, (r.w & 0xFFFFFFFF).toU32())
     h = mixU32(h, (r.w >> 32).toU32())
     h = mixU32(h, r.nameSym)
+    h = mixU32(h, r.listAStart)
+    h = mixU32(h, r.listACount)
+    h = mixU32(h, r.listBStart)
+    h = mixU32(h, r.listBCount)
+    h = mixU32(h, r.listCStart)
+    h = mixU32(h, r.listCCount)
+    h = mixU32(h, r.layoutKind)
+    h = mixU32(h, if r.cacheAligned { 1 } else { 0 })
+    h = mixU32(h, r.explicitAlign)
     return h
 }
 
@@ -1348,6 +1359,20 @@ export func coerce(inout m: KirModule, inout c: LCtx, e: EVal, want: u32): u32 !
     ) == e.ty {
         return e.v
     }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && isAggregateKir(m, e.ty) {
+        let srcPtr = if e.ptr != NO_VAL {
+            e.ptr
+        } else {
+            e.v
+        }
+        if srcPtr != NO_VAL {
+            let casted = castPtr(inout m, inout c, srcPtr, want)
+            if casted != NO_VAL {
+                return casted
+            }
+            return srcPtr
+        }
+    }
     if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_PTR {
         if pointeeOf(m, want) == pointeeOf(m, e.ty) && !ptrIsMut(m, want) {
             return castPtr(inout m, inout c, e.v, want)
@@ -1985,7 +2010,15 @@ export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! All
         if e.v == NO_VAL {
             return
         }
-        copyAggregate(inout m, inout c, p, e.v, elemTy(c, i))
+        let srcPtr = e.v
+        const dstPtrTy = valueType(m, p)
+        if valueType(m, srcPtr) != dstPtrTy {
+            let casted2 = castPtr(inout m, inout c, srcPtr, dstPtrTy)
+            if casted2 != NO_VAL {
+                srcPtr = casted2
+            }
+        }
+        copyAggregate(inout m, inout c, p, srcPtr, elemTy(c, i))
         return
     }
     if kind == SK_SLICE {
@@ -2239,7 +2272,7 @@ export func castPtr(inout m: KirModule, inout c: LCtx, p: u32, dstPtrTy: u32): u
 // `fields[imm1]` (verify/ops_agg.rs:119-133) — a caller-supplied pair could only
 // ever be a source of drift. `isMut` overrides the propagated mutability only in
 // the narrowing direction; promoting ro to rw would fail.
-export func fieldPtr(
+export func fieldPtrRaw(
     inout m: KirModule,
     inout c: LCtx,
     basePtr: u32,
@@ -2286,6 +2319,39 @@ export func fieldPtr(
         NO_TY
     )
     return valOf(inout m, node, 0)
+}
+
+// Sema field index -> Kir field index: classes carrying a vtable header
+// (MOD_THIN or virtual slots, own or inherited) prepend one pointer field,
+// so every user field shifts by one. Mono types have no header (their
+// field count matches the sema count, which the guard rejects).
+export func fieldPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    basePtr: u32,
+    fieldIndex: u32,
+    isMut: bool
+): u32 ! Alloc {
+    if basePtr == NO_VAL {
+        return NO_VAL
+    }
+    const baseTy = valueType(m, basePtr)
+    const structTy = pointeeOf(m, baseTy)
+    if structTy != NO_TY {
+        const owner = structOwner(m, c, structTy)
+        if owner != NO_ITEM && owner.toUsize() < c.items.len && needsVptrHeader(c, owner) {
+            let oit = c.items[owner.toUsize()]
+            if oit.layoutKind != LAYOUT_BITFIELD && fieldCountOf(m, structTy).toUsize() == oit.fieldCount + 1 {
+                return fieldPtrRaw(inout m, inout c, basePtr, fieldIndex + 1, isMut)
+            }
+        }
+    }
+    return fieldPtrRaw(inout m, inout c, basePtr, fieldIndex, isMut)
+}
+
+// Address of the vptr header slot (Kir field 0) of a header-carrying class.
+export func headerPtr(inout m: KirModule, inout c: LCtx, basePtr: u32): u32 ! Alloc {
+    return fieldPtrRaw(inout m, inout c, basePtr, 0, true)
 }
 
 // ElemPtr verifies the index as strictly Usize and, when the pointee is an Array,

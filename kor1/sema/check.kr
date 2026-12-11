@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.check
 
-import hir.types { BF_MSB, FN_INIT, HirItemKind, LAYOUT_BITFIELD, MOD_PINNED }
+import hir.types { BF_MSB, FN_INIT, FN_OVERRIDE, FN_VIRTUAL, HirItemKind, LAYOUT_BITFIELD, MOD_FINAL, MOD_OPEN, MOD_PINNED, MOD_SEALED }
 
 import sema.diag {
     DiagKind,
@@ -36,6 +36,7 @@ import sema.model {
     firstContainedTypeRef,
     importedTargetHasType,
     isContainerKind,
+    isSubclassOf,
     itemWithAliasTy,
     itemWithErrTy,
     itemWithFieldSpan,
@@ -701,6 +702,400 @@ func pkgOfName(name: Str): Str {
     return name
 }
 
+func overrideSigMatches(prog: SemaProgram, childIdx: u32, parentIdx: u32): bool {
+    let items = prog.items.asSlice()
+    let cit = items[childIdx.toUsize()]
+    let pit = items[parentIdx.toUsize()]
+    if cit.paramCount != pit.paramCount {
+        return false
+    }
+    if cit.errTy != pit.errTy {
+        return false
+    }
+    if (cit.declaredEff & ~pit.declaredEff) != 0 {
+        return false
+    }
+    if cit.retTy != pit.retTy && !tyCompatible(prog.pool, pit.retTy, cit.retTy) {
+        return false
+    }
+    let params = prog.params.asSlice()
+    for k in 0..cit.paramCount {
+        let ct = params[cit.paramStart + k].tyId
+        let pt = params[pit.paramStart + k].tyId
+        if ct != pt && !tyCompatible(prog.pool, pt, ct) {
+            return false
+        }
+    }
+    return true
+}
+
+// Single-inheritance resolution (RFC-0004): `class D: Base` records Base as
+// the superclass (Interface targets stay plain conformance), validates the
+// open/sealed/final policy, flattens inherited fields to a prefix of the
+// derived field span, assigns virtual slots root-to-leaf and copies
+// non-overridden ancestor methods onto the derived class.
+func expandInheritanceAndVTables(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let origCount = prog.items.len()
+    if prog.conformOwner.len() == 0 {
+        return
+    }
+    let co = prog.conformOwner.asSlice()
+    let ci = prog.conformIface.asSlice()
+    for oi in 0..origCount {
+        let oit = prog.items.asSlice()[oi]
+        if oit.kind != HirItemKind.Class && oit.kind != HirItemKind.LinearClass {
+            continue
+        }
+        let cand: u32 = NO_ITEM
+        let candCount: u32 = 0
+        for pi in 0..co.len {
+            if co[pi] != oi.toU32() || pi >= ci.len {
+                continue
+            }
+            let tgt = findTypeItem(prog, oit.modIdx, ci[pi])
+            if tgt == NO_ITEM {
+                continue
+            }
+            let tit = prog.items.asSlice()[tgt.toUsize()]
+            if tit.kind == HirItemKind.Class || tit.kind == HirItemKind.LinearClass {
+                candCount += 1
+                cand = tgt
+            }
+        }
+        if candCount == 0 {
+            continue
+        }
+        let tit2 = prog.items.asSlice()[cand.toUsize()]
+        let bad = candCount > 1 || (tit2.classMods & MOD_FINAL) != 0 || (tit2.classMods & (MOD_OPEN | MOD_SEALED)) == 0 || tit2.kind == HirItemKind.LinearClass
+        let sealedBad = false
+        if (tit2.classMods & MOD_SEALED) != 0 {
+            let sPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[oit.modIdx.toUsize()].modSym))
+            let tPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[tit2.modIdx.toUsize()].modSym))
+            if !strEq(sPkg, tPkg) {
+                sealedBad = true
+            }
+        }
+        if bad || sealedBad {
+            diags.push(SemaDiag {
+                    kind: .InheritFromFinalClass,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: oit.nameSym,
+                    tokStart: oit.tokStart
+                })
+            continue
+        }
+        if (tit2.classMods & MOD_PINNED) != 0 && (oit.classMods & MOD_PINNED) == 0 {
+            diags.push(SemaDiag {
+                    kind: .PinnedFieldInUnpinned,
+                    modSym: modSymOfItem(prog, oit),
+                    subjectSym: oit.nameSym,
+                    tokStart: oit.tokStart
+                })
+            continue
+        }
+        let cur = prog.items.asSlice()[oi]
+        cur.superItemIdx = cand
+        let _ = prog.items.set(oi, cur)
+        prog.subParentItem.push(cand)
+        prog.subChildItem.push(oi.toU32())
+    }
+    let anySuper = false
+    for oi in 0..origCount {
+        let sup0 = prog.items.asSlice()[oi].superItemIdx
+        if sup0 == NO_ITEM {
+            continue
+        }
+        anySuper = true
+        let cur = sup0
+        let steps: usize = 0
+        let cyclic = false
+        while cur != NO_ITEM {
+            if steps > origCount {
+                break
+            }
+            if cur == oi.toU32() {
+                cyclic = true
+                break
+            }
+            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
+            steps += 1
+        }
+        if cyclic {
+            let oit2 = prog.items.asSlice()[oi]
+            diags.push(SemaDiag {
+                    kind: .CyclicDefinition,
+                    modSym: modSymOfItem(prog, oit2),
+                    subjectSym: oit2.nameSym,
+                    tokStart: oit2.tokStart
+                })
+            let cur2 = prog.items.asSlice()[oi]
+            cur2.superItemIdx = NO_ITEM
+            let _ = prog.items.set(oi, cur2)
+        }
+    }
+    if !anySuper {
+        return
+    }
+    let order = List<u32>.new()
+    defer {
+        (move order).free()
+    }
+    let placed = List<u8>.withCapacity(origCount)
+    defer {
+        (move placed).free()
+    }
+    for i in 0..origCount {
+        placed.push(0)
+    }
+    for oi in 0..origCount {
+        let chain = List<u32>.new()
+        let cur = oi.toU32()
+        let hops: usize = 0
+        while cur != NO_ITEM {
+            if placed.asSlice()[cur.toUsize()] != 0 {
+                break
+            }
+            if hops > origCount {
+                break
+            }
+            chain.push(cur)
+            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
+            hops += 1
+        }
+        let ci2 = chain.len()
+        while ci2 > 0 {
+            ci2 -= 1
+            let n = chain.asSlice()[ci2]
+            if placed.asSlice()[n.toUsize()] == 0 {
+                let _ = placed.set(n.toUsize(), 1)
+                order.push(n)
+            }
+        }
+        (move chain).free()
+    }
+    let oldStarts = List<u32>.withCapacity(origCount)
+    defer {
+        (move oldStarts).free()
+    }
+    let oldCounts = List<u32>.withCapacity(origCount)
+    defer {
+        (move oldCounts).free()
+    }
+    let oldOwnStarts = List<u32>.withCapacity(origCount)
+    defer {
+        (move oldOwnStarts).free()
+    }
+    for i in 0..origCount {
+        let it2 = prog.items.asSlice()[i]
+        oldStarts.push(it2.fieldStart.toU32())
+        oldCounts.push(it2.fieldCount.toU32())
+        oldOwnStarts.push(it2.ownFieldStart)
+    }
+    let appendStart = List<u32>.withCapacity(origCount)
+    defer {
+        (move appendStart).free()
+    }
+    for oi in 0..origCount {
+        appendStart.push(prog.fields.len().toU32())
+        let oit3 = prog.items.asSlice()[oi]
+        if oit3.kind != HirItemKind.Class && oit3.kind != HirItemKind.LinearClass {
+            continue
+        }
+        if oit3.superItemIdx == NO_ITEM {
+            continue
+        }
+        let chain2 = List<u32>.new()
+        let cur = oit3.superItemIdx
+        let hops: usize = 0
+        while cur != NO_ITEM {
+            if hops > origCount {
+                break
+            }
+            chain2.push(cur)
+            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
+            hops += 1
+        }
+        let ai = chain2.len()
+        while ai > 0 {
+            ai -= 1
+            let anc = chain2.asSlice()[ai]
+            let ast = oldStarts.asSlice()[anc.toUsize()].toUsize()
+            let aen = ast + oldCounts.asSlice()[anc.toUsize()].toUsize()
+            for f in ast..aen {
+                if f < prog.fields.len() {
+                    let fv = prog.fields.asSlice()[f]
+                    prog.fields.push(fv)
+                }
+            }
+        }
+        (move chain2).free()
+    }
+    let totalFields = prog.fields.len()
+    let srcOf = List<u32>.withCapacity(totalFields)
+    defer {
+        (move srcOf).free()
+    }
+    for i in 0..totalFields {
+        srcOf.push(i.toU32())
+    }
+    let newCursor: usize = 0
+    for oi in 0..origCount {
+        let ost = oldStarts.asSlice()[oi].toUsize()
+        let ocnt = oldCounts.asSlice()[oi].toUsize()
+        let appStart = appendStart.asSlice()[oi].toUsize()
+        let appEnd = if oi + 1 < origCount {
+            appendStart.asSlice()[oi + 1].toUsize()
+        } else {
+            totalFields
+        }
+        let appCount = appEnd - appStart
+        for k in 0..appCount {
+            let _ = srcOf.set(newCursor + k, (appStart + k).toU32())
+        }
+        for k in 0..ocnt {
+            let _ = srcOf.set(newCursor + appCount + k, (ost + k).toU32())
+        }
+        let cur = prog.items.asSlice()[oi]
+        cur.fieldStart = newCursor
+        cur.fieldCount = ocnt + appCount
+        if cur.superItemIdx != NO_ITEM {
+            cur.ownFieldStart = (newCursor + appCount).toU32()
+            cur.ownFieldCount = ocnt.toU32()
+        }
+        let _ = prog.items.set(oi, cur)
+        newCursor += ocnt + appCount
+    }
+    let visited = List<u8>.withCapacity(totalFields)
+    defer {
+        (move visited).free()
+    }
+    for i in 0..totalFields {
+        visited.push(0)
+    }
+    for i in 0..totalFields {
+        if visited.asSlice()[i] != 0 {
+            continue
+        }
+        let temp = prog.fields.asSlice()[i]
+        let curPos: usize = i
+        loop {
+            let s = srcOf.asSlice()[curPos].toUsize()
+            let _ = visited.set(curPos, 1)
+            if s == i {
+                let _ = prog.fields.set(curPos, temp)
+                break
+            }
+            let nextVal = prog.fields.asSlice()[s]
+            let _ = prog.fields.set(curPos, nextVal)
+            curPos = s
+        }
+    }
+    let initSym = interner.intern("__init")
+    let destroySym = interner.intern("__destroy")
+    for oi in 0..order.len() {
+        let clsIdx = order.asSlice()[oi]
+        let oit4 = prog.items.asSlice()[clsIdx.toUsize()]
+        if oit4.kind != HirItemKind.Class && oit4.kind != HirItemKind.LinearClass {
+            continue
+        }
+        let parent = oit4.superItemIdx
+        let nextSlot: u32 = if parent != NO_ITEM {
+            prog.items.asSlice()[parent.toUsize()].vtableSlotCount
+        } else {
+            0
+        }
+        for mi in 0..origCount {
+            let mit = prog.items.asSlice()[mi]
+            if mit.ownerItemIdx != clsIdx || mit.kind != HirItemKind.Func {
+                continue
+            }
+            let isVirt = (mit.fnFlags & FN_VIRTUAL) != 0
+            let isOver = (mit.fnFlags & FN_OVERRIDE) != 0
+            if !isVirt && !isOver {
+                continue
+            }
+            if isOver {
+                let anc = parent
+                let slot: u32 = NO_ITEM
+                let ancMeth: u32 = NO_ITEM
+                let hops: usize = 0
+                while anc != NO_ITEM {
+                    if slot != NO_ITEM {
+                        break
+                    }
+                    if hops > origCount {
+                        break
+                    }
+                    for ai in 0..origCount {
+                        let ait = prog.items.asSlice()[ai]
+                        if ait.ownerItemIdx == anc && ait.kind == HirItemKind.Func && ait.nameSym == mit.nameSym && ait.vtableSlotIdx != NO_ITEM {
+                            slot = ait.vtableSlotIdx
+                            ancMeth = ai.toU32()
+                            break
+                        }
+                    }
+                    if slot == NO_ITEM {
+                        anc = prog.items.asSlice()[anc.toUsize()].superItemIdx
+                    }
+                    hops += 1
+                }
+                if slot == NO_ITEM || ancMeth == NO_ITEM {
+                    diags.push(SemaDiag {
+                            kind: .TypeMismatch,
+                            modSym: modSymOfItem(prog, mit),
+                            subjectSym: mit.nameSym,
+                            tokStart: mit.tokStart
+                        })
+                    continue
+                }
+                if !overrideSigMatches(prog, mi.toU32(), ancMeth) {
+                    diags.push(SemaDiag {
+                            kind: .TypeMismatch,
+                            modSym: modSymOfItem(prog, mit),
+                            subjectSym: mit.nameSym,
+                            tokStart: mit.tokStart
+                        })
+                    continue
+                }
+                let m2 = prog.items.asSlice()[mi]
+                m2.vtableSlotIdx = slot
+                let _ = prog.items.set(mi, m2)
+            } else {
+                let m2 = prog.items.asSlice()[mi]
+                m2.vtableSlotIdx = nextSlot
+                let _ = prog.items.set(mi, m2)
+                nextSlot += 1
+            }
+        }
+        let cls2 = prog.items.asSlice()[clsIdx.toUsize()]
+        cls2.vtableSlotCount = nextSlot
+        let _ = prog.items.set(clsIdx.toUsize(), cls2)
+        if parent != NO_ITEM {
+            let anc2 = parent
+            let hops2: usize = 0
+            while anc2 != NO_ITEM {
+                if hops2 > origCount {
+                    break
+                }
+                let ait2 = prog.items.asSlice()[anc2.toUsize()]
+                for ai in 0..origCount {
+                    let ait3 = prog.items.asSlice()[ai]
+                    if ait3.ownerItemIdx == anc2 && ait3.kind == HirItemKind.Func && ait3.nameSym != initSym && ait3.nameSym != destroySym && !hasMethodNow(prog, clsIdx, ait3.nameSym) {
+                        prog.items.push(itemWithOwnerBody(ait3, clsIdx, oit4.modIdx, ait2.modIdx))
+                    }
+                }
+                anc2 = prog.items.asSlice()[anc2.toUsize()].superItemIdx
+                hops2 += 1
+            }
+        }
+    }
+    buildProgramIndices(inout prog)
+}
+
 func expandMixinsAndExtends(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -818,10 +1213,15 @@ func expandMixinsAndExtends(
     defer {
         (move oldCounts).free()
     }
+    let oldOwnStarts = List<u32>.withCapacity(origCount)
+    defer {
+        (move oldOwnStarts).free()
+    }
     for i in 0..origCount {
         let it2 = prog.items.asSlice()[i]
         oldStarts.push(it2.fieldStart.toU32())
         oldCounts.push(it2.fieldCount.toU32())
+        oldOwnStarts.push(it2.ownFieldStart.toU32())
     }
     for oi in 0..origCount {
         let oit2 = prog.items.asSlice()[oi]
@@ -925,7 +1325,12 @@ func expandMixinsAndExtends(
             let _ = srcOf.set(newCursor + ocnt + k, (appStart + k).toU32())
         }
         let cur = prog.items.asSlice()[oi]
-        let _ = prog.items.set(oi, itemWithFieldSpan(cur, newCursor, ocnt + appCount))
+        cur.fieldStart = newCursor
+        cur.fieldCount = ocnt + appCount
+        if cur.superItemIdx != NO_ITEM && oldOwnStarts.asSlice()[oi].toUsize() >= ost {
+            cur.ownFieldStart = (newCursor + (oldOwnStarts.asSlice()[oi].toUsize() - ost)).toU32()
+        }
+        let _ = prog.items.set(oi, cur)
         newCursor += ocnt + appCount
     }
     let visited = List<u8>.withCapacity(totalFields)
@@ -2139,6 +2544,58 @@ export func resolveTypeRefSpec(
         }
         return prog.pool.internFnType(fargs.asSlice(), fret, 0, TY_NONE)
     }
+    if spec.isPoly {
+        if spec.argCount == 0 {
+            return TY_UNKNOWN
+        }
+        let innerIdx = prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()
+        if innerIdx >= prog.typeSpecs.len() {
+            return TY_UNKNOWN
+        }
+        let innerSpec = prog.typeSpecs.asSlice()[innerIdx]
+        let innerTy = resolveTypeRefSpec(
+            inout prog,
+            modIdx,
+            innerSpec,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            inout interner
+        )
+        if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
+            return TY_UNKNOWN
+        }
+        let ik = prog.pool.get(innerTy).kind
+        if ik != .Aggregate && ik != .GenericApp {
+            return TY_UNKNOWN
+        }
+        return prog.pool.intern(namedTy(.Poly, prog.pool.get(innerTy).data))
+    }
+    if spec.isThin {
+        if spec.argCount == 0 {
+            return TY_UNKNOWN
+        }
+        let innerIdx2 = prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()
+        if innerIdx2 >= prog.typeSpecs.len() {
+            return TY_UNKNOWN
+        }
+        let innerSpec2 = prog.typeSpecs.asSlice()[innerIdx2]
+        let innerTy2 = resolveTypeRefSpec(
+            inout prog,
+            modIdx,
+            innerSpec2,
+            ownerGenericStart,
+            ownerGenericCount,
+            itemGenericStart,
+            itemGenericCount,
+            inout interner
+        )
+        if innerTy2 == TY_NONE || innerTy2 == TY_UNKNOWN {
+            return TY_UNKNOWN
+        }
+        return prog.pool.intern(wrappedTy(.Ptr, innerTy2, 0, false))
+    }
     if spec.baseSym == 0 {
         return TY_UNKNOWN
     }
@@ -2515,6 +2972,7 @@ export func checkWorkspace(
     checkParamRules(inout prog, inout interner, inout diags)
     nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
+    expandInheritanceAndVTables(inout prog, inout interner, inout diags)
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
     checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
