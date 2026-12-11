@@ -555,7 +555,8 @@ export class LCtx {
     export initThisPtr: u32
     export initOwnerItem: u32
     export initFieldFlag: List<u32>
-    export initFieldTy: List<TyId> // Field index of the plain-`=` this.f assignment
+    export initFieldTy: List<TyId> // Bool slot set once `super.init(...)` returns successfully in the current fallible init; the rollback path drops the completed Base subobject only when it is armed (Sprint 31 §1.2).
+    export initSuperDoneSlot: u32 // Field index of the plain-`=` this.f assignment
     // currently being lowered (NO_ITEM when none); set by the BinaryExpr walk.
     export assignFieldIdx: u32 // Lazy index of FN_PROP_YIELD items for findPropYieldItemKir (built on first use; empty when the program declares no yield accessors).
     export propYieldIdxs: List<u32>
@@ -739,6 +740,7 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
         initOwnerItem: NO_ITEM,
         initFieldFlag: List<u32>.new(),
         initFieldTy: List<TyId>.new(),
+        initSuperDoneSlot: NO_SLOT,
         assignFieldIdx: NO_ITEM,
         propYieldIdxs: List<u32>.new(),
         propYieldReady: false
@@ -862,6 +864,8 @@ export func u8Of(c: LCtx): u32 => scalarOf(c, KTY_U8)
 export func u32Of(c: LCtx): u32 => scalarOf(c, KTY_U32)
 
 export func usizeOf(c: LCtx): u32 => scalarOf(c, KTY_USIZE)
+
+export func f32Of(c: LCtx): u32 => scalarOf(c, KTY_F32)
 
 export func f64Of(c: LCtx): u32 => scalarOf(c, KTY_F64)
 
@@ -990,6 +994,89 @@ export func f64FromDecimal(digitsIn: u64, exp10In: i32): u64 ! Alloc {
     const biased = (e2 + 1023).toU64()
     return (biased << 52) + frac
 }
+
+// Round-to-nearest-even right shift for the f32/f64 bit converters below.
+func rneShift(m: u64, shift: u32): u64 {
+    if shift == 0 {
+        return m
+    }
+    if shift >= 64 {
+        return 0
+    }
+    let q = m >> shift.toU64()
+    let one: u64 = 1
+    let mask: u64 = (one << shift.toU64()) - one
+    let rem = m & mask
+    let half: u64 = one << (shift - 1).toU64()
+    if rem > half || (rem == half && (q & one) == one) {
+        q += 1
+    }
+    return q
+}
+
+// IEEE-754 binary64 bits -> binary32 bits (returned in the low 32 bits).
+// The Rust codegen reads ConstFloat f32 values from the low 32 bits of `lo`
+// (crates/kor-codegen-cranelift arith.rs:48), so kor1 must encode narrowed
+// literals itself; there is no f64->f32 cast opcode. Subnormal f64 inputs
+// flush to zero, which is exact for every ordinary decimal literal.
+export func f32BitsFromF64(bits: u64): u64 {
+    let sign: u64 = (bits >> 63) & 1
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & 0xFFFFFFFFFFFFF
+    if exp == 0x7FF {
+        return (sign << 31) | 0x7F800000 | ((frac >> 29) & 0x7FFFFF)
+    }
+    if exp == 0 {
+        return sign << 31
+    }
+    let e: i32 = exp.toI32() - 1023 + 127
+    let mant: u64 = frac | 0x10000000000000
+    if e >= 255 {
+        return (sign << 31) | 0x7F800000
+    }
+    if e <= 0 {
+        let shift: u32 = (30 - e).toU32()
+        let q = rneShift(mant, shift)
+        if q >= 0x800000 {
+            return (sign << 31) | 0x800000
+        }
+        return (sign << 31) | q
+    }
+    let q2 = rneShift(mant, 29)
+    if q2 >= 0x1000000 {
+        let e2 = e + 1
+        if e2 >= 255 {
+            return (sign << 31) | 0x7F800000
+        }
+        return (sign << 31) | (e2.toU64() << 23) | ((q2 >> 1) & 0x7FFFFF)
+    }
+    return (sign << 31) | (e.toU64() << 23) | (q2 & 0x7FFFFF)
+}
+
+// IEEE-754 binary32 bits (low 32) -> binary64 bits.
+export func f64BitsFromF32(bits32: u64): u64 {
+    let sign: u64 = (bits32 >> 31) & 1
+    let exp = (bits32 >> 23) & 0xFF
+    let frac = bits32 & 0x7FFFFF
+    if exp == 0xFF {
+        return (sign << 63) | 0x7FF0000000000000 | (frac << 29)
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign << 63
+        }
+        let m = frac
+        let hiddenBit: u64 = 0x800000
+        let e: i32 = -126
+        while (m & hiddenBit) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        return (sign << 63) | ((e + 1023).toU64() << 52) | ((m & 0x7FFFFF) << 29)
+    }
+    return (sign << 63) | ((exp.toI32() + 896).toU64() << 52) | (frac << 29)
+}
+
 export func scalarOf(c: LCtx, tag: u32): u32 {
     const sl = c.scalars.asSlice()
     if tag.toUsize() >= sl.len {
@@ -1321,6 +1408,7 @@ export func resetFrame(
     c.initOwnerItem = NO_ITEM
     c.initFieldFlag.clear()
     c.initFieldTy.clear()
+    c.initSuperDoneSlot = NO_SLOT
     c.assignFieldIdx = NO_ITEM
     c.errTy = NO_TY
     c.errFlag = NO_SLOT

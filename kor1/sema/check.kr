@@ -740,6 +740,51 @@ func expandInheritanceAndVTables(
     inout diags: List<SemaDiag>
 ) ! Alloc {
     let origCount = prog.items.len()
+    // Orthogonal ClassMod validity matrix (RFC-0004 §2.1, Sprint 31):
+    // open/sealed/final are mutually exclusive (at most one), linear classes
+    // are implicitly final (open/sealed + linear rejected), and pinned/open/
+    // linear/final/thin are all rejected on structs (sealed struct ADT keeps
+    // SEALED). Inlined here (no new item) because item-index shifts in this
+    // module break call-gain resolution for query.db slotAt callers.
+    for mxI in 0..origCount {
+        let mxIt = prog.items.asSlice()[mxI]
+        let mxMods = mxIt.classMods
+        let mxBad: bool = false
+        if mxIt.kind == HirItemKind.Class || mxIt.kind == HirItemKind.LinearClass {
+            let mxInh: u32 = 0
+            if (mxMods & MOD_OPEN) != 0 {
+                mxInh += 1
+            }
+            if (mxMods & MOD_SEALED) != 0 {
+                mxInh += 1
+            }
+            if (mxMods & MOD_FINAL) != 0 {
+                mxInh += 1
+            }
+            if mxInh > 1 {
+                mxBad = true
+            }
+            if mxIt.kind == HirItemKind.LinearClass && (mxMods & (MOD_OPEN | MOD_SEALED)) != 0 {
+                mxBad = true
+            }
+        } else if mxIt.kind == HirItemKind.Struct || mxIt.kind == HirItemKind.ViewStruct {
+            if (mxMods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN)) != 0 {
+                mxBad = true
+            }
+        } else if mxIt.kind == HirItemKind.SealedStruct {
+            if (mxMods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN)) != 0 {
+                mxBad = true
+            }
+        }
+        if mxBad {
+            diags.push(SemaDiag {
+                    kind: .InheritFromFinalClass,
+                    modSym: modSymOfItem(prog, mxIt),
+                    subjectSym: mxIt.nameSym,
+                    tokStart: mxIt.tokStart
+                })
+        }
+    }
     if prog.conformOwner.len() == 0 {
         return
     }
@@ -2972,8 +3017,11 @@ export func checkWorkspace(
     checkParamRules(inout prog, inout interner, inout diags)
     nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
-    expandInheritanceAndVTables(inout prog, inout interner, inout diags)
+    // Mixins expand first (Sprint 31 §2.5): inheritance flattening must copy
+    // the superclass's full field span including its mixin-appended fields,
+    // otherwise derived layouts miss the base mixin prefix entirely.
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
+    expandInheritanceAndVTables(inout prog, inout interner, inout diags)
     checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)
