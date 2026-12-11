@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, unsafe_code)]
 
 use kor_codegen_cranelift::{CodegenError, compile_jit, emit_object};
 use kor_kir::{CallingConv, KirBuilder, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Omega};
@@ -2277,4 +2277,38 @@ fn kbc_delta_extensions_roundtrip() {
     assert_eq!(delta.align, 8);
     assert_eq!(delta.relocs, vec![(0, inc)]);
     assert_eq!(delta.bytes, vec![0u8; 8]);
+}
+
+fn many_lambdas_module(count: usize) -> Omega {
+    let mut builder = KirBuilder::new("many");
+    let i32_ty = builder.ty_i32();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    for index in 0..count {
+        let root = builder.begin_region(vec![]).unwrap();
+        let a = builder.emit_const_int(i32_ty, 40).unwrap();
+        let b = builder.emit_const_int(i32_ty, 2).unwrap();
+        let result = builder.emit_add_exact(i32_ty, a, b).unwrap();
+        builder.finish_region(root, vec![result]).unwrap();
+        let draft = builder.begin_lambda(format!("f{index}"), sig, CallingConv::Kor);
+        builder.finish_lambda(draft, root);
+    }
+    builder.finish()
+}
+
+#[test]
+fn parallel_object_and_jit_match_serial() {
+    let omega = many_lambdas_module(32);
+    // SAFETY: test-local env mutation, restored below; other tests in this
+    // binary are thread-count agnostic (results are identical either way).
+    unsafe { std::env::set_var("KOR_COMPILE_THREADS", "1") };
+    let serial_object = emit_object(&omega).unwrap();
+    let serial_jit = compile_jit(&omega).unwrap();
+    assert_eq!(serial_jit.call_i32_0("f7").unwrap(), 42);
+    unsafe { std::env::set_var("KOR_COMPILE_THREADS", "8") };
+    let parallel_object = emit_object(&omega).unwrap();
+    let parallel_jit = compile_jit(&omega).unwrap();
+    assert_eq!(parallel_jit.call_i32_0("f7").unwrap(), 42);
+    assert_eq!(parallel_jit.call_i32_0("f31").unwrap(), 42);
+    assert_eq!(serial_object, parallel_object);
+    unsafe { std::env::remove_var("KOR_COMPILE_THREADS") };
 }
