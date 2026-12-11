@@ -1480,7 +1480,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Ten layers since the `query` layer joined; sixteen ceilings are the eight
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
     assert_eq!(ws_tokens.get(1), Some(&"10"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"47"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"48"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1619,10 +1619,10 @@ fn checks_workspaces_with_kor1_sema() {
     let stdout = kor1_stdout(&check);
     let tokens = stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
-    // `moduleCount` is the transitively loaded set, not the manifest size: the twelve
+    // `moduleCount` is the transitively loaded set, not the manifest size: the thirteen
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
     // through its own.
-    assert_eq!(tokens.get(1), Some(&"47"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"48"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2377,8 +2377,10 @@ fn emits_and_runs_stage1_kir_programs() {
             .output()
             .unwrap();
         assert!(verify.status.success(), "{name}: {verify:?}");
+        let verify_stdout = String::from_utf8_lossy(&verify.stdout);
         assert!(
-            String::from_utf8_lossy(&verify.stdout).contains("OK: KBC2 verified"),
+            verify_stdout.contains("OK: KBC2 verified")
+                || verify_stdout.contains("OK: KBC3 verified"),
             "{name}: {verify:?}"
         );
 
