@@ -19,6 +19,7 @@ import kir.ctx {
     SK_OPT_AGG,
     SK_SCALAR,
     SK_SLICE,
+    SK_SSA,
     VarDecl,
     arrayElemOf,
     arrayLenOf,
@@ -51,6 +52,8 @@ import kir.ctx {
     slotAuxTypeOf,
     slotDeclOf,
     slotKindOf,
+    bindPush,
+    setSlotDecl,
     slotP,
     slotPut,
     structOwner,
@@ -67,6 +70,11 @@ import kir.ctx {
 }
 
 import hir.types { LAYOUT_BITFIELD, LAYOUT_PACKED }
+
+import syntax.parser_core {
+    skipTrivia,
+    tokIs
+}
 
 import kir.layout {
     alignUp,
@@ -1604,7 +1612,121 @@ export func allocSlotIdx(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32): 
     return idx
 }
 
+// Direct-SSA const local: reserves a slot-table entry whose slotAux holds
+// the initializer's value id. No StackSlot node and no store are emitted;
+// reads return the SSA value directly (loadSlotIdx fast path) until the
+// first address-taken use spills it into a real slot (slotPtrFor).
+export func allocSsaSlot(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32, val: u32): u32 ! Alloc {
+    if val == NO_VAL {
+        return NO_SLOT
+    }
+    const ptrTy = internPtr(inout m, ty, true)
+    const idx = c.slotCount
+    listPut(inout c.slotSym, idx, sym)
+    listPut(inout c.slotTy, idx, ty)
+    listPut(inout c.slotPtrTy, idx, ptrTy)
+    listPut(inout c.slotPtr, idx, NO_VAL)
+    listPut(inout c.slotKind, idx, SK_SSA)
+    listPut(inout c.slotAux, idx, val)
+    listPut(inout c.slotAuxTy, idx, NO_TY)
+    listPut(inout c.slotDecl, idx, NO_TY)
+    c.slotCount = idx + 1
+    return idx
+}
+
+export func isConstVarStmt(mv: ModView, stmtId: u32): bool {
+    const node = mv.nodes[stmtId.toUsize()]
+    let ti0 = node.firstTok
+    skipTrivia(mv.toks, inout ti0)
+    if ti0 >= mv.toks.len {
+        return false
+    }
+    return tokIs(mv.src, mv.toks, ti0, "const")
+}
+
+// Attempts to bind a const scalar/ptr local directly to its initializer's
+// SSA value. Returns the new slot index, or NO_SLOT when the declaration
+// must take the regular slot path. On success the symbol is already bound.
+export func tryConstSsaSlot(
+    inout m: KirModule,
+    inout c: LCtx,
+    nameSym: u32,
+    ty: u32,
+    init: EVal,
+    declSema0: u32
+): u32 ! Alloc {
+    if !isScalarOrPtrKirTy(m, ty) {
+        return NO_SLOT
+    }
+    let initV0 = coerce(inout m, inout c, init, ty)
+    let initV = if initV0 == NO_VAL && init.lit == LIT_INT {
+        constInt(inout m, inout c, ty, init.lo, init.hi)
+    } else if initV0 == NO_VAL && init.lit == LIT_BOOL {
+        constBool(inout m, inout c, init.lo != 0)
+    } else {
+        initV0
+    }
+    let slot = allocSsaSlot(inout m, inout c, nameSym, ty, initV)
+    if slot == NO_SLOT {
+        return NO_SLOT
+    }
+    bindPush(inout c, nameSym, slot)
+    setSlotDecl(inout c, slot, declSema0)
+    c.declHint = slot + 1
+    return slot
+}
+
+export func isScalarOrPtrKirTy(m: KirModule, ty: u32): bool {
+    let t = typeTagOf(m, ty)
+    if t >= 1 && t <= 13 {
+        return true
+    }
+    if t == KTY_PTR {
+        const pointee = pointeeOf(m, ty)
+        if pointee == NO_TY {
+            return false
+        }
+        return typeTagOf(m, pointee) != KTY_LINEAR
+    }
+    return false
+}
+
+// The slot's address, spilling a direct-SSA const into a real StackSlot on
+// first use. Non-SSA slots answer exactly like slotP.
+export func slotPtrFor(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
+    if i == NO_SLOT {
+        return NO_VAL
+    }
+    if slotKindOf(c, i) != SK_SSA {
+        return slotP(c, i)
+    }
+    const cur = slotP(c, i)
+    if cur != NO_VAL {
+        return cur
+    }
+    const ty = elemTy(c, i)
+    const saved = c.hoist
+    c.hoist = FRAG_HOIST
+    const ptrTy = internPtr(inout m, ty, true)
+    const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
+    c.hoist = saved
+    const p = valOf(inout m, n, 0)
+    listPut(inout c.slotPtr, i, p)
+    const aux = slotAuxOf(c, i)
+    slotPut(i, SK_SCALAR, NO_VAL, NO_TY, slotDeclOf(c, i), inout c)
+    if aux != NO_VAL {
+        memStore(inout m, inout c, p, aux)
+    }
+    return p
+}
+
 export func loadSlotIdx(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
+    if slotKindOf(c, i) == SK_SSA {
+        const aux = slotAuxOf(c, i)
+        if aux != NO_VAL {
+            return aux
+        }
+    }
     const ty = elemTy(c, i)
     const p = slotP(c, i)
     if ty == NO_TY {
@@ -1615,7 +1737,7 @@ export func loadSlotIdx(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc 
 
 export func storeSlotIdx(inout m: KirModule, inout c: LCtx, i: u32, v: u32) ! Alloc {
     const ty = elemTy(c, i)
-    const p = slotP(c, i)
+    const p = slotPtrFor(inout m, inout c, i)
     if ty == NO_TY {
         return
     }
@@ -1631,7 +1753,7 @@ export func initSlotFalse(inout m: KirModule, inout c: LCtx, i: u32) ! Alloc {
     // Only the StackSlot itself is hoisted (allocSlotIdx does that). This store is
     // a normal body node: hoisting a MemStore would splice it out of the live
     // State(Mem) chain and leave its input token unconsumed in the root region.
-    const p = slotP(c, i)
+    const p = slotPtrFor(inout m, inout c, i)
     const f = constBool(inout m, inout c, false)
     memStore(inout m, inout c, p, f)
 }
@@ -1919,7 +2041,7 @@ export func allocDeclSlot(
             return NO_SLOT
         }
         const lslot = allocSlotIdx(inout m, inout c, 0, usizeOf(c))
-        slotPut(pslot, SK_SLICE, slotP(c, lslot), d.ty, d.declId, inout c)
+        slotPut(pslot, SK_SLICE, slotPtrFor(inout m, inout c, lslot), d.ty, d.declId, inout c)
         return pslot
     }
     if d.kind == SK_OPTION || d.kind == SK_OPT_AGG {
@@ -1931,7 +2053,7 @@ export func allocDeclSlot(
         slotPut(
             bslot,
             d.kind,
-            slotP(c, vslot),
+            slotPtrFor(inout m, inout c, vslot),
             d.auxTy,
             d.declId,
             inout c
@@ -1954,6 +2076,12 @@ export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal 
     const ty = elemTy(c, i)
     const p = slotP(c, i)
     const decl = slotDeclOf(c, i)
+    if kind == SK_SSA {
+        const aux = slotAuxOf(c, i)
+        if aux != NO_VAL {
+            return withSym(valEId(ty, aux, decl), sym)
+        }
+    }
     if kind == SK_AGGREGATE || kind == SK_ARRAY {
         const isMut = ptrIsMut(m, valueType(m, p))
         return withSym(placeEId(ty, p, p, ty, isMut, decl), sym)
@@ -2005,7 +2133,20 @@ export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal 
 // into its components on the way in (memory.rs:162-183).
 export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! Alloc {
     const kind = slotKindOf(c, i)
-    const p = slotP(c, i)
+    const p = slotPtrFor(inout m, inout c, i)
+    if kind == SK_SSA {
+        if e.v == NO_VAL {
+            return
+        }
+        const sp = slotPtrFor(inout m, inout c, i)
+        memStore(
+            inout m,
+            inout c,
+            sp,
+            coerce(inout m, inout c, e, elemTy(c, i))
+        )
+        return
+    }
     if kind == SK_AGGREGATE || kind == SK_ARRAY {
         if e.v == NO_VAL {
             return
@@ -2769,7 +2910,7 @@ export func loadAggregate(
     if slot == NO_SLOT {
         return NO_VAL
     }
-    const dst = slotP(c, slot)
+    const dst = slotPtrFor(inout m, inout c, slot)
     copyAggregate(inout m, inout c, dst, srcPtr, aggTy)
     return dst
 }
@@ -2830,13 +2971,13 @@ export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
     memStore(
         inout m,
         inout c,
-        slotP(c, idxSlot),
+        slotPtrFor(inout m, inout c, idxSlot),
         constInt(inout m, inout c, ut, 0, 0)
     )
     memStore(
         inout m,
         inout c,
-        slotP(c, okSlot),
+        slotPtrFor(inout m, inout c, okSlot),
         constBool(inout m, inout c, true)
     )
     const ptrA = slicePtr(inout m, inout c, a)
@@ -2871,7 +3012,7 @@ export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
         emit2(inout m, inout c, KOP_CMP_EQ, chA, chB, bt),
         0
     )
-    memStore(inout m, inout c, slotP(c, okSlot), chEq)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, okSlot), chEq)
     const nextIdx = valOf(
         inout m,
         emit2(
@@ -2884,7 +3025,7 @@ export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
         ),
         0
     )
-    memStore(inout m, inout c, slotP(c, idxSlot), nextIdx)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, idxSlot), nextIdx)
     setResults2(inout m, cmpReg, c.voidVal, c.state)
     bindRestore(inout c, bScope)
     endRegion(inout c)
