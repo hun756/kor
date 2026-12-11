@@ -17,10 +17,19 @@ import kir.types {
     KirLambdaRec,
     KirNodeRec,
     KirRegionRec,
+    KirTypeRec,
     KirValueRec,
+    KirVariantRec,
     NONE_INDEX,
+    KTY_ARRAY,
+    KTY_FNSIG,
     KTY_LINEAR,
+    KTY_OPTION,
     KTY_PTR,
+    KTY_RESULT,
+    KTY_SLICE,
+    KTY_STRUCT,
+    KTY_TAGGED_UNION,
     KOP_CALL,
     KOP_EXTERN_CALL,
     KOP_FUNC_ADDR,
@@ -43,6 +52,17 @@ func zerosU32(n: usize, fill: u32): List<u32> ! Alloc {
         }
     }
     return move v
+}
+
+func remapTypeId(inout typeMap: List<u32>, ty: u32, typeCount: u32): u32 {
+    if ty == NONE_INDEX || ty >= typeCount {
+        return ty
+    }
+    let mapped = typeMap.asSlice()[ty.toUsize()]
+    if mapped == NONE_INDEX {
+        return ty
+    }
+    return mapped
 }
 
 func producerOf(m: KirModule, v: u32): u32 {
@@ -411,9 +431,16 @@ func slotClassOf(m: KirModule, slotNode: u32, inout escapes: List<u32>, inout re
     if unsafeF.asSlice()[slotNode.toUsize()] != 0 {
         return 0
     }
+    // Class 2 (scalar promotion) is currently disabled: it fires correctly
+    // in a gen33-compiled optimizer but corrupts self-emit (stage3 K0100)
+    // when the same code is compiled by the stage-1 kir — reproduced on
+    // 2026-12-12 with computed-const SSA also disabled, so the miscompile
+    // lives in the optimizer's own lowering, not emit.kr. Dead-store
+    // elimination (class 1) with the corrected operand roles is retained;
+    // cross-region promotion is 32C work.
     let elemTy = m.nodes.asSlice()[slotNode.toUsize()].v1
     if isScalarSlotTy(m, elemTy) {
-        return 2
+        return 0
     }
     return 0
 }
@@ -489,7 +516,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         const nd = rnodes[rr.nodeStart.toUsize() + k]
                         const n = nodes[nd.toUsize()]
                         if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
                                 if seenIn.asSlice()[p.toUsize()] != r.toU32() {
                                     const _ = slotUnsafe.set(p.toUsize(), 1)
@@ -497,7 +524,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                             }
                         }
                         if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
                                 const _ = seenIn.set(p.toUsize(), r.toU32())
                             }
@@ -529,7 +556,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         const nd = rnodes[rr.nodeStart.toUsize() + k]
                         const n = nodes[nd.toUsize()]
                         if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
                                 const rd = slotReads.asSlice()[p.toUsize()] + 1
                                 const _ = slotReads.set(p.toUsize(), rd)
@@ -539,15 +566,17 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                             }
                         }
                         if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
                                 if slotRegion.asSlice()[p.toUsize()] != r.toU32() {
                                     const _ = slotEscapes.set(p.toUsize(), 1)
                                 }
                             }
                         }
-                        // Generic escape scan over value operands, skipping the two
-                        // sanctioned slot-pointer roles (MemLoad/MemStore v1).
+                        // Generic escape scan over value operands, skipping the
+                        // sanctioned slot-pointer roles: KirNodeRec MemLoad/
+                        // MemStore carry (mem, ptr, value) in v1/v2/v3, so the
+                        // pointer operand is index 1 in operandValues order.
                         scratch.clear()
                         operandValues(m, nd, inout scratch)
                         let bound5 = scratch.len()
@@ -555,7 +584,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         while oi < bound5 {
                             const ov = scratch.asSlice()[oi]
                             let sanctioned = false
-                            if (n.op == KOP_MEM_LOAD || n.op == KOP_MEM_STORE) && ov == n.v1 && oi == 0 {
+                            if (n.op == KOP_MEM_LOAD || n.op == KOP_MEM_STORE) && ov == n.v2 && oi == 1 {
                                 sanctioned = true
                             }
                             if !sanctioned {
@@ -623,24 +652,24 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         resolveNodeOperands(inout m, nd, inout alias)
                         n = m.nodes.asSlice()[nd.toUsize()]
                         if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
                                 const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
                                 if cls != 0 {
                                     if cls == 2 {
-                                        const cur = resolveAlias(inout alias, n.v2)
+                                        const cur = resolveAlias(inout alias, n.v3)
                                         const _ = slotCur.set(p.toUsize(), cur)
                                     }
                                     if n.resultCount > 0 {
                                         const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
-                                        const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, n.v3))
+                                        const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, n.v1))
                                     }
                                     const _ = nodeDead.set(nd.toUsize(), 1)
                                 }
                             }
                         }
                         if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v1)
+                            const p = producerOf(m, n.v2)
                             if p != NONE_INDEX && p < nodeCount.toU32() && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
                                 const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
                                 if cls == 2 && n.resultCount >= 2 {
@@ -654,7 +683,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                                         }
                                         if tySame {
                                             const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, cur))
-                                            const _ = alias.set(res1.toUsize(), resolveAlias(inout alias, n.v2))
+                                            const _ = alias.set(res1.toUsize(), resolveAlias(inout alias, n.v1))
                                             const _ = nodeDead.set(nd.toUsize(), 1)
                                         }
                                     }
@@ -1282,74 +1311,148 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                 }
             }
         }
-        // Raw-span sweep: any in-range id mentioned by a live node's inline
-        // fields or operand spans must have a mapping, even when the
-        // classified operand walk above did not surface it.
-        let cand: List<u32> = List<u32>.withCapacity(4)
-        defer {
-            (move cand).free()
+    }
+    // ---- Dead type compaction analysis (Sprint 32B) ----
+    let typeCount0: usize = m.types.len()
+    let typeCountU = typeCount0.toU32()
+    let typeLive = zerosU32(typeCount0, 0)
+    defer {
+        (move typeLive).free()
+    }
+    let typeWork = List<u32>.new()
+    defer {
+        (move typeWork).free()
+    }
+    let typeRefs = List<u32>.new()
+    defer {
+        (move typeRefs).free()
+    }
+    {
+        let vi: usize = 0
+        while vi < valOrder.len() {
+            const vt = m.values.asSlice()[valOrder.asSlice()[vi].toUsize()].ty
+            if vt < typeCountU && typeLive.asSlice()[vt.toUsize()] == 0 {
+                const _ = typeLive.set(vt.toUsize(), 1)
+                typeWork.push(vt)
+            }
+            vi += 1
+        }
+        let li2: usize = 0
+        while li2 < m.lambdaCount() {
+            if lamLive.asSlice()[li2] != 0 {
+                const sg = m.lambdas.asSlice()[li2].sig
+                if sg < typeCountU && typeLive.asSlice()[sg.toUsize()] == 0 {
+                    const _ = typeLive.set(sg.toUsize(), 1)
+                    typeWork.push(sg)
+                }
+            }
+            li2 += 1
+        }
+        let ei2: usize = 0
+        while ei2 < m.externCount() {
+            if extLive.asSlice()[ei2] != 0 {
+                const sg2 = m.externs.asSlice()[ei2].sig
+                if sg2 < typeCountU && typeLive.asSlice()[sg2.toUsize()] == 0 {
+                    const _ = typeLive.set(sg2.toUsize(), 1)
+                    typeWork.push(sg2)
+                }
+            }
+            ei2 += 1
         }
         {
+            const regionsT = m.regions.asSlice()
+            const rnodesT = m.regionNodes.asSlice()
+            const nodesT = m.nodes.asSlice()
             let r: usize = 0
             while r < regionCount {
                 if regLive.asSlice()[r] == 0 {
                     r += 1
                     continue
                 }
-                const rr = regions[r]
-                let bound34 = rr.nodeCount.toUsize()
+                const rrT = regionsT[r]
+                let boundT = rrT.nodeCount.toUsize()
                 {
                     let k: usize = 0
-                    while k < bound34 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        if nodeDead.asSlice()[nd.toUsize()] != 0 {
-                            k += 1
-                            continue
-                        }
-                        const n = m.nodes.asSlice()[nd.toUsize()]
-                        cand.clear()
-                        cand.push(n.v1)
-                        cand.push(n.v2)
-                        cand.push(n.v3)
-                        cand.push(n.v4)
-                        let bound35 = cand.len()
-                        let oi: usize = 0
-                        while oi < bound35 {
-                            const v = cand.asSlice()[oi]
-                            if v < valueCount.toU32() && valMap.asSlice()[v.toUsize()] == NONE_INDEX {
-                                const _ = valMap.set(v.toUsize(), nextVal)
-                                valOrder.push(v)
-                                nextVal += 1
+                    while k < boundT {
+                        const ndT = rnodesT[rrT.nodeStart.toUsize() + k]
+                        if nodeDead.asSlice()[ndT.toUsize()] == 0 && nodesT[ndT.toUsize()].op == 79 {
+                            const sg3 = nodesT[ndT.toUsize()].v1
+                            if sg3 < typeCountU && typeLive.asSlice()[sg3.toUsize()] == 0 {
+                                const _ = typeLive.set(sg3.toUsize(), 1)
+                                typeWork.push(sg3)
                             }
-                            oi += 1
-                        }
-                        let bound36 = n.list1Count.toUsize()
-                        let oi: usize = 0
-                        while oi < bound36 {
-                            const v = m.nodeOperands.asSlice()[n.list1Start.toUsize() + oi]
-                            if v < valueCount.toU32() && valMap.asSlice()[v.toUsize()] == NONE_INDEX {
-                                const _ = valMap.set(v.toUsize(), nextVal)
-                                valOrder.push(v)
-                                nextVal += 1
-                            }
-                            oi += 1
-                        }
-                        let bound37 = n.list2Count.toUsize()
-                        let oi: usize = 0
-                        while oi < bound37 {
-                            const v = m.nodeOperands.asSlice()[n.list2Start.toUsize() + oi]
-                            if v < valueCount.toU32() && valMap.asSlice()[v.toUsize()] == NONE_INDEX {
-                                const _ = valMap.set(v.toUsize(), nextVal)
-                                valOrder.push(v)
-                                nextVal += 1
-                            }
-                            oi += 1
                         }
                         k += 1
                     }
                 }
                 r += 1
             }
+        }
+        let wi: usize = 0
+        while wi < typeWork.len() {
+            const tyW = typeWork.asSlice()[wi]
+            wi += 1
+            const recW = m.types.asSlice()[tyW.toUsize()]
+            typeRefs.clear()
+            if recW.tag == KTY_PTR || recW.tag == KTY_LINEAR || recW.tag == KTY_OPTION || recW.tag == KTY_ARRAY || recW.tag == KTY_SLICE {
+                typeRefs.push(recW.a)
+            } else if recW.tag == KTY_RESULT {
+                typeRefs.push(recW.a)
+                typeRefs.push(recW.b)
+            } else if recW.tag == KTY_FNSIG {
+                let ka: usize = 0
+                while ka < recW.listACount.toUsize() {
+                    typeRefs.push(m.typeAux.asSlice()[(recW.listAStart + ka.toU32()).toUsize()])
+                    ka += 1
+                }
+                let kb: usize = 0
+                while kb < recW.listBCount.toUsize() {
+                    typeRefs.push(m.typeAux.asSlice()[(recW.listBStart + kb.toU32()).toUsize()])
+                    kb += 1
+                }
+            } else if recW.tag == KTY_STRUCT {
+                let ka2: usize = 0
+                while ka2 < recW.listACount.toUsize() {
+                    typeRefs.push(m.typeAux.asSlice()[(recW.listAStart + ka2.toU32()).toUsize()])
+                    ka2 += 1
+                }
+            } else if recW.tag == KTY_TAGGED_UNION {
+                typeRefs.push(recW.a)
+                let va: usize = 0
+                while va < recW.listCCount.toUsize() {
+                    const vrec = m.variants.asSlice()[(recW.listCStart + va.toU32()).toUsize()]
+                    let kf: usize = 0
+                    while kf < vrec.fieldsCount.toUsize() {
+                        typeRefs.push(m.typeAux.asSlice()[(vrec.fieldsStart + kf.toU32()).toUsize()])
+                        kf += 1
+                    }
+                    va += 1
+                }
+            }
+            let ri2: usize = 0
+            while ri2 < typeRefs.len() {
+                const xr = typeRefs.asSlice()[ri2]
+                if xr < typeCountU && typeLive.asSlice()[xr.toUsize()] == 0 {
+                    const _ = typeLive.set(xr.toUsize(), 1)
+                    typeWork.push(xr)
+                }
+                ri2 += 1
+            }
+        }
+    }
+    let typeMap = zerosU32(typeCount0, NONE_INDEX)
+    defer {
+        (move typeMap).free()
+    }
+    {
+        let nextT: u32 = 0
+        let ti: usize = 0
+        while ti < typeCount0 {
+            if typeLive.asSlice()[ti] != 0 {
+                const _ = typeMap.set(ti, nextT)
+                nextT += 1
+            }
+            ti += 1
         }
     }
 
@@ -1363,29 +1466,70 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     out.capMask = m.capMask
     {
         const types = m.types.asSlice()
-        {
-            let i: usize = 0
-            while i < types.len {
-                out.types.push(types[i])
-                out.typeNext.push(m.typeNext.asSlice()[i])
-                i += 1
-            }
-        }
-        const variants = m.variants.asSlice()
-        {
-            let i: usize = 0
-            while i < variants.len {
-                out.variants.push(variants[i])
-                i += 1
-            }
-        }
         const aux = m.typeAux.asSlice()
-        {
-            let i: usize = 0
-            while i < aux.len {
-                out.typeAux.push(aux[i])
-                i += 1
+        let i: usize = 0
+        while i < types.len {
+            if typeLive.asSlice()[i] != 0 {
+                let rec = types[i]
+                let nr = rec
+                if rec.tag == KTY_PTR || rec.tag == KTY_LINEAR || rec.tag == KTY_OPTION || rec.tag == KTY_ARRAY || rec.tag == KTY_SLICE {
+                    nr.a = remapTypeId(inout typeMap, rec.a, typeCountU)
+                } else if rec.tag == KTY_RESULT {
+                    nr.a = remapTypeId(inout typeMap, rec.a, typeCountU)
+                    nr.b = remapTypeId(inout typeMap, rec.b, typeCountU)
+                } else if rec.tag == KTY_FNSIG {
+                    nr.listAStart = out.typeAux.len().toU32()
+                    let ka: usize = 0
+                    while ka < rec.listACount.toUsize() {
+                        out.typeAux.push(remapTypeId(inout typeMap, aux[(rec.listAStart + ka.toU32()).toUsize()], typeCountU))
+                        ka += 1
+                    }
+                    nr.listBStart = out.typeAux.len().toU32()
+                    let kb: usize = 0
+                    while kb < rec.listBCount.toUsize() {
+                        out.typeAux.push(remapTypeId(inout typeMap, aux[(rec.listBStart + kb.toU32()).toUsize()], typeCountU))
+                        kb += 1
+                    }
+                } else if rec.tag == KTY_STRUCT {
+                    nr.listAStart = out.typeAux.len().toU32()
+                    let ka2: usize = 0
+                    while ka2 < rec.listACount.toUsize() {
+                        out.typeAux.push(remapTypeId(inout typeMap, aux[(rec.listAStart + ka2.toU32()).toUsize()], typeCountU))
+                        ka2 += 1
+                    }
+                    nr.listBStart = out.typeAux.len().toU32()
+                    let kb2: usize = 0
+                    while kb2 < rec.listBCount.toUsize() {
+                        out.typeAux.push(aux[(rec.listBStart + kb2.toU32()).toUsize()])
+                        kb2 += 1
+                    }
+                } else if rec.tag == KTY_TAGGED_UNION {
+                    nr.a = remapTypeId(inout typeMap, rec.a, typeCountU)
+                    nr.listCStart = out.variants.len().toU32()
+                    let va: usize = 0
+                    while va < rec.listCCount.toUsize() {
+                        const vrec = m.variants.asSlice()[(rec.listCStart + va.toU32()).toUsize()]
+                        let nvr = vrec
+                        nvr.fieldsStart = out.typeAux.len().toU32()
+                        let kf: usize = 0
+                        while kf < vrec.fieldsCount.toUsize() {
+                            out.typeAux.push(remapTypeId(inout typeMap, aux[(vrec.fieldsStart + kf.toU32()).toUsize()], typeCountU))
+                            kf += 1
+                        }
+                        nvr.offsetsStart = out.typeAux.len().toU32()
+                        let ko: usize = 0
+                        while ko < vrec.offsetsCount.toUsize() {
+                            out.typeAux.push(aux[(vrec.offsetsStart + ko.toU32()).toUsize()])
+                            ko += 1
+                        }
+                        out.variants.push(nvr)
+                        va += 1
+                    }
+                }
+                out.types.push(nr)
+                out.typeNext.push(remapTypeId(inout typeMap, m.typeNext.asSlice()[i], typeCountU))
             }
+            i += 1
         }
     }
     // Values in assignment order: the push position equals the new id
@@ -1402,7 +1546,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                 newProd = nodeMap.asSlice()[prod.toUsize()]
             }
             out.values.push(KirValueRec {
-                    ty: m.values.asSlice()[v.toUsize()].ty,
+                    ty: remapTypeId(inout typeMap, m.values.asSlice()[v.toUsize()].ty, typeCountU),
                     producer: newProd
                 })
             oi += 1
@@ -1422,7 +1566,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                 const l = lambdas[li]
                 out.lambdas.push(KirLambdaRec {
                         nameSym: l.nameSym,
-                        sig: l.sig,
+                        sig: remapTypeId(inout typeMap, l.sig, typeCountU),
                         callingConv: l.callingConv,
                         rootRegion: regMap.asSlice()[l.rootRegion.toUsize()]
                     })
@@ -1441,7 +1585,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                 const e = externs[ei]
                 out.externs.push(KirExternRec {
                         nameSym: e.nameSym,
-                        sig: e.sig,
+                        sig: remapTypeId(inout typeMap, e.sig, typeCountU),
                         callingConv: e.callingConv
                     })
                 ei += 1
@@ -1667,6 +1811,32 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                             67,
                             71 => {
                                 rec.v1 = valMap.asSlice()[n.v1.toUsize()]
+                            }
+                            _ => {}
+                        }
+                        // Type-carrying fields (Sprint 32B dead-type remap):
+                        // ConstInt/ConstFloat/StackSlot/OptionNone/PtrNull carry
+                        // the type in v1; SliceMake/OptionSome/PtrCast/IntCast/
+                        // ResultOk/ResultErr in v2 (SliceMake v3); CallIndirect
+                        // sig in v1.
+                        switch n.op {
+                            0,
+                            2,
+                            21,
+                            36,
+                            64,
+                            79 => {
+                                rec.v1 = remapTypeId(inout typeMap, rec.v1, typeCountU)
+                            }
+                            35,
+                            66,
+                            67,
+                            30,
+                            31 => {
+                                rec.v2 = remapTypeId(inout typeMap, rec.v2, typeCountU)
+                            }
+                            45 => {
+                                rec.v3 = remapTypeId(inout typeMap, rec.v3, typeCountU)
                             }
                             _ => {}
                         }

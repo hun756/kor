@@ -1,0 +1,221 @@
+@profile(.native)
+module query.cache
+
+import std.list { List }
+import std.str { Str, strEq }
+import sys.rt { blake3Digest }
+
+// Sprint 32B: persistent per-workspace `.kri` cache (RFC-0015 Barrier 1).
+// Token/SyntaxNode carry interner SymIds, so Q1 token caching is unsafe
+// across runs; this module stores only the (path, srcHash, itemTreeHash,
+// errorCount, losslessOk, bodyClean) table plus manifest/signature hashes.
+// The loader uses it to skip `checkModuleBodies` for unchanged clean files
+// when the workspace signature is unchanged.
+export meta const KRI_FORMAT_VERSION: u32 = 1
+
+export struct KriFileRec {
+    // Owned byte strings (moved, never slice views into locals: a List
+    // local is destroy-freed at scope exit, which would dangle a view).
+    export path: List<u8>
+    export srcHash: List<u8>
+    export itemTreeHash: u64
+    export errorCount: i32
+    export losslessOk: bool
+    export bodyClean: bool
+}
+
+export struct KriCache {
+    export ok: bool
+    export manifestHash: List<u8>
+    export workspaceSigHash: List<u8>
+    export files: List<KriFileRec>
+}
+
+func putU32(inout out: List<u8>, v: u32) ! Alloc {
+    out.push((v & 0xFF).toU8())
+    out.push(((v >> 8) & 0xFF).toU8())
+    out.push(((v >> 16) & 0xFF).toU8())
+    out.push(((v >> 24) & 0xFF).toU8())
+}
+
+func putU64(inout out: List<u8>, v: u64) ! Alloc {
+    putU32(inout out, (v & 0xFFFFFFFF).toU32())
+    putU32(inout out, (v >> 32).toU32())
+}
+
+func putI32(inout out: List<u8>, v: i32) ! Alloc {
+    putU32(inout out, v.toU32())
+}
+
+func getU32(data: u8[], pos: usize): u32 =>
+data[pos].toU32() | data[pos + 1].toU32() << 8 | data[pos + 2].toU32() << 16 | data[pos + 3].toU32() << 24
+
+func getU64(data: u8[], pos: usize): u64 =>
+getU32(data, pos).toU64() | getU32(data, pos + 4).toU64() << 32
+
+func digest32(data: u8[]): List<u8> ! Alloc {
+    let out = List<u8>.withCapacity(32)
+    for i in 0..32 {
+        out.push(0)
+    }
+    blake3Digest(data, out.asSlice())
+    return move out
+}
+
+export func kriEncode(
+    manifestHash: u8[],
+    workspaceSigHash: u8[],
+    files: List<KriFileRec>
+): List<u8> ! Alloc {
+    let out = List<u8>.withCapacity(128)
+    out.push(0x4B) // K
+    out.push(0x52) // R
+    out.push(0x49) // I
+    out.push(0x31) // 1
+    putU32(inout out, KRI_FORMAT_VERSION)
+    for i in 0..32 {
+        out.push(manifestHash[i])
+    }
+    for i in 0..32 {
+        out.push(workspaceSigHash[i])
+    }
+    putU32(inout out, files.len().toU32())
+    for fi in 0..files.len() {
+        const rec = files.asSlice()[fi]
+        putU32(inout out, rec.path.len().toU32())
+        for bi in 0..rec.path.len() {
+            out.push(rec.path.asSlice()[bi])
+        }
+        for hi in 0..32 {
+            out.push(rec.srcHash.asSlice()[hi])
+        }
+        putU64(inout out, rec.itemTreeHash)
+        putI32(inout out, rec.errorCount)
+        out.push(if rec.losslessOk { 1 } else { 0 })
+        out.push(if rec.bodyClean { 1 } else { 0 })
+    }
+    let tail = digest32(out.asSlice())
+    for ti in 0..32 {
+        out.push(tail.asSlice()[ti])
+    }
+    (move tail).free()
+    return move out
+}
+
+export func kriDecode(data: u8[]): KriCache ! Alloc {
+    let empty = KriCache {
+        ok: false,
+        manifestHash: List<u8>.new(),
+        workspaceSigHash: List<u8>.new(),
+        files: List<KriFileRec>.new()
+    }
+    if data.len < 4 + 4 + 32 + 32 + 4 + 32 {
+        return empty
+    }
+    if data[0] != 0x4B || data[1] != 0x52 || data[2] != 0x49 || data[3] != 0x31 {
+        return empty
+    }
+    if getU32(data, 4) != KRI_FORMAT_VERSION {
+        return empty
+    }
+    let bodyLen = data.len - 32
+    let expect = digest32(data[0..bodyLen])
+    defer {
+        (move expect).free()
+    }
+    for i in 0..32 {
+        if expect.asSlice()[i] != data[bodyLen + i] {
+            return empty
+        }
+    }
+    let manifestHash = List<u8>.withCapacity(32)
+    for i in 0..32 {
+        manifestHash.push(data[8 + i])
+    }
+    let workspaceSigHash = List<u8>.withCapacity(32)
+    for i in 0..32 {
+        workspaceSigHash.push(data[40 + i])
+    }
+    let fileCount = getU32(data, 72).toUsize()
+    let files = List<KriFileRec>.new()
+    let pos0: usize = 76
+    let pos: usize = pos0
+    let bad: bool = false
+    let fi: usize = 0
+    while fi < fileCount && !bad {
+        if pos + 4 > bodyLen {
+            bad = true
+            break
+        }
+        let pathLen = getU32(data, pos).toUsize()
+        pos += 4
+        if pos + pathLen + 32 + 8 + 4 + 2 > bodyLen {
+            bad = true
+            break
+        }
+        let pathBytes = List<u8>.withCapacity(pathLen)
+        for bi in 0..pathLen {
+            pathBytes.push(data[pos + bi])
+        }
+        pos += pathLen
+        let srcHash = List<u8>.withCapacity(32)
+        for hi in 0..32 {
+            srcHash.push(data[pos + hi])
+        }
+        pos += 32
+        let itemTreeHash = getU64(data, pos)
+        pos += 8
+        let errorCount = getU32(data, pos).toI32()
+        pos += 4
+        let losslessOk = data[pos] != 0
+        pos += 1
+        let bodyClean = data[pos] != 0
+        pos += 1
+        files.push(KriFileRec {
+                path: move pathBytes,
+                srcHash: move srcHash,
+                itemTreeHash: itemTreeHash,
+                errorCount: errorCount,
+                losslessOk: losslessOk,
+                bodyClean: bodyClean
+            })
+        fi += 1
+    }
+    if bad || pos != bodyLen {
+        (move manifestHash).free()
+        (move workspaceSigHash).free()
+        (move files).free()
+        return empty
+    }
+    return KriCache {
+        ok: true,
+        manifestHash: move manifestHash,
+        workspaceSigHash: move workspaceSigHash,
+        files: move files
+    }
+}
+
+export func kriFindFile(cache: KriCache, path: Str): i32 {
+    for i in 0..cache.files.len() {
+        if strEq(cache.files.asSlice()[i].path.asSlice(), path) {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+export func kriHashEq(a: u8[], b: u8[]): bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export func kriSrcHash(src: Str): List<u8> ! Alloc {
+    return digest32(src)
+}
