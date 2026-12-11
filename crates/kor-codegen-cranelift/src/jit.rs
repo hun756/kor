@@ -57,6 +57,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
     );
+    builder.symbol("kor_rt_blake3", kor_rt_blake3 as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_env_is_set",
+        kor_rt_env_is_set as *const () as *const u8,
+    );
     builder.symbol("kor_rt_argc", kor_rt_argc as *const () as *const u8);
     builder.symbol("kor_rt_argv_len", kor_rt_argv_len as *const () as *const u8);
     builder.symbol(
@@ -185,6 +190,230 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
 }
+
+// Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
+// the JIT runtime below and the AOT RUNTIME_SHIM copy further down. No SIMD,
+// no unsafe in the hashing core itself.
+const B3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const B3_MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const B3_CHUNK_START: u32 = 1;
+const B3_CHUNK_END: u32 = 2;
+const B3_PARENT: u32 = 4;
+const B3_ROOT: u32 = 8;
+
+fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(state, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(state, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(state, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(state, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(state, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(state, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(state, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_permute(m: &mut [u32; 16]) {
+    let mut out = [0u32; 16];
+    for i in 0..16 {
+        out[i] = m[B3_MSG_PERMUTATION[i]];
+    }
+    *m = out;
+}
+
+fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let mut state = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        counter as u32, (counter >> 32) as u32, block_len, flags,
+    ];
+    let mut msg = *block;
+    for _ in 0..7 {
+        b3_round(&mut state, &msg);
+        b3_permute(&mut msg);
+    }
+    let mut out = [0u32; 16];
+    for i in 0..8 {
+        out[i] = state[i] ^ state[i + 8];
+        out[i + 8] = state[i + 8] ^ cv[i];
+    }
+    out
+}
+
+struct B3Output {
+    input_cv: [u32; 8],
+    block: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl B3Output {
+    fn chaining_value(&self) -> [u32; 8] {
+        let out = b3_compress(&self.input_cv, &self.block, self.counter, self.block_len, self.flags);
+        out[..8].try_into().unwrap_or([0; 8])
+    }
+    fn root_digest(&self) -> [u8; 32] {
+        let out = b3_compress(
+            &self.input_cv,
+            &self.block,
+            self.counter,
+            self.block_len,
+            self.flags | B3_ROOT,
+        );
+        let mut digest = [0u8; 32];
+        for (i, word) in out[..8].iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        digest
+    }
+}
+
+struct B3Chunk {
+    cv: [u32; 8],
+    chunk_counter: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+    blocks: u8,
+}
+
+impl B3Chunk {
+    fn new(chunk_counter: u64) -> Self {
+        Self {
+            cv: B3_IV,
+            chunk_counter,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks: 0,
+        }
+    }
+    fn len(&self) -> usize {
+        usize::from(self.blocks) * 64 + self.buf_len
+    }
+    fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.buf_len == 64 {
+                let mut block = [0u32; 16];
+                for i in 0..16 {
+                    block[i] = u32::from_le_bytes(
+                        self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]),
+                    );
+                }
+                let start_flag = if self.blocks == 0 { B3_CHUNK_START } else { 0 };
+                let out = b3_compress(&self.cv, &block, self.chunk_counter, 64, start_flag);
+                self.cv.copy_from_slice(&out[..8]);
+                self.blocks += 1;
+                self.buf = [0; 64];
+                self.buf_len = 0;
+            }
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+        }
+    }
+    fn output(&self) -> B3Output {
+        let mut flags = B3_CHUNK_END;
+        if self.blocks == 0 {
+            flags |= B3_CHUNK_START;
+        }
+        let mut block = [0u32; 16];
+        for i in 0..16 {
+            block[i] = u32::from_le_bytes(self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+        }
+        B3Output {
+            input_cv: self.cv,
+            block,
+            counter: self.chunk_counter,
+            block_len: self.buf_len as u32,
+            flags,
+        }
+    }
+}
+
+fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
+    let mut block = [0u32; 16];
+    block[..8].copy_from_slice(left);
+    block[8..].copy_from_slice(right);
+    B3Output {
+        input_cv: B3_IV,
+        block,
+        counter: 0,
+        block_len: 64,
+        flags: B3_PARENT,
+    }
+}
+
+fn blake3_hash(data: &[u8]) -> [u8; 32] {
+    let mut chunk = B3Chunk::new(0);
+    let mut stack: Vec<[u32; 8]> = Vec::new();
+    let mut input = data;
+    while !input.is_empty() {
+        if chunk.len() == 1024 {
+            let mut cv = chunk.output().chaining_value();
+            let mut total_chunks = chunk.chunk_counter + 1;
+            chunk = B3Chunk::new(total_chunks);
+            while total_chunks & 1 == 0 {
+                let left = stack.pop().unwrap_or(B3_IV);
+                cv = b3_parent_output(&left, &cv).chaining_value();
+                total_chunks >>= 1;
+            }
+            stack.push(cv);
+        }
+        let take = (1024 - chunk.len()).min(input.len());
+        chunk.update(&input[..take]);
+        input = &input[take..];
+    }
+    let mut out = chunk.output();
+    let mut i = stack.len();
+    while i > 0 {
+        i -= 1;
+        out = b3_parent_output(&stack[i], &out.chaining_value());
+    }
+    out.root_digest()
+}
+
+unsafe extern "C" fn kor_rt_blake3(data_ptr: *const u8, data_len: usize, out_ptr: *mut u8) {
+    if out_ptr.is_null() {
+        return;
+    }
+    let data: &[u8] = if data_ptr.is_null() || data_len == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller (kor1 runtime) passes a valid data slice and a
+        // writable 32-byte output buffer, per the kor_rt_blake3 contract.
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+    };
+    let digest = blake3_hash(data);
+    // SAFETY: out_ptr is writable for 32 bytes per the contract above.
+    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out_ptr, 32) };
+}
+
+unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
+    if name_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: name_ptr/name_len describe a valid UTF-8-ish env var name.
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var_os(name.as_ref()) {
+        Some(value) if !value.is_empty() && value != "0" => 1,
+        _ => 0,
+    }
+}
+
 
 static JIT_ARGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
@@ -523,6 +752,228 @@ pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
 }
 
+// Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
+// the JIT runtime below and the AOT RUNTIME_SHIM copy further down. No SIMD,
+// no unsafe in the hashing core itself.
+const B3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const B3_MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const B3_CHUNK_START: u32 = 1;
+const B3_CHUNK_END: u32 = 2;
+const B3_PARENT: u32 = 4;
+const B3_ROOT: u32 = 8;
+
+fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(state, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(state, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(state, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(state, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(state, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(state, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(state, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_permute(m: &mut [u32; 16]) {
+    let mut out = [0u32; 16];
+    for i in 0..16 {
+        out[i] = m[B3_MSG_PERMUTATION[i]];
+    }
+    *m = out;
+}
+
+fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let mut state = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        counter as u32, (counter >> 32) as u32, block_len, flags,
+    ];
+    let mut msg = *block;
+    for _ in 0..7 {
+        b3_round(&mut state, &msg);
+        b3_permute(&mut msg);
+    }
+    let mut out = [0u32; 16];
+    for i in 0..8 {
+        out[i] = state[i] ^ state[i + 8];
+        out[i + 8] = state[i + 8] ^ cv[i];
+    }
+    out
+}
+
+struct B3Output {
+    input_cv: [u32; 8],
+    block: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl B3Output {
+    fn chaining_value(&self) -> [u32; 8] {
+        let out = b3_compress(&self.input_cv, &self.block, self.counter, self.block_len, self.flags);
+        out[..8].try_into().unwrap_or([0; 8])
+    }
+    fn root_digest(&self) -> [u8; 32] {
+        let out = b3_compress(
+            &self.input_cv,
+            &self.block,
+            self.counter,
+            self.block_len,
+            self.flags | B3_ROOT,
+        );
+        let mut digest = [0u8; 32];
+        for (i, word) in out[..8].iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        digest
+    }
+}
+
+struct B3Chunk {
+    cv: [u32; 8],
+    chunk_counter: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+    blocks: u8,
+}
+
+impl B3Chunk {
+    fn new(chunk_counter: u64) -> Self {
+        Self {
+            cv: B3_IV,
+            chunk_counter,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks: 0,
+        }
+    }
+    fn len(&self) -> usize {
+        usize::from(self.blocks) * 64 + self.buf_len
+    }
+    fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.buf_len == 64 {
+                let mut block = [0u32; 16];
+                for i in 0..16 {
+                    block[i] = u32::from_le_bytes(
+                        self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]),
+                    );
+                }
+                let start_flag = if self.blocks == 0 { B3_CHUNK_START } else { 0 };
+                let out = b3_compress(&self.cv, &block, self.chunk_counter, 64, start_flag);
+                self.cv.copy_from_slice(&out[..8]);
+                self.blocks += 1;
+                self.buf = [0; 64];
+                self.buf_len = 0;
+            }
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+        }
+    }
+    fn output(&self) -> B3Output {
+        let mut flags = B3_CHUNK_END;
+        if self.blocks == 0 {
+            flags |= B3_CHUNK_START;
+        }
+        let mut block = [0u32; 16];
+        for i in 0..16 {
+            block[i] = u32::from_le_bytes(self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+        }
+        B3Output {
+            input_cv: self.cv,
+            block,
+            counter: self.chunk_counter,
+            block_len: self.buf_len as u32,
+            flags,
+        }
+    }
+}
+
+fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
+    let mut block = [0u32; 16];
+    block[..8].copy_from_slice(left);
+    block[8..].copy_from_slice(right);
+    B3Output {
+        input_cv: B3_IV,
+        block,
+        counter: 0,
+        block_len: 64,
+        flags: B3_PARENT,
+    }
+}
+
+fn blake3_hash(data: &[u8]) -> [u8; 32] {
+    let mut chunk = B3Chunk::new(0);
+    let mut stack: Vec<[u32; 8]> = Vec::new();
+    let mut input = data;
+    while !input.is_empty() {
+        if chunk.len() == 1024 {
+            let mut cv = chunk.output().chaining_value();
+            let mut total_chunks = chunk.chunk_counter + 1;
+            chunk = B3Chunk::new(total_chunks);
+            while total_chunks & 1 == 0 {
+                let left = stack.pop().unwrap_or(B3_IV);
+                cv = b3_parent_output(&left, &cv).chaining_value();
+                total_chunks >>= 1;
+            }
+            stack.push(cv);
+        }
+        let take = (1024 - chunk.len()).min(input.len());
+        chunk.update(&input[..take]);
+        input = &input[take..];
+    }
+    let mut out = chunk.output();
+    let mut i = stack.len();
+    while i > 0 {
+        i -= 1;
+        out = b3_parent_output(&stack[i], &out.chaining_value());
+    }
+    out.root_digest()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_blake3(data_ptr: *const u8, data_len: usize, out_ptr: *mut u8) {
+    if out_ptr.is_null() {
+        return;
+    }
+    let data: &[u8] = if data_ptr.is_null() || data_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
+    };
+    let digest = blake3_hash(data);
+    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out_ptr, 32) };
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
+    if name_ptr.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var_os(name.as_ref()) {
+        Some(value) if !value.is_empty() && value != "0" => 1,
+        _ => 0,
+    }
+}
+
+
 #[no_mangle]
 pub extern "C" fn kor_rt_argc() -> usize {
     std::env::args_os().count()
@@ -709,3 +1160,34 @@ fn main() {
     std::process::exit(code);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use kor_base::ContentHash;
+
+    #[test]
+    fn portable_blake3_matches_crate() {
+        for size in [0usize, 64, 1024, 1025, 3000, 100_000] {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            let expected = *ContentHash::of_bytes(&data).as_bytes();
+            let mut out = [0u8; 32];
+            // SAFETY: data/out are live for the call.
+            unsafe {
+                super::kor_rt_blake3(data.as_ptr(), data.len(), out.as_mut_ptr());
+            }
+            assert_eq!(out, expected, "size {size}");
+            assert_eq!(super::blake3_hash(&data), expected, "size {size}");
+        }
+    }
+
+    #[test]
+    fn portable_blake3_empty_vector() {
+        let digest = super::blake3_hash(&[]);
+        let expected: [u8; 32] = [
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4,
+            0x1f, 0x32, 0x62,
+        ];
+        assert_eq!(digest, expected);
+    }
+}
