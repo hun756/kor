@@ -299,8 +299,7 @@ pub(crate) fn verify_lowered(
             handles.push(scope.spawn(move || {
                 let mut local: Option<(usize, String)> = None;
                 for (offset, function) in chunk.iter().enumerate() {
-                    if let Err(errors) =
-                        cranelift_codegen::verify_function(&function.function, isa)
+                    if let Err(errors) = cranelift_codegen::verify_function(&function.function, isa)
                     {
                         local = Some((chunk_base + offset, errors.to_string()));
                         break;
@@ -359,8 +358,7 @@ pub(crate) fn compile_and_define<M: Module>(
     let threads = compile_threads(lowered.len());
     let isa = module.isa();
     let mut chunks = split_chunks(&mut lowered, threads);
-    let mut compiled_all: Vec<(u64, Vec<u8>, Vec<ModuleReloc>)> =
-        Vec::with_capacity(order.len());
+    let mut compiled_all: Vec<(u64, Vec<u8>, Vec<ModuleReloc>)> = Vec::with_capacity(order.len());
     let mut first_error: Option<String> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -388,9 +386,7 @@ pub(crate) fn compile_and_define<M: Module>(
                             .buffer
                             .relocs()
                             .iter()
-                            .map(|reloc| {
-                                ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id)
-                            })
+                            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id))
                             .collect();
                         out.push((alignment, bytes, relocs));
                     }

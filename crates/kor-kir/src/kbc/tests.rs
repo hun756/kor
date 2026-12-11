@@ -698,13 +698,9 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
     results.push(c_huge);
     let c_true = builder.emit_const_bool(true).unwrap();
     results.push(c_true);
-    let c_f64 = builder
-        .emit_const_float(f64_ty, 1.5f64.to_bits())
-        .unwrap();
+    let c_f64 = builder.emit_const_float(f64_ty, 1.5f64.to_bits()).unwrap();
     results.push(c_f64);
-    let c_f64b = builder
-        .emit_const_float(f64_ty, 2.5f64.to_bits())
-        .unwrap();
+    let c_f64b = builder.emit_const_float(f64_ty, 2.5f64.to_bits()).unwrap();
     results.push(c_f64b);
     let c_f32 = builder
         .emit_const_float(f32_ty, u64::from(0.5f32.to_bits()))
@@ -754,11 +750,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
     for op in cmps {
         results.push(builder.emit_op(op, vec![bool_ty]).unwrap()[0]);
     }
-    results.push(
-        builder
-            .emit_op(KirOp::BitNot(c3), vec![i32_ty])
-            .unwrap()[0],
-    );
+    results.push(builder.emit_op(KirOp::BitNot(c3), vec![i32_ty]).unwrap()[0]);
 
     let binary_f64: Vec<KirOp> = vec![
         KirOp::FAdd(c_f64, c_f64b),
@@ -769,11 +761,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
     for op in binary_f64 {
         results.push(builder.emit_op(op, vec![f64_ty]).unwrap()[0]);
     }
-    results.push(
-        builder
-            .emit_op(KirOp::FNeg(c_f64), vec![f64_ty])
-            .unwrap()[0],
-    );
+    results.push(builder.emit_op(KirOp::FNeg(c_f64), vec![f64_ty]).unwrap()[0]);
     let fcmps: Vec<KirOp> = vec![
         KirOp::FCmpEq(c_f64, c_f64b),
         KirOp::FCmpNe(c_f64, c_f64b),
@@ -867,10 +855,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         .unwrap()[0];
     let ld = builder
         .emit_op(
-            KirOp::MemLoad {
-                mem: st,
-                ptr: slot,
-            },
+            KirOp::MemLoad { mem: st, ptr: slot },
             vec![i32_ty, state_ty],
         )
         .unwrap();
@@ -888,10 +873,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         .unwrap()[0];
     let ldu = builder
         .emit_op(
-            KirOp::MemLoadUnaligned {
-                mem: st,
-                ptr: slot,
-            },
+            KirOp::MemLoadUnaligned { mem: st, ptr: slot },
             vec![i32_ty, state_ty],
         )
         .unwrap();
@@ -913,12 +895,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         .unwrap()[0];
 
     let sslot = builder
-        .emit_op(
-            KirOp::StackSlot {
-                elem_ty: struct_ty,
-            },
-            vec![struct_ptr_ty],
-        )
+        .emit_op(KirOp::StackSlot { elem_ty: struct_ty }, vec![struct_ptr_ty])
         .unwrap()[0];
     results.push(sslot);
     let fp0 = builder
@@ -954,30 +931,25 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         )
         .unwrap()[0];
     let fld = builder
-        .emit_op(
-            KirOp::MemLoad {
-                mem: st,
-                ptr: fp0,
-            },
-            vec![i32_ty, state_ty],
-        )
+        .emit_op(KirOp::MemLoad { mem: st, ptr: fp0 }, vec![i32_ty, state_ty])
         .unwrap();
     results.push(fld[0]);
     st = fld[1];
 
     let aslot = builder
-        .emit_op(
-            KirOp::StackSlot {
-                elem_ty: array_ty,
-            },
-            vec![array_ptr_ty],
-        )
+        .emit_op(KirOp::StackSlot { elem_ty: array_ty }, vec![array_ptr_ty])
         .unwrap()[0];
     results.push(aslot);
     let idx = builder.emit_const_int(usize_ty, 0).unwrap();
     results.push(idx);
     builder
-        .emit_op(KirOp::BoundsCheck { index: idx, len: idx }, Vec::new())
+        .emit_op(
+            KirOp::BoundsCheck {
+                index: idx,
+                len: idx,
+            },
+            Vec::new(),
+        )
         .unwrap();
     let len_c = builder.emit_const_int(usize_ty, 4).unwrap();
     results.push(len_c);
@@ -1033,12 +1005,7 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
     results.push(slen);
 
     let uslot = builder
-        .emit_op(
-            KirOp::StackSlot {
-                elem_ty: union_ty,
-            },
-            vec![union_ptr_ty],
-        )
+        .emit_op(KirOp::StackSlot { elem_ty: union_ty }, vec![union_ptr_ty])
         .unwrap()[0];
     results.push(uslot);
     let tagv = builder.emit_const_int(u8_ty, 2).unwrap();
@@ -1155,7 +1122,12 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         .unwrap()[0];
     results.push(gda);
     let pn = builder
-        .emit_op(KirOp::PtrNull { ptr_ty: ptr_i32_mut }, vec![ptr_i32_mut])
+        .emit_op(
+            KirOp::PtrNull {
+                ptr_ty: ptr_i32_mut,
+            },
+            vec![ptr_i32_mut],
+        )
         .unwrap()[0];
     results.push(pn);
     let isn = builder

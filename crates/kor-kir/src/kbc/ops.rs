@@ -6,8 +6,8 @@ use super::KbcError;
 use super::codec::{
     Reader, read_const_int_v3, read_id_list, read_id_list_v3, read_idx, read_idx_v3,
     read_opt_id_v3, read_optional_idx, read_u32_list_v3, write_const_int_v3, write_i128,
-    write_id_list, write_id_list_v3, write_opt_id_v3, write_optional_idx, write_u32_list_v3,
-    write_u8, write_u16, write_u32, write_u64, write_uleb32,
+    write_id_list, write_id_list_v3, write_opt_id_v3, write_optional_idx, write_u8, write_u16,
+    write_u32, write_u32_list_v3, write_u64, write_uleb32,
 };
 
 pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
@@ -821,9 +821,8 @@ pub(super) fn read_op_v3(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             let mut branches = Vec::new();
             for raw in read_u32_list_v3(reader)? {
                 branches.push(
-                    kor_base::Idx::from_usize(raw as usize).ok_or_else(|| {
-                        KbcError::MalformedHeader("invalid arena index".into())
-                    })?,
+                    kor_base::Idx::from_usize(raw as usize)
+                        .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
                 );
             }
             KirOp::Gamma {

@@ -4,8 +4,8 @@ use crate::types::{KirType, KirTypeId, KirUnionVariant, StateKind};
 
 use super::KbcError;
 use super::codec::{
-    Reader, read_idx, read_idx_v3, read_u32_list_v3, write_string, write_string_v3, write_u32,
-    write_u32_list_v3, write_u64, write_uleb32, write_uleb64, write_u8,
+    Reader, read_idx, read_idx_v3, read_u32_list_v3, write_string, write_string_v3, write_u8,
+    write_u32, write_u32_list_v3, write_u64, write_uleb32, write_uleb64,
 };
 
 pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
@@ -442,4 +442,3 @@ fn read_type_ids_v3(reader: &mut Reader<'_>) -> Result<Vec<KirTypeId>, KbcError>
     }
     Ok(values)
 }
-

@@ -24,9 +24,9 @@ use crate::verify::{KirVerifyError, ProofCertSummary, verify_module};
 use codec::{
     Reader, align8, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_id_list,
     read_id_list_v3, read_idx, read_idx_v3, read_node_id_list, read_node_id_list_v3,
-    read_optional_idx, write_id_list, write_id_list_v3, write_node_id_list,
-    write_node_id_list_v3, write_string, write_string_v3, write_u8, write_u16, write_u32,
-    write_u64, write_uleb32, write_uleb64,
+    read_optional_idx, write_id_list, write_id_list_v3, write_node_id_list, write_node_id_list_v3,
+    write_string, write_string_v3, write_u8, write_u16, write_u32, write_u64, write_uleb32,
+    write_uleb64,
 };
 use ops::{read_op, read_op_v3, write_op, write_op_v3};
 use types::{read_type, read_type_v3, write_type, write_type_v3};
@@ -123,7 +123,13 @@ pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErro
         sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions(omega)));
     }
     sections.sort_by_key(|(id, _)| *id);
-    encode_container(omega, allowed_cap_mask, sections, *KBC_MAGIC, KBC_ABI_VERSION)
+    encode_container(
+        omega,
+        allowed_cap_mask,
+        sections,
+        *KBC_MAGIC,
+        KBC_ABI_VERSION,
+    )
 }
 
 pub fn emit_kbc3(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcError> {
@@ -154,7 +160,13 @@ pub fn emit_kbc3(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErr
         sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions_v3(omega)));
     }
     sections.sort_by_key(|(id, _)| *id);
-    encode_container(omega, allowed_cap_mask, sections, *KBC3_MAGIC, KBC3_ABI_VERSION)
+    encode_container(
+        omega,
+        allowed_cap_mask,
+        sections,
+        *KBC3_MAGIC,
+        KBC3_ABI_VERSION,
+    )
 }
 
 fn encode_container(
