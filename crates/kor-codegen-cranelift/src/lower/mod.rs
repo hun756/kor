@@ -315,7 +315,7 @@ pub(crate) fn verify_lowered(
                     if first_error.is_none() {
                         first_error = local;
                     }
-                    reassembled.extend(chunk.drain(..));
+                    reassembled.append(chunk);
                 }
                 Err(_) => {
                     if first_error.is_none() {
@@ -344,6 +344,8 @@ pub(crate) fn verify_lowered(
 /// there are enough functions) and defines them on `module` strictly in
 /// the original `lowered` order, so the resulting module is identical to
 /// the serial path.
+type CompiledFunction = (u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
+
 pub(crate) fn compile_and_define<M: Module>(
     module: &mut M,
     mut lowered: Vec<LoweredFunction>,
@@ -358,13 +360,13 @@ pub(crate) fn compile_and_define<M: Module>(
     let threads = compile_threads(lowered.len());
     let isa = module.isa();
     let mut chunks = split_chunks(&mut lowered, threads);
-    let mut compiled_all: Vec<(u64, Vec<u8>, Vec<ModuleReloc>)> = Vec::with_capacity(order.len());
+    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(order.len());
     let mut first_error: Option<String> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for chunk in &mut chunks {
-            handles.push(scope.spawn(
-                move || -> Result<Vec<(u64, Vec<u8>, Vec<ModuleReloc>)>, String> {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<CompiledFunction>, String> {
                     let mut ctx = cranelift_codegen::Context::new();
                     let mut ctrl = Default::default();
                     let mut out = Vec::with_capacity(chunk.len());
@@ -391,8 +393,8 @@ pub(crate) fn compile_and_define<M: Module>(
                         out.push((alignment, bytes, relocs));
                     }
                     Ok(out)
-                },
-            ));
+                }),
+            );
         }
         for handle in handles {
             match handle.join() {
