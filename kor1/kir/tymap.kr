@@ -17,6 +17,7 @@ import kir.ctx {
     ModView,
     NO_ITEM,
     NO_TY,
+    NO_VAL,
     RS_OPTION_SRET,
     RS_REJECT,
     RS_SRET,
@@ -32,6 +33,7 @@ import kir.ctx {
     isAggregateKir,
     isUnitItem,
     kindToTag,
+    needsVptrHeader,
     optionDecl,
     pointeeOf,
     poolKind,
@@ -41,6 +43,9 @@ import kir.ctx {
     setCloEnvTy,
     i32Of,
     sliceDecl,
+    lambdaOf,
+    lambdaSigOf,
+    usizeOf,
     structOwner,
     tokMagnitude,
     typeRecOf,
@@ -70,6 +75,7 @@ import kir.emit {
 }
 
 import kir.layout {
+    fieldCountOf,
     fieldOffsets,
     layoutOf,
 }
@@ -107,6 +113,7 @@ import kir.types {
     KTY_VOID,
     KirModule,
     KirTypeRec,
+    NONE_INDEX,
     pushUnindexedType,
 }
 
@@ -143,6 +150,7 @@ import std.list { List }
 
 import std.str {
     Str,
+    StrBuf,
     strEq,
 }
 
@@ -238,7 +246,13 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
     const _ = c.aggByItem.insert(itemIdx, id)
     const _ = c.aggByKirTy.insert(id, itemIdx)
     const placed = m.types.asSlice()[id.toUsize()]
-    const _ = m.types.set(id.toUsize(), withLayout(placed, it.layoutKind.toU32(), it.cacheAligned, it.explicitAlign))
+    let needsHdr = needsVptrHeader(c, itemIdx) && it.layoutKind != LAYOUT_BITFIELD
+    let effLayout: u32 = if needsHdr {
+        0
+    } else {
+        it.layoutKind.toU32()
+    }
+    const _ = m.types.set(id.toUsize(), withLayout(placed, effLayout, it.cacheAligned, it.explicitAlign))
     let fields = List<u32>.new()
     defer {
         (move fields).free()
@@ -260,6 +274,9 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
                 bt
             })
     } else {
+        if needsHdr {
+            fields.push(internPtr(inout m, u8Of(c), false))
+        }
         for f in it.fieldStart..fend {
             const decl = c.sfields[f].tyId
             const ft = fieldTyKir(inout m, inout c, decl, depth + 1)
@@ -300,13 +317,175 @@ func structTyAtDepth(inout m: KirModule, inout c: LCtx, itemIdx: u32, depth: u32
             listBCount: offs.len().toU32(),
             listCStart: 0,
             listCCount: 0,
-            layoutKind: it.layoutKind.toU32(),
+            layoutKind: effLayout,
             cacheAligned: it.cacheAligned,
             explicitAlign: it.explicitAlign
         }
     )
     return id
 }
+func vtableNameSym(inout interner: Interner, c: LCtx, classItem: u32): u32 ! Alloc {
+    let it = c.items[classItem.toUsize()]
+    let nb = StrBuf.new()
+    defer {
+        (move nb).free()
+    }
+    nb.pushStr("VTable_")
+    nb.pushStr(interner.resolve(it.nameSym))
+    return interner.intern(nb.asStr())
+}
+
+func findDestroyChain(c: LCtx, classItem: u32, destroySym: u32): u32 {
+    let cur: u32 = classItem
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+        for i in 0..c.items.len {
+            let it = c.items[i]
+            if it.ownerItemIdx == cur && it.kind == HirItemKind.Func && it.nameSym == destroySym {
+                return i.toU32()
+            }
+        }
+        cur = c.items[cur.toUsize()].superItemIdx
+        hops += 1
+    }
+    return NO_ITEM
+}
+
+// The most-derived implementation registered under `slotIdx` in the
+// hierarchy of `classItem` (own override first, then ancestors).
+func findSlotMethod(c: LCtx, classItem: u32, slotIdx: u32): u32 {
+    let cur: u32 = classItem
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+        for i in 0..c.items.len {
+            let it = c.items[i]
+            if it.ownerItemIdx == cur && it.kind == HirItemKind.Func && it.vtableSlotIdx == slotIdx {
+                return i.toU32()
+            }
+        }
+        cur = c.items[cur.toUsize()].superItemIdx
+        hops += 1
+    }
+    return NO_ITEM
+}
+
+func fnPtrTyOf(inout m: KirModule, c: LCtx, itemIdx: u32): u32 ! Alloc {
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= c.items.len {
+        return internPtr(inout m, u8Of(c), false)
+    }
+    let lam = lambdaOf(c, itemIdx)
+    if lam == NO_VAL {
+        return internPtr(inout m, u8Of(c), false)
+    }
+    let sig = lambdaSigOf(inout m, lam)
+    if sig == NO_TY {
+        return internPtr(inout m, u8Of(c), false)
+    }
+    return internPtr(inout m, sig, false)
+}
+
+// The .rodata vtable layout type for a class: [size, align, destroyFn,
+// slot fns...]. Built once per class per module (dedup by name+arity).
+export func vtableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: Interner, classItem: u32): u32 ! Alloc {
+    let it = c.items[classItem.toUsize()]
+    let slotCount = it.vtableSlotCount
+    let vName = vtableNameSym(inout interner, c, classItem)
+    for ti in 0..m.types.len() {
+        let tr = m.types.asSlice()[ti]
+        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == 3 + slotCount {
+            return ti.toU32()
+        }
+    }
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(usizeOf(c))
+    fields.push(usizeOf(c))
+    let dItem = findDestroyChain(c, classItem, interner.intern("__destroy"))
+    fields.push(fnPtrTyOf(inout m, c, dItem))
+    let si: u32 = 0
+    while si < slotCount {
+        let sItem = findSlotMethod(c, classItem, si)
+        fields.push(fnPtrTyOf(inout m, c, sItem))
+        si += 1
+    }
+    return plainStructTyOf(inout m, vName, fields)
+}
+
+export func kirStructHasHeader(inout m: KirModule, inout c: LCtx, classItem: u32): bool ! Alloc {
+    if classItem.toUsize() >= c.items.len {
+        return false
+    }
+    let sty = structTyOf(inout m, inout c, classItem)
+    if sty == NO_TY {
+        return false
+    }
+    return fieldCountOf(m, sty).toUsize() == c.items[classItem.toUsize()].fieldCount + 1
+}
+
+func pushU64Le(inout bytes: List<u8>, v: u64) ! Alloc {
+    bytes.push((v & 0xFF).toU8())
+    bytes.push(((v >> 8) & 0xFF).toU8())
+    bytes.push(((v >> 16) & 0xFF).toU8())
+    bytes.push(((v >> 24) & 0xFF).toU8())
+    bytes.push(((v >> 32) & 0xFF).toU8())
+    bytes.push(((v >> 40) & 0xFF).toU8())
+    bytes.push(((v >> 48) & 0xFF).toU8())
+    bytes.push(((v >> 56) & 0xFF).toU8())
+}
+
+// The class VTable delta: [size u64][align u64][destroyFn][slot fns...],
+// function slots carried as lambda relocations at 8-byte stride.
+export func ensureVTable(inout m: KirModule, inout c: LCtx, inout interner: Interner, classItem: u32): u32 ! Alloc {
+    let vName = vtableNameSym(inout interner, c, classItem)
+    let found = m.rodataFind(vName)
+    if found != NONE_INDEX {
+        return found
+    }
+    let it = c.items[classItem.toUsize()]
+    let sty = structTyOf(inout m, inout c, classItem)
+    let lay = layoutOf(inout m, sty)
+    let bytes = List<u8>.new()
+    defer {
+        (move bytes).free()
+    }
+    pushU64Le(inout bytes, lay.size.toU64())
+    pushU64Le(inout bytes, lay.align.toU64())
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let lams = List<u32>.new()
+    defer {
+        (move lams).free()
+    }
+    let dItem = findDestroyChain(c, classItem, interner.intern("__destroy"))
+    if dItem != NO_ITEM {
+        let dLam = lambdaOf(c, dItem)
+        if dLam != NO_VAL {
+            offs.push(16)
+            lams.push(dLam)
+        }
+    }
+    let zero64: u64 = 0
+    pushU64Le(inout bytes, zero64)
+    let si: u32 = 0
+    while si < it.vtableSlotCount {
+        let mItem = findSlotMethod(c, classItem, si)
+        if mItem != NO_ITEM {
+            let lam = lambdaOf(c, mItem)
+            if lam != NO_VAL {
+                offs.push(24 + si * 8)
+                lams.push(lam)
+            }
+        }
+        pushU64Le(inout bytes, zero64)
+        si += 1
+    }
+    return m.rodataInternAligned(vName, bytes.asSlice(), 8, offs.asSlice(), lams.asSlice())
+}
+
 export func envStructTyOf(inout m: KirModule, inout c: LCtx, cloId: u32): u32 ! Alloc {
     let idx = cloId.toUsize()
     if idx >= c.cloCapCount.len {

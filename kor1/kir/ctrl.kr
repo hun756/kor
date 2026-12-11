@@ -52,6 +52,7 @@ import kir.ctx {
     fieldDefaultLambdaOf,
     fieldIndexByName,
     fieldTypeAt,
+    semaFieldTypeAt,
     findEnumItemWithVariant,
     findFuncItem,
     findModuleFunc,
@@ -84,6 +85,7 @@ import kir.ctx {
     metaLoAt,
     metaTyOf,
     methodItemOf,
+    needsVptrHeader,
     moduleAliasTarget,
     namedE,
     negHi,
@@ -170,12 +172,15 @@ import kir.emit {
     copyAggregate,
     elemPtr,
     emitBswap,
+    emitCallIndirect,
     emitTailCall,
     emitTrap,
     emitPtrIsNull,
     endRegion,
     ensureErrSlots,
     fieldPtr,
+    fieldPtrRaw,
+    headerPtr,
     floatConst,
     floatToI32,
     fnegOp,
@@ -203,6 +208,7 @@ import kir.emit {
     resultIsOk,
     resultUnwrapErr,
     resultUnwrapOk,
+    rodataAddr,
     rodataStringLit,
     setResults2,
     shiftOp,
@@ -244,8 +250,11 @@ import kir.tymap {
     ensureMonoMethod,
     ensureMonoType,
     enumItemOfTy,
+    ensureVTable,
     enumStructTyOf,
     envStructTyOf,
+    kirStructHasHeader,
+    vtableStructTyOf,
     fieldTyKir,
     itemTyKir,
     paramTyKir,
@@ -345,7 +354,7 @@ import kir.fmt {
     lowerFmtLiteral,
 }
 
-import hir.types { BF_BIG_ENDIAN, FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD, LAYOUT_PACKED }
+import hir.types { BF_BIG_ENDIAN, FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD, LAYOUT_PACKED, MOD_OPEN, MOD_SEALED }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -2602,7 +2611,7 @@ export func lowerExprNode(
                     let loaded = loadBitfieldValue(inout m, inout c, tmp)
                     return withBitfield(placeEId(accessTy, loaded, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
                 }
-                const fTy = fieldTypeAt(m, cur.ty, fIdx)
+                const fTy = semaFieldTypeAt(m, c, cur.ty, fIdx)
                 const fsema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
                 const fp = fieldPtr(
                     inout m,
@@ -3737,7 +3746,7 @@ func optFieldAccess(
         }
         let fIdx = fieldIndexByName(m, c, cur.ty, mSym)
         if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
-            let fTy = fieldTypeAt(m, cur.ty, fIdx)
+            let fTy = semaFieldTypeAt(m, c, cur.ty, fIdx)
             let fp = fieldPtr(inout m, inout c, basePtr, fIdx, cur.placeMut)
             if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                 return placeE(fTy, fp, fp, fTy, cur.placeMut)
@@ -4431,7 +4440,16 @@ func lowerSuperCallNode(
         } else if c.initThisPtr != NO_VAL {
             c.emplaceDst = c.initThisPtr
         }
-        return lowerInitCall(inout m, inout c, inout interner, baseInit, NONE_MONO, argListId, want, mv)
+        let initRes = lowerInitCall(inout m, inout c, inout interner, baseInit, NONE_MONO, argListId, want, mv)
+        if needsVptrHeader(c, curOwner) && kirStructHasHeader(inout m, inout c, curOwner) && c.initThisPtr != NO_VAL {
+            let vtD2 = ensureVTable(inout m, inout c, inout interner, curOwner)
+            let vtAddr2 = rodataAddr(inout m, inout c, vtD2)
+            let hp2 = headerPtr(inout m, inout c, c.initThisPtr)
+            if vtAddr2 != NO_VAL && hp2 != NO_VAL {
+                memStore(inout m, inout c, hp2, vtAddr2)
+            }
+        }
+        return initRes
     }
     let mit = methodItemOf(c, supItem, member)
     if mit == NO_ITEM {
@@ -4578,6 +4596,15 @@ func lowerCallNode(
                 monoMIdx,
                 argListId,
                 want, mv)
+        }
+        let slotIdxV = c.items[mitem.toUsize()].vtableSlotIdx
+        if slotIdxV != NO_ITEM && owner != NO_ITEM && owner.toUsize() < c.items.len {
+            let oMods = c.items[owner.toUsize()].classMods
+            if (oMods & MOD_OPEN) != 0 || (oMods & MOD_SEALED) != 0 {
+                if needsVptrHeader(c, owner) && kirStructHasHeader(inout m, inout c, owner) {
+                    return finishVirtualCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, slotIdxV, owner, mv)
+                }
+            }
         }
         return finishItemCallNode(
             inout m,
@@ -5133,6 +5160,153 @@ export func ensureSpecializedHof(
         c.specBindTarget.push(bindTargets.asSlice()[bi])
     }
     return lam
+}
+
+// Virtual dispatch through an open/sealed static receiver type: load the
+// vptr header, load the slot function pointer, indirect-call through the
+// static declaration signature. Falls back to the direct call whenever a
+// piece (signature, receiver, vtable shape) is unavailable.
+func finishVirtualCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32,
+    slotIdx: u32,
+    owner: u32, mv: ModView): EVal ! Alloc {
+    let wantLambda = lambdaOf(c, item)
+    let sretStruct = sretOf(c, item)
+    let itemThisTy = thisOf(c, item)
+    if monoMIdx != NONE_MONO {
+        let mm = c.mono.methods.asSlice()[monoMIdx.toUsize()]
+        wantLambda = mm.kirFuncIdx
+        sretStruct = mm.kirSretTy
+        itemThisTy = mm.kirThisTy
+    }
+    if wantLambda == NO_VAL || itemThisTy == NO_TY {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let sig = lambdaSigOf(inout m, wantLambda)
+    if sig == NO_TY {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let recv0 = if callee.ptr != NO_VAL {
+        callee.ptr
+    } else {
+        callee.v
+    }
+    if recv0 == NO_VAL {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let vtStructTy = vtableStructTyOf(inout m, inout c, inout interner, owner)
+    let ownerStructTy = pointeeOf(m, itemThisTy)
+    if vtStructTy == NO_TY || ownerStructTy == NO_TY {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let hdrTy = fieldTypeAt(m, ownerStructTy, 0)
+    let fnPtrTy = fieldTypeAt(m, vtStructTy, 3 + slotIdx)
+    if hdrTy == NO_TY || fnPtrTy == NO_TY {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let recv = castPtr(inout m, inout c, recv0, itemThisTy)
+    if recv == NO_VAL {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let sretSlot = if sretStruct != NO_TY {
+        stackSlot(inout m, inout c, sretStruct)
+    } else {
+        NO_VAL
+    }
+    let hp = headerPtr(inout m, inout c, recv)
+    if hp == NO_VAL {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let vtVal = memLoad(inout m, inout c, hp, hdrTy)
+    let vtCasted = castPtr(inout m, inout c, vtVal, internPtr(inout m, vtStructTy, false))
+    if vtCasted == NO_VAL {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let slotPtr = fieldPtrRaw(inout m, inout c, vtCasted, 3 + slotIdx, false)
+    if slotPtr == NO_VAL {
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+    }
+    let fnPtr = memLoad(inout m, inout c, slotPtr, fnPtrTy)
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretSlot != NO_VAL {
+        vals.push(sretSlot)
+    }
+    vals.push(recv)
+    let argCount: usize = 0
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv)
+    if argCount != paramCountOf(c, item) {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    let retTy = sigResult(inout m, sig, 0)
+    if retTy == NO_TY {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    vals.push(c.state)
+    let n = emitCallIndirect(inout m, inout c, sig, fnPtr, vals, retTy, c.kState)
+    c.state = valOf(inout m, n, 1)
+    if sretSlot != NO_VAL {
+        if retTy == boolOf(c) {
+            let flag = valOf(inout m, n, 0)
+            let ptrTy = internPtr(inout m, sretStruct, true)
+            let optTy = internOption(inout m, ptrTy)
+            let st0 = c.state
+            let scope = bindScope(c)
+            let thenReg = beginStateRegion(inout m, inout c)
+            let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+            setResults2(inout m, thenReg, someV, c.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.state = st0
+            let elseReg = beginStateRegion(inout m, inout c)
+            let noneV = optionNone(inout m, inout c, ptrTy)
+            setResults2(inout m, elseReg, noneV, c.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.state = st0
+            let g = gammaTy(
+                inout m,
+                inout c,
+                flag,
+                st0,
+                thenReg,
+                elseReg,
+                optTy
+            )
+            c.state = valOf(inout m, g, 1)
+            return valE(optTy, valOf(inout m, g, 0))
+        }
+        if typeTagOf(m, retTy) == KTY_RESULT {
+            return placeE(
+                retTy,
+                valOf(inout m, n, 0),
+                sretSlot,
+                sretStruct,
+                true
+            )
+        }
+        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+    }
+    if retTy == voidOf(c) {
+        return valE(voidOf(c), c.voidVal)
+    }
+    let out = valE(retTy, valOf(inout m, n, 0))
+    let declRet = c.items[item.toUsize()].retTy
+    out.placeId = applySubst(inout c, declRet)
+    return out
 }
 
 func finishItemCallNode(
@@ -5724,7 +5898,14 @@ func collectArgsCountedNode(
                 hintTy
             ) && typeTagOf(m, hintTy) != KTY_SLICE {
                 argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-                vals.push(a.ptr)
+                let pushedPtr = a.ptr
+                if valueType(m, pushedPtr) != hintTy {
+                    let casted3 = castPtr(inout m, inout c, pushedPtr, hintTy)
+                    if casted3 != NO_VAL {
+                        pushedPtr = casted3
+                    }
+                }
+                vals.push(pushedPtr)
             } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
                 argTys.push(semaTyOfKir(inout m, inout c, a.ty))
                 vals.push(a.v)
@@ -7600,7 +7781,7 @@ func zeroInitPlace(
     if isAggregateKir(m, ty) {
         for i in 0..fieldCountOf(m, ty).toUsize() {
             let fty = fieldTypeAt(m, ty, i.toU32())
-            let fp = fieldPtr(inout m, inout c, ptr, i.toU32(), true)
+            let fp = fieldPtrRaw(inout m, inout c, ptr, i.toU32(), true)
             zeroInitPlace(inout m, inout c, fp, fty)
         }
         return
@@ -7843,7 +8024,7 @@ func lowerStructLitNode(
             }
             const fIdx = fieldIndexByName(m, c, structTy, fsym)
             const fTy = if fIdx != 0xFFFFFFFF {
-                fieldTypeAt(m, structTy, fIdx)
+                semaFieldTypeAt(m, c, structTy, fIdx)
             } else {
                 NO_TY
             }
@@ -7906,7 +8087,7 @@ func lowerStructLitNode(
             if assigned.asSlice()[f] != 0 {
                 continue
             }
-            let fTy2 = fieldTypeAt(m, structTy, f.toU32())
+            let fTy2 = semaFieldTypeAt(m, c, structTy, f.toU32())
             if fTy2 == NO_TY {
                 continue
             }
