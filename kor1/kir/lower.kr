@@ -20,7 +20,7 @@ import syntax.tree { SyntaxTree, findChildKind, firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
 import hir.types { FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD }
 import sema.model { CAP_MOVE, CAP_REF_IN, CAP_REF_INOUT, CAP_VAL, ParamMode, SemaProgram }
-import sema.ty { TyId, TY_NONE, TY_VOID }
+import sema.ty { TyId, TyKind, TY_NONE, TY_VOID, namedTy }
 import kir.mono { MonoMethodEntry, NONE_MONO }
 import kir.ctx {
     D_AGGREGATE,
@@ -61,6 +61,7 @@ import kir.ctx {
     lambdaSigOf,
     needsVptrHeader,
     metaTrack,
+    methodItemOf,
     newCtx,
     pointeeOf,
     placeE,
@@ -100,6 +101,7 @@ import kir.emit {
     beginRegion,
     beginStateRegion,
     boolNot,
+    castPtr,
     coerce,
     constBool,
     constInt,
@@ -2167,6 +2169,11 @@ func lowerFunctionBodyWithPlan(
                 memStore(inout m, inout c, hp0, vtAddr)
             }
         }
+        if errTy != NO_TY && it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len && c.items[it.ownerItemIdx.toUsize()].superItemIdx != NO_ITEM {
+            const sdf = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+            initSlotFalse(inout m, inout c, sdf)
+            c.initSuperDoneSlot = sdf
+        }
         if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len {
             const owner = c.items[it.ownerItemIdx.toUsize()]
             const fendI = if owner.fieldStart + owner.fieldCount > c.sfields.len {
@@ -2353,6 +2360,40 @@ func selectResultExit(inout m: KirModule, inout c: LCtx, inout interner: Interne
                 c.state = rst0
                 const rg = gammaVoid(inout m, inout c, ron, rst0, rThen, rElse)
                 c.state = valOf(inout m, rg, 1)
+            }
+        }
+        // Sprint 31 §1.2: after the derived class's own completed fields,
+        // drop the completed Base subobject (Base.__destroy chain + Base
+        // RAII fields) when super.init succeeded. The derived __destroy
+        // never runs: the derived object was never fully constructed.
+        if c.initSuperDoneSlot != NO_SLOT && c.initOwnerItem != NO_ITEM && c.initOwnerItem.toUsize() < c.items.len {
+            const supItemR = c.items[c.initOwnerItem.toUsize()].superItemIdx
+            if supItemR != NO_ITEM && supItemR.toUsize() < c.items.len {
+                const sdOn = loadSlotIdx(inout m, inout c, c.initSuperDoneSlot)
+                const sdSt0 = c.state
+                const sdScope = bindScope(c)
+                const sdThen = beginStateRegion(inout m, inout c)
+                const baseInitR = methodItemOf(c, supItemR, interner.intern("__init"))
+                let basePtrR = c.initThisPtr
+                if baseInitR != NO_ITEM {
+                    let baseThisR = thisOf(c, baseInitR)
+                    if baseThisR != NO_TY {
+                        basePtrR = castPtr(inout m, inout c, c.initThisPtr, baseThisR)
+                    }
+                }
+                const baseTyR = c.pool.intern(namedTy(.Aggregate, supItemR))
+                emitDropValue(inout m, inout c, inout interner, basePtrR, baseTyR, 0, false)
+                setResults2(inout m, sdThen, c.voidVal, c.state)
+                bindRestore(inout c, sdScope)
+                endRegion(inout c)
+                c.state = sdSt0
+                const sdElse = beginStateRegion(inout m, inout c)
+                setResults2(inout m, sdElse, c.voidVal, c.state)
+                bindRestore(inout c, sdScope)
+                endRegion(inout c)
+                c.state = sdSt0
+                const sdG = gammaVoid(inout m, inout c, sdOn, sdSt0, sdThen, sdElse)
+                c.state = valOf(inout m, sdG, 1)
             }
         }
     }
