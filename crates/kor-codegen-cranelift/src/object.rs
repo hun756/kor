@@ -8,7 +8,9 @@ use kor_kir::Omega;
 
 use crate::CodegenError;
 use crate::host_isa_for;
-use crate::lower::{compile_parallel, declare_lambdas, define_compiled, lower_module, verify_lowered};
+use crate::lower::{
+    compile_parallel, declare_lambdas, define_compiled, lower_module, verify_lowered,
+};
 
 /// Per-phase wall times (milliseconds) for one object emission, collected
 /// for the `KOR_TIMING=1` ten-phase breakdown. All zero when timing is off
@@ -32,9 +34,7 @@ pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
     Ok(emit_verified_timed(omega)?.0)
 }
 
-pub(crate) fn emit_verified_timed(
-    omega: &Omega,
-) -> Result<(Vec<u8>, ObjectTimings), CodegenError> {
+pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimings), CodegenError> {
     let mut timings = ObjectTimings::default();
     let isa = host_isa_for(omega)?;
     let builder = ObjectBuilder::new(isa, omega.name.as_bytes().to_vec(), default_libcall_names())

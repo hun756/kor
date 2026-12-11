@@ -248,17 +248,14 @@ fn run_build(arguments: &[String]) -> ExitCode {
     };
     let timing = std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0");
     let started = std::time::Instant::now();
-    let timings = match link_executable_preverified_timed(
-        &omega,
-        std::path::Path::new(output),
-        &extra,
-    ) {
-        Ok(timings) => timings,
-        Err(error) => {
-            eprintln!("kor: {error}");
-            return ExitCode::from(1);
-        }
-    };
+    let timings =
+        match link_executable_preverified_timed(&omega, std::path::Path::new(output), &extra) {
+            Ok(timings) => timings,
+            Err(error) => {
+                eprintln!("kor: {error}");
+                return ExitCode::from(1);
+            }
+        };
     if timing {
         print_timing_line(0, verify_ms, &timings, started.elapsed().as_millis() as u64);
     }

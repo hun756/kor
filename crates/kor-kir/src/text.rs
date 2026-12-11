@@ -98,15 +98,21 @@ pub fn emit_text(omega: &Omega) -> String {
         let _ = writeln!(output, "  type @t{} = {}", index.raw_u32(), type_text(ty));
     }
     let value_items: Vec<_> = omega.values.iter().collect();
-    output.push_str(&join_parallel(&value_items, text_threads(value_items.len()), |&(index, value)| {
-        format!("  value @v{} : @t{}\n", index.raw_u32(), value.ty.raw_u32())
-    }));
+    output.push_str(&join_parallel(
+        &value_items,
+        text_threads(value_items.len()),
+        |&(index, value)| format!("  value @v{} : @t{}\n", index.raw_u32(), value.ty.raw_u32()),
+    ));
     let region_items: Vec<_> = omega.regions.iter().collect();
-    output.push_str(&join_parallel(&region_items, text_threads(region_items.len()), |&(index, region)| {
-        let mut chunk = String::new();
-        write_region_text(&mut chunk, omega, index, region);
-        chunk
-    }));
+    output.push_str(&join_parallel(
+        &region_items,
+        text_threads(region_items.len()),
+        |&(index, region)| {
+            let mut chunk = String::new();
+            write_region_text(&mut chunk, omega, index, region);
+            chunk
+        },
+    ));
     for (_index, lambda) in omega.lambdas.iter() {
         let convention = match lambda.calling_conv {
             crate::ir::CallingConv::Kor => "kor",

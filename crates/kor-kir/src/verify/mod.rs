@@ -124,8 +124,7 @@ pub fn verify_module(
     // Sprint 32A: region and lambda checks are independent per item; run
     // them in scoped-thread chunks and concatenate errors in the original
     // iteration order (byte-identical error lists to the serial path).
-    let region_items: Vec<(KirRegionId, &crate::ir::KirRegion)> =
-        omega.regions.iter().collect();
+    let region_items: Vec<(KirRegionId, &crate::ir::KirRegion)> = omega.regions.iter().collect();
     let region_threads = verify_threads(region_items.len());
     if region_threads <= 1 {
         for (region_id, region) in &region_items {

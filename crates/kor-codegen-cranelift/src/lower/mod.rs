@@ -101,7 +101,14 @@ fn lambda_call_conv(
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
-) -> Result<(Vec<FuncId>, Vec<cranelift_codegen::ir::Signature>, std::collections::HashSet<usize>), CodegenError> {
+) -> Result<
+    (
+        Vec<FuncId>,
+        Vec<cranelift_codegen::ir::Signature>,
+        std::collections::HashSet<usize>,
+    ),
+    CodegenError,
+> {
     let call_conv = module.isa().default_call_conv();
     let tail_set = tail_cc_set(omega);
     let pointer_type = module.target_config().pointer_type();
@@ -291,7 +298,7 @@ pub(crate) fn lower_module<M: Module>(
             None => {
                 return Err(CodegenError::CraneliftError(
                     "lowering thread panicked".into(),
-                ))
+                ));
             }
         }
     }
@@ -499,9 +506,9 @@ pub(crate) fn define_compiled<M: Module>(
         ));
     }
     for (lambda_id, (alignment, bytes, relocs)) in order.iter().zip(compiled) {
-        let func_id = *func_ids
-            .get(lambda_id.into_usize())
-            .ok_or_else(|| CodegenError::CraneliftError("function id table is incomplete".into()))?;
+        let func_id = *func_ids.get(lambda_id.into_usize()).ok_or_else(|| {
+            CodegenError::CraneliftError("function id table is incomplete".into())
+        })?;
         module
             .define_function_bytes(func_id, *alignment, bytes, relocs)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
@@ -628,7 +635,9 @@ impl FunctionLowerer<'_, '_, '_> {
     }
 
     fn data_ref(&mut self, delta: KirDeltaId) -> Result<GlobalValue, CodegenError> {
-        use cranelift_codegen::ir::{GlobalValueData, UserExternalName, ExternalName, immediates::Imm64};
+        use cranelift_codegen::ir::{
+            ExternalName, GlobalValueData, UserExternalName, immediates::Imm64,
+        };
         if let Some(existing) = self.data_refs.get(&delta) {
             return Ok(*existing);
         }
@@ -644,12 +653,15 @@ impl FunctionLowerer<'_, '_, '_> {
                 namespace: 1,
                 index: data_id.as_u32(),
             });
-        let global = self.builder.func.create_global_value(GlobalValueData::Symbol {
-            name: ExternalName::user(user_ref),
-            offset: Imm64::new(0),
-            colocated: true,
-            tls: false,
-        });
+        let global = self
+            .builder
+            .func
+            .create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::user(user_ref),
+                offset: Imm64::new(0),
+                colocated: true,
+                tls: false,
+            });
         self.data_refs.insert(delta, global);
         Ok(global)
     }
