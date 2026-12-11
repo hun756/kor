@@ -225,10 +225,7 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.single_result(results)?;
-        let global = *self
-            .data_refs
-            .get(&delta)
-            .ok_or_else(|| CodegenError::UnsupportedOp("unknown data delta".into()))?;
+        let global = self.data_ref(delta)?;
         let address = self.builder.ins().symbol_value(self.pointer_type, global);
         Ok(single_scalar(address))
     }

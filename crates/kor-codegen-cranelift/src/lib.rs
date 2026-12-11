@@ -146,6 +146,12 @@ fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, 
     flags
         .set("use_colocated_libcalls", "false")
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    // Sprint 32A: verify_lowered already verifies every function explicitly
+    // (in parallel, with named errors); Cranelift's internal verifier would
+    // just re-verify the same CLIF a second time inside compile.
+    flags
+        .set("enable_verifier", "false")
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     flags
         .set("is_pic", "false")
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
