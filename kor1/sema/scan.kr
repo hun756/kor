@@ -4,6 +4,8 @@ module sema.scan
 import hir.types {
     BF_BIG_ENDIAN,
     BF_MSB,
+    FN_PROP_GET,
+    FN_PROP_YIELD,
     HirItemKind,
     HirModule,
     LAYOUT_BITFIELD,
@@ -1019,6 +1021,9 @@ func scanFieldMember(
     if findKeyword(src, toks, ws, we, "func") < we {
         return
     }
+    if tokIs(src, toks, i, "prop") {
+        return
+    }
     if tokIs(src, toks, i, "static") || tokIs(src, toks, i, "move") || tokIs(
         src,
         toks,
@@ -1107,6 +1112,136 @@ func containerKeyword(k: HirItemKind): Str => switch k {
     .ViewStruct => "struct"
     .Mixin => "mixin"
     _ => ""
+}
+
+func scanProps(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    ownerNodeId: u32,
+    ownerItemIdx: u32,
+    modIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let child = firstChildOf(nodes, ownerNodeId)
+    while child != NO_NODE {
+        let cn = nodes[child.toUsize()]
+        if cn.kind == .PropDecl {
+            propVisits += 1
+            let stop = cn.firstTok + cn.tokCount
+            let nameSym: u32 = 0
+            let vis: Visibility = .Private
+            let hasGet = false
+            let hasYield = false
+            let ti = cn.firstTok
+            let seenProp = false
+            while ti < stop && ti < toks.len {
+                if ti == cn.firstTok && tokIs(src, toks, ti, "export") {
+                    vis = .Export
+                }
+                if tokIs(src, toks, ti, "prop") {
+                    seenProp = true
+                } else if seenProp && nameSym == 0 && toks[ti].kind == .Ident {
+                    nameSym = toks[ti].sym
+                }
+                if tokIs(src, toks, ti, "get") {
+                    hasGet = true
+                } else if tokIs(src, toks, ti, "yield") {
+                    hasYield = true
+                }
+                ti += 1
+            }
+            let typeRefId = findChildKind(nodes, child, NodeKind.TypeRef)
+            let propSpecIdx = if typeRefId != NO_NODE {
+                let tn = nodes[typeRefId.toUsize()]
+                pushTypeSpec(src, toks, tn.firstTok, tn.firstTok + tn.tokCount, inout prog)
+            } else {
+                NO_SPEC
+            }
+            let propTy = TY_UNKNOWN
+            if hasGet {
+                prog.items.push(SemaItem {
+                        modIdx,
+                        kind: HirItemKind.Func,
+                        vis,
+                        nameSym,
+                        ownerItemIdx,
+                        declaredEff: 0,
+                        transEff: 0,
+                        tokStart: toks[cn.firstTok].start,
+                        recvMode: .In,
+                        isStatic: false,
+                        retTy: propTy,
+                        paramStart: prog.params.len(),
+                        paramCount: 0,
+                        fieldStart: 0,
+                        fieldCount: 0,
+                        aliasTy: TY_VOID,
+                        retSpecIdx: propSpecIdx,
+                        aliasSpecIdx: NO_SPEC,
+                        errTy: TY_NONE,
+                        errSpecIdx: NO_SPEC,
+                        genericStart: 0,
+                        genericCount: 0,
+                        cstNodeId: child,
+                        classMods: 0,
+                        fnFlags: FN_PROP_GET,
+                        layoutKind: 0,
+                        cacheAligned: false,
+                        explicitAlign: 0,
+                        bfFlags: 0,
+                        bfBackingSpec: 0,
+                        bfBackingTy: TY_NONE,
+                        bodyModIdx: modIdx,
+                        hasBody: true,
+                        hasProj: false,
+                        projReadMask: 0,
+                        projWriteMask: 0
+                    })
+            }
+            if hasYield {
+                prog.items.push(SemaItem {
+                        modIdx,
+                        kind: HirItemKind.Func,
+                        vis,
+                        nameSym,
+                        ownerItemIdx,
+                        declaredEff: 0,
+                        transEff: 0,
+                        tokStart: toks[cn.firstTok].start,
+                        recvMode: .Inout,
+                        isStatic: false,
+                        retTy: propTy,
+                        paramStart: prog.params.len(),
+                        paramCount: 0,
+                        fieldStart: 0,
+                        fieldCount: 0,
+                        aliasTy: TY_VOID,
+                        retSpecIdx: propSpecIdx,
+                        aliasSpecIdx: NO_SPEC,
+                        errTy: TY_NONE,
+                        errSpecIdx: NO_SPEC,
+                        genericStart: 0,
+                        genericCount: 0,
+                        cstNodeId: child,
+                        classMods: 0,
+                        fnFlags: FN_PROP_YIELD,
+                        layoutKind: 0,
+                        cacheAligned: false,
+                        explicitAlign: 0,
+                        bfFlags: 0,
+                        bfBackingSpec: 0,
+                        bfBackingTy: TY_NONE,
+                        bodyModIdx: modIdx,
+                        hasBody: true,
+                        hasProj: false,
+                        projReadMask: 0,
+                        projWriteMask: 0
+                    })
+            }
+        }
+        child = nextSiblingOf(nodes, child)
+    }
 }
 
 func scanContainerFields(
@@ -1664,8 +1799,13 @@ func scanLayoutAttrs(
     inout layoutKind: u8,
     inout cacheAligned: bool,
     inout bfFlags: u8,
-    inout bfBackingSpec: u32
-) {
+    inout bfBackingSpec: u32,
+    inout explicitAlign: u32,
+    inout prog: SemaProgram,
+    modSym: u32
+) ! Alloc {
+    let alignTokStart: usize = 0
+    let alignVal: u32 = 0
     let end = declStart
     while end > 0 {
         let i = prevSig(toks, end)
@@ -1714,6 +1854,58 @@ func scanLayoutAttrs(
         let aname = tokText(src, toks[nameIdx])
         if strEq(aname, "cacheAligned") {
             cacheAligned = true
+        } else if strEq(aname, "align") && open < argsEnd {
+            let t = open + 1
+            while t < argsEnd {
+                if toks[t].kind == .IntLit {
+                    let txt = tokText(src, toks[t])
+                    let val: u32 = 0
+                    let bad = false
+                    let ci: usize = 0
+                    if txt.len > 2 && txt[0] == b'0' && (txt[1] == b'x' || txt[1] == b'X') {
+                        ci = 2
+                        while ci < txt.len {
+                            let ch = txt[ci]
+                            let digit: u32 = if ch >= b'0' && ch <= b'9' {
+                                (ch - b'0').toU32()
+                            } else if ch >= b'a' && ch <= b'f' {
+                                (ch - b'a' + 10).toU32()
+                            } else if ch >= b'A' && ch <= b'F' {
+                                (ch - b'A' + 10).toU32()
+                            } else {
+                                bad = true
+                                0
+                            }
+                            val = val *% 16 +% digit
+                            ci += 1
+                        }
+                    } else {
+                        while ci < txt.len {
+                            let ch = txt[ci]
+                            if ch >= b'0' && ch <= b'9' {
+                                val = val *% 10 +% (ch - b'0').toU32()
+                            } else if ch != b'_' {
+                                bad = true
+                            }
+                            ci += 1
+                        }
+                    }
+                    if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
+                        prog.deferred.push(SemaDiag {
+                                kind: .InvalidAlign,
+                                modSym,
+                                subjectSym: 0,
+                                tokStart: toks[nameIdx].start
+                            })
+                    } else {
+                        explicitAlign = val
+                        alignVal = val
+                        alignTokStart = toks[nameIdx].start
+                    }
+                    break
+                }
+                t += 1
+            }
         } else if strEq(aname, "layout") && open < argsEnd {
             let t = open + 1
             while t < argsEnd {
@@ -1781,6 +1973,15 @@ func scanLayoutAttrs(
             }
         }
         end = atIdx
+    }
+    if layoutKind == LAYOUT_PACKED && alignVal > 1 {
+        prog.deferred.push(SemaDiag {
+                kind: .InvalidAlign,
+                modSym,
+                subjectSym: 0,
+                tokStart: alignTokStart
+            })
+        explicitAlign = 0
     }
 }
 
@@ -2344,6 +2545,7 @@ export func ingestModule(
         let aliasTy = TY_VOID
         let layoutKind: u8 = it.layoutKind
         let cacheAligned: bool = it.cacheAligned
+        let explicitAlign: u32 = 0
         let bfFlags: u8 = it.bfFlags
         let bfBackingSpec: u32 = it.bfBackingSpec
         let bfBackingTy: TyId = TY_NONE
@@ -2472,7 +2674,7 @@ export func ingestModule(
                 "struct",
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
             fieldSpan = scanSealedCases(src, toks, it.bodyStartTok, inout prog)
             scanConformances(
                 src,
@@ -2491,7 +2693,7 @@ export func ingestModule(
                 containerKeyword(it.kind),
                 inout prog
             )
-            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec)
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
             fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, inout prog)
             for fi in fieldSpan.start..(fieldSpan.start + fieldSpan.count) {
                 let fld0 = prog.fields.asSlice()[fi]
@@ -2589,6 +2791,7 @@ export func ingestModule(
                 fnFlags: it.fnFlags,
                 layoutKind,
                 cacheAligned,
+                explicitAlign,
                 bfFlags,
                 bfBackingSpec,
                 bfBackingTy,
@@ -2598,6 +2801,9 @@ export func ingestModule(
                 projReadMask: 0,
                 projWriteMask: 0
             })
+        if isContainerKind(it.kind) {
+            scanProps(src, toks, nodes, it.cstNodeId, prog.items.len().toU32() - 1, modIdx, inout prog)
+        }
         if it.kind == .Func || it.kind == .ExternFunc {
             const callerIdx = prog.items.len().toU32() - 1
             scanCalls(
@@ -2625,7 +2831,7 @@ export func ingestModule(
             modSym: hir.moduleSym,
             layerIdx: -1,
             itemStart: itemBase,
-            itemCount: hirItems.len,
+            itemCount: prog.items.len() - itemBase,
             importStart: importBase,
             importCount: hirImps.len,
             duplicateCount: hir.duplicateCount,

@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::{
-    Block, FuncRef, Function, GlobalValue, InstBuilder, Type, UserFuncName, Value,
+    Block, FuncRef, Function, GlobalValue, InstBuilder, SigRef, Type, UserFuncName, Value,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use kor_kir::{
@@ -26,15 +27,88 @@ pub(crate) struct LoweredFunction {
     pub function: Function,
 }
 
+/// Lambdas that must use `CallConv::Tail`: every lambda containing a
+/// `TailCall` node plus every lambda reachable as a tail-call target from
+/// that set (closure). Cranelift's verifier requires both sides of a
+/// `return_call` to carry the tail convention; all other lambdas keep the
+/// target default (C ABI), so entry points called from Rust shims are
+/// unaffected unless they themselves participate in tail calls.
+fn tail_cc_set(omega: &Omega) -> std::collections::HashSet<usize> {
+    // Entry points invoked through C shims (`main`, `kor_entry_main`) keep
+    // the default convention: their TailCall nodes fall back to call+return
+    // in the lowering, which is always available.
+    let is_entry = |name: &str| name == "main" || name == "kor_entry_main";
+    let mut set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (lambda_id, lambda) in omega.lambdas.iter() {
+            // Visit every region reachable from this lambda's root.
+            let mut stack = vec![lambda.root_region];
+            let mut visited: Vec<kor_kir::KirRegionId> = Vec::new();
+            while let Some(region_id) = stack.pop() {
+                if visited.contains(&region_id) {
+                    continue;
+                }
+                visited.push(region_id);
+                let Some(region) = omega.regions.get(region_id) else {
+                    continue;
+                };
+                for node_id in &region.nodes {
+                    let Some(node) = omega.nodes.get(*node_id) else {
+                        continue;
+                    };
+                    match &node.op {
+                        kor_kir::KirOp::TailCall { callee, .. } => {
+                            if !is_entry(&lambda.name) && set.insert(lambda_id.into_usize()) {
+                                changed = true;
+                            }
+                            let callee_is_entry = omega
+                                .lambdas
+                                .get(*callee)
+                                .is_some_and(|target| is_entry(&target.name));
+                            if !callee_is_entry && set.insert(callee.into_usize()) {
+                                changed = true;
+                            }
+                        }
+                        kor_kir::KirOp::Gamma { branches, .. } => {
+                            stack.extend(branches.iter().copied());
+                        }
+                        kor_kir::KirOp::Theta { body, .. } => {
+                            stack.push(*body);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+fn lambda_call_conv(
+    default_conv: CallConv,
+    tail_set: &std::collections::HashSet<usize>,
+    lambda_id: KirLambdaId,
+) -> CallConv {
+    if tail_set.contains(&lambda_id.into_usize()) {
+        CallConv::Tail
+    } else {
+        default_conv
+    }
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
 ) -> Result<Vec<FuncId>, CodegenError> {
     let call_conv = module.isa().default_call_conv();
+    let tail_set = tail_cc_set(omega);
     let pointer_type = module.target_config().pointer_type();
     let mut ids = Vec::with_capacity(omega.lambdas.len());
-    for (_, lambda) in omega.lambdas.iter() {
-        let signature = build_signature(omega, lambda, call_conv, pointer_type)?;
+    for (lambda_id, lambda) in omega.lambdas.iter() {
+        let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
+        let signature = build_signature(omega, lambda, conv, pointer_type)?;
         let id = module
             .declare_function(&lambda.name, Linkage::Export, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
@@ -71,6 +145,18 @@ pub(crate) fn lower_module<M: Module>(
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         let mut description = DataDescription::new();
         description.define(delta.bytes.clone().into_boxed_slice());
+        if delta.align > 1 && delta.align.is_power_of_two() {
+            description.set_align(u64::from(delta.align));
+        }
+        for (offset, lambda) in &delta.relocs {
+            let Some(func_id) = func_ids.get(lambda.into_usize()) else {
+                return Err(CodegenError::CraneliftError(
+                    "delta relocation references an unknown lambda".into(),
+                ));
+            };
+            let func_ref = module.declare_func_in_data(*func_id, &mut description);
+            description.write_function_addr(*offset, func_ref);
+        }
         module
             .define_data(id, &description)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
@@ -82,10 +168,12 @@ pub(crate) fn lower_module<M: Module>(
             clif_types.insert(ty_id, clif);
         }
     }
+    let tail_set = tail_cc_set(omega);
     let mut lowered = Vec::with_capacity(omega.lambdas.len());
 
     for (lambda_id, lambda) in omega.lambdas.iter() {
-        let signature = build_signature(omega, lambda, call_conv, pointer_type)?;
+        let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
+        let signature = build_signature(omega, lambda, conv, pointer_type)?;
         let mut function =
             Function::with_name_signature(UserFuncName::user(0, lambda_id.raw_u32()), signature);
         let mut func_refs = HashMap::new();
@@ -125,6 +213,8 @@ pub(crate) fn lower_module<M: Module>(
                 func_refs,
                 extern_refs,
                 data_refs,
+                sig_refs: HashMap::new(),
+                tail_lambdas: &tail_set,
                 pointer_type,
                 pointer_bits,
                 clif_types: &clif_types,
@@ -170,6 +260,8 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     func_refs: HashMap<KirLambdaId, FuncRef>,
     extern_refs: HashMap<KirExternId, FuncRef>,
     data_refs: HashMap<KirDeltaId, GlobalValue>,
+    sig_refs: HashMap<KirTypeId, SigRef>,
+    tail_lambdas: &'omega std::collections::HashSet<usize>,
     pointer_type: Type,
     pointer_bits: u16,
     clif_types: &'omega HashMap<KirTypeId, Type>,

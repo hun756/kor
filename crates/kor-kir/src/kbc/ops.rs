@@ -86,6 +86,11 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::ShlExact(..) => 72,
         KirOp::ShrExact(..) => 73,
         KirOp::SliceBoundsCheck { .. } => 74,
+        KirOp::MemLoadUnaligned { .. } => 76,
+        KirOp::MemStoreUnaligned { .. } => 77,
+        KirOp::FuncAddr { .. } => 78,
+        KirOp::CallIndirect { .. } => 79,
+        KirOp::TailCall { .. } => 80,
     };
     write_u8(output, tag);
     match op {
@@ -193,6 +198,25 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
             write_u32(output, mem.raw_u32());
             write_u32(output, ptr.raw_u32());
             write_u32(output, value.raw_u32());
+        }
+        KirOp::MemLoadUnaligned { mem, ptr } => {
+            write_u32(output, mem.raw_u32());
+            write_u32(output, ptr.raw_u32());
+        }
+        KirOp::MemStoreUnaligned { mem, ptr, value } => {
+            write_u32(output, mem.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, value.raw_u32());
+        }
+        KirOp::FuncAddr { callee } => write_u32(output, callee.raw_u32()),
+        KirOp::CallIndirect { sig, fn_ptr, args } => {
+            write_u32(output, sig.raw_u32());
+            write_u32(output, fn_ptr.raw_u32());
+            write_id_list(output, args);
+        }
+        KirOp::TailCall { callee, args } => {
+            write_u32(output, callee.raw_u32());
+            write_id_list(output, args);
         }
         KirOp::MemCopy { mem, dst, src } => {
             write_u32(output, mem.raw_u32());
@@ -452,6 +476,27 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             len: read_idx(reader)?,
             inclusive: reader.u8()? != 0,
             state: read_idx(reader)?,
+        },
+        76 => KirOp::MemLoadUnaligned {
+            mem: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+        },
+        77 => KirOp::MemStoreUnaligned {
+            mem: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            value: read_idx(reader)?,
+        },
+        78 => KirOp::FuncAddr {
+            callee: read_idx(reader)?,
+        },
+        79 => KirOp::CallIndirect {
+            sig: read_idx(reader)?,
+            fn_ptr: read_idx(reader)?,
+            args: read_id_list(reader)?,
+        },
+        80 => KirOp::TailCall {
+            callee: read_idx(reader)?,
+            args: read_id_list(reader)?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

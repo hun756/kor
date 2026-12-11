@@ -41,6 +41,7 @@ import kir.types {
     KTY_I16,
     KTY_I32,
     KTY_I64,
+    KLAY_OPTIMAL,
     KLAY_PACKED,
     KTY_I8,
     KTY_LINEAR,
@@ -85,6 +86,10 @@ meta const TAG_OFFSET: u32 = 0
 
 meta const TAG_SIZE: u32 = 1
 
+// Target L1 cache-line width used by `@cacheAligned` (x86_64 / Linux-ARM64
+// class). Single source: every alignment bump reads it from here.
+export meta const TARGET_CACHE_LINE_BYTES: u32 = 64
+
 export struct KirLayout {
     // fieldCount is the number of addressable sub-slots: struct fields, slice
     // components, option/result components. For an array it is the element
@@ -121,7 +126,8 @@ func missingRec(): KirTypeRec {
         listCStart: 0,
         listCCount: 0,
         layoutKind: 0,
-        cacheAligned: false
+        cacheAligned: false,
+        explicitAlign: 0
     }
 }
 
@@ -198,16 +204,66 @@ func scalarLayout(tag: u32): KirLayout {
     return emptyLayout()
 }
 
+// Physical order for `@layout(.optimal)`: descending field alignment, then
+// descending field size, then ascending logical index. Field layouts are
+// sampled once into stack buffers (the layout walks stay non-fallible and
+// allocation-free); types with more fields than the buffer keep declaration
+// order everywhere (fieldsLayout, fieldOffsetIn and appendFieldOffsets all
+// apply the same cap, so the three walks always agree).
+meta const PHYS_ORDER_CAP: u32 = 128
+
+// (physOrderInto was removed: kor1 array locals do not decay to mutable
+// slice parameters reliably, so the sampling + insertion sort is inlined
+// at both walk sites below.)
+
 // layout_ty_list:436-457 — sequential packing, each field aligned up, total
 // rounded up to the largest field alignment. An empty field list gives (0, 1),
 // which is Stage-0's answer for an empty struct and is deliberately not
-// special-cased here.
-func fieldsLayout(m: KirModule, start: u32, count: u32, depth: u32, packed: bool, cacheAligned: bool): KirLayout {
-    const n = count.toUsize()
+// special-cased here. `@layout(.optimal)` walks fields in physical order
+// (see physOrder) to minimize padding; the field list itself (and therefore
+// every name -> index lookup) stays in logical order, only offsets move.
+func fieldsLayout(m: KirModule, start: u32, count: u32, depth: u32, packed: bool, cacheAligned: bool, optimal: bool, explicitAlign: u32): KirLayout {
+    let order: u32[128] = [0; 128]
+    let aligns: u32[128] = [0; 128]
+    let sizes: u32[128] = [0; 128]
+    let useOptimal = optimal && count <= PHYS_ORDER_CAP
+    if count <= PHYS_ORDER_CAP {
+        for i in 0..count.toUsize() {
+            order[i] = i.toU32()
+            let f0 = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+            aligns[i] = f0.align
+            sizes[i] = f0.size
+        }
+        if useOptimal {
+            for i in 1..count.toUsize() {
+                let key = order[i]
+                let ka = aligns[key.toUsize()]
+                let ks = sizes[key.toUsize()]
+                let j: usize = i
+                while j > 0 {
+                    let prev = order[j - 1]
+                    let pa = aligns[prev.toUsize()]
+                    let ps = sizes[prev.toUsize()]
+                    let prevFirst = pa > ka || (pa == ka && (ps > ks || (ps == ks && prev < key)))
+                    if prevFirst {
+                        break
+                    }
+                    order[j] = prev
+                    j -= 1
+                }
+                order[j] = key
+            }
+        }
+    }
     let offset: u32 = 0
     let maxAlign: u32 = 1
-    for i in 0..n {
-        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+    for p in 0..count {
+        let li = if count <= PHYS_ORDER_CAP {
+            order[p.toUsize()]
+        } else {
+            p
+        }
+        const f = typeLayout(m, auxAt(m, start, li), depth)
         if !packed {
             offset = alignUp(offset, f.align)
         }
@@ -216,8 +272,11 @@ func fieldsLayout(m: KirModule, start: u32, count: u32, depth: u32, packed: bool
             maxAlign = f.align
         }
     }
-    if cacheAligned && maxAlign < 64 {
-        maxAlign = 64
+    if !packed && explicitAlign > maxAlign {
+        maxAlign = explicitAlign
+    }
+    if cacheAligned && maxAlign < TARGET_CACHE_LINE_BYTES {
+        maxAlign = TARGET_CACHE_LINE_BYTES
     }
     return KirLayout {
         size: alignUp(offset, maxAlign),
@@ -234,18 +293,56 @@ func fieldOffsetIn(
     count: u32,
     index: u32,
     depth: u32,
-    packed: bool
+    packed: bool,
+    optimal: bool
 ): u32 {
     if index >= count {
         return NONE_INDEX
     }
+    let order: u32[128] = [0; 128]
+    let aligns: u32[128] = [0; 128]
+    let sizes: u32[128] = [0; 128]
+    let useOptimal = optimal && count <= PHYS_ORDER_CAP
+    if count <= PHYS_ORDER_CAP {
+        for i in 0..count.toUsize() {
+            order[i] = i.toU32()
+            let f0 = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+            aligns[i] = f0.align
+            sizes[i] = f0.size
+        }
+        if useOptimal {
+            for i in 1..count.toUsize() {
+                let key = order[i]
+                let ka = aligns[key.toUsize()]
+                let ks = sizes[key.toUsize()]
+                let j: usize = i
+                while j > 0 {
+                    let prev = order[j - 1]
+                    let pa = aligns[prev.toUsize()]
+                    let ps = sizes[prev.toUsize()]
+                    let prevFirst = pa > ka || (pa == ka && (ps > ks || (ps == ks && prev < key)))
+                    if prevFirst {
+                        break
+                    }
+                    order[j] = prev
+                    j -= 1
+                }
+                order[j] = key
+            }
+        }
+    }
     let offset: u32 = 0
-    for i in 0..count.toUsize() {
-        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
+    for p in 0..count {
+        let li = if count <= PHYS_ORDER_CAP {
+            order[p.toUsize()]
+        } else {
+            p
+        }
+        const f = typeLayout(m, auxAt(m, start, li), depth)
         if !packed {
             offset = alignUp(offset, f.align)
         }
-        if i == index.toUsize() {
+        if li == index {
             return offset
         }
         offset = addSat(offset, f.size)
@@ -345,7 +442,11 @@ func typeLayout(m: KirModule, id: u32, depth: u32): KirLayout {
         return sliceLayout()
     }
     if t.tag == KTY_STRUCT {
-        return fieldsLayout(m, t.listAStart, t.listACount, depth + 1, t.layoutKind == KLAY_PACKED, t.cacheAligned)
+        if t.listBCount == t.listACount && t.d > 0 {
+            // Construction finished: size/align are stored on the record.
+            return KirLayout { size: t.c, align: t.d, fieldCount: t.listACount }
+        }
+        return fieldsLayout(m, t.listAStart, t.listACount, depth + 1, t.layoutKind == KLAY_PACKED, t.cacheAligned, t.layoutKind == KLAY_OPTIMAL, t.explicitAlign)
     }
     if t.tag == KTY_TAGGED_UNION {
         return KirLayout { size: t.c, align: t.d, fieldCount: t.listCCount }
@@ -400,7 +501,10 @@ export func fieldCountOf(m: KirModule, id: u32): u32 {
 export func fieldOffsetOf(m: KirModule, id: u32, index: u32): u32 {
     const t = typeRecAt(m, id)
     if t.tag == KTY_STRUCT {
-        return fieldOffsetIn(m, t.listAStart, t.listACount, index, 1, t.layoutKind == KLAY_PACKED)
+        if t.listBCount == t.listACount && index < t.listBCount {
+            return auxAt(m, t.listBStart, index)
+        }
+        return fieldOffsetIn(m, t.listAStart, t.listACount, index, 1, t.layoutKind == KLAY_PACKED, t.layoutKind == KLAY_OPTIMAL)
     }
     if t.tag == KTY_ARRAY {
         return mulSat(elemStride(m, t), index)
@@ -458,7 +562,7 @@ func resultOffsetOf(m: KirModule, t: KirTypeRec, index: u32): u32 {
 export func fieldOffsets(m: KirModule, id: u32, inout out: List<u32>): u32 ! Alloc {
     const t = typeRecAt(m, id)
     if t.tag == KTY_STRUCT {
-        return appendFieldOffsets(m, t.listAStart, t.listACount, inout out, 1, t.layoutKind == KLAY_PACKED)
+        return appendFieldOffsets(m, t.listAStart, t.listACount, inout out, 1, t.layoutKind == KLAY_PACKED, t.layoutKind == KLAY_OPTIMAL)
     }
     if t.tag == KTY_ARRAY {
         // No offset arena for arrays. Stage-0 indexes them with an ElemPtr that
@@ -490,17 +594,13 @@ func appendFieldOffsets(
     count: u32,
     inout out: List<u32>,
     depth: u32,
-    packed: bool
+    packed: bool,
+    optimal: bool
 ): u32 ! Alloc {
-    const n = count.toUsize()
-    let offset: u32 = 0
-    for i in 0..n {
-        const f = typeLayout(m, auxAt(m, start, i.toU32()), depth)
-        if !packed {
-            offset = alignUp(offset, f.align)
-        }
-        out.push(offset)
-        offset = addSat(offset, f.size)
+    // Offsets are recorded per logical index; under `.optimal`
+    // fieldOffsetIn resolves the physical offset of each logical field.
+    for i in 0..count {
+        out.push(fieldOffsetIn(m, start, count, i, depth, packed, optimal))
     }
     return count
 }

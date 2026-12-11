@@ -56,6 +56,11 @@ pub(super) fn check_node(
             continue_cond_idx,
         } => ops_cf::theta(&mut ctx, init_args, body, continue_cond_idx),
         KirOp::Call { callee, args } => ops_call::call(&mut ctx, callee, args),
+        KirOp::CallIndirect { sig, fn_ptr, args } => {
+            ops_call::call_indirect(&mut ctx, sig, fn_ptr, args)
+        }
+        KirOp::TailCall { callee, args } => ops_call::tail_call(&mut ctx, callee, args),
+        KirOp::FuncAddr { callee } => ops_mem::func_addr(&mut ctx, callee),
         KirOp::StackSlot { elem_ty } => ops_mem::stack_slot(&mut ctx, elem_ty),
         KirOp::FieldPtr {
             base_ptr,
@@ -78,7 +83,11 @@ pub(super) fn check_node(
         KirOp::PtrCast { ptr, dst_ptr_ty } => ops_mem::ptr_cast(&mut ctx, ptr, dst_ptr_ty),
         KirOp::IntCast { val, dst_ty } => ops_arith::int_cast(&mut ctx, val, dst_ty),
         KirOp::MemLoad { mem, ptr } => ops_mem::mem_load(&mut ctx, mem, ptr),
+        KirOp::MemLoadUnaligned { mem, ptr } => ops_mem::mem_load(&mut ctx, mem, ptr),
         KirOp::MemStore { mem, ptr, value } => ops_mem::mem_store(&mut ctx, mem, ptr, value),
+        KirOp::MemStoreUnaligned { mem, ptr, value } => {
+            ops_mem::mem_store(&mut ctx, mem, ptr, value)
+        }
         KirOp::MemCopy { mem, dst, src } => ops_mem::mem_copy(&mut ctx, mem, dst, src),
         KirOp::Consume(value) => ops_call::consume(&mut ctx, value),
         KirOp::OpaqueBarrier(_) => {}

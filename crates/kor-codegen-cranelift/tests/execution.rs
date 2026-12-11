@@ -2049,3 +2049,232 @@ fn jit_mem_copy_tail_bytes() {
     let module = compile_jit(&mem_copy_tail_module()).unwrap();
     assert_eq!(module.call_i32("copy_tail_probe", 5).unwrap(), 99);
 }
+
+fn func_addr_indirect_module() -> Omega {
+    let mut builder = KirBuilder::new("func_addr_indirect");
+    let i32_ty = builder.ty_i32();
+    let ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+
+    let inc_x = builder.alloc_value(i32_ty);
+    let inc_root = builder.begin_region(vec![inc_x]).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    let inc_result = builder
+        .emit_op(KirOp::AddWrap(inc_x, one), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(inc_root, vec![inc_result]).unwrap();
+    let inc_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let inc_draft = builder.begin_lambda("inc", inc_sig, CallingConv::Kor);
+    let inc = builder.finish_lambda(inc_draft, inc_root);
+
+    let main_x = builder.alloc_value(i32_ty);
+    let main_root = builder.begin_region(vec![main_x]).unwrap();
+    let addr = builder
+        .emit_op(KirOp::FuncAddr { callee: inc }, vec![ptr_ty])
+        .unwrap()[0];
+    let called = builder
+        .emit_op(
+            KirOp::CallIndirect {
+                sig: inc_sig,
+                fn_ptr: addr,
+                args: vec![main_x],
+            },
+            vec![i32_ty],
+        )
+        .unwrap();
+    builder.finish_region(main_root, vec![called[0]]).unwrap();
+    let main_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let main_draft = builder.begin_lambda("indirect_main", main_sig, CallingConv::Kor);
+    builder.finish_lambda(main_draft, main_root);
+    builder.finish()
+}
+
+#[test]
+fn jit_func_addr_call_indirect() {
+    let module = compile_jit(&func_addr_indirect_module()).unwrap();
+    assert_eq!(module.call_i32("indirect_main", 41).unwrap(), 42);
+}
+
+fn tail_countdown_module() -> Omega {
+    let mut builder = KirBuilder::new("tail_countdown");
+    let i64_ty = builder.ty(KirType::I64);
+    let bool_ty = builder.ty_bool();
+    let sig = builder.ty_fn_sig(vec![i64_ty], vec![i64_ty]);
+    let countdown = builder.reserve_lambda("countdown", sig, CallingConv::Kor);
+
+    let n = builder.alloc_value(i64_ty);
+    let root = builder.begin_region(vec![n]).unwrap();
+    let zero = builder.emit_const_int(i64_ty, 0).unwrap();
+    let is_zero = builder
+        .emit_op(KirOp::CmpEq(n, zero), vec![bool_ty])
+        .unwrap()[0];
+
+    let done_n = builder.alloc_value(i64_ty);
+    let done_region = builder.begin_region(vec![done_n]).unwrap();
+    let done_val = builder.emit_const_int(i64_ty, 0).unwrap();
+    builder.finish_region(done_region, vec![done_val]).unwrap();
+
+    let step_n = builder.alloc_value(i64_ty);
+    let step_region = builder.begin_region(vec![step_n]).unwrap();
+    let one = builder.emit_const_int(i64_ty, 1).unwrap();
+    let next = builder
+        .emit_op(KirOp::SubWrap(step_n, one), vec![i64_ty])
+        .unwrap()[0];
+    builder
+        .emit_op(
+            KirOp::TailCall {
+                callee: countdown,
+                args: vec![next],
+            },
+            vec![i64_ty],
+        )
+        .unwrap();
+    let dummy = builder.emit_const_int(i64_ty, 0).unwrap();
+    builder.finish_region(step_region, vec![dummy]).unwrap();
+
+    let gamma = builder
+        .emit_gamma(
+            is_zero,
+            vec![n],
+            vec![done_region, step_region],
+            vec![i64_ty],
+        )
+        .unwrap();
+    builder.finish_region(root, vec![gamma[0]]).unwrap();
+    builder.set_lambda_root(countdown, root);
+
+    // Default-CC entry wrapper: Tail-CC lambdas are entered through a normal
+    // call from a default-convention caller (the same shape as a C shim
+    // calling into kor code), never by transmuting a C fn pointer directly.
+    let wx = builder.alloc_value(i64_ty);
+    let wroot = builder.begin_region(vec![wx]).unwrap();
+    let called = builder
+        .emit_call(countdown, vec![wx], vec![i64_ty])
+        .unwrap();
+    builder.finish_region(wroot, vec![called[0]]).unwrap();
+    let wsig = builder.ty_fn_sig(vec![i64_ty], vec![i64_ty]);
+    let wdraft = builder.begin_lambda("countdown_wrap", wsig, CallingConv::Kor);
+    builder.finish_lambda(wdraft, wroot);
+    builder.finish()
+}
+
+#[test]
+fn jit_tail_call_deep_recursion() {
+    let module = compile_jit(&tail_countdown_module()).unwrap();
+    assert_eq!(module.call_i64("countdown_wrap", 1_000_000).unwrap(), 0);
+}
+
+fn unaligned_module() -> Omega {
+    let mut builder = KirBuilder::new("unaligned");
+    let i64_ty = builder.ty(KirType::I64);
+    let state_ty = builder.ty_state_mem();
+    let u8_ty = builder.ty_u8();
+    let packed_ty = builder.ty(KirType::Struct {
+        name: "Packed".into(),
+        fields: vec![u8_ty, i64_ty],
+        size: 9,
+        align: 1,
+        offsets: vec![0, 1],
+    });
+    let packed_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: packed_ty,
+        mutable: true,
+    });
+    let i64_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: i64_ty,
+        mutable: true,
+    });
+
+    let x = builder.alloc_value(i64_ty);
+    let memory = builder.alloc_value(state_ty);
+    let root = builder.begin_region(vec![x, memory]).unwrap();
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: packed_ty }, vec![packed_ptr_ty])
+        .unwrap()[0];
+    let field = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: slot,
+                field_index: 1,
+                byte_offset: 1,
+            },
+            vec![i64_ptr_ty],
+        )
+        .unwrap()[0];
+    let mem = builder
+        .emit_op(
+            KirOp::MemStoreUnaligned {
+                mem: memory,
+                ptr: field,
+                value: x,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoadUnaligned { mem, ptr: field },
+            vec![i64_ty, state_ty],
+        )
+        .unwrap();
+    builder
+        .emit_op(KirOp::Consume(loaded[1]), Vec::new())
+        .unwrap();
+    builder.finish_region(root, vec![loaded[0]]).unwrap();
+    let sig = builder.ty_fn_sig(vec![i64_ty, state_ty], vec![i64_ty]);
+    finish_lambda(builder, "unaligned_probe", sig, root)
+}
+
+#[test]
+fn jit_mem_unaligned_roundtrip() {
+    let module = compile_jit(&unaligned_module()).unwrap();
+    assert_eq!(
+        module
+            .call_i64("unaligned_probe", 0x0102_0304_0506_0708)
+            .unwrap(),
+        0x0102_0304_0506_0708
+    );
+}
+
+#[test]
+fn kbc_delta_extensions_roundtrip() {
+    let mut builder = KirBuilder::new("delta_ext");
+    let i32_ty = builder.ty_i32();
+    let u8_ty = builder.ty_u8();
+    let ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let inc_x = builder.alloc_value(i32_ty);
+    let inc_root = builder.begin_region(vec![inc_x]).unwrap();
+    let one = builder.emit_const_int(i32_ty, 1).unwrap();
+    let inc_result = builder
+        .emit_op(KirOp::AddWrap(inc_x, one), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(inc_root, vec![inc_result]).unwrap();
+    let inc_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let inc_draft = builder.begin_lambda("inc", inc_sig, CallingConv::Kor);
+    let inc = builder.finish_lambda(inc_draft, inc_root);
+
+    let vtable = builder.add_delta_aligned("vtable", vec![0u8; 8], 8, vec![(0, inc)]);
+
+    let main_x = builder.alloc_value(i32_ty);
+    let main_root = builder.begin_region(vec![main_x]).unwrap();
+    let _addr = builder
+        .emit_op(KirOp::GlobalDataAddr { delta: vtable }, vec![ptr_ty])
+        .unwrap()[0];
+    builder.finish_region(main_root, vec![main_x]).unwrap();
+    let main_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let main_draft = builder.begin_lambda("delta_main", main_sig, CallingConv::Kor);
+    builder.finish_lambda(main_draft, main_root);
+    let omega = builder.finish();
+
+    let bytes = kor_kir::emit_kbc(&omega, u64::MAX).unwrap();
+    let decoded = kor_kir::decode_kbc(&bytes).unwrap();
+    let delta = &decoded.omega.deltas[vtable];
+    assert_eq!(delta.align, 8);
+    assert_eq!(delta.relocs, vec![(0, inc)]);
+    assert_eq!(delta.bytes, vec![0u8; 8]);
+}

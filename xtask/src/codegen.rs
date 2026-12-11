@@ -804,6 +804,8 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "FnTypeRef",
     "FnParam",
     "YieldStmt",
+    "BecomeStmt",
+    "PropDecl",
     "OptFieldExpr",
     "OptCallExpr",
     "OptIndexExpr",

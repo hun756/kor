@@ -446,6 +446,35 @@ fn write_op(output: &mut String, node: &KirNode) {
             write!(output, "result.unwrap_err @v{}", value.raw_u32())
         }
         KirOp::Trap { code } => write!(output, "trap {code}"),
+        KirOp::MemLoadUnaligned { mem, ptr } => {
+            write!(
+                output,
+                "mem.load.unaligned @v{}, @v{}",
+                mem.raw_u32(),
+                ptr.raw_u32()
+            )
+        }
+        KirOp::MemStoreUnaligned { mem, ptr, value } => write!(
+            output,
+            "mem.store.unaligned @v{}, @v{}, @v{}",
+            mem.raw_u32(),
+            ptr.raw_u32(),
+            value.raw_u32()
+        ),
+        KirOp::FuncAddr { callee } => write!(output, "func.addr @l{}", callee.raw_u32()),
+        KirOp::CallIndirect { sig, fn_ptr, args } => write!(
+            output,
+            "call.indirect @t{} @v{} args={}",
+            sig.raw_u32(),
+            fn_ptr.raw_u32(),
+            value_list(args)
+        ),
+        KirOp::TailCall { callee, args } => write!(
+            output,
+            "tail.call @l{} args={}",
+            callee.raw_u32(),
+            value_list(args)
+        ),
     };
 }
 

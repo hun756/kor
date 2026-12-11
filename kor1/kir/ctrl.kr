@@ -170,6 +170,7 @@ import kir.emit {
     copyAggregate,
     elemPtr,
     emitBswap,
+    emitTailCall,
     emitTrap,
     emitPtrIsNull,
     endRegion,
@@ -191,7 +192,9 @@ import kir.emit {
     loadAggregate,
     loadSlotIdx,
     memLoad,
+    memLoadUnaligned,
     memStore,
+    memStoreUnaligned,
     nullPtr,
     optionIsSome,
     optionNone,
@@ -342,7 +345,7 @@ import kir.fmt {
     lowerFmtLiteral,
 }
 
-import hir.types { BF_BIG_ENDIAN, FN_INIT, HirItemKind, LAYOUT_BITFIELD }
+import hir.types { BF_BIG_ENDIAN, FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD, LAYOUT_PACKED }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -1181,6 +1184,59 @@ func emitDefers(
     }
 }
 
+// `become` cleanup: every registered defer/errdefer/okdefer body runs LIFO
+// (unconditionally — the frame is replaced by the tail call), then all live
+// owned RAII locals are dropped. Arguments were already evaluated into SSA
+// values by the caller, so cleanup cannot clobber them.
+func becomeCleanupAll(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner, mv: ModView) ! Alloc {
+    let i = c.deferCount
+    while i > 0 {
+        i -= 1
+        let kind = deferKindAt(c, i)
+        let dnode = deferNodeAt(c, i)
+        if dnode == NO_NODE {
+            continue
+        }
+        let bindScopeB: u32 = 0xFFFFFFFF
+        if kind == 1 {
+            let bindSymB = deferBindAt(c, i)
+            if bindSymB != 0 && c.errTy != NO_TY {
+                ensureErrSlots(inout m, inout c)
+                if c.errVal != NO_SLOT {
+                    bindScopeB = bindScope(c)
+                    bindPush(inout c, bindSymB, c.errVal)
+                }
+            }
+        }
+        if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
+            const _ = lowerBlockNode(
+                inout m,
+                inout c,
+                inout interner,
+                dnode,
+                NO_TY,
+                false, mv)
+        } else {
+            const _ = lowerStmtNode(
+                inout m,
+                inout c,
+                inout interner,
+                dnode,
+                NO_TY,
+                false, mv)
+        }
+        if bindScopeB != 0xFFFFFFFF {
+            bindRestore(inout c, bindScopeB)
+        }
+    }
+    if c.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+}
+
 // ------------------------------------------------------------------ statements
 
 // Splits an Option<T> into the sret payload + presence flag ABI used by
@@ -1601,7 +1657,120 @@ func lowerReturnExitTail(
 
 // Node form of lowerReturnValue: the arrow body's single expression child
 // exits through exactly the same ABI path as an explicit `return`.
-func lowerReturnNode(
+func peekBecomeItem(c: LCtx, mv: ModView, callId: u32): u32 ! Alloc {
+    if callId == NO_NODE || callId.toUsize() >= mv.nodes.len {
+        return NO_ITEM
+    }
+    if mv.nodes[callId.toUsize()].kind != NodeKind.CallExpr {
+        return NO_ITEM
+    }
+    let calleeId = firstChildOf(mv.nodes, callId)
+    if calleeId == NO_NODE {
+        return NO_ITEM
+    }
+    let ck = mv.nodes[calleeId.toUsize()].kind
+    if ck == NodeKind.IdentExpr {
+        const sym = mv.toks[mv.nodes[calleeId.toUsize()].firstTok].sym
+        if sym == 0 {
+            return NO_ITEM
+        }
+        if bindFind(c, sym) != NO_SLOT {
+            return NO_ITEM
+        }
+        return findFuncItem(c, sym)
+    }
+    if ck == NodeKind.FieldExpr {
+        let baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return NO_ITEM
+        }
+        let member = fieldNameSym(mv, calleeId, baseId)
+        if member == 0 {
+            return NO_ITEM
+        }
+        let bk = mv.nodes[baseId.toUsize()].kind
+        if bk == NodeKind.ThisExpr {
+            if c.curItem == NO_ITEM || c.curItem.toUsize() >= c.items.len {
+                return NO_ITEM
+            }
+            let owner = c.items[c.curItem.toUsize()].ownerItemIdx
+            if owner == NO_ITEM {
+                return NO_ITEM
+            }
+            return methodItemOf(c, owner, member)
+        }
+        if bk == NodeKind.IdentExpr {
+            let bsym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+            let slot = bindFind(c, bsym)
+            if slot != NO_SLOT {
+                let decl = slotDeclOf(c, slot)
+                if decl == TY_NONE || decl.toUsize() >= c.pool.nodes.len() {
+                    return NO_ITEM
+                }
+                let dn = c.pool.get(decl)
+                if dn.kind != TyKind.Aggregate && dn.kind != TyKind.GenericApp {
+                    return NO_ITEM
+                }
+                if dn.kind == TyKind.GenericApp {
+                    return NO_ITEM
+                }
+                return methodItemOf(c, dn.data, member)
+            }
+            let owner = findTypeItem(c, bsym)
+            if owner == NO_ITEM {
+                return NO_ITEM
+            }
+            if c.items[owner.toUsize()].genericCount > 0 {
+                return NO_ITEM
+            }
+            return methodItemOf(c, owner, member)
+        }
+    }
+    return NO_ITEM
+}
+
+func lowerBecomeNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView): EVal ! Alloc {
+    let callId = firstChildOf(mv.nodes, stmtId)
+    if callId == NO_NODE {
+        return badE()
+    }
+    let item = peekBecomeItem(c, mv, callId)
+    if item == NO_ITEM || item.toUsize() >= c.items.len {
+        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+    }
+    let it = c.items[item.toUsize()]
+    if itemKindOf(c, item) == 4 || it.genericCount > 0 {
+        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+    }
+    if sretOf(c, item) != NO_TY && c.sretVal == NO_VAL {
+        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+    }
+    let calleeId = firstChildOf(mv.nodes, callId)
+    let argListId = nextSiblingOf(mv.nodes, calleeId)
+    let hint = fnRet(c)
+    let callee = lowerCalleeNode(
+        inout m,
+        inout c,
+        inout interner,
+        calleeId,
+        hint,
+        true, mv)
+    return finishItemCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        NONE_MONO,
+        callee,
+        argListId,
+        hint, mv, true)
+}
+
+export func lowerReturnNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
@@ -1878,6 +2047,9 @@ func lowerStmtNode(
     }
     if kind == NodeKind.ReturnStmt {
         return lowerReturnStmtNode(inout m, inout c, inout interner, stmtId, mv)
+    }
+    if kind == NodeKind.BecomeStmt {
+        return lowerBecomeNode(inout m, inout c, inout interner, stmtId, mv)
     }
     if kind == NodeKind.YieldStmt {
         if !c.inYieldSpec {
@@ -2380,6 +2552,39 @@ export func lowerExprNode(
             }
         }
         if mSym != 0 && cur.ty != NO_TY && isAggregateKir(m, cur.ty) {
+            let pOwner0 = structOwner(m, c, cur.ty)
+            if pOwner0 != NO_ITEM {
+                let gItem0 = methodItemOf(c, pOwner0, mSym)
+                if gItem0 != NO_ITEM && gItem0.toUsize() < c.items.len && (c.items[gItem0.toUsize()].fnFlags & FN_PROP_GET) != 0 {
+                    let calleeG = withMember(cur, mSym)
+                    return finishItemCallNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        gItem0,
+                        NONE_MONO,
+                        calleeG,
+                        NO_NODE,
+                        want, mv, false)
+                }
+                let yItem1 = findPropYieldItemKir(c, pOwner0, mSym)
+                if yItem1 != NO_ITEM {
+                    let recvPtr0 = if cur.ptr != NO_VAL {
+                        cur.ptr
+                    } else {
+                        cur.v
+                    }
+                    let thisSym0 = interner.intern("this")
+                    let structTy0 = structTyOf(inout m, inout c, pOwner0)
+                    let ptrTy0 = internPtr(inout m, structTy0, true)
+                    let scope0 = bindScope(c)
+                    let slot0 = bindAliasSlot(inout c, thisSym0, structTy0, ptrTy0, recvPtr0, TY_NONE, SK_AGGREGATE)
+                    bindPush(inout c, thisSym0, slot0)
+                    let pe0 = propYieldPlaceE(inout m, inout c, inout interner, yItem1, mv)
+                    bindRestore(inout c, scope0)
+                    return pe0
+                }
+            }
             const basePtr = if cur.ptr != NO_VAL {
                 cur.ptr
             } else {
@@ -2409,9 +2614,15 @@ export func lowerExprNode(
                 if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                     return placeEId(fTy, fp, fp, fTy, cur.placeMut, fsema)
                 }
+                let packedLoad = bfOwner != NO_ITEM && bfOwner.toUsize() < c.items.len && c.items[bfOwner.toUsize()].layoutKind == LAYOUT_PACKED
+                let loadedVal = if packedLoad {
+                    memLoadUnaligned(inout m, inout c, fp, fTy)
+                } else {
+                    memLoad(inout m, inout c, fp, fTy)
+                }
                 return placeEId(
                     fTy,
-                    memLoad(inout m, inout c, fp, fTy),
+                    loadedVal,
                     fp,
                     fTy,
                     cur.placeMut,
@@ -2621,6 +2832,19 @@ export func lowerExprNode(
             return badE()
         }
         const op = binaryOpOf(mv, leftId, rightId)
+        if strEq(op, "=") || strEq(op, "+=") || strEq(op, "-=") || strEq(op, "*=") || strEq(op, "/=") || strEq(op, "%=") || strEq(op, "&=") || strEq(op, "|=") || strEq(op, "^=") || strEq(op, "<<=") || strEq(op, ">>=") {
+            let propHandled = false
+            let propRes = tryPropAssign(
+                inout m,
+                inout c,
+                inout interner,
+                leftId,
+                rightId,
+                op, mv, inout propHandled)
+            if propHandled {
+                return propRes
+            }
+        }
         let acc = lowerExprNode(
             inout m,
             inout c,
@@ -2820,7 +3044,7 @@ export func lowerExprNode(
     if kind == NodeKind.FmtStringExpr {
         return badE()
     }
-    if kind == NodeKind.WhileStmt || kind == NodeKind.LoopExpr || kind == NodeKind.ForStmt || kind == NodeKind.GuardStmt || kind == NodeKind.VarStmt || kind == NodeKind.ReturnStmt || kind == NodeKind.ThrowStmt || kind == NodeKind.DeferStmt || kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt || kind == NodeKind.ExprStmt {
+    if kind == NodeKind.WhileStmt || kind == NodeKind.LoopExpr || kind == NodeKind.ForStmt || kind == NodeKind.GuardStmt || kind == NodeKind.VarStmt || kind == NodeKind.ReturnStmt || kind == NodeKind.BecomeStmt || kind == NodeKind.ThrowStmt || kind == NodeKind.DeferStmt || kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt || kind == NodeKind.ExprStmt {
         return lowerStmtNode(
             inout m,
             inout c,
@@ -3206,6 +3430,271 @@ func optMemberSymKir(mv: ModView, nodeId: u32, baseId: u32): u32 {
     return 0
 }
 
+func findPropYieldItemKir(c: LCtx, owner: u32, nameSym: u32): u32 {
+    for i in 0..c.items.len {
+        let it = c.items[i]
+        if it.ownerItemIdx == owner && it.nameSym == nameSym && (it.fnFlags & FN_PROP_YIELD) != 0 {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+func propYieldBlockIdKir(c: LCtx, mv: ModView, yItem: u32): u32 {
+    if yItem == NO_ITEM || yItem.toUsize() >= c.items.len {
+        return NO_NODE
+    }
+    let propNodeId = c.items[yItem.toUsize()].cstNodeId
+    if propNodeId == NO_NODE || propNodeId.toUsize() >= mv.nodes.len {
+        return NO_NODE
+    }
+    let n = mv.nodes[propNodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let kwTok = stop
+    let i = n.firstTok
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "yield") {
+            kwTok = i
+            break
+        }
+        i += 1
+    }
+    let child = firstChildOf(mv.nodes, propNodeId)
+    while child != NO_NODE {
+        let cn = mv.nodes[child.toUsize()]
+        if cn.kind == NodeKind.Block && cn.firstTok > kwTok {
+            return child
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return NO_NODE
+}
+
+func stmtIsInoutYieldKir(mv: ModView, nodeId: u32): bool {
+    let n = mv.nodes[nodeId.toUsize()]
+    let i = n.firstTok + 1
+    let nt = i
+    skipTrivia(mv.toks, inout nt)
+    return nt < mv.toks.len && tokIs(mv.src, mv.toks, nt, "inout")
+}
+
+func lowerPropPhase(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    blk: u32,
+    phase: u32, mv: ModView) ! Alloc {
+    if blk == NO_NODE {
+        return
+    }
+    let seenYield = false
+    let child = firstChildOf(mv.nodes, blk)
+    while child != NO_NODE {
+        let ck = mv.nodes[child.toUsize()].kind
+        if ck == NodeKind.YieldStmt && stmtIsInoutYieldKir(mv, child) {
+            seenYield = true
+        } else if (phase == 0 && !seenYield) || (phase == 1 && seenYield) {
+            const _ = lowerStmtNode(
+                inout m,
+                inout c,
+                inout interner,
+                child,
+                NO_TY,
+                false, mv)
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+}
+
+func propYieldPlaceE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    yItem: u32, mv: ModView): EVal ! Alloc {
+    let blk = propYieldBlockIdKir(c, mv, yItem)
+    if blk == NO_NODE {
+        return badE()
+    }
+    let child = firstChildOf(mv.nodes, blk)
+    while child != NO_NODE {
+        if mv.nodes[child.toUsize()].kind == NodeKind.YieldStmt && stmtIsInoutYieldKir(mv, child) {
+            let yExpr = firstChildOf(mv.nodes, child)
+            if yExpr == NO_NODE {
+                return badE()
+            }
+            return lowerExprNode(
+                inout m,
+                inout c,
+                inout interner,
+                yExpr,
+                NO_TY,
+                true, mv)
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return badE()
+}
+
+func peekOwnerItemOf(c: LCtx, mv: ModView, baseId: u32): u32 ! Alloc {
+    if baseId == NO_NODE || baseId.toUsize() >= mv.nodes.len {
+        return NO_ITEM
+    }
+    let bk = mv.nodes[baseId.toUsize()].kind
+    if bk == NodeKind.ThisExpr {
+        if c.curItem == NO_ITEM || c.curItem.toUsize() >= c.items.len {
+            return NO_ITEM
+        }
+        return c.items[c.curItem.toUsize()].ownerItemIdx
+    }
+    if bk == NodeKind.IdentExpr {
+        let sym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+        let slot = bindFind(c, sym)
+        if slot == NO_SLOT {
+            return NO_ITEM
+        }
+        let decl = slotDeclOf(c, slot)
+        if decl == TY_NONE || decl.toUsize() >= c.pool.nodes.len() {
+            return NO_ITEM
+        }
+        let dn = c.pool.get(decl)
+        if dn.kind == TyKind.Aggregate || dn.kind == TyKind.GenericApp {
+            return dn.data
+        }
+    }
+    return NO_ITEM
+}
+
+func tryPropAssign(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lhsId: u32,
+    rhsId: u32,
+    op: Str,
+    mv: ModView, inout handled: bool): EVal ! Alloc {
+    handled = false
+    let members = List<u32>.new()
+    defer {
+        (move members).free()
+    }
+    let cur = lhsId
+    while cur != NO_NODE && cur.toUsize() < mv.nodes.len && mv.nodes[cur.toUsize()].kind == NodeKind.FieldExpr {
+        let baseId0 = firstChildOf(mv.nodes, cur)
+        if baseId0 == NO_NODE {
+            return badE()
+        }
+        members.push(fieldNameSym(mv, cur, baseId0))
+        cur = baseId0
+    }
+    if members.len() == 0 {
+        return badE()
+    }
+    let baseId = cur
+    let owner0 = peekOwnerItemOf(c, mv, baseId)
+    if owner0 == NO_ITEM {
+        return badE()
+    }
+    let owner: u32 = owner0
+    let propPos: i32 = -1
+    let yItemFound: u32 = NO_ITEM
+    let mi: usize = members.len()
+    while mi > 0 {
+        mi -= 1
+        let mem = members.asSlice()[mi]
+        let yItem = findPropYieldItemKir(c, owner, mem)
+        if yItem != NO_ITEM {
+            propPos = mi.toI32()
+            yItemFound = yItem
+            break
+        }
+        if owner.toUsize() >= c.items.len {
+            return badE()
+        }
+        let oit = c.items[owner.toUsize()]
+        let fend = if oit.fieldStart + oit.fieldCount > c.sfields.len {
+            c.sfields.len
+        } else {
+            oit.fieldStart + oit.fieldCount
+        }
+        let nextOwner: u32 = NO_ITEM
+        for f in oit.fieldStart..fend {
+            let fld = c.sfields[f]
+            if fld.nameSym == mem {
+                let fty = fld.tyId
+                if fty != TY_NONE && fty != TY_UNKNOWN && fty.toUsize() < c.pool.nodes.len() {
+                    let dn2 = c.pool.get(fty)
+                    if dn2.kind == TyKind.Aggregate || dn2.kind == TyKind.GenericApp {
+                        nextOwner = dn2.data
+                    }
+                }
+                break
+            }
+        }
+        if nextOwner == NO_ITEM {
+            return badE()
+        }
+        owner = nextOwner
+    }
+    if propPos < 0 {
+        return badE()
+    }
+    handled = true
+    let baseE = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        baseId,
+        NO_TY,
+        true, mv)
+    let recvPtr = if baseE.ptr != NO_VAL {
+        baseE.ptr
+    } else {
+        baseE.v
+    }
+    let thisSymP = interner.intern("this")
+    let structTyP = structTyOf(inout m, inout c, owner)
+    let ptrTyP = internPtr(inout m, structTyP, true)
+    let slotP = bindAliasSlot(inout c, thisSymP, structTyP, ptrTyP, recvPtr, TY_NONE, SK_AGGREGATE)
+    let yBlk = propYieldBlockIdKir(c, mv, yItemFound)
+    let scopeP = bindScope(c)
+    bindPush(inout c, thisSymP, slotP)
+    lowerPropPhase(inout m, inout c, inout interner, yBlk, 0, mv)
+    let placeE0 = propYieldPlaceE(inout m, inout c, inout interner, yItemFound, mv)
+    bindRestore(inout c, scopeP)
+    if placeE0.ty == NO_TY {
+        return badE()
+    }
+    let chainE = placeE0
+    let oi: usize = propPos.toUsize()
+    while oi > 0 {
+        oi -= 1
+        chainE = optFieldAccess(
+            inout m,
+            inout c,
+            inout interner,
+            chainE,
+            members.asSlice()[oi], mv)
+    }
+    let rhsE = lowerExprNode(
+        inout m,
+        inout c,
+        inout interner,
+        rhsId,
+        operandHint(chainE),
+        true, mv)
+    let res = applyBinary(
+        inout m,
+        inout c,
+        inout interner,
+        chainE,
+        op, rhsE)
+    let scopeP1 = bindScope(c)
+    bindPush(inout c, thisSymP, slotP)
+    lowerPropPhase(inout m, inout c, inout interner, yBlk, 1, mv)
+    bindRestore(inout c, scopeP1)
+    return res
+}
+
 func optFieldAccess(
     inout m: KirModule,
     inout c: LCtx,
@@ -3243,7 +3732,14 @@ func optFieldAccess(
             if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                 return placeE(fTy, fp, fp, fTy, cur.placeMut)
             }
-            return placeE(fTy, memLoad(inout m, inout c, fp, fTy), fp, fTy, cur.placeMut)
+            let oOwner = structOwner(m, c, cur.ty)
+            let packedOpt = oOwner != NO_ITEM && oOwner.toUsize() < c.items.len && c.items[oOwner.toUsize()].layoutKind == LAYOUT_PACKED
+            let loadedOpt = if packedOpt {
+                memLoadUnaligned(inout m, inout c, fp, fTy)
+            } else {
+                memLoad(inout m, inout c, fp, fTy)
+            }
+            return placeE(fTy, loadedOpt, fp, fTy, cur.placeMut)
         }
     }
     return withMember(cur, mSym)
@@ -3925,7 +4421,7 @@ func lowerCallNode(
                         NONE_MONO,
                         callee,
                         argListId,
-                        want, mv)
+                        want, mv, false)
                 }
             }
         }
@@ -4026,7 +4522,7 @@ func lowerCallNode(
             monoMIdx,
             callee,
             argListId,
-            want, mv)
+            want, mv, false)
     }
     if callee.sym != 0 && callee.member == 0 {
         const ti = findTypeItem(c, callee.sym)
@@ -4151,7 +4647,7 @@ func lowerCallNode(
         freeMonoMIdx,
         callee,
         argListId,
-        want, mv)
+        want, mv, false)
 }
 
 func cloIdOfNode(c: LCtx, nodeId: u32): u32 {
@@ -4582,7 +5078,7 @@ func finishItemCallNode(
     monoMIdx: u32,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, tailMode: bool): EVal ! Alloc {
     const isExt = itemKindOf(c, item) == 4
     let wantLambda = lambdaOf(c, item)
     let sretStruct = sretOf(c, item)
@@ -4593,7 +5089,11 @@ func finishItemCallNode(
         sretStruct = mm.kirSretTy
         itemThisTy = mm.kirThisTy
     }
-    const sretSlot = if sretStruct != NO_TY {
+    const sretSlot = if tailMode && sretStruct != NO_TY && c.sretVal != NO_VAL {
+        // Tail call: write the callee's aggregate result straight into the
+        // caller's sret slot — zero copies, the frame is reused.
+        c.sretVal
+    } else if sretStruct != NO_TY {
         stackSlot(inout m, inout c, sretStruct)
     } else {
         NO_VAL
@@ -4799,6 +5299,15 @@ func finishItemCallNode(
     }
     if retTy == NO_TY {
         return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if tailMode {
+        becomeCleanupAll(inout m, inout c, inout interner, mv)
+        vals.push(c.state)
+        const tn = emitTailCall(inout m, inout c, wantLambda, vals, retTy)
+        c.state = valOf(inout m, tn, 1)
+        // No retFlag store: the tail call never falls through.
+        c.mayReturn = true
+        return badE()
     }
     vals.push(c.state)
     const n = callRet(inout m, inout c, wantLambda, vals, retTy)
@@ -7307,6 +7816,13 @@ func lowerStructLitNode(
                         copyAggregate(inout m, inout c, fp, fval.v, fTy)
                     }
                     ownedDisarmSym(inout m, inout c, fval.sym)
+                } else if litOwner != NO_ITEM && litOwner.toUsize() < c.items.len && c.items[litOwner.toUsize()].layoutKind == LAYOUT_PACKED {
+                    memStoreUnaligned(
+                        inout m,
+                        inout c,
+                        fp,
+                        coerce(inout m, inout c, fval, fTy)
+                    )
                 } else {
                     memStore(
                         inout m,

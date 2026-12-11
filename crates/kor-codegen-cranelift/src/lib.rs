@@ -118,7 +118,20 @@ fn verify(omega: &Omega) -> Result<(), CodegenError> {
         .map_err(CodegenError::VerificationFailed)
 }
 
-pub(crate) fn host_isa() -> Result<OwnedTargetIsa, CodegenError> {
+/// Builds the host ISA, preserving frame pointers when the module uses
+/// guaranteed tail calls (x64 tail-call emission requires them).
+pub(crate) fn host_isa_for(omega: &Omega) -> Result<OwnedTargetIsa, CodegenError> {
+    host_isa_for_module(omega_has_tail_call(omega))
+}
+
+fn omega_has_tail_call(omega: &Omega) -> bool {
+    omega
+        .nodes
+        .iter()
+        .any(|(_, node)| matches!(node.op, kor_kir::KirOp::TailCall { .. }))
+}
+
+fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, CodegenError> {
     let mut flags = settings::builder();
     flags
         .set("use_colocated_libcalls", "false")
@@ -126,6 +139,11 @@ pub(crate) fn host_isa() -> Result<OwnedTargetIsa, CodegenError> {
     flags
         .set("is_pic", "false")
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    if preserve_frame_pointers {
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    }
     let builder = cranelift_native::builder()
         .map_err(|message| CodegenError::CraneliftError(message.to_string()))?;
     builder

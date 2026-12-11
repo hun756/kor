@@ -106,6 +106,7 @@ pub fn verify_module(
 
     for (lambda_id, lambda) in omega.lambdas.iter() {
         check_lambda(omega, lambda_id, lambda, &mut errors);
+        ops_call::tail_call_enclosing_check(omega, lambda_id, &mut errors);
     }
 
     if errors.is_empty() {

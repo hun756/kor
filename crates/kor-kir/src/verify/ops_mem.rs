@@ -40,6 +40,16 @@ pub(super) fn global_data_addr(ctx: &mut NodeCheckCtx<'_>, delta: KirDeltaId) {
     }
 }
 
+pub(super) fn func_addr(ctx: &mut NodeCheckCtx<'_>, callee: crate::ir::KirLambdaId) {
+    if ctx.omega.lambdas.get(callee).is_none() {
+        ctx.fail("FuncAddr target lambda does not exist");
+        return;
+    }
+    if !ctx.result_matches_kind(|ty| matches!(ty, KirType::Ptr { .. })) {
+        ctx.fail("FuncAddr must produce a pointer");
+    }
+}
+
 pub(super) fn ptr_null(ctx: &mut NodeCheckCtx<'_>, ptr_ty: KirTypeId) {
     let omega = ctx.omega;
     if !matches!(omega.types.get(ptr_ty), Some(KirType::Ptr { .. })) {

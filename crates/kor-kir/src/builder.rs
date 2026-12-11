@@ -81,6 +81,23 @@ impl KirBuilder {
         self.omega.deltas.alloc(KirDelta {
             name: name.into(),
             bytes,
+            align: 1,
+            relocs: Vec::new(),
+        })
+    }
+
+    pub fn add_delta_aligned(
+        &mut self,
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+        align: u32,
+        relocs: Vec<(u32, KirLambdaId)>,
+    ) -> KirDeltaId {
+        self.omega.deltas.alloc(KirDelta {
+            name: name.into(),
+            bytes,
+            align: align.max(1),
+            relocs,
         })
     }
 
