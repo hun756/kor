@@ -18,7 +18,8 @@ mod lower;
 mod object;
 
 pub use jit::JitCompiledModule;
-pub use link::{link_executable, takes_slice_args};
+pub use link::{LinkTimings, link_executable, link_executable_preverified_timed, takes_slice_args};
+pub use object::ObjectTimings;
 
 /// Host symbols contributed from outside this crate, addressed by name.
 ///
@@ -110,6 +111,15 @@ pub fn compile_jit_with_args(
 pub fn emit_object(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
     verify(omega)?;
     object::emit_verified(omega)
+}
+
+/// Emits an object for an already-verified module and reports per-phase
+/// timings (Sprint 32A ten-phase breakdown). Crate-internal: the public
+/// linking entry points decide whether the caller-side verification counts.
+pub(crate) fn emit_object_preverified_timed(
+    omega: &Omega,
+) -> Result<(Vec<u8>, ObjectTimings), CodegenError> {
+    object::emit_verified_timed(omega)
 }
 
 fn verify(omega: &Omega) -> Result<(), CodegenError> {

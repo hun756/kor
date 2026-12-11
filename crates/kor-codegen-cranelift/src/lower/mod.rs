@@ -101,11 +101,12 @@ fn lambda_call_conv(
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
-) -> Result<Vec<FuncId>, CodegenError> {
+) -> Result<(Vec<FuncId>, Vec<cranelift_codegen::ir::Signature>, std::collections::HashSet<usize>), CodegenError> {
     let call_conv = module.isa().default_call_conv();
     let tail_set = tail_cc_set(omega);
     let pointer_type = module.target_config().pointer_type();
     let mut ids = Vec::with_capacity(omega.lambdas.len());
+    let mut signatures = Vec::with_capacity(omega.lambdas.len());
     for (lambda_id, lambda) in omega.lambdas.iter() {
         let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
         let signature = build_signature(omega, lambda, conv, pointer_type)?;
@@ -113,14 +114,17 @@ pub(crate) fn declare_lambdas<M: Module>(
             .declare_function(&lambda.name, Linkage::Export, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         ids.push(id);
+        signatures.push(signature);
     }
-    Ok(ids)
+    Ok((ids, signatures, tail_set))
 }
 
 pub(crate) fn lower_module<M: Module>(
     module: &mut M,
     omega: &Omega,
     func_ids: &[FuncId],
+    signatures: &[cranelift_codegen::ir::Signature],
+    tail_set: &std::collections::HashSet<usize>,
 ) -> Result<Vec<LoweredFunction>, CodegenError> {
     if func_ids.len() != omega.lambdas.len() {
         return Err(CodegenError::CraneliftError(
@@ -168,12 +172,13 @@ pub(crate) fn lower_module<M: Module>(
             clif_types.insert(ty_id, clif);
         }
     }
-    let tail_set = tail_cc_set(omega);
     let mut lowered = Vec::with_capacity(omega.lambdas.len());
 
     for (lambda_id, lambda) in omega.lambdas.iter() {
-        let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
-        let signature = build_signature(omega, lambda, conv, pointer_type)?;
+        let signature = signatures
+            .get(lambda_id.into_usize())
+            .cloned()
+            .ok_or_else(|| CodegenError::CraneliftError("missing lambda signature".into()))?;
         let mut function =
             Function::with_name_signature(UserFuncName::user(0, lambda_id.raw_u32()), signature);
         let mut func_refs = HashMap::new();
@@ -346,21 +351,19 @@ pub(crate) fn verify_lowered(
 /// the serial path.
 type CompiledFunction = (u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
 
-pub(crate) fn compile_and_define<M: Module>(
-    module: &mut M,
+/// Compiles every lowered function to machine-code bytes (in parallel when
+/// there are enough functions), preserving the original lambda order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_parallel(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut lowered: Vec<LoweredFunction>,
     func_ids: &[FuncId],
-) -> Result<(), CodegenError> {
+) -> Result<Vec<CompiledFunction>, CodegenError> {
     use cranelift_module::ModuleReloc;
 
-    let order: Vec<usize> = lowered
-        .iter()
-        .map(|function| function.lambda.into_usize())
-        .collect();
     let threads = compile_threads(lowered.len());
-    let isa = module.isa();
     let mut chunks = split_chunks(&mut lowered, threads);
-    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(order.len());
+    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(func_ids.len());
     let mut first_error: Option<String> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -419,20 +422,40 @@ pub(crate) fn compile_and_define<M: Module>(
     if let Some(error) = first_error {
         return Err(CodegenError::CraneliftError(error));
     }
-    if compiled_all.len() != order.len() {
+    Ok(compiled_all)
+}
+
+/// Defines pre-compiled function bytes on `module` strictly in lambda order.
+pub(crate) fn define_compiled<M: Module>(
+    module: &mut M,
+    order: &[KirLambdaId],
+    compiled: &[CompiledFunction],
+    func_ids: &[FuncId],
+) -> Result<(), CodegenError> {
+    if compiled.len() != order.len() {
         return Err(CodegenError::CraneliftError(
             "compiled function count does not match the lowered order".into(),
         ));
     }
-    for (lambda_index, (alignment, bytes, relocs)) in order.iter().zip(&compiled_all) {
-        let func_id = *func_ids.get(*lambda_index).ok_or_else(|| {
-            CodegenError::CraneliftError("function id table is incomplete".into())
-        })?;
+    for (lambda_id, (alignment, bytes, relocs)) in order.iter().zip(compiled) {
+        let func_id = *func_ids
+            .get(lambda_id.into_usize())
+            .ok_or_else(|| CodegenError::CraneliftError("function id table is incomplete".into()))?;
         module
             .define_function_bytes(func_id, *alignment, bytes, relocs)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     }
     Ok(())
+}
+
+pub(crate) fn compile_and_define<M: Module>(
+    module: &mut M,
+    lowered: Vec<LoweredFunction>,
+    func_ids: &[FuncId],
+) -> Result<(), CodegenError> {
+    let order: Vec<KirLambdaId> = lowered.iter().map(|function| function.lambda).collect();
+    let compiled = compile_parallel(module.isa(), lowered, func_ids)?;
+    define_compiled(module, &order, &compiled, func_ids)
 }
 
 struct FunctionLowerer<'omega, 'func, 'builder> {

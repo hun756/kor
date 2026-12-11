@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use kor_base::FileId;
-use kor_codegen_cranelift::{compile_jit_with_args, link_executable, takes_slice_args};
+use kor_codegen_cranelift::{
+    compile_jit_with_args, link_executable_preverified_timed, takes_slice_args,
+};
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
 use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
@@ -203,7 +205,10 @@ fn run_build(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Err(errors) = verify_module(&omega, u64::MAX) {
+    let verify_started = std::time::Instant::now();
+    let verify_result = verify_module(&omega, u64::MAX);
+    let verify_ms = verify_started.elapsed().as_millis() as u64;
+    if let Err(errors) = verify_result {
         return render_kir_errors(&errors, &frontend.views);
     }
     if let Some(output) = object_output {
@@ -241,9 +246,21 @@ fn run_build(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Err(error) = link_executable(&omega, std::path::Path::new(output), &extra) {
-        eprintln!("kor: {error}");
-        return ExitCode::from(1);
+    let timing = std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0");
+    let started = std::time::Instant::now();
+    let timings = match link_executable_preverified_timed(
+        &omega,
+        std::path::Path::new(output),
+        &extra,
+    ) {
+        Ok(timings) => timings,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if timing {
+        print_timing_line(0, verify_ms, &timings, started.elapsed().as_millis() as u64);
     }
     println!("OK: built executable {output}");
     ExitCode::SUCCESS
@@ -693,11 +710,12 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
 // decode -> verify -> codegen path under test on a byte-exact IR snapshot, so a
 // codegen regression is attributable to the backend rather than to a frontend change.
 
-fn load_verified_kbc(path: &str) -> Result<Omega, ExitCode> {
+fn load_verified_kbc(path: &str) -> Result<(Omega, u64, u64), ExitCode> {
     if !path.ends_with(".kbc") {
         eprintln!("kor: IR modules must use the .kbc extension: {path}");
         return Err(ExitCode::from(2));
     }
+    let started = std::time::Instant::now();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -712,13 +730,38 @@ fn load_verified_kbc(path: &str) -> Result<Omega, ExitCode> {
             return Err(ExitCode::from(1));
         }
     };
-    match verify_module(&decoded.omega, decoded.allowed_cap_mask) {
-        Ok(_) => Ok(decoded.omega),
+    let decode_ms = started.elapsed().as_millis() as u64;
+    let verify_started = std::time::Instant::now();
+    let verified = verify_module(&decoded.omega, decoded.allowed_cap_mask);
+    let verify_ms = verify_started.elapsed().as_millis() as u64;
+    match verified {
+        Ok(_) => Ok((decoded.omega, decode_ms, verify_ms)),
         Err(errors) => {
             let file = SourceFileView::new(FileId(0), path, "");
             Err(render_kir_errors(&errors, std::slice::from_ref(&file)))
         }
     }
+}
+
+fn print_timing_line(
+    decode_ms: u64,
+    verify_ms: u64,
+    timings: &kor_codegen_cranelift::LinkTimings,
+    total_ms: u64,
+) {
+    let o = &timings.object;
+    eprintln!(
+        "[kor-timing] decode={decode_ms}ms kir_verify={verify_ms}ms clif_declare={}ms clif_lower={}ms clif_verify={}ms clif_compile={}ms obj_define={}ms obj_emit={}ms shim={}ms shim_cache={} link={}ms total={total_ms}ms",
+        o.declare_ms,
+        o.lower_ms,
+        o.verify_ms,
+        o.compile_ms,
+        o.define_ms,
+        o.emit_ms,
+        timings.shim_ms,
+        if timings.shim_hit { "hit" } else { "miss" },
+        timings.link_ms,
+    );
 }
 
 fn run_ir_run(arguments: &[String]) -> ExitCode {
@@ -729,7 +772,7 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let omega = match load_verified_kbc(&path) {
-        Ok(omega) => omega,
+        Ok((omega, _, _)) => omega,
         Err(code) => return code,
     };
     let mut program_args = vec![path.clone()];
@@ -776,13 +819,10 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
         eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
         return ExitCode::from(2);
     };
-    let mut omega = match load_verified_kbc(&path) {
-        Ok(omega) => omega,
+    let (mut omega, decode_ms, verify_ms) = match load_verified_kbc(&path) {
+        Ok(loaded) => loaded,
         Err(code) => return code,
     };
-    if timing {
-        eprintln!("kor-timing: load={}ms", started.elapsed().as_millis());
-    }
     let entry_ids = omega
         .lambdas
         .iter()
@@ -799,12 +839,20 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Err(error) = link_executable(&omega, Path::new(output), &extra) {
-        eprintln!("kor: {error}");
-        return ExitCode::from(1);
-    }
+    let timings = match link_executable_preverified_timed(&omega, Path::new(output), &extra) {
+        Ok(timings) => timings,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
     if timing {
-        eprintln!("kor-timing: total={}ms", started.elapsed().as_millis());
+        print_timing_line(
+            decode_ms,
+            verify_ms,
+            &timings,
+            started.elapsed().as_millis() as u64,
+        );
     }
     println!("OK: built executable {output}");
     ExitCode::SUCCESS

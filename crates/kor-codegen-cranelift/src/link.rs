@@ -46,13 +46,6 @@ pub fn takes_slice_args(omega: &Omega, symbol: &str) -> bool {
     }
 }
 
-fn timing_enabled() -> bool {
-    match std::env::var_os("KOR_TIMING") {
-        Some(value) => value != "0",
-        None => false,
-    }
-}
-
 fn rustc_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
@@ -143,6 +136,15 @@ fn cached_shim_lib() -> Result<(PathBuf, bool), String> {
     }
 }
 
+/// Per-phase timings for one executable link (Sprint 32A ten-phase view).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinkTimings {
+    pub object: crate::ObjectTimings,
+    pub shim_ms: u64,
+    pub shim_hit: bool,
+    pub link_ms: u64,
+}
+
 /// Emits a host object for `omega` and links it into a native executable.
 ///
 /// `extra_link_args` are forwarded to the linker driver verbatim, e.g.
@@ -153,14 +155,38 @@ pub fn link_executable(
     output: &Path,
     extra_link_args: &[String],
 ) -> Result<(), String> {
-    let timing = timing_enabled();
-    let object_started = Instant::now();
-    let object_bytes = crate::emit_object(omega).map_err(|error| format!("{error:?}"))?;
-    let object_ms = object_started.elapsed().as_millis();
+    link_inner(omega, output, extra_link_args, false).map(|_| ())
+}
+
+/// Like [`link_executable`], but for callers that already ran
+/// `verify_module` on `omega` (the CLI build paths): the object emission
+/// skips its second full verification. Returns the per-phase timings.
+pub fn link_executable_preverified_timed(
+    omega: &Omega,
+    output: &Path,
+    extra_link_args: &[String],
+) -> Result<LinkTimings, String> {
+    link_inner(omega, output, extra_link_args, true)
+}
+
+fn link_inner(
+    omega: &Omega,
+    output: &Path,
+    extra_link_args: &[String],
+    preverified: bool,
+) -> Result<LinkTimings, String> {
+    let (object_bytes, object_timings) = if preverified {
+        crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+    } else {
+        (
+            crate::emit_object(omega).map_err(|error| format!("{error:?}"))?,
+            crate::ObjectTimings::default(),
+        )
+    };
 
     let shim_started = Instant::now();
     let (shim_lib, shim_hit) = cached_shim_lib()?;
-    let shim_ms = shim_started.elapsed().as_millis();
+    let shim_ms = shim_started.elapsed().as_millis() as u64;
 
     let temp = temp_dir()?;
     std::fs::create_dir_all(&temp)
@@ -189,7 +215,7 @@ pub fn link_executable(
         command.arg(argument);
     }
     let result = command.arg("-o").arg(output).output();
-    let link_ms = link_started.elapsed().as_millis();
+    let link_ms = link_started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_dir_all(&temp);
     let result = result.map_err(|error| format!("failed to run rustc: {error}"))?;
     if !result.status.success() {
@@ -198,13 +224,12 @@ pub fn link_executable(
             String::from_utf8_lossy(&result.stderr)
         ));
     }
-    if timing {
-        eprintln!(
-            "kor-timing: object={object_ms}ms shim={shim_ms}ms shim_cache={} link={link_ms}ms",
-            if shim_hit { "hit" } else { "miss" }
-        );
-    }
-    Ok(())
+    Ok(LinkTimings {
+        object: object_timings,
+        shim_ms,
+        shim_hit,
+        link_ms,
+    })
 }
 
 fn temp_dir() -> Result<PathBuf, String> {
