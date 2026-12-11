@@ -29,8 +29,8 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer query {
-        modules = ["query.db"]
-        allow = ["std", "syntax", "hir", "ws", "sema"]
+        modules = ["query.db", "query.cache"]
+        allow = ["std", "syntax", "hir", "ws", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {

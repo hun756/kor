@@ -62,6 +62,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_env_is_set",
         kor_rt_env_is_set as *const () as *const u8,
     );
+    builder.symbol(
+        "kor_rt_mkdir_all",
+        kor_rt_mkdir_all as *const () as *const u8,
+    );
     builder.symbol("kor_rt_argc", kor_rt_argc as *const () as *const u8);
     builder.symbol("kor_rt_argv_len", kor_rt_argv_len as *const () as *const u8);
     builder.symbol(
@@ -411,6 +415,19 @@ unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> 
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
+    if path_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: path_ptr/path_len describe a valid UTF-8-ish directory path.
+    let bytes = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+    let path = String::from_utf8_lossy(bytes);
+    match std::fs::create_dir_all(path.as_ref()) {
+        Ok(()) => 1,
+        Err(_) => 0,
     }
 }
 
@@ -970,6 +987,19 @@ pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
+    if path_ptr.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
+    let path = String::from_utf8_lossy(bytes);
+    match std::fs::create_dir_all(path.as_ref()) {
+        Ok(()) => 1,
+        Err(_) => 0,
     }
 }
 

@@ -1,8 +1,8 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, print, println, printI32 }
-import sys.fs { ByteBuf, fileExists, readFile, writeFile }
+import sys.rt { Str, envIsSet, print, println, printI32 }
+import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
@@ -15,6 +15,15 @@ import sema.check { checkWorkspace }
 import sema.body { checkModuleBodies }
 import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
+import query.cache {
+    KriCache,
+    KriFileRec,
+    kriDecode,
+    kriEncode,
+    kriFindFile,
+    kriHashEq,
+    kriSrcHash
+}
 import kir.types { KirModule }
 import kir.ctx { ModView }
 import kir.lower {
@@ -453,21 +462,202 @@ export func loadWorkspaceIntoDb(
     return parseFailed
 }
 
+func emptyKriCache(): KriCache {
+    return KriCache {
+        ok: false,
+        manifestHash: List<u8>.new(),
+        workspaceSigHash: List<u8>.new(),
+        files: List<KriFileRec>.new()
+    }
+}
+
+func kriCacheActive(root: Str): bool {
+    return root.len > 0 && !envIsSet("KOR1_NO_CACHE")
+}
+
+func loadKriCache(root: Str): KriCache ! Alloc + Fs {
+    if !kriCacheActive(root) {
+        return emptyKriCache()
+    }
+    let pathBuf = StrBuf.new()
+    defer {
+        (move pathBuf).free()
+    }
+    pathBuf.pushStr(root)
+    pathBuf.pushStr("/.kor-cache/ws_v1.kri")
+    const data = readIfExists(pathBuf.asStr())
+    defer {
+        (move data).free()
+    }
+    if data.len() == 0 {
+        return emptyKriCache()
+    }
+    return kriDecode(data.asSlice())
+}
+
+func manifestHashOf(root: Str): List<u8> ! Alloc + Fs {
+    let pathBuf = StrBuf.new()
+    defer {
+        (move pathBuf).free()
+    }
+    pathBuf.pushStr(root)
+    pathBuf.pushStr("/kor.ws")
+    const data = readIfExists(pathBuf.asStr())
+    defer {
+        (move data).free()
+    }
+    return kriSrcHash(data.asSlice())
+}
+
+func cmpStrBytes(a: Str, b: Str): i32 {
+    let n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    if a.len == b.len {
+        return 0
+    }
+    return if a.len < b.len { -1 } else { 1 }
+}
+
+func workspaceSigOf(db: QueryDb, manifestHash: u8[]): List<u8> ! Alloc {
+    let order = List<usize>.new()
+    defer {
+        (move order).free()
+    }
+    for fi in 0..db.fileCount() {
+        order.push(fi)
+    }
+    let i: usize = 1
+    while i < order.len() {
+        let key = order.asSlice()[i]
+        let keyPath = db.pathSlice(FileId { raw: key.toU32() })
+        let j: usize = i
+        while j > 0 && cmpStrBytes(db.pathSlice(FileId { raw: order.asSlice()[j - 1].toU32() }), keyPath) > 0 {
+            const prevOrd = order.asSlice()[j - 1]
+            const _ = order.set(j, prevOrd)
+            j -= 1
+        }
+        const _ = order.set(j, key)
+        i += 1
+    }
+    let buf = List<u8>.withCapacity(64)
+    defer {
+        (move buf).free()
+    }
+    for bi in 0..manifestHash.len {
+        buf.push(manifestHash[bi])
+    }
+    for oi in 0..order.len() {
+        const fid = FileId { raw: order.asSlice()[oi].toU32() }
+        const p = db.pathSlice(fid)
+        for bi in 0..p.len {
+            buf.push(p[bi])
+        }
+        let hv = db.slotAt(fid).itemTreeHash
+        for bi in 0..8 {
+            buf.push((hv & 0xFF).toU8())
+            hv = hv >> 8
+        }
+    }
+    return kriSrcHash(buf.asSlice())
+}
+
+func writeKriCache(
+    root: Str,
+    db: QueryDb,
+    manifestHash: u8[],
+    sigHash: u8[],
+    cleanAll: bool
+) ! Alloc + Fs {
+    if !kriCacheActive(root) {
+        return
+    }
+    let files = List<KriFileRec>.new()
+    defer {
+        (move files).free()
+    }
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        const sh = kriSrcHash(db.srcSlice(fid))
+        let pathCopy = List<u8>.withCapacity(db.pathSlice(fid).len)
+        for bi in 0..db.pathSlice(fid).len {
+            pathCopy.push(db.pathSlice(fid)[bi])
+        }
+        files.push(KriFileRec {
+                path: move pathCopy,
+                srcHash: move sh,
+                itemTreeHash: slot.itemTreeHash,
+                errorCount: slot.errorCount,
+                losslessOk: slot.losslessOk,
+                bodyClean: cleanAll
+            })
+    }
+    const bytes = kriEncode(manifestHash, sigHash, files)
+    defer {
+        (move bytes).free()
+    }
+    let dirBuf = StrBuf.new()
+    defer {
+        (move dirBuf).free()
+    }
+    dirBuf.pushStr(root)
+    dirBuf.pushStr("/.kor-cache")
+    if !makeDirs(dirBuf.asStr()) {
+        return
+    }
+    let pathBuf = StrBuf.new()
+    defer {
+        (move pathBuf).free()
+    }
+    pathBuf.pushStr(root)
+    pathBuf.pushStr("/.kor-cache/ws_v1.kri")
+    const _ = writeFile(pathBuf.asStr(), bytes.asSlice())
+}
+
 // Pass 2 over the db: body checking reads arena slices only — no disk, no
 // re-parse. Only reached with a clean Pass 1, so body diagnostics never mix
-// with signature/wall errors.
+// with signature/wall errors. Sprint 32B Barrier 1: when the workspace
+// signature is unchanged, files whose srcHash still matches a bodyClean
+// cache record skip body checking entirely (diagnostics identical by
+// construction: the file bytes are unchanged since the clean check).
 func checkDbBodies(
     inout prog: SemaProgram,
     db: QueryDb,
     inout interner: Interner,
-    inout diags: List<SemaDiag>
-) ! Alloc {
+    inout diags: List<SemaDiag>,
+    cache: KriCache,
+    sigOk: bool
+): u32 ! Alloc {
+    let checked: u32 = 0
     for fi in 0..db.fileCount() {
         const fid = FileId { raw: fi.toU32() }
         const slot = db.slotAt(fid)
         if slot.modIdx == 0xFFFFFFFF {
             continue
         }
+        if sigOk {
+            let recIdx = kriFindFile(cache, db.pathSlice(fid))
+            if recIdx >= 0 {
+                const rec = cache.files.asSlice()[recIdx.toUsize()]
+                if rec.bodyClean {
+                    const curHash = kriSrcHash(db.srcSlice(fid))
+                    let sameHash = kriHashEq(rec.srcHash.asSlice(), curHash.asSlice())
+                    (move curHash).free()
+                    if sameHash {
+                        continue
+                    }
+                }
+            }
+        }
+        checked += 1
         checkModuleBodies(
             db.srcSlice(fid),
             db.tokSlice(fid),
@@ -478,9 +668,10 @@ func checkDbBodies(
             inout diags
         )
     }
+    return checked
 }
 
-export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs {
+export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs + Io {
     if !fileExists(entryPath) {
         return CheckResult {
             diags: List<SemaDiag>.new(),
@@ -513,6 +704,20 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         (move entry).free()
     }
     const resolveImports = isWorkspaceEntry(entryPath, hasWs)
+    let kriCache = loadKriCache(root)
+    defer {
+        (move kriCache.manifestHash).free()
+        (move kriCache.workspaceSigHash).free()
+        (move kriCache.files).free()
+    }
+    let manifestHash = if hasWs {
+        manifestHashOf(root)
+    } else {
+        List<u8>.new()
+    }
+    defer {
+        (move manifestHash).free()
+    }
     let parseFailed = loadWorkspaceIntoDb(
         entryPath,
         entry.asSlice(),
@@ -538,9 +743,31 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         for i in 0..semaDiags.len() {
             diags.push(semaDiags.asSlice()[i])
         }
-        if diags.len() == 0 {
-            checkDbBodies(inout prog, db, inout interner, inout diags)
+        let sigHash = if hasWs {
+            workspaceSigOf(db, manifestHash.asSlice())
+        } else {
+            List<u8>.new()
         }
+        defer {
+            (move sigHash).free()
+        }
+        let sigOk = hasWs && kriCache.ok && kriHashEq(kriCache.workspaceSigHash.asSlice(), sigHash.asSlice()) && kriHashEq(kriCache.manifestHash.asSlice(), manifestHash.asSlice())
+        let checkedCount: u32 = 0
+        if diags.len() == 0 {
+            checkedCount = checkDbBodies(inout prog, db, inout interner, inout diags, kriCache, sigOk)
+        }
+        if envIsSet("KOR1_TIMING") {
+            print("KOR1_TIMING q1=")
+            printI32(db.q1ParseRuns.toI32())
+            print(" bodies=")
+            printI32(checkedCount.toI32())
+            print(" cacheOk=")
+            printI32(if kriCache.ok { 1 } else { 0 })
+            print(" sigOk=")
+            printI32(if sigOk { 1 } else { 0 })
+            println("")
+        }
+        writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0)
     }
     return CheckResult {
         diags: move diags,
@@ -598,7 +825,7 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
             diags.push(semaDiags.asSlice()[i])
         }
         if diags.len() == 0 {
-            checkDbBodies(inout prog, db, inout interner, inout diags)
+            const _checkedSingle = checkDbBodies(inout prog, db, inout interner, inout diags, emptyKriCache(), false)
         }
     }
     return move diags
@@ -643,6 +870,20 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         (move entry).free()
     }
     const resolveImports = isWorkspaceEntry(inPath, hasWs)
+    let kriCacheE = loadKriCache(root)
+    defer {
+        (move kriCacheE.manifestHash).free()
+        (move kriCacheE.workspaceSigHash).free()
+        (move kriCacheE.files).free()
+    }
+    let manifestHashE = if hasWs {
+        manifestHashOf(root)
+    } else {
+        List<u8>.new()
+    }
+    defer {
+        (move manifestHashE).free()
+    }
     // Emit always BFS-loads whatever imports exist on disk (missing ones are
     // skipped silently), so generic stdlib instantiations (List<T> mono)
     // resolve even for single-file entries. Diagnostic strictness below keeps
@@ -673,8 +914,20 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
             diags.push(semaDiags.asSlice()[i])
         }
     }
+    let sigHashE = if hasWs && !parseFailed {
+        workspaceSigOf(db, manifestHashE.asSlice())
+    } else {
+        List<u8>.new()
+    }
+    defer {
+        (move sigHashE).free()
+    }
+    let sigOkE = hasWs && kriCacheE.ok && kriHashEq(kriCacheE.workspaceSigHash.asSlice(), sigHashE.asSlice()) && kriHashEq(kriCacheE.manifestHash.asSlice(), manifestHashE.asSlice())
     if !parseFailed && diags.len() == 0 {
-        checkDbBodies(inout prog, db, inout interner, inout diags)
+        checkDbBodies(inout prog, db, inout interner, inout diags, kriCacheE, sigOkE)
+    }
+    if !parseFailed {
+        writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0)
     }
     if parseFailed || diags.len() > 0 {
         println("KOR1_EMIT_FAIL")
