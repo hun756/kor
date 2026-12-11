@@ -4,10 +4,14 @@ module sema.body
 import hir.types {
     FN_INIT,
     FN_ITER,
+    FN_OVERRIDE,
     FN_PROP_GET,
     FN_PROP_YIELD,
+    FN_VIRTUAL,
     HirItemKind,
     LAYOUT_PACKED,
+    MOD_OPEN,
+    MOD_SEALED,
     Visibility,
 }
 
@@ -392,7 +396,7 @@ func walkExprNode(
             c.inMove = strEq(op, "move")
             let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
             c.inMove = savedMove
-            if strEq(op, "move") && isPinnedTy(c, rhs.ty) {
+            if strEq(op, "move") && isPinnedTy(c, rhs.ty) && !c.moveRecvComplete {
                 emitTok(inout c, .MoveOfPinnedClass, rhs.sym, opIdx)
             }
             if strEq(op, "move") {
@@ -574,7 +578,22 @@ func walkExprNode(
         if calleeId == NO_NODE {
             return blankE()
         }
+        // `(move buf).complete()` on a pinned linear class consumes the
+        // value in place: suppress the E0322 pinned-move rejection while
+        // the callee (including its receiver) is walked.
+        let completeRecv: bool = false
+        if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            const recvId0 = firstChildOf(c.nodes, calleeId)
+            if recvId0 != NO_NODE && fieldNameSymOf(c, calleeId, recvId0) == interner.intern("complete") {
+                completeRecv = true
+            }
+        }
+        let savedCompleteRecv = c.moveRecvComplete
+        if completeRecv {
+            c.moveRecvComplete = true
+        }
         const callee = walkExprNode(inout prog, inout interner, inout c, calleeId)
+        c.moveRecvComplete = savedCompleteRecv
         const argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
         const at = if argListId != NO_NODE {
             c.nodes[argListId.toUsize()].firstTok
@@ -582,6 +601,47 @@ func walkExprNode(
             node.firstTok
         }
         let calleeItem = resolveCallee(c, callee)
+        // Sprint 31 §1.1: inside `init`, a virtual/override call on `this`
+        // is always E0324 (the dynamic type is not yet constructed), even
+        // once every field is assigned; and passing `this` to a thin/poly/
+        // pointer parameter of an open/sealed class escapes the half-built
+        // object indirectly. Non-virtual and super calls stay legal.
+        if c.inInit && calleeItem != NO_ITEM && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            let recvId9 = firstChildOf(c.nodes, calleeId)
+            if recvId9 != NO_NODE && (c.nodes[recvId9.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[recvId9.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[recvId9.toUsize()].firstTok].sym == c.thisSym)) {
+                let cflags = c.items[calleeItem.toUsize()].fnFlags
+                if (cflags & (FN_VIRTUAL | FN_OVERRIDE)) != 0 && allInitFieldsReady(c) {
+                    emitTok(inout c, .UseBeforeInitComplete, callee.member, node.firstTok)
+                }
+            }
+            if argListId != NO_NODE && c.initOwnerItem != NO_ITEM && c.initOwnerItem.toUsize() < c.items.len {
+                let ownerMods9 = c.items[c.initOwnerItem.toUsize()].classMods
+                if (ownerMods9 & (MOD_OPEN | MOD_SEALED)) != 0 {
+                    let callIt9 = c.items[calleeItem.toUsize()]
+                    let args9 = childList(c, argListId)
+                    defer {
+                        (move args9).free()
+                    }
+                    for ai9 in 0..args9.len() {
+                        if ai9 >= callIt9.paramCount {
+                            break
+                        }
+                        if argNameSymOf(c.src, c.toks, c.nodes, args9.asSlice()[ai9]) != 0 {
+                            continue
+                        }
+                        let aNode9 = c.nodes[args9.asSlice()[ai9].toUsize()]
+                        let argIsThis9 = aNode9.kind == NodeKind.ThisExpr || (aNode9.kind == NodeKind.IdentExpr && c.toks[aNode9.firstTok].sym == c.thisSym)
+                        if argIsThis9 {
+                            let pTy9 = c.params[callIt9.paramStart + ai9].tyId
+                            let pKind9 = poolGet(c, pTy9).kind
+                            if pKind9 == .Poly || pKind9 == .Ptr {
+                                emitTok(inout c, .UseBeforeInitComplete, c.thisSym, aNode9.firstTok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if calleeItem != NO_ITEM && c.items[calleeItem.toUsize()].recvMode == .Inout && !c.items[calleeItem.toUsize()].isStatic && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
             let recvId = firstChildOf(c.nodes, calleeId)
             if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
@@ -4380,6 +4440,7 @@ export func checkModuleBodies(
         loopDepth: 0,
         deferLoopDepth: 0,
         inMove: false,
+        moveRecvComplete: false,
         localTop: 0,
         diagTop: 0,
         deferMode: DEF_NORMAL,
@@ -4435,6 +4496,7 @@ export func checkModuleBodies(
         ctx.localTop = 0
         ctx.depth = 0
         ctx.inInit = false
+        ctx.moveRecvComplete = false
         ctx.initFieldState.clear()
         ctx.initSuperDone = false
         ctx.projectionActive = false
