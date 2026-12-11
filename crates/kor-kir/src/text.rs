@@ -5,8 +5,89 @@ use std::fmt::Write as _;
 use crate::ir::{KirNode, KirNodeId, KirOp, KirValId, Omega};
 use crate::types::{KirType, KirTypeId, StateKind};
 
+fn text_threads(work: usize) -> usize {
+    if work < 4096 {
+        return 1;
+    }
+    let cap = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = std::env::var("KOR_COMPILE_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(cap);
+    wanted.clamp(1, cap).min(work).max(1)
+}
+
+fn join_parallel<T, F>(items: &[T], threads: usize, render: F) -> String
+where
+    T: Sync,
+    F: Fn(&T) -> String + Sync + Send,
+{
+    if threads <= 1 || items.is_empty() {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(&render(item));
+        }
+        return out;
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
+    let render_ref = &render;
+    let parts: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut out = String::new();
+                    for item in chunk.iter() {
+                        out.push_str(&render_ref(item));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    let total: usize = parts.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total);
+    for part in parts {
+        out.push_str(&part);
+    }
+    out
+}
+
+fn write_region_text(
+    output: &mut String,
+    omega: &Omega,
+    index: crate::ir::KirRegionId,
+    region: &crate::ir::KirRegion,
+) {
+    let _ = write!(output, "  region @r{} params=", index.raw_u32());
+    write_value_list(output, &region.params);
+    let _ = write!(output, " results=");
+    write_value_list(output, &region.results);
+    let _ = writeln!(output, " {{");
+    for node in &region.nodes {
+        write_node(output, omega, *node);
+    }
+    let _ = writeln!(output, "  }}");
+}
+
 pub fn emit_text(omega: &Omega) -> String {
-    let mut output = String::new();
+    // Sprint 32A: pre-size the buffer, write value lists in place, and
+    // render the values/regions sections in parallel chunks; this runs on
+    // every decode/verify of a ~400k-node module. Output bytes are
+    // unchanged (content hashes stay identical).
+    let estimate = omega
+        .values
+        .len()
+        .saturating_mul(24)
+        .saturating_add(omega.nodes.len().saturating_mul(48))
+        .saturating_add(omega.regions.len().saturating_mul(64))
+        .saturating_add(1 << 20);
+    let mut output = String::with_capacity(estimate);
     let _ = writeln!(
         output,
         "omega {:?} abi=\"kor-v2\" edition=\"2026\" profile=0x{:08x} dialect=0x{:08x} cap=0x{:016x} {{",
@@ -16,27 +97,22 @@ pub fn emit_text(omega: &Omega) -> String {
     for (index, ty) in omega.types.iter() {
         let _ = writeln!(output, "  type @t{} = {}", index.raw_u32(), type_text(ty));
     }
-    for (index, value) in omega.values.iter() {
-        let _ = writeln!(
-            output,
-            "  value @v{} : @t{}",
-            index.raw_u32(),
-            value.ty.raw_u32()
-        );
-    }
-    for (index, region) in omega.regions.iter() {
-        let _ = writeln!(
-            output,
-            "  region @r{} params={} results={} {{",
-            index.raw_u32(),
-            value_list(&region.params),
-            value_list(&region.results)
-        );
-        for node in &region.nodes {
-            write_node(&mut output, omega, *node);
-        }
-        let _ = writeln!(output, "  }}");
-    }
+    let value_items: Vec<_> = omega.values.iter().collect();
+    output.push_str(&join_parallel(
+        &value_items,
+        text_threads(value_items.len()),
+        |&(index, value)| format!("  value @v{} : @t{}\n", index.raw_u32(), value.ty.raw_u32()),
+    ));
+    let region_items: Vec<_> = omega.regions.iter().collect();
+    output.push_str(&join_parallel(
+        &region_items,
+        text_threads(region_items.len()),
+        |&(index, region)| {
+            let mut chunk = String::new();
+            write_region_text(&mut chunk, omega, index, region);
+            chunk
+        },
+    ));
     for (_index, lambda) in omega.lambdas.iter() {
         let convention = match lambda.calling_conv {
             crate::ir::CallingConv::Kor => "kor",
@@ -194,13 +270,15 @@ fn type_list(types: &[KirTypeId]) -> String {
         .join(", ")
 }
 
-fn value_list(values: &[KirValId]) -> String {
-    let values = values
-        .iter()
-        .map(|value| format!("@v{}", value.raw_u32()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{values}]")
+fn write_value_list(output: &mut String, values: &[KirValId]) {
+    let _ = output.write_str("[");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            let _ = output.write_str(", ");
+        }
+        let _ = write!(output, "@v{}", value.raw_u32());
+    }
+    let _ = output.write_str("]");
 }
 
 fn write_node(output: &mut String, omega: &Omega, node_id: KirNodeId) {
@@ -208,7 +286,8 @@ fn write_node(output: &mut String, omega: &Omega, node_id: KirNodeId) {
     let _ = write!(output, "    node @n{} = ", node_id.raw_u32());
     write_op(output, node);
     if !node.results.is_empty() {
-        let _ = write!(output, " -> {}", value_list(&node.results));
+        let _ = output.write_str(" -> ");
+        write_value_list(output, &node.results);
     }
     let _ = writeln!(output);
 }
@@ -254,35 +333,35 @@ fn write_op(output: &mut String, node: &KirNode) {
             inputs,
             branches,
         } => {
-            let branches = branches
-                .iter()
-                .map(|region| format!("@r{}", region.raw_u32()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            write!(
-                output,
-                "gamma @v{} inputs={} branches=[{}]",
-                cond.raw_u32(),
-                value_list(inputs),
-                branches
-            )
+            let _ = write!(output, "gamma @v{} inputs=", cond.raw_u32());
+            write_value_list(output, inputs);
+            let _ = output.write_str(" branches=[");
+            for (index, region) in branches.iter().enumerate() {
+                if index > 0 {
+                    let _ = output.write_str(", ");
+                }
+                let _ = write!(output, "@r{}", region.raw_u32());
+            }
+            output.write_str("]")
         }
         KirOp::Theta {
             init_args,
             body,
             continue_cond_idx,
-        } => write!(
-            output,
-            "theta init={} body=@r{} continue={continue_cond_idx}",
-            value_list(init_args),
-            body.raw_u32()
-        ),
-        KirOp::Call { callee, args } => write!(
-            output,
-            "call @l{} args={}",
-            callee.raw_u32(),
-            value_list(args)
-        ),
+        } => {
+            let _ = output.write_str("theta init=");
+            write_value_list(output, init_args);
+            write!(
+                output,
+                " body=@r{} continue={continue_cond_idx}",
+                body.raw_u32()
+            )
+        }
+        KirOp::Call { callee, args } => {
+            let _ = write!(output, "call @l{} args=", callee.raw_u32());
+            write_value_list(output, args);
+            Ok(())
+        }
         KirOp::StackSlot { elem_ty } => {
             write!(output, "stack.slot @t{}", elem_ty.raw_u32())
         }
@@ -306,12 +385,11 @@ fn write_op(output: &mut String, node: &KirNode) {
             "variant.field.ptr @v{} variant={variant_index} field={field_index} offset={byte_offset}",
             base_ptr.raw_u32()
         ),
-        KirOp::ExternCall { callee, args } => write!(
-            output,
-            "extern.call @x{} args={}",
-            callee.raw_u32(),
-            value_list(args)
-        ),
+        KirOp::ExternCall { callee, args } => {
+            let _ = write!(output, "extern.call @x{} args=", callee.raw_u32());
+            write_value_list(output, args);
+            Ok(())
+        }
         KirOp::GlobalDataAddr { delta } => {
             write!(output, "data.addr @d{}", delta.raw_u32())
         }
@@ -462,19 +540,21 @@ fn write_op(output: &mut String, node: &KirNode) {
             value.raw_u32()
         ),
         KirOp::FuncAddr { callee } => write!(output, "func.addr @l{}", callee.raw_u32()),
-        KirOp::CallIndirect { sig, fn_ptr, args } => write!(
-            output,
-            "call.indirect @t{} @v{} args={}",
-            sig.raw_u32(),
-            fn_ptr.raw_u32(),
-            value_list(args)
-        ),
-        KirOp::TailCall { callee, args } => write!(
-            output,
-            "tail.call @l{} args={}",
-            callee.raw_u32(),
-            value_list(args)
-        ),
+        KirOp::CallIndirect { sig, fn_ptr, args } => {
+            let _ = write!(
+                output,
+                "call.indirect @t{} @v{} args=",
+                sig.raw_u32(),
+                fn_ptr.raw_u32()
+            );
+            write_value_list(output, args);
+            Ok(())
+        }
+        KirOp::TailCall { callee, args } => {
+            let _ = write!(output, "tail.call @l{} args=", callee.raw_u32());
+            write_value_list(output, args);
+            Ok(())
+        }
     };
 }
 

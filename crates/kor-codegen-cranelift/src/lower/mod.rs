@@ -98,14 +98,21 @@ fn lambda_call_conv(
     }
 }
 
+pub(crate) struct DeclareOut {
+    pub func_ids: Vec<FuncId>,
+    pub signatures: Vec<cranelift_codegen::ir::Signature>,
+    pub tail_set: std::collections::HashSet<usize>,
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
-) -> Result<Vec<FuncId>, CodegenError> {
+) -> Result<DeclareOut, CodegenError> {
     let call_conv = module.isa().default_call_conv();
     let tail_set = tail_cc_set(omega);
     let pointer_type = module.target_config().pointer_type();
     let mut ids = Vec::with_capacity(omega.lambdas.len());
+    let mut signatures = Vec::with_capacity(omega.lambdas.len());
     for (lambda_id, lambda) in omega.lambdas.iter() {
         let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
         let signature = build_signature(omega, lambda, conv, pointer_type)?;
@@ -113,14 +120,78 @@ pub(crate) fn declare_lambdas<M: Module>(
             .declare_function(&lambda.name, Linkage::Export, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         ids.push(id);
+        signatures.push(signature);
     }
-    Ok(ids)
+    Ok(DeclareOut {
+        func_ids: ids,
+        signatures,
+        tail_set,
+    })
+}
+
+/// Immutable catalog shared by all lowering workers (Sprint 32A): function
+/// and data ids are allocated serially up front; workers import callees
+/// lazily into each `Function` directly from this table (replicating
+/// cranelift-module's default `declare_*_in_func` bodies), so lowering runs
+/// fully parallel without touching the module.
+pub(crate) struct LowerCatalog {
+    func_ids: Vec<FuncId>,
+    signatures: Vec<cranelift_codegen::ir::Signature>,
+    extern_ids: Vec<FuncId>,
+    extern_signatures: Vec<cranelift_codegen::ir::Signature>,
+    data_ids: Vec<cranelift_module::DataId>,
+    clif_types: HashMap<KirTypeId, Type>,
+    tail_set: std::collections::HashSet<usize>,
+    pointer_type: Type,
+    pointer_bits: u16,
+}
+
+fn lower_one(
+    omega: &Omega,
+    catalog: &LowerCatalog,
+    lambda_id: KirLambdaId,
+    lambda: &KirLambda,
+) -> Result<LoweredFunction, CodegenError> {
+    let signature = catalog
+        .signatures
+        .get(lambda_id.into_usize())
+        .cloned()
+        .ok_or_else(|| CodegenError::CraneliftError("missing lambda signature".into()))?;
+    let mut function =
+        Function::with_name_signature(UserFuncName::user(0, lambda_id.raw_u32()), signature);
+    let mut builder_context = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+        let mut lowerer = FunctionLowerer {
+            omega,
+            builder: &mut builder,
+            values: HashMap::new(),
+            catalog,
+            func_refs: HashMap::new(),
+            extern_refs: HashMap::new(),
+            data_refs: HashMap::new(),
+            sig_refs: HashMap::new(),
+            tail_lambdas: &catalog.tail_set,
+            pointer_type: catalog.pointer_type,
+            pointer_bits: catalog.pointer_bits,
+            clif_types: &catalog.clif_types,
+        };
+        lowerer.lower_lambda(lambda)?;
+        builder.seal_all_blocks();
+        builder.finalize();
+    }
+    Ok(LoweredFunction {
+        lambda: lambda_id,
+        function,
+    })
 }
 
 pub(crate) fn lower_module<M: Module>(
     module: &mut M,
     omega: &Omega,
     func_ids: &[FuncId],
+    signatures: &[cranelift_codegen::ir::Signature],
+    tail_set: &std::collections::HashSet<usize>,
 ) -> Result<Vec<LoweredFunction>, CodegenError> {
     if func_ids.len() != omega.lambdas.len() {
         return Err(CodegenError::CraneliftError(
@@ -131,12 +202,14 @@ pub(crate) fn lower_module<M: Module>(
     let pointer_type = module.target_config().pointer_type();
     let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
     let mut extern_ids = Vec::with_capacity(omega.externs.len());
+    let mut extern_signatures = Vec::with_capacity(omega.externs.len());
     for (_, extern_func) in omega.externs.iter() {
         let signature = build_signature_of(omega, extern_func.sig, call_conv, pointer_type)?;
         let id = module
             .declare_function(&extern_func.name, Linkage::Import, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         extern_ids.push(id);
+        extern_signatures.push(signature);
     }
     let mut data_ids = Vec::with_capacity(omega.deltas.len());
     for (_, delta) in omega.deltas.iter() {
@@ -168,67 +241,70 @@ pub(crate) fn lower_module<M: Module>(
             clif_types.insert(ty_id, clif);
         }
     }
-    let tail_set = tail_cc_set(omega);
-    let mut lowered = Vec::with_capacity(omega.lambdas.len());
+    let catalog = LowerCatalog {
+        func_ids: func_ids.to_vec(),
+        signatures: signatures.to_vec(),
+        extern_ids,
+        extern_signatures,
+        data_ids,
+        clif_types,
+        tail_set: tail_set.clone(),
+        pointer_type,
+        pointer_bits,
+    };
 
-    for (lambda_id, lambda) in omega.lambdas.iter() {
-        let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
-        let signature = build_signature(omega, lambda, conv, pointer_type)?;
-        let mut function =
-            Function::with_name_signature(UserFuncName::user(0, lambda_id.raw_u32()), signature);
-        let mut func_refs = HashMap::new();
-        for (callee_id, _) in omega.lambdas.iter() {
-            let callee_func = *func_ids
-                .get(callee_id.into_usize())
-                .ok_or_else(|| CodegenError::CraneliftError("missing callee function id".into()))?;
-            let func_ref = module.declare_func_in_func(callee_func, &mut function);
-            func_refs.insert(callee_id, func_ref);
+    let mut indices: Vec<usize> = (0..omega.lambdas.len()).collect();
+    let threads = compile_threads(indices.len());
+    if threads <= 1 {
+        let mut lowered = Vec::with_capacity(indices.len());
+        for (lambda_id, lambda) in omega.lambdas.iter() {
+            lowered.push(lower_one(omega, &catalog, lambda_id, lambda)?);
         }
-        let mut extern_refs = HashMap::new();
-        for (extern_id, _) in omega.externs.iter() {
-            let Some(extern_func) = extern_ids.get(extern_id.into_usize()) else {
-                return Err(CodegenError::CraneliftError(
-                    "missing extern function id".into(),
-                ));
-            };
-            let func_ref = module.declare_func_in_func(*extern_func, &mut function);
-            extern_refs.insert(extern_id, func_ref);
-        }
-        let mut data_refs = HashMap::new();
-        for (delta_id, _) in omega.deltas.iter() {
-            let Some(data_id) = data_ids.get(delta_id.into_usize()) else {
-                return Err(CodegenError::CraneliftError("missing delta data id".into()));
-            };
-            let global = module.declare_data_in_func(*data_id, &mut function);
-            data_refs.insert(delta_id, global);
-        }
-
-        let mut builder_context = FunctionBuilderContext::new();
-        {
-            let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
-            let mut lowerer = FunctionLowerer {
-                omega,
-                builder: &mut builder,
-                values: HashMap::new(),
-                func_refs,
-                extern_refs,
-                data_refs,
-                sig_refs: HashMap::new(),
-                tail_lambdas: &tail_set,
-                pointer_type,
-                pointer_bits,
-                clif_types: &clif_types,
-            };
-            lowerer.lower_lambda(lambda)?;
-            builder.seal_all_blocks();
-            builder.finalize();
-        }
-        lowered.push(LoweredFunction {
-            lambda: lambda_id,
-            function,
-        });
+        return Ok(lowered);
     }
-
+    let lambda_refs: Vec<(KirLambdaId, &KirLambda)> = omega.lambdas.iter().collect();
+    let mut chunks = split_chunks(&mut indices, threads);
+    let mut slots: Vec<Option<Result<LoweredFunction, CodegenError>>> =
+        (0..omega.lambdas.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in &mut chunks {
+            handles.push(scope.spawn(|| {
+                let mut out: Vec<(usize, Result<LoweredFunction, CodegenError>)> =
+                    Vec::with_capacity(chunk.len());
+                for &index in chunk.iter() {
+                    let (lambda_id, lambda) = lambda_refs[index];
+                    out.push((index, lower_one(omega, &catalog, lambda_id, lambda)));
+                }
+                out
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => {
+                    for (index, result) in part {
+                        slots[index] = Some(result);
+                    }
+                }
+                Err(_) => {
+                    // Leave the chunk's slots empty; reported below as a panic error
+                    // at the first missing index.
+                }
+            }
+        }
+    });
+    let mut lowered = Vec::with_capacity(omega.lambdas.len());
+    for slot in slots {
+        match slot {
+            Some(Ok(function)) => lowered.push(function),
+            Some(Err(error)) => return Err(error),
+            None => {
+                return Err(CodegenError::CraneliftError(
+                    "lowering thread panicked".into(),
+                ));
+            }
+        }
+    }
     Ok(lowered)
 }
 
@@ -346,21 +422,19 @@ pub(crate) fn verify_lowered(
 /// the serial path.
 type CompiledFunction = (u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
 
-pub(crate) fn compile_and_define<M: Module>(
-    module: &mut M,
+/// Compiles every lowered function to machine-code bytes (in parallel when
+/// there are enough functions), preserving the original lambda order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_parallel(
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
     mut lowered: Vec<LoweredFunction>,
     func_ids: &[FuncId],
-) -> Result<(), CodegenError> {
+) -> Result<Vec<CompiledFunction>, CodegenError> {
     use cranelift_module::ModuleReloc;
 
-    let order: Vec<usize> = lowered
-        .iter()
-        .map(|function| function.lambda.into_usize())
-        .collect();
     let threads = compile_threads(lowered.len());
-    let isa = module.isa();
     let mut chunks = split_chunks(&mut lowered, threads);
-    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(order.len());
+    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(func_ids.len());
     let mut first_error: Option<String> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -419,13 +493,23 @@ pub(crate) fn compile_and_define<M: Module>(
     if let Some(error) = first_error {
         return Err(CodegenError::CraneliftError(error));
     }
-    if compiled_all.len() != order.len() {
+    Ok(compiled_all)
+}
+
+/// Defines pre-compiled function bytes on `module` strictly in lambda order.
+pub(crate) fn define_compiled<M: Module>(
+    module: &mut M,
+    order: &[KirLambdaId],
+    compiled: &[CompiledFunction],
+    func_ids: &[FuncId],
+) -> Result<(), CodegenError> {
+    if compiled.len() != order.len() {
         return Err(CodegenError::CraneliftError(
             "compiled function count does not match the lowered order".into(),
         ));
     }
-    for (lambda_index, (alignment, bytes, relocs)) in order.iter().zip(&compiled_all) {
-        let func_id = *func_ids.get(*lambda_index).ok_or_else(|| {
+    for (lambda_id, (alignment, bytes, relocs)) in order.iter().zip(compiled) {
+        let func_id = *func_ids.get(lambda_id.into_usize()).ok_or_else(|| {
             CodegenError::CraneliftError("function id table is incomplete".into())
         })?;
         module
@@ -435,10 +519,21 @@ pub(crate) fn compile_and_define<M: Module>(
     Ok(())
 }
 
+pub(crate) fn compile_and_define<M: Module>(
+    module: &mut M,
+    lowered: Vec<LoweredFunction>,
+    func_ids: &[FuncId],
+) -> Result<(), CodegenError> {
+    let order: Vec<KirLambdaId> = lowered.iter().map(|function| function.lambda).collect();
+    let compiled = compile_parallel(module.isa(), lowered, func_ids)?;
+    define_compiled(module, &order, &compiled, func_ids)
+}
+
 struct FunctionLowerer<'omega, 'func, 'builder> {
     omega: &'omega Omega,
     builder: &'builder mut FunctionBuilder<'func>,
     values: HashMap<KirValId, LoweredVal>,
+    catalog: &'omega LowerCatalog,
     func_refs: HashMap<KirLambdaId, FuncRef>,
     extern_refs: HashMap<KirExternId, FuncRef>,
     data_refs: HashMap<KirDeltaId, GlobalValue>,
@@ -447,6 +542,24 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     pointer_type: Type,
     pointer_bits: u16,
     clif_types: &'omega HashMap<KirTypeId, Type>,
+}
+
+fn import_func_ref(
+    function: &mut Function,
+    func_id: FuncId,
+    signature: cranelift_codegen::ir::Signature,
+) -> FuncRef {
+    use cranelift_codegen::ir::{ExtFuncData, ExternalName, UserExternalName};
+    let sig_ref = function.import_signature(signature);
+    let user_ref = function.declare_imported_user_function(UserExternalName {
+        namespace: 0,
+        index: func_id.as_u32(),
+    });
+    function.import_function(ExtFuncData {
+        name: ExternalName::user(user_ref),
+        signature: sig_ref,
+        colocated: false,
+    })
 }
 
 #[derive(Copy, Clone)]
@@ -479,6 +592,83 @@ struct RegionOutcome {
 }
 
 impl FunctionLowerer<'_, '_, '_> {
+    /// Lazily imports a callee into this function (Sprint 32A: replaces the
+    /// O(L²) all-callees pre-import; mirrors cranelift-module's default
+    /// `declare_func_in_func` body from the shared catalog).
+    fn func_ref(&mut self, callee: KirLambdaId) -> Result<FuncRef, CodegenError> {
+        if let Some(existing) = self.func_refs.get(&callee) {
+            return Ok(*existing);
+        }
+        let index = callee.into_usize();
+        let func_id = *self
+            .catalog
+            .func_ids
+            .get(index)
+            .ok_or_else(|| CodegenError::CraneliftError("missing callee function id".into()))?;
+        let signature = self
+            .catalog
+            .signatures
+            .get(index)
+            .cloned()
+            .ok_or_else(|| CodegenError::CraneliftError("missing callee signature".into()))?;
+        let imported = import_func_ref(self.builder.func, func_id, signature);
+        self.func_refs.insert(callee, imported);
+        Ok(imported)
+    }
+
+    fn extern_ref(&mut self, callee: KirExternId) -> Result<FuncRef, CodegenError> {
+        if let Some(existing) = self.extern_refs.get(&callee) {
+            return Ok(*existing);
+        }
+        let index = callee.into_usize();
+        let func_id = *self
+            .catalog
+            .extern_ids
+            .get(index)
+            .ok_or_else(|| CodegenError::CraneliftError("missing extern function id".into()))?;
+        let signature = self
+            .catalog
+            .extern_signatures
+            .get(index)
+            .cloned()
+            .ok_or_else(|| CodegenError::CraneliftError("missing extern signature".into()))?;
+        let imported = import_func_ref(self.builder.func, func_id, signature);
+        self.extern_refs.insert(callee, imported);
+        Ok(imported)
+    }
+
+    fn data_ref(&mut self, delta: KirDeltaId) -> Result<GlobalValue, CodegenError> {
+        use cranelift_codegen::ir::{
+            ExternalName, GlobalValueData, UserExternalName, immediates::Imm64,
+        };
+        if let Some(existing) = self.data_refs.get(&delta) {
+            return Ok(*existing);
+        }
+        let data_id = *self
+            .catalog
+            .data_ids
+            .get(delta.into_usize())
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown data delta".into()))?;
+        let user_ref = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName {
+                namespace: 1,
+                index: data_id.as_u32(),
+            });
+        let global = self
+            .builder
+            .func
+            .create_global_value(GlobalValueData::Symbol {
+                name: ExternalName::user(user_ref),
+                offset: Imm64::new(0),
+                colocated: true,
+                tls: false,
+            });
+        self.data_refs.insert(delta, global);
+        Ok(global)
+    }
+
     fn lower_lambda(&mut self, lambda: &KirLambda) -> Result<(), CodegenError> {
         let root = self
             .omega

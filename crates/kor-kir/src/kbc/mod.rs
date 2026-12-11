@@ -979,19 +979,19 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         return Err(KbcError::MalformedHeader("Omega header mismatch".into()));
     }
 
-    let mut types = Arena::new();
     let type_count = reader.uleb32()? as usize;
+    let mut types = Arena::with_capacity(type_count);
     for _ in 0..type_count {
         types.alloc(read_type_v3(&mut reader)?);
     }
-    let mut values = Arena::new();
     let value_count = reader.uleb32()? as usize;
+    let mut values = Arena::with_capacity(value_count);
     for _ in 0..value_count {
         let ty = read_idx_v3(&mut reader)?;
         values.alloc(KirValue { ty, producer: None });
     }
-    let mut nodes = Arena::new();
     let node_count = reader.uleb32()? as usize;
+    let mut nodes = Arena::with_capacity(node_count);
     for node_index in 0..node_count {
         let op = read_op_v3(&mut reader)?;
         let results = read_id_list_v3(&mut reader)?;
@@ -1012,8 +1012,8 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
         }
         nodes.alloc(KirNode { op, results });
     }
-    let mut regions = Arena::new();
     let region_count = reader.uleb32()? as usize;
+    let mut regions = Arena::with_capacity(region_count);
     for _ in 0..region_count {
         let params = read_id_list_v3(&mut reader)?;
         let region_nodes = read_node_id_list_v3(&mut reader)?;
@@ -1024,8 +1024,8 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
             results,
         });
     }
-    let mut lambdas = Arena::new();
     let lambda_count = reader.uleb32()? as usize;
+    let mut lambdas = Arena::with_capacity(lambda_count);
     for _ in 0..lambda_count {
         let name = reader.string_v3()?;
         let sig = read_idx_v3(&mut reader)?;
@@ -1046,8 +1046,8 @@ fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
             root_region,
         });
     }
-    let mut externs = Arena::new();
     let extern_count = reader.uleb32()? as usize;
+    let mut externs = Arena::with_capacity(extern_count);
     for _ in 0..extern_count {
         let name = reader.string_v3()?;
         let sig = read_idx_v3(&mut reader)?;

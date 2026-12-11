@@ -740,51 +740,6 @@ func expandInheritanceAndVTables(
     inout diags: List<SemaDiag>
 ) ! Alloc {
     let origCount = prog.items.len()
-    // Orthogonal ClassMod validity matrix (RFC-0004 §2.1, Sprint 31):
-    // open/sealed/final are mutually exclusive (at most one), linear classes
-    // are implicitly final (open/sealed + linear rejected), and pinned/open/
-    // linear/final/thin are all rejected on structs (sealed struct ADT keeps
-    // SEALED). Inlined here (no new item) because item-index shifts in this
-    // module break call-gain resolution for query.db slotAt callers.
-    for mxI in 0..origCount {
-        let mxIt = prog.items.asSlice()[mxI]
-        let mxMods = mxIt.classMods
-        let mxBad: bool = false
-        if mxIt.kind == HirItemKind.Class || mxIt.kind == HirItemKind.LinearClass {
-            let mxInh: u32 = 0
-            if (mxMods & MOD_OPEN) != 0 {
-                mxInh += 1
-            }
-            if (mxMods & MOD_SEALED) != 0 {
-                mxInh += 1
-            }
-            if (mxMods & MOD_FINAL) != 0 {
-                mxInh += 1
-            }
-            if mxInh > 1 {
-                mxBad = true
-            }
-            if mxIt.kind == HirItemKind.LinearClass && (mxMods & (MOD_OPEN | MOD_SEALED)) != 0 {
-                mxBad = true
-            }
-        } else if mxIt.kind == HirItemKind.Struct || mxIt.kind == HirItemKind.ViewStruct {
-            if (mxMods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN)) != 0 {
-                mxBad = true
-            }
-        } else if mxIt.kind == HirItemKind.SealedStruct {
-            if (mxMods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN)) != 0 {
-                mxBad = true
-            }
-        }
-        if mxBad {
-            diags.push(SemaDiag {
-                    kind: .InheritFromFinalClass,
-                    modSym: modSymOfItem(prog, mxIt),
-                    subjectSym: mxIt.nameSym,
-                    tokStart: mxIt.tokStart
-                })
-        }
-    }
     if prog.conformOwner.len() == 0 {
         return
     }
@@ -2442,7 +2397,12 @@ func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite, byNameBuck
     let cur = byNameBuckets[(hashPairU32(0, cs.calleeSym) & byNameMask).toUsize()]
     while cur != NONE_ITEM {
         const it = items[cur.toUsize()]
-        if it.kind == .Func {
+        // Sprint 32A root cause: bucket mates hash-collide under
+        // hashPairU32; without re-checking nameSym, an unrelated Alloc
+        // method (List.push, Interner.intern, ...) pollutes this callee's
+        // transitive effects whenever interner ids reshuffle (query.db
+        // slotAt E0270 lottery).
+        if it.kind == .Func && it.nameSym == cs.calleeSym {
             const owner = items[it.ownerItemIdx.toUsize()]
             if isContainerKind(owner.kind) {
                 if owner.modIdx == callerMod || importedTargetHasType(
@@ -2995,6 +2955,54 @@ export func resolveAllSignatures(
     }
 }
 
+// Orthogonal ClassMod validity matrix (RFC-0004 §2.1, Sprint 31; extracted
+// as its own function in Sprint 32A after the resolveCallGain bucket
+// nameSym re-check root-cause fix): open/sealed/final are mutually
+// exclusive (at most one), linear classes are implicitly final
+// (open/sealed + linear rejected), and pinned/open/linear/final/thin are
+// all rejected on structs (sealed struct ADT keeps SEALED).
+func checkClassMods(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        let mods = it.classMods
+        let bad: bool = false
+        if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass {
+            let inhCount: u32 = 0
+            if (mods & MOD_OPEN) != 0 {
+                inhCount += 1
+            }
+            if (mods & MOD_SEALED) != 0 {
+                inhCount += 1
+            }
+            if (mods & MOD_FINAL) != 0 {
+                inhCount += 1
+            }
+            if inhCount > 1 {
+                bad = true
+            }
+            if it.kind == HirItemKind.LinearClass && (mods & (MOD_OPEN | MOD_SEALED)) != 0 {
+                bad = true
+            }
+        } else if it.kind == HirItemKind.Struct || it.kind == HirItemKind.ViewStruct {
+            if (mods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN)) != 0 {
+                bad = true
+            }
+        } else if it.kind == HirItemKind.SealedStruct {
+            if (mods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN)) != 0 {
+                bad = true
+            }
+        }
+        if bad {
+            diags.push(SemaDiag {
+                    kind: .InheritFromFinalClass,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                })
+        }
+    }
+}
+
 export func checkWorkspace(
     inout prog: SemaProgram,
     ws: WsManifest,
@@ -3021,6 +3029,7 @@ export func checkWorkspace(
     // the superclass's full field span including its mixin-appended fields,
     // otherwise derived layouts miss the base mixin prefix entirely.
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
+    checkClassMods(prog, inout diags)
     expandInheritanceAndVTables(inout prog, inout interner, inout diags)
     checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)

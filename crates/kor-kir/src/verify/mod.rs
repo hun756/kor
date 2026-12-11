@@ -44,6 +44,63 @@ pub struct KirVerifyError {
     pub node: Option<KirNodeId>,
 }
 
+fn verify_threads(work: usize) -> usize {
+    if work < 256 {
+        return 1;
+    }
+    let cap = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = std::env::var("KOR_COMPILE_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(cap);
+    wanted.clamp(1, cap).min(work).max(1)
+}
+
+fn check_region(
+    omega: &Omega,
+    region_id: KirRegionId,
+    region: &crate::ir::KirRegion,
+    errors: &mut Vec<KirVerifyError>,
+) {
+    for parameter in &region.params {
+        if omega.value_type(*parameter).is_none() {
+            errors.push(region_error(
+                DiagCode::KirPortTypeMismatch,
+                "region parameter is not a known value",
+                region_id,
+            ));
+        }
+    }
+    for result in &region.results {
+        if omega.value_type(*result).is_none() {
+            errors.push(region_error(
+                DiagCode::KirPortTypeMismatch,
+                "region result is not a known value",
+                region_id,
+            ));
+        }
+    }
+    for node_id in &region.nodes {
+        if let Some(node) = omega.nodes.get(*node_id) {
+            check_node(
+                omega,
+                region_id,
+                *node_id,
+                node.op.clone(),
+                node.results.as_slice(),
+                errors,
+            );
+        } else {
+            errors.push(region_error(
+                DiagCode::KirPortTypeMismatch,
+                "region references an unknown node",
+                region_id,
+            ));
+        }
+    }
+    check_linear_consumption(omega, region_id, errors);
+}
+
 pub fn verify_module(
     omega: &Omega,
     allowed_cap_mask: u64,
@@ -64,49 +121,75 @@ pub fn verify_module(
         ));
     }
 
-    for (region_id, region) in omega.regions.iter() {
-        for parameter in &region.params {
-            if omega.value_type(*parameter).is_none() {
-                errors.push(region_error(
-                    DiagCode::KirPortTypeMismatch,
-                    "region parameter is not a known value",
-                    region_id,
-                ));
-            }
+    // Sprint 32A: region and lambda checks are independent per item; run
+    // them in scoped-thread chunks and concatenate errors in the original
+    // iteration order (byte-identical error lists to the serial path).
+    let region_items: Vec<(KirRegionId, &crate::ir::KirRegion)> = omega.regions.iter().collect();
+    let region_threads = verify_threads(region_items.len());
+    if region_threads <= 1 {
+        for (region_id, region) in &region_items {
+            check_region(omega, *region_id, region, &mut errors);
         }
-        for result in &region.results {
-            if omega.value_type(*result).is_none() {
-                errors.push(region_error(
-                    DiagCode::KirPortTypeMismatch,
-                    "region result is not a known value",
-                    region_id,
-                ));
-            }
+    } else {
+        let chunk_size = region_items.len().div_ceil(region_threads);
+        let chunks: Vec<&[(KirRegionId, &crate::ir::KirRegion)]> =
+            region_items.chunks(chunk_size).collect();
+        let per_chunk: Vec<Vec<KirVerifyError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local: Vec<KirVerifyError> = Vec::new();
+                        for &(region_id, region) in chunk.iter() {
+                            check_region(omega, region_id, region, &mut local);
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        for chunk_errors in per_chunk {
+            errors.extend(chunk_errors);
         }
-        for node_id in &region.nodes {
-            if let Some(node) = omega.nodes.get(*node_id) {
-                check_node(
-                    omega,
-                    region_id,
-                    *node_id,
-                    node.op.clone(),
-                    node.results.as_slice(),
-                    &mut errors,
-                );
-            } else {
-                errors.push(region_error(
-                    DiagCode::KirPortTypeMismatch,
-                    "region references an unknown node",
-                    region_id,
-                ));
-            }
-        }
-        check_linear_consumption(omega, region_id, &mut errors);
     }
 
-    for (lambda_id, lambda) in omega.lambdas.iter() {
-        check_lambda(omega, lambda_id, lambda, &mut errors);
-        ops_call::tail_call_enclosing_check(omega, lambda_id, &mut errors);
+    let lambda_items: Vec<_> = omega.lambdas.iter().collect();
+    let lambda_threads = verify_threads(lambda_items.len());
+    if lambda_threads <= 1 {
+        for (lambda_id, lambda) in &lambda_items {
+            check_lambda(omega, *lambda_id, lambda, &mut errors);
+            ops_call::tail_call_enclosing_check(omega, *lambda_id, &mut errors);
+        }
+    } else {
+        let chunk_size = lambda_items.len().div_ceil(lambda_threads);
+        let lambda_chunks: Vec<&[(crate::ir::KirLambdaId, &crate::KirLambda)]> =
+            lambda_items.chunks(chunk_size).collect();
+        let per_chunk: Vec<Vec<KirVerifyError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = lambda_chunks
+                .iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local: Vec<KirVerifyError> = Vec::new();
+                        for &(lambda_id, lambda) in chunk.iter() {
+                            check_lambda(omega, lambda_id, lambda, &mut local);
+                            ops_call::tail_call_enclosing_check(omega, lambda_id, &mut local);
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        for chunk_errors in per_chunk {
+            errors.extend(chunk_errors);
+        }
     }
 
     if errors.is_empty() {

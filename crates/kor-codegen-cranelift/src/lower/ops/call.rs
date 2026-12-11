@@ -43,9 +43,7 @@ impl FunctionLowerer<'_, '_, '_> {
         args: &[KirValId],
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
-        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
-            CodegenError::UnsupportedOp("call target is not declared in this module".into())
-        })?;
+        let func_ref = self.func_ref(callee)?;
         let mut call_args = Vec::new();
         for arg in args {
             let lowered = self.value(*arg)?;
@@ -81,9 +79,7 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let _ = self.single_result(results)?;
-        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
-            CodegenError::UnsupportedOp("func-addr target is not declared in this module".into())
-        })?;
+        let func_ref = self.func_ref(callee)?;
         let address = self.builder.ins().func_addr(self.pointer_type, func_ref);
         Ok(super::single_scalar(address))
     }
@@ -149,9 +145,7 @@ impl FunctionLowerer<'_, '_, '_> {
         args: &[KirValId],
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
-        let func_ref = *self.func_refs.get(&callee).ok_or_else(|| {
-            CodegenError::UnsupportedOp("tail-call target is not declared in this module".into())
-        })?;
+        let func_ref = self.func_ref(callee)?;
         let mut call_args = Vec::new();
         for arg in args {
             let lowered = self.value(*arg)?;
@@ -198,10 +192,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 "extern callee has no signature".into(),
             ));
         };
-        let func_ref = *self
-            .extern_refs
-            .get(&callee)
-            .ok_or_else(|| CodegenError::UnsupportedOp("missing extern func ref".into()))?;
+        let func_ref = self.extern_ref(callee)?;
         let mut call_args = Vec::new();
         let mut state_arg = None;
         for (arg, param) in args.iter().zip(params.iter()) {

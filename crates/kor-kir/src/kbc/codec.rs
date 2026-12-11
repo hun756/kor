@@ -32,7 +32,12 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn u8(&mut self) -> Result<u8, KbcError> {
-        Ok(self.take(1)?[0])
+        let byte = *self
+            .bytes
+            .get(self.position)
+            .ok_or_else(|| KbcError::MalformedHeader("truncated payload".into()))?;
+        self.position += 1;
+        Ok(byte)
     }
 
     pub(super) fn u16(&mut self) -> Result<u16, KbcError> {
@@ -67,6 +72,13 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn uleb32(&mut self) -> Result<u32, KbcError> {
+        // Single-byte fast path (Sprint 32A): most ids/counts fit one byte.
+        if let Some(&byte) = self.bytes.get(self.position)
+            && byte & 0x80 == 0
+        {
+            self.position += 1;
+            return Ok(u32::from(byte));
+        }
         let mut result: u32 = 0;
         let mut shift: u32 = 0;
         loop {
@@ -339,8 +351,9 @@ pub(super) fn read_u32_list_v3(reader: &mut Reader<'_>) -> Result<Vec<u32>, KbcE
 pub(super) fn read_id_list_v3(
     reader: &mut Reader<'_>,
 ) -> Result<Vec<crate::ir::KirValId>, KbcError> {
-    let mut values = Vec::new();
-    for raw in read_u32_list_v3(reader)? {
+    let raw_values = read_u32_list_v3(reader)?;
+    let mut values = Vec::with_capacity(raw_values.len());
+    for raw in raw_values {
         values.push(
             Idx::from_usize(raw as usize)
                 .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
@@ -352,8 +365,9 @@ pub(super) fn read_id_list_v3(
 pub(super) fn read_node_id_list_v3(
     reader: &mut Reader<'_>,
 ) -> Result<Vec<crate::ir::KirNodeId>, KbcError> {
-    let mut values = Vec::new();
-    for raw in read_u32_list_v3(reader)? {
+    let raw_values = read_u32_list_v3(reader)?;
+    let mut values = Vec::with_capacity(raw_values.len());
+    for raw in raw_values {
         values.push(
             Idx::from_usize(raw as usize)
                 .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
