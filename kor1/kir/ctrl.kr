@@ -152,6 +152,11 @@ import kir.emit {
     allocDeclSlot,
     allocKirSlot,
     allocSlotIdx,
+    allocSsaSlot,
+    isConstVarStmt,
+    isScalarOrPtrKirTy,
+    slotPtrFor,
+    tryConstSsaSlot,
     allocVal,
     beginRegion,
     beginStateRegion,
@@ -1411,7 +1416,7 @@ func bindAtSymbols(
         } else if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
             const slot = allocKirSlot(inout m, inout c, p.bindSym, scrut.ty)
             if scrut.v != NO_VAL {
-                copyAggregate(inout m, inout c, slotP(c, slot), scrut.v, scrut.ty)
+                copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slot), scrut.v, scrut.ty)
             }
             bindPush(inout c, p.bindSym, slot)
         } else {
@@ -4500,6 +4505,37 @@ func lowerCallNode(
         if strEq(interner.resolve(callee.member), "truncToI32") {
             return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
         }
+        // Slice/array `len()` and slice `ptr()` are builtins, not item
+        // methods: resolve them here from the receiver type. Without this
+        // branch the owner lookup below finds no item and the call
+        // degenerates to zeroOf(want), which silently zeroed range bounds
+        // like `for i in 0..xs.len()`.
+        if callee.ty != NO_TY && (argListId == NO_NODE || firstChildOf(mv.nodes, argListId) == NO_NODE) {
+            let recvTag = typeTagOf(m, callee.ty)
+            if recvTag == KTY_ARRAY && strEq(interner.resolve(callee.member), "len") {
+                return valE(
+                    usizeOf(c),
+                    constInt(
+                    inout m,
+                    inout c,
+                    usizeOf(c),
+                    arrayLenOf(m, callee.ty),
+                    0
+                    )
+                )
+            }
+            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "len") {
+                return valE(usizeOf(c), sliceLen(inout m, inout c, callee.v))
+            }
+            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "ptr") {
+                let pty = internPtr(
+                    inout m,
+                    sliceElemOf(m, callee.ty),
+                    false
+                )
+                return valE(pty, slicePtr(inout m, inout c, callee.v))
+            }
+        }
         if callee.v == NO_VAL && callee.sym != 0 {
             const aliasMod = moduleAliasTarget(c, callee.sym)
             if aliasMod >= 0 {
@@ -4802,10 +4838,10 @@ func lowerClosureExprNode(
         }
         if mode == 1 || mode == 2 {
             if sym == thisSym {
-                const thisPtr = memLoad(inout m, inout c, slotP(c, slot), elemTy(c, slot))
+                const thisPtr = memLoad(inout m, inout c, slotPtrFor(inout m, inout c, slot), elemTy(c, slot))
                 memStore(inout m, inout c, fp, thisPtr)
             } else {
-                memStore(inout m, inout c, fp, slotP(c, slot))
+                memStore(inout m, inout c, fp, slotPtrFor(inout m, inout c, slot))
             }
         } else {
             let ov = slotEVal(inout m, inout c, slot, sym)
@@ -4977,7 +5013,7 @@ func lowerHofParamCall(
     }
     if kind == 0 {
         let envSlot = c.hofEnvSlot.asSlice()[substRow]
-        vals.push(slotP(c, envSlot))
+        vals.push(slotPtrFor(inout m, inout c, envSlot))
     }
     let argVals = List<u32>.new()
     defer {
@@ -7173,28 +7209,28 @@ func lowerForIterNode(
         }
         let fp = fieldPtr(inout m, inout c, ctxSlotVal, ci.toU32(), true)
         if sym == thisSym {
-            const thisPtr = memLoad(inout m, inout c, slotP(c, slot), elemTy(c, slot))
+            const thisPtr = memLoad(inout m, inout c, slotPtrFor(inout m, inout c, slot), elemTy(c, slot))
             memStore(inout m, inout c, fp, thisPtr)
         } else {
-            memStore(inout m, inout c, fp, slotP(c, slot))
+            memStore(inout m, inout c, fp, slotPtrFor(inout m, inout c, slot))
         }
     }
     let retFieldPtr = fieldPtr(inout m, inout c, ctxSlotVal, retFieldIdx, true)
     let errFieldPtr = fieldPtr(inout m, inout c, ctxSlotVal, errFieldIdx, true)
     let retSlotPtrVal = if c.retVal != NO_SLOT {
-        slotP(c, c.retVal)
+        slotPtrFor(inout m, inout c, c.retVal)
     } else {
         let dummy = allocSlotIdx(inout m, inout c, 0, i32Of(c))
         storeSlotIdx(inout m, inout c, dummy, constInt(inout m, inout c, i32Of(c), 0, 0))
-        slotP(c, dummy)
+        slotPtrFor(inout m, inout c, dummy)
     }
     memStore(inout m, inout c, retFieldPtr, retSlotPtrVal)
     let errSlotPtrVal = if c.errVal != NO_SLOT {
-        slotP(c, c.errVal)
+        slotPtrFor(inout m, inout c, c.errVal)
     } else {
         let dummy2 = allocSlotIdx(inout m, inout c, 0, i32Of(c))
         storeSlotIdx(inout m, inout c, dummy2, constInt(inout m, inout c, i32Of(c), 0, 0))
-        slotP(c, dummy2)
+        slotPtrFor(inout m, inout c, dummy2)
     }
     memStore(inout m, inout c, errFieldPtr, errSlotPtrVal)
     if c.inYieldSpec {
@@ -7655,7 +7691,7 @@ func lowerIfNode(
         if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
             const aggTy = pointeeOf(m, inner)
             const slot = allocKirSlot(inout m, inout c, nameSym, aggTy)
-            copyAggregate(inout m, inout c, slotP(c, slot), unwrapped, aggTy)
+            copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slot), unwrapped, aggTy)
             bindPush(inout c, nameSym, slot)
         } else {
             const slot = allocKirSlot(inout m, inout c, nameSym, inner)
@@ -7882,7 +7918,7 @@ func lowerGuardNode(
             copyAggregate(
                 inout m,
                 inout c,
-                slotP(c, slot),
+                slotPtrFor(inout m, inout c, slot),
                 unwrapped,
                 pointeeOf(m, inner)
             )
@@ -8633,7 +8669,7 @@ func lowerVarNode(
             preStructTy = peekStruct
             slot = allocKirSlot(inout m, inout c, nameSym, preStructTy)
             if slot != NO_SLOT {
-                c.emplaceDst = slotP(c, slot)
+                c.emplaceDst = slotPtrFor(inout m, inout c, slot)
             }
         }
     }
@@ -8665,15 +8701,34 @@ func lowerVarNode(
     if ty == NO_TY {
         return badE()
     }
+    let isConstDecl = isConstVarStmt(mv, stmtId)
+    if isConstDecl && !polyDecl && slot == NO_SLOT && preStructTy == NO_TY && isScalarOrPtrKirTy(m, ty) {
+        let declSema0 = annSema
+        if declSema0 == TY_NONE {
+            if init.placeId != TY_NONE {
+                declSema0 = init.placeId
+            } else {
+                declSema0 = semaTyOfKir(inout m, inout c, ty)
+            }
+        }
+        if !isOwnedTyId(inout m, inout c, inout interner, declSema0) {
+            c.declHint = 0
+            tryConstSsaSlot(inout m, inout c, nameSym, ty, init, declSema0)
+            if c.declHint != 0 {
+                ownedDisarmSym(inout m, inout c, init.sym)
+                return badE()
+            }
+        }
+    }
     if slot == NO_SLOT {
         slot = allocKirSlot(inout m, inout c, nameSym, ty)
     }
-    let emplacedVar = slot != NO_SLOT && preStructTy != NO_TY && c.emplaceDst == NO_VAL && init.ptr == slotP(c, slot)
+    let emplacedVar = slot != NO_SLOT && preStructTy != NO_TY && c.emplaceDst == NO_VAL && init.ptr == slotPtrFor(inout m, inout c, slot)
     if c.emplaceDst != NO_VAL {
         c.emplaceDst = NO_VAL
     }
     if polyDecl {
-        let dstPlace = placeEId(ty, slotP(c, slot), slotP(c, slot), ty, true, annSema)
+        let dstPlace = placeEId(ty, slotPtrFor(inout m, inout c, slot), slotPtrFor(inout m, inout c, slot), ty, true, annSema)
         storePolyFat(inout m, inout c, inout interner, dstPlace, init)
     } else if emplacedVar {
         // Zero-copy emplace: the init call already built the value in place.

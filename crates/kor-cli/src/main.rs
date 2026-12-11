@@ -762,6 +762,8 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
 }
 
 fn run_ir_build(arguments: &[String]) -> ExitCode {
+    let timing = std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0");
+    let started = std::time::Instant::now();
     let Some(path) = source_path(arguments) else {
         eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
         return ExitCode::from(2);
@@ -778,6 +780,9 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
         Ok(omega) => omega,
         Err(code) => return code,
     };
+    if timing {
+        eprintln!("kor-timing: load={}ms", started.elapsed().as_millis());
+    }
     let entry_ids = omega
         .lambdas
         .iter()
@@ -797,6 +802,9 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
     if let Err(error) = link_executable(&omega, Path::new(output), &extra) {
         eprintln!("kor: {error}");
         return ExitCode::from(1);
+    }
+    if timing {
+        eprintln!("kor-timing: total={}ms", started.elapsed().as_millis());
     }
     println!("OK: built executable {output}");
     ExitCode::SUCCESS
