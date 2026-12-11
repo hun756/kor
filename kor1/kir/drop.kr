@@ -21,6 +21,7 @@ import kir.ctx {
     methodItemOf,
     slotAuxOf,
     slotP,
+    thisOf,
     u8Of,
     usizeOf,
     voidOf,
@@ -31,6 +32,7 @@ import kir.emit {
     beginStateRegion,
     boolAnd,
     callRet,
+    castPtr,
     cmpOp,
     constBool,
     constInt,
@@ -82,11 +84,17 @@ import std.list { List }
 // before it is overwritten. Each live binding carries a bool StackSlot so a move
 // on one branch only clears that branch's flag.
 func hasDropLikeKir(c: LCtx, itemIdx: u32, destroySym: u32): bool {
-    for i in 0..c.items.len {
-        const it = c.items[i]
-        if it.ownerItemIdx == itemIdx && it.kind == HirItemKind.Func && it.nameSym == destroySym {
-            return true
+    let cur: u32 = itemIdx
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+        for i in 0..c.items.len {
+            const it = c.items[i]
+            if it.ownerItemIdx == cur && it.kind == HirItemKind.Func && it.nameSym == destroySym {
+                return true
+            }
         }
+        cur = c.items[cur.toUsize()].superItemIdx
+        hops += 1
     }
     return false
 }
@@ -416,15 +424,36 @@ export func emitDropValue(
             return
         }
         if itemKind == HirItemKind.Class {
-            emitDropMethod(
-                inout m,
-                inout c,
-                inout interner,
-                item,
-                ownerMono,
-                gargs.asSlice(),
-                ptr
-            )
+            let dItem: u32 = item
+            let dHops: usize = 0
+            while dItem != NO_ITEM && dItem.toUsize() < c.items.len && dHops < 64 {
+                let dMono = if dItem == item {
+                    ownerMono
+                } else {
+                    NONE_MONO
+                }
+                let curPtr = ptr
+                if dItem != item {
+                    let mitD = methodItemOf(c, dItem, interner.intern("__destroy"))
+                    if mitD != NO_ITEM {
+                        let dThisTy = thisOf(c, mitD)
+                        if dThisTy != NO_TY {
+                            curPtr = castPtr(inout m, inout c, ptr, dThisTy)
+                        }
+                    }
+                }
+                emitDropMethod(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    dItem,
+                    dMono,
+                    gargs.asSlice(),
+                    curPtr
+                )
+                dItem = c.items[dItem.toUsize()].superItemIdx
+                dHops += 1
+            }
         }
         const it = c.items[item.toUsize()]
         const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
