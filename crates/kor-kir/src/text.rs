@@ -5,9 +5,80 @@ use std::fmt::Write as _;
 use crate::ir::{KirNode, KirNodeId, KirOp, KirValId, Omega};
 use crate::types::{KirType, KirTypeId, StateKind};
 
+fn text_threads(work: usize) -> usize {
+    if work < 4096 {
+        return 1;
+    }
+    let cap = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = std::env::var("KOR_COMPILE_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(cap);
+    wanted.clamp(1, cap).min(work).max(1)
+}
+
+fn join_parallel<T, F>(items: &[T], threads: usize, render: F) -> String
+where
+    T: Sync,
+    F: Fn(&T) -> String + Sync + Send,
+{
+    if threads <= 1 || items.is_empty() {
+        let mut out = String::new();
+        for item in items {
+            out.push_str(&render(item));
+        }
+        return out;
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
+    let render_ref = &render;
+    let parts: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut out = String::new();
+                    for item in chunk.iter() {
+                        out.push_str(&render_ref(item));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    let total: usize = parts.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total);
+    for part in parts {
+        out.push_str(&part);
+    }
+    out
+}
+
+fn write_region_text(
+    output: &mut String,
+    omega: &Omega,
+    index: crate::ir::KirRegionId,
+    region: &crate::ir::KirRegion,
+) {
+    let _ = write!(output, "  region @r{} params=", index.raw_u32());
+    write_value_list(output, &region.params);
+    let _ = write!(output, " results=");
+    write_value_list(output, &region.results);
+    let _ = writeln!(output, " {{");
+    for node in &region.nodes {
+        write_node(output, omega, *node);
+    }
+    let _ = writeln!(output, "  }}");
+}
+
 pub fn emit_text(omega: &Omega) -> String {
-    // Sprint 32A: pre-size the buffer and write value lists in place; this
-    // runs on every decode/verify of a ~400k-node module. Output bytes are
+    // Sprint 32A: pre-size the buffer, write value lists in place, and
+    // render the values/regions sections in parallel chunks; this runs on
+    // every decode/verify of a ~400k-node module. Output bytes are
     // unchanged (content hashes stay identical).
     let estimate = omega
         .values
@@ -26,25 +97,16 @@ pub fn emit_text(omega: &Omega) -> String {
     for (index, ty) in omega.types.iter() {
         let _ = writeln!(output, "  type @t{} = {}", index.raw_u32(), type_text(ty));
     }
-    for (index, value) in omega.values.iter() {
-        let _ = writeln!(
-            output,
-            "  value @v{} : @t{}",
-            index.raw_u32(),
-            value.ty.raw_u32()
-        );
-    }
-    for (index, region) in omega.regions.iter() {
-        let _ = write!(output, "  region @r{} params=", index.raw_u32());
-        write_value_list(&mut output, &region.params);
-        let _ = write!(output, " results=");
-        write_value_list(&mut output, &region.results);
-        let _ = writeln!(output, " {{");
-        for node in &region.nodes {
-            write_node(&mut output, omega, *node);
-        }
-        let _ = writeln!(output, "  }}");
-    }
+    let value_items: Vec<_> = omega.values.iter().collect();
+    output.push_str(&join_parallel(&value_items, text_threads(value_items.len()), |&(index, value)| {
+        format!("  value @v{} : @t{}\n", index.raw_u32(), value.ty.raw_u32())
+    }));
+    let region_items: Vec<_> = omega.regions.iter().collect();
+    output.push_str(&join_parallel(&region_items, text_threads(region_items.len()), |&(index, region)| {
+        let mut chunk = String::new();
+        write_region_text(&mut chunk, omega, index, region);
+        chunk
+    }));
     for (_index, lambda) in omega.lambdas.iter() {
         let convention = match lambda.calling_conv {
             crate::ir::CallingConv::Kor => "kor",
