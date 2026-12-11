@@ -127,6 +127,84 @@ export linear class ByteBufWriter {
         this.writeU32Le(s.len.toU32())
         this.writeBytes(s)
     }
+    // KBC3 variable-length writers. Layout contract lives in
+    // crates/kor-kir/src/kbc/{codec,types,ops,mod}.rs (v3 sections only).
+    export inout func writeUleb32(v: u32) ! Alloc {
+        let x = v
+        loop {
+            let b = x & 0x7F
+            x = x >> 7
+            if x != 0 {
+                this.writeU8(b | 0x80)
+            } else {
+                this.writeU8(b)
+                break
+            }
+        }
+    }
+    export inout func writeUleb64(v: u64) ! Alloc {
+        let x = v
+        loop {
+            let b = (x & 0x7F).toU32()
+            x = x >> 7
+            if x != 0 {
+                this.writeU8(b | 0x80)
+            } else {
+                this.writeU8(b)
+                break
+            }
+        }
+    }
+    export inout func writeOptIdV3(v: u32) ! Alloc {
+        if v == 0xFFFFFFFF {
+            this.writeUleb32(0)
+        } else {
+            this.writeUleb32(v + 1)
+        }
+    }
+    export inout func writeIdListV3(src: List<u32>, start: u32, count: u32) ! Alloc {
+        const sl = src.asSlice()
+        const base = start.toUsize()
+        let consec = true
+        let i: usize = 1
+        while i < count.toUsize() {
+            if sl[base + i].toU64() != sl[base + i - 1].toU64() + 1 {
+                consec = false
+                break
+            }
+            i += 1
+        }
+        if count > 0 && consec {
+            this.writeUleb32((count << 1) | 1)
+            this.writeUleb32(sl[base])
+        } else {
+            this.writeUleb32(count << 1)
+            for k in 0..count.toUsize() {
+                this.writeUleb32(sl[base + k])
+            }
+        }
+    }
+    export inout func writeConstIntV3(lo: u64, hi: u64) ! Alloc {
+        const neg: bool = hi == 0xFFFFFFFFFFFFFFFF
+        if (hi == 0 && lo <= 127) || (neg && lo >= 0xFFFFFFFFFFFFFF80) {
+            this.writeU8(0)
+            this.writeU8(lo.toU32())
+        } else if (hi == 0 && lo <= 0x7FFFFFFF) || (neg && lo >= 0xFFFFFFFF80000000) {
+            this.writeU8(1)
+            this.writeU32Le(lo.toU32())
+        } else if (hi == 0 && lo <= 0x7FFFFFFFFFFFFFFF) || (neg && lo >= 0x8000000000000000) {
+            this.writeU8(2)
+            this.writeU64Le(lo)
+        } else {
+            this.writeU8(3)
+            this.writeI128Le(lo, hi)
+        }
+    }
+    export inout func writeStringV3(sym: u32, interner: Interner) ! Alloc {
+        const s = interner.resolve(sym)
+        this.writeUleb32(s.len.toU32())
+        this.writeBytes(s)
+    }
     export move func free() {
         (move this.bytes).free()
         consume(move this)
@@ -866,6 +944,339 @@ func encodeDeltas(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Al
     }
 }
 
+// ---- KBC3 payload encoders ---------------------------------------------------
+// Mirror writeType/writeOp/encodeOmega line for line with varint writers:
+// every u32 becomes uleb32, Array.len becomes uleb64, id lists become the
+// consecutive-range form, strings gain a uleb32 length, ConstInt gains the
+// tagged compact form, values drop their producer field entirely (the Rust
+// decoder rebuilds producers from node results), and Trap's u16 code widens
+// to uleb32. Tag numbering is unchanged.
+func writeTypeV3(
+    inout w: ByteBufWriter,
+    t: KirTypeRec,
+    m: KirModule,
+    interner: Interner
+) ! Alloc {
+    w.writeU8(t.tag)
+    switch t.tag {
+        14 => {
+            w.writeUleb32(t.a)
+            w.writeU8(t.b)
+        }
+        15,
+        20 => {
+            w.writeUleb32(t.a)
+        }
+        16 => {
+            w.writeU8(t.b)
+            if t.b == 3 {
+                w.writeUleb32(t.c)
+            }
+        }
+        17 => {
+            w.writeUleb32(t.a)
+            w.writeUleb32(t.b)
+        }
+        18 => {
+            w.writeIdListV3(m.typeAux, t.listAStart, t.listACount)
+            w.writeIdListV3(m.typeAux, t.listBStart, t.listBCount)
+        }
+        19 => {
+            w.writeStringV3(t.nameSym, interner)
+            w.writeIdListV3(m.typeAux, t.listAStart, t.listACount)
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+            w.writeIdListV3(m.typeAux, t.listBStart, t.listBCount)
+        }
+        21 => {
+            w.writeUleb32(t.a)
+            w.writeUleb64(t.w)
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+        }
+        22 => {
+            w.writeUleb32(t.a)
+            w.writeU8(t.b)
+        }
+        23 => {
+            w.writeStringV3(t.nameSym, interner)
+            w.writeUleb32(t.a)
+            w.writeUleb32(t.listCCount)
+            const variants = m.variants.asSlice()
+            const vBase = t.listCStart.toUsize()
+            for i in 0..t.listCCount.toUsize() {
+                const v = variants[vBase + i]
+                w.writeIdListV3(m.typeAux, v.fieldsStart, v.fieldsCount)
+                w.writeIdListV3(m.typeAux, v.offsetsStart, v.offsetsCount)
+            }
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+        }
+        _ => {}
+    }
+}
+
+func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
+    w.writeU8(n.op)
+    switch n.op {
+        0 => {
+            w.writeUleb32(n.v1)
+            w.writeConstIntV3(n.lo, n.hi)
+        }
+        1 => {
+            w.writeU8(if n.flag {
+                    1
+                } else {
+                    0
+                })
+        }
+        2 => {
+            w.writeUleb32(n.v1)
+            w.writeU64Le(n.lo)
+        }
+        18 => {
+            w.writeUleb32(n.v1)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeIdListV3(m.nodeOperands, n.list2Start, n.list2Count)
+        }
+        19 => {
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.imm1)
+        }
+        20,
+        62,
+        80 => {
+            w.writeUleb32(n.v1)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        }
+        79 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        }
+        26 => {
+            w.writeUleb32(n.imm1)
+        }
+        27 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.imm1)
+            w.writeUleb32(n.imm2)
+        }
+        43 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.imm1)
+        }
+        23,
+        45,
+        75,
+        77 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+        }
+        30 => {
+            w.writeOptIdV3(n.v1)
+            w.writeUleb32(n.v2)
+        }
+        61 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.imm1)
+            w.writeUleb32(n.imm2)
+            w.writeUleb32(n.imm3)
+        }
+        74 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(if n.flag {
+                    1
+                } else {
+                    0
+                })
+            w.writeUleb32(n.v4)
+        }
+        21,
+        24,
+        25,
+        32,
+        33,
+        34,
+        36,
+        37,
+        38,
+        46,
+        47,
+        52,
+        59,
+        60,
+        63,
+        64,
+        65,
+        71,
+        78 => {
+            w.writeUleb32(n.v1)
+        }
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        22,
+        76,
+        28,
+        29,
+        31,
+        35,
+        39,
+        40,
+        41,
+        42,
+        44,
+        48,
+        49,
+        50,
+        51,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        66,
+        67,
+        68,
+        69,
+        70,
+        72,
+        73 => {
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+        }
+        _ => {}
+    }
+}
+
+func encodeOmegaV3(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Alloc {
+    w.writeStringV3(m.nameSym, interner)
+    w.writeUleb32(3)
+    w.writeUleb32(m.edition)
+    w.writeUleb32(m.profileMask)
+    w.writeUleb32(m.dialectMask)
+    w.writeUleb64(m.capMask)
+    w.writeUleb32(m.typeCount().toU32())
+    const types = m.types.asSlice()
+    for i in 0..m.typeCount() {
+        writeTypeV3(inout w, types[i], m, interner)
+    }
+    w.writeUleb32(m.valueCount().toU32())
+    const values = m.values.asSlice()
+    for i in 0..m.valueCount() {
+        w.writeUleb32(values[i].ty)
+    }
+    w.writeUleb32(m.nodeCount().toU32())
+    const nodes = m.nodes.asSlice()
+    for i in 0..m.nodeCount() {
+        const node = nodes[i]
+        writeOpV3(inout w, node, m)
+        w.writeIdListV3(m.nodeResults, node.resultStart, node.resultCount)
+    }
+    w.writeUleb32(m.regionCount().toU32())
+    const regions = m.regions.asSlice()
+    for i in 0..m.regionCount() {
+        const r = regions[i]
+        w.writeIdListV3(m.regionParams, r.paramStart, r.paramCount)
+        w.writeIdListV3(m.regionNodes, r.nodeStart, r.nodeCount)
+        w.writeIdListV3(m.regionResults, r.resultStart, r.resultCount)
+    }
+    w.writeUleb32(m.lambdaCount().toU32())
+    const lambdas = m.lambdas.asSlice()
+    for i in 0..m.lambdaCount() {
+        const l = lambdas[i]
+        w.writeStringV3(l.nameSym, interner)
+        w.writeUleb32(l.sig)
+        w.writeU8(l.callingConv)
+        w.writeUleb32(l.rootRegion)
+    }
+    w.writeUleb32(m.externCount().toU32())
+    const externs = m.externs.asSlice()
+    for i in 0..m.externCount() {
+        const e = externs[i]
+        w.writeStringV3(e.nameSym, interner)
+        w.writeUleb32(e.sig)
+        w.writeU8(e.callingConv)
+    }
+    const groups = m.recGroups.asSlice()
+    const total = m.recGroups.len()
+    let groupCount: u32 = 0
+    let probe: usize = 0
+    while probe < total {
+        groupCount += 1
+        probe = probe + groups[probe].toUsize() + 1
+    }
+    w.writeUleb32(groupCount)
+    let p: usize = 0
+    while p < total {
+        const count = groups[p]
+        w.writeIdListV3(m.recGroups, (p + 1).toU32(), count)
+        p = p + count.toUsize() + 1
+    }
+}
+
+func encodeDeltasV3(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Alloc {
+    w.writeUleb32(m.deltaCount().toU32())
+    const deltas = m.deltas.asSlice()
+    const blob = m.deltaBytes.asSlice()
+    for i in 0..m.deltaCount() {
+        const d = deltas[i]
+        w.writeStringV3(d.nameSym, interner)
+        w.writeUleb32(d.byteCount)
+        const base = d.byteStart.toUsize()
+        for k in 0..d.byteCount.toUsize() {
+            w.writeU8(blob[base + k].toU32())
+        }
+    }
+}
+
+func encodeDeltaExtensionsV3(inout w: ByteBufWriter, m: KirModule) ! Alloc {
+    let deltas = m.deltas.asSlice()
+    let offs = m.deltaRelocOff.asSlice()
+    let lams = m.deltaRelocLam.asSlice()
+    let count: u32 = 0
+    for i in 0..deltas.len {
+        let d = deltas[i]
+        if d.align != 1 || d.relocCount > 0 {
+            count += 1
+        }
+    }
+    w.writeUleb32(count)
+    for i in 0..deltas.len {
+        let d = deltas[i]
+        if d.align == 1 && d.relocCount == 0 {
+            continue
+        }
+        w.writeUleb32(i.toU32())
+        w.writeUleb32(d.align)
+        w.writeUleb32(d.relocCount)
+        let base = d.relocStart.toUsize()
+        for k in 0..d.relocCount.toUsize() {
+            w.writeUleb32(offs[base + k])
+            w.writeUleb32(lams[base + k])
+        }
+    }
+}
+
 // Assembles CAP_MANIFEST, RVSDG_CODE_BODY, PROOF_CERTS and - only when the
 // module carries data - RODATA_AND_VTABLES, then stamps the header.
 // Note this encodes without emit_kbc's verify_module pre-pass: kor1 has no
@@ -1011,6 +1422,155 @@ export func encodeKbc2(m: KirModule, interner: Interner, allowedCapMask: u64): L
     putU8At(inout bytes, 2, KBC_MAGIC_2)
     putU8At(inout bytes, 3, KBC_MAGIC_3)
     putU16At(inout bytes, 4, KIR_ABI_VERSION)
+    putU16At(inout bytes, 6, KIR_EDITION)
+    putU32At(inout bytes, 8, m.profileMask)
+    putU32At(inout bytes, 12, m.dialectMask)
+    putU32At(inout bytes, 16, KBC_HEADER_FLAGS)
+    putU32At(inout bytes, 20, sectionCount.toU32())
+    putU64At(inout bytes, 24, tableOff.toU64())
+    putCvAt(inout bytes, 32, digest)
+    return move bytes
+}
+
+// KBC3 counterpart of encodeKbc2: identical container, section table and
+// fixed-width CAP_MANIFEST/PROOF_CERTS payloads; only the section bodies use
+// the varint wire forms. Decoded by decode_kbc on abi_version == 3.
+export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): List<u8> ! Alloc {
+    let cap = ByteBufWriter.withCapacity(KBC_CAP_MANIFEST_LEN)
+    defer {
+        (move cap).free()
+    }
+    cap.writeU64Le(allowedCapMask)
+    let body = ByteBufWriter.withCapacity(256)
+    defer {
+        (move body).free()
+    }
+    encodeOmegaV3(inout body, m, interner)
+    let proof = ByteBufWriter.withCapacity(KBC_PROOF_CERTS_LEN)
+    defer {
+        (move proof).free()
+    }
+    proof.writeU32Le(m.lambdaCount().toU32())
+    proof.writeU32Le(m.valueCount().toU32())
+    proof.writeU32Le(m.nodeCount().toU32())
+    proof.writeU32Le(m.regionCount().toU32())
+    proof.writeU64Le(m.capMask)
+    let rodata = ByteBufWriter.new()
+    defer {
+        (move rodata).free()
+    }
+    const hasDeltas = m.deltaCount() > 0
+    if hasDeltas {
+        encodeDeltasV3(inout rodata, m, interner)
+    }
+    let ext = ByteBufWriter.new()
+    defer {
+        (move ext).free()
+    }
+    const hasExt = hasDeltas && deltaHasExtensions(m)
+    if hasExt {
+        encodeDeltaExtensionsV3(inout ext, m)
+    }
+    let sectionCount: usize = 3
+    if hasDeltas {
+        sectionCount += 1
+    }
+    if hasExt {
+        sectionCount += 1
+    }
+    const tableOff = KBC_HEADER_SIZE
+    const tableLen = KBC_SECTION_ENTRY_SIZE * sectionCount
+    let cursor = align8(tableOff + tableLen)
+    const capOff = cursor
+    cursor += cap.len()
+    const bodyOff = align8(cursor)
+    cursor = bodyOff + body.len()
+    const proofOff = align8(cursor)
+    cursor = proofOff + proof.len()
+    let rodataOff: usize = 0
+    if hasDeltas {
+        rodataOff = align8(cursor)
+        cursor = rodataOff + rodata.len()
+    }
+    let extOff: usize = 0
+    if hasExt {
+        extOff = align8(cursor)
+        cursor = extOff + ext.len()
+    }
+    const total = align8(cursor)
+    let bytes = List<u8>.withCapacity(total)
+    for i in 0..total {
+        bytes.push(0)
+    }
+    let entry = tableOff
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_CAP_MANIFEST,
+        capOff,
+        cap.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_RVSDG_CODE_BODY,
+        bodyOff,
+        body.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_PROOF_CERTS,
+        proofOff,
+        proof.len()
+    )
+    if hasDeltas {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_AND_VTABLES,
+            rodataOff,
+            rodata.len()
+        )
+    }
+    if hasExt {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_EXTENSIONS,
+            extOff,
+            ext.len()
+        )
+    }
+    copyWriter(inout bytes, capOff, cap)
+    copyWriter(inout bytes, bodyOff, body)
+    copyWriter(inout bytes, proofOff, proof)
+    if hasDeltas {
+        copyWriter(inout bytes, rodataOff, rodata)
+    }
+    if hasExt {
+        copyWriter(inout bytes, extOff, ext)
+    }
+    let digest = B3Cv {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0
+    }
+    b3Hash(bytes, KBC_HEADER_SIZE, total - KBC_HEADER_SIZE, inout digest)
+    putU8At(inout bytes, 0, KBC_MAGIC_0)
+    putU8At(inout bytes, 1, KBC_MAGIC_1)
+    putU8At(inout bytes, 2, KBC_MAGIC_2)
+    putU8At(inout bytes, 3, 0x33)
+    putU16At(inout bytes, 4, 3)
     putU16At(inout bytes, 6, KIR_EDITION)
     putU32At(inout bytes, 8, m.profileMask)
     putU32At(inout bytes, 12, m.dialectMask)

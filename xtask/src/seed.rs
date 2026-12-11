@@ -1,5 +1,5 @@
-//! Portable KBC2 bootstrap seed: deterministic compression, manifest, and
-//! integrity checking. The seed is the compiler's own bytecode, so any KBC2
+//! Portable KBC bootstrap seed: deterministic compression, manifest, and
+//! integrity checking. The seed is the compiler's own bytecode, so any KBC
 //! wire change must be followed by a deliberate seed promotion.
 
 use std::fs;
@@ -15,7 +15,6 @@ pub(crate) const SEED_DIR: &str = "seed";
 pub(crate) const SEED_FILE: &str = "kor1.kbc.zlib";
 pub(crate) const MANIFEST_FILE: &str = "MANIFEST.toml";
 pub(crate) const FORMAT_VERSION: u32 = 1;
-pub(crate) const KBC_FORMAT: &str = "KBC2";
 pub(crate) const COMPRESSION: &str = "zlib";
 pub(crate) const COMPRESSION_LEVEL: u32 = 9;
 
@@ -80,7 +79,7 @@ pub(crate) fn manifest_path(root: &Path) -> std::path::PathBuf {
 }
 
 /// Reads and fully verifies the seed: compressed hash and size, decompression,
-/// raw hash and size. Returns the manifest and the raw KBC2 bytes.
+/// raw hash and size. Returns the manifest and the raw KBC bytes.
 pub(crate) fn load_and_verify_seed(root: &Path) -> Result<(SeedManifest, Vec<u8>), String> {
     let manifest_text = fs::read_to_string(manifest_path(root))
         .map_err(|error| format!("cannot read seed manifest: {error}"))?;
@@ -92,9 +91,9 @@ pub(crate) fn load_and_verify_seed(root: &Path) -> Result<(SeedManifest, Vec<u8>
             manifest.format_version
         ));
     }
-    if manifest.kbc_format != KBC_FORMAT {
+    if manifest.kbc_format != "KBC2" && manifest.kbc_format != "KBC3" {
         return Err(format!(
-            "seed kbc_format {} is not {KBC_FORMAT}",
+            "seed kbc_format {} is not supported (expected KBC2 or KBC3)",
             manifest.kbc_format
         ));
     }
@@ -126,6 +125,13 @@ pub(crate) fn load_and_verify_seed(root: &Path) -> Result<(SeedManifest, Vec<u8>
     }
     if sha256_hex(&raw) != manifest.raw_sha256 {
         return Err("seed raw sha256 does not match the manifest".into());
+    }
+    let raw_magic = std::str::from_utf8(raw.get(..4).unwrap_or(&[])).unwrap_or("");
+    if raw_magic != manifest.kbc_format {
+        return Err(format!(
+            "seed raw magic {raw_magic:?} does not match manifest kbc_format {}",
+            manifest.kbc_format
+        ));
     }
     Ok((manifest, raw))
 }
@@ -267,7 +273,7 @@ pub(crate) fn build_kor1_cached(
     Ok(exe)
 }
 
-/// Verifies `raw` as a KBC2 module, derives the stats from the decoded graph,
+/// Verifies `raw` as a KBC module, derives the stats from the decoded graph,
 /// compresses deterministically, and atomically replaces the seed pair.
 pub(crate) fn write_seed_atomic(
     root: &Path,
@@ -276,14 +282,19 @@ pub(crate) fn write_seed_atomic(
     generation: u32,
 ) -> Result<SeedManifest, String> {
     let decoded =
-        kor_kir::decode_kbc(raw).map_err(|error| format!("seed is not valid KBC2: {error:?}"))?;
+        kor_kir::decode_kbc(raw).map_err(|error| format!("seed is not valid KBC: {error:?}"))?;
     kor_kir::verify_module(&decoded.omega, u64::MAX)
         .map_err(|errors| format!("seed module failed verification: {} error(s)", errors.len()))?;
     let stats = stats_of(&decoded.omega);
     let compressed = compress(raw)?;
+    let kbc_format = match raw.get(..4) {
+        Some(b"KBC2") => "KBC2",
+        Some(b"KBC3") => "KBC3",
+        _ => return Err("seed raw bytes have an unknown KBC magic".into()),
+    };
     let manifest = SeedManifest {
         format_version: FORMAT_VERSION,
-        kbc_format: KBC_FORMAT.to_string(),
+        kbc_format: kbc_format.to_string(),
         compression: COMPRESSION.to_string(),
         compression_level: COMPRESSION_LEVEL,
         origin: origin.to_string(),
@@ -338,7 +349,10 @@ mod tests {
     fn seed_decodes_verifies_and_matches_its_stats() {
         let root = workspace_root();
         let (manifest, raw) = load_and_verify_seed(&root).unwrap();
-        assert_eq!(manifest.kbc_format, "KBC2");
+        assert_eq!(
+            manifest.kbc_format.as_str(),
+            std::str::from_utf8(&raw[..4]).unwrap()
+        );
         let decoded = kor_kir::decode_kbc(&raw).unwrap();
         kor_kir::verify_module(&decoded.omega, u64::MAX).unwrap();
         assert_eq!(stats_of(&decoded.omega), manifest.stats);

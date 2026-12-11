@@ -65,6 +65,51 @@ impl<'a> Reader<'a> {
         String::from_utf8(bytes.to_vec())
             .map_err(|_| KbcError::MalformedHeader("invalid UTF-8 string".into()))
     }
+
+    pub(super) fn uleb32(&mut self) -> Result<u32, KbcError> {
+        let mut result: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let byte = self.u8()?;
+            if shift == 28 && byte > 0x0F {
+                return Err(KbcError::MalformedHeader("uleb32 overflow".into()));
+            }
+            result |= u32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+            if shift > 28 {
+                return Err(KbcError::MalformedHeader("uleb32 overflow".into()));
+            }
+        }
+    }
+
+    pub(super) fn uleb64(&mut self) -> Result<u64, KbcError> {
+        let mut result: u64 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let byte = self.u8()?;
+            if shift == 63 && byte > 1 {
+                return Err(KbcError::MalformedHeader("uleb64 overflow".into()));
+            }
+            result |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(KbcError::MalformedHeader("uleb64 overflow".into()));
+            }
+        }
+    }
+
+    pub(super) fn string_v3(&mut self) -> Result<String, KbcError> {
+        let length = self.uleb32()? as usize;
+        let bytes = self.take(length)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| KbcError::MalformedHeader("invalid UTF-8 string".into()))
+    }
 }
 
 pub(super) fn read_idx<T>(reader: &mut Reader<'_>) -> Result<Idx<T>, KbcError> {
@@ -184,4 +229,169 @@ pub(super) fn get_u64(bytes: &[u8], offset: usize) -> Result<u64, KbcError> {
 
 pub(super) fn align8(value: u64) -> u64 {
     (value + 7) & !7
+}
+
+// ---- KBC3 varint primitives -------------------------------------------------
+
+pub(super) fn write_uleb32(output: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        output.push(byte);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+pub(super) fn write_uleb64(output: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        output.push(byte);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+pub(super) fn write_string_v3(output: &mut Vec<u8>, value: &str) {
+    write_uleb32(output, value.len() as u32);
+    output.extend_from_slice(value.as_bytes());
+}
+
+pub(super) fn read_idx_v3<T>(reader: &mut Reader<'_>) -> Result<Idx<T>, KbcError> {
+    let raw = reader.uleb32()? as usize;
+    Idx::from_usize(raw).ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))
+}
+
+pub(super) fn read_opt_id_v3<T>(reader: &mut Reader<'_>) -> Result<Option<Idx<T>>, KbcError> {
+    let raw = reader.uleb32()?;
+    if raw == 0 {
+        Ok(None)
+    } else {
+        Idx::from_usize((raw - 1) as usize)
+            .map(Some)
+            .ok_or_else(|| KbcError::MalformedHeader("invalid optional arena index".into()))
+    }
+}
+
+pub(super) fn write_opt_id_v3<T>(output: &mut Vec<u8>, value: Option<Idx<T>>) {
+    write_uleb32(output, value.map_or(0, |idx| idx.raw_u32() + 1));
+}
+
+fn is_consecutive(values: &[u32]) -> bool {
+    values
+        .windows(2)
+        .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+}
+
+pub(super) fn write_u32_list_v3(output: &mut Vec<u8>, values: &[u32]) {
+    if !values.is_empty() && is_consecutive(values) {
+        write_uleb32(output, ((values.len() as u32) << 1) | 1);
+        write_uleb32(output, values[0]);
+    } else {
+        write_uleb32(output, (values.len() as u32) << 1);
+        for value in values {
+            write_uleb32(output, *value);
+        }
+    }
+}
+
+pub(super) fn write_id_list_v3(output: &mut Vec<u8>, values: &[crate::ir::KirValId]) {
+    let raw: Vec<u32> = values.iter().map(|value| value.raw_u32()).collect();
+    write_u32_list_v3(output, &raw);
+}
+
+pub(super) fn write_node_id_list_v3(output: &mut Vec<u8>, values: &[crate::ir::KirNodeId]) {
+    let raw: Vec<u32> = values.iter().map(|value| value.raw_u32()).collect();
+    write_u32_list_v3(output, &raw);
+}
+
+pub(super) fn read_u32_list_v3(reader: &mut Reader<'_>) -> Result<Vec<u32>, KbcError> {
+    let header = reader.uleb32()?;
+    let count = (header >> 1) as usize;
+    if header & 1 == 1 {
+        let base = reader.uleb32()?;
+        let mut values = Vec::with_capacity(count);
+        for offset in 0..count {
+            values.push(
+                base.checked_add(offset as u32)
+                    .ok_or_else(|| KbcError::MalformedHeader("id list range overflow".into()))?,
+            );
+        }
+        Ok(values)
+    } else {
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(reader.uleb32()?);
+        }
+        Ok(values)
+    }
+}
+
+pub(super) fn read_id_list_v3(
+    reader: &mut Reader<'_>,
+) -> Result<Vec<crate::ir::KirValId>, KbcError> {
+    let mut values = Vec::new();
+    for raw in read_u32_list_v3(reader)? {
+        values.push(
+            Idx::from_usize(raw as usize)
+                .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
+        );
+    }
+    Ok(values)
+}
+
+pub(super) fn read_node_id_list_v3(
+    reader: &mut Reader<'_>,
+) -> Result<Vec<crate::ir::KirNodeId>, KbcError> {
+    let mut values = Vec::new();
+    for raw in read_u32_list_v3(reader)? {
+        values.push(
+            Idx::from_usize(raw as usize)
+                .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
+        );
+    }
+    Ok(values)
+}
+
+pub(super) fn write_const_int_v3(output: &mut Vec<u8>, value: i128) {
+    if value >= i128::from(i8::MIN) && value <= i128::from(i8::MAX) {
+        write_u8(output, 0);
+        output.push(value as i8 as u8);
+    } else if value >= i128::from(i32::MIN) && value <= i128::from(i32::MAX) {
+        write_u8(output, 1);
+        output.extend_from_slice(&(value as i32).to_le_bytes());
+    } else if value >= i128::from(i64::MIN) && value <= i128::from(i64::MAX) {
+        write_u8(output, 2);
+        output.extend_from_slice(&(value as i64).to_le_bytes());
+    } else {
+        write_u8(output, 3);
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+pub(super) fn read_const_int_v3(reader: &mut Reader<'_>) -> Result<i128, KbcError> {
+    Ok(match reader.u8()? {
+        0 => i128::from(reader.u8()? as i8),
+        1 => {
+            let bytes = reader.take(4)?;
+            i128::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        2 => {
+            let bytes = reader.take(8)?;
+            i128::from(i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]))
+        }
+        3 => reader.i128()?,
+        _ => return Err(KbcError::MalformedHeader("invalid const-int tag".into())),
+    })
 }

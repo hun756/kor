@@ -22,15 +22,19 @@ use crate::types::KirType;
 use crate::verify::{KirVerifyError, ProofCertSummary, verify_module};
 
 use codec::{
-    Reader, align8, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_id_list, read_idx,
-    read_node_id_list, read_optional_idx, write_id_list, write_node_id_list, write_string,
-    write_u8, write_u16, write_u32, write_u64,
+    Reader, align8, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, read_id_list,
+    read_id_list_v3, read_idx, read_idx_v3, read_node_id_list, read_node_id_list_v3,
+    read_optional_idx, write_id_list, write_id_list_v3, write_node_id_list, write_node_id_list_v3,
+    write_string, write_string_v3, write_u8, write_u16, write_u32, write_u64, write_uleb32,
+    write_uleb64,
 };
-use ops::{read_op, write_op};
-use types::{read_type, write_type};
+use ops::{read_op, read_op_v3, write_op, write_op_v3};
+use types::{read_type, read_type_v3, write_type, write_type_v3};
 
 pub const KBC_MAGIC: &[u8; 4] = b"KBC2";
 pub const KBC_ABI_VERSION: u16 = 2;
+pub const KBC3_MAGIC: &[u8; 4] = b"KBC3";
+pub const KBC3_ABI_VERSION: u16 = 3;
 pub const KBC_EDITION: u16 = 2026;
 pub const SECTION_CAP_MANIFEST: u32 = 0x01;
 pub const SECTION_RVSDG_CODE_BODY: u32 = 0x04;
@@ -119,13 +123,58 @@ pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErro
         sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions(omega)));
     }
     sections.sort_by_key(|(id, _)| *id);
-    encode_container(omega, allowed_cap_mask, sections)
+    encode_container(
+        omega,
+        allowed_cap_mask,
+        sections,
+        *KBC_MAGIC,
+        KBC_ABI_VERSION,
+    )
+}
+
+pub fn emit_kbc3(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcError> {
+    let proof = verify_module(omega, allowed_cap_mask).map_err(KbcError::Verify)?;
+    let mut cap_payload = Vec::new();
+    write_u64(&mut cap_payload, allowed_cap_mask);
+
+    let mut proof_payload = Vec::new();
+    write_u32(&mut proof_payload, proof.lambda_count);
+    write_u32(&mut proof_payload, proof.value_count);
+    write_u32(&mut proof_payload, proof.node_count);
+    write_u32(&mut proof_payload, proof.region_count);
+    write_u64(&mut proof_payload, proof.cap_mask);
+
+    let mut sections = vec![
+        (SECTION_CAP_MANIFEST, cap_payload),
+        (SECTION_RVSDG_CODE_BODY, encode_omega_v3(omega)),
+        (SECTION_PROOF_CERTS, proof_payload),
+    ];
+    if !omega.deltas.is_empty() {
+        sections.push((SECTION_RODATA_AND_VTABLES, encode_deltas_v3(omega)));
+    }
+    if omega
+        .deltas
+        .iter()
+        .any(|(_, delta)| delta.align != 1 || !delta.relocs.is_empty())
+    {
+        sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions_v3(omega)));
+    }
+    sections.sort_by_key(|(id, _)| *id);
+    encode_container(
+        omega,
+        allowed_cap_mask,
+        sections,
+        *KBC3_MAGIC,
+        KBC3_ABI_VERSION,
+    )
 }
 
 fn encode_container(
     omega: &Omega,
     _allowed_cap_mask: u64,
     sections: Vec<(u32, Vec<u8>)>,
+    magic: [u8; 4],
+    abi_version: u16,
 ) -> Result<Vec<u8>, KbcError> {
     let table_off = 64u64;
     let table_len = 24u64 * sections.len() as u64;
@@ -136,7 +185,7 @@ fn encode_container(
         offset = align8(offset + payload.len() as u64);
     }
     let total = usize::try_from(offset)
-        .map_err(|_| KbcError::MalformedHeader("KBC2 size overflow".into()))?;
+        .map_err(|_| KbcError::MalformedHeader("KBC size overflow".into()))?;
     let mut bytes = vec![0u8; 64];
     bytes.resize(total, 0);
 
@@ -157,8 +206,8 @@ fn encode_container(
 
     let content_hash = ContentHash::of_bytes(&bytes[64..]);
     let header = KbcHeader {
-        magic: *KBC_MAGIC,
-        abi_version: KBC_ABI_VERSION,
+        magic,
+        abi_version,
         edition: KBC_EDITION,
         profile_mask: omega.profile_mask,
         dialect_mask: omega.dialect_mask,
@@ -253,13 +302,25 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
                 allowed_cap_mask = Some(get_u64(payload, 0)?);
             }
             SECTION_RVSDG_CODE_BODY => {
-                omega = Some(decode_omega(payload)?);
+                omega = Some(if header.abi_version == KBC3_ABI_VERSION {
+                    decode_omega_v3(payload)?
+                } else {
+                    decode_omega(payload)?
+                });
             }
             SECTION_RODATA_AND_VTABLES => {
-                deltas = Some(decode_deltas(payload)?);
+                deltas = Some(if header.abi_version == KBC3_ABI_VERSION {
+                    decode_deltas_v3(payload)?
+                } else {
+                    decode_deltas(payload)?
+                });
             }
             SECTION_RODATA_EXTENSIONS => {
-                delta_patches = decode_delta_extensions(payload)?;
+                delta_patches = if header.abi_version == KBC3_ABI_VERSION {
+                    decode_delta_extensions_v3(payload)?
+                } else {
+                    decode_delta_extensions(payload)?
+                };
             }
             SECTION_PROOF_CERTS => {
                 if payload.len() != 24 {
@@ -342,15 +403,18 @@ fn write_header(bytes: &mut [u8], header: &KbcHeader) {
 
 fn read_header(bytes: &[u8]) -> Result<KbcHeader, KbcError> {
     if bytes.len() < 64 {
-        return Err(KbcError::MalformedHeader("KBC2 header is truncated".into()));
+        return Err(KbcError::MalformedHeader("KBC header is truncated".into()));
     }
-    if &bytes[0..4] != KBC_MAGIC {
-        return Err(KbcError::MalformedHeader("invalid KBC2 magic".into()));
-    }
+    let magic: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    let expected_abi = match &magic {
+        m if m == KBC_MAGIC => KBC_ABI_VERSION,
+        m if m == KBC3_MAGIC => KBC3_ABI_VERSION,
+        _ => return Err(KbcError::MalformedHeader("invalid KBC magic".into())),
+    };
     let abi_version = get_u16(bytes, 4)?;
-    if abi_version != KBC_ABI_VERSION {
+    if abi_version != expected_abi {
         return Err(KbcError::MalformedHeader(
-            "unsupported KBC2 ABI version".into(),
+            "unsupported KBC ABI version".into(),
         ));
     }
     let edition = get_u16(bytes, 6)?;
@@ -360,7 +424,7 @@ fn read_header(bytes: &[u8]) -> Result<KbcHeader, KbcError> {
     let mut content_blake3 = [0u8; 32];
     content_blake3.copy_from_slice(&bytes[32..64]);
     Ok(KbcHeader {
-        magic: *KBC_MAGIC,
+        magic,
         abi_version,
         edition,
         profile_mask: get_u32(bytes, 8)?,
@@ -766,4 +830,272 @@ fn validate_omega_refs(omega: &Omega) -> Result<(), KbcError> {
         ));
     }
     Ok(())
+}
+
+fn encode_deltas_v3(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    write_uleb32(&mut output, omega.deltas.len() as u32);
+    for (_, delta) in omega.deltas.iter() {
+        write_string_v3(&mut output, &delta.name);
+        write_uleb32(&mut output, delta.bytes.len() as u32);
+        output.extend_from_slice(&delta.bytes);
+    }
+    output
+}
+
+fn decode_deltas_v3(payload: &[u8]) -> Result<Arena<KirDelta>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.uleb32()? as usize;
+    let mut deltas = Arena::new();
+    for _ in 0..count {
+        let name = reader.string_v3()?;
+        let length = reader.uleb32()? as usize;
+        let bytes = reader.take(length)?.to_vec();
+        deltas.alloc(KirDelta {
+            name,
+            bytes,
+            align: 1,
+            relocs: Vec::new(),
+        });
+    }
+    Ok(deltas)
+}
+
+fn encode_delta_extensions_v3(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut entries: Vec<(u32, &KirDelta)> = omega
+        .deltas
+        .iter()
+        .filter(|(_, delta)| delta.align != 1 || !delta.relocs.is_empty())
+        .map(|(id, delta)| (id.raw_u32(), delta))
+        .collect();
+    entries.sort_by_key(|(id, _)| *id);
+    write_uleb32(&mut output, entries.len() as u32);
+    for (id, delta) in entries {
+        write_uleb32(&mut output, id);
+        write_uleb32(&mut output, delta.align);
+        write_uleb32(&mut output, delta.relocs.len() as u32);
+        for (offset, lambda) in &delta.relocs {
+            write_uleb32(&mut output, *offset);
+            write_uleb32(&mut output, lambda.raw_u32());
+        }
+    }
+    output
+}
+
+fn decode_delta_extensions_v3(payload: &[u8]) -> Result<Vec<DeltaExtension>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.uleb32()? as usize;
+    let mut patches = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = reader.uleb32()?;
+        let align = reader.uleb32()?;
+        let reloc_count = reader.uleb32()? as usize;
+        let mut relocs = Vec::with_capacity(reloc_count);
+        for _ in 0..reloc_count {
+            let offset = reader.uleb32()?;
+            let lambda = read_idx_v3(&mut reader)?;
+            relocs.push((offset, lambda));
+        }
+        patches.push(DeltaExtension {
+            index,
+            align,
+            relocs,
+        });
+    }
+    Ok(patches)
+}
+
+fn encode_omega_v3(omega: &Omega) -> Vec<u8> {
+    let mut output = Vec::new();
+    write_string_v3(&mut output, &omega.name);
+    write_uleb32(&mut output, u32::from(KBC3_ABI_VERSION));
+    write_uleb32(&mut output, u32::from(omega.edition));
+    write_uleb32(&mut output, omega.profile_mask);
+    write_uleb32(&mut output, omega.dialect_mask);
+    write_uleb64(&mut output, omega.cap_mask);
+
+    write_uleb32(&mut output, omega.types.len() as u32);
+    for (_, ty) in omega.types.iter() {
+        write_type_v3(&mut output, ty);
+    }
+    write_uleb32(&mut output, omega.values.len() as u32);
+    for (_, value) in omega.values.iter() {
+        write_uleb32(&mut output, value.ty.raw_u32());
+    }
+    write_uleb32(&mut output, omega.nodes.len() as u32);
+    for (_, node) in omega.nodes.iter() {
+        write_op_v3(&mut output, &node.op);
+        write_id_list_v3(&mut output, &node.results);
+    }
+    write_uleb32(&mut output, omega.regions.len() as u32);
+    for (_, region) in omega.regions.iter() {
+        write_id_list_v3(&mut output, &region.params);
+        write_node_id_list_v3(&mut output, &region.nodes);
+        write_id_list_v3(&mut output, &region.results);
+    }
+    write_uleb32(&mut output, omega.lambdas.len() as u32);
+    for (_, lambda) in omega.lambdas.iter() {
+        write_string_v3(&mut output, &lambda.name);
+        write_uleb32(&mut output, lambda.sig.raw_u32());
+        write_u8(
+            &mut output,
+            match lambda.calling_conv {
+                CallingConv::Kor => 0,
+                CallingConv::C => 1,
+            },
+        );
+        write_uleb32(&mut output, lambda.root_region.raw_u32());
+    }
+    write_uleb32(&mut output, omega.externs.len() as u32);
+    for (_, extern_func) in omega.externs.iter() {
+        write_string_v3(&mut output, &extern_func.name);
+        write_uleb32(&mut output, extern_func.sig.raw_u32());
+        write_u8(
+            &mut output,
+            match extern_func.calling_conv {
+                CallingConv::Kor => 0,
+                CallingConv::C => 1,
+            },
+        );
+    }
+    write_uleb32(&mut output, omega.rec_groups.len() as u32);
+    for group in &omega.rec_groups {
+        let raw: Vec<u32> = group.iter().map(|lambda| lambda.raw_u32()).collect();
+        codec::write_u32_list_v3(&mut output, &raw);
+    }
+    output
+}
+
+fn decode_omega_v3(bytes: &[u8]) -> Result<Omega, KbcError> {
+    let mut reader = Reader::new(bytes);
+    let name = reader.string_v3()?;
+    let abi_version = reader.uleb32()?;
+    let edition = reader.uleb32()?;
+    let profile_mask = reader.uleb32()?;
+    let dialect_mask = reader.uleb32()?;
+    let cap_mask = reader.uleb64()?;
+    if abi_version != u32::from(KBC3_ABI_VERSION) || edition != u32::from(KBC_EDITION) {
+        return Err(KbcError::MalformedHeader("Omega header mismatch".into()));
+    }
+
+    let mut types = Arena::new();
+    let type_count = reader.uleb32()? as usize;
+    for _ in 0..type_count {
+        types.alloc(read_type_v3(&mut reader)?);
+    }
+    let mut values = Arena::new();
+    let value_count = reader.uleb32()? as usize;
+    for _ in 0..value_count {
+        let ty = read_idx_v3(&mut reader)?;
+        values.alloc(KirValue { ty, producer: None });
+    }
+    let mut nodes = Arena::new();
+    let node_count = reader.uleb32()? as usize;
+    for node_index in 0..node_count {
+        let op = read_op_v3(&mut reader)?;
+        let results = read_id_list_v3(&mut reader)?;
+        let node_id = kor_base::Idx::from_usize(node_index)
+            .ok_or_else(|| KbcError::MalformedHeader("node index overflow".into()))?;
+        for value in &results {
+            if (value.raw_u32() as usize) >= value_count {
+                return Err(KbcError::MalformedHeader(
+                    "node result value out of bounds".into(),
+                ));
+            }
+            if values[*value].producer.is_some() {
+                return Err(KbcError::MalformedHeader(
+                    "value producer assigned twice".into(),
+                ));
+            }
+            values[*value].producer = Some(node_id);
+        }
+        nodes.alloc(KirNode { op, results });
+    }
+    let mut regions = Arena::new();
+    let region_count = reader.uleb32()? as usize;
+    for _ in 0..region_count {
+        let params = read_id_list_v3(&mut reader)?;
+        let region_nodes = read_node_id_list_v3(&mut reader)?;
+        let results = read_id_list_v3(&mut reader)?;
+        regions.alloc(KirRegion {
+            params,
+            nodes: region_nodes,
+            results,
+        });
+    }
+    let mut lambdas = Arena::new();
+    let lambda_count = reader.uleb32()? as usize;
+    for _ in 0..lambda_count {
+        let name = reader.string_v3()?;
+        let sig = read_idx_v3(&mut reader)?;
+        let calling_conv = match reader.u8()? {
+            0 => CallingConv::Kor,
+            1 => CallingConv::C,
+            _ => {
+                return Err(KbcError::MalformedHeader(
+                    "invalid calling convention".into(),
+                ));
+            }
+        };
+        let root_region = read_idx_v3(&mut reader)?;
+        lambdas.alloc(KirLambda {
+            name,
+            sig,
+            calling_conv,
+            root_region,
+        });
+    }
+    let mut externs = Arena::new();
+    let extern_count = reader.uleb32()? as usize;
+    for _ in 0..extern_count {
+        let name = reader.string_v3()?;
+        let sig = read_idx_v3(&mut reader)?;
+        let calling_conv = match reader.u8()? {
+            0 => CallingConv::Kor,
+            1 => CallingConv::C,
+            _ => {
+                return Err(KbcError::MalformedHeader(
+                    "invalid calling convention".into(),
+                ));
+            }
+        };
+        externs.alloc(KirExternFunc {
+            name,
+            sig,
+            calling_conv,
+        });
+    }
+    let mut rec_groups = Vec::new();
+    let group_count = reader.uleb32()? as usize;
+    for _ in 0..group_count {
+        let mut group = Vec::new();
+        for raw in codec::read_u32_list_v3(&mut reader)? {
+            group.push(
+                kor_base::Idx::from_usize(raw as usize)
+                    .ok_or_else(|| KbcError::MalformedHeader("invalid arena index".into()))?,
+            );
+        }
+        rec_groups.push(group);
+    }
+    if reader.remaining() != 0 {
+        return Err(KbcError::MalformedHeader("trailing Omega bytes".into()));
+    }
+    let omega = Omega {
+        name,
+        abi_version: KBC3_ABI_VERSION,
+        edition: KBC_EDITION,
+        profile_mask,
+        dialect_mask,
+        cap_mask,
+        types,
+        values,
+        nodes,
+        regions,
+        lambdas,
+        externs,
+        deltas: Arena::new(),
+        rec_groups,
+    };
+    Ok(omega)
 }

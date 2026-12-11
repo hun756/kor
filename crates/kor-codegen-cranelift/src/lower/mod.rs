@@ -232,23 +232,205 @@ pub(crate) fn lower_module<M: Module>(
     Ok(lowered)
 }
 
+const PARALLEL_MIN_FUNCTIONS: usize = 16;
+
+/// Worker count for parallel verification/compilation. Defaults to the
+/// available parallelism; `KOR_COMPILE_THREADS` overrides it (benchmarks
+/// use it to force the serial path). Small modules always stay serial.
+pub(crate) fn compile_threads(total: usize) -> usize {
+    if total < PARALLEL_MIN_FUNCTIONS {
+        return 1;
+    }
+    let cap = std::thread::available_parallelism().map_or(1, usize::from);
+    let wanted = std::env::var("KOR_COMPILE_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(cap);
+    wanted.clamp(1, cap).min(total).max(1)
+}
+
+fn split_chunks<T>(items: &mut Vec<T>, threads: usize) -> Vec<Vec<T>> {
+    if threads <= 1 || items.is_empty() {
+        return vec![std::mem::take(items)];
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let mut chunks = Vec::new();
+    while !items.is_empty() {
+        let count = chunk_size.min(items.len());
+        chunks.push(items.drain(..count).collect());
+    }
+    chunks
+}
+
 /// Runs Cranelift's CLIF verifier on every lowered function before machine
-/// lowering, naming the failing lambda and its IR in the error.
+/// lowering, naming the failing lambda and its IR in the error. With at
+/// least [`PARALLEL_MIN_FUNCTIONS`] functions the work is spread over
+/// scoped worker threads; the lowered order (and the first reported
+/// error) is identical to the serial path.
 pub(crate) fn verify_lowered(
     omega: &Omega,
-    lowered: &[LoweredFunction],
+    lowered: &mut Vec<LoweredFunction>,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<(), CodegenError> {
-    for function in lowered {
-        if let Err(errors) = cranelift_codegen::verify_function(&function.function, isa) {
-            let name = omega
-                .lambdas
-                .get(function.lambda)
-                .map_or("<unknown>", |lambda| lambda.name.as_str());
-            return Err(CodegenError::CraneliftError(format!(
-                "verifier rejected lambda `{name}`:\n{errors}"
-            )));
+    let threads = compile_threads(lowered.len());
+    if threads <= 1 {
+        for function in lowered.iter() {
+            if let Err(errors) = cranelift_codegen::verify_function(&function.function, isa) {
+                let name = omega
+                    .lambdas
+                    .get(function.lambda)
+                    .map_or("<unknown>", |lambda| lambda.name.as_str());
+                return Err(CodegenError::CraneliftError(format!(
+                    "verifier rejected lambda `{name}`:\n{errors}"
+                )));
+            }
         }
+        return Ok(());
+    }
+    let total = lowered.len();
+    let mut chunks = split_chunks(lowered, threads);
+    let mut first_error: Option<(usize, String)> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut base = 0_usize;
+        for chunk in &mut chunks {
+            let chunk_base = base;
+            base += chunk.len();
+            handles.push(scope.spawn(move || {
+                let mut local: Option<(usize, String)> = None;
+                for (offset, function) in chunk.iter().enumerate() {
+                    if let Err(errors) = cranelift_codegen::verify_function(&function.function, isa)
+                    {
+                        local = Some((chunk_base + offset, errors.to_string()));
+                        break;
+                    }
+                }
+                (chunk, local)
+            }));
+        }
+        let mut reassembled: Vec<LoweredFunction> = Vec::with_capacity(total);
+        for handle in handles {
+            match handle.join() {
+                Ok((chunk, local)) => {
+                    if first_error.is_none() {
+                        first_error = local;
+                    }
+                    reassembled.append(chunk);
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some((usize::MAX, "verifier thread panicked".into()));
+                    }
+                }
+            }
+        }
+        *lowered = reassembled;
+    });
+    match first_error {
+        Some((index, errors)) => {
+            let name = lowered
+                .get(index)
+                .and_then(|function| omega.lambdas.get(function.lambda))
+                .map_or("<unknown>", |lambda| lambda.name.as_str());
+            Err(CodegenError::CraneliftError(format!(
+                "verifier rejected lambda `{name}`:\n{errors}"
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Compiles every lowered function to machine-code bytes (in parallel when
+/// there are enough functions) and defines them on `module` strictly in
+/// the original `lowered` order, so the resulting module is identical to
+/// the serial path.
+type CompiledFunction = (u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
+
+pub(crate) fn compile_and_define<M: Module>(
+    module: &mut M,
+    mut lowered: Vec<LoweredFunction>,
+    func_ids: &[FuncId],
+) -> Result<(), CodegenError> {
+    use cranelift_module::ModuleReloc;
+
+    let order: Vec<usize> = lowered
+        .iter()
+        .map(|function| function.lambda.into_usize())
+        .collect();
+    let threads = compile_threads(lowered.len());
+    let isa = module.isa();
+    let mut chunks = split_chunks(&mut lowered, threads);
+    let mut compiled_all: Vec<CompiledFunction> = Vec::with_capacity(order.len());
+    let mut first_error: Option<String> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in &mut chunks {
+            handles.push(
+                scope.spawn(move || -> Result<Vec<CompiledFunction>, String> {
+                    let mut ctx = cranelift_codegen::Context::new();
+                    let mut ctrl = Default::default();
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for function in chunk.drain(..) {
+                        let func_id = *func_ids
+                            .get(function.lambda.into_usize())
+                            .ok_or_else(|| "function id table is incomplete".to_string())?;
+                        ctx.clear();
+                        ctx.func = function.function;
+                        let compiled = ctx
+                            .compile(isa, &mut ctrl)
+                            .map_err(|error| error.inner.to_string())?;
+                        let alignment = compiled.buffer.alignment as u64;
+                        let buffer = ctx
+                            .compiled_code()
+                            .ok_or_else(|| "missing compiled code".to_string())?;
+                        let bytes = buffer.buffer.data().to_vec();
+                        let relocs = buffer
+                            .buffer
+                            .relocs()
+                            .iter()
+                            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id))
+                            .collect();
+                        out.push((alignment, bytes, relocs));
+                    }
+                    Ok(out)
+                }),
+            );
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(part)) => {
+                    if first_error.is_none() {
+                        compiled_all.extend(part);
+                    }
+                }
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some("compile thread panicked".into());
+                    }
+                }
+            }
+        }
+    });
+    if let Some(error) = first_error {
+        return Err(CodegenError::CraneliftError(error));
+    }
+    if compiled_all.len() != order.len() {
+        return Err(CodegenError::CraneliftError(
+            "compiled function count does not match the lowered order".into(),
+        ));
+    }
+    for (lambda_index, (alignment, bytes, relocs)) in order.iter().zip(&compiled_all) {
+        let func_id = *func_ids.get(*lambda_index).ok_or_else(|| {
+            CodegenError::CraneliftError("function id table is incomplete".into())
+        })?;
+        module
+            .define_function_bytes(func_id, *alignment, bytes, relocs)
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     }
     Ok(())
 }
