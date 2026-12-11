@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::builder::KirBuilder;
-use crate::ir::CallingConv;
+use crate::ir::{CallingConv, KirValId};
 use crate::types::KirUnionVariant;
 
 fn demo_omega() -> Omega {
@@ -517,4 +517,703 @@ fn kbc_round_trips_mem_copy() {
             .any(|(_, node)| matches!(node.op, KirOp::MemCopy { .. }))
     );
     assert_eq!(emit_text(&decoded.omega), emit_text(&omega));
+}
+
+#[test]
+fn kbc2_legacy_decode_unchanged() {
+    let omega = demo_omega();
+    let bytes = emit_kbc(&omega, u64::MAX).unwrap();
+    assert_eq!(&bytes[..4], b"KBC2");
+    assert_eq!(get_u16(&bytes, 4).unwrap(), 2);
+    let decoded = decode_kbc(&bytes).unwrap();
+    assert_eq!(decoded.omega, omega);
+    assert!(crate::verify::verify_module(&decoded.omega, u64::MAX).is_ok());
+}
+
+#[test]
+fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
+    use crate::types::KirUnionVariant;
+
+    let mut builder = KirBuilder::new("kbc3-all-ops");
+    let i8_ty = builder.ty(KirType::I8);
+    let i32_ty = builder.ty_i32();
+    let i64_ty = builder.ty(KirType::I64);
+    let u8_ty = builder.ty_u8();
+    let bool_ty = builder.ty_bool();
+    let f32_ty = builder.ty(KirType::F32);
+    let f64_ty = builder.ty(KirType::F64);
+    let usize_ty = builder.ty(KirType::Usize);
+    let state_ty = builder.ty_state_mem();
+    let result_ty = builder.ty(KirType::Result {
+        ok: i32_ty,
+        err: u8_ty,
+    });
+    let option_ty = builder.ty(KirType::Option(i32_ty));
+    let slice_ty = builder.ty(KirType::Slice {
+        elem: u8_ty,
+        mutable: false,
+    });
+    let slice_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: slice_ty,
+        mutable: true,
+    });
+    let array_ty = builder.ty(KirType::Array {
+        elem: i32_ty,
+        len: 4,
+        stride: 4,
+        align: 4,
+    });
+    let array_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: array_ty,
+        mutable: true,
+    });
+    let ptr_i32_mut = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: true,
+    });
+    let ptr_i32_ro = builder.ty(KirType::Ptr {
+        pointee: i32_ty,
+        mutable: false,
+    });
+    let struct_ty = builder.ty(KirType::Struct {
+        name: "Pair".into(),
+        fields: vec![i32_ty, i32_ty],
+        size: 8,
+        align: 4,
+        offsets: vec![0, 4],
+    });
+    let struct_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: struct_ty,
+        mutable: true,
+    });
+    let union_ty = builder.ty(KirType::TaggedUnion {
+        name: "Shape".into(),
+        tag_ty: u8_ty,
+        variants: vec![
+            KirUnionVariant {
+                fields: Vec::new(),
+                field_offsets: Vec::new(),
+            },
+            KirUnionVariant {
+                fields: vec![i32_ty],
+                field_offsets: vec![4],
+            },
+            KirUnionVariant {
+                fields: vec![i32_ty, i32_ty],
+                field_offsets: vec![4, 8],
+            },
+        ],
+        size: 12,
+        align: 4,
+    });
+    let union_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: union_ty,
+        mutable: true,
+    });
+    let tag_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: true,
+    });
+    let global_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+
+    // helper(i32, i32) -> i32
+    let helper_sig = builder.ty_fn_sig(vec![i32_ty, i32_ty], vec![i32_ty]);
+    let ha = builder.alloc_value(i32_ty);
+    let hb = builder.alloc_value(i32_ty);
+    let hreg = builder.begin_region(vec![ha, hb]).unwrap();
+    let hsum = builder.emit_add_exact(i32_ty, ha, hb).unwrap();
+    builder.finish_region(hreg, vec![hsum]).unwrap();
+    let helper_draft = builder.begin_lambda("helper", helper_sig, CallingConv::Kor);
+    let helper = builder.finish_lambda(helper_draft, hreg);
+    builder.add_rec_group(vec![helper]);
+
+    // tailer(i32, i32) -> i32 : tail-calls helper (enclosing results match).
+    let ta = builder.alloc_value(i32_ty);
+    let tb = builder.alloc_value(i32_ty);
+    let treg = builder.begin_region(vec![ta, tb]).unwrap();
+    let tc = builder
+        .emit_op(
+            KirOp::TailCall {
+                callee: helper,
+                args: vec![ta, tb],
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(treg, vec![tc]).unwrap();
+    let tailer_draft = builder.begin_lambda("tailer", helper_sig, CallingConv::Kor);
+    let _tailer = builder.finish_lambda(tailer_draft, treg);
+
+    let func_ptr_ty = builder.ty(KirType::Ptr {
+        pointee: helper_sig,
+        mutable: false,
+    });
+    let ext_sig = builder.ty_fn_sig(vec![i32_ty], vec![i32_ty]);
+    let ext = builder.declare_extern("ext_fn", ext_sig, CallingConv::C);
+    let aligned_delta = builder.add_delta_aligned("vtbl", vec![1, 2, 3, 4], 16, vec![(0, helper)]);
+    let _plain_delta = builder.add_delta("plain_data", vec![9, 9, 9]);
+
+    // main(state, ptr<slice>, slice) -> collected results
+    let st0 = builder.alloc_value(state_ty);
+    let sptr = builder.alloc_value(slice_ptr_ty);
+    let slc = builder.alloc_value(slice_ty);
+    let mreg = builder.begin_region(vec![st0, sptr, slc]).unwrap();
+    let mut results: Vec<KirValId> = Vec::new();
+    let mut st = st0;
+
+    let stored = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st,
+                ptr: sptr,
+                value: slc,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let loaded = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: stored,
+                ptr: sptr,
+            },
+            vec![slice_ty, state_ty],
+        )
+        .unwrap();
+    results.push(loaded[0]);
+    st = loaded[1];
+
+    let c3 = builder.emit_const_int(i32_ty, 3).unwrap();
+    results.push(c3);
+    let c_i8 = builder.emit_const_int(i8_ty, -5).unwrap();
+    results.push(c_i8);
+    let c_big32 = builder.emit_const_int(i32_ty, 70_000).unwrap();
+    results.push(c_big32);
+    let c_i64 = builder.emit_const_int(i64_ty, 5_000_000_000).unwrap();
+    results.push(c_i64);
+    let c_huge = builder.emit_const_int(i64_ty, 1i128 << 70).unwrap();
+    results.push(c_huge);
+    let c_true = builder.emit_const_bool(true).unwrap();
+    results.push(c_true);
+    let c_f64 = builder
+        .emit_const_float(f64_ty, 1.5f64.to_bits())
+        .unwrap();
+    results.push(c_f64);
+    let c_f64b = builder
+        .emit_const_float(f64_ty, 2.5f64.to_bits())
+        .unwrap();
+    results.push(c_f64b);
+    let c_f32 = builder
+        .emit_const_float(f32_ty, u64::from(0.5f32.to_bits()))
+        .unwrap();
+    results.push(c_f32);
+    let c1u8 = builder.emit_const_int(u8_ty, 1).unwrap();
+    results.push(c1u8);
+
+    let binary_i32: Vec<KirOp> = vec![
+        KirOp::AddExact(c_big32, c3),
+        KirOp::SubExact(c_big32, c3),
+        KirOp::MulExact(c_big32, c3),
+        KirOp::DivExact(c_big32, c3),
+        KirOp::RemExact(c_big32, c3),
+        KirOp::AddWrap(c_big32, c3),
+        KirOp::SubWrap(c_big32, c3),
+        KirOp::MulWrap(c_big32, c3),
+        KirOp::AddSat(c_big32, c3),
+        KirOp::SubSat(c_big32, c3),
+        KirOp::MulSat(c_big32, c3),
+        KirOp::BitAnd(c_big32, c3),
+        KirOp::BitOr(c_big32, c3),
+        KirOp::BitXor(c_big32, c3),
+        KirOp::ShlExact(c3, c3),
+        KirOp::ShrExact(c_big32, c3),
+    ];
+    for op in binary_i32 {
+        results.push(builder.emit_op(op, vec![i32_ty]).unwrap()[0]);
+    }
+    let checked_ops: Vec<KirOp> = vec![
+        KirOp::AddChecked(c_big32, c3),
+        KirOp::SubChecked(c_big32, c3),
+        KirOp::MulChecked(c_big32, c3),
+        KirOp::DivChecked(c_big32, c3),
+    ];
+    for op in checked_ops {
+        results.push(builder.emit_op(op, vec![option_ty]).unwrap()[0]);
+    }
+    let cmps: Vec<KirOp> = vec![
+        KirOp::CmpEq(c3, c_big32),
+        KirOp::CmpNe(c3, c_big32),
+        KirOp::CmpSlt(c3, c_big32),
+        KirOp::CmpSle(c3, c_big32),
+        KirOp::CmpSgt(c3, c_big32),
+        KirOp::CmpSge(c3, c_big32),
+    ];
+    for op in cmps {
+        results.push(builder.emit_op(op, vec![bool_ty]).unwrap()[0]);
+    }
+    results.push(
+        builder
+            .emit_op(KirOp::BitNot(c3), vec![i32_ty])
+            .unwrap()[0],
+    );
+
+    let binary_f64: Vec<KirOp> = vec![
+        KirOp::FAdd(c_f64, c_f64b),
+        KirOp::FSub(c_f64, c_f64b),
+        KirOp::FMul(c_f64, c_f64b),
+        KirOp::FDiv(c_f64, c_f64b),
+    ];
+    for op in binary_f64 {
+        results.push(builder.emit_op(op, vec![f64_ty]).unwrap()[0]);
+    }
+    results.push(
+        builder
+            .emit_op(KirOp::FNeg(c_f64), vec![f64_ty])
+            .unwrap()[0],
+    );
+    let fcmps: Vec<KirOp> = vec![
+        KirOp::FCmpEq(c_f64, c_f64b),
+        KirOp::FCmpNe(c_f64, c_f64b),
+        KirOp::FCmpLt(c_f64, c_f64b),
+        KirOp::FCmpLe(c_f64, c_f64b),
+        KirOp::FCmpGt(c_f64, c_f64b),
+        KirOp::FCmpGe(c_f64, c_f64b),
+    ];
+    for op in fcmps {
+        results.push(builder.emit_op(op, vec![bool_ty]).unwrap()[0]);
+    }
+    results.push(
+        builder
+            .emit_op(KirOp::FloatToI32Sat(c_f64), vec![i32_ty])
+            .unwrap()[0],
+    );
+    results.push(
+        builder
+            .emit_op(
+                KirOp::IntCast {
+                    val: c_i64,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0],
+    );
+
+    let some = builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: c3,
+                opt_ty: option_ty,
+            },
+            vec![option_ty],
+        )
+        .unwrap()[0];
+    let none = builder
+        .emit_op(KirOp::OptionNone { opt_ty: option_ty }, vec![option_ty])
+        .unwrap()[0];
+    let is_some = builder
+        .emit_op(KirOp::OptionIsSome(some), vec![bool_ty])
+        .unwrap()[0];
+    let unwrapped = builder
+        .emit_op(KirOp::OptionUnwrap(some), vec![i32_ty])
+        .unwrap()[0];
+    results.extend([some, none, is_some, unwrapped]);
+
+    let ok = builder
+        .emit_op(
+            KirOp::ResultOk {
+                ok_val: Some(c3),
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    let errv = builder
+        .emit_op(
+            KirOp::ResultErr {
+                err_val: c1u8,
+                result_ty,
+            },
+            vec![result_ty],
+        )
+        .unwrap()[0];
+    let is_ok = builder
+        .emit_op(KirOp::ResultIsOk(ok), vec![bool_ty])
+        .unwrap()[0];
+    let unw_ok = builder
+        .emit_op(KirOp::ResultUnwrapOk(ok), vec![i32_ty])
+        .unwrap()[0];
+    let unw_err = builder
+        .emit_op(KirOp::ResultUnwrapErr(ok), vec![u8_ty])
+        .unwrap()[0];
+    results.extend([ok, errv, is_ok, unw_ok, unw_err]);
+
+    let slot = builder
+        .emit_op(KirOp::StackSlot { elem_ty: i32_ty }, vec![ptr_i32_mut])
+        .unwrap()[0];
+    results.push(slot);
+    st = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st,
+                ptr: slot,
+                value: c3,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let ld = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: st,
+                ptr: slot,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    results.push(ld[0]);
+    st = ld[1];
+    st = builder
+        .emit_op(
+            KirOp::MemStoreUnaligned {
+                mem: st,
+                ptr: slot,
+                value: c_big32,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let ldu = builder
+        .emit_op(
+            KirOp::MemLoadUnaligned {
+                mem: st,
+                ptr: slot,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    results.push(ldu[0]);
+    st = ldu[1];
+    let slot2 = builder
+        .emit_op(KirOp::StackSlot { elem_ty: i32_ty }, vec![ptr_i32_mut])
+        .unwrap()[0];
+    results.push(slot2);
+    st = builder
+        .emit_op(
+            KirOp::MemCopy {
+                mem: st,
+                dst: slot2,
+                src: slot,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+
+    let sslot = builder
+        .emit_op(
+            KirOp::StackSlot {
+                elem_ty: struct_ty,
+            },
+            vec![struct_ptr_ty],
+        )
+        .unwrap()[0];
+    results.push(sslot);
+    let fp0 = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: sslot,
+                field_index: 0,
+                byte_offset: 0,
+            },
+            vec![ptr_i32_mut],
+        )
+        .unwrap()[0];
+    results.push(fp0);
+    let fp1 = builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr: sslot,
+                field_index: 1,
+                byte_offset: 4,
+            },
+            vec![ptr_i32_mut],
+        )
+        .unwrap()[0];
+    results.push(fp1);
+    st = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st,
+                ptr: fp0,
+                value: c3,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let fld = builder
+        .emit_op(
+            KirOp::MemLoad {
+                mem: st,
+                ptr: fp0,
+            },
+            vec![i32_ty, state_ty],
+        )
+        .unwrap();
+    results.push(fld[0]);
+    st = fld[1];
+
+    let aslot = builder
+        .emit_op(
+            KirOp::StackSlot {
+                elem_ty: array_ty,
+            },
+            vec![array_ptr_ty],
+        )
+        .unwrap()[0];
+    results.push(aslot);
+    let idx = builder.emit_const_int(usize_ty, 0).unwrap();
+    results.push(idx);
+    builder
+        .emit_op(KirOp::BoundsCheck { index: idx, len: idx }, Vec::new())
+        .unwrap();
+    let len_c = builder.emit_const_int(usize_ty, 4).unwrap();
+    results.push(len_c);
+    st = builder
+        .emit_op(
+            KirOp::SliceBoundsCheck {
+                start: idx,
+                end: len_c,
+                len: len_c,
+                inclusive: false,
+                state: st,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let ep = builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr: aslot,
+                index: idx,
+                elem_stride: 4,
+            },
+            vec![ptr_i32_mut],
+        )
+        .unwrap()[0];
+    results.push(ep);
+    let slice_i32_ty = builder.ty(KirType::Slice {
+        elem: i32_ty,
+        mutable: false,
+    });
+    let sl2 = builder
+        .emit_op(
+            KirOp::SliceMake {
+                ptr: ep,
+                len: len_c,
+                slice_ty: slice_i32_ty,
+            },
+            vec![slice_i32_ty],
+        )
+        .unwrap()[0];
+    results.push(sl2);
+    let u8_ptr_ro_ty = builder.ty(KirType::Ptr {
+        pointee: u8_ty,
+        mutable: false,
+    });
+    let sptr2 = builder
+        .emit_op(KirOp::SlicePtr(slc), vec![u8_ptr_ro_ty])
+        .unwrap()[0];
+    results.push(sptr2);
+    let slen = builder
+        .emit_op(KirOp::SliceLen(slc), vec![usize_ty])
+        .unwrap()[0];
+    results.push(slen);
+
+    let uslot = builder
+        .emit_op(
+            KirOp::StackSlot {
+                elem_ty: union_ty,
+            },
+            vec![union_ptr_ty],
+        )
+        .unwrap()[0];
+    results.push(uslot);
+    let tagv = builder.emit_const_int(u8_ty, 2).unwrap();
+    results.push(tagv);
+    let tptr = builder
+        .emit_op(KirOp::TagPtr { base_ptr: uslot }, vec![tag_ptr_ty])
+        .unwrap()[0];
+    results.push(tptr);
+    st = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st,
+                ptr: tptr,
+                value: tagv,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+    let vfp = builder
+        .emit_op(
+            KirOp::VariantFieldPtr {
+                base_ptr: uslot,
+                variant_index: 2,
+                field_index: 1,
+                byte_offset: 8,
+            },
+            vec![ptr_i32_mut],
+        )
+        .unwrap()[0];
+    results.push(vfp);
+    st = builder
+        .emit_op(
+            KirOp::MemStore {
+                mem: st,
+                ptr: vfp,
+                value: c3,
+            },
+            vec![state_ty],
+        )
+        .unwrap()[0];
+
+    let cond = builder
+        .emit_op(KirOp::CmpSlt(c3, c_big32), vec![bool_ty])
+        .unwrap()[0];
+    results.push(cond);
+    let gx = builder.alloc_value(i32_ty);
+    let greg = builder.begin_region(vec![gx]).unwrap();
+    let gzero = builder.emit_const_int(i32_ty, 0).unwrap();
+    let gneg = builder
+        .emit_op(KirOp::SubWrap(gzero, gx), vec![i32_ty])
+        .unwrap()[0];
+    builder.finish_region(greg, vec![gneg]).unwrap();
+    let ex = builder.alloc_value(i32_ty);
+    let ereg = builder.begin_region(vec![ex]).unwrap();
+    builder.finish_region(ereg, vec![ex]).unwrap();
+    let gres = builder
+        .emit_gamma(cond, vec![c3], vec![greg, ereg], vec![i32_ty])
+        .unwrap();
+    results.push(gres[0]);
+
+    let t_one = builder.emit_const_int(i32_ty, 1).unwrap();
+    results.push(t_one);
+    let bn = builder.alloc_value(i32_ty);
+    let ba = builder.alloc_value(i32_ty);
+    let body = builder.begin_region(vec![bn, ba]).unwrap();
+    let inc = builder
+        .emit_op(KirOp::AddWrap(bn, t_one), vec![i32_ty])
+        .unwrap()[0];
+    let bcond = builder
+        .emit_op(KirOp::CmpSlt(inc, c_big32), vec![bool_ty])
+        .unwrap()[0];
+    builder.finish_region(body, vec![inc, ba, bcond]).unwrap();
+    let tres = builder
+        .emit_theta(vec![c_big32, c3], body, 2, vec![i32_ty, i32_ty])
+        .unwrap();
+    results.extend(tres);
+
+    let callr = builder
+        .emit_call(helper, vec![c3, c_big32], vec![i32_ty])
+        .unwrap();
+    results.push(callr[0]);
+    let fa = builder
+        .emit_op(KirOp::FuncAddr { callee: helper }, vec![func_ptr_ty])
+        .unwrap()[0];
+    results.push(fa);
+    let cir = builder
+        .emit_op(
+            KirOp::CallIndirect {
+                sig: helper_sig,
+                fn_ptr: fa,
+                args: vec![c3, c_big32],
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    results.push(cir);
+    let ext_r = builder
+        .emit_op(
+            KirOp::ExternCall {
+                callee: ext,
+                args: vec![c3],
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    results.push(ext_r);
+    let gda = builder
+        .emit_op(
+            KirOp::GlobalDataAddr {
+                delta: aligned_delta,
+            },
+            vec![global_ptr_ty],
+        )
+        .unwrap()[0];
+    results.push(gda);
+    let pn = builder
+        .emit_op(KirOp::PtrNull { ptr_ty: ptr_i32_mut }, vec![ptr_i32_mut])
+        .unwrap()[0];
+    results.push(pn);
+    let isn = builder
+        .emit_op(KirOp::PtrIsNull(pn), vec![bool_ty])
+        .unwrap()[0];
+    results.push(isn);
+    let pc = builder
+        .emit_op(
+            KirOp::PtrCast {
+                ptr: slot,
+                dst_ptr_ty: ptr_i32_ro,
+            },
+            vec![ptr_i32_ro],
+        )
+        .unwrap()[0];
+    results.push(pc);
+
+    st = builder
+        .emit_op(KirOp::OpaqueBarrier(st), vec![state_ty])
+        .unwrap()[0];
+    builder.emit_op(KirOp::Consume(st), Vec::new()).unwrap();
+    builder
+        .emit_op(KirOp::Trap { code: 7 }, Vec::new())
+        .unwrap();
+
+    builder.finish_region(mreg, results.clone()).unwrap();
+    let result_tys: Vec<crate::types::KirTypeId> = results
+        .iter()
+        .map(|value| builder.value_type(*value).unwrap())
+        .collect();
+    let main_sig = builder.ty_fn_sig(vec![state_ty, slice_ptr_ty, slice_ty], result_tys);
+    let main_draft = builder.begin_lambda("main", main_sig, CallingConv::Kor);
+    let _main = builder.finish_lambda(main_draft, mreg);
+
+    let mut omega = builder.finish();
+    omega.abi_version = KBC3_ABI_VERSION;
+
+    let bytes3 = emit_kbc3(&omega, u64::MAX).unwrap();
+    assert_eq!(&bytes3[..4], b"KBC3");
+    assert_eq!(get_u16(&bytes3, 4).unwrap(), 3);
+    let decoded3 = decode_kbc(&bytes3).unwrap();
+    assert_eq!(decoded3.omega, omega);
+    assert!(crate::verify::verify_module(&decoded3.omega, u64::MAX).is_ok());
+
+    let mut omega2 = omega.clone();
+    omega2.abi_version = KBC_ABI_VERSION;
+    let bytes2 = emit_kbc(&omega2, u64::MAX).unwrap();
+    assert_eq!(&bytes2[..4], b"KBC2");
+    assert!(
+        bytes3.len() < bytes2.len(),
+        "KBC3 ({} B) must be smaller than KBC2 ({} B)",
+        bytes3.len(),
+        bytes2.len()
+    );
+    let decoded2 = decode_kbc(&bytes2).unwrap();
+    assert_eq!(decoded2.omega, omega2);
+    assert_eq!(
+        crate::text::emit_text(&decoded3.omega),
+        crate::text::emit_text(&decoded2.omega)
+    );
 }

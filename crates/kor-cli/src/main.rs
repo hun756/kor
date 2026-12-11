@@ -679,8 +679,9 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
     };
     let hash = summary.content_hash.to_string();
     let prefix = hash.get(..12).unwrap_or(hash.as_str());
+    let magic = std::str::from_utf8(&decoded.header.magic).unwrap_or("KBC?");
     println!(
-        "OK: KBC2 verified ({} lambdas, blake3:{})",
+        "OK: {magic} verified ({} lambdas, blake3:{})",
         summary.lambda_count, prefix
     );
     ExitCode::SUCCESS
@@ -815,7 +816,7 @@ fn render_kbc_error(error: &KbcError, path: &str) {
         KbcError::MalformedHeader(message) => (DiagCode::KbcMalformedHeader, message.clone()),
         KbcError::ChecksumMismatch => (
             DiagCode::KbcChecksumOrCapMismatch,
-            "KBC2 checksum mismatch".into(),
+            "KBC checksum mismatch".into(),
         ),
         KbcError::Verify(errors) => (
             errors
