@@ -73,11 +73,11 @@ impl<'a> Reader<'a> {
 
     pub(super) fn uleb32(&mut self) -> Result<u32, KbcError> {
         // Single-byte fast path (Sprint 32A): most ids/counts fit one byte.
-        if let Some(&byte) = self.bytes.get(self.position) {
-            if byte & 0x80 == 0 {
-                self.position += 1;
-                return Ok(u32::from(byte));
-            }
+        if let Some(&byte) = self.bytes.get(self.position)
+            && byte & 0x80 == 0
+        {
+            self.position += 1;
+            return Ok(u32::from(byte));
         }
         let mut result: u32 = 0;
         let mut shift: u32 = 0;
