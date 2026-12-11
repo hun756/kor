@@ -536,6 +536,27 @@ export func intBitWidth(c: BCtx, ty: TyId): u32 => switch kindOf(c, ty) {
 export func isPtrTy(c: BCtx, ty: TyId): bool => kindOf(c, ty) == .Ptr // `tyCompatible` refuses Array-for-Array because the element length is not part
 
 // of the pooled node, so an array literal would read as a mismatch.
+// Whether `itemIdx` (or any superclass of it) conforms to `ifaceItem`
+// through a `: I` conformance edge recorded during scan.
+func conformsToItem(prog: SemaProgram, itemIdx: u32, ifaceItem: u32): bool {
+    let cur: u32 = itemIdx
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < prog.items.len() && hops < 64 {
+        let owners = prog.conformOwner.asSlice()
+        let ifaces = prog.conformIface.asSlice()
+        for i in 0..owners.len {
+            if owners[i] == cur && i < ifaces.len {
+                let tgt = findTypeItem(prog, prog.items.asSlice()[cur.toUsize()].modIdx, ifaces[i])
+                if tgt == ifaceItem {
+                    return true
+                }
+            }
+        }
+        cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
+        hops += 1
+    }
+    return false
+}
 export func compat(inout prog: SemaProgram, c: BCtx, expected: TyId, actual: TyId): bool {
     if expected == actual {
         return true
@@ -561,6 +582,9 @@ export func compat(inout prog: SemaProgram, c: BCtx, expected: TyId, actual: TyI
         }
         return compat(inout prog, c, en.inner, an.inner)
     }
+    if ek == .Ptr && (ak == .Aggregate || ak == .GenericApp) {
+        return compat(inout prog, c, poolGet(c, expected).inner, actual)
+    }
     if ek == .Aggregate && ak == .Aggregate {
         const eItem = poolGet(c, expected).data
         const aItem = poolGet(c, actual).data
@@ -574,7 +598,23 @@ export func compat(inout prog: SemaProgram, c: BCtx, expected: TyId, actual: TyI
             if (eKind == HirItemKind.Class || eKind == HirItemKind.LinearClass) && aKind == eKind {
                 return true
             }
+            if eKind == HirItemKind.Interface && conformsToItem(prog, aItem, eItem) {
+                return true
+            }
         }
+    }
+    if ek == .Poly {
+        let ifaceItem = poolGet(c, expected).data
+        if ak == .Poly {
+            return poolGet(c, actual).data == ifaceItem
+        }
+        if ak == .Aggregate || ak == .GenericApp {
+            let aItem2 = poolGet(c, actual).data
+            if aItem2.toUsize() < prog.items.len() {
+                return conformsToItem(prog, aItem2, ifaceItem)
+            }
+        }
+        return false
     }
     return tyCompatible(prog.pool, expected, actual)
 }
@@ -1232,7 +1272,7 @@ export func ownerItemOf(c: BCtx, ty: TyId): u32 {
         return NO_ITEM
     }
     const n = poolGet(c, ty)
-    if n.kind == .Aggregate || n.kind == TyKind.Enum || n.kind == .GenericApp {
+    if n.kind == .Aggregate || n.kind == TyKind.Enum || n.kind == .GenericApp || n.kind == .Poly {
         return n.data
     }
     return NO_ITEM

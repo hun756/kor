@@ -30,6 +30,8 @@ import kir.ctx {
     enumIsTagged,
     f64Of,
     findTypeItem,
+    fieldTypeAt,
+    methodItemOf,
     isAggregateKir,
     isUnitItem,
     kindToTag,
@@ -413,6 +415,185 @@ export func vtableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: 
     return plainStructTyOf(inout m, vName, fields)
 }
 
+// Fat-pointer representation of poly<I>: a synthetic 2-field struct
+// { data: ptr<ifaceStruct>, vtable: ptr.ro<u8> } (16 bytes). Deduped by
+// (iface nameSym, field shape); registered in aggByKirTy under the iface
+// item so receiver owner derivation resolves to the interface.
+func polyFatStructTyOf(inout m: KirModule, inout c: LCtx, ifaceItem: u32): u32 ! Alloc {
+    if ifaceItem.toUsize() >= c.items.len {
+        return NO_TY
+    }
+    let ifaceStruct = structTyOf(inout m, inout c, ifaceItem)
+    if ifaceStruct == NO_TY {
+        return NO_TY
+    }
+    let dataTy = internPtr(inout m, ifaceStruct, true)
+    let vtTy = internPtr(inout m, u8Of(c), false)
+    let it = c.items[ifaceItem.toUsize()]
+    for ti in 0..m.types.len() {
+        let tr = m.types.asSlice()[ti]
+        if tr.tag == KTY_STRUCT && tr.nameSym == it.nameSym && tr.listACount == 2 {
+            let f0 = fieldTypeAt(m, ti.toU32(), 0)
+            let f1 = fieldTypeAt(m, ti.toU32(), 1)
+            if f0 == dataTy && f1 == vtTy {
+                return ti.toU32()
+            }
+        }
+    }
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(dataTy)
+    fields.push(vtTy)
+    let fatTy = plainStructTyOf(inout m, it.nameSym, fields)
+    let _ = c.aggByKirTy.insert(fatTy, ifaceItem)
+    return fatTy
+}
+
+func ifaceMethodCount(c: LCtx, ifaceItem: u32): u32 {
+    let n: u32 = 0
+    for i in 0..c.items.len {
+        let it = c.items[i]
+        if it.ownerItemIdx == ifaceItem && it.kind == HirItemKind.Func {
+            n += 1
+        }
+    }
+    return n
+}
+
+func ifaceMethodAt(c: LCtx, ifaceItem: u32, slotIdx: u32): u32 {
+    let seen: u32 = 0
+    for i in 0..c.items.len {
+        let it = c.items[i]
+        if it.ownerItemIdx == ifaceItem && it.kind == HirItemKind.Func {
+            if seen == slotIdx {
+                return i.toU32()
+            }
+            seen += 1
+        }
+    }
+    return NO_ITEM
+}
+
+export func ifaceMethodIndex(c: LCtx, ifaceItem: u32, methodItem: u32): u32 {
+    let seen: u32 = 0
+    for i in 0..c.items.len {
+        let it = c.items[i]
+        if it.ownerItemIdx == ifaceItem && it.kind == HirItemKind.Func {
+            if i.toU32() == methodItem {
+                return seen
+            }
+            seen += 1
+        }
+    }
+    return NO_ITEM
+}
+
+func polyVTableNameSym(inout interner: Interner, c: LCtx, concreteItem: u32, ifaceItem: u32): u32 ! Alloc {
+    let cit = c.items[concreteItem.toUsize()]
+    let iit = c.items[ifaceItem.toUsize()]
+    let nb = StrBuf.new()
+    defer {
+        (move nb).free()
+    }
+    nb.pushStr("VTable_")
+    nb.pushStr(interner.resolve(cit.nameSym))
+    nb.pushStr("_")
+    nb.pushStr(interner.resolve(iit.nameSym))
+    return interner.intern(nb.asStr())
+}
+
+// The iface-keyed vtable layout type for poly dispatch: [size, align,
+// destroyFn, one fn slot per interface method in declaration order].
+export func polyVTableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: Interner, ifaceItem: u32): u32 ! Alloc {
+    let iit = c.items[ifaceItem.toUsize()]
+    let slotCount = ifaceMethodCount(c, ifaceItem)
+    let nb = StrBuf.new()
+    defer {
+        (move nb).free()
+    }
+    nb.pushStr("VTable_")
+    nb.pushStr(interner.resolve(iit.nameSym))
+    nb.pushStr("_poly")
+    let vName = interner.intern(nb.asStr())
+    for ti in 0..m.types.len() {
+        let tr = m.types.asSlice()[ti]
+        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == 3 + slotCount {
+            return ti.toU32()
+        }
+    }
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(usizeOf(c))
+    fields.push(usizeOf(c))
+    fields.push(fnPtrTyOf(inout m, c, NO_ITEM))
+    let si: u32 = 0
+    while si < slotCount {
+        let mItem = ifaceMethodAt(c, ifaceItem, si)
+        fields.push(fnPtrTyOf(inout m, c, mItem))
+        si += 1
+    }
+    return plainStructTyOf(inout m, vName, fields)
+}
+
+// The concrete class's poly<I> vtable delta: same header layout as class
+// vtables, slots resolved through the concrete class's method table.
+export func ensurePolyVTable(inout m: KirModule, inout c: LCtx, inout interner: Interner, concreteItem: u32, ifaceItem: u32): u32 ! Alloc {
+    let vName = polyVTableNameSym(inout interner, c, concreteItem, ifaceItem)
+    let found = m.rodataFind(vName)
+    if found != NONE_INDEX {
+        return found
+    }
+    let sty = structTyOf(inout m, inout c, concreteItem)
+    let lay = layoutOf(inout m, sty)
+    let bytes = List<u8>.new()
+    defer {
+        (move bytes).free()
+    }
+    pushU64Le(inout bytes, lay.size.toU64())
+    pushU64Le(inout bytes, lay.align.toU64())
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let lams = List<u32>.new()
+    defer {
+        (move lams).free()
+    }
+    let dItem = findDestroyChain(c, concreteItem, interner.intern("__destroy"))
+    if dItem != NO_ITEM {
+        let dLam = lambdaOf(c, dItem)
+        if dLam != NO_VAL {
+            offs.push(16)
+            lams.push(dLam)
+        }
+    }
+    let zero64: u64 = 0
+    pushU64Le(inout bytes, zero64)
+    let slotCount = ifaceMethodCount(c, ifaceItem)
+    let si: u32 = 0
+    while si < slotCount {
+        let dm = ifaceMethodAt(c, ifaceItem, si)
+        let lam = NO_VAL
+        if dm != NO_ITEM {
+            let cm = methodItemOf(c, concreteItem, c.items[dm.toUsize()].nameSym)
+            if cm != NO_ITEM {
+                lam = lambdaOf(c, cm)
+            }
+        }
+        if lam != NO_VAL {
+            offs.push(24 + si * 8)
+            lams.push(lam)
+        }
+        pushU64Le(inout bytes, zero64)
+        si += 1
+    }
+    return m.rodataInternAligned(vName, bytes.asSlice(), 8, offs.asSlice(), lams.asSlice())
+}
+
 export func kirStructHasHeader(inout m: KirModule, inout c: LCtx, classItem: u32): bool ! Alloc {
     if classItem.toUsize() >= c.items.len {
         return false
@@ -772,6 +953,9 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
     if n.kind == .FnType {
         return internPtr(inout m, i32Of(c), true)
     }
+    if n.kind == .Poly {
+        return polyFatStructTyOf(inout m, inout c, n.data)
+    }
     return NO_TY
 }
 
@@ -841,6 +1025,13 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
     }
     if n.kind == .FnType {
         return internPtr(inout m, i32Of(c), true)
+    }
+    if n.kind == .Poly {
+        const fatTy = polyFatStructTyOf(inout m, inout c, n.data)
+        if fatTy == NO_TY {
+            return NO_TY
+        }
+        return internPtr(inout m, fatTy, true)
     }
     return NO_TY
 }
@@ -1046,7 +1237,8 @@ export func declKind(c: LCtx, id: TyId): u32 ! Alloc {
     }
     return switch n.kind {
         .Aggregate,
-        .GenericApp => D_AGGREGATE
+        .GenericApp,
+        .Poly => D_AGGREGATE
         .Option => D_OPTION
         .Slice => D_SLICE
         .Array => D_ARRAY
@@ -1150,6 +1342,8 @@ export func declShape(inout m: KirModule, inout c: LCtx, id: TyId): VarDecl ! Al
         }
         const st = if resolved != TY_NONE && c.pool.get(resolved).kind == .GenericApp {
             genericAppStructKir(c, resolved)
+        } else if resolved != TY_NONE && c.pool.get(resolved).kind == .Poly {
+            polyFatStructTyOf(inout m, inout c, c.pool.get(resolved).data)
         } else {
             structTyOf(inout m, inout c, declOwner(inout c, id))
         }
