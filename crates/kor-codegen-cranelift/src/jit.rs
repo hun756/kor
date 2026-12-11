@@ -97,11 +97,8 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     }
     let mut module = JITModule::new(builder);
     let declared = declare_lambdas(&mut module, omega)?;
-    let (func_ids, signatures, tail_set) = (
-        declared.func_ids,
-        declared.signatures,
-        declared.tail_set,
-    );
+    let (func_ids, signatures, tail_set) =
+        (declared.func_ids, declared.signatures, declared.tail_set);
     let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set)?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;
@@ -237,11 +234,30 @@ fn b3_permute(m: &mut [u32; 16]) {
     *m = out;
 }
 
-fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+fn b3_compress(
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
     let mut state = [
-        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
-        counter as u32, (counter >> 32) as u32, block_len, flags,
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        B3_IV[0],
+        B3_IV[1],
+        B3_IV[2],
+        B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
     ];
     let mut msg = *block;
     for _ in 0..7 {
@@ -266,7 +282,13 @@ struct B3Output {
 
 impl B3Output {
     fn chaining_value(&self) -> [u32; 8] {
-        let out = b3_compress(&self.input_cv, &self.block, self.counter, self.block_len, self.flags);
+        let out = b3_compress(
+            &self.input_cv,
+            &self.block,
+            self.counter,
+            self.block_len,
+            self.flags,
+        );
         out[..8].try_into().unwrap_or([0; 8])
     }
     fn root_digest(&self) -> [u8; 32] {
@@ -310,10 +332,8 @@ impl B3Chunk {
         while !input.is_empty() {
             if self.buf_len == 64 {
                 let mut block = [0u32; 16];
-                for i in 0..16 {
-                    block[i] = u32::from_le_bytes(
-                        self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]),
-                    );
+                for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
+                    *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
                 }
                 let start_flag = if self.blocks == 0 { B3_CHUNK_START } else { 0 };
                 let out = b3_compress(&self.cv, &block, self.chunk_counter, 64, start_flag);
@@ -334,8 +354,8 @@ impl B3Chunk {
             flags |= B3_CHUNK_START;
         }
         let mut block = [0u32; 16];
-        for i in 0..16 {
-            block[i] = u32::from_le_bytes(self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+        for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
+            *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
         }
         B3Output {
             input_cv: self.cv,
@@ -430,7 +450,6 @@ unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i
         Err(_) => 0,
     }
 }
-
 
 static JIT_ARGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
@@ -884,9 +903,9 @@ impl B3Chunk {
         while !input.is_empty() {
             if self.buf_len == 64 {
                 let mut block = [0u32; 16];
-                for i in 0..16 {
-                    block[i] = u32::from_le_bytes(
-                        self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]),
+                for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
+                    *word = u32::from_le_bytes(
+                        chunk.try_into().unwrap_or([0; 4]),
                     );
                 }
                 let start_flag = if self.blocks == 0 { B3_CHUNK_START } else { 0 };
@@ -908,8 +927,8 @@ impl B3Chunk {
             flags |= B3_CHUNK_START;
         }
         let mut block = [0u32; 16];
-        for i in 0..16 {
-            block[i] = u32::from_le_bytes(self.buf[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]));
+        for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
+            *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
         }
         B3Output {
             input_cv: self.cv,
@@ -1215,8 +1234,8 @@ mod tests {
         let digest = super::blake3_hash(&[]);
         let expected: [u8; 32] = [
             0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
-            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4,
-            0x1f, 0x32, 0x62,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+            0xe4, 0x1f, 0x32, 0x62,
         ];
         assert_eq!(digest, expected);
     }
