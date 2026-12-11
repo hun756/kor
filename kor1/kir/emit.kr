@@ -79,6 +79,8 @@ import syntax.parser_core {
     tokIs
 }
 
+import syntax.kind { TokKind }
+
 import kir.layout {
     alignUp,
     fieldOffsetOf,
@@ -1665,6 +1667,74 @@ export func allocSsaSlot(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32, v
     return idx
 }
 
+// Sprint 31 §4.2: token scan deciding whether a `const` local's uses stay
+// inside its declaration segment. Returns true (unsafe for direct SSA) when
+// the name is read inside a nested block (depth > decl), after a segment
+// breaker keyword (if/while/for/switch/return/throw/catch/... create
+// Gamma/Theta segments whose joins cannot reference pre-segment values), or
+// anywhere the scan cannot prove safety. A same-name redeclaration stops
+// the scan: later uses bind to the new declaration.
+export func constEscapesBlock(mv: ModView, stmtId: u32, nameSym: u32): bool {
+    const node = mv.nodes[stmtId.toUsize()]
+    let ti = node.firstTok
+    let foundName: bool = false
+    while ti < mv.toks.len {
+        let tk = mv.toks[ti]
+        if tk.kind == TokKind.Ident && tk.sym == nameSym {
+            foundName = true
+            ti += 1
+            break
+        }
+        ti += 1
+    }
+    if !foundName {
+        return true
+    }
+    let depth: i32 = 0
+    let seenBreaker: bool = false
+    let prevDot: bool = false
+    while ti < mv.toks.len {
+        let t = mv.toks[ti]
+        if t.kind == TokKind.Whitespace || t.kind == TokKind.Newline || t.kind == TokKind.LineComment || t.kind == TokKind.DocComment || t.kind == TokKind.BlockComment {
+            ti += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, ti, "{") {
+            depth += 1
+            prevDot = false
+            ti += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, ti, "}") {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            prevDot = false
+            ti += 1
+            continue
+        }
+        if depth == 0 && (tokIs(mv.src, mv.toks, ti, "let") || tokIs(mv.src, mv.toks, ti, "const")) {
+            let nx = ti + 1
+            skipTrivia(mv.toks, inout nx)
+            if nx < mv.toks.len && mv.toks[nx].kind == TokKind.Ident && mv.toks[nx].sym == nameSym {
+                return false
+            }
+        }
+        if depth == 0 && (tokIs(mv.src, mv.toks, ti, "if") || tokIs(mv.src, mv.toks, ti, "while") || tokIs(mv.src, mv.toks, ti, "for") || tokIs(mv.src, mv.toks, ti, "switch") || tokIs(mv.src, mv.toks, ti, "return") || tokIs(mv.src, mv.toks, ti, "throw") || tokIs(mv.src, mv.toks, ti, "break") || tokIs(mv.src, mv.toks, ti, "continue") || tokIs(mv.src, mv.toks, ti, "defer") || tokIs(mv.src, mv.toks, ti, "errdefer") || tokIs(mv.src, mv.toks, ti, "okdefer") || tokIs(mv.src, mv.toks, ti, "catch") || tokIs(mv.src, mv.toks, ti, "try") || tokIs(mv.src, mv.toks, ti, "func") || tokIs(mv.src, mv.toks, ti, "loop") || tokIs(mv.src, mv.toks, ti, "become") || tokIs(mv.src, mv.toks, ti, "guard") || tokIs(mv.src, mv.toks, ti, "&&") || tokIs(mv.src, mv.toks, ti, "||") || tokIs(mv.src, mv.toks, ti, "?.")) {
+            seenBreaker = true
+        }
+        if t.kind == TokKind.Ident && t.sym == nameSym && !prevDot {
+            if depth > 0 || seenBreaker {
+                return true
+            }
+        }
+        prevDot = tokIs(mv.src, mv.toks, ti, ".")
+        ti += 1
+    }
+    return false
+}
+
 export func isConstVarStmt(mv: ModView, stmtId: u32): bool {
     const node = mv.nodes[stmtId.toUsize()]
     let ti0 = node.firstTok
@@ -1684,22 +1754,30 @@ export func tryConstSsaSlot(
     nameSym: u32,
     ty: u32,
     init: EVal,
-    declSema0: u32
+    declSema0: u32,
+    mv: ModView,
+    stmtId: u32
 ): u32 ! Alloc {
     if !isScalarOrPtrKirTy(m, ty) {
         return NO_SLOT
     }
-    // Literal-only: a non-constant SSA value defined before a Gamma cannot
-    // be referenced after the join (or from a branch region) by the Rust
-    // Cranelift lowering. Constant nodes are rematerialized/deduped by the
-    // codegen, so literal consts are safe to read anywhere.
-    if init.lit != LIT_INT && init.lit != LIT_BOOL {
-        return NO_SLOT
-    }
-    // Only root-region declarations: a const declared inside a branch
-    // region is not defined on sibling paths, so neither direct reads nor
-    // a spill store in another region may reference its initializing value.
-    if curRegion(c) != c.rootRegion {
+    // Sprint 31 §4.2: computed initializers are SSA-eligible too, but only
+    // when every use stays in the declaration segment (constEscapesBlock).
+    // A computed value defined before a Gamma cannot be referenced after
+    // the join by the Rust Cranelift lowering; the stamp checks at read
+    // sites remain as a safety net. Literal consts keep the wider contract:
+    // they are rematerialized/deduped by the codegen, so the scan is only
+    // required for computed initializers... except branch-region literals,
+    // which the scan also covers conservatively.
+    let literalInit: bool = init.lit == LIT_INT || init.lit == LIT_BOOL
+    if literalInit {
+        if curRegion(c) != c.rootRegion && constEscapesBlock(mv, stmtId, nameSym) {
+            return NO_SLOT
+        }
+    } else if curRegion(c) != c.rootRegion || constEscapesBlock(mv, stmtId, nameSym) {
+        // Computed values additionally require a root-region declaration:
+        // a computed initializer inside a guard/branch region both ends up
+        // referenced from sibling segments (sys_fs__readFile, intern).
         return NO_SLOT
     }
     let initV0 = coerce(inout m, inout c, init, ty)
