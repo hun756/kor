@@ -87,7 +87,12 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         builder.symbol(name, address);
     }
     let mut module = JITModule::new(builder);
-    let (func_ids, signatures, tail_set) = declare_lambdas(&mut module, omega)?;
+    let declared = declare_lambdas(&mut module, omega)?;
+    let (func_ids, signatures, tail_set) = (
+        declared.func_ids,
+        declared.signatures,
+        declared.tail_set,
+    );
     let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set)?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;

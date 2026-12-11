@@ -41,7 +41,12 @@ pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimin
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     let mut module = ObjectModule::new(builder);
     let started = Instant::now();
-    let (func_ids, signatures, tail_set) = declare_lambdas(&mut module, omega)?;
+    let declared = declare_lambdas(&mut module, omega)?;
+    let (func_ids, signatures, tail_set) = (
+        declared.func_ids,
+        declared.signatures,
+        declared.tail_set,
+    );
     timings.declare_ms = elapsed_ms(started);
     let started = Instant::now();
     let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set)?;

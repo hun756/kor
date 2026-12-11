@@ -98,17 +98,16 @@ fn lambda_call_conv(
     }
 }
 
+pub(crate) struct DeclareOut {
+    pub func_ids: Vec<FuncId>,
+    pub signatures: Vec<cranelift_codegen::ir::Signature>,
+    pub tail_set: std::collections::HashSet<usize>,
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
-) -> Result<
-    (
-        Vec<FuncId>,
-        Vec<cranelift_codegen::ir::Signature>,
-        std::collections::HashSet<usize>,
-    ),
-    CodegenError,
-> {
+) -> Result<DeclareOut, CodegenError> {
     let call_conv = module.isa().default_call_conv();
     let tail_set = tail_cc_set(omega);
     let pointer_type = module.target_config().pointer_type();
@@ -123,7 +122,11 @@ pub(crate) fn declare_lambdas<M: Module>(
         ids.push(id);
         signatures.push(signature);
     }
-    Ok((ids, signatures, tail_set))
+    Ok(DeclareOut {
+        func_ids: ids,
+        signatures,
+        tail_set,
+    })
 }
 
 /// Immutable catalog shared by all lowering workers (Sprint 32A): function
