@@ -30,7 +30,7 @@ import sema.model { SemaProgram }
 import sema.scan { ingestModule }
 import sema.check { checkWorkspace }
 import sema.body { checkModuleBodies }
-import kir.types { KOP_MEM_COPY, KirModule }
+import kir.types { KOP_CALL_INDIRECT, KOP_MEM_COPY, KirModule }
 import kir.lower { lowerProgramToKir }
 import kir.ctx { ModView }
 import kir.encode { encodeKbc2 }
@@ -1228,6 +1228,105 @@ func checkEmplaceZeroCopy(inout interner: Interner): i32 ! Alloc {
     return 0
 }
 
+func countIndirectCalls(kir: KirModule): u32 {
+    let n: u32 = 0
+    for i in 0..kir.nodes.len() {
+        if kir.nodes.asSlice()[i].op == KOP_CALL_INDIRECT {
+            n += 1
+        }
+    }
+    return n
+}
+
+func emitSnippetIndirectCount(src: Str, inout interner: Interner, inout outCount: u32): i32 ! Alloc {
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    const kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    outCount = countIndirectCalls(kir)
+    return 0
+}
+
+// Sprint 28B-2: sealed hierarchies devirtualize to direct calls on
+// concretely-typed receivers (0 indirect), while open-class and poly<I>
+// base-typed receivers dispatch through the vtable (>= 1 indirect).
+func checkSealedDevirtAndVTable(inout interner: Interner): i32 ! Alloc {
+    const srcS = "module sealedself\nsealed class Shape {\n    export virtual func area(): i32 => 0\n}\nfinal class Circle : Shape {\n    r: i32\n    export init(r: i32) { this.r = r }\n    export override func area(): i32 => this.r * this.r\n}\nexport func main(): i32 {\n    let c = Circle(5)\n    return c.area()\n}\n"
+    let sealedCount: u32 = 0
+    let rcS = emitSnippetIndirectCount(srcS, inout interner, inout sealedCount)
+    if rcS != 0 {
+        return 90 + rcS
+    }
+    if sealedCount != 0 {
+        return 91
+    }
+    const srcO = "module openself\nopen class Animal {\n    legs: i32\n    export init(legs: i32) { this.legs = legs }\n    export virtual func sound(): i32 => 1\n}\nfinal class Dog : Animal {\n    export init() { super.init(9) }\n    export override func sound(): i32 => 7\n}\nfunc callIt(a: Animal): i32 => a.sound()\nexport func main(): i32 { return callIt(Dog()) }\n"
+    let openCount: u32 = 0
+    let rcO = emitSnippetIndirectCount(srcO, inout interner, inout openCount)
+    if rcO != 0 {
+        return 190 + rcO
+    }
+    if openCount == 0 {
+        return 92
+    }
+    const srcP = "module polyself\ninterface I {\n    func ping(): i32\n}\nclass Impl : I {\n    v: i32\n    export init() { this.v = 3 }\n    export func ping(): i32 => this.v\n}\nfunc takeP(p: poly<I>): i32 => p.ping()\nexport func main(): i32 { return takeP(Impl()) }\n"
+    let polyCount: u32 = 0
+    let rcP = emitSnippetIndirectCount(srcP, inout interner, inout polyCount)
+    if rcP != 0 {
+        return 290 + rcP
+    }
+    if polyCount == 0 {
+        return 93
+    }
+    return 0
+}
+
 func selftest(): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
@@ -1269,6 +1368,9 @@ func selftest(): i32 ! Alloc + Fs + Io {
     }
     if checkEmplaceZeroCopy(inout interner) != 0 {
         return 99
+    }
+    if checkSealedDevirtAndVTable(inout interner) != 0 {
+        return 97
     }
     const hcResult = checkHierarchicalCst(inout interner)
     if hcResult != 0 {
