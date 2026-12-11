@@ -813,6 +813,7 @@ export func emitGamma(
     r1: u32,
     r2: u32
 ): u32 ! Alloc {
+    c.gammaSeq += 1
     const l1s = m.nodeOperands.len().toU32()
     m.nodeOperands.push(in0)
     const l2s = m.nodeOperands.len().toU32()
@@ -908,6 +909,7 @@ export func emitTheta(
     r1: u32,
     r2: u32
 ): u32 ! Alloc {
+    c.gammaSeq += 1
     const l1s = m.nodeOperands.len().toU32()
     m.nodeOperands.push(init0)
     return emitN(
@@ -1620,15 +1622,18 @@ export func allocSsaSlot(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32, v
     if val == NO_VAL {
         return NO_SLOT
     }
-    const ptrTy = internPtr(inout m, ty, true)
     const idx = c.slotCount
+    const declRegion = curRegion(c)
     listPut(inout c.slotSym, idx, sym)
     listPut(inout c.slotTy, idx, ty)
-    listPut(inout c.slotPtrTy, idx, ptrTy)
+    // slotPtrTy doubles as the declaration-region stamp for SSA slots:
+    // reads in another region spill instead of referencing the value.
+    listPut(inout c.slotPtrTy, idx, declRegion)
     listPut(inout c.slotPtr, idx, NO_VAL)
     listPut(inout c.slotKind, idx, SK_SSA)
     listPut(inout c.slotAux, idx, val)
-    listPut(inout c.slotAuxTy, idx, NO_TY)
+    // slotAuxTy doubles as the gammaSeq stamp for SSA slots (see slotEVal).
+    listPut(inout c.slotAuxTy, idx, c.gammaSeq)
     listPut(inout c.slotDecl, idx, NO_TY)
     c.slotCount = idx + 1
     return idx
@@ -1656,6 +1661,19 @@ export func tryConstSsaSlot(
     declSema0: u32
 ): u32 ! Alloc {
     if !isScalarOrPtrKirTy(m, ty) {
+        return NO_SLOT
+    }
+    // Literal-only: a non-constant SSA value defined before a Gamma cannot
+    // be referenced after the join (or from a branch region) by the Rust
+    // Cranelift lowering. Constant nodes are rematerialized/deduped by the
+    // codegen, so literal consts are safe to read anywhere.
+    if init.lit != LIT_INT && init.lit != LIT_BOOL {
+        return NO_SLOT
+    }
+    // Only root-region declarations: a const declared inside a branch
+    // region is not defined on sibling paths, so neither direct reads nor
+    // a spill store in another region may reference its initializing value.
+    if curRegion(c) != c.rootRegion {
         return NO_SLOT
     }
     let initV0 = coerce(inout m, inout c, init, ty)
@@ -1723,8 +1741,11 @@ export func slotPtrFor(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
 export func loadSlotIdx(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
     if slotKindOf(c, i) == SK_SSA {
         const aux = slotAuxOf(c, i)
-        if aux != NO_VAL {
+        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
             return aux
+        }
+        if aux != NO_VAL {
+            slotPtrFor(inout m, inout c, i)
         }
     }
     const ty = elemTy(c, i)
@@ -2078,8 +2099,12 @@ export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal 
     const decl = slotDeclOf(c, i)
     if kind == SK_SSA {
         const aux = slotAuxOf(c, i)
-        if aux != NO_VAL {
+        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
             return withSym(valEId(ty, aux, decl), sym)
+        }
+        if aux != NO_VAL {
+            const sp = slotPtrFor(inout m, inout c, i)
+            return withSym(placeEId(ty, memLoad(inout m, inout c, sp, ty), sp, ty, true, decl), sym)
         }
     }
     if kind == SK_AGGREGATE || kind == SK_ARRAY {
