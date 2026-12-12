@@ -64,6 +64,7 @@ import sema.bctx {
     enumVariantTotal,
     fieldSpan,
     fieldTyByName,
+    isContainerKind,
     findAnyTopItem,
     findLocal,
     findMethodOf,
@@ -82,6 +83,7 @@ import sema.bctx {
     isLinearTy,
     isLogicOp,
     isMoveOnlyTy,
+    isMutexTy,
     isNumLike,
     isPinnedTy,
     isPtrTy,
@@ -117,19 +119,23 @@ import sema.bctx {
     setupSignature,
     snapshotStates,
     strLike,
+    syncOwnerIs,
     tempOf,
     thisFieldIndexOf,
     typeImplements,
     unitItemOfTy,
 }
 
-import sema.diag { SemaDiag }
+import sema.diag { DiagKind, SemaDiag }
 
-import sema.check { resolveTypeRefNode }
+import sema.check { resolveTypeRefNode, resolveTypeRefSpec }
+import sema.scan { pushTypeSpec }
 
 import sema.effects {
     EFF_ALLOC,
+    EFF_FIBER,
     EFF_IO,
+    EFF_MAIN_THREAD,
     effectBit,
 }
 
@@ -817,7 +823,14 @@ func walkExprNode(
             const expected = c.items[e.typeName.toUsize()].genericCount
             const aNode0 = c.nodes[argsId.toUsize()]
             const got = countTypeArgs(c, aNode0.firstTok + 1, aNode0.firstTok + aNode0.tokCount - 1)
-            if got != expected.toU32() {
+            // Sprint 33: `Mutex<T>` may omit the trailing rank argument
+            // (default rank 1000); the lock walk supplies it from the
+            // application arity.
+            let arityOk = got == expected.toU32()
+            if !arityOk && got == 1 && expected == 2 && syncOwnerIs(c, e.typeName, c.mutexSym, c.mutexModSym) {
+                arityOk = true
+            }
+            if !arityOk {
                 const aNode = c.nodes[argsId.toUsize()]
                 emitTok(inout c, .GenericArityMismatch, e.typeName, aNode.firstTok + aNode.tokCount)
             }
@@ -1906,6 +1919,7 @@ func walkCallNode(
     } else {
         ""
     }
+    let orderingMissing = syncChecksAtCall(inout prog, inout interner, inout c, callee, itemIdx, argListId, at)
     let inoutRoots = List<u32>.new()
     defer {
         (move inoutRoots).free()
@@ -2208,7 +2222,12 @@ func walkCallNode(
                     }
                 }
                 if !filled9 && !c.params[callItem9.paramStart + pj].hasDefault {
-                    emitTok(inout c, .TypeMismatch, callItem9.nameSym, at)
+                    // Sprint 33: a missing trailing Ordering argument is
+                    // reported once as E0618 (syncChecksAtCall), not as a
+                    // generic missing-parameter E0201 on top of it.
+                    if ! (orderingMissing && pj + 1 == callItem9.paramCount) {
+                        emitTok(inout c, .TypeMismatch, callItem9.nameSym, at)
+                    }
                 }
             }
         }
@@ -2952,6 +2971,400 @@ func walkBecomeNode(
     return divRes()
 }
 
+func recordDirectMinLock(inout prog: SemaProgram, itemIdx: u32, rank: u32) ! Alloc {
+    if itemIdx == NO_ITEM {
+        return
+    }
+    while prog.lockDirectMin.len() <= itemIdx.toUsize() {
+        prog.lockDirectMin.push(0)
+    }
+    const cur = prog.lockDirectMin.asSlice()[itemIdx.toUsize()]
+    if cur == 0 || rank < cur {
+        const _ = prog.lockDirectMin.set(itemIdx.toUsize(), rank)
+    }
+}
+
+// The optional `name =` prefix of a lock binding: the binding name is
+// the Ident token followed by a single `=` before the binding
+// expression's first token. Returns 0 when unnamed.
+func lockBindingNameSym(c: BCtx, fromTok: usize, exprFirstTok: usize): u32 {
+    let i = fromTok
+    while i < exprFirstTok && i < c.toks.len {
+        if c.toks[i].kind == TokKind.Ident {
+            const j = firstSigTok(c, i + 1, exprFirstTok)
+            if j < exprFirstTok && tokIs(c.src, c.toks, j, "=") {
+                return c.toks[i].sym
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// `lock (a = m1, b = m2) { ... }` (Sprint 33, RFC-0007 §2.3): each
+// binding expression must be a `sys.sync.Mutex<T, rank: R>`; its rank
+// must exceed the currently held rank (E0601 direct order), ranks are
+// recorded into the per-item direct minimum for the transitive
+// fixpoint, and the body walks with heldRank raised and each named
+// binding opened as an `inout T` local.
+// Resolves the Mutex application type of a lock binding expression.
+// Scan-time TyIds for imported generic apps are often TY_UNKNOWN at
+// body-walk time (forward references), so fall back to the declared
+// spec of the bound local/parameter, or the declared field type.
+func lockResolveMutexTy(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    exprId: u32,
+    e: EInfo
+): TyId ! Alloc {
+    if isMutexTy(c, e.ty) {
+        // Fast path only when the rank argument is already concrete;
+        // unsubstituted apps (TypeParam args from inferred locals)
+        // fall through to spec resolution below.
+        const cnt0 = prog.pool.genericArgCount(e.ty)
+        if cnt0 < 2 {
+            return e.ty
+        }
+        const a1 = poolGet(c, prog.pool.genericArgAt(e.ty, 1))
+        if a1.kind == TyKind.ConstIntArg {
+            return e.ty
+        }
+    }
+    const en = c.nodes[exprId.toUsize()]
+    if en.kind == NodeKind.FieldExpr && e.owner != NO_ITEM && e.member != 0 {
+        const fty = fieldTyByName(c, e.owner, e.member)
+        if isMutexTy(c, fty) {
+            return fty
+        }
+    }
+    if en.kind == NodeKind.IdentExpr && e.sym != 0 {
+        const lidx = findLocal(c, e.sym)
+        if lidx < c.localTop && lidx < c.locals.len() {
+            let specIdx = c.locals.asSlice()[lidx].specIdx
+            if specIdx == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                const it = c.items[c.itemIdx.toUsize()]
+                let thisOff: usize = 0
+                if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len && isContainerKind(c.items[it.ownerItemIdx.toUsize()].kind) {
+                    thisOff = 1
+                }
+                if lidx >= thisOff && it.paramStart + (lidx - thisOff) < it.paramStart + it.paramCount {
+                    specIdx = c.params[it.paramStart + (lidx - thisOff)].specIdx
+                }
+            }
+            if specIdx != 0xFFFFFFFF && specIdx.toUsize() < prog.typeSpecs.len() {
+                const spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+                const it2 = c.items[c.itemIdx.toUsize()]
+                let oStart: usize = 0
+                let oCount: usize = 0
+                if it2.ownerItemIdx != NO_ITEM && it2.ownerItemIdx.toUsize() < c.items.len {
+                    const ow = c.items[it2.ownerItemIdx.toUsize()]
+                    oStart = ow.genericStart
+                    oCount = ow.genericCount
+                }
+                const ty2 = resolveTypeRefSpec(inout prog, c.modIdx, spec, oStart, oCount, it2.genericStart, it2.genericCount, inout interner)
+                refreshPool(inout prog, inout c)
+                if isMutexTy(c, ty2) {
+                    return ty2
+                }
+                // Fallback: scan-time resolution of imported generic
+                // apps often stays TY_UNKNOWN (forward references), so
+                // construct the Mutex app directly from the spec args.
+                if spec.argCount >= 1 && spec.baseSym == c.mutexSym {
+                    let mItem = NO_ITEM
+                    for ii in 0..prog.items.len() {
+                        const cand = prog.items.asSlice()[ii]
+                        if cand.nameSym == c.mutexSym && cand.modIdx.toUsize() < prog.modules.len() && prog.modules.asSlice()[cand.modIdx.toUsize()].modSym == c.mutexModSym {
+                            mItem = ii.toU32()
+                            break
+                        }
+                    }
+                    if mItem != NO_ITEM {
+                        let margs = List<TyId>.withCapacity(spec.argCount)
+                        defer {
+                            (move margs).free()
+                        }
+                        for ai in 0..spec.argCount {
+                            const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
+                            const childSpec = prog.typeSpecs.asSlice()[childIdx]
+                            margs.push(resolveTypeRefSpec(inout prog, c.modIdx, childSpec, oStart, oCount, it2.genericStart, it2.genericCount, inout interner))
+                        }
+                        refreshPool(inout prog, inout c)
+                        const appTy = prog.pool.internGenericApp(mItem, margs.asSlice())
+                        refreshPool(inout prog, inout c)
+                        if isMutexTy(c, appTy) {
+                            return appTy
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return e.ty
+}
+
+func walkLockNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32
+): SRes ! Alloc {
+    const kids = childList(c, stmtId)
+    defer {
+        (move kids).free()
+    }
+    let bindCount = kids.len()
+    let hasBlock = false
+    if bindCount > 0 && c.nodes[kids.asSlice()[bindCount - 1].toUsize()].kind == NodeKind.Block {
+        bindCount -= 1
+        hasBlock = true
+    }
+    const heldBefore = c.heldRank
+    let maxRank = heldBefore
+    let bindNames = List<u32>.new()
+    defer {
+        (move bindNames).free()
+    }
+    let bindTys = List<u32>.new()
+    defer {
+        (move bindTys).free()
+    }
+    let bindTokBytes = List<u32>.new()
+    defer {
+        (move bindTokBytes).free()
+    }
+    let searchFrom = c.nodes[stmtId.toUsize()].firstTok
+    for bi in 0..bindCount {
+        const exprId = kids.asSlice()[bi]
+        const exprNode = c.nodes[exprId.toUsize()]
+        const e = walkExprNode(inout prog, inout interner, inout c, exprId)
+        const nameSym = lockBindingNameSym(c, searchFrom, exprNode.firstTok)
+        searchFrom = exprNode.firstTok + exprNode.tokCount
+        let innerTy = TY_UNKNOWN
+        let rank: u32 = 1000
+        const mutexTy = lockResolveMutexTy(inout prog, inout interner, inout c, exprId, e)
+        if mutexTy == TY_UNKNOWN || !isMutexTy(c, mutexTy) {
+            emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
+        } else {
+            const cnt = prog.pool.genericArgCount(mutexTy)
+            if cnt >= 1 {
+                innerTy = prog.pool.genericArgAt(mutexTy, 0)
+            }
+            if cnt >= 2 {
+                const argTy = prog.pool.genericArgAt(mutexTy, 1)
+                const an = poolGet(c, argTy)
+                if an.kind == TyKind.ConstIntArg {
+                    rank = an.data
+                } else {
+                    emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
+                }
+            }
+            if rank == 0 || rank > 65535 {
+                emitTok(inout c, .TypeMismatch, e.sym, exprNode.firstTok)
+            }
+            if rank <= heldBefore {
+                emitTok(inout c, .LockRankOrderViolation, e.sym, exprNode.firstTok)
+            }
+            if rank > maxRank {
+                maxRank = rank
+            }
+            recordDirectMinLock(inout prog, c.itemIdx, rank)
+        }
+        bindNames.push(nameSym)
+        bindTys.push(innerTy)
+        bindTokBytes.push(if exprNode.firstTok < c.toks.len {
+                c.toks[exprNode.firstTok].start.toU32()
+            } else {
+                0
+            })
+    }
+    for bi in 0..bindNames.len() {
+        const nm = bindNames.asSlice()[bi]
+        if nm != 0 {
+            bindLocal(inout c, nm, bindTys.asSlice()[bi], true, .Local, bindTokBytes.asSlice()[bi].toUsize())
+        }
+    }
+    c.heldRank = maxRank
+    let res = if hasBlock {
+        walkBlockNode(inout prog, inout interner, inout c, kids.asSlice()[bindCount])
+    } else {
+        SRes { ty: TY_NONE, diverges: false }
+    }
+    c.heldRank = heldBefore
+    return res
+}
+
+// Sprint 33 call-site sync checks, run for every call during body
+// walks: E0602 (suspend under lock), lock call-site recording for the
+// transitive E0601 fixpoint, E0618 (atomic ordering argument required),
+// E0610 (spawn of a ! MainThread worker). `at` is the callsite token.
+func syncChecksAtCall(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    callee: EInfo,
+    itemIdx: u32,
+    argListId: u32,
+    at: usize
+): bool ! Alloc {
+    if itemIdx != NO_ITEM && c.itemIdx != NO_ITEM {
+        prog.lockEdgeCaller.push(c.itemIdx)
+        prog.lockEdgeCallee.push(itemIdx)
+    }
+    if c.heldRank > 0 && itemIdx != NO_ITEM {
+        const calleeItem = c.items[itemIdx.toUsize()]
+        if (calleeItem.transEff & EFF_FIBER) != 0 {
+            emitTok(inout c, .SuspendUnderSyncLock, callee.sym, at)
+        }
+        prog.lockCallCaller.push(c.itemIdx)
+        prog.lockCallCallee.push(itemIdx)
+        prog.lockCallHeld.push(c.heldRank)
+        prog.lockCallTok.push(if at < c.toks.len {
+                c.toks[at].start.toU32()
+            } else {
+                0
+            })
+    }
+    // Sibling walk instead of childList: this runs on every call in
+    // the program, and a List alloc/free per call site measurably
+    // slowed cold emits of the kor1 tree.
+    let rawArgc: usize = 0
+    let firstArgId: u32 = NO_NODE
+    if argListId != NO_NODE {
+        let cur: u32 = firstChildOf(c.nodes, argListId)
+        while cur != NO_NODE {
+            if rawArgc == 0 {
+                firstArgId = cur
+            }
+            rawArgc += 1
+            cur = nextSiblingOf(c.nodes, cur)
+        }
+    }
+    let mname: Str = if callee.member != 0 {
+        interner.resolve(callee.member)
+    } else {
+        ""
+    }
+    // E0618: Atomic<T> methods and atomicFence require an Ordering arg.
+    // Returns true when E0618 fired so walkCallNode can suppress the
+    // generic missing-parameter E0201 for the trailing Ordering param.
+    // The owner is resolved through the callee item first: receiver
+    // types of imported generic apps are often TY_UNKNOWN at walk time.
+    let orderingMissing = false
+    let ownerItem0 = if callee.typeName != NO_ITEM {
+        callee.typeName
+    } else {
+        ownerItemOf(c, callee.ty)
+    }
+    let ownerItem = if ownerItem0 != NO_ITEM {
+        ownerItem0
+    } else if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+        c.items[itemIdx.toUsize()].ownerItemIdx
+    } else {
+        NO_ITEM
+    }
+    if syncOwnerIs(c, ownerItem, c.atomicSym, c.atomicModSym) && callee.member != 0 {
+        let need: usize = if strEq(mname, "load") {
+            1
+        } else if strEq(mname, "store") || strEq(mname, "fetchAdd") || strEq(mname, "fetchSub") || strEq(mname, "fetchAnd") || strEq(mname, "fetchOr") || strEq(mname, "fetchXor") || strEq(mname, "swap") {
+            2
+        } else if strEq(mname, "compareExchange") {
+            3
+        } else {
+            0
+        }
+        if need > 0 && rawArgc < need {
+            emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
+            orderingMissing = true
+        }
+    }
+    if callee.member != 0 && strEq(mname, "atomicFence") && rawArgc < 1 {
+        emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
+        orderingMissing = true
+    }
+    // E0610: Thread.spawn must not take a ! MainThread worker. The
+    // receiver type is the `Thread` type item in sys.sync.
+    if callee.member != 0 && strEq(mname, "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.atomicModSym) {
+        if firstArgId != NO_NODE {
+            const argNode = c.nodes[argValueOf(c.nodes, firstArgId).toUsize()]
+            if argNode.kind == NodeKind.IdentExpr && argNode.firstTok < c.toks.len {
+                const wSym = c.toks[argNode.firstTok].sym
+                const wItem = findAnyTopItem(c, wSym)
+                if wItem != NO_ITEM && (c.items[wItem.toUsize()].transEff & EFF_MAIN_THREAD) != 0 {
+                    emitTok(inout c, .MainThreadAffinityBreach, wSym, at)
+                }
+            }
+        }
+    }
+    return orderingMissing
+}
+
+// Transitive minLockRank fixpoint + E0601 for calls made under a held
+// lock (RFC-0007 §2.3.1): minLockRank[f] = min(direct[f], min over
+// callees g of minLockRank[g]); a callsite under held rank H violates
+// when the callee's transitive minimum is in (0, H].
+export func checkLockRankCalls(inout prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    let n = prog.items.len()
+    let minRank = List<u32>.withCapacity(n)
+    defer {
+        (move minRank).free()
+    }
+    for i in 0..n {
+        minRank.push(0)
+    }
+    for i in 0..prog.lockDirectMin.len() {
+        if i < n {
+            const _ = minRank.set(i, prog.lockDirectMin.asSlice()[i])
+        }
+    }
+    let rounds: usize = 0
+    let changed: bool = true
+    while changed && rounds <= n {
+        changed = false
+        rounds += 1
+        for ei in 0..prog.lockEdgeCaller.len() {
+            const caller = prog.lockEdgeCaller.asSlice()[ei]
+            const calleeIt = prog.lockEdgeCallee.asSlice()[ei]
+            if caller.toUsize() >= n || calleeIt.toUsize() >= n {
+                continue
+            }
+            const cm = minRank.asSlice()[calleeIt.toUsize()]
+            if cm == 0 {
+                continue
+            }
+            const cur = minRank.asSlice()[caller.toUsize()]
+            if cur == 0 || cm < cur {
+                const _ = minRank.set(caller.toUsize(), cm)
+                changed = true
+            }
+        }
+    }
+    for si in 0..prog.lockCallCaller.len() {
+        const calleeIt = prog.lockCallCallee.asSlice()[si]
+        const held = prog.lockCallHeld.asSlice()[si]
+        if calleeIt.toUsize() >= n {
+            continue
+        }
+        const cm = minRank.asSlice()[calleeIt.toUsize()]
+        if cm > 0 && cm <= held {
+            let modSymV: u32 = 0
+            const callerIt = prog.lockCallCaller.asSlice()[si]
+            if callerIt.toUsize() < n {
+                const cMod = prog.items.asSlice()[callerIt.toUsize()].modIdx
+                if cMod.toUsize() < prog.modules.len() {
+                    modSymV = prog.modules.asSlice()[cMod.toUsize()].modSym
+                }
+            }
+            diags.push(SemaDiag {
+                    kind: DiagKind.LockRankOrderViolation,
+                    modSym: modSymV,
+                    subjectSym: 0,
+                    tokStart: prog.lockCallTok.asSlice()[si].toUsize()
+                })
+        }
+    }
+}
+
 func walkStmtNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -3038,6 +3451,9 @@ func walkStmtNode(
     if kind == NodeKind.GuardStmt {
         return walkGuardNode(inout prog, inout interner, inout c, stmtId)
     }
+    if kind == NodeKind.LockStmt {
+        return walkLockNode(inout prog, inout interner, inout c, stmtId)
+    }
     if kind == NodeKind.DeferStmt {
         return walkDeferNode(inout prog, inout interner, inout c, stmtId)
     }
@@ -3121,6 +3537,28 @@ func bindingNameTok(c: BCtx, nodeId: u32): usize {
     return stop
 }
 
+// Sprint 33 perf gate: recording a TypeRefSpec per annotated local
+// (pushTypeSpec re-walks the span) measurably slowed cold emits of
+// the kor1 tree. Only Mutex-headed types can ever be lock bindings,
+// so only those pay for a spec; alias-annotated mutexes resolve
+// through the concrete application type fast path instead.
+func spanHeadHasMutex(c: BCtx, fromTok: usize, toTok: usize): bool {
+    const i = firstSigTok(c, fromTok, toTok)
+    if i >= toTok || i >= c.toks.len {
+        return false
+    }
+    const t = tokText(c.src, c.toks[i])
+    if t.len < 5 {
+        return false
+    }
+    for j in 0..(t.len - 4) {
+        if t[j] == b'M' && t[j + 1] == b'u' && t[j + 2] == b't' && t[j + 3] == b'e' && t[j + 4] == b'x' {
+            return true
+        }
+    }
+    return false
+}
+
 func walkVarNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -3137,6 +3575,7 @@ func walkVarNode(
     const nameSym = c.toks[nameTok].sym
     let annTy = TY_NONE
     const typeRefId = findChildKind(c.nodes, stmtId, NodeKind.TypeRef)
+    let annSpecIdx: u32 = 0xFFFFFFFF
     if typeRefId != NO_NODE {
         annTy = resolveTypeRefNode(
             inout prog,
@@ -3147,6 +3586,15 @@ func walkVarNode(
             c.itemIdx,
             inout interner)
         refreshPool(inout prog, inout c)
+        // Sprint 33: remember the annotation spec so lock walks can
+        // re-resolve the declared type (scan-time TyIds for imported
+        // generic apps are often TY_UNKNOWN at this point). Gated to
+        // Mutex-headed annotations (see spanHeadHasMutex).
+        const tnA = c.nodes[typeRefId.toUsize()]
+        if spanHeadHasMutex(c, tnA.firstTok, tnA.firstTok + tnA.tokCount) {
+            annSpecIdx = pushTypeSpec(c.src, c.toks, tnA.firstTok, tnA.firstTok + tnA.tokCount, inout prog)
+            refreshPool(inout prog, inout c)
+        }
     }
     let initTy = TY_UNKNOWN
     let initProv: Provenance = .Global
@@ -3214,6 +3662,22 @@ func walkVarNode(
             emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
         }
     }
+    // Sprint 33: inferred locals initialized from a TypeInstExpr call
+    // (`let m = Mutex<i64, rank: 10>.new(0)`) also record their spec so
+    // lock walks can resolve the application type later.
+    if annSpecIdx == 0xFFFFFFFF && initId != NO_NODE && c.nodes[initId.toUsize()].kind == NodeKind.CallExpr {
+        let calleeId = firstChildOf(c.nodes, initId)
+        if calleeId != NO_NODE && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            calleeId = firstChildOf(c.nodes, calleeId)
+        }
+        if calleeId != NO_NODE && c.nodes[calleeId.toUsize()].kind == NodeKind.TypeInstExpr {
+            const tnI = c.nodes[calleeId.toUsize()]
+            if spanHeadHasMutex(c, tnI.firstTok, tnI.firstTok + tnI.tokCount) {
+                annSpecIdx = pushTypeSpec(c.src, c.toks, tnI.firstTok, tnI.firstTok + tnI.tokCount, inout prog)
+                refreshPool(inout prog, inout c)
+            }
+        }
+    }
     const declared = if annTy != TY_NONE && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
         initTy
     } else if annTy != TY_NONE {
@@ -3231,6 +3695,14 @@ func walkVarNode(
     }
     const nameByte = c.toks[nameTok].start
     bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
+    if annSpecIdx != 0xFFFFFFFF {
+        const atIdx = findLocal(c, nameSym)
+        if atIdx < c.locals.len() {
+            let lv = c.locals.asSlice()[atIdx]
+            lv.specIdx = annSpecIdx
+            const _ = c.locals.set(atIdx, lv)
+        }
+    }
     if initId != NO_NODE && (isViewTy(c, ty) || kindOf(c, ty) == .Slice || kindOf(c, ty) == .Ptr) {
         recordViewDeps(inout c, nameSym, c.nodes[initId.toUsize()].firstTok, nodeEnd(c.nodes[initId.toUsize()]))
     }
@@ -4492,6 +4964,11 @@ export func checkModuleBodies(
         ptrSym: interner.intern("ptr"),
         listSym: interner.intern("List"),
         listModSym: interner.intern("std.list"),
+        mutexSym: interner.intern("Mutex"),
+        mutexModSym: interner.intern("sys.sync"),
+        atomicSym: interner.intern("Atomic"),
+        atomicModSym: interner.intern("sys.sync"),
+        heldRank: 0,
         endTok: toks.len,
         depth: 0,
         loopDepth: 0,

@@ -162,7 +162,29 @@ export func parseTypeRef(
                 continue
             }
             const segStart = pos
+            // Named const argument (`rank: 10`): skip `name:` and parse
+            // the value as an expression (tokens stay in the stream, so
+            // the CST remains lossless; sema reads the name from tokens).
+            let namedArg = false
             if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
+                let afterName = pos + 1
+                skipTrivia(toks, inout afterName)
+                if afterName < toks.len && tokIs(src, toks, afterName, ":") {
+                    namedArg = true
+                    pos = afterName + 1
+                    skipTrivia(toks, inout pos)
+                }
+            }
+            if namedArg {
+                // `>` would otherwise parse as a comparison operator.
+                if pos < toks.len && toks[pos].kind == .IntLit {
+                    pos += 1
+                } else {
+                    parseExprAt(src, toks, inout pos, inout b, 1, true)
+                }
+            } else if toks[pos].kind == .IntLit {
+                pos += 1
+            } else if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
                 parseTypeRef(src, toks, inout pos, inout b)
             } else {
                 parseExprAt(src, toks, inout pos, inout b, 1, true)
@@ -1776,6 +1798,19 @@ func parseStmt(
             }
         }
     }
+    if tokIs(src, toks, pos, "lock") {
+        let afterLock = pos + 1
+        skipTrivia(toks, inout afterLock)
+        if afterLock < toks.len && tokIs(src, toks, afterLock, "(") {
+            parseLockStmt(
+                src,
+                toks,
+                inout pos,
+                inout b, start
+            )
+            return
+        }
+    }
     if tokIs(src, toks, pos, "guard") {
         parseGuardStmt(
             src,
@@ -1937,6 +1972,79 @@ func parseThrowStmt(
     pos += 1
     skipTrivia(toks, inout pos)
     parseExprAt(src, toks, inout pos, inout b, 1, true)
+    b.finishNode(pos)
+    return
+}
+
+// `lock (a = m1, b = m2) { ... }` (Sprint 33): contextual — only taken
+// when `lock` is immediately followed by `(`. Bindings are
+// `[Ident "="] Expr`; the optional name stays in the token stream for
+// lossless reconstruction and is recovered by sema/kir from the tokens
+// preceding each binding expression.
+func parseLockStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize
+) ! Alloc {
+    const _ls = b.startNode(NodeKind.LockStmt, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "(") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            break
+        }
+        if tokIs(src, toks, pos, ")") {
+            pos += 1
+            break
+        }
+        if tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        // Optional binding name: Ident followed by a single `=`.
+        if toks[pos].kind == .Ident {
+            let afterName = pos + 1
+            skipTrivia(toks, inout afterName)
+            if afterName < toks.len && tokIs(src, toks, afterName, "=") {
+                pos = afterName + 1
+                skipTrivia(toks, inout pos)
+            }
+        }
+        parseExprAt(
+            src,
+            toks,
+            inout pos,
+            inout b, 1,
+            true
+        )
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            continue
+        }
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            continue
+        }
+        break
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlock(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        )
+    } else {
+        b.errorCount += 1
+    }
     b.finishNode(pos)
     return
 }
