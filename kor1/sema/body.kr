@@ -271,7 +271,18 @@ func walkFmtStringNode(
         const spec = parseFmtSpec(c, specIdx)
         checkFmtSpecForTy(inout c, inout interner, e.ty, spec, specIdx)
     }
-    return litE(TY_UNKNOWN)
+    // Sprint 36: materialized interpolations are owning `String` values
+    // when std.string is in the program, plain `str` otherwise. Sink and
+    // print paths ignore this result (they stream instead).
+    let si: usize = 0
+    while si < c.items.len {
+        let sit = c.items.asSlice()[si]
+        if sit.ownerItemIdx == NO_ITEM && sit.nameSym == c.stringSym && sit.kind == HirItemKind.Class {
+            return litE(internTy(inout prog, inout c, namedTy(.Aggregate, si.toU32())))
+        }
+        si += 1
+    }
+    return litE(TY_STR)
 }
 
 func walkExprNode(
@@ -350,8 +361,11 @@ func walkExprNode(
         return litE(TY_UNKNOWN)
     }
     if kind == NodeKind.FmtStringExpr {
+        // Sprint 36: value-context interpolation materializes a String,
+        // so it needs the Alloc effect (E0272). Sink/print paths bypass
+        // this walk entirely and stay zero-allocation.
         if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
-            emitTok(inout c, .UnhandledEffect, 0, node.firstTok)
+            emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
         }
         return walkFmtStringNode(inout prog, inout interner, inout c, exprId)
     }
@@ -2059,6 +2073,10 @@ func walkCallNode(
     }
     const isFmtTo = strEq(calleeName, "fmtTo")
     const isFmtPrint = strEq(calleeName, "println") || strEq(calleeName, "print")
+    // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams the
+    // interpolation into the receiver (zero allocation) instead of
+    // materializing a String argument.
+    const isSinkCall = (strEq(calleeName, "write") || strEq(calleeName, "append")) && callee.owner != NO_ITEM && findMethodOf(c, callee.owner, c.writeBytesSym) != NO_ITEM
     let fmtWriter = blankE()
     let valSym = List<u32>.new()
     defer {
@@ -2172,7 +2190,7 @@ func walkCallNode(
             const argId = argValueOf(c.nodes, args.asSlice()[ai])
             const argNode = c.nodes[argId.toUsize()]
             const argStart = argNode.firstTok
-            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
+            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0) || (isSinkCall && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
             let arg = blankE()
             if isFmtArg {
                 const _ = walkFmtStringNode(inout prog, inout interner, inout c, argId)
@@ -5157,6 +5175,7 @@ export func checkModuleBodies(
         provOwner: List<u32>.withCapacity(8),
         lastDotSym: 0,
         writeBytesSym: interner.intern("writeBytes"),
+        stringSym: interner.intern("String"),
         writeToSym: interner.intern("writeTo"),
         destroySym: interner.intern("__destroy"),
         initSym: interner.intern("__init"),
