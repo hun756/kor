@@ -3147,29 +3147,67 @@ func lowerIndexSliceNode(
         return badE()
     }
     const tag = typeTagOf(m, base.ty)
-    if tag != KTY_SLICE && tag != KTY_ARRAY {
+    // Sprint 32C (Faz 0.1): `List<T>[i]` reception rule. Stage-0 sema
+    // indexes only Array/Slice; kor1 sema accepts vague-typed List
+    // receivers (generic-app locals often stay unresolved there), so the
+    // kir is the authority: a `std.list.List` receiver indexes through
+    // its `ptr`/`count` fields with the identical BoundsCheck + ElemPtr
+    // path as a slice. Before this it fell to badE()/zeroOf and silently
+    // produced 0. Non-List aggregates still badE (sema already emitted
+    // E0212 NotIndexable for concrete ones).
+    let listRecv = false
+    if tag == KTY_STRUCT {
+        let ownerL = structOwner(m, c, base.ty)
+        if ownerL != NO_ITEM && ownerL.toUsize() < c.items.len {
+            let ownerItem = c.items[ownerL.toUsize()]
+            if ownerItem.nameSym == interner.intern("List") && ownerItem.modIdx.toUsize() < c.mods.len {
+                if strEq(interner.resolve(c.mods[ownerItem.modIdx.toUsize()].modSym), "std.list") {
+                    listRecv = true
+                }
+            }
+        }
+    }
+    if tag != KTY_SLICE && tag != KTY_ARRAY && !listRecv {
         return badE()
     }
     const ut = usizeOf(c)
-    const elem = if tag == KTY_SLICE {
-        sliceElemOf(m, base.ty)
+    let elem: u32 = 0
+    let isMut: bool = base.placeMut
+    let baseLen: u32 = 0
+    let basePtr: u32 = 0
+    if listRecv {
+        let addr0 = if base.ptr != NO_VAL {
+            base.ptr
+        } else {
+            base.v
+        }
+        let ptrIdx = fieldIndexByName(m, c, base.ty, interner.intern("ptr"))
+        let countIdx = fieldIndexByName(m, c, base.ty, interner.intern("count"))
+        if ptrIdx == 0xFFFFFFFF || countIdx == 0xFFFFFFFF || addr0 == NO_VAL {
+            return badE()
+        }
+        let ptrTy = semaFieldTypeAt(m, c, base.ty, ptrIdx)
+        let countTy = semaFieldTypeAt(m, c, base.ty, countIdx)
+        if typeTagOf(m, ptrTy) != KTY_PTR {
+            return badE()
+        }
+        elem = pointeeOf(m, ptrTy)
+        let ptrFp = fieldPtr(inout m, inout c, addr0, ptrIdx, base.placeMut)
+        basePtr = memLoad(inout m, inout c, ptrFp, ptrTy)
+        let countFp = fieldPtr(inout m, inout c, addr0, countIdx, base.placeMut)
+        baseLen = memLoad(inout m, inout c, countFp, countTy)
+        if typeTagOf(m, countTy) != ut {
+            baseLen = coerce(inout m, inout c, valE(countTy, baseLen), ut)
+        }
+    } else if tag == KTY_SLICE {
+        elem = sliceElemOf(m, base.ty)
+        isMut = sliceIsMut(m, base.ty)
+        baseLen = sliceLen(inout m, inout c, base.v)
+        basePtr = slicePtr(inout m, inout c, base.v)
     } else {
-        arrayElemOf(m, base.ty)
-    }
-    const isMut = if tag == KTY_SLICE {
-        sliceIsMut(m, base.ty)
-    } else {
-        base.placeMut
-    }
-    const baseLen = if tag == KTY_SLICE {
-        sliceLen(inout m, inout c, base.v)
-    } else {
-        constInt(inout m, inout c, ut, arrayLenOf(m, base.ty), 0)
-    }
-    const basePtr = if tag == KTY_SLICE {
-        slicePtr(inout m, inout c, base.v)
-    } else {
-        base.v
+        elem = arrayElemOf(m, base.ty)
+        baseLen = constInt(inout m, inout c, ut, arrayLenOf(m, base.ty), 0)
+        basePtr = base.v
     }
     const node = mv.nodes[nodeId.toUsize()]
     const baseNode = mv.nodes[baseId.toUsize()]
@@ -4527,8 +4565,25 @@ func lowerCallNode(
         // branch the owner lookup below finds no item and the call
         // degenerates to zeroOf(want), which silently zeroed range bounds
         // like `for i in 0..xs.len()`.
+        // Sprint 32C (Faz 0.1): `slice.asSlice()` is the identity builtin
+        // (`T[].asSlice() -> T[]` returns the receiver slice value itself);
+        // `array.asSlice()` materializes a slice over the array storage.
+        // Before this, a slice receiver fell through to the owner lookup,
+        // found no item, and returned an empty zero slice.
         if callee.ty != NO_TY && (argListId == NO_NODE || firstChildOf(mv.nodes, argListId) == NO_NODE) {
             let recvTag = typeTagOf(m, callee.ty)
+            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "asSlice") {
+                return callee
+            }
+            if recvTag == KTY_ARRAY && strEq(interner.resolve(callee.member), "asSlice") {
+                let elemA = arrayElemOf(m, callee.ty)
+                let lenA = constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, callee.ty), 0)
+                let slTyA = internSlice(inout m, elemA, callee.placeMut)
+                return valE(
+                    slTyA,
+                    sliceMake(inout m, inout c, callee.v, lenA, elemA, callee.placeMut)
+                )
+            }
             if recvTag == KTY_ARRAY && strEq(interner.resolve(callee.member), "len") {
                 return valE(
                     usizeOf(c),

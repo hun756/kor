@@ -26,8 +26,16 @@ fn run_checked(
     args: &[String],
     what: &str,
 ) -> Result<std::process::Output, String> {
+    // Sprint 32C (Faz 0.2): the bootstrap/promote chain must be hermetic
+    // against a developer's `kor1/.kor-cache`. The kor1 subprocesses read
+    // and write the workspace `.kri` cache keyed by workspace root; a
+    // stale cache from ad-hoc dev runs (or one written by a binary built
+    // from different sources) would make `stage2 == stage3` depend on
+    // leftover local state instead of the seed alone. Stage-0 `kor`
+    // ignores the variable.
     let output = Command::new(program)
         .current_dir(root)
+        .env("KOR1_NO_CACHE", "1")
         .args(args)
         .output()
         .map_err(|error| format!("failed to run {what}: {error}"))?;
@@ -103,6 +111,7 @@ fn run_chain(root: &Path, s1: &Path, run_dir: &Path) -> Result<(Vec<u8>, Vec<u8>
 fn check_self_hosted(root: &Path, s3: &Path) -> Result<(), String> {
     let selftest = Command::new(s3)
         .current_dir(root)
+        .env("KOR1_NO_CACHE", "1")
         .output()
         .map_err(|error| format!("failed to run kor1_s3: {error}"))?;
     if selftest.status.code() != Some(42) {

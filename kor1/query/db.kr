@@ -15,6 +15,7 @@ import std.interner { Interner }
 import syntax.kind { NO_NODE, NodeKind, SyntaxNode, TokKind, Token }
 import syntax.tree { firstChildOf, nextSiblingOf, verifyLossless }
 import syntax.parser { parseFile }
+import query.cache { KriFileRec }
 
 meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
 meta const FNV_PRIME: u64 = 0x100000001B3
@@ -108,6 +109,7 @@ export class QueryDb {
     export allDiagStarts: List<u32>
     export files: List<FileSlot>
     export q1ParseRuns: u32
+    export q1CacheHits: u32
     export q2ItemTreeRuns: u32
     export q2EarlyCutoffs: u32
 
@@ -121,6 +123,7 @@ export class QueryDb {
             allDiagStarts: List<u32>.withCapacity(4),
             files: List<FileSlot>.withCapacity(8),
             q1ParseRuns: 0,
+            q1CacheHits: 0,
             q2ItemTreeRuns: 0,
             q2EarlyCutoffs: 0
         }
@@ -231,6 +234,57 @@ export class QueryDb {
             src,
             tree.tokens.asSlice(),
             tree.nodes.asSlice())
+        const fileTotal = this.files.len()
+        const fidRaw = fileTotal.toU32()
+        this.files.push(slot)
+        let fidOut = FileId { raw: 0 }
+        fidOut.raw = fidRaw
+        return fidOut
+    }
+    // Q1 cache hit (Sprint 32C, KRI2): replay a previously parsed file
+    // from its cached token/node payloads. `parseFile`,
+    // `verifyLossless` and `itemTreeHashOf` are NOT called: the caller
+    // already matched `srcHash` byte-for-byte, so the cached hashes and
+    // counts are exact by construction. Token syms are re-interned here
+    // in token order (Label tokens exclude the leading `'`), matching
+    // the cold run's SymId assignment because files load in BFS order.
+    export inout func loadCachedFileInto(
+        rec: KriFileRec,
+        path: Str,
+        src: Str,
+        inout interner: Interner
+    ): FileId ! Alloc {
+        this.q1CacheHits += 1
+        // Intern each distinct sym string once, in first-appearance
+        // order (the order the cold lexer first encountered them).
+        let localGlobals = List<u32>.withCapacity(rec.symStart.len())
+        for si in 0..rec.symStart.len() {
+            const sStart = rec.symStart.asSlice()[si].toUsize()
+            const sLen = rec.symLen.asSlice()[si].toUsize()
+            localGlobals.push(interner.intern(rec.symData.asStr()[sStart..sStart + sLen]))
+        }
+        let toks = rec.toks
+        for ti in 0..toks.len() {
+            let localIdx = rec.tokSymIdx.asSlice()[ti]
+            if localIdx > 0 && localIdx.toUsize() <= localGlobals.len() {
+                let tk = toks.asSlice()[ti]
+                tk.sym = localGlobals.asSlice()[(localIdx - 1).toUsize()]
+                const _ = toks.set(ti, tk)
+            }
+        }
+        let slot = this.appendPayload(
+            src,
+            toks.asSlice(),
+            rec.nodes.asSlice(),
+            rec.diagCodes.asSlice(),
+            rec.diagStarts.asSlice())
+        const pathStart = this.paths.len()
+        this.paths.pushStr(path)
+        slot.pathStart = pathStart
+        slot.pathLen = path.len
+        slot.errorCount = rec.errorCount
+        slot.losslessOk = rec.losslessOk
+        slot.itemTreeHash = rec.itemTreeHash
         const fileTotal = this.files.len()
         const fidRaw = fileTotal.toU32()
         this.files.push(slot)
