@@ -187,6 +187,23 @@ func scanNumberSpan(src: Str, start: usize): NumberSpan {
     return NumberSpan { start, end: pos, ok: true }
 }
 
+// Software u64 -> f64 conversion (no float-cast opcode exists in
+// KIR; exact for mantissas below 2^53, which covers JSON numbers
+// that survive a decimal round-trip through readF64's scaling).
+func u64ToF64(x0: u64): f64 {
+    let x = x0
+    let r: f64 = 0.0
+    let p: f64 = 1.0
+    while x != 0 {
+        if (x & 1) != 0 {
+            r += p
+        }
+        p *= 2.0
+        x >>= 1
+    }
+    return r
+}
+
 export class JsonReader {
     src: Str
     pos: usize
@@ -637,37 +654,48 @@ export class JsonReader {
         return mag
     }
 
-    export inout func readF64(): f64 ! JsonErr {
+    // Non-fallible by design (Sprint 38): a fallible f64 return makes
+    // the backend emit an iconst zero-fill for the ok payload, which
+    // the Cranelift verifier rejects. Errors latch into failed/err
+    // (like nextKey/readStrZeroCopy) and yield 0.0; derived fromJson
+    // surfaces the latch, manual callers check failed/err themselves.
+    export inout func readF64(): f64 {
         if !this.guardOk() {
-            throw this.err
+            return 0.0
         }
-        let span = try this.scanNumber()
+        let span = this.scanNumber() catch NumberSpan { start: this.pos, end: this.pos, ok: false }
+        if this.failed || !span.ok {
+            this.fail(JsonErr.InvalidNumber)
+            return 0.0
+        }
         let i = span.start
         let neg = false
         if this.src[i] == b'-' {
             neg = true
             i += 1
         }
-        let mant: f64 = 0.0
+        let mantU: u64 = 0
         let fracDigits: i32 = 0
         let anyDigit = false
         while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
             anyDigit = true
-            mant = mant * 10.0 + (this.src[i] - b'0').toF64()
+            mantU = mantU * 10 + (this.src[i] - b'0').toU64()
             i += 1
         }
         if i < span.end && this.src[i] == b'.' {
             i += 1
             while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
                 anyDigit = true
-                mant = mant * 10.0 + (this.src[i] - b'0').toF64()
+                mantU = mantU * 10 + (this.src[i] - b'0').toU64()
                 fracDigits += 1
                 i += 1
             }
         }
         if !anyDigit {
-            throw this.fail(JsonErr.InvalidNumber)
+            this.fail(JsonErr.InvalidNumber)
+            return 0.0
         }
+        let mant: f64 = u64ToF64(mantU)
         let exp10: i32 = -fracDigits
         if i < span.end && (this.src[i] == b'e' || this.src[i] == b'E') {
             i += 1
@@ -684,7 +712,8 @@ export class JsonReader {
                 i += 1
             }
             if !eAny {
-                throw this.fail(JsonErr.InvalidNumber)
+                this.fail(JsonErr.InvalidNumber)
+                return 0.0
             }
             if eneg {
                 exp10 -= ev

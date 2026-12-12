@@ -7033,6 +7033,112 @@ func deriveCastTo(
     return valOf(inout m, emit2(inout m, inout c, KOP_INT_CAST, v, wantTy, wantTy), 0)
 }
 
+// Sprint 38: latched reader reads (readF64) surface their error
+// through the reader's failed/err fields instead of the errFlag
+// slot; copy them into the caller's slots when latched.
+func deriveLatchCheck(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    readerPtr: u32,
+    readerItem: u32
+) ! Alloc {
+    ensureErrSlots(inout m, inout c)
+    if c.defers.errFlag == NO_SLOT {
+        return
+    }
+    let rTy = structTyOf(inout m, inout c, readerItem)
+    let fIdx = fieldIndexOfStructTy(inout m, inout c, rTy, interner.intern("failed"), inout interner)
+    let eIdx = fieldIndexOfStructTy(inout m, inout c, rTy, interner.intern("err"), inout interner)
+    if fIdx == 0xFFFFFFFF || eIdx == 0xFFFFFFFF {
+        return
+    }
+    let failed = memLoad(inout m, inout c, fieldPtr(inout m, inout c, readerPtr, fIdx, true), boolOf(c))
+    let st0 = c.state
+    let scope = bindScope(c)
+    let thenReg = beginStateRegion(inout m, inout c)
+    storeSlotIdx(inout m, inout c, c.defers.errFlag, constBool(inout m, inout c, true))
+    if c.defers.errVal != NO_SLOT {
+        let ety = c.defers.errTy
+        let ev = memLoad(inout m, inout c, fieldPtr(inout m, inout c, readerPtr, eIdx, true), ety)
+        storeSlotIdx(inout m, inout c, c.defers.errVal, deriveCastTo(inout m, inout c, ev, ety))
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    let elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    let g = gammaVoid(inout m, inout c, failed, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+}
+
+// Sprint 38: implicit str -> String conversion for struct-literal
+// and field-default stores (the slice SSA is not a String struct
+// pointer, so copyAggregate on it fails verification). Returns a
+// fresh String slot holding the converted value, or NO_VAL.
+export func kirStringFromSlice(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sliceVal: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    let strItem = findTypeItem(c, interner.intern("String"))
+    if strItem == NO_ITEM {
+        return NO_VAL
+    }
+    let fromItem = methodItemOf(c, strItem, interner.intern("fromStr"))
+    if fromItem == NO_ITEM {
+        return NO_VAL
+    }
+    let lam = lambdaOf(c, fromItem)
+    if lam == NO_VAL {
+        return NO_VAL
+    }
+    let slotS = stackSlot(inout m, inout c, wantTy)
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(slotS)
+    vals.push(sliceVal)
+    vals.push(c.state)
+    let nn = callRet(inout m, inout c, lam, vals, voidOf(c))
+    c.state = valOf(inout m, nn, 1)
+    return slotS
+}
+
+// Aggregate-source adaptation shared by struct-literal and
+// field-default stores: a str slice flowing into a String field
+// is materialized through String.fromStr; anything else passes
+// through unchanged.
+export func kirAggregateSource(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    srcVal: u32,
+    srcTy: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    if srcTy == wantTy || srcTy == NO_TY || wantTy == NO_TY {
+        return srcVal
+    }
+    if typeTagOf(m, srcTy) == KTY_SLICE {
+        let ow = structOwner(m, c, wantTy)
+        if ow != NO_ITEM && ow.toUsize() < c.items.len && c.items[ow.toUsize()].nameSym == interner.intern("String") {
+            let r = kirStringFromSlice(inout m, inout c, inout interner, srcVal, wantTy)
+            if r != NO_VAL {
+                return r
+            }
+        }
+    }
+    return srcVal
+}
+
 func deriveParseValue(
     inout m: KirModule,
     inout c: LCtx,
@@ -7067,6 +7173,7 @@ func deriveParseValue(
     }
     if k == .F32 || k == .F64 || k == .FloatLit {
         let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readF64"))
+        deriveLatchCheck(inout m, inout c, inout interner, readerPtr, readerItem)
         memStore(inout m, inout c, fp, deriveCastTo(inout m, inout c, coerce(inout m, inout c, valE(f64Of(c), v), fKir), fKir))
         return
     }
@@ -11814,7 +11921,10 @@ func lowerStructLitNode(
                 const fp = fieldPtr(inout m, inout c, slotPtr, fIdx, true)
                 if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                     if fval.v != NO_VAL {
-                        copyAggregate(inout m, inout c, fp, fval.v, fTy)
+                        let srcV = kirAggregateSource(inout m, inout c, inout interner, fval.v, fval.ty, fTy)
+                        if srcV != NO_VAL {
+                            copyAggregate(inout m, inout c, fp, srcV, fTy)
+                        }
                     }
                     ownedDisarmSym(inout m, inout c, fval.sym)
                 } else if litOwner != NO_ITEM && litOwner.toUsize() < c.items.len && c.items[litOwner.toUsize()].layoutKind == LAYOUT_PACKED {
