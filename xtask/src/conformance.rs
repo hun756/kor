@@ -237,8 +237,8 @@ fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
     let fixtures = root.join("tests/conformance");
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
-    // The 0.0.2/0.0.3 corpora are Stage-1 only: they carry their own expectation headers.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3"]
+    // The 0.0.2/0.0.3/0.0.4 corpora are Stage-1 only: they carry their own expectation headers.
+    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4"]
         .iter()
         .map(|name| fixtures.join(name))
         .collect();
@@ -349,7 +349,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
     // carries its own expectation headers and shares the same machinery. A
     // missing version directory is skipped silently, so future corpora need
     // no runner change.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3"]
+    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4"]
         .iter()
         .map(|name| fixtures.join(name))
         .filter(|dir| dir.exists())
