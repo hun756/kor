@@ -1,0 +1,2038 @@
+@profile(.native)
+module lsp.server
+
+import sys.rt { Str, stdinRead, stdoutWriteStr }
+import std.list { List }
+import std.interner { Interner }
+import std.str { strEq }
+import hir.types { HirItemKind, MOD_FINAL, MOD_OPEN, MOD_PINNED, MOD_SEALED, MOD_THIN }
+import sema.diag { SemaDiag, diagCode, diagMessage, inferSpanLen, offsetToLineCol }
+import sema.effects {
+    EFF_ALLOC,
+    EFF_CLOCK,
+    EFF_FIBER,
+    EFF_FS,
+    EFF_IO,
+    EFF_MAIN_THREAD,
+    EFF_NET,
+    EFF_RAND,
+    EFF_THREAD
+}
+import sema.model { ParamMode, SemaItem, SemaProgram }
+import sema.ty { TY_NONE, TY_VOID, TyId, TyKind }
+import query.db { FileId, QueryDb }
+import syntax.kind { TokKind, Token }
+import app.loader { OverlaySet, checkWithOverlays, newOverlaySet, overlayRemove, overlaySetText }
+import lsp.json { JsonDoc, jArrAt, jArrLen, jGet, jInt, jIsArr, jKind, jStr, jsonParse, newJsonDoc }
+
+// ============================================================================
+// 1. Protocol Constants & Typed Enums
+// ============================================================================
+
+meta const NO_ITEM: u32 = 0xFFFFFFFF
+meta const READ_CHUNK_BYTES: usize = 4096
+meta const INITIAL_RX_CAP: usize = 8192
+meta const COMPACT_THRESHOLD: usize = 65536
+meta const MAX_FRAME_BYTES: i64 = 33554432 // 32 MiB DoS cap
+meta const MAX_TYPE_RENDER_DEPTH: i32 = 6
+meta const MAX_HOVER_FIELDS: u32 = 8
+
+enum JsonTag: i32 {
+    Null = 0,
+    Bool = 1,
+    Number = 2,
+    String = 3,
+    Array = 4,
+    Object = 5
+}
+
+enum LspSymbolKind: i64 {
+    Module = 2,
+    Class = 5,
+    Method = 6,
+    Field = 8,
+    Enum = 10,
+    Interface = 11,
+    Function = 12,
+    Constant = 14,
+    Struct = 23,
+    TypeParameter = 26
+}
+
+enum DiagSeverity: i64 {
+    Error = 1,
+    Warning = 2,
+    Info = 3,
+    Hint = 4
+}
+
+enum RpcError: u8 {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    InternalError
+}
+
+enum ServerPhase: u8 {
+    Uninitialized,
+    Running,
+    ShuttingDown
+}
+
+enum LoopAction: u8 {
+    Continue,
+    Exit
+}
+
+func rpcErrorCode(err: RpcError): i64 => switch err {
+    RpcError.ParseError => -32700,
+    RpcError.InvalidRequest => -32600,
+    RpcError.MethodNotFound => -32601,
+    RpcError.InvalidParams => -32602,
+    RpcError.InternalError => -32603
+}
+
+// ============================================================================
+// 2. ASCII, URI & Cross-Platform Path Utilities
+// ============================================================================
+
+func toLowerAscii(b: u8): u8 => if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+
+func isAsciiSpace(b: u8): bool => b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+
+func isAsciiAlpha(b: u8): bool => (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+
+func hexNibble(b: u8): i32 {
+    if b >= b'0' && b <= b'9' {
+        return (b - b'0').toI32()
+    }
+    if b >= b'a' && b <= b'f' {
+        return (b - b'a').toI32() + 10
+    }
+    if b >= b'A' && b <= b'F' {
+        return (b - b'A').toI32() + 10
+    }
+    return -1
+}
+
+func hexUpperDigit(n: u8): u8 => if n < 10 { b'0' + n } else { b'A' + (n - 10) }
+
+func startsWith(s: Str, prefix: Str): bool {
+    guard s.len >= prefix.len else { return false }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func eqAsciiIgnoreCase(a: Str, b: Str): bool {
+    guard a.len == b.len else { return false }
+    for i in 0..a.len {
+        if toLowerAscii(a[i]) != toLowerAscii(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func trimAscii(s: Str): Str {
+    let start: usize = 0
+    let end = s.len
+    while start < end && isAsciiSpace(s[start]) {
+        start += 1
+    }
+    while end > start && isAsciiSpace(s[end - 1]) {
+        end -= 1
+    }
+    return s[start..end]
+}
+
+func findByte(s: Str, target: u8): i32 {
+    for i in 0..s.len {
+        if s[i] == target {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+// Normalizes path separators ('\\' -> '/') and Windows drive letter casing so
+// file:///d:/proj/a.kr matches D:\proj\a.kr reliably.
+func pathsEqualNormalized(a: Str, b: Str): bool {
+    guard a.len == b.len else { return false }
+    const winDriveA = a.len >= 2 && isAsciiAlpha(a[0]) && a[1] == b':'
+    const winDriveB = b.len >= 2 && isAsciiAlpha(b[0]) && b[1] == b':'
+    for i in 0..a.len {
+        let ca = if a[i] == b'\\' { b'/' } else { a[i] }
+        let cb = if b[i] == b'\\' { b'/' } else { b[i] }
+        if i == 0 && winDriveA && winDriveB {
+            ca = toLowerAscii(ca)
+            cb = toLowerAscii(cb)
+        }
+        if ca != cb {
+            return false
+        }
+    }
+    return true
+}
+
+// Decodes a file:// URI into a filesystem path without post-hoc O(N) shifts.
+// (Offset-based instead of slicing `uri`: the kor1 parser rejects
+// let-bound slices of slices, e.g. `let raw = uri[a..b]`.)
+func decodeFileUri(uri: Str, inout out: List<u8>) ! Alloc {
+    out.clear()
+    let start: usize = 0
+    if startsWith(uri, "file://") {
+        start = 7
+    }
+    let skipLeadingSlash = false
+    if uri.len - start >= 3 && uri[start] == b'/' && isAsciiAlpha(uri[start + 1]) {
+        if uri[start + 2] == b':' {
+            skipLeadingSlash = true
+        } else if uri.len - start >= 5 && uri[start + 2] == b'%' && hexNibble(uri[start + 3]) == 3 && hexNibble(uri[start + 4]) == 10 {
+            // "%3A" / "%3a" encoded colon after drive letter.
+            skipLeadingSlash = true
+        }
+    }
+
+    let i: usize = if skipLeadingSlash { start + 1 } else { start }
+    while i < uri.len {
+        const c = uri[i]
+        if c == b'%' && i + 2 < uri.len {
+            const hi = hexNibble(uri[i + 1])
+            const lo = hexNibble(uri[i + 2])
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi * 16) + lo).toU8())
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+}
+
+func bytesEqAt(s: Str, start: usize, lit: Str): bool {
+    if start + lit.len > s.len {
+        return false
+    }
+    for i in 0..lit.len {
+        if s[start + i] != lit[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func parseContentLengthHeader(line: Str): i64 {
+    const colon = findByte(line, b':')
+    guard colon > 0 else { return -1 }
+
+    const name = trimAscii(line[0..colon.toUsize()])
+    guard eqAsciiIgnoreCase(name, "content-length") else { return -1 }
+
+    const val = trimAscii(line[colon.toUsize() + 1..line.len])
+    guard val.len > 0 else { return -2 }
+
+    let acc: i64 = 0
+    for i in 0..val.len {
+        const b = val[i]
+        guard b >= b'0' && b <= b'9' else { return -2 }
+        acc = acc * 10 + (b - b'0').toI64()
+        guard acc <= MAX_FRAME_BYTES else { return -2 }
+    }
+    return acc
+}
+
+// ============================================================================
+// 3. UTF-8 <-> UTF-16 LSP Position Codec
+// ============================================================================
+
+struct LspPos {
+    export line: i32
+    export character: i32
+}
+
+func utf8SeqLen(lead: u8): usize {
+    if lead < 0x80 {
+        return 1
+    }
+    if lead >= 0xF0 {
+        return 4
+    }
+    if lead >= 0xE0 {
+        return 3
+    }
+    if lead >= 0xC0 {
+        return 2
+    }
+    return 1
+}
+
+func utf16WidthOf(lead: u8): i32 => if lead >= 0xF0 { 2 } else { 1 }
+
+func countUtf16Units(src: Str, start: usize, end: usize): i32 {
+    const clampedEnd = if end > src.len { src.len } else { end }
+    let units: i32 = 0
+    let i = start
+    while i < clampedEnd {
+        const lead = src[i]
+        units += utf16WidthOf(lead)
+        i += utf8SeqLen(lead)
+    }
+    return units
+}
+
+func byteOffsetToLspPos(src: Str, byteOff: usize): LspPos {
+    const clamped = if byteOff > src.len { src.len } else { byteOff }
+    const lc = offsetToLineCol(src, clamped.toU32())
+    const line0 = if lc.line > 0 { (lc.line - 1).toI32() } else { 0 }
+    return LspPos {
+        line: line0,
+        character: countUtf16Units(src, lc.lineStart, clamped)
+    }
+}
+
+func lspPosToByteOffset(src: Str, line0: i32, char16: i32): usize {
+    let lineStart: usize = 0
+    let curLine: i32 = 0
+    let idx: usize = 0
+    while curLine < line0 && idx < src.len {
+        if src[idx] == b'\n' {
+            curLine += 1
+            lineStart = idx + 1
+        }
+        idx += 1
+    }
+
+    let lineEnd = lineStart
+    while lineEnd < src.len && src[lineEnd] != b'\n' && src[lineEnd] != b'\r' {
+        lineEnd += 1
+    }
+
+    let units: i32 = 0
+    let i = lineStart
+    while i < lineEnd && units < char16 {
+        const lead = src[i]
+        const w = utf16WidthOf(lead)
+        if units + w > char16 {
+            break
+        }
+        units += w
+        i += utf8SeqLen(lead)
+    }
+    return if i > lineEnd { lineEnd } else { i }
+}
+
+// ============================================================================
+// 4. Zero-Alloc Structured JSON & Frame Writer
+// ============================================================================
+
+class JsonWriter {
+    export buf: List<u8>
+
+    export static func withCapacity(cap: usize): JsonWriter ! Alloc {
+        return JsonWriter { buf: List<u8>.withCapacity(cap) }
+    }
+
+    export inout func clear() {
+        this.buf.clear()
+    }
+
+    export func len(): usize => this.buf.len()
+
+    export func asStr(): Str => this.buf.asSlice()
+
+    export inout func byteVal(b: u8) ! Alloc {
+        this.buf.push(b)
+    }
+
+    export inout func rawStr(s: Str) ! Alloc {
+        for i in 0..s.len {
+            this.buf.push(s[i])
+        }
+    }
+
+    export inout func intVal(n: i64) ! Alloc {
+        if n == 0 {
+            this.buf.push(b'0')
+            return
+        }
+        let v = n
+        if v < 0 {
+            this.buf.push(b'-')
+            // Handle i64::MIN safely without signed overflow.
+            if v == -9223372036854775807 - 1 {
+                this.rawStr("9223372036854775808")
+                return
+            }
+            v = -v
+        }
+        let digits: u8[24] = [0; 24]
+        let count: usize = 0
+        while v > 0 {
+            digits[count] = (b'0'.toI64() + (v % 10)).toU8()
+            v = v / 10
+            count += 1
+        }
+        let k = count
+        while k > 0 {
+            k -= 1
+            this.buf.push(digits[k])
+        }
+    }
+
+    export inout func boolVal(v: bool) ! Alloc {
+        this.rawStr(if v { "true" } else { "false" })
+    }
+
+    // RFC 8259 compliant JSON string escaping (including control chars < 0x20).
+    export inout func strVal(s: Str) ! Alloc {
+        this.buf.push(b'"')
+        for i in 0..s.len {
+            const b = s[i]
+            switch b {
+                b'"' => this.rawStr("\\\""),
+                b'\\' => this.rawStr("\\\\"),
+                b'\n' => this.rawStr("\\n"),
+                b'\r' => this.rawStr("\\r"),
+                b'\t' => this.rawStr("\\t"),
+                8 => this.rawStr("\\b"),
+                12 => this.rawStr("\\f"),
+                _ => {
+                    if b < 0x20 {
+                        this.rawStr("\\u00")
+                        this.buf.push(hexUpperDigit(b >> 4))
+                        this.buf.push(hexUpperDigit(b & 0x0F))
+                    } else {
+                        this.buf.push(b)
+                    }
+                }
+            }
+        }
+        this.buf.push(b'"')
+    }
+
+    export inout func key(name: Str) ! Alloc {
+        this.strVal(name)
+        this.buf.push(b':')
+    }
+
+    export inout func fileUriVal(path: Str) ! Alloc {
+        this.buf.push(b'"')
+        const hasDrive = path.len >= 2 && isAsciiAlpha(path[0]) && path[1] == b':'
+        if hasDrive {
+            this.rawStr("file:///")
+        } else if path.len > 0 && path[0] == b'/' {
+            this.rawStr("file://")
+        } else {
+            this.rawStr("file:///")
+        }
+        for i in 0..path.len {
+            const c = path[i]
+            switch c {
+                b'\\' => this.buf.push(b'/'),
+                b' ' => this.rawStr("%20"),
+                b'%' => this.rawStr("%25"),
+                b'"' => this.rawStr("%22"),
+                _ => this.buf.push(c)
+            }
+        }
+        this.buf.push(b'"')
+    }
+
+    export inout func posObj(p: LspPos) ! Alloc {
+        this.rawStr("{\"line\":")
+        this.intVal(p.line.toI64())
+        this.rawStr(",\"character\":")
+        this.intVal(p.character.toI64())
+        this.buf.push(b'}')
+    }
+
+    export inout func rangeObj(src: Str, startByte: usize, endByte: usize) ! Alloc {
+        this.rawStr("{\"start\":")
+        this.posObj(byteOffsetToLspPos(src, startByte))
+        this.rawStr(",\"end\":")
+        this.posObj(byteOffsetToLspPos(src, endByte))
+        this.buf.push(b'}')
+    }
+
+    export inout func rpcId(doc: JsonDoc, idNode: i32) ! Alloc {
+        guard idNode >= 0 else {
+            this.rawStr("null")
+            return
+        }
+        switch jKind(doc, idNode) {
+            2 => this.intVal(jInt(doc, idNode, 0)),
+            3 => this.strVal(jStr(doc, idNode)),
+            _ => this.rawStr("null")
+        }
+    }
+
+    export move func free() {
+        (move this.buf).free()
+        consume(move this)
+    }
+}
+
+func emitFrame(inout tx: JsonWriter, payload: Str) ! Alloc + Io {
+    tx.clear()
+    tx.rawStr("Content-Length: ")
+    tx.intVal(payload.len.toI64())
+    tx.rawStr("\r\n\r\n")
+    tx.rawStr(payload)
+    const _ = stdoutWriteStr(tx.asStr())
+}
+
+// ============================================================================
+// 5. Buffered Stdio Transport Reader (In-Place Compaction)
+// ============================================================================
+
+class TransportReader {
+    export rx: List<u8>
+    export pos: usize
+    export chunk: List<u8>
+    export eof: bool
+
+    export static func new(): TransportReader ! Alloc {
+        let chunk = List<u8>.withCapacity(READ_CHUNK_BYTES)
+        for _ in 0..READ_CHUNK_BYTES {
+            chunk.push(0)
+        }
+        return TransportReader {
+            rx: List<u8>.withCapacity(INITIAL_RX_CAP),
+            pos: 0,
+            chunk: move chunk,
+            eof: false
+        }
+    }
+
+    inout func compactInPlace() {
+        const total = this.rx.len()
+        if this.pos >= total {
+            this.rx.clear()
+            this.pos = 0
+            return
+        }
+        const rem = total - this.pos
+        for i in 0..rem {
+            const b = this.rx[this.pos + i]
+            const _ = this.rx.set(i, b)
+        }
+        this.rx.truncate(rem)
+        this.pos = 0
+    }
+
+    inout func fill(): bool ! Alloc + Io {
+        guard !this.eof else { return false }
+        if this.pos >= COMPACT_THRESHOLD {
+            this.compactInPlace()
+        }
+        const n = stdinRead(inout this.chunk.asSlice())
+        if n <= 0 {
+            this.eof = true
+            return false
+        }
+        const count = n.toUsize()
+        for i in 0..count {
+            const cb = this.chunk[i]
+            this.rx.push(cb)
+        }
+        return true
+    }
+
+    inout func nextByte(): i32 ! Alloc + Io {
+        if this.pos >= this.rx.len() {
+            guard this.fill() else { return -1 }
+        }
+        const b = this.rx[this.pos]
+        this.pos += 1
+        return b.toI32()
+    }
+
+    inout func readHeaderLine(inout line: List<u8>): bool ! Alloc + Io {
+        line.clear()
+        while true {
+            const b = this.nextByte()
+            if b < 0 {
+                return line.len() > 0
+            }
+            if b == b'\n'.toI32() {
+                if line.len() > 0 && line[line.len() - 1] == b'\r' {
+                    line.truncate(line.len() - 1)
+                }
+                return true
+            }
+            line.push(b.toU8())
+        }
+    }
+
+    export inout func readFrame(inout body: List<u8>, inout hdrScratch: List<u8>): bool ! Alloc + Io {
+        body.clear()
+        let contentLen: i64 = -1
+
+        while true {
+            guard this.readHeaderLine(inout hdrScratch) else { return false }
+            if hdrScratch.len() == 0 {
+                break
+            }
+            const parsed = parseContentLengthHeader(hdrScratch.asSlice())
+            if parsed == -2 {
+                // Malformed or oversized Content-Length: abort stream safely.
+                return false
+            }
+            if parsed >= 0 {
+                contentLen = parsed
+            }
+        }
+
+        guard contentLen >= 0 else { return false }
+
+        let remaining = contentLen
+        while remaining > 0 {
+            if this.pos >= this.rx.len() {
+                guard this.fill() else { return false }
+            }
+            const avail = this.rx.len() - this.pos
+            const take = if remaining < avail.toI64() { remaining.toUsize() } else { avail }
+            for i in 0..take {
+                body.push(this.rx[this.pos + i])
+            }
+            this.pos += take
+            remaining -= take.toI64()
+        }
+        return true
+    }
+
+    export move func free() {
+        (move this.rx).free()
+        (move this.chunk).free()
+        consume(move this)
+    }
+}
+
+// ============================================================================
+// 6. Diagnostic Publication Tracker
+// ============================================================================
+
+class DiagnosticTracker {
+    export pathBytes: List<u8>
+    export offsets: List<u32>
+    export lengths: List<u32>
+
+    export static func new(): DiagnosticTracker ! Alloc {
+        return DiagnosticTracker {
+            pathBytes: List<u8>.withCapacity(512),
+            offsets: List<u32>.withCapacity(16),
+            lengths: List<u32>.withCapacity(16)
+        }
+    }
+
+    export inout func clear() {
+        this.pathBytes.clear()
+        this.offsets.clear()
+        this.lengths.clear()
+    }
+
+    export func count(): usize => this.offsets.len()
+
+    export func pathAt(idx: usize): Str {
+        const off = this.offsets[idx].toUsize()
+        const len = this.lengths[idx].toUsize()
+        return this.pathBytes.asSlice()[off..off + len]
+    }
+
+    export func contains(path: Str): bool {
+        for i in 0..this.offsets.len() {
+            if pathsEqualNormalized(this.pathAt(i), path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    export inout func record(path: Str) ! Alloc {
+        this.offsets.push(this.pathBytes.len().toU32())
+        this.lengths.push(path.len.toU32())
+        for i in 0..path.len {
+            this.pathBytes.push(path[i])
+        }
+    }
+
+    export inout func replaceFrom(other: DiagnosticTracker) ! Alloc {
+        this.clear()
+        for i in 0..other.count() {
+            this.record(other.pathAt(i))
+        }
+    }
+
+    export move func free() {
+        (move this.pathBytes).free()
+        (move this.offsets).free()
+        (move this.lengths).free()
+        consume(move this)
+    }
+}
+
+// ============================================================================
+// 7. Single-Owner Linear Workspace Snapshot (Zero Interner Growth Leak)
+// ============================================================================
+
+export linear class WorkspaceSnapshot {
+    export interner: Interner
+    export prog: SemaProgram
+    export db: QueryDb
+    export diags: List<SemaDiag>
+    export valid: bool
+
+    export static func empty(): WorkspaceSnapshot ! Alloc {
+        return WorkspaceSnapshot {
+            interner: Interner.new(),
+            prog: SemaProgram.new(),
+            db: QueryDb.new(),
+            diags: List<SemaDiag>.new(),
+            valid: false
+        }
+    }
+
+    export static func analyze(entryPath: Str, overlays: OverlaySet): WorkspaceSnapshot ! Alloc + Fs + Io {
+        let interner = Interner.new()
+        let prog = SemaProgram.new()
+        let db = QueryDb.new()
+        let diags = checkWithOverlays(entryPath, overlays, inout prog, inout db, inout interner)
+        return WorkspaceSnapshot {
+            interner: move interner,
+            prog: move prog,
+            db: move db,
+            diags: move diags,
+            valid: true
+        }
+    }
+
+    export func findFileByPath(path: Str): i32 {
+        const n = this.db.fileCount()
+        for i in 0..n {
+            const fid = FileId { raw: i.toU32() }
+            if pathsEqualNormalized(this.db.pathSlice(fid), path) {
+                return i.toI32()
+            }
+        }
+        return -1
+    }
+
+    export func findFileByModIdx(modIdx: u32): i32 {
+        const n = this.db.fileCount()
+        for i in 0..n {
+            const fid = FileId { raw: i.toU32() }
+            if this.db.slotAt(fid).modIdx == modIdx {
+                return i.toI32()
+            }
+        }
+        return -1
+    }
+
+    export func fileForDiag(d: SemaDiag, fallbackEntry: Str): i32 {
+        if d.modSym != 0 {
+            for mi in 0..this.prog.modules.len() {
+                if this.prog.modules.asSlice()[mi].modSym == d.modSym {
+                    const fi = this.findFileByModIdx(mi.toU32())
+                    if fi >= 0 {
+                        return fi
+                    }
+                    break
+                }
+            }
+        }
+        const fallback = this.findFileByPath(fallbackEntry)
+        return if fallback >= 0 { fallback } else { 0 }
+    }
+
+    export move func dispose() {
+        (move this.interner).free()
+        (move this.prog).free()
+        (move this.db).free()
+        (move this.diags).free()
+        consume(move this)
+    }
+
+    // Consumes the husk after its fields were moved out (see
+    // LspServer.rebuildAndPublish); frees nothing.
+    export move func detach() {
+        consume(move this)
+    }
+}
+
+// ============================================================================
+// 8. Type, Effect & Scope-Aware Semantic Query Engine
+// ============================================================================
+
+struct TokenHit {
+    export valid: bool
+    export sym: u32
+    export tokIdx: usize
+    export prevDot: bool
+    export prevIsThis: bool
+}
+
+struct ByteSpan {
+    export start: usize
+    export len: u32
+}
+
+struct EnclosingScope {
+    export fnItemIdx: i32
+    export typeItemIdx: i32
+    export fnStartByte: usize
+}
+
+struct LocalBinding {
+    export found: bool
+    export declStart: usize
+    export declLen: u32
+    export typeStart: usize
+    export typeEnd: usize
+    export isConst: bool
+}
+
+struct DefLocation {
+    export found: bool
+    export fidRaw: u32
+    export span: ByteSpan
+}
+
+func isTriviaTok(k: TokKind): bool => switch k {
+    TokKind.Whitespace,
+    TokKind.Newline,
+    TokKind.LineComment,
+    TokKind.DocComment,
+    TokKind.BlockComment => true,
+    _ => false
+}
+
+func primTypeName(ty: TyId): Str => switch ty {
+    1 => "bool",
+    2 => "i8",
+    3 => "i16",
+    4 => "i32",
+    5 => "i64",
+    6 => "isize",
+    7 => "u8",
+    8 => "u16",
+    9 => "u32",
+    10 => "u64",
+    11 => "usize",
+    12 => "f32",
+    13 => "f64",
+    14 => "int",
+    15 => "float",
+    16 => "null",
+    17 => "unknown",
+    _ => "error"
+}
+
+func itemKindKeyword(k: HirItemKind): Str => switch k {
+    HirItemKind.Func => "func",
+    HirItemKind.ExternFunc => "extern func",
+    HirItemKind.Struct => "struct",
+    HirItemKind.Class => "class",
+    HirItemKind.LinearClass => "linear class",
+    HirItemKind.ViewStruct => "view struct",
+    HirItemKind.Enum => "enum",
+    HirItemKind.Interface => "interface",
+    HirItemKind.TypeAlias => "type",
+    HirItemKind.Unit => "unit",
+    HirItemKind.MetaConst => "const",
+    HirItemKind.SealedStruct => "sealed struct",
+    HirItemKind.Mixin => "mixin",
+    HirItemKind.Extend => "extend"
+}
+
+func lspSymbolKindOf(k: HirItemKind, isMethod: bool): i64 {
+    if isMethod {
+        return 6 // Method
+    }
+    return switch k {
+        HirItemKind.Func,
+        HirItemKind.ExternFunc => 12,
+        HirItemKind.Struct,
+        HirItemKind.ViewStruct,
+        HirItemKind.SealedStruct => 23,
+        HirItemKind.Class,
+        HirItemKind.LinearClass => 5,
+        HirItemKind.Enum => 10,
+        HirItemKind.Interface,
+        HirItemKind.Mixin => 11,
+        HirItemKind.TypeAlias => 26,
+        HirItemKind.MetaConst => 14,
+        HirItemKind.Unit,
+        HirItemKind.Extend => 2
+    }
+}
+
+func renderItemName(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonWriter) ! Alloc {
+    guard itemIdx.toUsize() < ws.prog.items.len() else {
+        out.rawStr("?")
+        return
+    }
+    out.rawStr(ws.interner.resolve(ws.prog.items.asSlice()[itemIdx.toUsize()].nameSym))
+}
+
+func renderType(ws: WorkspaceSnapshot, ty: TyId, depth: i32, inout out: JsonWriter) ! Alloc {
+    if depth > MAX_TYPE_RENDER_DEPTH || ty == TY_NONE {
+        out.rawStr("?")
+        return
+    }
+    if ty == TY_VOID {
+        out.rawStr("void")
+        return
+    }
+    if ty <= 18 {
+        out.rawStr(primTypeName(ty))
+        return
+    }
+    const node = ws.prog.pool.get(ty)
+    switch node.kind {
+        TyKind.Slice => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.rawStr("[]")
+        }
+        TyKind.Ptr => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.byteVal(b'*')
+        }
+        TyKind.Array => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.byteVal(b'[')
+            out.intVal(node.data.toI64())
+            out.byteVal(b']')
+        }
+        TyKind.Option => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.byteVal(b'?')
+        }
+        TyKind.Aggregate,
+        TyKind.Enum,
+        TyKind.Poly => {
+            renderItemName(ws, node.data, inout out)
+        }
+        TyKind.GenericApp => {
+            renderItemName(ws, node.data, inout out)
+            out.byteVal(b'<')
+            const argc = ws.prog.pool.genericArgCount(ty)
+            for i in 0..argc {
+                if i > 0 {
+                    out.rawStr(", ")
+                }
+                renderType(ws, ws.prog.pool.genericArgAt(ty, i), depth + 1, inout out)
+            }
+            out.byteVal(b'>')
+        }
+        TyKind.TypeParam => {
+            out.byteVal(b'T')
+            out.intVal(node.data.toI64())
+        }
+        TyKind.ConstIntArg => {
+            out.intVal(node.data.toI64())
+        }
+        TyKind.FnType => {
+            out.rawStr("fn(")
+            const pc = ws.prog.pool.fnParamCount(ty)
+            for i in 0..pc {
+                if i > 0 {
+                    out.rawStr(", ")
+                }
+                renderType(ws, ws.prog.pool.fnParamAt(ty, i), depth + 1, inout out)
+            }
+            out.rawStr("): ")
+            const sig = ws.prog.pool.fnSigOf(ty)
+            renderType(ws, sig.retTy, depth + 1, inout out)
+        }
+        _ => out.rawStr("?")
+    }
+}
+
+func renderEffects(eff: u32, inout out: JsonWriter) ! Alloc {
+    const masks: u32[9] = [
+        EFF_ALLOC,
+        EFF_IO,
+        EFF_FS,
+        EFF_NET,
+        EFF_CLOCK,
+        EFF_RAND,
+        EFF_THREAD,
+        EFF_FIBER,
+        EFF_MAIN_THREAD
+    ]
+    const names: Str[9] = [
+        "Alloc",
+        "Io",
+        "Fs",
+        "Net",
+        "Clock",
+        "Rand",
+        "Thread",
+        "Fiber",
+        "MainThread"
+    ]
+    let first = true
+    for i in 0..9 {
+        if (eff & masks[i]) != 0 {
+            if !first {
+                out.rawStr(" + ")
+            }
+            out.rawStr(names[i])
+            first = false
+        }
+    }
+}
+
+func prevNonTriviaIndex(toks: Token[], fromIdx: usize): i32 {
+    let k = fromIdx
+    while k > 0 {
+        k -= 1
+        if !isTriviaTok(toks[k].kind) {
+            return k.toI32()
+        }
+    }
+    return -1
+}
+
+func emptyTokenHit(): TokenHit {
+    return TokenHit {
+        valid: false,
+        sym: 0,
+        tokIdx: 0,
+        prevDot: false,
+        prevIsThis: false
+    }
+}
+
+func tokenAtOffset(db: QueryDb, fid: FileId, byteOff: usize): TokenHit {
+    const toks = db.tokSlice(fid)
+    const src = db.srcSlice(fid)
+
+    // Binary search over monotonically ordered token byte starts.
+    let lo: usize = 0
+    let hi = toks.len
+    while lo < hi {
+        const mid = lo + (hi - lo) / 2
+        if toks[mid].start + toks[mid].len <= byteOff {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    guard lo < toks.len else { return emptyTokenHit() }
+
+    const t = toks[lo]
+    guard byteOff >= t.start && byteOff < t.start + t.len else { return emptyTokenHit() }
+    guard t.kind == TokKind.Ident || t.kind == TokKind.Keyword else { return emptyTokenHit() }
+
+    let prevDot = false
+    let prevIsThis = false
+    const p1 = prevNonTriviaIndex(toks, lo)
+    if p1 >= 0 {
+        const dotTok = toks[p1.toUsize()]
+        if dotTok.len == 1 && src[dotTok.start] == b'.' {
+            prevDot = true
+            const p2 = prevNonTriviaIndex(toks, p1.toUsize())
+            if p2 >= 0 {
+                const recv = toks[p2.toUsize()]
+                if strEq(src[recv.start..recv.start + recv.len], "this") {
+                    prevIsThis = true
+                }
+            }
+        }
+    }
+    return TokenHit {
+        valid: true,
+        sym: t.sym,
+        tokIdx: lo,
+        prevDot: prevDot,
+        prevIsThis: prevIsThis
+    }
+}
+
+func findNameSpanInRange(db: QueryDb, fid: FileId, rangeStart: usize, rangeEnd: usize, sym: u32): ByteSpan {
+    const toks = db.tokSlice(fid)
+    for i in 0..toks.len {
+        const t = toks[i]
+        if t.start < rangeStart {
+            continue
+        }
+        if t.start >= rangeEnd {
+            break
+        }
+        if t.sym == sym && t.kind == TokKind.Ident {
+            return ByteSpan {
+                start: t.start,
+                len: t.len.toU32()
+            }
+        }
+    }
+    return ByteSpan {
+        start: rangeStart,
+        len: inferSpanLen(db.srcSlice(fid), rangeStart)
+    }
+}
+
+// Finds the tightest function and/or aggregate item enclosing `byteOff` inside `modIdx`.
+func findEnclosingScope(ws: WorkspaceSnapshot, modIdx: u32, byteOff: usize): EnclosingScope {
+    let bestFn: i32 = -1
+    let bestFnStart: usize = 0
+    let bestType: i32 = -1
+    let bestTypeStart: usize = 0
+
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.modIdx != modIdx || it.tokStart > byteOff {
+            continue
+        }
+        const isFn = it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc
+        if isFn {
+            if bestFn < 0 || it.tokStart >= bestFnStart {
+                bestFn = i.toI32()
+                bestFnStart = it.tokStart
+            }
+        } else if it.ownerItemIdx == NO_ITEM {
+            if bestType < 0 || it.tokStart >= bestTypeStart {
+                bestType = i.toI32()
+                bestTypeStart = it.tokStart
+            }
+        }
+    }
+
+    // If the enclosing function is a method, its ownerItemIdx is the exact enclosing type.
+    if bestFn >= 0 {
+        const fnItem = ws.prog.items.asSlice()[bestFn.toUsize()]
+        if fnItem.ownerItemIdx != NO_ITEM {
+            bestType = fnItem.ownerItemIdx.toI32()
+        } else {
+            bestType = -1
+        }
+    }
+
+    return EnclosingScope {
+        fnItemIdx: bestFn,
+        typeItemIdx: bestType,
+        fnStartByte: bestFnStart
+    }
+}
+
+// Scans the enclosing function's tokens before `cursorTokIdx` for `let`/`const` bindings.
+func findLocalBinding(db: QueryDb, fid: FileId, fnStartByte: usize, cursorTokIdx: usize, targetSym: u32): LocalBinding {
+    const none = LocalBinding {
+        found: false,
+        declStart: 0,
+        declLen: 0,
+        typeStart: 0,
+        typeEnd: 0,
+        isConst: false
+    }
+    const toks = db.tokSlice(fid)
+    const src = db.srcSlice(fid)
+    let result = none
+
+    let i: usize = 0
+    while i < cursorTokIdx && i < toks.len {
+        const t = toks[i]
+        if t.start < fnStartByte || t.kind != TokKind.Keyword {
+            i += 1
+            continue
+        }
+        const isLet = bytesEqAt(src, t.start, "let") && t.len == 3
+        const isConst = bytesEqAt(src, t.start, "const") && t.len == 5
+        if !isLet && !isConst {
+            i += 1
+            continue
+        }
+        // Advance to identifier token after let/const.
+        let j = i + 1
+        while j < toks.len && isTriviaTok(toks[j].kind) {
+            j += 1
+        }
+        if j < toks.len && toks[j].kind == TokKind.Ident && toks[j].sym == targetSym {
+            let tyStart: usize = 0
+            let tyEnd: usize = 0
+            let k = j + 1
+            while k < toks.len && isTriviaTok(toks[k].kind) {
+                k += 1
+            }
+            if k < toks.len && toks[k].len == 1 && src[toks[k].start] == b':' {
+                k += 1
+                while k < toks.len && isTriviaTok(toks[k].kind) {
+                    k += 1
+                }
+                if k < toks.len {
+                    tyStart = toks[k].start
+                    while k < toks.len {
+                        const tk = toks[k]
+                        if (bytesEqAt(src, tk.start, "=") && tk.len == 1) || (bytesEqAt(src, tk.start, ";") && tk.len == 1) || tk.kind == TokKind.Newline {
+                            break
+                        }
+                        if !isTriviaTok(tk.kind) {
+                            tyEnd = tk.start + tk.len
+                        }
+                        k += 1
+                    }
+                }
+            }
+            // Keep the nearest preceding binding (shadowing-aware).
+            result = LocalBinding {
+                found: true,
+                declStart: toks[j].start,
+                declLen: toks[j].len.toU32(),
+                typeStart: tyStart,
+                typeEnd: tyEnd,
+                isConst: isConst
+            }
+        }
+        i += 1
+    }
+    return result
+}
+
+func findMethodItem(ws: WorkspaceSnapshot, sym: u32, preferredOwner: i32, fidMod: u32): i32 {
+    let modMatch: i32 = -1
+    let anyMatch: i32 = -1
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.nameSym != sym || it.ownerItemIdx == NO_ITEM {
+            continue
+        }
+        if preferredOwner >= 0 && it.ownerItemIdx == preferredOwner.toU32() {
+            return i.toI32()
+        }
+        if it.modIdx == fidMod && modMatch < 0 {
+            modMatch = i.toI32()
+        }
+        if anyMatch < 0 {
+            anyMatch = i.toI32()
+        }
+    }
+    return if modMatch >= 0 { modMatch } else { anyMatch }
+}
+
+func findTopLevelItem(ws: WorkspaceSnapshot, sym: u32, fidMod: u32): i32 {
+    let anyMatch: i32 = -1
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.nameSym != sym || it.ownerItemIdx != NO_ITEM {
+            continue
+        }
+        if it.modIdx == fidMod {
+            return i.toI32()
+        }
+        if anyMatch < 0 {
+            anyMatch = i.toI32()
+        }
+    }
+    return anyMatch
+}
+
+func findFieldOnOwner(ws: WorkspaceSnapshot, ownerIdx: u32, sym: u32): i32 {
+    guard ownerIdx.toUsize() < ws.prog.items.len() else { return -1 }
+    const owner = ws.prog.items.asSlice()[ownerIdx.toUsize()]
+    for fi in 0..owner.fieldCount {
+        const idx = owner.fieldStart + fi
+        if ws.prog.fields.asSlice()[idx].nameSym == sym {
+            return idx.toI32()
+        }
+    }
+    return -1
+}
+
+func renderFuncSignature(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonWriter) ! Alloc {
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    out.rawStr("```kor\n")
+    if it.isStatic {
+        out.rawStr("static ")
+    }
+    if it.ownerItemIdx != NO_ITEM {
+        renderItemName(ws, it.ownerItemIdx, inout out)
+        out.byteVal(b'.')
+    }
+    out.rawStr(ws.interner.resolve(it.nameSym))
+    out.byteVal(b'(')
+    for pi in 0..it.paramCount {
+        if pi > 0 {
+            out.rawStr(", ")
+        }
+        const prm = ws.prog.params.asSlice()[it.paramStart + pi]
+        switch prm.mode {
+            ParamMode.Inout => out.rawStr("inout "),
+            ParamMode.Move => out.rawStr("move "),
+            _ => {}
+        }
+        out.rawStr(ws.interner.resolve(prm.nameSym))
+        out.rawStr(": ")
+        renderType(ws, prm.tyId, 0, inout out)
+    }
+    out.byteVal(b')')
+    if it.retTy != TY_NONE && it.retTy != TY_VOID {
+        out.rawStr(": ")
+        renderType(ws, it.retTy, 0, inout out)
+    }
+    if it.declaredEff != 0 {
+        out.rawStr(" ! ")
+        renderEffects(it.declaredEff, inout out)
+    }
+    out.rawStr("\n```")
+    if itemIdx.toUsize() < ws.prog.lockDirectMin.len() {
+        const rank = ws.prog.lockDirectMin[itemIdx.toUsize()]
+        if rank > 0 {
+            out.rawStr("\n\n**Lock rank:** `")
+            out.intVal(rank.toI64())
+            out.byteVal(b'`')
+        }
+    }
+}
+
+func renderTypeSignature(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonWriter) ! Alloc {
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    out.rawStr("```kor\n")
+    if (it.classMods & MOD_THIN) != 0 {
+        out.rawStr("@thin ")
+    }
+    if (it.classMods & MOD_PINNED) != 0 {
+        out.rawStr("pinned ")
+    }
+    if (it.classMods & MOD_OPEN) != 0 {
+        out.rawStr("open ")
+    }
+    if (it.classMods & MOD_SEALED) != 0 {
+        out.rawStr("sealed ")
+    }
+    if (it.classMods & MOD_FINAL) != 0 {
+        out.rawStr("final ")
+    }
+    out.rawStr(itemKindKeyword(it.kind))
+    out.byteVal(b' ')
+    out.rawStr(ws.interner.resolve(it.nameSym))
+    out.rawStr("\n```")
+    if it.fieldCount > 0 {
+        out.rawStr("\n\n**Fields:** ")
+        const limit = if it.fieldCount < MAX_HOVER_FIELDS.toUsize() {
+            it.fieldCount
+        } else {
+            MAX_HOVER_FIELDS.toUsize()
+        }
+        for fi in 0..limit {
+            if fi > 0 {
+                out.rawStr(", ")
+            }
+            const f = ws.prog.fields.asSlice()[it.fieldStart + fi]
+            out.byteVal(b'`')
+            out.rawStr(ws.interner.resolve(f.nameSym))
+            out.rawStr(": ")
+            renderType(ws, f.tyId, 0, inout out)
+            out.byteVal(b'`')
+        }
+        if it.fieldCount > limit {
+            out.rawStr(", ...")
+        }
+    }
+}
+
+// Scope-accurate hover: local -> enclosing param -> member/field -> top-level item.
+func buildHoverMarkdown(ws: WorkspaceSnapshot, fid: FileId, byteOff: usize, inout md: JsonWriter): bool ! Alloc {
+    const hit = tokenAtOffset(ws.db, fid, byteOff)
+    guard hit.valid && hit.sym != 0 else { return false }
+
+    const fidMod = ws.db.slotAt(fid).modIdx
+    const scope = findEnclosingScope(ws, fidMod, byteOff)
+
+    if hit.prevDot {
+        // 1. Direct `this.field` / `this.method` on the enclosing type.
+        if hit.prevIsThis && scope.typeItemIdx >= 0 {
+            const ownerIdx = scope.typeItemIdx.toU32()
+            const fieldIdx = findFieldOnOwner(ws, ownerIdx, hit.sym)
+            if fieldIdx >= 0 {
+                const f = ws.prog.fields.asSlice()[fieldIdx.toUsize()]
+                md.rawStr("```kor\n(field) ")
+                renderItemName(ws, ownerIdx, inout md)
+                md.byteVal(b'.')
+                md.rawStr(ws.interner.resolve(f.nameSym))
+                md.rawStr(": ")
+                renderType(ws, f.tyId, 0, inout md)
+                md.rawStr("\n```")
+                return true
+            }
+        }
+        const preferredOwner = if hit.prevIsThis { scope.typeItemIdx } else { -1 }
+        const methIdx = findMethodItem(ws, hit.sym, preferredOwner, fidMod)
+        if methIdx >= 0 {
+            renderFuncSignature(ws, methIdx.toU32(), inout md)
+            return true
+        }
+        return false
+    }
+
+    // 2. Parameters strictly inside the enclosing function (never leaked globally).
+    if scope.fnItemIdx >= 0 {
+        const fnItem = ws.prog.items.asSlice()[scope.fnItemIdx.toUsize()]
+        for pi in 0..fnItem.paramCount {
+            const prm = ws.prog.params.asSlice()[fnItem.paramStart + pi]
+            if prm.nameSym == hit.sym {
+                md.rawStr("```kor\n(parameter) ")
+                switch prm.mode {
+                    ParamMode.Inout => md.rawStr("inout "),
+                    ParamMode.Move => md.rawStr("move "),
+                    _ => {}
+                }
+                md.rawStr(ws.interner.resolve(prm.nameSym))
+                md.rawStr(": ")
+                renderType(ws, prm.tyId, 0, inout md)
+                md.rawStr("\n```")
+                return true
+            }
+        }
+
+        // 3. Local let/const binding inside the enclosing function.
+        const loc = findLocalBinding(ws.db, fid, scope.fnStartByte, hit.tokIdx, hit.sym)
+        if loc.found {
+            const src = ws.db.srcSlice(fid)
+            md.rawStr("```kor\n")
+            md.rawStr(if loc.isConst { "const " } else { "let " })
+            md.rawStr(ws.interner.resolve(hit.sym))
+            if loc.typeEnd > loc.typeStart {
+                md.rawStr(": ")
+                md.rawStr(src[loc.typeStart..loc.typeEnd])
+            }
+            md.rawStr("\n```")
+            return true
+        }
+    }
+
+    // 4. Top-level function, type, or const item (current module preferred, then workspace).
+    const itemIdx = findTopLevelItem(ws, hit.sym, fidMod)
+    guard itemIdx >= 0 else { return false }
+
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
+        renderFuncSignature(ws, itemIdx.toU32(), inout md)
+    } else {
+        renderTypeSignature(ws, itemIdx.toU32(), inout md)
+    }
+    return true
+}
+
+func noneLoc(): DefLocation {
+    return DefLocation {
+        found: false,
+        fidRaw: 0,
+        span: ByteSpan { start: 0, len: 0 }
+    }
+}
+
+func resolveDefinition(ws: WorkspaceSnapshot, fid: FileId, byteOff: usize): DefLocation {
+    const hit = tokenAtOffset(ws.db, fid, byteOff)
+    guard hit.valid && hit.sym != 0 else { return noneLoc() }
+
+    const fidMod = ws.db.slotAt(fid).modIdx
+    const scope = findEnclosingScope(ws, fidMod, byteOff)
+
+    // 1. Local variable / enclosing parameter jump inside the current file.
+    if !hit.prevDot && scope.fnItemIdx >= 0 {
+        const fnItem = ws.prog.items.asSlice()[scope.fnItemIdx.toUsize()]
+        for pi in 0..fnItem.paramCount {
+            if ws.prog.params.asSlice()[fnItem.paramStart + pi].nameSym == hit.sym {
+                const span = findNameSpanInRange(ws.db, fid, fnItem.tokStart, byteOff + 1, hit.sym)
+                return DefLocation {
+                    found: true,
+                    fidRaw: fid.raw,
+                    span: span
+                }
+            }
+        }
+        const loc = findLocalBinding(ws.db, fid, scope.fnStartByte, hit.tokIdx, hit.sym)
+        if loc.found {
+            return DefLocation {
+                found: true,
+                fidRaw: fid.raw,
+                span: ByteSpan { start: loc.declStart, len: loc.declLen }
+            }
+        }
+    }
+
+    // 2. Method or top-level declaration (same module or cross-module).
+    const itemIdx = if hit.prevDot {
+        findMethodItem(ws, hit.sym, if hit.prevIsThis { scope.typeItemIdx } else { -1 }, fidMod)
+    } else {
+        findTopLevelItem(ws, hit.sym, fidMod)
+    }
+    guard itemIdx >= 0 else { return noneLoc() }
+
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    const targetFid = ws.findFileByModIdx(it.modIdx)
+    guard targetFid >= 0 else { return noneLoc() }
+
+    const tfid = FileId { raw: targetFid.toU32() }
+    const tsrc = ws.db.srcSlice(tfid)
+    const span = findNameSpanInRange(ws.db, tfid, it.tokStart, tsrc.len, it.nameSym)
+    return DefLocation {
+        found: true,
+        fidRaw: targetFid.toU32(),
+        span: span
+    }
+}
+
+// Single-pass document symbol emission with exact per-field spans.
+func writeDocumentSymbols(ws: WorkspaceSnapshot, fid: FileId, inout out: JsonWriter) ! Alloc {
+    const src = ws.db.srcSlice(fid)
+    const modIdx = ws.db.slotAt(fid).modIdx
+
+    let topItems = List<u32>.withCapacity(32)
+    defer {
+        (move topItems).free()
+    }
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.kind != HirItemKind.Extend {
+            topItems.push(i.toU32())
+        }
+    }
+
+    out.byteVal(b'[')
+    for idx in 0..topItems.len() {
+        if idx > 0 {
+            out.byteVal(b',')
+        }
+        const itemIdx = topItems[idx]
+        const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+        const endByte = if idx + 1 < topItems.len() {
+            ws.prog.items.asSlice()[topItems[idx + 1].toUsize()].tokStart
+        } else {
+            src.len
+        }
+        const nameSpan = findNameSpanInRange(ws.db, fid, it.tokStart, endByte, it.nameSym)
+
+        out.rawStr("{\"name\":")
+        out.strVal(ws.interner.resolve(it.nameSym))
+        out.rawStr(",\"kind\":")
+        out.intVal(lspSymbolKindOf(it.kind, false))
+        out.rawStr(",\"range\":")
+        out.rangeObj(src, it.tokStart, endByte)
+        out.rawStr(",\"selectionRange\":")
+        out.rangeObj(src, nameSpan.start, nameSpan.start + nameSpan.len.toUsize())
+        out.rawStr(",\"children\":[")
+
+        let cfirst = true
+        for fi in 0..it.fieldCount {
+            const f = ws.prog.fields.asSlice()[it.fieldStart + fi]
+            if !cfirst {
+                out.byteVal(b',')
+            }
+            cfirst = false
+            const fspan = findNameSpanInRange(ws.db, fid, nameSpan.start + nameSpan.len.toUsize(), endByte, f.nameSym)
+            out.rawStr("{\"name\":")
+            out.strVal(ws.interner.resolve(f.nameSym))
+            out.rawStr(",\"kind\":8,\"range\":")
+            out.rangeObj(src, fspan.start, fspan.start + fspan.len.toUsize())
+            out.rawStr(",\"selectionRange\":")
+            out.rangeObj(src, fspan.start, fspan.start + fspan.len.toUsize())
+            out.byteVal(b'}')
+        }
+
+        for mi in 0..ws.prog.items.len() {
+            const m = ws.prog.items.asSlice()[mi]
+            if m.ownerItemIdx != itemIdx {
+                continue
+            }
+            if !cfirst {
+                out.byteVal(b',')
+            }
+            cfirst = false
+            const mspan = findNameSpanInRange(ws.db, fid, m.tokStart, endByte, m.nameSym)
+            out.rawStr("{\"name\":")
+            out.strVal(ws.interner.resolve(m.nameSym))
+            out.rawStr(",\"kind\":")
+            out.intVal(lspSymbolKindOf(m.kind, true))
+            out.rawStr(",\"range\":")
+            out.rangeObj(src, m.tokStart, mspan.start + mspan.len.toUsize())
+            out.rawStr(",\"selectionRange\":")
+            out.rangeObj(src, mspan.start, mspan.start + mspan.len.toUsize())
+            out.byteVal(b'}')
+        }
+        out.rawStr("]}")
+    }
+    out.byteVal(b']')
+}
+
+// ============================================================================
+// 9. LSP 3.17 Stateful Server & Request Router
+// ============================================================================
+
+export linear class LspServer {
+    export overlays: OverlaySet
+    export phase: ServerPhase
+    export rootPath: List<u8>
+    export entryPath: List<u8>
+    export activeDiagFiles: DiagnosticTracker
+    export tx: JsonWriter
+    export scratch: JsonWriter
+    export pathScratch: List<u8>
+
+    export static func new(): LspServer ! Alloc {
+        return LspServer {
+            overlays: newOverlaySet(),
+            phase: ServerPhase.Uninitialized,
+            rootPath: List<u8>.withCapacity(128),
+            entryPath: List<u8>.withCapacity(128),
+            activeDiagFiles: DiagnosticTracker.new(),
+            tx: JsonWriter.withCapacity(4096),
+            scratch: JsonWriter.withCapacity(4096),
+            pathScratch: List<u8>.withCapacity(256)
+        }
+    }
+
+    export func exitCode(): i32 => switch this.phase {
+        ServerPhase.ShuttingDown => 0,
+        _ => 1
+    }
+
+    inout func sendResult(doc: JsonDoc, idNode: i32, resultJson: Str) ! Alloc + Io {
+        guard idNode >= 0 else { return }
+        this.scratch.clear()
+        this.scratch.rawStr("{\"jsonrpc\":\"2.0\",\"id\":")
+        this.scratch.rpcId(doc, idNode)
+        this.scratch.rawStr(",\"result\":")
+        this.scratch.rawStr(resultJson)
+        this.scratch.byteVal(b'}')
+        emitFrame(inout this.tx, this.scratch.asStr())
+    }
+
+    inout func sendError(doc: JsonDoc, idNode: i32, err: RpcError, message: Str) ! Alloc + Io {
+        guard idNode >= 0 else { return }
+        this.scratch.clear()
+        this.scratch.rawStr("{\"jsonrpc\":\"2.0\",\"id\":")
+        this.scratch.rpcId(doc, idNode)
+        this.scratch.rawStr(",\"error\":{\"code\":")
+        this.scratch.intVal(rpcErrorCode(err))
+        this.scratch.rawStr(",\"message\":")
+        this.scratch.strVal(message)
+        this.scratch.rawStr("}}")
+        emitFrame(inout this.tx, this.scratch.asStr())
+    }
+
+    inout func sendEmptyDiagnosticsForPath(path: Str) ! Alloc + Io {
+        this.scratch.clear()
+        this.scratch.rawStr("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+        this.scratch.fileUriVal(path)
+        this.scratch.rawStr(",\"diagnostics\":[]}}")
+        emitFrame(inout this.tx, this.scratch.asStr())
+    }
+
+    inout func publishDiagnostics(ws: WorkspaceSnapshot) ! Alloc + Io {
+        let nextActive = DiagnosticTracker.new()
+        defer {
+            (move nextActive).free()
+        }
+        const entry: Str = this.entryPath.asSlice()
+        const fileCount = ws.db.fileCount()
+
+        for fi in 0..fileCount {
+            const fid = FileId { raw: fi.toU32() }
+            const path = ws.db.pathSlice(fid)
+            const src = ws.db.srcSlice(fid)
+
+            this.scratch.clear()
+            this.scratch.rawStr("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+            this.scratch.fileUriVal(path)
+            this.scratch.rawStr(",\"diagnostics\":[")
+
+            let count: u32 = 0
+            for di in 0..ws.diags.len() {
+                const d = ws.diags[di]
+                if ws.fileForDiag(d, entry) != fi.toI32() {
+                    continue
+                }
+                if count > 0 {
+                    this.scratch.byteVal(b',')
+                }
+                const spanLen = if d.tokLen > 0 {
+                    d.tokLen.toUsize()
+                } else {
+                    inferSpanLen(src, d.tokStart).toUsize()
+                }
+                let endByte = d.tokStart + (if spanLen > 0 { spanLen } else { 1 })
+                if endByte > src.len {
+                    endByte = src.len
+                }
+                this.scratch.rawStr("{\"range\":")
+                this.scratch.rangeObj(src, d.tokStart, endByte)
+                this.scratch.rawStr(",\"severity\":1,\"code\":")
+                this.scratch.strVal(diagCode(d.kind))
+                this.scratch.rawStr(",\"source\":\"kor1\",\"message\":")
+                this.scratch.strVal(diagMessage(d.kind))
+                this.scratch.byteVal(b'}')
+                count += 1
+            }
+            this.scratch.rawStr("]}}")
+
+            if count > 0 {
+                nextActive.record(path)
+                emitFrame(inout this.tx, this.scratch.asStr())
+            }
+        }
+
+        // Clear red squiggles on any previously dirty file that is now clean.
+        for pi in 0..this.activeDiagFiles.count() {
+            const prevPath = this.activeDiagFiles.pathAt(pi)
+            if !nextActive.contains(prevPath) {
+                this.sendEmptyDiagnosticsForPath(prevPath)
+            }
+        }
+        this.activeDiagFiles.replaceFrom(nextActive)
+    }
+
+    inout func rebuildAndPublish(inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+        guard this.entryPath.len() > 0 else { return }
+        let fresh = WorkspaceSnapshot.analyze(this.entryPath.asSlice(), this.overlays)
+        (move ws.interner).free()
+        ws.interner = move fresh.interner
+        (move ws.prog).free()
+        ws.prog = move fresh.prog
+        (move ws.db).free()
+        ws.db = move fresh.db
+        (move ws.diags).free()
+        ws.diags = move fresh.diags
+        ws.valid = fresh.valid
+        (move fresh).detach()
+        this.publishDiagnostics(ws)
+    }
+
+    inout func ensureEntry(path: Str) ! Alloc {
+        if this.entryPath.len() == 0 {
+            for i in 0..path.len {
+                this.entryPath.push(path[i])
+            }
+        }
+    }
+
+    inout func handleInitialize(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Io {
+        this.pathScratch.clear()
+        const rootUriNode = jGet(doc, params, "rootUri")
+        if jKind(doc, rootUriNode) == 3 {
+            decodeFileUri(jStr(doc, rootUriNode), inout this.pathScratch)
+        } else {
+            const folders = jGet(doc, params, "workspaceFolders")
+            if jIsArr(doc, folders) && jArrLen(doc, folders) > 0 {
+                const f0 = jArrAt(doc, folders, 0)
+                const uri = jStr(doc, jGet(doc, f0, "uri"))
+                if uri.len > 0 {
+                    decodeFileUri(uri, inout this.pathScratch)
+                }
+            }
+        }
+        this.rootPath.clear()
+        for i in 0..this.pathScratch.len() {
+            const pb = this.pathScratch[i]
+            this.rootPath.push(pb)
+        }
+        this.phase = ServerPhase.Running
+        this.sendResult(
+            doc,
+            idNode,
+            "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"kor1-lsp\",\"version\":\"0.1.0\"}}"
+        )
+    }
+
+    inout func handleDocumentSync(
+        doc: JsonDoc,
+        params: i32,
+        text: Str,
+        inout ws: WorkspaceSnapshot
+    ) ! Alloc + Fs + Io {
+        const td = jGet(doc, params, "textDocument")
+        guard td >= 0 else { return }
+        const uri = jStr(doc, jGet(doc, td, "uri"))
+        guard uri.len > 0 else { return }
+
+        decodeFileUri(uri, inout this.pathScratch)
+        const path = this.pathScratch.asSlice()
+
+        // Fast-path: identical buffer edit is a 0 ms no-op.
+        if ws.valid {
+            const existingFid = ws.findFileByPath(path)
+            if existingFid >= 0 {
+                const fid = FileId { raw: existingFid.toU32() }
+                if strEq(ws.db.srcSlice(fid), text) {
+                    return
+                }
+            }
+        }
+
+        overlaySetText(inout this.overlays, path, text)
+        this.ensureEntry(path)
+        this.rebuildAndPublish(inout ws)
+    }
+
+    inout func handleHover(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+        if !ws.valid {
+            this.rebuildAndPublish(inout ws)
+        }
+        guard idNode >= 0 else { return }
+        guard ws.valid else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const td = jGet(doc, params, "textDocument")
+        const pos = jGet(doc, params, "position")
+        guard td >= 0 && pos >= 0 else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const uri = jStr(doc, jGet(doc, td, "uri"))
+        const line0 = jInt(doc, jGet(doc, pos, "line"), 0).toI32()
+        const char0 = jInt(doc, jGet(doc, pos, "character"), 0).toI32()
+
+        decodeFileUri(uri, inout this.pathScratch)
+        const fidRaw = ws.findFileByPath(this.pathScratch.asSlice())
+        guard fidRaw >= 0 else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const fid = FileId { raw: fidRaw.toU32() }
+        const off = lspPosToByteOffset(ws.db.srcSlice(fid), line0, char0)
+
+        let md = JsonWriter.withCapacity(256)
+        defer {
+            (move md).free()
+        }
+        guard buildHoverMarkdown(ws, fid, off, inout md) && md.len() > 0 else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        let res = JsonWriter.withCapacity(md.len() + 64)
+        defer {
+            (move res).free()
+        }
+        res.rawStr("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+        res.strVal(md.asStr())
+        res.rawStr("}}")
+        this.sendResult(doc, idNode, res.asStr())
+    }
+
+    inout func handleDefinition(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+        if !ws.valid {
+            this.rebuildAndPublish(inout ws)
+        }
+        guard idNode >= 0 else { return }
+        guard ws.valid else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const td = jGet(doc, params, "textDocument")
+        const pos = jGet(doc, params, "position")
+        guard td >= 0 && pos >= 0 else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const uri = jStr(doc, jGet(doc, td, "uri"))
+        const line0 = jInt(doc, jGet(doc, pos, "line"), 0).toI32()
+        const char0 = jInt(doc, jGet(doc, pos, "character"), 0).toI32()
+
+        decodeFileUri(uri, inout this.pathScratch)
+        const fidRaw = ws.findFileByPath(this.pathScratch.asSlice())
+        guard fidRaw >= 0 else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const fid = FileId { raw: fidRaw.toU32() }
+        const off = lspPosToByteOffset(ws.db.srcSlice(fid), line0, char0)
+        const loc = resolveDefinition(ws, fid, off)
+        guard loc.found else {
+            this.sendResult(doc, idNode, "null")
+            return
+        }
+
+        const tfid = FileId { raw: loc.fidRaw }
+        const tsrc = ws.db.srcSlice(tfid)
+        let res = JsonWriter.withCapacity(256)
+        defer {
+            (move res).free()
+        }
+        res.rawStr("{\"uri\":")
+        res.fileUriVal(ws.db.pathSlice(tfid))
+        res.rawStr(",\"range\":")
+        res.rangeObj(tsrc, loc.span.start, loc.span.start + loc.span.len.toUsize())
+        res.byteVal(b'}')
+        this.sendResult(doc, idNode, res.asStr())
+    }
+
+    inout func handleDocumentSymbol(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+        if !ws.valid {
+            this.rebuildAndPublish(inout ws)
+        }
+        guard idNode >= 0 else { return }
+        guard ws.valid else {
+            this.sendResult(doc, idNode, "[]")
+            return
+        }
+
+        const td = jGet(doc, params, "textDocument")
+        guard td >= 0 else {
+            this.sendResult(doc, idNode, "[]")
+            return
+        }
+
+        const uri = jStr(doc, jGet(doc, td, "uri"))
+        decodeFileUri(uri, inout this.pathScratch)
+        const fidRaw = ws.findFileByPath(this.pathScratch.asSlice())
+        guard fidRaw >= 0 else {
+            this.sendResult(doc, idNode, "[]")
+            return
+        }
+
+        let res = JsonWriter.withCapacity(1024)
+        defer {
+            (move res).free()
+        }
+        writeDocumentSymbols(ws, FileId { raw: fidRaw.toU32() }, inout res)
+        this.sendResult(doc, idNode, res.asStr())
+    }
+
+    export inout func dispatch(doc: JsonDoc, inout ws: WorkspaceSnapshot): LoopAction ! Alloc + Fs + Io {
+        const method = jStr(doc, jGet(doc, 0, "method"))
+        const idNode = jGet(doc, 0, "id")
+        const params = jGet(doc, 0, "params")
+
+        if strEq(method, "exit") {
+            return LoopAction.Exit
+        }
+
+        // LSP 3.17: reject requests arriving after `shutdown`.
+        if this.phase == ServerPhase.ShuttingDown {
+            if idNode >= 0 {
+                this.sendError(doc, idNode, RpcError.InvalidRequest, "server is shutting down")
+            }
+            return LoopAction.Continue
+        }
+
+        if strEq(method, "initialize") {
+            this.handleInitialize(doc, idNode, params)
+            return LoopAction.Continue
+        }
+        if strEq(method, "initialized") || strEq(method, "$/cancelRequest") || strEq(method, "$/setTrace") {
+            return LoopAction.Continue
+        }
+        if strEq(method, "shutdown") {
+            this.phase = ServerPhase.ShuttingDown
+            this.sendResult(doc, idNode, "null")
+            return LoopAction.Continue
+        }
+
+        if strEq(method, "textDocument/didOpen") {
+            const td = jGet(doc, params, "textDocument")
+            if td >= 0 {
+                const text = jStr(doc, jGet(doc, td, "text"))
+                this.handleDocumentSync(doc, params, text, inout ws)
+            }
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/didChange") {
+            const changes = jGet(doc, params, "contentChanges")
+            const n = jArrLen(doc, changes)
+            if n > 0 {
+                const last = jArrAt(doc, changes, n - 1)
+                const text = jStr(doc, jGet(doc, last, "text"))
+                this.handleDocumentSync(doc, params, text, inout ws)
+            }
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/didSave") {
+            if !ws.valid {
+                this.rebuildAndPublish(inout ws)
+            }
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/didClose") {
+            const td = jGet(doc, params, "textDocument")
+            if td >= 0 {
+                const uri = jStr(doc, jGet(doc, td, "uri"))
+                if uri.len > 0 {
+                    decodeFileUri(uri, inout this.pathScratch)
+                    const path = this.pathScratch.asSlice()
+                    overlayRemove(inout this.overlays, path)
+                    this.sendEmptyDiagnosticsForPath(path)
+                    if this.entryPath.len() > 0 {
+                        this.rebuildAndPublish(inout ws)
+                    }
+                }
+            }
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/hover") {
+            this.handleHover(doc, idNode, params, inout ws)
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/definition") {
+            this.handleDefinition(doc, idNode, params, inout ws)
+            return LoopAction.Continue
+        }
+        if strEq(method, "textDocument/documentSymbol") {
+            this.handleDocumentSymbol(doc, idNode, params, inout ws)
+            return LoopAction.Continue
+        }
+
+        if idNode >= 0 {
+            this.sendError(doc, idNode, RpcError.MethodNotFound, "method not found")
+        }
+        return LoopAction.Continue
+    }
+
+    export move func close() {
+        (move this.overlays).free()
+        (move this.rootPath).free()
+        (move this.entryPath).free()
+        (move this.activeDiagFiles).free()
+        (move this.tx).free()
+        (move this.scratch).free()
+        (move this.pathScratch).free()
+        consume(move this)
+    }
+}
+
+// ============================================================================
+// 10. Public Stdio Entrypoint
+// ============================================================================
+
+export func runLspStdio(): i32 ! Alloc + Fs + Io {
+    let server = LspServer.new()
+    let ws = WorkspaceSnapshot.empty()
+    let reader = TransportReader.new()
+    let frameBody = List<u8>.withCapacity(4096)
+    let hdrScratch = List<u8>.withCapacity(128)
+
+    while reader.readFrame(inout frameBody, inout hdrScratch) {
+        let doc = newJsonDoc()
+        if jsonParse(inout doc, frameBody.asSlice()) {
+            const action = server.dispatch(doc, inout ws)
+            (move doc).free()
+            if action == LoopAction.Exit {
+                break
+            }
+        } else {
+            (move doc).free()
+        }
+    }
+
+    const rc = server.exitCode()
+    (move hdrScratch).free()
+    (move frameBody).free()
+    (move reader).free()
+    (move ws).dispose()
+    (move server).close()
+    return rc
+}

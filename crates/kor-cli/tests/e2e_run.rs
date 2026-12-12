@@ -1477,10 +1477,10 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    // Ten layers since the `query` layer joined; sixteen ceilings are the eight
+    // Eleven layers since the `lsp` layer joined; sixteen ceilings are the eight
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
-    assert_eq!(ws_tokens.get(1), Some(&"10"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"51"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"11"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"53"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1621,8 +1621,9 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
     // `moduleCount` is the transitively loaded set, not the manifest size: the thirteen
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
-    // through its own.
-    assert_eq!(tokens.get(1), Some(&"49"), "{stdout}");
+    // through its own. (51 since the two `lsp` modules joined in Sprint 35;
+    // app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"51"), "{stdout}");
     assert!(
         tokens
             .get(2)

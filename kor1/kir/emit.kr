@@ -2173,16 +2173,16 @@ export func allocSlotIdx(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32): 
     const ptrTy = internPtr(inout m, ty, true)
     const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
     c.hoist = saved
-    const idx = c.slotCount
-    listPut(inout c.slotSym, idx, sym)
-    listPut(inout c.slotTy, idx, ty)
-    listPut(inout c.slotPtrTy, idx, ptrTy)
-    listPut(inout c.slotPtr, idx, valOf(inout m, n, 0))
-    listPut(inout c.slotKind, idx, SK_SCALAR)
-    listPut(inout c.slotAux, idx, NO_VAL)
-    listPut(inout c.slotAuxTy, idx, NO_TY)
-    listPut(inout c.slotDecl, idx, NO_TY)
-    c.slotCount = idx + 1
+    const idx = c.slots.slotCount
+    listPut(inout c.slots.slotSym, idx, sym)
+    listPut(inout c.slots.slotTy, idx, ty)
+    listPut(inout c.slots.slotPtrTy, idx, ptrTy)
+    listPut(inout c.slots.slotPtr, idx, valOf(inout m, n, 0))
+    listPut(inout c.slots.slotKind, idx, SK_SCALAR)
+    listPut(inout c.slots.slotAux, idx, NO_VAL)
+    listPut(inout c.slots.slotAuxTy, idx, NO_TY)
+    listPut(inout c.slots.slotDecl, idx, NO_TY)
+    c.slots.slotCount = idx + 1
     return idx
 }
 
@@ -2194,20 +2194,20 @@ export func allocSsaSlot(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32, v
     if val == NO_VAL {
         return NO_SLOT
     }
-    const idx = c.slotCount
+    const idx = c.slots.slotCount
     const declRegion = curRegion(c)
-    listPut(inout c.slotSym, idx, sym)
-    listPut(inout c.slotTy, idx, ty)
+    listPut(inout c.slots.slotSym, idx, sym)
+    listPut(inout c.slots.slotTy, idx, ty)
     // slotPtrTy doubles as the declaration-region stamp for SSA slots:
     // reads in another region spill instead of referencing the value.
-    listPut(inout c.slotPtrTy, idx, declRegion)
-    listPut(inout c.slotPtr, idx, NO_VAL)
-    listPut(inout c.slotKind, idx, SK_SSA)
-    listPut(inout c.slotAux, idx, val)
+    listPut(inout c.slots.slotPtrTy, idx, declRegion)
+    listPut(inout c.slots.slotPtr, idx, NO_VAL)
+    listPut(inout c.slots.slotKind, idx, SK_SSA)
+    listPut(inout c.slots.slotAux, idx, val)
     // slotAuxTy doubles as the gammaSeq stamp for SSA slots (see slotEVal).
-    listPut(inout c.slotAuxTy, idx, c.gammaSeq)
-    listPut(inout c.slotDecl, idx, NO_TY)
-    c.slotCount = idx + 1
+    listPut(inout c.slots.slotAuxTy, idx, c.gammaSeq)
+    listPut(inout c.slots.slotDecl, idx, NO_TY)
+    c.slots.slotCount = idx + 1
     return idx
 }
 
@@ -2380,7 +2380,7 @@ export func slotPtrFor(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
     const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
     c.hoist = saved
     const p = valOf(inout m, n, 0)
-    listPut(inout c.slotPtr, i, p)
+    listPut(inout c.slots.slotPtr, i, p)
     const aux = slotAuxOf(c, i)
     slotPut(i, SK_SCALAR, NO_VAL, NO_TY, slotDeclOf(c, i), inout c)
     if aux != NO_VAL {
@@ -2392,7 +2392,7 @@ export func slotPtrFor(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
 export func loadSlotIdx(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
     if slotKindOf(c, i) == SK_SSA {
         const aux = slotAuxOf(c, i)
-        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
+        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slots.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
             return aux
         }
         if aux != NO_VAL {
@@ -2750,7 +2750,7 @@ export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal 
     const decl = slotDeclOf(c, i)
     if kind == SK_SSA {
         const aux = slotAuxOf(c, i)
-        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
+        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.gammaSeq && c.slots.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
             return withSym(valEId(ty, aux, decl), sym)
         }
         if aux != NO_VAL {
@@ -2841,7 +2841,19 @@ export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! All
     if kind == SK_SLICE {
         const slTy = slotAuxTypeOf(c, i)
         const src = operandOf(inout m, inout c, e.v, slTy)
-        memStore(inout m, inout c, p, slicePtr(inout m, inout c, src))
+        // The slot's pointer component has the declared slice's
+        // mutability, but the initializer slice may be mutable
+        // (arr[0..] into a `T[]` local): cast the pointer so the
+        // MemStore value type matches the slot element type.
+        let pv = slicePtr(inout m, inout c, src)
+        let wantPtrTy = pointeeOf(m, valueType(m, p))
+        if wantPtrTy != NO_TY && valueType(m, pv) != wantPtrTy {
+            let casted = castPtr(inout m, inout c, pv, wantPtrTy)
+            if casted != NO_VAL {
+                pv = casted
+            }
+        }
+        memStore(inout m, inout c, p, pv)
         memStore(
             inout m,
             inout c,
@@ -3742,13 +3754,13 @@ export func strSliceEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 !
 }
 
 export func ensureErrSlots(inout m: KirModule, inout c: LCtx) ! Alloc {
-    if c.errFlag == NO_SLOT {
+    if c.defers.errFlag == NO_SLOT {
         const ef = allocSlotIdx(inout m, inout c, 0, boolOf(c))
-        c.errFlag = ef
+        c.defers.errFlag = ef
         initSlotFalse(inout m, inout c, ef)
     }
-    if c.errVal == NO_SLOT && c.errTy != NO_TY {
-        const ety = c.errTy
-        c.errVal = allocKirSlot(inout m, inout c, 0, ety)
+    if c.defers.errVal == NO_SLOT && c.defers.errTy != NO_TY {
+        const ety = c.defers.errTy
+        c.defers.errVal = allocKirSlot(inout m, inout c, 0, ety)
     }
 }

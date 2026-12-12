@@ -684,6 +684,21 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         defer {
             (move slotCur).free()
         }
+        // Sprint 35 guard: a class-2 slot whose load cannot be replaced
+        // (stored value type differs, or no reaching store) must stay
+        // live together with its stores; otherwise the surviving load
+        // references a dead StackSlot (used-before-def). Track stores
+        // to promoted slots and slots with an unreplaced load.
+        let slotKeep = zerosU32(nodeCount, 0)
+        defer {
+            (move slotKeep).free()
+        }
+        let promoStoreSlot = List<u32>.new()
+        let promoStoreNode = List<u32>.new()
+        defer {
+            (move promoStoreSlot).free()
+            (move promoStoreNode).free()
+        }
         const regions = m.regions.asSlice()
         const rnodes = m.regionNodes.asSlice()
         {
@@ -714,6 +729,8 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                                     if cls == 2 {
                                         const cur = resolveAlias(inout alias, n.v3)
                                         const _ = slotCur.set(p.toUsize(), cur)
+                                        promoStoreSlot.push(p)
+                                        promoStoreNode.push(nd)
                                     }
                                     if n.resultCount > 0 {
                                         const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
@@ -729,6 +746,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                                 const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
                                 if cls == 2 && n.resultCount >= 2 {
                                     const cur = slotCur.asSlice()[p.toUsize()]
+                                    let replacedLoad = false
                                     if cur != NONE_INDEX {
                                         const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
                                         const res1 = m.nodeResults.asSlice()[n.resultStart.toUsize() + 1]
@@ -740,7 +758,11 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                                             const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, cur))
                                             const _ = alias.set(res1.toUsize(), resolveAlias(inout alias, n.v1))
                                             const _ = nodeDead.set(nd.toUsize(), 1)
+                                            replacedLoad = true
                                         }
+                                    }
+                                    if !replacedLoad {
+                                        const _ = slotKeep.set(p.toUsize(), 1)
                                     }
                                 }
                             }
@@ -749,6 +771,18 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                     }
                 }
                 r += 1
+            }
+        }
+        // Restore kept slots and their stores (see slotKeep above).
+        {
+            let si: usize = 0
+            while si < promoStoreSlot.len() {
+                const sp = promoStoreSlot.asSlice()[si]
+                if slotKeep.asSlice()[sp.toUsize()] != 0 {
+                    const _ = nodeDead.set(sp.toUsize(), 0)
+                    const _ = nodeDead.set(promoStoreNode.asSlice()[si].toUsize(), 0)
+                }
+                si += 1
             }
         }
         // Second resolve sweep: region results and live node operands.

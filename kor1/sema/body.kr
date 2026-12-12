@@ -788,14 +788,20 @@ func walkExprNode(
             return pathE(base, pt, member, NO_ITEM)
         }
         let acc = memberAccess(inout c, base, member)
-        // Sprint 34: sqrt/fma are float-only on SIMD vectors (E0201).
+        // Sprint 34/35: sqrt/fma are float-only on SIMD vectors (E0201).
         // memberAccess drops the receiver app type (the callee EInfo
         // carries TY_UNKNOWN for methods), so the check lives here
-        // where base.ty is still the receiver application.
+        // where base.ty is still the receiver application. A chained
+        // temporary receiver (`Simd<i32, 4>.splat(1).sqrt()`) has a
+        // vague element type (finishCall returns the declared,
+        // unsubstituted retTy), so fall back to the static call's
+        // type-argument tokens.
         if member != 0 && isSimdTy(c, base.ty) && (strEq(interner.resolve(member), "sqrt") || strEq(interner.resolve(member), "fma")) {
             if prog.pool.genericArgCount(base.ty) >= 1 {
                 const elemTy = prog.pool.genericArgAt(base.ty, 0)
                 if !isVague(c, elemTy) && !isFloatKindOf(c, elemTy) {
+                    emitTok(inout c, .TypeMismatch, member, node.firstTok)
+                } else if isVague(c, elemTy) && simdChainedElemFloat(c, baseId) == 0 {
                     emitTok(inout c, .TypeMismatch, member, node.firstTok)
                 }
             }
@@ -1210,6 +1216,74 @@ func isPackedUnalignedInfo(c: BCtx, e: EInfo): bool {
         }
     }
     return false
+}
+
+// Sprint 35: element floatness of a chained Simd temporary receiver
+// (`Simd<f32, 4>.splat(1).abs().sqrt()`), resolved from the static
+// call's type-argument tokens because finishCall returns the declared
+// (unsubstituted) retTy. Returns 1 = float elem, 0 = non-float elem,
+// -1 = cannot tell (not a Simd static chain).
+func simdChainedElemFloat(c: BCtx, baseId: u32): i32 {
+    let cur = baseId
+    let step = 0
+    while step < 16 {
+        step += 1
+        if cur == NO_NODE || cur.toUsize() >= c.nodes.len {
+            return -1
+        }
+        const n = c.nodes[cur.toUsize()]
+        if n.kind == NodeKind.TypeInstExpr {
+            let stop = n.firstTok + n.tokCount
+            let headOk = false
+            let elemName: Str = ""
+            let i = n.firstTok
+            while i < stop && i < c.toks.len {
+                const tk = c.toks[i]
+                if !headOk && (tk.kind == TokKind.Ident || tk.kind == TokKind.Keyword) {
+                    headOk = strEq(tokText(c.src, tk), "Simd")
+                }
+                if tokIs(c.src, c.toks, i, "<") {
+                    let j = i + 1
+                    while j < stop && j < c.toks.len && strEq(elemName, "") {
+                        const tk2 = c.toks[j]
+                        if tk2.kind == TokKind.Ident || tk2.kind == TokKind.Keyword {
+                            elemName = tokText(c.src, tk2)
+                        }
+                        j += 1
+                    }
+                    i = stop
+                } else {
+                    i += 1
+                }
+            }
+            if !headOk {
+                return -1
+            }
+            if strEq(elemName, "f32") || strEq(elemName, "f64") {
+                return 1
+            }
+            if strEq(elemName, "i8") || strEq(elemName, "u8") || strEq(elemName, "i16") || strEq(elemName, "u16") || strEq(elemName, "i32") || strEq(elemName, "u32") || strEq(elemName, "i64") || strEq(elemName, "u64") || strEq(elemName, "isize") || strEq(elemName, "usize") {
+                return 0
+            }
+            return -1
+        }
+        if n.kind != NodeKind.CallExpr {
+            return -1
+        }
+        const calleeId = firstChildOf(c.nodes, cur)
+        if calleeId == NO_NODE {
+            return -1
+        }
+        const calleeNode = c.nodes[calleeId.toUsize()]
+        if calleeNode.kind == NodeKind.FieldExpr {
+            cur = firstChildOf(c.nodes, calleeId)
+        } else if calleeNode.kind == NodeKind.TypeInstExpr {
+            cur = calleeId
+        } else {
+            return -1
+        }
+    }
+    return -1
 }
 
 func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
@@ -3378,6 +3452,7 @@ export func checkLockRankCalls(inout prog: SemaProgram, inout diags: List<SemaDi
                     modSym: modSymV,
                     subjectSym: 0,
                     tokStart: prog.lockCallTok.asSlice()[si].toUsize()
+                    tokLen: 0,
                 })
         }
     }

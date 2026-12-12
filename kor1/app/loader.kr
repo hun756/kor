@@ -49,6 +49,154 @@ import kir.opt {
 // reference and immune to later capability bits.
 meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
 
+// Sprint 35: in-memory file overlays for the LSP server. One byte
+// arena holds every key and text; lookups scan newest-first so a
+// didChange supersedes the previous text for a path. Paths are
+// stored as the loader builds them (forward slashes); comparison
+// normalizes backslashes so Windows drive paths match either way.
+export class OverlaySet {
+    export data: List<u8>
+    export pathOff: List<u32>
+    export pathLen: List<u32>
+    export textOff: List<u32>
+    export textLen: List<u32>
+
+    export move func free() {
+        (move this.data).free()
+        (move this.pathOff).free()
+        (move this.pathLen).free()
+        (move this.textOff).free()
+        (move this.textLen).free()
+        consume(move this)
+    }
+}
+
+export func newOverlaySet(): OverlaySet {
+    return OverlaySet {
+        data: List<u8>.new(),
+        pathOff: List<u32>.new(),
+        pathLen: List<u32>.new(),
+        textOff: List<u32>.new(),
+        textLen: List<u32>.new()
+    }
+}
+
+func overlayNormEq(a: Str, b: Str): bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        const ca = if a[i] == b'\\' {
+            b'/'
+        } else {
+            a[i]
+        }
+        const cb = if b[i] == b'\\' {
+            b'/'
+        } else {
+            b[i]
+        }
+        if ca != cb {
+            return false
+        }
+    }
+    return true
+}
+
+export func overlayFind(o: OverlaySet, path: Str): i32 {
+    let i = o.pathOff.len()
+    while i > 0 {
+        i -= 1
+        const off = o.pathOff.asSlice()[i]
+        const ln = o.pathLen.asSlice()[i]
+        let stored: Str = o.data.asSlice()[off.toUsize()..(off + ln).toUsize()]
+        if overlayNormEq(stored, path) {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+export func overlayText(o: OverlaySet, idx: i32): Str {
+    if idx < 0 || idx.toUsize() >= o.textOff.len() {
+        return ""
+    }
+    const off = o.textOff.asSlice()[idx.toUsize()]
+    const ln = o.textLen.asSlice()[idx.toUsize()]
+    return o.data.asSlice()[off.toUsize()..(off + ln).toUsize()]
+}
+
+// Drops every entry for `path` (didClose). Rebuilds the arena from
+// the surviving entries; overlay sets are LSP-session sized.
+export func overlayRemove(inout o: OverlaySet, path: Str) ! Alloc {
+    let keepData = List<u8>.new()
+    defer {
+        (move keepData).free()
+    }
+    let keepPathOff = List<u32>.new()
+    let keepPathLen = List<u32>.new()
+    let keepTextOff = List<u32>.new()
+    let keepTextLen = List<u32>.new()
+    defer {
+        (move keepPathOff).free()
+        (move keepPathLen).free()
+        (move keepTextOff).free()
+        (move keepTextLen).free()
+    }
+    let i: usize = 0
+    while i < o.pathOff.len() {
+        const po = o.pathOff.asSlice()[i].toUsize()
+        const pl = o.pathLen.asSlice()[i].toUsize()
+        let stored: Str = o.data.asSlice()[po..po + pl]
+        if !overlayNormEq(stored, path) {
+            const npo = keepData.len().toU32()
+            for k in 0..pl {
+                keepData.push(o.data.asSlice()[po + k])
+            }
+            const nto = keepData.len().toU32()
+            const to = o.textOff.asSlice()[i].toUsize()
+            const tl = o.textLen.asSlice()[i].toUsize()
+            for k in 0..tl {
+                keepData.push(o.data.asSlice()[to + k])
+            }
+            keepPathOff.push(npo)
+            keepPathLen.push(pl.toU32())
+            keepTextOff.push(nto)
+            keepTextLen.push(tl.toU32())
+        }
+        i += 1
+    }
+    o.data.clear()
+    o.pathOff.clear()
+    o.pathLen.clear()
+    o.textOff.clear()
+    o.textLen.clear()
+    for k in 0..keepData.len() {
+        o.data.push(keepData.asSlice()[k])
+    }
+    for k in 0..keepPathOff.len() {
+        o.pathOff.push(keepPathOff.asSlice()[k])
+        o.pathLen.push(keepPathLen.asSlice()[k])
+        o.textOff.push(keepTextOff.asSlice()[k])
+        o.textLen.push(keepTextLen.asSlice()[k])
+    }
+}
+
+export func overlaySetText(inout o: OverlaySet, path: Str, text: Str) ! Alloc {
+    const po = o.data.len().toU32()
+    for i in 0..path.len {
+        o.data.push(path[i])
+    }
+    const to = o.data.len().toU32()
+    for i in 0..text.len {
+        o.data.push(text[i])
+    }
+    o.pathOff.push(po)
+    o.pathLen.push(path.len.toU32())
+    o.textOff.push(to)
+    o.textLen.push(text.len.toU32())
+}
+
 export linear class CheckResult {
     export diags: List<SemaDiag>
     export moduleCount: i32
@@ -168,23 +316,6 @@ export func ingestDbFile(
     if !slot.losslessOk {
         return 2
     }
-    if slot.diagLen > 0 {
-        const codes = db.diagCodeSlice(fid)
-        const starts = db.diagStartSlice(fid)
-        for k in 0..codes.len {
-            diags.push(SemaDiag {
-                    kind: syntaxDiagKind(codes[k]),
-                    modSym: 0,
-                    subjectSym: 0,
-                    tokStart: if k < starts.len {
-                        starts[k].toUsize()
-                    } else {
-                        0
-                    }
-                })
-        }
-        return 1
-    }
     const hir = lowerToHir(
         db.srcSlice(fid),
         db.tokSlice(fid),
@@ -192,6 +323,24 @@ export func ingestDbFile(
         inout interner)
     defer {
         (move hir).free()
+    }
+    if slot.diagLen > 0 {
+        const codes = db.diagCodeSlice(fid)
+        const starts = db.diagStartSlice(fid)
+        for k in 0..codes.len {
+            diags.push(SemaDiag {
+                    kind: syntaxDiagKind(codes[k]),
+                    modSym: hir.moduleSym,
+                    subjectSym: 0,
+                    tokStart: if k < starts.len {
+                        starts[k].toUsize()
+                    } else {
+                        0
+                    },
+                    tokLen: 0
+                })
+        }
+        return 1
     }
     const _ = seen.insert(hir.moduleSym, 1)
     const imps = hir.imports.asSlice()
@@ -271,7 +420,8 @@ func loadCandidate(
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
     inout diags: List<SemaDiag>,
-    cache: KriCache
+    cache: KriCache,
+    overlays: OverlaySet
 ): i32 ! Alloc + Fs {
     if root.len == 0 {
         return -1
@@ -284,6 +434,20 @@ func loadCandidate(
     path.pushByte(b'/')
     path.pushStr(rel)
     path.pushStr(suffix)
+    const ovIdx = overlayFind(overlays, path.asStr())
+    if ovIdx >= 0 {
+        return ingestCandidateDb(
+            inout prog,
+            inout db,
+            overlayText(overlays, ovIdx),
+            path.asStr(),
+            inout interner,
+            inout pending,
+            inout seen,
+            inout diags,
+            cache
+        )
+    }
     if !fileExists(path.asStr()) {
         return -1
     }
@@ -314,7 +478,8 @@ func tryLoadModule(
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
     inout diags: List<SemaDiag>,
-    cache: KriCache
+    cache: KriCache,
+    overlays: OverlaySet
 ): i32 ! Alloc + Fs {
     let rel = StrBuf.new()
     defer {
@@ -332,7 +497,8 @@ func tryLoadModule(
         inout pending,
         inout seen,
         inout diags,
-        cache
+        cache,
+        overlays
     )
     if r1 != -1 {
         return r1
@@ -348,7 +514,8 @@ func tryLoadModule(
             inout pending,
             inout seen,
             inout diags,
-            cache
+            cache,
+            overlays
         )
         if r2 != -1 {
             return r2
@@ -379,7 +546,8 @@ func tryLoadModule(
             inout pending,
             inout seen,
             inout diags,
-            cache
+            cache,
+            overlays
         )
         if ra != -1 {
             return ra
@@ -400,7 +568,8 @@ func tryLoadModule(
         inout pending,
         inout seen,
         inout diags,
-        cache
+        cache,
+        overlays
     )
     if r3 != -1 {
         return r3
@@ -415,7 +584,8 @@ func tryLoadModule(
         inout pending,
         inout seen,
         inout diags,
-        cache
+        cache,
+        overlays
     )
 }
 
@@ -449,7 +619,8 @@ export func loadWorkspaceIntoDb(
     inout db: QueryDb,
     inout interner: Interner,
     inout diags: List<SemaDiag>,
-    cache: KriCache
+    cache: KriCache,
+    overlays: OverlaySet
 ): bool ! Alloc + Fs {
     let pending = List<u32>.withCapacity(8)
     defer {
@@ -488,7 +659,8 @@ export func loadWorkspaceIntoDb(
                 inout pending,
                 inout seen,
                 inout diags,
-                cache
+                cache,
+                overlays
             )
             if code == 1 || code == 2 {
                 parseFailed = true
@@ -778,17 +950,17 @@ func checkDbBodies(
     return checked
 }
 
-export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs + Io {
-    if !fileExists(entryPath) {
-        return CheckResult {
-            diags: List<SemaDiag>.new(),
-            moduleCount: 0,
-            itemCount: 0,
-            importCount: 0,
-            parseFailed: false,
-            entryMissing: true
-        }
-    }
+// Shared check pipeline behind runAndCheck and the LSP server's
+// overlay-aware recheck (Sprint 35). prog/db are caller-owned so the
+// server can keep them alive for hover/definition queries.
+func checkPipeline(
+    entryPath: Str,
+    overlays: OverlaySet,
+    inout prog: SemaProgram,
+    inout db: QueryDb,
+    inout interner: Interner,
+    inout parseFailedOut: bool
+): List<SemaDiag> ! Alloc + Fs + Io {
     let rootBuf = StrBuf.new()
     defer {
         (move rootBuf).free()
@@ -800,15 +972,16 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
     defer {
         (move ws).free()
     }
-    let prog = SemaProgram.new()
-    defer {
-        (move prog).free()
-    }
-    let db = QueryDb.new()
     let diags = List<SemaDiag>.withCapacity(8)
     const entry = readIfExists(entryPath)
     defer {
         (move entry).free()
+    }
+    const ovIdx = overlayFind(overlays, entryPath)
+    const entrySrc: Str = if ovIdx >= 0 {
+        overlayText(overlays, ovIdx)
+    } else {
+        entry.asSlice()
     }
     const resolveImports = isWorkspaceEntry(entryPath, hasWs)
     let kriCache = loadKriCache(root)
@@ -827,7 +1000,7 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
     }
     let parseFailed = loadWorkspaceIntoDb(
         entryPath,
-        entry.asSlice(),
+        entrySrc,
         root,
         entryDir,
         resolveImports,
@@ -835,8 +1008,10 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         inout db,
         inout interner,
         inout diags,
-        kriCache
+        kriCache,
+        overlays
     )
+    parseFailedOut = parseFailed
     if !parseFailed {
         const semaDiags = checkWorkspace(
             inout prog,
@@ -874,14 +1049,54 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         }
         writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0, kriCache, inout interner)
     }
+    return move diags
+}
+
+export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs + Io {
+    if !fileExists(entryPath) {
+        return CheckResult {
+            diags: List<SemaDiag>.new(),
+            moduleCount: 0,
+            itemCount: 0,
+            importCount: 0,
+            parseFailed: false,
+            entryMissing: true
+        }
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let parseFailed = false
+    const diags = checkPipeline(entryPath, overlays, inout prog, inout db, inout interner, inout parseFailed)
     return CheckResult {
         diags: move diags,
         moduleCount: prog.modules.len().toI32(),
         itemCount: prog.items.len().toI32(),
         importCount: prog.imports.len().toI32(),
-        parseFailed,
+        parseFailed: parseFailed,
         entryMissing: false
     }
+}
+
+// LSP entry point (Sprint 35): same pipeline as runAndCheck but the
+// caller owns prog/db and supplies in-memory file overlays. Returns
+// the diagnostics; prog/db stay valid for hover/definition queries
+// until the caller frees them.
+export func checkWithOverlays(
+    entryPath: Str,
+    overlays: OverlaySet,
+    inout prog: SemaProgram,
+    inout db: QueryDb,
+    inout interner: Interner
+): List<SemaDiag> ! Alloc + Fs + Io {
+    let parseFailedIgnored = false
+    return checkPipeline(entryPath, overlays, inout prog, inout db, inout interner, inout parseFailedIgnored)
 }
 
 // Single-module body proof for in-memory sources: no file system access, so a
@@ -994,6 +1209,10 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     // skipped silently), so generic stdlib instantiations (List<T> mono)
     // resolve even for single-file entries. Diagnostic strictness below keeps
     // the historical resolveImports policy for checkWorkspace.
+    let overlaysEmpty = newOverlaySet()
+    defer {
+        (move overlaysEmpty).free()
+    }
     let parseFailed = loadWorkspaceIntoDb(
         inPath,
         entry.asSlice(),
@@ -1004,7 +1223,8 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         inout db,
         inout interner,
         inout diags,
-        kriCacheE
+        kriCacheE,
+        overlaysEmpty
     )
     if !parseFailed {
         const semaDiags = checkWorkspace(
