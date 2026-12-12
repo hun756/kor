@@ -253,7 +253,13 @@ import kir.emit {
     stackSlot,
     storePlace,
     storeSlotIdx,
+    strContains,
+    strEndsWith,
+    strEqIgnoreCase,
+    strFindByte,
     strSliceEq,
+    strStartsWith,
+    strTrim,
     thetaState,
     valOf,
     zeroOf,
@@ -3176,7 +3182,8 @@ export func lowerExprNode(
         return badE()
     }
     if kind == NodeKind.FmtStringExpr {
-        return badE()
+        // Sprint 36: value-context interpolation materializes a String.
+        return lowerFmtValueNode(inout m, inout c, inout interner, nodeId, want, mv)
     }
     if kind == NodeKind.WhileStmt || kind == NodeKind.LoopExpr || kind == NodeKind.ForStmt || kind == NodeKind.GuardStmt || kind == NodeKind.VarStmt || kind == NodeKind.ReturnStmt || kind == NodeKind.BecomeStmt || kind == NodeKind.ThrowStmt || kind == NodeKind.DeferStmt || kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt || kind == NodeKind.ExprStmt {
         return lowerStmtNode(
@@ -5070,6 +5077,113 @@ func simdArgIds(mv: ModView, argListId: u32, inout argIds: List<u32>) ! Alloc {
     }
 }
 
+// Sprint 36: `str`/`Str` builtin methods lower to inline emit
+// helpers (no helper item needs to exist in the program).
+func lowerStrArg(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argIds: List<u32>,
+    idx: usize,
+    wantTy: u32, mv: ModView): u32 ! Alloc {
+    if idx >= argIds.len() {
+        return NO_VAL
+    }
+    let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[idx], wantTy, true, mv)
+    if av.v != NO_VAL {
+        return coerce(inout m, inout c, av, wantTy)
+    }
+    if av.ptr != NO_VAL {
+        return memLoad(inout m, inout c, av.ptr, wantTy)
+    }
+    return NO_VAL
+}
+
+func lowerStrMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let recv = if callee.v != NO_VAL {
+        callee.v
+    } else if callee.ptr != NO_VAL {
+        memLoad(inout m, inout c, callee.ptr, callee.ty)
+    } else {
+        NO_VAL
+    }
+    if recv == NO_VAL {
+        return badE()
+    }
+    if strEq(mname, "bytes") || strEq(mname, "asBytes") {
+        return valE(callee.ty, recv)
+    }
+    if strEq(mname, "isEmpty") {
+        const ln = sliceLen(inout m, inout c, recv)
+        const z = constInt(inout m, inout c, usizeOf(c), 0, 0)
+        const eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ln, z)
+        return valE(boolOf(c), eq)
+    }
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    simdArgIds(mv, argListId, inout argIds)
+    if strEq(mname, "startsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strStartsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "endsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEndsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "contains") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strContains(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "eqIgnoreAsciiCase") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEqIgnoreCase(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "trim") {
+        return valE(callee.ty, strTrim(inout m, inout c, recv))
+    }
+    if strEq(mname, "findByte") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, u8Of(c), mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(i32Of(c), strFindByte(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "sliceBytes") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, usizeOf(c), mv)
+        let a1 = lowerStrArg(inout m, inout c, inout interner, argIds, 1, usizeOf(c), mv)
+        if a0 == NO_VAL || a1 == NO_VAL {
+            return badE()
+        }
+        let lenS = sliceLen(inout m, inout c, recv)
+        sliceBoundsCheck(inout m, inout c, a0, a1, lenS, false)
+        let base = elemPtr(inout m, inout c, slicePtr(inout m, inout c, recv), a0, false)
+        let ln2 = binOp(inout m, inout c, KOP_SUB_EXACT, a1, a0, usizeOf(c))
+        return valE(callee.ty, sliceMake(inout m, inout c, base, ln2, u8Of(c), sliceIsMut(m, callee.ty)))
+    }
+    return badE()
+}
+
 func lowerSimdMethodNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -5865,6 +5979,11 @@ func lowerCallNode(
                 )
                 return valE(pty, slicePtr(inout m, inout c, callee.v))
             }
+            // Sprint 36: `.bytes` / `.asBytes` on a u8 slice (incl. `str`)
+            // is the slice value itself.
+            if recvTag == KTY_SLICE && sliceElemOf(m, callee.ty) == u8Of(c) && (strEq(interner.resolve(callee.member), "bytes") || strEq(interner.resolve(callee.member), "asBytes")) {
+                return valE(callee.ty, callee.v)
+            }
         }
         // Sprint 33: Atomic<T> method intercepts (sys.sync owner) emit
         // KOP_ATOMIC_* directly; Thread.spawn emits FuncAddr + extern.
@@ -5894,6 +6013,37 @@ func lowerCallNode(
         let simdish = strEq(gateName, "splat") || strEq(gateName, "zero") || strEq(gateName, "load") || strEq(gateName, "loadUnaligned") || strEq(gateName, "store") || strEq(gateName, "abs") || strEq(gateName, "sqrt") || strEq(gateName, "min") || strEq(gateName, "max") || strEq(gateName, "fma") || strEq(gateName, "cmpEq") || strEq(gateName, "cmpNe") || strEq(gateName, "cmpLt") || strEq(gateName, "cmpLe") || strEq(gateName, "cmpGt") || strEq(gateName, "cmpGe") || strEq(gateName, "select") || strEq(gateName, "bitmask") || strEq(gateName, "extract") || strEq(gateName, "replace") || strEq(gateName, "reduceSum") || strEq(gateName, "reduceMin") || strEq(gateName, "reduceMax") || strEq(gateName, "shuffle4") || strEq(gateName, "lanes")
         if simdish && c.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
             return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+        }
+        // Sprint 36: `str`/`Str` builtin method intercepts. The KIR
+        // receiver type is a u8 slice for both, so the tag + element
+        // check plus the member-name prefilter is the whole gate.
+        let strish = strEq(gateName, "startsWith") || strEq(gateName, "endsWith") || strEq(gateName, "contains") || strEq(gateName, "eqIgnoreAsciiCase") || strEq(gateName, "trim") || strEq(gateName, "findByte") || strEq(gateName, "sliceBytes") || strEq(gateName, "isEmpty") || strEq(gateName, "asBytes")
+        if strish && recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_SLICE && sliceElemOf(m, recvTyA) == u8Of(c) {
+            return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+        }
+        // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams
+        // the interpolation into the receiver (zero allocation) instead
+        // of materializing a String argument first.
+        let sinkish = (strEq(gateName, "write") || strEq(gateName, "append")) && argListId != NO_NODE
+        if sinkish {
+            let aIds = List<u32>.new()
+            defer {
+                (move aIds).free()
+            }
+            simdArgIds(mv, argListId, inout aIds)
+            if aIds.len() > 0 && mv.nodes[aIds.asSlice()[0].toUsize()].kind == NodeKind.FmtStringExpr {
+                let wPtr = if callee.ptr != NO_VAL { callee.ptr } else { callee.v }
+                // Only stream when the receiver's writeBytes resolves to
+                // a real lambda; otherwise fall through to the general
+                // call path (e.g. generic receivers whose method mono
+                // has not been materialized).
+                let wNode = c.pool.get(callee.placeId)
+                let wbItem = methodItemOf(c, wNode.data, interner.intern("writeBytes"))
+                if wPtr != NO_VAL && callee.placeId != TY_NONE && wNode.data != NO_ITEM && wbItem != NO_ITEM && lambdaOf(c, wbItem) != NO_VAL {
+                    lowerFmtStringNode(inout m, inout c, inout interner, aIds.asSlice()[0], wPtr, callee.placeId, mv)
+                    return valE(voidOf(c), c.voidVal)
+                }
+            }
         }
         if callee.sym != 0 && strEq(interner.resolve(callee.member), "spawn") {
             const tItem = findTypeItem(c, callee.sym)
@@ -10181,6 +10331,15 @@ func lowerFmtStringNode(
     let pos = node.firstTok
     const stop = node.firstTok + node.tokCount
     let holeId = firstChildOf(mv.nodes, nodeId)
+    // Sprint 36: `$$"..."` strings use a 3-char prefix and 2-char hole
+    // braces; strip counts follow the prefix of the opening segment.
+    let isDoubleFmt = false
+    if node.firstTok < mv.toks.len {
+        let ft0 = mv.toks[node.firstTok]
+        if ft0.kind == TokKind.FmtStrStart && ft0.start + 1 < mv.src.len && mv.src[ft0.start] == b'$' && mv.src[ft0.start + 1] == b'$' {
+            isDoubleFmt = true
+        }
+    }
     while pos < stop && pos < mv.toks.len {
         const tk = mv.toks[pos].kind
         if tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid || tk == TokKind.FmtStrEnd {
@@ -10188,10 +10347,16 @@ func lowerFmtStringNode(
             let from = t.start
             let to = t.start + t.len
             if tk == TokKind.FmtStrStart {
-                from += 2
+                from += if isDoubleFmt { 3 } else { 2 }
             }
-            if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from && mv.src[to - 1] == b'{' {
-                to -= 1
+            if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from {
+                if isDoubleFmt {
+                    if to - from >= 2 && mv.src[to - 1] == b'{' && mv.src[to - 2] == b'{' {
+                        to -= 2
+                    }
+                } else if mv.src[to - 1] == b'{' {
+                    to -= 1
+                }
             }
             if tk == TokKind.FmtStrEnd && to > from && mv.src[to - 1] == b'"' {
                 to -= 1
@@ -10233,6 +10398,70 @@ func lowerFmtStringNode(
         lowerFmtInterp(inout m, inout c, inout interner, wPtr, wTy, expr, parts)
         pos = specIdx + 1
     }
+}
+
+// Sprint 36: value-context interpolation streams its parts into a
+// fresh std.string String and returns it (or its Str view when the
+// expected type is a slice; the String then outlives the view by
+// design — prefer String-typed targets).
+func lowerFmtValueNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    let strItem = NO_ITEM
+    let strSym = interner.intern("String")
+    for i in 0..c.items.len {
+        let it2 = c.items[i]
+        if it2.ownerItemIdx == NO_ITEM && it2.nameSym == strSym && (it2.kind == HirItemKind.Class || it2.kind == HirItemKind.LinearClass) {
+            strItem = i.toU32()
+            break
+        }
+    }
+    if strItem == NO_ITEM {
+        return badE()
+    }
+    let newItem = methodItemOf(c, strItem, interner.intern("new"))
+    if newItem == NO_ITEM {
+        return badE()
+    }
+    let semaTy = c.pool.intern(namedTy(.Aggregate, strItem))
+    // Static `new` uses the struct out-slot convention: the caller
+    // supplies a slot that receives the class pointer.
+    let structKirTy = structTyOf(inout m, inout c, strItem)
+    if structKirTy == NO_TY {
+        return badE()
+    }
+    let kirTy = internPtr(inout m, structKirTy, true)
+    let slot = stackSlot(inout m, inout c, structKirTy)
+    let nvals = List<u32>.new()
+    defer {
+        (move nvals).free()
+    }
+    nvals.push(slot)
+    nvals.push(c.state)
+    let nn = callRet(inout m, inout c, lambdaOf(c, newItem), nvals, voidOf(c))
+    c.state = valOf(inout m, nn, 1)
+    // The out-slot holds the object image; its address is the value.
+    let strPtr = slot
+    lowerFmtStringNode(inout m, inout c, inout interner, nodeId, strPtr, semaTy, mv)
+    if want != NO_TY && typeTagOf(m, want) == KTY_SLICE {
+        let asItem = methodItemOf(c, strItem, interner.intern("asStr"))
+        if asItem == NO_ITEM {
+            return badE()
+        }
+        let avals = List<u32>.new()
+        defer {
+            (move avals).free()
+        }
+        avals.push(strPtr)
+        avals.push(c.state)
+        let na = callRet(inout m, inout c, lambdaOf(c, asItem), avals, want)
+        c.state = valOf(inout m, na, 1)
+        return valE(want, valOf(inout m, na, 0))
+    }
+    return valE(kirTy, strPtr)
 }
 
 func lowerFmtToNode(

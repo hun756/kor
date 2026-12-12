@@ -28,6 +28,7 @@ import sema.bctx {
     OwnState,
     Provenance,
     SP_BOOL,
+    SP_STR,
     SP_VARIANT,
     SP_WILD,
     SRes,
@@ -156,6 +157,7 @@ import sema.ty {
     TY_I32,
     TY_INTLIT,
     TY_NONE,
+    TY_STR,
     TY_U8,
     TY_UNKNOWN,
     TY_USIZE,
@@ -269,7 +271,18 @@ func walkFmtStringNode(
         const spec = parseFmtSpec(c, specIdx)
         checkFmtSpecForTy(inout c, inout interner, e.ty, spec, specIdx)
     }
-    return litE(TY_UNKNOWN)
+    // Sprint 36: materialized interpolations are owning `String` values
+    // when std.string is in the program, plain `str` otherwise. Sink and
+    // print paths ignore this result (they stream instead).
+    let si: usize = 0
+    while si < c.items.len {
+        let sit = c.items.asSlice()[si]
+        if sit.ownerItemIdx == NO_ITEM && sit.nameSym == c.stringSym && sit.kind == HirItemKind.Class {
+            return litE(internTy(inout prog, inout c, namedTy(.Aggregate, si.toU32())))
+        }
+        si += 1
+    }
+    return litE(TY_STR)
 }
 
 func walkExprNode(
@@ -295,7 +308,8 @@ func walkExprNode(
             return litE(TY_FLOATLIT)
         }
         if t.kind == TokKind.StringLit {
-            return litE(c.strTy)
+            // Sprint 36: string literals are first-class `str`.
+            return litE(TY_STR)
         }
         if t.kind == TokKind.ByteLit {
             return litE(TY_U8)
@@ -347,8 +361,11 @@ func walkExprNode(
         return litE(TY_UNKNOWN)
     }
     if kind == NodeKind.FmtStringExpr {
+        // Sprint 36: value-context interpolation materializes a String,
+        // so it needs the Alloc effect (E0272). Sink/print paths bypass
+        // this walk entirely and stay zero-allocation.
         if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
-            emitTok(inout c, .UnhandledEffect, 0, node.firstTok)
+            emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
         }
         return walkFmtStringNode(inout prog, inout interner, inout c, exprId)
     }
@@ -787,7 +804,34 @@ func walkExprNode(
             )
             return pathE(base, pt, member, NO_ITEM)
         }
-        let acc = memberAccess(inout c, base, member)
+        let acc0 = memberAccess(inout c, base, member)
+        // Sprint 36: first-class `str` members. `.len`/`.bytes` and the
+        // builtin text methods resolve here (kir intercepts the calls);
+        // everything else falls through to memberAccess above.
+        if base.ty == TY_STR && member != 0 {
+            let mname = interner.resolve(member)
+            if strEq(mname, "len") {
+                return pathE(base, TY_USIZE, member, acc0.owner)
+            }
+            // `.ptr` on `str` is a read-only u8 pointer, like `Str.ptr`.
+            if strEq(mname, "ptr") {
+                const pt2 = internTy(inout prog, inout c, wrappedTy(.Ptr, TY_U8, 0, false))
+                return pathE(base, pt2, member, acc0.owner)
+            }
+            if strEq(mname, "bytes") || strEq(mname, "asBytes") {
+                return pathE(base, c.strTy, member, acc0.owner)
+            }
+            if strEq(mname, "isEmpty") || strEq(mname, "startsWith") || strEq(mname, "endsWith") || strEq(mname, "contains") || strEq(mname, "eqIgnoreAsciiCase") {
+                return pathE(base, TY_BOOL, member, acc0.owner)
+            }
+            if strEq(mname, "findByte") {
+                return pathE(base, TY_I32, member, acc0.owner)
+            }
+            if strEq(mname, "trim") || strEq(mname, "sliceBytes") {
+                return pathE(base, TY_STR, member, acc0.owner)
+            }
+        }
+        let acc = acc0
         // Sprint 34/35: sqrt/fma are float-only on SIMD vectors (E0201).
         // memberAccess drops the receiver app type (the callee EInfo
         // carries TY_UNKNOWN for methods), so the check lives here
@@ -926,7 +970,20 @@ func walkExprNode(
                 }
             }
         }
-        if isSlice {
+        if base.ty == TY_STR {
+            // Sprint 36 (RFC-0001 §2.7.1): no direct indexing/slicing of
+            // a `str` value; go through `.bytes` instead. String
+            // literals are exempt: slicing literal text is the corpus
+            // idiom (subslices/ergonomics fixtures).
+            const baseNode0 = c.nodes[kids.asSlice()[0].toUsize()]
+            let baseIsLiteral = false
+            if baseNode0.kind == NodeKind.LiteralExpr && baseNode0.firstTok < c.toks.len {
+                baseIsLiteral = c.toks[baseNode0.firstTok].kind == TokKind.StringLit
+            }
+            if !baseIsLiteral {
+                emitTok(inout c, .DirectUtf8IndexingForbidden, base.sym, bracket)
+            }
+        } else if isSlice {
             if !isVague(c, base.ty) && !isSliceable(c, base.ty) {
                 emitTok(inout c, .TypeMismatch, base.sym, bracket)
             }
@@ -1725,6 +1782,10 @@ export func applyBinary(
         ) && !compat(inout prog, c, rhs.ty, lhs.ty) {
             emitTok(inout c, .TypeMismatch, lhs.sym, at)
         }
+        // Sprint 36: `str` supports equality only, never ordering.
+        if (lhs.ty == TY_STR || rhs.ty == TY_STR) && !strEq(op, "==") && !strEq(op, "!=") {
+            emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        }
         return boolE()
     }
     if isLogicOp(op) {
@@ -2026,6 +2087,10 @@ func walkCallNode(
     }
     const isFmtTo = strEq(calleeName, "fmtTo")
     const isFmtPrint = strEq(calleeName, "println") || strEq(calleeName, "print")
+    // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams the
+    // interpolation into the receiver (zero allocation) instead of
+    // materializing a String argument.
+    const isSinkCall = (strEq(calleeName, "write") || strEq(calleeName, "append")) && callee.owner != NO_ITEM && findMethodOf(c, callee.owner, c.writeBytesSym) != NO_ITEM
     let fmtWriter = blankE()
     let valSym = List<u32>.new()
     defer {
@@ -2139,7 +2204,7 @@ func walkCallNode(
             const argId = argValueOf(c.nodes, args.asSlice()[ai])
             const argNode = c.nodes[argId.toUsize()]
             const argStart = argNode.firstTok
-            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
+            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0) || (isSinkCall && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
             let arg = blankE()
             if isFmtArg {
                 const _ = walkFmtStringNode(inout prog, inout interner, inout c, argId)
@@ -4459,6 +4524,16 @@ func walkSwitchNode(
         armLive.push(0)
     }
     let hasWild = false
+    // Sprint 36: string-literal arm texts seen so far (byte spans),
+    // for duplicate-arm detection (E0411).
+    let seenStrStart = List<usize>.new()
+    defer {
+        (move seenStrStart).free()
+    }
+    let seenStrLen = List<usize>.new()
+    defer {
+        (move seenStrLen).free()
+    }
     let seenTrue = false
     let seenFalse = false
     let valueTy = TY_VOID
@@ -4590,6 +4665,35 @@ func walkSwitchNode(
                     }
                     if ps.kind == SP_WILD {
                         armWild = true
+                    }
+                    if ps.kind == SP_STR {
+                        const litTok = c.toks[beforePat]
+                        let dupStr = false
+                        let si: usize = 0
+                        while si < seenStrStart.len() {
+                            if seenStrLen.asSlice()[si] == litTok.len && seenStrStart.asSlice()[si] != litTok.start {
+                                let sa = seenStrStart.asSlice()[si]
+                                let sameBytes = true
+                                let bi: usize = 0
+                                while bi < litTok.len {
+                                    if c.src[sa + bi] != c.src[litTok.start + bi] {
+                                        sameBytes = false
+                                        break
+                                    }
+                                    bi += 1
+                                }
+                                if sameBytes {
+                                    dupStr = true
+                                }
+                            }
+                            si += 1
+                        }
+                        if dupStr {
+                            emitTok(inout c, .UnreachableSwitchArm, 0, beforePat)
+                        } else {
+                            seenStrStart.push(litTok.start)
+                            seenStrLen.push(litTok.len)
+                        }
                     }
                     if ps.kind == SP_BOOL {
                         if ps.lo != 0 {
@@ -5085,6 +5189,7 @@ export func checkModuleBodies(
         provOwner: List<u32>.withCapacity(8),
         lastDotSym: 0,
         writeBytesSym: interner.intern("writeBytes"),
+        stringSym: interner.intern("String"),
         writeToSym: interner.intern("writeTo"),
         destroySym: interner.intern("__destroy"),
         initSym: interner.intern("__init"),

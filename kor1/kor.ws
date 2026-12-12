@@ -4,7 +4,7 @@ workspace "kor1" {
         allow = []
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string"]
         allow = ["sys"]
         ceilings = ["-Io", "-Fs"]
     }

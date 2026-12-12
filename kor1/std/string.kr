@@ -1,0 +1,157 @@
+@profile(.native)
+module std.string
+
+import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
+import std.str { Str, strEq }
+import std.fmt { Writer }
+
+// Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
+// bytes [0..16] hold short content inline; when the string outgrows the
+// inline buffer, the first 8 bytes instead hold a heap pointer to the
+// `cap`-byte allocation. `cap <= SSO_CAP` means inline mode. The class
+// owns its heap buffer and frees it in `destroy` (RAII).
+export meta const SSO_CAP: u32 = 16
+export meta const HEAP_MIN_CAP: u32 = 32
+export meta const PTR_ALIGN: usize = 8
+
+// No Writer conformance is declared: writeBytes grows the buffer
+// (! Alloc), which the pure Writer contract forbids. The format
+// machinery reaches writeBytes structurally, and interp holes
+// monomorphize over the concrete type.
+export class String {
+    buf: u8[16]
+    len: u32
+    cap: u32
+
+    export static func new(): String {
+        return String { buf: [0; 16], len: 0, cap: SSO_CAP }
+    }
+
+    export static func withCapacity(cap: u32): String ! Alloc {
+        let out = String.new()
+        if cap > SSO_CAP {
+            out.growTo(cap)
+        }
+        return out
+    }
+
+    export static func fromStr(s: Str): String ! Alloc {
+        let out = String.new()
+        out.appendBytes(s)
+        return out
+    }
+
+    func heapPtr(): u8* {
+        return raw {
+            ptrRead(ptrCast<u8*>(ptrCast<u8>(this.buf[0..16].ptr)))
+        }
+    }
+
+    func storeHeapPtr(p: u8*) {
+        raw {
+            ptrWrite(ptrCast<u8*>(ptrCast<u8>(this.buf[0..16].ptr)), p)
+        }
+    }
+
+    export func isHeap(): bool => this.cap > SSO_CAP
+
+    export func isEmpty(): bool => this.len == 0
+
+    export func length(): usize => this.len.toUsize()
+
+    export func capacity(): usize => this.cap.toUsize()
+
+    export func asStr(): Str {
+        if this.cap <= SSO_CAP {
+            return this.buf[0..this.len.toUsize()]
+        }
+        let hp = this.heapPtr()
+        let n = this.len.toUsize()
+        return raw {
+            ptrSlice<u8>(hp, n)
+        }
+    }
+
+    export func byteAt(idx: usize): u8 {
+        if idx >= this.len.toUsize() {
+            return 0
+        }
+        return this.asStr()[idx]
+    }
+
+    export func eqStr(other: Str): bool => strEq(this.asStr(), other)
+
+    export func eq(other: String): bool => strEq(this.asStr(), other.asStr())
+
+    export inout func clear() {
+        this.len = 0
+    }
+
+    inout func growTo(need: u32) ! Alloc {
+        if need <= this.cap {
+            return
+        }
+        let newCap = if this.cap < HEAP_MIN_CAP { HEAP_MIN_CAP } else { this.cap * 2 }
+        while newCap < need {
+            newCap *= 2
+        }
+        if this.cap <= SSO_CAP {
+            let rawNew = raw {
+                kor_rt_alloc(newCap.toUsize(), PTR_ALIGN)
+            }
+            for i in 0..this.len.toUsize() {
+                raw {
+                    ptrWrite(ptrAdd(rawNew, i), this.buf[i])
+                }
+            }
+            this.storeHeapPtr(rawNew)
+        } else {
+            let hp = this.heapPtr()
+            let moved = raw {
+                kor_rt_realloc(hp, this.cap.toUsize(), newCap.toUsize(), PTR_ALIGN)
+            }
+            this.storeHeapPtr(moved)
+        }
+        this.cap = newCap
+    }
+
+    export inout func appendByte(b: u8) ! Alloc {
+        if this.len == this.cap {
+            this.growTo(this.len + 1)
+        }
+        let idx = this.len.toUsize()
+        if this.cap <= SSO_CAP {
+            this.buf[idx] = b
+        } else {
+            let hp = this.heapPtr()
+            raw {
+                ptrWrite(ptrAdd(hp, idx), b)
+            }
+        }
+        this.len += 1
+    }
+
+    export inout func appendBytes(s: Str) ! Alloc {
+        let need = this.len + s.len.toU32()
+        if need > this.cap {
+            this.growTo(need)
+        }
+        for i in 0..s.len {
+            this.appendByte(s[i])
+        }
+    }
+
+    export inout func writeBytes(bytes: u8[]) ! Alloc {
+        this.appendBytes(bytes)
+    }
+
+    destroy {
+        if this.cap > SSO_CAP {
+            let hp = this.heapPtr()
+            let capN = this.cap.toUsize()
+            raw {
+                kor_rt_free(hp, capN, PTR_ALIGN)
+            }
+        }
+    }
+}
