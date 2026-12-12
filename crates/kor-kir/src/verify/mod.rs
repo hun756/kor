@@ -11,6 +11,7 @@ mod ops_arith;
 mod ops_call;
 mod ops_cf;
 mod ops_mem;
+mod ops_simd;
 mod region;
 
 #[cfg(test)]
