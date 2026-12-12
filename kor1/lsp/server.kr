@@ -226,7 +226,7 @@ func uriToPath(uri: Str, inout out: List<u8>) ! Alloc {
     if out.len() >= 3 && out.asSlice()[0] == b'/' && out.asSlice()[2] == b':' {
         let drive = out.asSlice()[1]
         if (drive >= b'A' && drive <= b'Z') || (drive >= b'a' && drive <= b'z') {
-            let k: usize = 1
+            let k: usize = 0
             while k + 1 < out.len() {
                 const nb = out.asSlice()[k + 1]
                 out.set(k, nb)
@@ -258,6 +258,15 @@ func pathToUriAppend(path: Str, inout out: StrBuf) ! Alloc {
             out.writeBytes([c])
         }
     }
+}
+
+func pushUriJson(path: Str, inout out: StrBuf) ! Alloc {
+    let tmp = StrBuf.new()
+    defer {
+        (move tmp).free()
+    }
+    pathToUriAppend(path, inout tmp)
+    jsonPushEscapedStr(inout out, tmp.asStr())
 }
 
 func ownedCopy(s: Str): List<u8> ! Alloc {
@@ -500,7 +509,7 @@ func publishDiagnostics(inout srv: LspServer, inout ws: LspWorkspace) ! Alloc + 
             (move frame).free()
         }
         frame.writeBytes("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
-        pathToUriAppend(ws.db.pathSlice(fid), inout frame)
+        pushUriJson(ws.db.pathSlice(fid), inout frame)
         frame.writeBytes(",\"diagnostics\":[")
         let count: i32 = 0
         let di: usize = 0
@@ -574,7 +583,7 @@ func publishDiagnostics(inout srv: LspServer, inout ws: LspWorkspace) ! Alloc + 
                 (move frame).free()
             }
             frame.writeBytes("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
-            pathToUriAppend(prevPath, inout frame)
+            pushUriJson(prevPath, inout frame)
             frame.writeBytes(",\"diagnostics\":[]}}")
             writeMessage(frame.asStr())
         }
@@ -826,17 +835,34 @@ func tokenAt(db: QueryDb, fid: FileId, byteOff: usize): FoundTok {
     }
 }
 
-func nameSpanAt(db: QueryDb, fid: FileId, tokStart: usize, sym: u32): u32 {
+struct NameRange {
+    export start: usize
+    export len: u32
+}
+
+// Declaration tokStart points at the declaration head (`export`,
+// `func`, ...); the name token follows within a few tokens.
+func nameRangeAt(db: QueryDb, fid: FileId, tokStart: usize, sym: u32): NameRange {
     let toks = db.tokSlice(fid)
     let i: usize = 0
     while i < toks.len {
         const t = toks[i]
-        if t.start == tokStart && t.sym == sym {
-            return t.len.toU32()
+        if t.start >= tokStart && t.sym == sym && t.kind == TokKind.Ident {
+            return NameRange {
+                start: t.start,
+                len: t.len.toU32()
+            }
         }
         i += 1
     }
-    return inferSpanLen(db.srcSlice(fid), tokStart)
+    return NameRange {
+        start: tokStart,
+        len: inferSpanLen(db.srcSlice(fid), tokStart)
+    }
+}
+
+func nameSpanAt(db: QueryDb, fid: FileId, tokStart: usize, sym: u32): u32 {
+    return nameRangeAt(db, fid, tokStart, sym).len
 }
 
 // ------------------------------------------------------------------ hover
@@ -1056,12 +1082,12 @@ func findDefinition(inout ws: LspWorkspace, fid: FileId, byteOff: usize): LocRes
         return none
     }
     let tfid = FileId { raw: targetFid.toU32() }
-    let ln = nameSpanAt(ws.db, tfid, it.tokStart, it.nameSym)
+    let nr = nameRangeAt(ws.db, tfid, it.tokStart, it.nameSym)
     return LocResult {
         found: true,
         fidRaw: targetFid.toU32(),
-        startByte: it.tokStart,
-        byteLen: ln
+        startByte: nr.start,
+        byteLen: nr.len
     }
 }
 
@@ -1133,7 +1159,8 @@ func pushSymbolJson(inout ws: LspWorkspace, fid: FileId, itemIdx: u32, src: Str,
     out.writeBytes(",\"range\":")
     pushRangeJson(src, it.tokStart, endByte, inout out)
     out.writeBytes(",\"selectionRange\":")
-    pushRangeJson(src, it.tokStart, it.tokStart + nameLen.toUsize(), inout out)
+    let nr = nameRangeAt(ws.db, fid, it.tokStart, it.nameSym)
+    pushRangeJson(src, nr.start, nr.start + nr.len.toUsize(), inout out)
     // Children: methods and fields.
     out.writeBytes(",\"children\":[")
     let cfirst = true
@@ -1145,15 +1172,15 @@ func pushSymbolJson(inout ws: LspWorkspace, fid: FileId, itemIdx: u32, src: Str,
                 out.writeBytes(",")
             }
             cfirst = false
-            let mln = nameSpanAt(ws.db, fid, m.tokStart, m.nameSym)
+            let mnr = nameRangeAt(ws.db, fid, m.tokStart, m.nameSym)
             out.writeBytes("{\"name\":")
             jsonPushEscapedStr(inout out, ws.interner.resolve(m.nameSym))
             out.writeBytes(",\"kind\":")
             jsonPushInt(inout out, symbolKindOf(m.kind, true).toI64())
             out.writeBytes(",\"range\":")
-            pushRangeJson(src, m.tokStart, m.tokStart + mln.toUsize(), inout out)
+            pushRangeJson(src, mnr.start, mnr.start + mnr.len.toUsize(), inout out)
             out.writeBytes(",\"selectionRange\":")
-            pushRangeJson(src, m.tokStart, m.tokStart + mln.toUsize(), inout out)
+            pushRangeJson(src, mnr.start, mnr.start + mnr.len.toUsize(), inout out)
             out.writeBytes("}")
         }
         mi += 1
@@ -1168,9 +1195,9 @@ func pushSymbolJson(inout ws: LspWorkspace, fid: FileId, itemIdx: u32, src: Str,
         out.writeBytes("{\"name\":")
         jsonPushEscapedStr(inout out, ws.interner.resolve(f.nameSym))
         out.writeBytes(",\"kind\":8,\"range\":")
-        pushRangeJson(src, it.tokStart, it.tokStart + nameLen.toUsize(), inout out)
+        pushRangeJson(src, nr.start, nr.start + nr.len.toUsize(), inout out)
         out.writeBytes(",\"selectionRange\":")
-        pushRangeJson(src, it.tokStart, it.tokStart + nameLen.toUsize(), inout out)
+        pushRangeJson(src, nr.start, nr.start + nr.len.toUsize(), inout out)
         out.writeBytes("}")
         fi += 1
     }
@@ -1433,7 +1460,7 @@ func handleMessage(inout srv: LspServer, inout ws: LspWorkspace, doc: JsonDoc, m
                             (move res).free()
                         }
                         res.writeBytes("{\"uri\":")
-                        pathToUriAppend(ws.db.pathSlice(tfid), inout res)
+                        pushUriJson(ws.db.pathSlice(tfid), inout res)
                         res.writeBytes(",\"range\":")
                         pushRangeJson(tsrc, loc.startByte, loc.startByte + loc.byteLen.toUsize(), inout res)
                         res.writeBytes("}")
