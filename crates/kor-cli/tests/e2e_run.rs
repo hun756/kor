@@ -1477,10 +1477,10 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    // Ten layers since the `query` layer joined; sixteen ceilings are the eight
+    // Eleven layers since the `lsp` layer joined; sixteen ceilings are the eight
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
-    assert_eq!(ws_tokens.get(1), Some(&"10"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"51"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(1), Some(&"11"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"53"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
