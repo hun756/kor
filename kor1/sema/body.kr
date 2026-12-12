@@ -3225,17 +3225,25 @@ func syncChecksAtCall(
                 0
             })
     }
+    // Sibling walk instead of childList: this runs on every call in
+    // the program, and a List alloc/free per call site measurably
+    // slowed cold emits of the kor1 tree.
     let rawArgc: usize = 0
     let firstArgId: u32 = NO_NODE
     if argListId != NO_NODE {
-        const args = childList(c, argListId)
-        defer {
-            (move args).free()
+        let cur: u32 = firstChildOf(c.nodes, argListId)
+        while cur != NO_NODE {
+            if rawArgc == 0 {
+                firstArgId = cur
+            }
+            rawArgc += 1
+            cur = nextSiblingOf(c.nodes, cur)
         }
-        rawArgc = args.len()
-        if rawArgc > 0 {
-            firstArgId = args.asSlice()[0]
-        }
+    }
+    let mname: Str = if callee.member != 0 {
+        interner.resolve(callee.member)
+    } else {
+        ""
     }
     // E0618: Atomic<T> methods and atomicFence require an Ordering arg.
     // Returns true when E0618 fired so walkCallNode can suppress the
@@ -3256,7 +3264,6 @@ func syncChecksAtCall(
         NO_ITEM
     }
     if syncOwnerIs(c, ownerItem, c.atomicSym, c.atomicModSym) && callee.member != 0 {
-        let mname = interner.resolve(callee.member)
         let need: usize = if strEq(mname, "load") {
             1
         } else if strEq(mname, "store") || strEq(mname, "fetchAdd") || strEq(mname, "fetchSub") || strEq(mname, "fetchAnd") || strEq(mname, "fetchOr") || strEq(mname, "fetchXor") || strEq(mname, "swap") {
@@ -3271,13 +3278,13 @@ func syncChecksAtCall(
             orderingMissing = true
         }
     }
-    if callee.member != 0 && strEq(interner.resolve(callee.member), "atomicFence") && rawArgc < 1 {
+    if callee.member != 0 && strEq(mname, "atomicFence") && rawArgc < 1 {
         emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
         orderingMissing = true
     }
     // E0610: Thread.spawn must not take a ! MainThread worker. The
     // receiver type is the `Thread` type item in sys.sync.
-    if callee.member != 0 && strEq(interner.resolve(callee.member), "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.atomicModSym) {
+    if callee.member != 0 && strEq(mname, "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.atomicModSym) {
         if firstArgId != NO_NODE {
             const argNode = c.nodes[argValueOf(c.nodes, firstArgId).toUsize()]
             if argNode.kind == NodeKind.IdentExpr && argNode.firstTok < c.toks.len {
@@ -3530,6 +3537,28 @@ func bindingNameTok(c: BCtx, nodeId: u32): usize {
     return stop
 }
 
+// Sprint 33 perf gate: recording a TypeRefSpec per annotated local
+// (pushTypeSpec re-walks the span) measurably slowed cold emits of
+// the kor1 tree. Only Mutex-headed types can ever be lock bindings,
+// so only those pay for a spec; alias-annotated mutexes resolve
+// through the concrete application type fast path instead.
+func spanHeadHasMutex(c: BCtx, fromTok: usize, toTok: usize): bool {
+    const i = firstSigTok(c, fromTok, toTok)
+    if i >= toTok || i >= c.toks.len {
+        return false
+    }
+    const t = tokText(c.src, c.toks[i])
+    if t.len < 5 {
+        return false
+    }
+    for j in 0..(t.len - 4) {
+        if t[j] == b'M' && t[j + 1] == b'u' && t[j + 2] == b't' && t[j + 3] == b'e' && t[j + 4] == b'x' {
+            return true
+        }
+    }
+    return false
+}
+
 func walkVarNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -3559,10 +3588,13 @@ func walkVarNode(
         refreshPool(inout prog, inout c)
         // Sprint 33: remember the annotation spec so lock walks can
         // re-resolve the declared type (scan-time TyIds for imported
-        // generic apps are often TY_UNKNOWN at this point).
+        // generic apps are often TY_UNKNOWN at this point). Gated to
+        // Mutex-headed annotations (see spanHeadHasMutex).
         const tnA = c.nodes[typeRefId.toUsize()]
-        annSpecIdx = pushTypeSpec(c.src, c.toks, tnA.firstTok, tnA.firstTok + tnA.tokCount, inout prog)
-        refreshPool(inout prog, inout c)
+        if spanHeadHasMutex(c, tnA.firstTok, tnA.firstTok + tnA.tokCount) {
+            annSpecIdx = pushTypeSpec(c.src, c.toks, tnA.firstTok, tnA.firstTok + tnA.tokCount, inout prog)
+            refreshPool(inout prog, inout c)
+        }
     }
     let initTy = TY_UNKNOWN
     let initProv: Provenance = .Global
@@ -3640,8 +3672,10 @@ func walkVarNode(
         }
         if calleeId != NO_NODE && c.nodes[calleeId.toUsize()].kind == NodeKind.TypeInstExpr {
             const tnI = c.nodes[calleeId.toUsize()]
-            annSpecIdx = pushTypeSpec(c.src, c.toks, tnI.firstTok, tnI.firstTok + tnI.tokCount, inout prog)
-            refreshPool(inout prog, inout c)
+            if spanHeadHasMutex(c, tnI.firstTok, tnI.firstTok + tnI.tokCount) {
+                annSpecIdx = pushTypeSpec(c.src, c.toks, tnI.firstTok, tnI.firstTok + tnI.tokCount, inout prog)
+                refreshPool(inout prog, inout c)
+            }
         }
     }
     const declared = if annTy != TY_NONE && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
