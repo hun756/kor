@@ -33,10 +33,12 @@ import kir.ctx {
     deferBindAt,
     deferEndAt,
     deferKindAt,
+    deferLockValAt,
     deferMark,
     deferNodeAt,
     deferPop,
     deferPush,
+    deferPushLockVal,
     deferPushNode,
     deferPushNodeBind,
     deferStartAt,
@@ -167,6 +169,11 @@ import kir.emit {
     boolAnd,
     boolAndNot,
     boolNot,
+    atomicCas,
+    atomicFence,
+    atomicLoad,
+    atomicRmw,
+    atomicStore,
     boundsCheck,
     callExtern,
     callRet,
@@ -180,6 +187,7 @@ import kir.emit {
     elemPtr,
     emitBswap,
     emitCallIndirect,
+    emitN,
     emitTailCall,
     emitTrap,
     emitPtrIsNull,
@@ -187,6 +195,7 @@ import kir.emit {
     ensureErrSlots,
     fieldPtr,
     fieldPtrRaw,
+    funcAddr,
     headerPtr,
     floatConst,
     floatToI32,
@@ -297,6 +306,7 @@ import kir.types {
     KOP_CMP_SLT,
     KOP_DIV_CHECKED,
     KOP_DIV_EXACT,
+    KOP_INT_CAST,
     KOP_FADD,
     KOP_FCMP_EQ,
     KOP_FCMP_GE,
@@ -1166,6 +1176,11 @@ func emitDefers(
             continue
         }
         const dnode = deferNodeAt(c, i)
+        const lockVal = deferLockValAt(c, i)
+        if lockVal != NO_VAL {
+            emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockVal)
+            continue
+        }
         if dnode == NO_NODE {
             continue
         }
@@ -1216,6 +1231,11 @@ func becomeCleanupAll(
         i -= 1
         let kind = deferKindAt(c, i)
         let dnode = deferNodeAt(c, i)
+        const lockValB = deferLockValAt(c, i)
+        if lockValB != NO_VAL {
+            emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockValB)
+            continue
+        }
         if dnode == NO_NODE {
             continue
         }
@@ -2249,6 +2269,15 @@ func lowerStmtNode(
             want,
             exprPos, mv)
     }
+    if kind == NodeKind.LockStmt {
+        return lowerLockNode(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            want,
+            exprPos, mv)
+    }
     if kind == NodeKind.DeferStmt {
         const kwTok = node.firstTok
         const dkind: u32 = if tokIs(mv.src, mv.toks, kwTok, "errdefer") {
@@ -2584,8 +2613,12 @@ export func lowerExprNode(
                 return valE(pty, slicePtr(inout m, inout c, cur.v))
             }
         }
-        if mSym != 0 && cur.ty != NO_TY && isAggregateKir(m, cur.ty) {
-            let pOwner0 = structOwner(m, c, cur.ty)
+        let aggTyM: u32 = cur.ty
+        if aggTyM != NO_TY && typeTagOf(m, aggTyM) == KTY_PTR {
+            aggTyM = pointeeOf(m, aggTyM)
+        }
+        if mSym != 0 && aggTyM != NO_TY && isAggregateKir(m, aggTyM) {
+            let pOwner0 = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
             if pOwner0 != NO_ITEM {
                 let gItem0 = methodItemOf(c, pOwner0, mSym)
                 if gItem0 != NO_ITEM && gItem0.toUsize() < c.items.len && (c.items[gItem0.toUsize()].fnFlags & FN_PROP_GET) != 0 {
@@ -2623,20 +2656,20 @@ export func lowerExprNode(
             } else {
                 cur.v
             }
-            const fIdx = fieldIndexByName(m, c, cur.ty, mSym)
+            const fIdx = fieldIndexOfStructTy(inout m, inout c, aggTyM, mSym, inout interner)
             if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
-                let bfOwner = structOwner(m, c, cur.ty)
+                let bfOwner = ownerItemOfStructTy(inout m, inout c, aggTyM, inout interner)
                 if bfOwner != NO_ITEM && bfOwner.toUsize() < c.items.len && c.items[bfOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
-                    let bfSema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
+                    let bfSema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
                     let accessTy = fieldTyKir(inout m, inout c, bfSema, 0)
-                    let backingTy = fieldTypeAt(m, cur.ty, 0)
+                    let backingTy = fieldTypeAt(m, aggTyM, 0)
                     let bp = fieldPtr(inout m, inout c, basePtr, 0, cur.placeMut)
                     let tmp = withBitfield(placeEId(accessTy, NO_VAL, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
                     let loaded = loadBitfieldValue(inout m, inout c, tmp)
                     return withBitfield(placeEId(accessTy, loaded, bp, backingTy, cur.placeMut, bfSema), bfOwner, fIdx)
                 }
-                const fTy = semaFieldTypeAt(m, c, cur.ty, fIdx)
-                const fsema = semaFieldTyOf(m, inout c, cur.ty, fIdx)
+                const fTy = semaFieldTypeAt(m, c, aggTyM, fIdx)
+                const fsema = semaFieldTyOf(m, inout c, aggTyM, fIdx)
                 const fp = fieldPtr(
                     inout m,
                     inout c,
@@ -3800,20 +3833,27 @@ func optFieldAccess(
             return valE(pty, slicePtr(inout m, inout c, cur.v))
         }
     }
-    if mSym != 0 && cur.ty != NO_TY && isAggregateKir(m, cur.ty) {
+    // Sprint 33: pointer-to-aggregate receivers (`ctx: Ctx*` param field
+    // access) dereference to the pointee struct for field resolution;
+    // basePtr stays the pointer value itself.
+    let aggTy: u32 = cur.ty
+    if aggTy != NO_TY && typeTagOf(m, aggTy) == KTY_PTR {
+        aggTy = pointeeOf(m, aggTy)
+    }
+    if mSym != 0 && aggTy != NO_TY && isAggregateKir(m, aggTy) {
         let basePtr = if cur.ptr != NO_VAL {
             cur.ptr
         } else {
             cur.v
         }
-        let fIdx = fieldIndexByName(m, c, cur.ty, mSym)
+        let fIdx = fieldIndexOfStructTy(inout m, inout c, aggTy, mSym, inout interner)
         if fIdx != 0xFFFFFFFF && basePtr != NO_VAL {
-            let fTy = semaFieldTypeAt(m, c, cur.ty, fIdx)
+            let fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
             let fp = fieldPtr(inout m, inout c, basePtr, fIdx, cur.placeMut)
             if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                 return placeE(fTy, fp, fp, fTy, cur.placeMut)
             }
-            let oOwner = structOwner(m, c, cur.ty)
+            let oOwner = ownerItemOfStructTy(inout m, inout c, aggTy, inout interner)
             let packedOpt = oOwner != NO_ITEM && oOwner.toUsize() < c.items.len && c.items[oOwner.toUsize()].layoutKind == LAYOUT_PACKED
             let loadedOpt = if packedOpt {
                 memLoadUnaligned(inout m, inout c, fp, fTy)
@@ -4541,6 +4581,666 @@ func lowerSuperCallNode(
     return finishItemCallNode(inout m, inout c, inout interner, mit, NONE_MONO, callee2, argListId, want, mv, false)
 }
 
+// ----------------------------------------------------------------------
+// Sprint 33 sync lowering helpers: Atomic<T> method intercepts emit
+// KOP_ATOMIC_* directly; mutex lock/unlock and thread spawn go through
+// the kor_rt_* externs registered on demand (sig row mirrors
+// declareExternNamed: [...params, State] -> [ret, State]).
+// ----------------------------------------------------------------------
+
+func syncModIdxOf(c: LCtx, inout interner: Interner): u32 ! Alloc {
+    const want = interner.intern("sys.sync")
+    for i in 0..c.mods.len {
+        if c.mods[i].modSym == want {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+func syncExternIdx(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    name: Str,
+    retTy: u32,
+    paramTys: List<u32>
+): u32 ! Alloc {
+    const nameSym = interner.intern(name)
+    const found = m.externFind(nameSym)
+    if found != NONE_INDEX {
+        return found
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    for i in 0..paramTys.len() {
+        ps.push(paramTys.asSlice()[i])
+    }
+    ps.push(c.kState)
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    rs.push(retTy)
+    rs.push(c.kState)
+    const sig = internFnSig(inout m, ps, rs)
+    return m.externIntern(nameSym, sig, KCC_C)
+}
+
+func emitSyncMutexCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    name: Str,
+    handle: u32
+) ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(scalarOf(c, KTY_U64))
+    const idx = syncExternIdx(inout m, inout c, inout interner, name, voidOf(c), ps)
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(handle)
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Ordering argument extraction: the last Ident/Keyword token in the
+// expression span names the variant (or an integer literal). Falls
+// back to SeqCst (4) — the strongest ordering, always safe.
+func orderingOfExpr(mv: ModView, nodeId: u32, inout interner: Interner): u32 {
+    const n = mv.nodes[nodeId.toUsize()]
+    let ord: u32 = 4
+    let i = n.firstTok
+    let stop = n.firstTok + n.tokCount
+    while i < stop && i < mv.toks.len {
+        const t = mv.toks[i]
+        if t.kind == TokKind.Ident || t.kind == TokKind.Keyword {
+            const nm = tokText(mv.src, t)
+            if strEq(nm, "Relaxed") {
+                ord = 0
+            } else if strEq(nm, "Acquire") {
+                ord = 1
+            } else if strEq(nm, "Release") {
+                ord = 2
+            } else if strEq(nm, "AcqRel") {
+                ord = 3
+            } else if strEq(nm, "SeqCst") {
+                ord = 4
+            }
+        } else if t.kind == TokKind.IntLit {
+            let v: u32 = 0
+            for b in 0..t.len {
+                v = v * 10 + (mv.src[t.start + b].toU32() - 48)
+            }
+            if v <= 4 {
+                ord = v
+            }
+        }
+        i += 1
+    }
+    return ord
+}
+
+// Field index by name with a fallback for mono struct types that
+// structOwner cannot map (duplicate mono registrations from different
+// tymap paths): match the struct's declared name against program items
+// and scan their declared fields.
+// Owner item for a mono struct type, tolerant of aggByKirTy misses or
+// collisions: fall back to the item named by the mono struct's
+// mangled name (`mod__Item__args` -> `Item`, plain names pass through).
+func ownerItemOfStructTy(
+    inout m: KirModule,
+    inout c: LCtx,
+    structTy: u32,
+    inout interner: Interner
+): u32 ! Alloc {
+    if structTy == NO_TY || structTy.toUsize() >= m.types.len() {
+        return NO_ITEM
+    }
+    let rec = m.types.asSlice()[structTy.toUsize()]
+    if rec.tag != KTY_STRUCT {
+        return NO_ITEM
+    }
+    const fullName = interner.resolve(rec.nameSym)
+    let segStart: usize = 0
+    let segEnd = fullName.len
+    for i in 0..fullName.len {
+        if i + 1 < fullName.len && fullName[i] == b'_' && fullName[i + 1] == b'_' {
+            segStart = i + 2
+            break
+        }
+    }
+    let j = segStart
+    while j + 1 < fullName.len {
+        if fullName[j] == b'_' && fullName[j + 1] == b'_' {
+            segEnd = j
+            break
+        }
+        j += 1
+    }
+    if segStart >= segEnd {
+        return NO_ITEM
+    }
+    const itemName = interner.intern(fullName[segStart..segEnd])
+    for ii in 0..c.items.len {
+        if c.items[ii].nameSym == itemName {
+            return ii.toU32()
+        }
+    }
+    return structOwner(m, c, structTy)
+}
+
+func fieldIndexOfStructTy(inout m: KirModule, inout c: LCtx, structTy: u32, nameSym: u32, inout interner: Interner): u32 ! Alloc {
+    const direct = fieldIndexByName(m, c, structTy, nameSym)
+    if direct != 0xFFFFFFFF {
+        return direct
+    }
+    const owner = ownerItemOfStructTy(inout m, inout c, structTy, inout interner)
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+        return 0xFFFFFFFF
+    }
+    const cand = c.items[owner.toUsize()]
+    let f = cand.fieldStart
+    let idx: u32 = 0
+    while f < cand.fieldStart + cand.fieldCount && f < c.sfields.len {
+        if c.sfields[f].nameSym == nameSym {
+            return idx
+        }
+        f += 1
+        idx += 1
+    }
+    return 0xFFFFFFFF
+}
+
+func syncFieldIndexOf(inout m: KirModule, inout c: LCtx, structTy: u32, nameSym: u32, ownerNameSym: u32, inout interner: Interner): u32 ! Alloc {
+    const direct = fieldIndexOfStructTy(inout m, inout c, structTy, nameSym, inout interner)
+    if direct != 0xFFFFFFFF {
+        return direct
+    }
+    if structTy == NO_TY || structTy.toUsize() >= m.types.len() {
+        return 0xFFFFFFFF
+    }
+    let rec = m.types.asSlice()[structTy.toUsize()]
+    if rec.tag != KTY_STRUCT {
+        return 0xFFFFFFFF
+    }
+    const byStruct = ownerItemOfStructTy(inout m, inout c, structTy, inout interner)
+    if byStruct != NO_ITEM && byStruct.toUsize() < c.items.len {
+        const cand0 = c.items[byStruct.toUsize()]
+        let f0 = cand0.fieldStart
+        let idx0: u32 = 0
+        while f0 < cand0.fieldStart + cand0.fieldCount && f0 < c.sfields.len {
+            if c.sfields[f0].nameSym == nameSym {
+                return idx0
+            }
+            f0 += 1
+            idx0 += 1
+        }
+    }
+    for ii in 0..c.items.len {
+        const cand = c.items[ii]
+        if cand.nameSym != ownerNameSym {
+            continue
+        }
+        let f = cand.fieldStart
+        let idx: u32 = 0
+        while f < cand.fieldStart + cand.fieldCount && f < c.sfields.len {
+            if c.sfields[f].nameSym == nameSym {
+                return idx
+            }
+            f += 1
+            idx += 1
+        }
+    }
+    return 0xFFFFFFFF
+}
+
+func lowerAtomicMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let recvTy: u32 = callee.ty
+    if recvTy != NO_TY && typeTagOf(m, recvTy) == KTY_PTR {
+        recvTy = pointeeOf(m, recvTy)
+    }
+    const fIdx = syncFieldIndexOf(inout m, inout c, recvTy, interner.intern("value"), interner.intern("Atomic"), inout interner)
+    if fIdx == 0xFFFFFFFF {
+        return badE()
+    }
+    const basePtr = if callee.ptr != NO_VAL {
+        callee.ptr
+    } else {
+        callee.v
+    }
+    if basePtr == NO_VAL {
+        return badE()
+    }
+    const fp = fieldPtr(inout m, inout c, basePtr, fIdx, true)
+    // The field's own KIR type is the element type (fieldPtr yields Ptr<elemTy>).
+    let elemTy = semaFieldTypeAt(m, c, recvTy, fIdx)
+    if elemTy == NO_TY {
+        elemTy = fieldTypeAt(m, recvTy, fIdx)
+    }
+    if elemTy == NO_TY {
+        return badE()
+    }
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    if argListId != NO_NODE {
+        let ch = firstChildOf(mv.nodes, argListId)
+        while ch != NO_NODE {
+            // Arg nodes wrap the argument expression; unwrap to the expr.
+            const unwrapped = if mv.nodes[ch.toUsize()].kind == NodeKind.Arg {
+                firstChildOf(mv.nodes, ch)
+            } else {
+                ch
+            }
+            argIds.push(unwrapped)
+            ch = nextSiblingOf(mv.nodes, ch)
+        }
+    }
+    if argIds.len() == 0 {
+        return badE()
+    }
+    const ord = orderingOfExpr(mv, argIds.asSlice()[argIds.len() - 1], inout interner)
+    if strEq(mname, "load") {
+        const v = atomicLoad(inout m, inout c, fp, elemTy, ord)
+        return valE(elemTy, v)
+    }
+    if strEq(mname, "store") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
+        const avV = coerce(inout m, inout c, av, elemTy)
+        atomicStore(inout m, inout c, fp, avV, ord)
+        return valE(voidOf(c), c.voidVal)
+    }
+    let rmwOp: u32 = 0xFFFFFFFF
+    if strEq(mname, "fetchAdd") {
+        rmwOp = 0
+    } else if strEq(mname, "fetchSub") {
+        rmwOp = 1
+    } else if strEq(mname, "fetchAnd") {
+        rmwOp = 2
+    } else if strEq(mname, "fetchOr") {
+        rmwOp = 3
+    } else if strEq(mname, "fetchXor") {
+        rmwOp = 4
+    } else if strEq(mname, "swap") {
+        rmwOp = 5
+    }
+    if rmwOp != 0xFFFFFFFF {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let av2 = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
+        const avV2 = coerce(inout m, inout c, av2, elemTy)
+        const old = atomicRmw(inout m, inout c, fp, avV2, elemTy, rmwOp, ord)
+        return valE(elemTy, old)
+    }
+    if strEq(mname, "compareExchange") {
+        if argIds.len() < 3 {
+            return badE()
+        }
+        let ev = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
+        let dv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], elemTy, true, mv)
+        const old2 = atomicCas(inout m, inout c, fp, coerce(inout m, inout c, ev, elemTy), coerce(inout m, inout c, dv, elemTy), elemTy, ord)
+        return valE(elemTy, old2)
+    }
+    return badE()
+}
+
+func lowerThreadSpawnNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    if argListId == NO_NODE {
+        return badE()
+    }
+    const a0raw = firstChildOf(mv.nodes, argListId)
+    if a0raw == NO_NODE {
+        return badE()
+    }
+    const a0 = if mv.nodes[a0raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a0raw)
+    } else {
+        a0raw
+    }
+    const a1raw = nextSiblingOf(mv.nodes, a0raw)
+    if a1raw == NO_NODE {
+        return badE()
+    }
+    const a1 = if mv.nodes[a1raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a1raw)
+    } else {
+        a1raw
+    }
+    const n0 = mv.nodes[a0.toUsize()]
+    let wSym: u32 = 0
+    {
+        let i = n0.firstTok
+        while i < n0.firstTok + n0.tokCount && i < mv.toks.len {
+            if mv.toks[i].kind == TokKind.Ident || mv.toks[i].kind == TokKind.Keyword {
+                wSym = mv.toks[i].sym
+                break
+            }
+            i += 1
+        }
+    }
+    if wSym == 0 {
+        return badE()
+    }
+    let wItem = NO_ITEM
+    for mi in 0..c.mods.len {
+        const hit = findModuleFunc(c, mi.toU32(), wSym)
+        if hit != NO_ITEM {
+            wItem = hit
+            break
+        }
+    }
+    if wItem == NO_ITEM {
+        return badE()
+    }
+    let substE = List<u32>.new()
+    defer {
+        (move substE).free()
+    }
+    const mono = ensureMonoFreeFunc(inout m, inout c, wItem, substE.asSlice(), inout interner)
+    if mono == NONE_MONO {
+        return badE()
+    }
+    const lam = c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+    const ctxE = lowerExprNode(inout m, inout c, inout interner, a1, NO_TY, true, mv)
+    // Class-typed contexts travel as pointer values (EVal.v); struct
+    // contexts travel as places (EVal.ptr is the struct address).
+    const ctxV = if ctxE.ty != NO_TY && typeTagOf(m, ctxE.ty) == KTY_PTR && ctxE.v != NO_VAL {
+        ctxE.v
+    } else if ctxE.ptr != NO_VAL {
+        ctxE.ptr
+    } else {
+        ctxE.v
+    }
+    if ctxV == NO_VAL {
+        return badE()
+    }
+    const ptrTy = internPtr(inout m, scalarOf(c, KTY_U8), false)
+    const addrV = funcAddr(inout m, inout c, lam, ptrTy)
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(ptrTy)
+    ps.push(ptrTy)
+    const extIdx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_thread_spawn", scalarOf(c, KTY_U64), ps)
+    if extIdx == NONE_INDEX {
+        return badE()
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    // Canonicalize both pointers to Ptr<u8> via PtrCast (verifier
+    // extern args need exact sig types up to ro-coercion; machine ABI
+    // is pointer-sized either way, matching the usize trampoline).
+    const ctxPtrTy = internPtr(inout m, scalarOf(c, KTY_U8), true)
+    args.push(addrV)
+    args.push(castPtr(inout m, inout c, ctxV, ctxPtrTy))
+    args.push(c.state)
+    const sig = externSigOf(m, extIdx)
+    const rawHandle = callExtern(inout m, inout c, extIdx, args, sig)
+    // JoinHandle usually is NOT imported by the spawner (it only names
+    // Thread), so findTypeItem (current-module + imports) misses it:
+    // scan all items for the sys.sync JoinHandle instead.
+    let jItem = findTypeItem(c, interner.intern("JoinHandle"))
+    if jItem == NO_ITEM {
+        for ji in 0..c.items.len {
+            const cand = c.items[ji]
+            if cand.nameSym == interner.intern("JoinHandle") && cand.modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[cand.modIdx.toUsize()].modSym), "sys.sync") {
+                jItem = ji.toU32()
+                break
+            }
+        }
+    }
+    if jItem == NO_ITEM {
+        return badE()
+    }
+    let noArgs = List<u32>.new()
+    defer {
+        (move noArgs).free()
+    }
+    const jMono = ensureMonoType(inout m, inout c, jItem, noArgs.asSlice(), inout interner)
+    if jMono == NONE_MONO {
+        return badE()
+    }
+    const jTy = c.mono.types.asSlice()[jMono.toUsize()].kirStructTy
+    const slot = stackSlot(inout m, inout c, jTy)
+    if slot == NO_VAL {
+        return badE()
+    }
+    const fp = fieldPtr(inout m, inout c, slot, 0, true)
+    memStore(inout m, inout c, fp, rawHandle)
+    return placeE(jTy, slot, slot, jTy, true)
+}
+
+func emitTrapIfEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32) ! Alloc {
+    const cond = binOp(inout m, inout c, KOP_CMP_EQ, a, b, boolOf(c))
+    const st0 = c.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    const _t = emitTrap(inout m, inout c, 1)
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    endRegion(inout c)
+    c.state = st0
+    const n = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, n, 1)
+}
+
+func lockNameSymKir(mv: ModView, fromTok: usize, exprFirstTok: usize): u32 {
+    let i = fromTok
+    while i < exprFirstTok && i < mv.toks.len {
+        if mv.toks[i].kind == TokKind.Ident {
+            let j = i + 1
+            skipTrivia(mv.toks, inout j)
+            if j < exprFirstTok && tokIs(mv.src, mv.toks, j, "=") {
+                return mv.toks[i].sym
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+func lowerLockArmBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    order: List<u32>,
+    handles: List<u32>,
+    valuePtrs: List<u32>,
+    bindNames: List<u32>,
+    bindTys: List<u32>,
+    bindPtrTys: List<u32>,
+    blockId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const dmark = deferMark(c)
+    for oi in 0..order.len() {
+        const hi = order.asSlice()[oi]
+        emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_lock", handles.asSlice()[hi.toUsize()])
+        deferPushLockVal(inout c, handles.asSlice()[hi.toUsize()])
+    }
+    for bi in 0..bindNames.len() {
+        const nm = bindNames.asSlice()[bi]
+        if nm != 0 {
+            const bty = bindTys.asSlice()[bi]
+            const kind = if isAggregateKir(m, bty) || typeTagOf(m, bty) == KTY_ARRAY {
+                SK_AGGREGATE
+            } else {
+                SK_SCALAR
+            }
+            const slot = bindAliasSlot(inout c, nm, bty, bindPtrTys.asSlice()[bi], valuePtrs.asSlice()[bi], semaTyOfKir(inout m, inout c, bty), kind)
+            bindPush(inout c, nm, slot)
+        }
+    }
+    const tail = lowerBlockNode(inout m, inout c, inout interner, blockId, want, false, mv)
+    if c.deferCount > dmark {
+        emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+        deferPop(inout c, dmark)
+    }
+    return tail
+}
+
+func lowerLockNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    let bindExprs = List<u32>.new()
+    defer {
+        (move bindExprs).free()
+    }
+    let blockId: u32 = NO_NODE
+    {
+        let ch = firstChildOf(mv.nodes, stmtId)
+        while ch != NO_NODE {
+            if mv.nodes[ch.toUsize()].kind == NodeKind.Block {
+                blockId = ch
+            } else {
+                bindExprs.push(ch)
+            }
+            ch = nextSiblingOf(mv.nodes, ch)
+        }
+    }
+    if bindExprs.len() == 0 || blockId == NO_NODE {
+        return badE()
+    }
+    let handles = List<u32>.new()
+    defer {
+        (move handles).free()
+    }
+    let valuePtrs = List<u32>.new()
+    defer {
+        (move valuePtrs).free()
+    }
+    let bindNames = List<u32>.new()
+    defer {
+        (move bindNames).free()
+    }
+    let bindTys = List<u32>.new()
+    defer {
+        (move bindTys).free()
+    }
+    let bindPtrTys = List<u32>.new()
+    defer {
+        (move bindPtrTys).free()
+    }
+    let searchFrom = mv.nodes[stmtId.toUsize()].firstTok
+    for bi in 0..bindExprs.len() {
+        const exprId = bindExprs.asSlice()[bi]
+        const e = lowerExprNode(inout m, inout c, inout interner, exprId, NO_TY, true, mv)
+        if e.v == NO_VAL || e.ty == NO_TY {
+            return badE()
+        }
+        let recvTyL: u32 = e.ty
+        if typeTagOf(m, recvTyL) == KTY_PTR {
+            recvTyL = pointeeOf(m, recvTyL)
+        }
+        const hIdx = syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("handle"), interner.intern("Mutex"), inout interner)
+        const vIdx = syncFieldIndexOf(inout m, inout c, recvTyL, interner.intern("value"), interner.intern("Mutex"), inout interner)
+        if hIdx == 0xFFFFFFFF || vIdx == 0xFFFFFFFF {
+            return badE()
+        }
+        const baseMut = ptrIsMut(m, valueType(m, e.v))
+        const hFp = fieldPtr(inout m, inout c, e.v, hIdx, baseMut)
+        const handle = memLoad(inout m, inout c, hFp, scalarOf(c, KTY_U64))
+        const vFp = fieldPtr(inout m, inout c, e.v, vIdx, baseMut)
+        const vPtrTy = valueType(m, vFp)
+        bindNames.push(lockNameSymKir(mv, searchFrom, mv.nodes[exprId.toUsize()].firstTok))
+        searchFrom = mv.nodes[exprId.toUsize()].firstTok + mv.nodes[exprId.toUsize()].tokCount
+        handles.push(handle)
+        valuePtrs.push(vFp)
+        bindTys.push(pointeeOf(m, vPtrTy))
+        bindPtrTys.push(vPtrTy)
+    }
+    // Self-conflict: equal handles would alias two inout views (UB) — trap.
+    for i in 0..handles.len() {
+        for j in i + 1..handles.len() {
+            emitTrapIfEq(inout m, inout c, handles.asSlice()[i], handles.asSlice()[j])
+        }
+    }
+    if handles.len() == 2 {
+        // Canonical address order: branch on handle0 < handle1, each arm
+        // acquires in its own order and lowers the body.
+        const cond = binOp(inout m, inout c, KOP_CMP_SLT, handles.asSlice()[0], handles.asSlice()[1], boolOf(c))
+        const st0 = c.state
+        const scope0 = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        let ordT = List<u32>.new()
+        defer {
+            (move ordT).free()
+        }
+        ordT.push(0)
+        ordT.push(1)
+        const tailT = lowerLockArmBody(inout m, inout c, inout interner, ordT, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+        setResults2(inout m, thenReg, c.voidVal, c.state)
+        bindRestore(inout c, scope0)
+        endRegion(inout c)
+        c.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        let ordE = List<u32>.new()
+        defer {
+            (move ordE).free()
+        }
+        ordE.push(1)
+        ordE.push(0)
+        const _tailE = lowerLockArmBody(inout m, inout c, inout interner, ordE, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+        setResults2(inout m, elseReg, c.voidVal, c.state)
+        bindRestore(inout c, scope0)
+        endRegion(inout c)
+        c.state = st0
+        const n = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+        c.state = valOf(inout m, n, 1)
+        return tailT
+    }
+    // Single lock (and >2 static order): acquire as written, release
+    // via the defer stack on every exit path registered above.
+    let ordAll = List<u32>.new()
+    defer {
+        (move ordAll).free()
+    }
+    for i in 0..handles.len() {
+        ordAll.push(i.toU32())
+    }
+    const scope1 = bindScope(c)
+    const tail1 = lowerLockArmBody(inout m, inout c, inout interner, ordAll, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+    bindRestore(inout c, scope1)
+    return tail1
+}
+
 func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -4548,6 +5248,18 @@ func lowerCallNode(
     callee: EVal,
     argListId: u32,
     want: u32, mv: ModView): EVal ! Alloc {
+    // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
+    if callee.member == 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "atomicFence") {
+        const syncMod = syncModIdxOf(c, inout interner)
+        if syncMod != NO_ITEM && findModuleFunc(c, syncMod, callee.sym) != NO_ITEM && argListId != NO_NODE {
+            const argId0 = firstChildOf(mv.nodes, argListId)
+            if argId0 != NO_NODE {
+                atomicFence(inout m, inout c, orderingOfExpr(mv, argId0, inout interner))
+                return valE(voidOf(c), c.voidVal)
+            }
+            return badE()
+        }
+    }
     if callee.member != 0 {
         if callee.sym == interner.intern("super") {
             return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv)
@@ -4606,6 +5318,32 @@ func lowerCallNode(
                     false
                 )
                 return valE(pty, slicePtr(inout m, inout c, callee.v))
+            }
+        }
+        // Sprint 33: Atomic<T> method intercepts (sys.sync owner) emit
+        // KOP_ATOMIC_* directly; Thread.spawn emits FuncAddr + extern.
+        // Class receivers arrive as Ptr<struct> values, so the owner is
+        // resolved through the pointee when the receiver type is a ptr.
+        let recvTyA: u32 = callee.ty
+        if recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_PTR {
+            recvTyA = pointeeOf(m, recvTyA)
+        }
+        if recvTyA != NO_TY && isAggregateKir(m, recvTyA) {
+            const ownerA = ownerItemOfStructTy(inout m, inout c, recvTyA, inout interner)
+            if ownerA != NO_ITEM && ownerA.toUsize() < c.items.len {
+                const ownerItemA = c.items[ownerA.toUsize()]
+                if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[ownerItemA.modIdx.toUsize()].modSym), "sys.sync") {
+                    return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+                }
+            }
+        }
+        if callee.sym != 0 && strEq(interner.resolve(callee.member), "spawn") {
+            const tItem = findTypeItem(c, callee.sym)
+            if tItem != NO_ITEM && tItem.toUsize() < c.items.len {
+                const tIt = c.items[tItem.toUsize()]
+                if tIt.nameSym == interner.intern("Thread") && tIt.modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[tIt.modIdx.toUsize()].modSym), "sys.sync") {
+                    return lowerThreadSpawnNode(inout m, inout c, inout interner, argListId, want, mv)
+                }
             }
         }
         if callee.v == NO_VAL && callee.sym != 0 {
