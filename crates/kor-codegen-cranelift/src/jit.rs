@@ -121,6 +121,14 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol("kor_rt_is_dir", kor_rt_is_dir as *const () as *const u8);
     builder.symbol(
+        "kor_rt_stdin_read",
+        kor_rt_stdin_read as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_stdout_write",
+        kor_rt_stdout_write as *const () as *const u8,
+    );
+    builder.symbol(
         "kor_rt_list_kr_files",
         kor_rt_list_kr_files as *const () as *const u8,
     );
@@ -222,6 +230,36 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
 
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
+}
+
+// Sprint 35 stdio shims for the native `kor1 lsp` JSON-RPC loop (JIT
+// copy; the AOT RUNTIME_SHIM further down carries the same pair).
+unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
+    if ptr.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: the caller passes a writable buffer for exactly `cap` bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let mut stdin = std::io::stdin().lock();
+    match std::io::Read::read(&mut stdin, buf) {
+        Ok(n) => n as isize,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        return if len == 0 { 0 } else { -1 };
+    }
+    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stdout = std::io::stdout().lock();
+    match std::io::Write::write_all(&mut stdout, bytes)
+        .and_then(|()| std::io::Write::flush(&mut stdout))
+    {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
 }
 
 // Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
@@ -831,7 +869,7 @@ impl JitCompiledModule {
 // The runtime shim is emitted as Rust source, so it necessarily contains
 // `unsafe` text. Keeping it in the crate's one unsafe-allowed module keeps
 // `link.rs` free of any unsafe marker for the layer policy check.
-pub(crate) const RUNTIME_SHIM: &str = r#"use std::io::Write;
+pub(crate) const RUNTIME_SHIM: &str = r#"use std::io::{Read, Write};
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
@@ -909,6 +947,32 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
+    if ptr.is_null() || cap == 0 {
+        return 0;
+    }
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let mut stdin = std::io::stdin().lock();
+    match stdin.read(buf) {
+        Ok(n) => n as isize,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        return if len == 0 { 0 } else { -1 };
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
 }
 
 // Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
