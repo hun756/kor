@@ -2,16 +2,24 @@
 module query.cache
 
 import std.list { List }
-import std.str { Str, strEq }
+import std.str { Str, StrBuf, strEq }
 import sys.rt { blake3Digest }
+import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
 
-// Sprint 32B: persistent per-workspace `.kri` cache (RFC-0015 Barrier 1).
-// Token/SyntaxNode carry interner SymIds, so Q1 token caching is unsafe
-// across runs; this module stores only the (path, srcHash, itemTreeHash,
-// errorCount, losslessOk, bodyClean) table plus manifest/signature hashes.
-// The loader uses it to skip `checkModuleBodies` for unchanged clean files
-// when the workspace signature is unchanged.
-export meta const KRI_FORMAT_VERSION: u32 = 1
+// Sprint 32B/32C: persistent per-workspace `.kri` cache (RFC-0015).
+// KRI1 (32B) stored only the (path, srcHash, itemTreeHash, bodyClean)
+// table. KRI2 (32C) additionally stores each file's Q1 payload — tokens
+// and syntax nodes — so a warm run replays parsing from disk instead of
+// re-lexing (Q1). `SyntaxNode` carries no SymId (plain POD, serialized
+// field-for-field). `Token.sym` is serialized as a per-file local
+// string-table index (0 = none, 1..=M in first-appearance order): the
+// table holds the exact interned texts (lexer evidence in
+// syntax/lexer.kr: Ident/Keyword/Fmt segments intern the raw token
+// text, Label tokens intern `src[start+1..start+len]`), so at load the
+// loader interns each distinct string once — in first-appearance order,
+// which reproduces the cold run's SymId assignment exactly because
+// files load in the same BFS order — and maps tokens through it.
+export meta const KRI_FORMAT_VERSION: u32 = 2
 
 export struct KriFileRec {
     // Owned byte strings (moved, never slice views into locals: a List
@@ -22,6 +30,17 @@ export struct KriFileRec {
     export errorCount: i32
     export losslessOk: bool
     export bodyClean: bool
+    // Q1 payload (KRI2): tokens with sym placeholders (sym reassigned at
+    // load via the local string table), a parallel local sym index per
+    // token (0 = none), the table itself, nodes, and parse diags.
+    export toks: List<Token>
+    export tokSymIdx: List<u32>
+    export symData: StrBuf
+    export symStart: List<u32>
+    export symLen: List<u32>
+    export nodes: List<SyntaxNode>
+    export diagCodes: List<u32>
+    export diagStarts: List<u32>
 }
 
 export struct KriCache {
@@ -48,10 +67,10 @@ func putI32(inout out: List<u8>, v: i32) ! Alloc {
 }
 
 func getU32(data: u8[], pos: usize): u32 =>
-data[pos].toU32() | data[pos + 1].toU32() << 8 | data[pos + 2].toU32() << 16 | data[pos + 3].toU32() << 24
+    data[pos].toU32() | data[pos + 1].toU32() << 8 | data[pos + 2].toU32() << 16 | data[pos + 3].toU32() << 24
 
 func getU64(data: u8[], pos: usize): u64 =>
-getU32(data, pos).toU64() | getU32(data, pos + 4).toU64() << 32
+    getU32(data, pos).toU64() | getU32(data, pos + 4).toU64() << 32
 
 func digest32(data: u8[]): List<u8> ! Alloc {
     let out = List<u8>.withCapacity(32)
@@ -62,16 +81,159 @@ func digest32(data: u8[]): List<u8> ! Alloc {
     return move out
 }
 
+// Enum discriminants are declaration-order u8 values (kind.kr); these
+// tables invert `.toU8()`. They must stay in sync with syntax/kind.kr.
+export func tokKindFromU8(v: u8): TokKind => switch v {
+    0 => TokKind.Whitespace
+    1 => TokKind.Newline
+    2 => TokKind.LineComment
+    3 => TokKind.DocComment
+    4 => TokKind.BlockComment
+    5 => TokKind.Ident
+    6 => TokKind.Keyword
+    7 => TokKind.IntLit
+    8 => TokKind.FloatLit
+    9 => TokKind.StringLit
+    10 => TokKind.ByteLit
+    11 => TokKind.Punct
+    12 => TokKind.Error
+    13 => TokKind.FmtStrStart
+    14 => TokKind.FmtStrMid
+    15 => TokKind.FmtStrEnd
+    16 => TokKind.FmtSpecTok
+    17 => TokKind.Label
+    _ => TokKind.Whitespace
+}
+
+export func nodeKindFromU8(v: u8): NodeKind => switch v {
+    0 => NodeKind.SourceFile
+    1 => NodeKind.Attr
+    2 => NodeKind.ModuleDecl
+    3 => NodeKind.ImportDecl
+    4 => NodeKind.FuncDecl
+    5 => NodeKind.ExternFuncDecl
+    6 => NodeKind.StructDecl
+    7 => NodeKind.ClassDecl
+    8 => NodeKind.LinearClassDecl
+    9 => NodeKind.ViewStructDecl
+    10 => NodeKind.EnumDecl
+    11 => NodeKind.InterfaceDecl
+    12 => NodeKind.TypeAliasDecl
+    13 => NodeKind.UnitDecl
+    14 => NodeKind.MetaConstDecl
+    15 => NodeKind.FieldDecl
+    16 => NodeKind.EnumVariant
+    17 => NodeKind.Param
+    18 => NodeKind.TypeRef
+    19 => NodeKind.Block
+    20 => NodeKind.VarStmt
+    21 => NodeKind.ReturnStmt
+    22 => NodeKind.ThrowStmt
+    23 => NodeKind.BreakStmt
+    24 => NodeKind.ContinueStmt
+    25 => NodeKind.GuardStmt
+    26 => NodeKind.IfExpr
+    27 => NodeKind.WhileStmt
+    28 => NodeKind.ForStmt
+    29 => NodeKind.DeferStmt
+    30 => NodeKind.SwitchExpr
+    31 => NodeKind.SwitchArm
+    32 => NodeKind.RawBlockExpr
+    33 => NodeKind.TryExpr
+    34 => NodeKind.CatchExpr
+    35 => NodeKind.ExprStmt
+    36 => NodeKind.BinaryExpr
+    37 => NodeKind.UnaryExpr
+    38 => NodeKind.CallExpr
+    39 => NodeKind.FieldExpr
+    40 => NodeKind.IndexOrSliceExpr
+    41 => NodeKind.StructLitExpr
+    42 => NodeKind.ArrayLitExpr
+    43 => NodeKind.FmtStringExpr
+    44 => NodeKind.LiteralExpr
+    45 => NodeKind.IdentExpr
+    46 => NodeKind.DotVariantExpr
+    47 => NodeKind.ErrorNode
+    48 => NodeKind.QualIdent
+    49 => NodeKind.ImportList
+    50 => NodeKind.ImportItem
+    51 => NodeKind.AttrArgs
+    52 => NodeKind.AffineUnitDecl
+    53 => NodeKind.UnitExpr
+    54 => NodeKind.UnitFactor
+    55 => NodeKind.GenericParamList
+    56 => NodeKind.TypeGenericParam
+    57 => NodeKind.ConstGenericParam
+    58 => NodeKind.TypeBoundList
+    59 => NodeKind.TypeArgList
+    60 => NodeKind.ConformanceList
+    61 => NodeKind.FieldProj
+    62 => NodeKind.VariantPayload
+    63 => NodeKind.ParamList
+    64 => NodeKind.ReturnType
+    65 => NodeKind.EffectClause
+    66 => NodeKind.ArrowBody
+    67 => NodeKind.IfConstBinding
+    68 => NodeKind.LoopExpr
+    69 => NodeKind.PostfixDerefExpr
+    70 => NodeKind.RangeExpr
+    71 => NodeKind.ParenExpr
+    72 => NodeKind.TypeInstExpr
+    73 => NodeKind.ThisExpr
+    74 => NodeKind.ArgList
+    75 => NodeKind.StructFieldInit
+    76 => NodeKind.ElseBranch
+    77 => NodeKind.WildcardPattern
+    78 => NodeKind.RangePattern
+    79 => NodeKind.VariantPattern
+    80 => NodeKind.LiteralPattern
+    81 => NodeKind.IdentPattern
+    82 => NodeKind.DestroyDecl
+    83 => NodeKind.InitDecl
+    84 => NodeKind.SealedStructDecl
+    85 => NodeKind.CaseDecl
+    86 => NodeKind.CasePayload
+    87 => NodeKind.CaseField
+    88 => NodeKind.BindingPattern
+    89 => NodeKind.MixinDecl
+    90 => NodeKind.ExtendDecl
+    91 => NodeKind.UsesClause
+    92 => NodeKind.RequiresClause
+    93 => NodeKind.ImplementsClause
+    94 => NodeKind.AttrArg
+    95 => NodeKind.QualCallExpr
+    96 => NodeKind.Arg
+    97 => NodeKind.ViewDecl
+    98 => NodeKind.ClosureExpr
+    99 => NodeKind.ClosureParamList
+    100 => NodeKind.ClosureParam
+    101 => NodeKind.FnTypeRef
+    102 => NodeKind.FnParam
+    103 => NodeKind.YieldStmt
+    104 => NodeKind.BecomeStmt
+    105 => NodeKind.PropDecl
+    106 => NodeKind.OptFieldExpr
+    107 => NodeKind.OptCallExpr
+    108 => NodeKind.OptIndexExpr
+    109 => NodeKind.TrapExpr
+    110 => NodeKind.StructPattern
+    111 => NodeKind.StructPatField
+    112 => NodeKind.PolyTypeRef
+    113 => NodeKind.ThinTypeRef
+    114 => NodeKind.Missing
+    _ => NodeKind.SourceFile
+}
+
 export func kriEncode(
     manifestHash: u8[],
     workspaceSigHash: u8[],
     files: List<KriFileRec>
 ): List<u8> ! Alloc {
-    let out = List<u8>.withCapacity(128)
+    let out = List<u8>.withCapacity(4096)
     out.push(0x4B) // K
     out.push(0x52) // R
     out.push(0x49) // I
-    out.push(0x31) // 1
+    out.push(0x32) // 2
     putU32(inout out, KRI_FORMAT_VERSION)
     for i in 0..32 {
         out.push(manifestHash[i])
@@ -93,6 +255,44 @@ export func kriEncode(
         putI32(inout out, rec.errorCount)
         out.push(if rec.losslessOk { 1 } else { 0 })
         out.push(if rec.bodyClean { 1 } else { 0 })
+        // Q1 payload: tokens (kind, symIdx, start, len), then the local
+        // sym string table (count, then len+bytes per string).
+        putU32(inout out, rec.toks.len().toU32())
+        for ti in 0..rec.toks.len() {
+            const tk = rec.toks.asSlice()[ti]
+            out.push(tk.kind.toU8())
+            putU32(inout out, rec.tokSymIdx.asSlice()[ti])
+            putU32(inout out, tk.start.toU32())
+            putU32(inout out, tk.len.toU32())
+        }
+        putU32(inout out, rec.symStart.len().toU32())
+        for si in 0..rec.symStart.len() {
+            const sStart = rec.symStart.asSlice()[si].toUsize()
+            const sLen = rec.symLen.asSlice()[si].toUsize()
+            putU32(inout out, sLen.toU32())
+            for bi in 0..sLen {
+                out.push(rec.symData.asStr()[sStart + bi])
+            }
+        }
+        // Q1 payload: syntax nodes (kind, flags, firstTok, tokCount,
+        // parent, firstChild, nextSibling).
+        putU32(inout out, rec.nodes.len().toU32())
+        for ni in 0..rec.nodes.len() {
+            const nd = rec.nodes.asSlice()[ni]
+            out.push(nd.kind.toU8())
+            out.push(nd.flags)
+            putU32(inout out, nd.firstTok.toU32())
+            putU32(inout out, nd.tokCount.toU32())
+            putU32(inout out, nd.parent)
+            putU32(inout out, nd.firstChild)
+            putU32(inout out, nd.nextSibling)
+        }
+        // Q1 payload: parse diagnostics.
+        putU32(inout out, rec.diagCodes.len().toU32())
+        for di in 0..rec.diagCodes.len() {
+            putU32(inout out, rec.diagCodes.asSlice()[di])
+            putU32(inout out, rec.diagStarts.asSlice()[di])
+        }
     }
     let tail = digest32(out.asSlice())
     for ti in 0..32 {
@@ -112,7 +312,7 @@ export func kriDecode(data: u8[]): KriCache ! Alloc {
     if data.len < 4 + 4 + 32 + 32 + 4 + 32 {
         return empty
     }
-    if data[0] != 0x4B || data[1] != 0x52 || data[2] != 0x49 || data[3] != 0x31 {
+    if data[0] != 0x4B || data[1] != 0x52 || data[2] != 0x49 || data[3] != 0x32 {
         return empty
     }
     if getU32(data, 4) != KRI_FORMAT_VERSION {
@@ -128,6 +328,8 @@ export func kriDecode(data: u8[]): KriCache ! Alloc {
             return empty
         }
     }
+    // TEMP-PROFILE: digest wall time is measured externally by toggling
+    // this block; do not commit.
     let manifestHash = List<u8>.withCapacity(32)
     for i in 0..32 {
         manifestHash.push(data[8 + i])
@@ -138,8 +340,7 @@ export func kriDecode(data: u8[]): KriCache ! Alloc {
     }
     let fileCount = getU32(data, 72).toUsize()
     let files = List<KriFileRec>.new()
-    let pos0: usize = 76
-    let pos: usize = pos0
+    let pos: usize = 76
     let bad: bool = false
     let fi: usize = 0
     while fi < fileCount && !bad {
@@ -149,7 +350,7 @@ export func kriDecode(data: u8[]): KriCache ! Alloc {
         }
         let pathLen = getU32(data, pos).toUsize()
         pos += 4
-        if pos + pathLen + 32 + 8 + 4 + 2 > bodyLen {
+        if pos + pathLen + 32 + 8 + 4 + 2 + 4 > bodyLen {
             bad = true
             break
         }
@@ -171,14 +372,135 @@ export func kriDecode(data: u8[]): KriCache ! Alloc {
         pos += 1
         let bodyClean = data[pos] != 0
         pos += 1
-        files.push(KriFileRec {
-                path: move pathBytes,
-                srcHash: move srcHash,
-                itemTreeHash: itemTreeHash,
-                errorCount: errorCount,
-                losslessOk: losslessOk,
-                bodyClean: bodyClean
+        // Tokens.
+        let tokCount = getU32(data, pos).toUsize()
+        pos += 4
+        if pos + tokCount * 13 > bodyLen {
+            bad = true
+            break
+        }
+        let toks = List<Token>.withCapacity(tokCount)
+        let tokSymIdx = List<u32>.withCapacity(tokCount)
+        let ti: usize = 0
+        while ti < tokCount && !bad {
+            const tkKind = tokKindFromU8(data[pos])
+            const tkSymIdx = getU32(data, pos + 1)
+            const tkStart = getU32(data, pos + 5)
+            const tkLen = getU32(data, pos + 9)
+            toks.push(Token {
+                kind: tkKind,
+                start: tkStart.toUsize(),
+                len: tkLen.toUsize(),
+                sym: 0
             })
+            tokSymIdx.push(tkSymIdx)
+            pos += 13
+            ti += 1
+        }
+        if bad {
+            break
+        }
+        // Local sym string table.
+        if pos + 4 > bodyLen {
+            bad = true
+            break
+        }
+        let symCount = getU32(data, pos).toUsize()
+        pos += 4
+        let symData = StrBuf.new()
+        let symStart = List<u32>.withCapacity(symCount)
+        let symLen = List<u32>.withCapacity(symCount)
+        let si: usize = 0
+        while si < symCount && !bad {
+            if pos + 4 > bodyLen {
+                bad = true
+                break
+            }
+            let sLen = getU32(data, pos).toUsize()
+            pos += 4
+            if pos + sLen > bodyLen {
+                bad = true
+                break
+            }
+            symStart.push(symData.len().toU32())
+            symLen.push(sLen.toU32())
+            symData.pushStr(data[pos..pos + sLen])
+            pos += sLen
+            si += 1
+        }
+        if bad {
+            break
+        }
+        // Nodes.
+        if pos + 4 > bodyLen {
+            bad = true
+            break
+        }
+        let nodeCount = getU32(data, pos).toUsize()
+        pos += 4
+        if pos + nodeCount * 22 > bodyLen {
+            bad = true
+            break
+        }
+        let nodes = List<SyntaxNode>.withCapacity(nodeCount)
+        let ni: usize = 0
+        while ni < nodeCount && !bad {
+            const ndKind = nodeKindFromU8(data[pos])
+            const ndFlags = data[pos + 1]
+            nodes.push(SyntaxNode {
+                kind: ndKind,
+                flags: ndFlags,
+                firstTok: getU32(data, pos + 2).toUsize(),
+                tokCount: getU32(data, pos + 6).toUsize(),
+                parent: getU32(data, pos + 10),
+                firstChild: getU32(data, pos + 14),
+                nextSibling: getU32(data, pos + 18)
+            })
+            pos += 22
+            ni += 1
+        }
+        if bad {
+            break
+        }
+        // Parse diagnostics.
+        if pos + 4 > bodyLen {
+            bad = true
+            break
+        }
+        let diagCount = getU32(data, pos).toUsize()
+        pos += 4
+        if pos + diagCount * 8 > bodyLen {
+            bad = true
+            break
+        }
+        let diagCodes = List<u32>.withCapacity(diagCount)
+        let diagStarts = List<u32>.withCapacity(diagCount)
+        let di: usize = 0
+        while di < diagCount && !bad {
+            diagCodes.push(getU32(data, pos))
+            diagStarts.push(getU32(data, pos + 4))
+            pos += 8
+            di += 1
+        }
+        if bad {
+            break
+        }
+        files.push(KriFileRec {
+            path: move pathBytes,
+            srcHash: move srcHash,
+            itemTreeHash: itemTreeHash,
+            errorCount: errorCount,
+            losslessOk: losslessOk,
+            bodyClean: bodyClean,
+            toks: move toks,
+            tokSymIdx: move tokSymIdx,
+            symData: move symData,
+            symStart: move symStart,
+            symLen: move symLen,
+            nodes: move nodes,
+            diagCodes: move diagCodes,
+            diagStarts: move diagStarts
+        })
         fi += 1
     }
     if bad || pos != bodyLen {

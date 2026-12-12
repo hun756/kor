@@ -15,6 +15,7 @@ import sema.check { checkWorkspace }
 import sema.body { checkModuleBodies }
 import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
+import syntax.kind { SyntaxNode, Token }
 import query.cache {
     KriCache,
     KriFileRec,
@@ -212,7 +213,10 @@ export func ingestDbFile(
     }
 }
 
-// Parses `src` into the db (Q1, exactly once) and ingests it.
+// Parses `src` into the db (Q1, exactly once) and ingests it. Sprint
+// 32C: when the KRI2 cache holds this path with a byte-identical
+// srcHash, the file replays from cache (`loadCachedFileInto`, token
+// syms re-interned in order) instead of re-lexing/re-parsing.
 func ingestCandidateDb(
     inout prog: SemaProgram,
     inout db: QueryDb,
@@ -221,8 +225,29 @@ func ingestCandidateDb(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout diags: List<SemaDiag>
+    inout diags: List<SemaDiag>,
+    cache: KriCache
 ): i32 ! Alloc {
+    if cache.ok {
+        const recIdx = kriFindFile(cache, path)
+        if recIdx >= 0 {
+            const curHash = kriSrcHash(src)
+            let sameHash = kriHashEq(cache.files.asSlice()[recIdx.toUsize()].srcHash.asSlice(), curHash.asSlice())
+            (move curHash).free()
+            if sameHash {
+                const fidHit = db.loadCachedFileInto(cache.files.asSlice()[recIdx.toUsize()], path, src, inout interner)
+                return ingestDbFile(
+                    inout prog,
+                    inout db,
+                    fidHit,
+                    inout interner,
+                    inout pending,
+                    inout seen,
+                    inout diags
+                )
+            }
+        }
+    }
     const fid = db.parseFileInto(path, src, inout interner)
     return ingestDbFile(
         inout prog,
@@ -245,7 +270,8 @@ func loadCandidate(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout diags: List<SemaDiag>
+    inout diags: List<SemaDiag>,
+    cache: KriCache
 ): i32 ! Alloc + Fs {
     if root.len == 0 {
         return -1
@@ -273,7 +299,8 @@ func loadCandidate(
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        cache
     )
 }
 
@@ -286,7 +313,8 @@ func tryLoadModule(
     inout interner: Interner,
     inout pending: List<u32>,
     inout seen: SymMap<u32>,
-    inout diags: List<SemaDiag>
+    inout diags: List<SemaDiag>,
+    cache: KriCache
 ): i32 ! Alloc + Fs {
     let rel = StrBuf.new()
     defer {
@@ -303,7 +331,8 @@ func tryLoadModule(
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        cache
     )
     if r1 != -1 {
         return r1
@@ -318,7 +347,8 @@ func tryLoadModule(
             inout interner,
             inout pending,
             inout seen,
-            inout diags
+            inout diags,
+            cache
         )
         if r2 != -1 {
             return r2
@@ -348,7 +378,8 @@ func tryLoadModule(
             inout interner,
             inout pending,
             inout seen,
-            inout diags
+            inout diags,
+            cache
         )
         if ra != -1 {
             return ra
@@ -368,7 +399,8 @@ func tryLoadModule(
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        cache
     )
     if r3 != -1 {
         return r3
@@ -382,7 +414,8 @@ func tryLoadModule(
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        cache
     )
 }
 
@@ -415,7 +448,8 @@ export func loadWorkspaceIntoDb(
     inout prog: SemaProgram,
     inout db: QueryDb,
     inout interner: Interner,
-    inout diags: List<SemaDiag>
+    inout diags: List<SemaDiag>,
+    cache: KriCache
 ): bool ! Alloc + Fs {
     let pending = List<u32>.withCapacity(8)
     defer {
@@ -434,7 +468,8 @@ export func loadWorkspaceIntoDb(
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        cache
     ) != 0 {
         parseFailed = true
     }
@@ -452,7 +487,8 @@ export func loadWorkspaceIntoDb(
                 inout interner,
                 inout pending,
                 inout seen,
-                inout diags
+                inout diags,
+                cache
             )
             if code == 1 || code == 2 {
                 parseFailed = true
@@ -484,7 +520,7 @@ func loadKriCache(root: Str): KriCache ! Alloc + Fs {
         (move pathBuf).free()
     }
     pathBuf.pushStr(root)
-    pathBuf.pushStr("/.kor-cache/ws_v1.kri")
+    pathBuf.pushStr("/.kor-cache/ws_v2.kri")
     const data = readIfExists(pathBuf.asStr())
     defer {
         (move data).free()
@@ -574,10 +610,39 @@ func writeKriCache(
     db: QueryDb,
     manifestHash: u8[],
     sigHash: u8[],
-    cleanAll: bool
+    cleanAll: bool,
+    existing: KriCache,
+    inout interner: Interner
 ) ! Alloc + Fs {
     if !kriCacheActive(root) {
         return
+    }
+    // Sprint 32C skip-if-unchanged: the KRI2 payload is multi-MB, so
+    // re-encoding and rewriting it on every warm run would eat the Q1
+    // savings. When the loaded cache already describes this exact db
+    // state (signatures + per-file srcHashes + slot fields), keep it.
+    if existing.ok && kriHashEq(existing.workspaceSigHash.asSlice(), sigHash) && kriHashEq(existing.manifestHash.asSlice(), manifestHash) && existing.files.len() == db.fileCount() {
+        let unchanged: bool = true
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            const recIdx = kriFindFile(existing, db.pathSlice(fid))
+            if recIdx < 0 {
+                unchanged = false
+                break
+            }
+            const rec0 = existing.files.asSlice()[recIdx.toUsize()]
+            const sh0 = kriSrcHash(db.srcSlice(fid))
+            let same0 = kriHashEq(rec0.srcHash.asSlice(), sh0.asSlice())
+            (move sh0).free()
+            if !same0 || rec0.itemTreeHash != slot.itemTreeHash || rec0.errorCount != slot.errorCount || rec0.losslessOk != slot.losslessOk || rec0.bodyClean != cleanAll {
+                unchanged = false
+                break
+            }
+        }
+        if unchanged {
+            return
+        }
     }
     let files = List<KriFileRec>.new()
     defer {
@@ -591,13 +656,63 @@ func writeKriCache(
         for bi in 0..db.pathSlice(fid).len {
             pathCopy.push(db.pathSlice(fid)[bi])
         }
+        let toksCopy = List<Token>.withCapacity(db.tokSlice(fid).len)
+        let symIdxCopy = List<u32>.withCapacity(db.tokSlice(fid).len)
+        let symData = StrBuf.new()
+        let symStart = List<u32>.new()
+        let symLen = List<u32>.new()
+        let symToLocal = SymMap<u32>.new()
+        defer {
+            (move symToLocal).free()
+        }
+        for ti in 0..db.tokSlice(fid).len {
+            const tk = db.tokSlice(fid)[ti]
+            toksCopy.push(tk)
+            if tk.sym == 0 {
+                symIdxCopy.push(0)
+            } else if symToLocal.contains(tk.sym) {
+                if const hitVal = symToLocal.get(tk.sym) {
+                    symIdxCopy.push(hitVal)
+                } else {
+                    symIdxCopy.push(0)
+                }
+            } else {
+                const text = interner.resolve(tk.sym)
+                symStart.push(symData.len().toU32())
+                symLen.push(text.len.toU32())
+                symData.pushStr(text)
+                const localIdx = (symStart.len()).toU32()
+                const _ins = symToLocal.insert(tk.sym, localIdx)
+                symIdxCopy.push(localIdx)
+            }
+        }
+        let nodesCopy = List<SyntaxNode>.withCapacity(db.nodeSlice(fid).len)
+        for ni in 0..db.nodeSlice(fid).len {
+            nodesCopy.push(db.nodeSlice(fid)[ni])
+        }
+        let codesCopy = List<u32>.withCapacity(db.diagCodeSlice(fid).len)
+        for ci in 0..db.diagCodeSlice(fid).len {
+            codesCopy.push(db.diagCodeSlice(fid)[ci])
+        }
+        let startsCopy = List<u32>.withCapacity(db.diagStartSlice(fid).len)
+        for si in 0..db.diagStartSlice(fid).len {
+            startsCopy.push(db.diagStartSlice(fid)[si])
+        }
         files.push(KriFileRec {
                 path: move pathCopy,
                 srcHash: move sh,
                 itemTreeHash: slot.itemTreeHash,
                 errorCount: slot.errorCount,
                 losslessOk: slot.losslessOk,
-                bodyClean: cleanAll
+                bodyClean: cleanAll,
+                toks: move toksCopy,
+                tokSymIdx: move symIdxCopy,
+                symData: move symData,
+                symStart: move symStart,
+                symLen: move symLen,
+                nodes: move nodesCopy,
+                diagCodes: move codesCopy,
+                diagStarts: move startsCopy
             })
     }
     const bytes = kriEncode(manifestHash, sigHash, files)
@@ -618,7 +733,7 @@ func writeKriCache(
         (move pathBuf).free()
     }
     pathBuf.pushStr(root)
-    pathBuf.pushStr("/.kor-cache/ws_v1.kri")
+    pathBuf.pushStr("/.kor-cache/ws_v2.kri")
     const _ = writeFile(pathBuf.asStr(), bytes.asSlice())
 }
 
@@ -727,7 +842,8 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
         inout prog,
         inout db,
         inout interner,
-        inout diags
+        inout diags,
+        kriCache
     )
     if !parseFailed {
         const semaDiags = checkWorkspace(
@@ -757,17 +873,17 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
             checkedCount = checkDbBodies(inout prog, db, inout interner, inout diags, kriCache, sigOk)
         }
         if envIsSet("KOR1_TIMING") {
-            print("KOR1_TIMING q1=")
+            print("KOR1_TIMING q1_parse=")
             printI32(db.q1ParseRuns.toI32())
-            print(" bodies=")
+            print(" q1_hit=")
+            printI32(db.q1CacheHits.toI32())
+            print(" bodies_run=")
             printI32(checkedCount.toI32())
-            print(" cacheOk=")
-            printI32(if kriCache.ok { 1 } else { 0 })
-            print(" sigOk=")
+            print(" sig_ok=")
             printI32(if sigOk { 1 } else { 0 })
             println("")
         }
-        writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0)
+        writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0, kriCache, inout interner)
     }
     return CheckResult {
         diags: move diags,
@@ -804,7 +920,8 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
         inout interner,
         inout pending,
         inout seen,
-        inout diags
+        inout diags,
+        emptyKriCache()
     )
     if code == 0 {
         const ws = parseWorkspace("", inout interner)
@@ -897,7 +1014,8 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         inout prog,
         inout db,
         inout interner,
-        inout diags
+        inout diags,
+        kriCacheE
     )
     if !parseFailed {
         const semaDiags = checkWorkspace(
@@ -927,7 +1045,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         checkDbBodies(inout prog, db, inout interner, inout diags, kriCacheE, sigOkE)
     }
     if !parseFailed {
-        writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0)
+        writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0, kriCacheE, inout interner)
     }
     if parseFailed || diags.len() > 0 {
         println("KOR1_EMIT_FAIL")
