@@ -48,6 +48,8 @@ import kir.tymap { semaTyOfKir }
 
 import kir.emit {
     allocKirSlot,
+    allocSlotIdx,
+    loadSlotIdx,
     beginStateRegion,
     boolAnd,
     boolOr,
@@ -59,6 +61,7 @@ import kir.emit {
     fieldPtr,
     gammaVoid,
     memLoad,
+    memStore,
     rodataStringLit,
     setResults2,
     slotPtrFor,
@@ -116,6 +119,8 @@ meta const PAT_STR: u32 = 5
 meta const PAT_VARIANT: u32 = 6
 meta const PAT_STRUCT: u32 = 7 // lo = StructPattern node id; fields are re-read from the CST node.
 
+meta const PAT_BIND: u32 = 8 // bare ident pattern: bindSym = name, matches everything
+
 // `PAT_VARIANT` reuses the numeric fields: lo = variant index, hi = first entry
 
 // in the arm's binding list, top = binding count. Every other kind leaves them 0.
@@ -157,7 +162,7 @@ export func patternCond(
     for k in 0..count.toUsize() {
         const p = sl[base + k]
         let one: u32 = NO_VAL
-        if p.kind == PAT_WILD {
+        if p.kind == PAT_WILD || p.kind == PAT_BIND {
             one = constBool(inout m, inout c, true)
         } else if p.kind == PAT_BOOL && scrut.ty == boolOf(c) && p.lo <= 1 {
             one = cmpOp(
@@ -180,8 +185,21 @@ export func patternCond(
             if typeTagOf(m, aggTy) == KTY_STRUCT {
                 const tagTy = fieldTypeAt(m, aggTy, 0)
                 if tagTy != NO_TY {
-                    const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
-                    const tag = memLoad(inout m, inout c, tp, tagTy)
+                    // Sprint 38: single-discriminant read — cache the
+                    // tag in a slot keyed by the scrutinee value so
+                    // every arm of the chain reuses one load.
+                    let tag: u32 = NO_VAL
+                    if c.loops.tagCacheKey == scrut.v && c.loops.tagCacheSlot != NO_SLOT {
+                        tag = loadSlotIdx(inout m, inout c, c.loops.tagCacheSlot)
+                    } else {
+                        const tp = fieldPtr(inout m, inout c, scrut.v, 0, true)
+                        tag = memLoad(inout m, inout c, tp, tagTy)
+                        if c.loops.tagCacheSlot == NO_SLOT {
+                            c.loops.tagCacheSlot = allocSlotIdx(inout m, inout c, 0, tagTy)
+                        }
+                        storeSlotIdx(inout m, inout c, c.loops.tagCacheSlot, tag)
+                        c.loops.tagCacheKey = scrut.v
+                    }
                     one = cmpOp(
                         inout m,
                         inout c,
@@ -447,6 +465,27 @@ func bindStructPatFields(
 // encoded as a struct (tag first, then every variant's payload), so a binding is
 // a field projection: a scalar loads through the alias, an aggregate uses it as
 // its address.
+func bindWholePat(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    sym: u32,
+    swMode: u32
+) ! Alloc {
+    if scrut.ptr != NO_VAL {
+        bindStructFieldValue(inout m, inout c, inout interner, sym, scrut.ptr, scrut.ty, swMode)
+        return
+    }
+    let slotB = allocKirSlot(inout m, inout c, sym, scrut.ty)
+    if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
+        copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slotB), scrut.v, scrut.ty)
+    } else {
+        memStore(inout m, inout c, slotPtrFor(inout m, inout c, slotB), scrut.v)
+    }
+    bindPush(inout c, sym, slotB)
+}
+
 export func bindVariantPayloads(
     inout m: KirModule,
     inout c: LCtx,
@@ -460,6 +499,19 @@ export func bindVariantPayloads(
 ) ! Alloc {
     if scrut.v == NO_VAL {
         return
+    }
+    // Sprint 38: bare-ident patterns bind the whole scrutinee
+    // (PAT_BIND), for scalar and aggregate scrutinees alike.
+    {
+        const sl0 = pats.asSlice()
+        let k0: u32 = 0
+        while k0 < count {
+            const p0 = sl0[start.toUsize() + k0.toUsize()]
+            if p0.kind == PAT_BIND && p0.bindSym != 0 {
+                bindWholePat(inout m, inout c, inout interner, scrut, p0.bindSym, swMode)
+            }
+            k0 += 1
+        }
     }
     let aggTy = scrut.ty
     if typeTagOf(m, aggTy) == KTY_PTR {
@@ -726,6 +778,9 @@ func bindVariantPayloadsOr(
     let k: u32 = 0
     while k < count {
         const p = sl[base + k.toUsize()]
+        if p.kind == PAT_BIND && p.bindSym != 0 && !patBindsSymBefore(pats, binds, start, k, p.bindSym) {
+            bindWholePat(inout m, inout c, inout interner, scrut, p.bindSym, swMode)
+        }
         if p.kind == PAT_VARIANT {
             let i: u32 = 0
             while i < p.top.toU32() {
@@ -1026,6 +1081,19 @@ func onePatternNode(
             }
         }
         pushPatNone(inout pats)
+        return
+    }
+    if kind == NodeKind.IdentPattern {
+        let nt0 = patSigTok(mv, patId, 0)
+        pats.push(Pat {
+                kind: PAT_BIND,
+                lo: 0,
+                hi: 0,
+                top: 0,
+                topHi: 0,
+                incl: false,
+                bindSym: if nt0 < mv.toks.len { mv.toks[nt0].sym } else { 0 }
+            })
         return
     }
     if kind == NodeKind.StructPattern {
