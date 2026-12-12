@@ -126,6 +126,11 @@ pub(super) fn write_type(output: &mut Vec<u8>, ty: &KirType) {
             write_u32(output, *size);
             write_u32(output, *align);
         }
+        KirType::Simd { elem, lanes } => {
+            write_u8(output, 24);
+            write_u32(output, elem.raw_u32());
+            write_u8(output, *lanes);
+        }
     }
 }
 
@@ -222,6 +227,10 @@ pub(super) fn read_type(reader: &mut Reader<'_>) -> Result<KirType, KbcError> {
                 align,
             }
         }
+        24 => KirType::Simd {
+            elem: read_idx(reader)?,
+            lanes: reader.u8()?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }
@@ -335,6 +344,11 @@ pub(super) fn write_type_v3(output: &mut Vec<u8>, ty: &KirType) {
             write_uleb32(output, *size);
             write_uleb32(output, *align);
         }
+        KirType::Simd { elem, lanes } => {
+            write_u8(output, 24);
+            write_uleb32(output, elem.raw_u32());
+            write_u8(output, *lanes);
+        }
     }
 }
 
@@ -428,6 +442,10 @@ pub(super) fn read_type_v3(reader: &mut Reader<'_>) -> Result<KirType, KbcError>
                 align,
             }
         }
+        24 => KirType::Simd {
+            elem: read_idx_v3(reader)?,
+            lanes: reader.u8()?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid type tag".into())),
     })
 }
