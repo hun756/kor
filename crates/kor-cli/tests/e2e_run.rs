@@ -1621,8 +1621,9 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(tokens.first(), Some(&"KOR1_CHECK_OK"), "{stdout}");
     // `moduleCount` is the transitively loaded set, not the manifest size: the thirteen
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
-    // through its own.
-    assert_eq!(tokens.get(1), Some(&"49"), "{stdout}");
+    // through its own. (51 since the two `lsp` modules joined in Sprint 35;
+    // app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"51"), "{stdout}");
     assert!(
         tokens
             .get(2)
