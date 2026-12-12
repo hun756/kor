@@ -4,7 +4,7 @@ workspace "kor1" {
         allow = []
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json"]
         allow = ["sys"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -24,7 +24,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body"]
+        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body", "sema.derive"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }

@@ -1480,7 +1480,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Eleven layers since the `lsp` layer joined; sixteen ceilings are the eight
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
     assert_eq!(ws_tokens.get(1), Some(&"11"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"55"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"57"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1622,8 +1622,9 @@ fn checks_workspaces_with_kor1_sema() {
     // `moduleCount` is the transitively loaded set, not the manifest size: the thirteen
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
     // through its own. (51 since the two `lsp` modules joined in Sprint 35;
+    // 56 since the text-core and JSON modules joined in Sprints 36-37;
     // app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"51"), "{stdout}");
+    assert_eq!(tokens.get(1), Some(&"56"), "{stdout}");
     assert!(
         tokens
             .get(2)

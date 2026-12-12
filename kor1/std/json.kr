@@ -1,0 +1,879 @@
+@profile(.native)
+module std.json
+
+import sys.rt { Str }
+import sys.simd { Simd }
+import std.string { String }
+import std.text { IStringSink }
+import std.fmt {
+    FixedWriter,
+    FmtSpec,
+    makeSpec,
+    writeF64,
+}
+
+// RFC 8259 JSON engine (Sprint 37): on-demand pull reader with
+// Simd<u8, 16> accelerated scanning and a DOM-free sink writer.
+// Only gen-40 language features are used here (str methods, string
+// switch, Simd<u8, 16>, String), keeping the single-step bootstrap.
+
+export enum JsonErr: u8 {
+    UnexpectedEof,
+    InvalidSyntax,
+    TypeMismatch,
+    MaxDepthExceeded,
+    DuplicateKey,
+    MissingField,
+    InvalidEscape,
+    InvalidNumber,
+    TrailingChars
+}
+
+export meta const DEFAULT_MAX_DEPTH: u16 = 128
+meta const MARK_CAP: u32 = 132
+
+export struct StrScanResult {
+    export end: usize
+    export hasEscape: bool
+    export bad: bool
+}
+
+struct NumberSpan {
+    start: usize
+    end: usize
+    ok: bool
+}
+
+func ctz32(m: u32): u32 {
+    let n: u32 = 0
+    let v = m
+    while v != 0 && (v & 1) == 0 {
+        v = v >> 1
+        n += 1
+    }
+    return n
+}
+
+func isWsByte(b: u8): bool => b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+
+export func skipWsSimd(src: Str, pos0: usize): usize {
+    let sp = Simd<u8, 16>.splat(b' ')
+    let tab = Simd<u8, 16>.splat(b'\t')
+    let nl = Simd<u8, 16>.splat(b'\n')
+    let cr = Simd<u8, 16>.splat(b'\r')
+    let pos: usize = pos0
+    while pos + 16 <= src.len {
+        let v = Simd<u8, 16>.load(src, pos)
+        let m = v.cmpEq(sp).bitmask() | v.cmpEq(tab).bitmask() | v.cmpEq(nl).bitmask() | v.cmpEq(cr).bitmask()
+        let inv = ~m & 0xFFFF
+        if inv != 0 {
+            return pos + ctz32(inv).toUsize()
+        }
+        pos += 16
+    }
+    while pos < src.len && isWsByte(src[pos]) {
+        pos += 1
+    }
+    return pos
+}
+
+export func scanStringSimd(src: Str, start: usize): StrScanResult {
+    let quote = Simd<u8, 16>.splat(b'"')
+    let backslash = Simd<u8, 16>.splat(b'\\')
+    let ctrl = Simd<u8, 16>.splat(32)
+    let pos: usize = start
+    let hasEscape: bool = false
+    while pos + 16 <= src.len {
+        let v = Simd<u8, 16>.load(src, pos)
+        let mq = v.cmpEq(quote).bitmask()
+        let mb = v.cmpEq(backslash).bitmask()
+        let mc = v.cmpLt(ctrl).bitmask()
+        let hit = mq | mb | mc
+        if hit != 0 {
+            let tz = ctz32(hit)
+            let at = pos + tz.toUsize()
+            if (mc >> tz) & 1 != 0 {
+                return StrScanResult { end: at, hasEscape, bad: true }
+            }
+            if (mq >> tz) & 1 != 0 {
+                return StrScanResult { end: at, hasEscape, bad: false }
+            }
+            hasEscape = true
+            pos = at + 2
+            if pos > src.len {
+                pos = src.len
+            }
+            continue
+        }
+        pos += 16
+    }
+    while pos < src.len {
+        let c = src[pos]
+        if c == b'"' {
+            return StrScanResult { end: pos, hasEscape, bad: false }
+        }
+        if c == b'\\' {
+            hasEscape = true
+            pos += 2
+            if pos > src.len {
+                return StrScanResult { end: src.len, hasEscape, bad: true }
+            }
+            continue
+        }
+        if c < 32 {
+            return StrScanResult { end: pos, hasEscape, bad: true }
+        }
+        pos += 1
+    }
+    return StrScanResult { end: src.len, hasEscape, bad: true }
+}
+
+func hexVal(b: u8): i32 {
+    switch b {
+        b'0' => return 0,
+        b'1' => return 1,
+        b'2' => return 2,
+        b'3' => return 3,
+        b'4' => return 4,
+        b'5' => return 5,
+        b'6' => return 6,
+        b'7' => return 7,
+        b'8' => return 8,
+        b'9' => return 9,
+        b'a', b'b', b'c', b'd', b'e', b'f' => return (b - b'a' + 10).toI32(),
+        b'A', b'B', b'C', b'D', b'E', b'F' => return (b - b'A' + 10).toI32(),
+        _ => return -1
+    }
+}
+
+func scanNumberSpan(src: Str, start: usize): NumberSpan {
+    let pos: usize = start
+    if pos < src.len && src[pos] == b'-' {
+        pos += 1
+    }
+    if pos >= src.len {
+        return NumberSpan { start, end: pos, ok: false }
+    }
+    if src[pos] == b'0' {
+        pos += 1
+    } else if src[pos] >= b'1' && src[pos] <= b'9' {
+        while pos < src.len && src[pos] >= b'0' && src[pos] <= b'9' {
+            pos += 1
+        }
+    } else {
+        return NumberSpan { start, end: pos, ok: false }
+    }
+    if pos < src.len && src[pos] == b'.' {
+        pos += 1
+        if pos >= src.len || src[pos] < b'0' || src[pos] > b'9' {
+            return NumberSpan { start, end: pos, ok: false }
+        }
+        while pos < src.len && src[pos] >= b'0' && src[pos] <= b'9' {
+            pos += 1
+        }
+    }
+    if pos < src.len && (src[pos] == b'e' || src[pos] == b'E') {
+        pos += 1
+        if pos < src.len && (src[pos] == b'+' || src[pos] == b'-') {
+            pos += 1
+        }
+        if pos >= src.len || src[pos] < b'0' || src[pos] > b'9' {
+            return NumberSpan { start, end: pos, ok: false }
+        }
+        while pos < src.len && src[pos] >= b'0' && src[pos] <= b'9' {
+            pos += 1
+        }
+    }
+    return NumberSpan { start, end: pos, ok: true }
+}
+
+export class JsonReader {
+    src: Str
+    pos: usize
+    depth: u32
+    maxDepth: u32
+    failed: bool
+    err: JsonErr
+    marks: u8[132]
+
+    export static func fromStr(src: str): JsonReader {
+        return JsonReader.withMaxDepth(src, DEFAULT_MAX_DEPTH)
+    }
+
+    export static func withMaxDepth(src: str, maxDepth: u16): JsonReader {
+        return JsonReader {
+            src: src.bytes,
+            pos: 0,
+            depth: 0,
+            maxDepth: maxDepth.toU32(),
+            failed: false,
+            err: JsonErr.InvalidSyntax,
+            marks: [0; 132]
+        }
+    }
+
+    inout func fail(e: JsonErr): JsonErr {
+        if !this.failed {
+            this.failed = true
+            this.err = e
+        }
+        return this.err
+    }
+
+    func guardOk(): bool {
+        return !this.failed
+    }
+
+    export inout func skipWs() {
+        this.pos = skipWsSimd(this.src, this.pos)
+    }
+
+    export inout func peek(): i32 {
+        this.skipWs()
+        if this.pos >= this.src.len {
+            return -1
+        }
+        return this.src[this.pos].toI32()
+    }
+
+    export inout func expectByte(b: u8) ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] != b {
+            throw this.fail(JsonErr.InvalidSyntax)
+        }
+        this.pos += 1
+    }
+
+    inout func enterContainer(): u32 ! JsonErr {
+        if this.depth >= this.maxDepth {
+            throw this.fail(JsonErr.MaxDepthExceeded)
+        }
+        this.depth += 1
+        if this.depth < MARK_CAP {
+            this.marks[this.depth.toUsize()] = 0
+        }
+        return this.depth
+    }
+
+    export inout func beginObject() ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        try this.expectByte(b'{')
+        let _d = try this.enterContainer()
+    }
+
+    export inout func beginArray() ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        try this.expectByte(b'[')
+        let _d = try this.enterContainer()
+    }
+
+    export inout func hasNextKey(): bool ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] == b'}' {
+            this.pos += 1
+            this.depth -= 1
+            return false
+        }
+        if this.depth < MARK_CAP && this.marks[this.depth.toUsize()] == 1 {
+            if this.src[this.pos] != b',' {
+                throw this.fail(JsonErr.InvalidSyntax)
+            }
+            this.pos += 1
+            this.skipWs()
+            if this.pos >= this.src.len {
+                throw this.fail(JsonErr.UnexpectedEof)
+            }
+            if this.src[this.pos] == b'}' {
+                throw this.fail(JsonErr.InvalidSyntax)
+            }
+        }
+        if this.src[this.pos] != b'"' {
+            throw this.fail(JsonErr.InvalidSyntax)
+        }
+        if this.depth < MARK_CAP {
+            this.marks[this.depth.toUsize()] = 1
+        }
+        return true
+    }
+
+    export inout func hasNextArrayElem(): bool ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] == b']' {
+            this.pos += 1
+            this.depth -= 1
+            return false
+        }
+        if this.depth < MARK_CAP && this.marks[this.depth.toUsize()] == 1 {
+            if this.src[this.pos] != b',' {
+                throw this.fail(JsonErr.InvalidSyntax)
+            }
+            this.pos += 1
+            this.skipWs()
+            if this.pos >= this.src.len || this.src[this.pos] == b']' {
+                throw this.fail(JsonErr.InvalidSyntax)
+            }
+        }
+        if this.depth < MARK_CAP {
+            this.marks[this.depth.toUsize()] = 1
+        }
+        return true
+    }
+
+    inout func scanStringRaw(): StrScanResult ! JsonErr {
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] != b'"' {
+            throw this.fail(JsonErr.InvalidSyntax)
+        }
+        let start = this.pos + 1
+        let scan = scanStringSimd(this.src, start)
+        if scan.bad {
+            throw this.fail(JsonErr.InvalidSyntax)
+        }
+        return scan
+    }
+
+    // Non-fallible by design: a fallible slice return would widen to
+    // Result<slice>, which the JIT cannot expand. Errors latch into
+    // `failed`/`err` (see JsonReader.fail) and surface as "" here;
+    // derived fromJson checks the latch after each key read.
+    export inout func nextKey(): str {
+        if !this.guardOk() {
+            return ""
+        }
+        let scan = this.scanStringRaw() catch StrScanResult { end: this.pos, hasEscape: false, bad: true }
+        if this.failed {
+            return ""
+        }
+        let contentStart = this.pos + 1
+        let contentEnd = scan.end
+        this.pos = scan.end + 1
+        this.skipWs()
+        if this.pos >= this.src.len {
+            this.fail(JsonErr.UnexpectedEof)
+            return ""
+        }
+        if this.src[this.pos] != b':' {
+            this.fail(JsonErr.InvalidSyntax)
+            return ""
+        }
+        this.pos += 1
+        return raw {
+            ptrSlice<u8>(ptrAdd(ptrCast<u8>(this.src.ptr), contentStart), contentEnd - contentStart)
+        }
+    }
+
+    // Zero-copy string view into the source buffer. Non-fallible for
+    // the same Result<slice> reason as nextKey: escapes and syntax
+    // errors latch into `failed`/`err` and yield "".
+    export inout func readStrZeroCopy(): str {
+        if !this.guardOk() {
+            return ""
+        }
+        let contentStart = this.pos + 1
+        let scan = this.scanStringRaw() catch StrScanResult { end: this.pos, hasEscape: false, bad: true }
+        if this.failed {
+            return ""
+        }
+        if scan.hasEscape {
+            this.fail(JsonErr.InvalidSyntax)
+            return ""
+        }
+        this.pos = scan.end + 1
+        return raw {
+            ptrSlice<u8>(ptrAdd(ptrCast<u8>(this.src.ptr), contentStart), scan.end - contentStart)
+        }
+    }
+
+    func appendUtf8(inout out: String, cp: u32) ! Alloc {
+        if cp < 0x80 {
+            out.appendByte(cp.toU8())
+        } else if cp < 0x800 {
+            out.appendByte((0xC0 | (cp >> 6)).toU8())
+            out.appendByte((0x80 | (cp & 0x3F)).toU8())
+        } else if cp < 0x10000 {
+            out.appendByte((0xE0 | (cp >> 12)).toU8())
+            out.appendByte((0x80 | ((cp >> 6) & 0x3F)).toU8())
+            out.appendByte((0x80 | (cp & 0x3F)).toU8())
+        } else {
+            out.appendByte((0xF0 | (cp >> 18)).toU8())
+            out.appendByte((0x80 | ((cp >> 12) & 0x3F)).toU8())
+            out.appendByte((0x80 | ((cp >> 6) & 0x3F)).toU8())
+            out.appendByte((0x80 | (cp & 0x3F)).toU8())
+        }
+    }
+
+    inout func readHex4(at: usize): u32 ! JsonErr {
+        let v: u32 = 0
+        let k: usize = 0
+        while k < 4 {
+            if at + k >= this.src.len {
+                throw this.fail(JsonErr.InvalidEscape)
+            }
+            let h = hexVal(this.src[at + k])
+            if h < 0 {
+                throw this.fail(JsonErr.InvalidEscape)
+            }
+            v = v * 16 + h.toU32()
+            k += 1
+        }
+        return v
+    }
+
+    export inout func readString(): String ! JsonErr + Alloc {
+        if !this.guardOk() {
+            throw this.err
+        }
+        let scan = try this.scanStringRaw()
+        let contentStart = this.pos + 1
+        let out = String.new()
+        if !scan.hasEscape {
+            out.appendBytes(this.src[contentStart..scan.end])
+            this.pos = scan.end + 1
+            return out
+        }
+        let i = contentStart
+        while i < scan.end {
+            let c = this.src[i]
+            if c != b'\\' {
+                out.appendByte(c)
+                i += 1
+                continue
+            }
+            if i + 1 >= scan.end {
+                throw this.fail(JsonErr.InvalidEscape)
+            }
+            let e = this.src[i + 1]
+            i += 2
+            switch e {
+                b'"' => out.appendByte(b'"'),
+                b'\\' => out.appendByte(b'\\'),
+                b'/' => out.appendByte(b'/'),
+                b'b' => out.appendByte(8),
+                b'f' => out.appendByte(12),
+                b'n' => out.appendByte(b'\n'),
+                b'r' => out.appendByte(b'\r'),
+                b't' => out.appendByte(b'\t'),
+                b'u' => {
+                    let cp = try this.readHex4(i)
+                    i += 4
+                    if cp >= 0xD800 && cp <= 0xDBFF {
+                        if i + 1 >= scan.end + 1 || this.src[i] != b'\\' || this.src[i + 1] != b'u' {
+                            throw this.fail(JsonErr.InvalidEscape)
+                        }
+                        let lo = try this.readHex4(i + 2)
+                        if lo < 0xDC00 || lo > 0xDFFF {
+                            throw this.fail(JsonErr.InvalidEscape)
+                        }
+                        i += 6
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                        throw this.fail(JsonErr.InvalidEscape)
+                    }
+                    this.appendUtf8(inout out, cp)
+                },
+                _ => throw this.fail(JsonErr.InvalidEscape)
+            }
+        }
+        this.pos = scan.end + 1
+        return out
+    }
+
+    inout func expectLit(lit: Str) ! JsonErr {
+        let k: usize = 0
+        while k < lit.len {
+            if this.pos + k >= this.src.len {
+                throw this.fail(JsonErr.UnexpectedEof)
+            }
+            if this.src[this.pos + k] != lit[k] {
+                throw this.fail(JsonErr.InvalidSyntax)
+            }
+            k += 1
+        }
+        this.pos += lit.len
+    }
+
+    export inout func readBool(): bool ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] == b't' {
+            try this.expectLit("true")
+            return true
+        }
+        if this.src[this.pos] == b'f' {
+            try this.expectLit("false")
+            return false
+        }
+        throw this.fail(JsonErr.TypeMismatch)
+    }
+
+    export inout func readNull(): bool ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        if this.src[this.pos] != b'n' {
+            throw this.fail(JsonErr.TypeMismatch)
+        }
+        try this.expectLit("null")
+        return true
+    }
+
+    inout func scanNumber(): NumberSpan ! JsonErr {
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        let scan = scanNumberSpan(this.src, this.pos)
+        if !scan.ok {
+            throw this.fail(JsonErr.InvalidNumber)
+        }
+        let start = this.pos
+        this.pos = scan.end
+        return NumberSpan { start, end: scan.end, ok: true }
+    }
+
+    export inout func readI64(): i64 ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        let span = try this.scanNumber()
+        let i = span.start
+        let neg = false
+        if this.src[i] == b'-' {
+            neg = true
+            i += 1
+        }
+        let mag: u64 = 0
+        let anyDigit = false
+        while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
+            anyDigit = true
+            let d = (this.src[i] - b'0').toU64()
+            if mag >(0xFFFFFFFFFFFFFFFF - d) / 10 {
+                throw this.fail(JsonErr.InvalidNumber)
+            }
+            mag = mag * 10 + d
+            i += 1
+        }
+        if !anyDigit {
+            throw this.fail(JsonErr.InvalidNumber)
+        }
+        if i < span.end {
+            throw this.fail(JsonErr.TypeMismatch)
+        }
+        if neg {
+            if mag > 0x8000000000000000 {
+                throw this.fail(JsonErr.InvalidNumber)
+            }
+            if mag == 0x8000000000000000 {
+                return -9223372036854775807 - 1
+            }
+            return -mag.toI64()
+        }
+        if mag > 0x7FFFFFFFFFFFFFFF {
+            throw this.fail(JsonErr.InvalidNumber)
+        }
+        return mag.toI64()
+    }
+
+    export inout func readU64(): u64 ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        let span = try this.scanNumber()
+        let i = span.start
+        if this.src[i] == b'-' {
+            throw this.fail(JsonErr.TypeMismatch)
+        }
+        let mag: u64 = 0
+        let anyDigit = false
+        while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
+            anyDigit = true
+            let d = (this.src[i] - b'0').toU64()
+            if mag >(0xFFFFFFFFFFFFFFFF - d) / 10 {
+                throw this.fail(JsonErr.InvalidNumber)
+            }
+            mag = mag * 10 + d
+            i += 1
+        }
+        if !anyDigit {
+            throw this.fail(JsonErr.InvalidNumber)
+        }
+        if i < span.end {
+            throw this.fail(JsonErr.TypeMismatch)
+        }
+        return mag
+    }
+
+    export inout func readF64(): f64 ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        let span = try this.scanNumber()
+        let i = span.start
+        let neg = false
+        if this.src[i] == b'-' {
+            neg = true
+            i += 1
+        }
+        let mant: f64 = 0.0
+        let fracDigits: i32 = 0
+        let anyDigit = false
+        while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
+            anyDigit = true
+            mant = mant * 10.0 + (this.src[i] - b'0').toF64()
+            i += 1
+        }
+        if i < span.end && this.src[i] == b'.' {
+            i += 1
+            while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
+                anyDigit = true
+                mant = mant * 10.0 + (this.src[i] - b'0').toF64()
+                fracDigits += 1
+                i += 1
+            }
+        }
+        if !anyDigit {
+            throw this.fail(JsonErr.InvalidNumber)
+        }
+        let exp10: i32 = -fracDigits
+        if i < span.end && (this.src[i] == b'e' || this.src[i] == b'E') {
+            i += 1
+            let eneg = false
+            if i < span.end && (this.src[i] == b'+' || this.src[i] == b'-') {
+                eneg = this.src[i] == b'-'
+                i += 1
+            }
+            let ev: i32 = 0
+            let eAny = false
+            while i < span.end && this.src[i] >= b'0' && this.src[i] <= b'9' {
+                eAny = true
+                ev = ev * 10 + (this.src[i] - b'0').toI32()
+                i += 1
+            }
+            if !eAny {
+                throw this.fail(JsonErr.InvalidNumber)
+            }
+            if eneg {
+                exp10 -= ev
+            } else {
+                exp10 += ev
+            }
+        }
+        let v = mant
+        while exp10 > 0 {
+            v = v * 10.0
+            exp10 -= 1
+        }
+        while exp10 < 0 {
+            v = v / 10.0
+            exp10 += 1
+        }
+        if neg {
+            return -v
+        }
+        return v
+    }
+
+    export inout func skipValue() ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos >= this.src.len {
+            throw this.fail(JsonErr.UnexpectedEof)
+        }
+        let c = this.src[this.pos]
+        switch c {
+            b'"' => {
+                let scan = try this.scanStringRaw()
+                this.pos = scan.end + 1
+            },
+            b'{' => {
+                try this.beginObject()
+                while try this.hasNextKey() {
+                    let _k = this.nextKey()
+                    try this.skipValue()
+                }
+            },
+            b'[' => {
+                try this.beginArray()
+                while try this.hasNextArrayElem() {
+                    try this.skipValue()
+                }
+            },
+            b't' => try this.expectLit("true"),
+            b'f' => try this.expectLit("false"),
+            b'n' => try this.expectLit("null"),
+            _ => {
+                let span = try this.scanNumber()
+                let _e = span.end
+            }
+        }
+    }
+
+    export inout func expectEof() ! JsonErr {
+        if !this.guardOk() {
+            throw this.err
+        }
+        this.skipWs()
+        if this.pos < this.src.len {
+            throw this.fail(JsonErr.TrailingChars)
+        }
+    }
+
+    // No destroy block: the reader owns no heap resource (src is a
+    // borrowed view, marks are inline); dropping is automatic.
+}
+
+// No IStringSink conformance is declared: writeBytes grows the
+// buffer (! Alloc), which the pure sink contract forbids. Sink
+// streaming reaches writeBytes structurally (see std.string String).
+export class JsonSink {
+    buf: String
+
+    export static func new(): JsonSink {
+        return JsonSink { buf: String.new() }
+    }
+
+    export inout func writeBytes(bytes: u8[]) ! Alloc {
+        this.buf.appendBytes(bytes)
+    }
+
+    export inout func writeRaw(s: str) ! Alloc {
+        this.buf.appendBytes(s.bytes)
+    }
+
+    export inout func writeByte(b: u8) ! Alloc {
+        this.buf.appendByte(b)
+    }
+
+    export inout func writeStr(s: str) ! Alloc {
+        const hexLo: Str = "0123456789abcdef"
+        this.buf.appendByte(b'"')
+        for i in 0..s.bytes.len {
+            let c = s.bytes[i]
+            switch c {
+                b'"' => this.buf.appendBytes("\\\""),
+                b'\\' => this.buf.appendBytes("\\\\"),
+                8 => this.buf.appendBytes("\\b"),
+                12 => this.buf.appendBytes("\\f"),
+                b'\n' => this.buf.appendBytes("\\n"),
+                b'\r' => this.buf.appendBytes("\\r"),
+                b'\t' => this.buf.appendBytes("\\t"),
+                _ => {
+                    if c < 32 {
+                        this.buf.appendBytes("\\u00")
+                        this.buf.appendByte(hexLo[c.toUsize() >> 4])
+                        this.buf.appendByte(hexLo[c.toUsize() & 15])
+                    } else {
+                        this.buf.appendByte(c)
+                    }
+                }
+            }
+        }
+        this.buf.appendByte(b'"')
+    }
+
+    export inout func writeBool(v: bool) ! Alloc {
+        if v {
+            this.buf.appendBytes("true")
+        } else {
+            this.buf.appendBytes("false")
+        }
+    }
+
+    export inout func writeNull() ! Alloc {
+        this.buf.appendBytes("null")
+    }
+
+    export inout func writeU64(v: u64) ! Alloc {
+        let tmp: u8[20] = [0; 20]
+        let n: usize = 0
+        let x = v
+        if x == 0 {
+            this.buf.appendByte(b'0')
+            return
+        }
+        while x != 0 {
+            tmp[n] = (48 + (x % 10).toU8()).toU8()
+            n += 1
+            x = x / 10
+        }
+        while n > 0 {
+            n -= 1
+            this.buf.appendByte(tmp[n])
+        }
+    }
+
+    export inout func writeI64(v: i64) ! Alloc {
+        if v < 0 {
+            this.buf.appendByte(b'-')
+            if v == -9223372036854775807 - 1 {
+                this.writeU64(9223372036854775808)
+                return
+            }
+            this.writeU64((-v).toU64())
+            return
+        }
+        this.writeU64(v.toU64())
+    }
+
+    export inout func writeF64(v: f64) ! Alloc {
+        if v != v || (v != 0.0 && v * 10.0 == v) {
+            this.buf.appendBytes("null")
+            return
+        }
+        let fw = FixedWriter.new()
+        let spec: FmtSpec = makeSpec(0, 0, 0, b' ', -1)
+        writeF64(inout fw, v, spec)
+        this.buf.appendBytes(fw.asStr())
+    }
+
+    export func asStr(): str => this.buf.asStr()
+
+    export inout func intoString(): String {
+        let r = move this.buf
+        this.buf = String.new()
+        return r
+    }
+
+    export inout func clear() {
+        this.buf.clear()
+    }
+
+    // No destroy block: the owned String buffer drops automatically
+    // with the sink (class-field drop chain).
+}

@@ -1,0 +1,662 @@
+@profile(.native)
+module sema.derive
+
+import hir.types {
+    HirItemKind,
+}
+import sema.model {
+    SemaProgram,
+}
+import sema.ty {
+    TY_U8,
+    TyKind,
+}
+import sema.diag {
+    DiagKind,
+    SemaDiag,
+}
+import sema.ty { TyId }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str }
+import syntax.kind {
+    NodeKind,
+    SyntaxNode,
+    Token,
+}
+
+// Sprint 37 (RFC-0008 Faz 1): embedded `@derive(Eq, Json)` and
+// `@json(...)` synthesis registration. Attribute syntax is generic
+// (`@name(args)`); this pass interprets derive/json attributes found
+// on type declarations and their fields in the CST, records the
+// result on SemaItem/SemaField, and validates the contracts
+// (E0725 unknown derive target, E0110 malformed attribute or
+// duplicate JSON key). Kir consumes the flags at lowering time.
+
+export meta const DERIVE_EQ: u32 = 1
+export meta const DERIVE_JSON: u32 = 2
+export meta const JSON_DUP_LAST_WINS: u32 = 4
+
+export meta const JSON_SKIP: u32 = 1
+export meta const JSON_SKIP_IF_NULL: u32 = 2
+
+func pushDiag(
+    inout diags: List<SemaDiag>,
+    kind: DiagKind,
+    modSym: u32,
+    at: usize,
+    len: u32
+) ! Alloc {
+    diags.push(SemaDiag {
+            kind,
+            modSym,
+            subjectSym: 0,
+            tokStart: at,
+            tokLen: len
+        })
+}
+
+func tokIsText(src: Str, toks: Token[], idx: usize, text: Str): bool {
+    if idx >= toks.len {
+        return false
+    }
+    let t = toks[idx]
+    if t.start + t.len > src.len {
+        return false
+    }
+    return src[t.start..t.start + t.len] == text
+}
+
+func tokTextOf(src: Str, toks: Token[], idx: usize): Str {
+    if idx >= toks.len {
+        return ""
+    }
+    let t = toks[idx]
+    if t.start + t.len > src.len {
+        return ""
+    }
+    return src[t.start..t.start + t.len]
+}
+
+func isIdentTok(toks: Token[], idx: usize): bool {
+    if idx >= toks.len {
+        return false
+    }
+    let k = toks[idx].kind
+    return k == .Ident || k == .Keyword
+}
+
+func isTriviaTok(toks: Token[], idx: usize): bool {
+    if idx >= toks.len {
+        return false
+    }
+    let k = toks[idx].kind
+    return k == .Whitespace || k == .Newline || k == .LineComment || k == .DocComment || k == .BlockComment
+}
+
+func nextSigTok(toks: Token[], from: usize, stop: usize): usize {
+    let i = from
+    while i < stop && i < toks.len {
+        if !isTriviaTok(toks, i) {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+// One parsed attribute argument: optional `name:` prefix plus the
+// significant token span of the value.
+struct AttrArgInfo {
+    nameSym: u32
+    valFirst: usize
+    valLast: usize
+}
+
+struct AttrInfo {
+    nameSym: u32
+    nameTok: usize
+    argsFirst: usize
+    argsLast: usize
+    hasParens: bool
+}
+
+func parseAttrAt(
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    attrNodeId: u32,
+    inout interner: Interner
+): AttrInfo ! Alloc {
+    const n = nodes[attrNodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let nameTok: usize = n.firstTok
+    let nameSym: u32 = 0
+    let p = n.firstTok
+    while p < stop && p < toks.len {
+        if isTriviaTok(toks, p) {
+            p += 1
+            continue
+        }
+        if p == n.firstTok {
+            p += 1
+            continue
+        }
+        if isIdentTok(toks, p) {
+            nameTok = p
+            nameSym = toks[p].sym
+        }
+        break
+    }
+    if nameSym == 0 && nameTok < toks.len {
+        nameSym = interner.intern(tokTextOf(src, toks, nameTok))
+    }
+    let paren: usize = stop
+    let q = p
+    while q < stop && q < toks.len {
+        if tokIsText(src, toks, q, "(") {
+            paren = q
+            break
+        }
+        q += 1
+    }
+    let argsFirst = stop
+    let argsLast = stop
+    let hasParens = false
+    if paren < stop {
+        hasParens = true
+        argsFirst = paren + 1
+        let depth: i32 = 1
+        let r = paren + 1
+        while r < stop && r < toks.len {
+            if tokIsText(src, toks, r, "(") {
+                depth += 1
+            } else if tokIsText(src, toks, r, ")") {
+                depth -= 1
+                if depth == 0 {
+                    argsLast = r
+                    break
+                }
+            }
+            r += 1
+        }
+        if argsLast == stop {
+            argsLast = stop
+        }
+    }
+    return AttrInfo {
+        nameSym,
+        nameTok,
+        argsFirst,
+        argsLast,
+        hasParens
+    }
+}
+
+func collectAttrArgs(
+    src: Str,
+    toks: Token[],
+    info: AttrInfo,
+    inout interner: Interner,
+    inout out: List<AttrArgInfo>
+) ! Alloc {
+    if !info.hasParens {
+        return
+    }
+    let segStart = info.argsFirst
+    let depth: i32 = 0
+    let p = info.argsFirst
+    while p <= info.argsLast && p <= toks.len {
+        let atEnd = p == info.argsLast
+        if !atEnd && depth == 0 && tokIsText(src, toks, p, ",") {
+            atEnd = true
+        }
+        if !atEnd {
+            if tokIsText(src, toks, p, "(") || tokIsText(src, toks, p, "[") || tokIsText(src, toks, p, "{") {
+                depth += 1
+            } else if tokIsText(src, toks, p, ")") || tokIsText(src, toks, p, "]") || tokIsText(src, toks, p, "}") {
+                depth -= 1
+            }
+            p += 1
+            continue
+        }
+        let first = nextSigTok(toks, segStart, p)
+        if first < p {
+            let nameSym: u32 = 0
+            let valFirst = first
+            let maybeName = nextSigTok(toks, first + 1, p)
+            if isIdentTok(toks, first) && maybeName < p && tokIsText(src, toks, maybeName, ":") {
+                nameSym = toks[first].sym
+                valFirst = nextSigTok(toks, maybeName + 1, p)
+            }
+            if valFirst < p {
+                out.push(AttrArgInfo { nameSym, valFirst, valLast: p })
+            }
+        }
+        if p >= info.argsLast {
+            break
+        }
+        segStart = p + 1
+        p += 1
+    }
+}
+
+func argText(
+    src: Str,
+    toks: Token[],
+    arg: AttrArgInfo,
+    inout interner: Interner
+): Str {
+    let first = nextSigTok(toks, arg.valFirst, arg.valLast)
+    if first >= arg.valLast {
+        return ""
+    }
+    let t = toks[first]
+    if t.kind == .StringLit {
+        let from = t.start + 1
+        let to = t.start + t.len
+        if to > from && src[to - 1] == b'"' {
+            to -= 1
+        }
+        if from < to {
+            return src[from..to]
+        }
+        return ""
+    }
+    return tokTextOf(src, toks, first)
+}
+
+func argIsStringLit(toks: Token[], arg: AttrArgInfo): bool {
+    let first = arg.valFirst
+    if first >= arg.valLast || first >= toks.len {
+        return false
+    }
+    return toks[first].kind == .StringLit
+}
+
+func isDotVariantOf(
+    src: Str,
+    toks: Token[],
+    arg: AttrArgInfo,
+    variant: Str
+): bool {
+    let first = arg.valFirst
+    if first + 1 >= arg.valLast {
+        return false
+    }
+    if !tokIsText(src, toks, first, ".") {
+        return false
+    }
+    let second = nextSigTok(toks, first + 1, arg.valLast)
+    return second < arg.valLast && tokTextOf(src, toks, second) == variant
+}
+
+func collectPrecedingAttrs(nodes: SyntaxNode[], declNodeId: u32, inout out: List<u32>) ! Alloc {
+    if declNodeId.toUsize() >= nodes.len {
+        return
+    }
+    let parentId = nodes[declNodeId.toUsize()].parent
+    if parentId == 0xFFFFFFFF || parentId.toUsize() >= nodes.len {
+        return
+    }
+    let cur = nodes[parentId.toUsize()].firstChild
+    let bound: u32 = 0
+    while cur != 0xFFFFFFFF && cur.toUsize() < nodes.len && bound < 4096 {
+        bound += 1
+        if cur == declNodeId {
+            break
+        }
+        if nodes[cur.toUsize()].kind == NodeKind.Attr {
+            out.push(cur)
+        } else {
+            out.clear()
+        }
+        cur = nodes[cur.toUsize()].nextSibling
+    }
+}
+
+func childListOf(nodes: SyntaxNode[], parentId: u32): List<u32> ! Alloc {
+    let out = List<u32>.new()
+    if parentId.toUsize() >= nodes.len {
+        return out
+    }
+    let cur = nodes[parentId.toUsize()].firstChild
+    while cur != 0xFFFFFFFF && cur.toUsize() < nodes.len {
+        out.push(cur)
+        cur = nodes[cur.toUsize()].nextSibling
+    }
+    return out
+}
+
+func applyTypeAttrs(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    itemIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let declNode = prog.items.asSlice()[itemIdx.toUsize()].cstNodeId
+    if declNode == 0xFFFFFFFF || declNode.toUsize() >= nodes.len {
+        return
+    }
+    let flags: u32 = 0
+    let preceding = List<u32>.new()
+    defer {
+        (move preceding).free()
+    }
+    collectPrecedingAttrs(nodes, declNode, inout preceding)
+    let deriveSym = interner.intern("derive")
+    let jsonSym = interner.intern("json")
+    let eqSym = interner.intern("Eq")
+    let jsonDeriveSym = interner.intern("Json")
+    for pai in 0..preceding.len() {
+        let sib = preceding.asSlice()[pai]
+        let info = parseAttrAt(src, toks, nodes, sib, inout interner)
+        if info.nameSym == deriveSym {
+            let args = List<AttrArgInfo>.new()
+            defer {
+                (move args).free()
+            }
+            collectAttrArgs(src, toks, info, inout interner, inout args)
+            for ai in 0..args.len() {
+                let a = args.asSlice()[ai]
+                if a.nameSym != 0 {
+                    pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                    continue
+                }
+                let nm = argText(src, toks, a, inout interner)
+                if nm == "Eq" {
+                    flags |= DERIVE_EQ
+                } else if nm == "Json" {
+                    flags |= DERIVE_JSON
+                } else {
+                    pushDiag(inout diags, .MacroGeneratesContractMismatch, modSym, info.nameTok, toks[info.nameTok].len.toU32())
+                }
+            }
+            let _unusedEq = eqSym
+            let _unusedJson = jsonDeriveSym
+        } else if info.nameSym == jsonSym {
+            let args = List<AttrArgInfo>.new()
+            defer {
+                (move args).free()
+            }
+            collectAttrArgs(src, toks, info, inout interner, inout args)
+            let dupSym = interner.intern("duplicateKeys")
+            for ai in 0..args.len() {
+                let a = args.asSlice()[ai]
+                if a.nameSym == dupSym {
+                    if isDotVariantOf(src, toks, a, "lastWins") {
+                        flags |= JSON_DUP_LAST_WINS
+                    } else if !isDotVariantOf(src, toks, a, "reject") {
+                        pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                    }
+                } else {
+                    pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                }
+            }
+        }
+    }
+    if flags != 0 {
+        let cur = prog.items.asSlice()[itemIdx.toUsize()]
+        cur.deriveFlags = flags
+        let _ = prog.items.set(itemIdx.toUsize(), cur)
+    }
+}
+
+func applyFieldAttrs(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    itemIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    if it.fieldCount == 0 {
+        return
+    }
+    let declNode = it.cstNodeId
+    if declNode == 0xFFFFFFFF || declNode.toUsize() >= nodes.len {
+        return
+    }
+    // Field declarations are the ordered FieldDecl children of the
+    // type body; walk them once, carrying pending attributes.
+    let rawKids = childListOf(nodes, declNode)
+    defer {
+        (move rawKids).free()
+    }
+    let kids = List<u32>.new()
+    defer {
+        (move kids).free()
+    }
+    for rki in 0..rawKids.len() {
+        let rk = rawKids.asSlice()[rki]
+        if nodes[rk.toUsize()].kind == NodeKind.Block {
+            let inner = childListOf(nodes, rk)
+            for iki in 0..inner.len() {
+                kids.push(inner.asSlice()[iki])
+            }
+            (move inner).free()
+        } else {
+            kids.push(rk)
+        }
+    }
+    let jsonSym = interner.intern("json")
+    let skipSym = interner.intern("skip")
+    let skipIfNullSym = interner.intern("skipIfNull")
+    let renameSym = interner.intern("rename")
+    let fieldPos: usize = 0
+    let pendingAttrs = List<u32>.new()
+    defer {
+        (move pendingAttrs).free()
+    }
+    for ki in 0..kids.len() {
+        let kid = kids.asSlice()[ki]
+        let kn = nodes[kid.toUsize()]
+        if kn.kind == NodeKind.Attr {
+            pendingAttrs.push(kid)
+            continue
+        }
+        if kn.kind != NodeKind.FieldDecl {
+            pendingAttrs.clear()
+            continue
+        }
+        if it.fieldStart + fieldPos >= fend {
+            pendingAttrs.clear()
+            continue
+        }
+        let fIdx = it.fieldStart + fieldPos
+        fieldPos += 1
+        if pendingAttrs.len() == 0 {
+            continue
+        }
+        let f = prog.fields.asSlice()[fIdx]
+        for ai in 0..pendingAttrs.len() {
+            let info = parseAttrAt(src, toks, nodes, pendingAttrs.asSlice()[ai], inout interner)
+            if info.nameSym != jsonSym {
+                continue
+            }
+            let args = List<AttrArgInfo>.new()
+            defer {
+                (move args).free()
+            }
+            collectAttrArgs(src, toks, info, inout interner, inout args)
+            for aj in 0..args.len() {
+                let a = args.asSlice()[aj]
+                if a.nameSym == renameSym {
+                    if argIsStringLit(toks, a) {
+                        let nm = argText(src, toks, a, inout interner)
+                        f.jsonNameSym = interner.intern(nm)
+                        f.jsonFlags |= 4
+                    } else {
+                        pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                    }
+                } else if a.nameSym == skipSym {
+                    f.jsonFlags |= JSON_SKIP
+                } else if a.nameSym == skipIfNullSym {
+                    f.jsonFlags |= JSON_SKIP_IF_NULL
+                } else if a.nameSym == 0 {
+                    let nm = argText(src, toks, a, inout interner)
+                    if nm == "skip" {
+                        f.jsonFlags |= JSON_SKIP
+                    } else if nm == "skipIfNull" {
+                        f.jsonFlags |= JSON_SKIP_IF_NULL
+                    } else {
+                        pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                    }
+                } else {
+                    pushDiag(inout diags, .MalformedAttribute, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+                }
+            }
+        }
+        let _ = prog.fields.set(fIdx, f)
+        pendingAttrs.clear()
+    }
+}
+
+func checkJsonNameCollisions(
+    inout prog: SemaProgram,
+    itemIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    let i = it.fieldStart
+    while i < fend {
+        let fi = prog.fields.asSlice()[i]
+        if (fi.jsonFlags & JSON_SKIP) == 0 {
+            let ki = if fi.jsonNameSym != 0 {
+                interner.resolve(fi.jsonNameSym)
+            } else {
+                interner.resolve(fi.nameSym)
+            }
+            let j = i + 1
+            while j < fend {
+                let fj = prog.fields.asSlice()[j]
+                if (fj.jsonFlags & JSON_SKIP) == 0 {
+                    let kj = if fj.jsonNameSym != 0 {
+                        interner.resolve(fj.jsonNameSym)
+                    } else {
+                        interner.resolve(fj.nameSym)
+                    }
+                    if ki == kj {
+                        pushDiag(inout diags, .MalformedAttribute, modSym, prog.fields.asSlice()[j].specIdx.toUsize(), 1)
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+func eqSupported(inout prog: SemaProgram, ty: TyId, depth: u32, inout interner: Interner): bool ! Alloc {
+    if depth > 8 {
+        return false
+    }
+    let n = prog.pool.get(ty)
+    let k = n.kind
+    if k == .Bool || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize || k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize || k == .F32 || k == .F64 || k == .IntLit || k == .FloatLit || k == .Str {
+        return true
+    }
+    if k == .Slice {
+        return n.inner == TY_U8
+    }
+    if k == .Enum {
+        return true
+    }
+    if k == .Option {
+        return eqSupported(inout prog, n.inner, depth + 1, inout interner)
+    }
+    if k == .Aggregate || k == .GenericApp {
+        let idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        let it = prog.items.asSlice()[idx]
+        if it.nameSym == interner.intern("String") {
+            return true
+        }
+        return (it.deriveFlags & DERIVE_EQ) != 0
+    }
+    return false
+}
+
+func checkEqFields(
+    inout prog: SemaProgram,
+    itemIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    let fj = it.fieldStart
+    while fj < fend {
+        let fld = prog.fields.asSlice()[fj]
+        if !eqSupported(inout prog, fld.tyId, 0, inout interner) {
+            pushDiag(inout diags, .TypeMismatch, modSym, fld.specIdx.toUsize(), 1)
+        }
+        fj += 1
+    }
+}
+
+export func registerDerivesForModule(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.modIdx != modIdx {
+            continue
+        }
+        let k = it.kind
+        let isType = k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.SealedStruct
+        if !isType {
+            continue
+        }
+        applyTypeAttrs(inout prog, src, toks, nodes, i.toU32(), modSym, inout interner, inout diags)
+    }
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.modIdx != modIdx {
+            continue
+        }
+        let k = it.kind
+        let isType = k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.SealedStruct
+        if !isType {
+            continue
+        }
+        applyFieldAttrs(inout prog, src, toks, nodes, i.toU32(), modSym, inout interner, inout diags)
+        checkJsonNameCollisions(inout prog, i.toU32(), modSym, inout interner, inout diags)
+        if (it.deriveFlags & DERIVE_EQ) != 0 {
+            checkEqFields(inout prog, i.toU32(), modSym, inout interner, inout diags)
+        }
+    }
+}
