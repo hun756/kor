@@ -1858,12 +1858,12 @@ mod tests {
         assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
         // AOT object emission must succeed (covers ISLE lowering without
         // executing through the linker).
-        let object = crate::emit_object(&omega).expect("aot object");
+        let object = crate::emit_object(&omega).unwrap();
         assert!(!object.is_empty());
         // JIT execution: 272 + 15 + 68 + 68(helper) + 68(shuffle)
         //              + 65535 + 42 + 8 = 66076.
-        let jit = super::compile_verified(&omega).expect("jit compile");
-        assert_eq!(jit.call_i32_0("main").expect("jit run"), 66076);
+        let jit = super::compile_verified(&omega).unwrap();
+        assert_eq!(jit.call_i32_0("main").unwrap(), 66076);
     }
 
     #[test]
