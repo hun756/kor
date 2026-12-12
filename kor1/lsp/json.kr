@@ -1,0 +1,558 @@
+@profile(.native)
+module lsp.json
+
+import std.list { List }
+import std.fmt { StrBuf }
+import sys.rt { Str }
+
+// Sprint 35: dependency-free JSON arena parser/writer for the
+// native `kor1 lsp` JSON-RPC loop. Nodes live in flat parallel
+// lists; children are linked (firstChild/lastChild/nextSib, -1 =
+// none/invalid id). Object member keys ride on the value node
+// (keyOff/keyLen into the shared string arena `data`).
+
+export meta const JK_NULL: u32 = 0
+export meta const JK_BOOL: u32 = 1
+export meta const JK_INT: u32 = 2
+export meta const JK_STR: u32 = 3
+export meta const JK_ARR: u32 = 4
+export meta const JK_OBJ: u32 = 5
+
+export class JsonDoc {
+    export kinds: List<u32>
+    export nums: List<i64>
+    export strOff: List<u32>
+    export strLen: List<u32>
+    export keyOff: List<u32>
+    export keyLen: List<u32>
+    export firstChild: List<i32>
+    export lastChild: List<i32>
+    export nextSib: List<i32>
+    export data: List<u8>
+
+    export move func free() {
+        (move this.kinds).free()
+        (move this.nums).free()
+        (move this.strOff).free()
+        (move this.strLen).free()
+        (move this.keyOff).free()
+        (move this.keyLen).free()
+        (move this.firstChild).free()
+        (move this.lastChild).free()
+        (move this.nextSib).free()
+        (move this.data).free()
+        consume(move this)
+    }
+}
+
+export func newJsonDoc(): JsonDoc {
+    return JsonDoc {
+        kinds: List<u32>.new(),
+        nums: List<i64>.new(),
+        strOff: List<u32>.new(),
+        strLen: List<u32>.new(),
+        keyOff: List<u32>.new(),
+        keyLen: List<u32>.new(),
+        firstChild: List<i32>.new(),
+        lastChild: List<i32>.new(),
+        nextSib: List<i32>.new(),
+        data: List<u8>.new()
+    }
+}
+
+struct JsonParser {
+    export src: Str
+    export pos: usize
+    export lastOff: u32
+    export lastLen: u32
+}
+
+func jpNewNode(inout doc: JsonDoc, inout p: JsonParser, kind: u32): i32 ! Alloc {
+    doc.kinds.push(kind)
+    doc.nums.push(0)
+    doc.strOff.push(0)
+    doc.strLen.push(0)
+    doc.keyOff.push(0)
+    doc.keyLen.push(0)
+    doc.firstChild.push(-1)
+    doc.lastChild.push(-1)
+    doc.nextSib.push(-1)
+    return (doc.kinds.len() - 1).toI32()
+}
+
+func jpAppendChild(inout doc: JsonDoc, inout p: JsonParser, parent: i32, child: i32) ! Alloc {
+    if doc.firstChild.asSlice()[parent.toUsize()] == -1 {
+        const _ = doc.firstChild.set(parent.toUsize(), child)
+        const _ = doc.lastChild.set(parent.toUsize(), child)
+    } else {
+        const tail = doc.lastChild.asSlice()[parent.toUsize()]
+        const _ = doc.nextSib.set(tail.toUsize(), child)
+        const _ = doc.lastChild.set(parent.toUsize(), child)
+    }
+}
+
+func jpSkipWs(inout p: JsonParser) {
+    while p.pos < p.src.len {
+        const c = p.src[p.pos]
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            p.pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+func jpHexVal(c: u8): i32 {
+    if c >= b'0' && c <= b'9' {
+        return (c - b'0').toI32()
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a').toI32() + 10
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A').toI32() + 10
+    }
+    return -1
+}
+
+func jpReadHex4(inout p: JsonParser): i32 {
+    if p.pos + 4 > p.src.len {
+        return -1
+    }
+    let v: i32 = 0
+    for k in 0..4 {
+        const h = jpHexVal(p.src[p.pos + k.toUsize()])
+        if h < 0 {
+            return -1
+        }
+        v = v * 16 + h
+    }
+    p.pos += 4
+    return v
+}
+
+func jpAppendUtf8(inout doc: JsonDoc, inout p: JsonParser, cp: i32) ! Alloc {
+    if cp < 0x80 {
+        doc.data.push(cp.toU8())
+    } else if cp < 0x800 {
+        doc.data.push((0xC0 | (cp >> 6)).toU8())
+        doc.data.push((0x80 | (cp & 0x3F)).toU8())
+    } else if cp < 0x10000 {
+        doc.data.push((0xE0 | (cp >> 12)).toU8())
+        doc.data.push((0x80 | ((cp >> 6) & 0x3F)).toU8())
+        doc.data.push((0x80 | (cp & 0x3F)).toU8())
+    } else {
+        doc.data.push((0xF0 | (cp >> 18)).toU8())
+        doc.data.push((0x80 | ((cp >> 12) & 0x3F)).toU8())
+        doc.data.push((0x80 | ((cp >> 6) & 0x3F)).toU8())
+        doc.data.push((0x80 | (cp & 0x3F)).toU8())
+    }
+}
+
+// Parses a string starting at the opening quote, appending the
+// decoded bytes to the arena. Returns false on malformed input.
+func jpParseStringRaw(inout doc: JsonDoc, inout p: JsonParser): bool ! Alloc {
+    if p.pos >= p.src.len || p.src[p.pos] != b'"' {
+        return false
+    }
+    p.pos += 1
+    p.lastOff = doc.data.len().toU32()
+    let start = p.pos
+    while p.pos < p.src.len {
+        const c = p.src[p.pos]
+        if c == b'"' {
+            for i in start..p.pos {
+                doc.data.push(p.src[i])
+            }
+            p.lastLen = (doc.data.len() - p.lastOff.toUsize()).toU32()
+            p.pos += 1
+            return true
+        }
+        if c == b'\\' {
+            for i in start..p.pos {
+                doc.data.push(p.src[i])
+            }
+            p.pos += 1
+            if p.pos >= p.src.len {
+                return false
+            }
+            const e = p.src[p.pos]
+            p.pos += 1
+            if e == b'"' {
+                doc.data.push(b'"')
+            } else if e == b'\\' {
+                doc.data.push(b'\\')
+            } else if e == b'/' {
+                doc.data.push(b'/')
+            } else if e == b'b' {
+                doc.data.push(8)
+            } else if e == b'f' {
+                doc.data.push(12)
+            } else if e == b'n' {
+                doc.data.push(b'\n')
+            } else if e == b'r' {
+                doc.data.push(b'\r')
+            } else if e == b't' {
+                doc.data.push(b'\t')
+            } else if e == b'u' {
+                let cp = jpReadHex4(inout p)
+                if cp < 0 {
+                    return false
+                }
+                if cp >= 0xD800 && cp <= 0xDBFF && p.pos + 1 < p.src.len && p.src[p.pos] == b'\\' && p.src[p.pos + 1] == b'u' {
+                    const save = p.pos
+                    p.pos += 2
+                    let lo = jpReadHex4(inout p)
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    } else {
+                        p.pos = save
+                    }
+                }
+                jpAppendUtf8(inout doc, inout p, cp)
+            } else {
+                return false
+            }
+            start = p.pos
+            continue
+        }
+        p.pos += 1
+    }
+    return false
+}
+
+func jpParseNumber(inout p: JsonParser): i64 {
+    let neg = false
+    if p.pos < p.src.len && p.src[p.pos] == b'-' {
+        neg = true
+        p.pos += 1
+    }
+    let v: i64 = 0
+    while p.pos < p.src.len && p.src[p.pos] >= b'0' && p.src[p.pos] <= b'9' {
+        v = v * 10 + (p.src[p.pos].toI64() - 48)
+        p.pos += 1
+    }
+    if p.pos < p.src.len && p.src[p.pos] == b'.' {
+        p.pos += 1
+        while p.pos < p.src.len && p.src[p.pos] >= b'0' && p.src[p.pos] <= b'9' {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.src.len && (p.src[p.pos] == b'e' || p.src[p.pos] == b'E') {
+        p.pos += 1
+        if p.pos < p.src.len && (p.src[p.pos] == b'+' || p.src[p.pos] == b'-') {
+            p.pos += 1
+        }
+        while p.pos < p.src.len && p.src[p.pos] >= b'0' && p.src[p.pos] <= b'9' {
+            p.pos += 1
+        }
+    }
+    if neg {
+        return -v
+    }
+    return v
+}
+
+func jpParseValue(inout doc: JsonDoc, inout p: JsonParser): i32 ! Alloc {
+    jpSkipWs(inout p)
+    if p.pos >= p.src.len {
+        return -1
+    }
+    const c = p.src[p.pos]
+    if c == b'{' {
+        p.pos += 1
+        const obj = jpNewNode(inout doc, inout p, JK_OBJ)
+        jpSkipWs(inout p)
+        if p.pos < p.src.len && p.src[p.pos] == b'}' {
+            p.pos += 1
+            return obj
+        }
+        while true {
+            jpSkipWs(inout p)
+            if !jpParseStringRaw(inout doc, inout p) {
+                return -1
+            }
+            let koff = p.lastOff
+            let klen = p.lastLen
+            jpSkipWs(inout p)
+            if p.pos >= p.src.len || p.src[p.pos] != b':' {
+                return -1
+            }
+            p.pos += 1
+            const child = jpParseValue(inout doc, inout p)
+            if child < 0 {
+                return -1
+            }
+            const _ = doc.keyOff.set(child.toUsize(), koff)
+            const _ = doc.keyLen.set(child.toUsize(), klen)
+            jpAppendChild(inout doc, inout p, obj, child)
+            jpSkipWs(inout p)
+            if p.pos < p.src.len && p.src[p.pos] == b',' {
+                p.pos += 1
+                continue
+            }
+            if p.pos < p.src.len && p.src[p.pos] == b'}' {
+                p.pos += 1
+                return obj
+            }
+            return -1
+        }
+    }
+    if c == b'[' {
+        p.pos += 1
+        const arr = jpNewNode(inout doc, inout p, JK_ARR)
+        jpSkipWs(inout p)
+        if p.pos < p.src.len && p.src[p.pos] == b']' {
+            p.pos += 1
+            return arr
+        }
+        while true {
+            const child = jpParseValue(inout doc, inout p)
+            if child < 0 {
+                return -1
+            }
+            jpAppendChild(inout doc, inout p, arr, child)
+            jpSkipWs(inout p)
+            if p.pos < p.src.len && p.src[p.pos] == b',' {
+                p.pos += 1
+                continue
+            }
+            if p.pos < p.src.len && p.src[p.pos] == b']' {
+                p.pos += 1
+                return arr
+            }
+            return -1
+        }
+    }
+    if c == b'"' {
+        const node = jpNewNode(inout doc, inout p, JK_STR)
+        if !jpParseStringRaw(inout doc, inout p) {
+            return -1
+        }
+        const _ = doc.strOff.set(node.toUsize(), p.lastOff)
+        const _ = doc.strLen.set(node.toUsize(), p.lastLen)
+        return node
+    }
+    if c == b't' {
+        if p.pos + 4 <= p.src.len && p.src[p.pos + 1] == b'r' && p.src[p.pos + 2] == b'u' && p.src[p.pos + 3] == b'e' {
+            p.pos += 4
+            const node = jpNewNode(inout doc, inout p, JK_BOOL)
+            const _ = doc.nums.set(node.toUsize(), 1)
+            return node
+        }
+        return -1
+    }
+    if c == b'f' {
+        if p.pos + 5 <= p.src.len && p.src[p.pos + 1] == b'a' && p.src[p.pos + 2] == b'l' && p.src[p.pos + 3] == b's' && p.src[p.pos + 4] == b'e' {
+            p.pos += 5
+            return jpNewNode(inout doc, inout p, JK_BOOL)
+        }
+        return -1
+    }
+    if c == b'n' {
+        if p.pos + 4 <= p.src.len && p.src[p.pos + 1] == b'u' && p.src[p.pos + 2] == b'l' && p.src[p.pos + 3] == b'l' {
+            p.pos += 4
+            return jpNewNode(inout doc, inout p, JK_NULL)
+        }
+        return -1
+    }
+    if c == b'-' || (c >= b'0' && c <= b'9') {
+        const v = jpParseNumber(inout p)
+        const node = jpNewNode(inout doc, inout p, JK_INT)
+        const _ = doc.nums.set(node.toUsize(), v)
+        return node
+    }
+    return -1
+}
+
+// Parses a full JSON document into `doc` (must be fresh). Returns false
+// on malformed input or trailing non-whitespace.
+export func jsonParse(inout doc: JsonDoc, src: Str): bool ! Alloc {
+    let p = JsonParser {
+        src: src,
+        pos: 0,
+        lastOff: 0,
+        lastLen: 0
+    }
+    const root = jpParseValue(inout doc, inout p)
+    if root < 0 {
+        return false
+    }
+    jpSkipWs(inout p)
+    return p.pos >= p.src.len
+}
+
+// ------------------------------------------------------------------ accessors
+
+export func jKind(doc: JsonDoc, id: i32): i32 {
+    if id < 0 || id.toUsize() >= doc.kinds.len() {
+        return -1
+    }
+    return doc.kinds.asSlice()[id.toUsize()].toI32()
+}
+
+export func jIsObj(doc: JsonDoc, id: i32): bool => jKind(doc, id) == JK_OBJ.toI32()
+
+export func jIsArr(doc: JsonDoc, id: i32): bool => jKind(doc, id) == JK_ARR.toI32()
+
+func jKeyEq(doc: JsonDoc, child: i32, key: Str): bool {
+    const off = doc.keyOff.asSlice()[child.toUsize()].toUsize()
+    const ln = doc.keyLen.asSlice()[child.toUsize()].toUsize()
+    if ln != key.len {
+        return false
+    }
+    for i in 0..ln {
+        if doc.data.asSlice()[off + i] != key[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export func jGet(doc: JsonDoc, objId: i32, key: Str): i32 {
+    if !jIsObj(doc, objId) {
+        return -1
+    }
+    let cur = doc.firstChild.asSlice()[objId.toUsize()]
+    while cur != -1 {
+        if jKeyEq(doc, cur, key) {
+            return cur
+        }
+        cur = doc.nextSib.asSlice()[cur.toUsize()]
+    }
+    return -1
+}
+
+export func jStr(doc: JsonDoc, id: i32): Str {
+    if jKind(doc, id) != JK_STR.toI32() {
+        return ""
+    }
+    const off = doc.strOff.asSlice()[id.toUsize()].toUsize()
+    const ln = doc.strLen.asSlice()[id.toUsize()].toUsize()
+    return doc.data.asSlice()[off..off + ln]
+}
+
+export func jInt(doc: JsonDoc, id: i32, defVal: i64): i64 {
+    if jKind(doc, id) != JK_INT.toI32() {
+        return defVal
+    }
+    return doc.nums.asSlice()[id.toUsize()]
+}
+
+export func jBool(doc: JsonDoc, id: i32, defVal: bool): bool {
+    if jKind(doc, id) != JK_BOOL.toI32() {
+        return defVal
+    }
+    return doc.nums.asSlice()[id.toUsize()] != 0
+}
+
+export func jArrLen(doc: JsonDoc, id: i32): i32 {
+    if !jIsArr(doc, id) {
+        return 0
+    }
+    let n: i32 = 0
+    let cur = doc.firstChild.asSlice()[id.toUsize()]
+    while cur != -1 {
+        n += 1
+        cur = doc.nextSib.asSlice()[cur.toUsize()]
+    }
+    return n
+}
+
+export func jArrAt(doc: JsonDoc, id: i32, index: i32): i32 {
+    if !jIsArr(doc, id) || index < 0 {
+        return -1
+    }
+    let cur = doc.firstChild.asSlice()[id.toUsize()]
+    let i: i32 = 0
+    while cur != -1 {
+        if i == index {
+            return cur
+        }
+        i += 1
+        cur = doc.nextSib.asSlice()[cur.toUsize()]
+    }
+    return -1
+}
+
+// ------------------------------------------------------------------ writer
+
+func jsonHexDigit(v: u32): u8 {
+    if v < 10 {
+        return (48 + v).toU8()
+    }
+    return (97 + (v - 10)).toU8()
+}
+
+func jpPushByte(inout out: StrBuf, c: u8) ! Alloc {
+    out.writeBytes([c])
+}
+
+export func jsonPushEscapedStr(inout out: StrBuf, s: Str) ! Alloc {
+    jpPushByte(inout out, b'"')
+    for i in 0..s.len {
+        const c = s[i]
+        if c == b'"' {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b'"')
+        } else if c == b'\\' {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b'\\')
+        } else if c == b'\n' {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b'n')
+        } else if c == b'\r' {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b'r')
+        } else if c == b'\t' {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b't')
+        } else if c < 0x20 {
+            jpPushByte(inout out, b'\\')
+            jpPushByte(inout out, b'u')
+            jpPushByte(inout out, b'0')
+            jpPushByte(inout out, b'0')
+            jpPushByte(inout out, jsonHexDigit((c >> 4).toU32()))
+            jpPushByte(inout out, jsonHexDigit((c & 0xF).toU32()))
+        } else {
+            jpPushByte(inout out, c)
+        }
+    }
+    jpPushByte(inout out, b'"')
+}
+
+export func jsonPushInt(inout out: StrBuf, v: i64) ! Alloc {
+    if v == 0 {
+        jpPushByte(inout out, b'0')
+        return
+    }
+    let mag: u64 = if v < 0 {
+        (- (v + 1)).toU64() + 1
+    } else {
+        v.toU64()
+    }
+    let rev = List<u8>.new()
+    defer {
+        (move rev).free()
+    }
+    while mag > 0 {
+        rev.push((48 + (mag % 10).toU32()).toU8())
+        mag /= 10
+    }
+    if v < 0 {
+        jpPushByte(inout out, b'-')
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        jpPushByte(inout out, rev.asSlice()[i])
+    }
+}
+
+export func jsonPushBool(inout out: StrBuf, v: bool) ! Alloc {
+    if v {
+        out.writeBytes("true")
+    } else {
+        out.writeBytes("false")
+    }
+}
