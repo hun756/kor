@@ -1480,7 +1480,7 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // Ten layers since the `query` layer joined; sixteen ceilings are the eight
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
     assert_eq!(ws_tokens.get(1), Some(&"10"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(2), Some(&"49"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(2), Some(&"50"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
