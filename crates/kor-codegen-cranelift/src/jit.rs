@@ -1563,13 +1563,14 @@ mod tests {
         let st0 = b.alloc_value(state_ty);
         let region = b.begin_region(vec![st0]).unwrap();
         let slot = b
-            .emit_op(
-                KirOp::StackSlot { elem_ty: f32x4 },
-                vec![ptr_f32x4],
-            )
+            .emit_op(KirOp::StackSlot { elem_ty: f32x4 }, vec![ptr_f32x4])
             .unwrap()[0];
-        let c2 = b.emit_const_float(f32_ty, u64::from(f32::to_bits(2.0))).unwrap();
-        let c3 = b.emit_const_float(f32_ty, u64::from(f32::to_bits(3.0))).unwrap();
+        let c2 = b
+            .emit_const_float(f32_ty, u64::from(f32::to_bits(2.0)))
+            .unwrap();
+        let c3 = b
+            .emit_const_float(f32_ty, u64::from(f32::to_bits(3.0)))
+            .unwrap();
         let c16 = b
             .emit_const_float(f32_ty, u64::from(f32::to_bits(16.0)))
             .unwrap();
@@ -1577,10 +1578,22 @@ mod tests {
             .emit_const_float(f32_ty, u64::from(f32::to_bits(68.0)))
             .unwrap();
         let va = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c2 }, vec![f32x4])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f32x4,
+                    val: c2,
+                },
+                vec![f32x4],
+            )
             .unwrap()[0];
         let vb = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c3 }, vec![f32x4])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f32x4,
+                    val: c3,
+                },
+                vec![f32x4],
+            )
             .unwrap()[0];
         let sum = b
             .emit_op(
@@ -1625,7 +1638,13 @@ mod tests {
             )
             .unwrap()[0];
         let v16 = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c16 }, vec![f32x4])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f32x4,
+                    val: c16,
+                },
+                vec![f32x4],
+            )
             .unwrap()[0];
         let sq = b
             .emit_op(KirOp::SimdUnary { vec: v16, op: 2 }, vec![f32x4])
@@ -1641,7 +1660,13 @@ mod tests {
             )
             .unwrap()[0];
         let v68 = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c68 }, vec![f32x4])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f32x4,
+                    val: c68,
+                },
+                vec![f32x4],
+            )
             .unwrap()[0];
         let mask = b
             .emit_op(
@@ -1666,9 +1691,7 @@ mod tests {
         let red = b
             .emit_op(KirOp::SimdReduce { vec: sel, op: 0 }, vec![f32_ty])
             .unwrap()[0];
-        let red_i = b
-            .emit_op(KirOp::FloatToI32Sat(red), vec![i32_ty])
-            .unwrap()[0];
+        let red_i = b.emit_op(KirOp::FloatToI32Sat(red), vec![i32_ty]).unwrap()[0];
         let bits = b
             .emit_op(KirOp::SimdBitmask { vec: mask }, vec![u32_ty])
             .unwrap()[0];
@@ -1684,9 +1707,7 @@ mod tests {
         let ext = b
             .emit_op(KirOp::SimdExtract { vec: prod, lane: 0 }, vec![f32_ty])
             .unwrap()[0];
-        let ext_i = b
-            .emit_op(KirOp::FloatToI32Sat(ext), vec![i32_ty])
-            .unwrap()[0];
+        let ext_i = b.emit_op(KirOp::FloatToI32Sat(ext), vec![i32_ty]).unwrap()[0];
         let help = b
             .emit_call(helper, vec![sel, loaded[1]], vec![f32_ty, state_ty])
             .unwrap();
@@ -1717,7 +1738,13 @@ mod tests {
         // U8x16: splat 'A', cmpEq, bitmask == 65535.
         let uc = b.emit_const_int(u8_ty, 65).unwrap();
         let ua = b
-            .emit_op(KirOp::SimdSplat { simd_ty: u8x16, val: uc }, vec![u8x16])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: u8x16,
+                    val: uc,
+                },
+                vec![u8x16],
+            )
             .unwrap()[0];
         let m8 = b
             .emit_op(
@@ -1746,10 +1773,22 @@ mod tests {
         let i20 = b.emit_const_int(i64_ty, 20).unwrap();
         let i22 = b.emit_const_int(i64_ty, 22).unwrap();
         let ia = b
-            .emit_op(KirOp::SimdSplat { simd_ty: i64x2, val: i20 }, vec![i64x2])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: i64x2,
+                    val: i20,
+                },
+                vec![i64x2],
+            )
             .unwrap()[0];
         let ib = b
-            .emit_op(KirOp::SimdSplat { simd_ty: i64x2, val: i22 }, vec![i64x2])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: i64x2,
+                    val: i22,
+                },
+                vec![i64x2],
+            )
             .unwrap()[0];
         let isum = b
             .emit_op(
@@ -1775,17 +1814,25 @@ mod tests {
             .unwrap()[0];
         let total = b.emit_add_exact(i32_ty, total, iext_i).unwrap();
         // F64x2: 1.5 + 2.5 per lane, reduceSum == 8.0 -> 8.
-        let d1 = b
-            .emit_const_float(f64_ty, f64::to_bits(1.5))
-            .unwrap();
-        let d2 = b
-            .emit_const_float(f64_ty, f64::to_bits(2.5))
-            .unwrap();
+        let d1 = b.emit_const_float(f64_ty, f64::to_bits(1.5)).unwrap();
+        let d2 = b.emit_const_float(f64_ty, f64::to_bits(2.5)).unwrap();
         let da = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f64x2, val: d1 }, vec![f64x2])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f64x2,
+                    val: d1,
+                },
+                vec![f64x2],
+            )
             .unwrap()[0];
         let db = b
-            .emit_op(KirOp::SimdSplat { simd_ty: f64x2, val: d2 }, vec![f64x2])
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty: f64x2,
+                    val: d2,
+                },
+                vec![f64x2],
+            )
             .unwrap()[0];
         let dsum = b
             .emit_op(
@@ -1800,9 +1847,7 @@ mod tests {
         let dred = b
             .emit_op(KirOp::SimdReduce { vec: dsum, op: 0 }, vec![f64_ty])
             .unwrap()[0];
-        let dred_i = b
-            .emit_op(KirOp::FloatToI32Sat(dred), vec![i32_ty])
-            .unwrap()[0];
+        let dred_i = b.emit_op(KirOp::FloatToI32Sat(dred), vec![i32_ty]).unwrap()[0];
         let total = b.emit_add_exact(i32_ty, total, dred_i).unwrap();
         b.finish_region(region, vec![total, help[1]]).unwrap();
         let sig = b.ty_fn_sig(vec![state_ty], vec![i32_ty, state_ty]);

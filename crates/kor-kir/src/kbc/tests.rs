@@ -1328,13 +1328,7 @@ fn simd_ops_kbc_roundtrip_and_verify() {
         let a = builder.alloc_value(f32_ty);
         let region = builder.begin_region(vec![st0, p, a]).unwrap();
         let v1 = builder
-            .emit_op(
-                KirOp::SimdSplat {
-                    simd_ty,
-                    val: a,
-                },
-                vec![simd_ty],
-            )
+            .emit_op(KirOp::SimdSplat { simd_ty, val: a }, vec![simd_ty])
             .unwrap()[0];
         let r2 = builder
             .emit_op(
@@ -1368,28 +1362,16 @@ fn simd_ops_kbc_roundtrip_and_verify() {
             )
             .unwrap()[0];
         let v5 = builder
-            .emit_op(
-                KirOp::SimdUnary { vec: v4, op: 2 },
-                vec![simd_ty],
-            )
+            .emit_op(KirOp::SimdUnary { vec: v4, op: 2 }, vec![simd_ty])
             .unwrap()[0];
         let v6 = builder
-            .emit_op(
-                KirOp::SimdUnary { vec: v5, op: 1 },
-                vec![simd_ty],
-            )
+            .emit_op(KirOp::SimdUnary { vec: v5, op: 1 }, vec![simd_ty])
             .unwrap()[0];
         let v7 = builder
-            .emit_op(
-                KirOp::SimdUnary { vec: v6, op: 0 },
-                vec![simd_ty],
-            )
+            .emit_op(KirOp::SimdUnary { vec: v6, op: 0 }, vec![simd_ty])
             .unwrap()[0];
         let v8 = builder
-            .emit_op(
-                KirOp::SimdUnary { vec: v7, op: 3 },
-                vec![simd_ty],
-            )
+            .emit_op(KirOp::SimdUnary { vec: v7, op: 3 }, vec![simd_ty])
             .unwrap()[0];
         let v9 = builder
             .emit_op(
@@ -1573,10 +1555,7 @@ fn simd_ops_kbc_roundtrip_and_verify() {
                 )
                 .unwrap()[0];
             let _ = builder
-                .emit_op(
-                    KirOp::SimdUnary { vec: ivec, op: 2 },
-                    vec![i32x4_ty],
-                )
+                .emit_op(KirOp::SimdUnary { vec: ivec, op: 2 }, vec![i32x4_ty])
                 .unwrap();
         }
         builder

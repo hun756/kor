@@ -654,7 +654,13 @@ fn write_op(output: &mut String, node: &KirNode) {
             write!(output, "simd.unary{} @v{}", op, vec.raw_u32())
         }
         KirOp::SimdBinary { lhs, rhs, op } => {
-            write!(output, "simd.binary{} @v{}, @v{}", op, lhs.raw_u32(), rhs.raw_u32())
+            write!(
+                output,
+                "simd.binary{} @v{}, @v{}",
+                op,
+                lhs.raw_u32(),
+                rhs.raw_u32()
+            )
         }
         KirOp::SimdFma { a, b, c } => write!(
             output,
@@ -664,7 +670,13 @@ fn write_op(output: &mut String, node: &KirNode) {
             c.raw_u32()
         ),
         KirOp::SimdCmp { lhs, rhs, op } => {
-            write!(output, "simd.cmp{} @v{}, @v{}", op, lhs.raw_u32(), rhs.raw_u32())
+            write!(
+                output,
+                "simd.cmp{} @v{}, @v{}",
+                op,
+                lhs.raw_u32(),
+                rhs.raw_u32()
+            )
         }
         KirOp::SimdSelect {
             mask,

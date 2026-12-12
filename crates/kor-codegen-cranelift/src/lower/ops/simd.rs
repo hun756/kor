@@ -33,22 +33,18 @@ impl FunctionLowerer<'_, '_, '_> {
         let (elem, lanes) = match self.omega.types.get(ty) {
             Some(KirType::Simd { elem, lanes }) => (*elem, *lanes),
             _ => {
-                return Err(CodegenError::UnsupportedOp(
-                    "expected a SIMD type".into(),
-                ));
+                return Err(CodegenError::UnsupportedOp("expected a SIMD type".into()));
             }
         };
-        let clif = self.clif_type_id(ty)?.ok_or_else(|| {
-            CodegenError::UnsupportedOp("SIMD type has no Cranelift type".into())
-        })?;
+        let clif = self
+            .clif_type_id(ty)?
+            .ok_or_else(|| CodegenError::UnsupportedOp("SIMD type has no Cranelift type".into()))?;
         let elem_clif = self.clif_type_id(elem)?.ok_or_else(|| {
             CodegenError::UnsupportedOp("SIMD element has no Cranelift type".into())
         })?;
         let kind = match self.omega.types.get(elem) {
             Some(KirType::F32 | KirType::F64) => ElemKind::Float,
-            Some(KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64) => {
-                ElemKind::Unsigned
-            }
+            Some(KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64) => ElemKind::Unsigned,
             _ => ElemKind::Signed,
         };
         Ok(Shape {
@@ -76,17 +72,16 @@ impl FunctionLowerer<'_, '_, '_> {
         }
         let size = target.bytes();
         let align_shift = u8::try_from(size.trailing_zeros().min(31)).unwrap_or(0);
-        let slot = self.builder.func.create_sized_stack_slot(
-            cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                size,
-                align_shift,
-            ),
-        );
+        let slot =
+            self.builder
+                .func
+                .create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                    size,
+                    align_shift,
+                ));
         let addr = self.builder.ins().stack_addr(self.pointer_type, slot, 0);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), value, addr, 0);
+        self.builder.ins().store(MemFlags::new(), value, addr, 0);
         self.builder.ins().load(target, MemFlags::new(), addr, 0)
     }
 
@@ -161,9 +156,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     (_, 1) => self.builder.ins().iabs(value),
                     (_, 3) => self.builder.ins().bnot(value),
                     _ => {
-                        return Err(CodegenError::UnsupportedOp(
-                            "invalid SimdUnary op".into(),
-                        ));
+                        return Err(CodegenError::UnsupportedOp("invalid SimdUnary op".into()));
                     }
                 };
                 Ok(single_scalar(out))
@@ -193,9 +186,7 @@ impl FunctionLowerer<'_, '_, '_> {
                     (_, 7) => self.builder.ins().bor(a, b),
                     (_, 8) => self.builder.ins().bxor(a, b),
                     _ => {
-                        return Err(CodegenError::UnsupportedOp(
-                            "invalid SimdBinary op".into(),
-                        ));
+                        return Err(CodegenError::UnsupportedOp("invalid SimdBinary op".into()));
                     }
                 };
                 Ok(single_scalar(out))
@@ -216,10 +207,9 @@ impl FunctionLowerer<'_, '_, '_> {
             }
             KirOp::SimdCmp { lhs, rhs, op } => {
                 let result = self.single_result(results)?;
-                let lhs_ty = self
-                    .omega
-                    .value_type(*lhs)
-                    .ok_or_else(|| CodegenError::UnsupportedOp("SimdCmp operand has no type".into()))?;
+                let lhs_ty = self.omega.value_type(*lhs).ok_or_else(|| {
+                    CodegenError::UnsupportedOp("SimdCmp operand has no type".into())
+                })?;
                 let shape = self.simd_shape(lhs_ty)?;
                 let a = self.eval_operand(*lhs)?;
                 let b = self.eval_operand(*rhs)?;
@@ -335,10 +325,9 @@ impl FunctionLowerer<'_, '_, '_> {
             }
             KirOp::SimdReduce { vec, op } => {
                 self.single_result(results)?;
-                let vec_ty = self
-                    .omega
-                    .value_type(*vec)
-                    .ok_or_else(|| CodegenError::UnsupportedOp("SimdReduce operand has no type".into()))?;
+                let vec_ty = self.omega.value_type(*vec).ok_or_else(|| {
+                    CodegenError::UnsupportedOp("SimdReduce operand has no type".into())
+                })?;
                 let shape = self.simd_shape(vec_ty)?;
                 let mut value = self.eval_operand(*vec)?;
                 let lane_bytes = 16 / shape.lanes.max(1);
@@ -384,9 +373,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 let out = self.builder.ins().extractlane(value, 0u8);
                 Ok(single_scalar(out))
             }
-            _ => Err(CodegenError::UnsupportedOp(
-                "not a SIMD op".into(),
-            )),
+            _ => Err(CodegenError::UnsupportedOp("not a SIMD op".into())),
         }
     }
 }

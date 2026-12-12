@@ -26,12 +26,8 @@ struct SimdInfo {
 fn elem_kind(omega: &Omega, elem: KirTypeId) -> Option<ElemKind> {
     match omega.types.get(elem) {
         Some(KirType::F32 | KirType::F64) => Some(ElemKind::Float),
-        Some(KirType::I8 | KirType::I16 | KirType::I32 | KirType::I64) => {
-            Some(ElemKind::Signed)
-        }
-        Some(KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64) => {
-            Some(ElemKind::Unsigned)
-        }
+        Some(KirType::I8 | KirType::I16 | KirType::I32 | KirType::I64) => Some(ElemKind::Signed),
+        Some(KirType::U8 | KirType::U16 | KirType::U32 | KirType::U64) => Some(ElemKind::Unsigned),
         _ => None,
     }
 }
@@ -321,7 +317,11 @@ pub(super) fn simd_shuffle(
         (Some(a), Some(b)) => same_type(omega, a, b),
         _ => false,
     };
-    let mask_bytes_ok = mask_lo.to_le_bytes().iter().chain(mask_hi.to_le_bytes().iter()).all(|b| *b < 32);
+    let mask_bytes_ok = mask_lo
+        .to_le_bytes()
+        .iter()
+        .chain(mask_hi.to_le_bytes().iter())
+        .all(|b| *b < 32);
     let ok = same
         && lhs_ty.is_some_and(|ty| simd_info(omega, ty).is_some())
         && mask_bytes_ok
@@ -340,9 +340,8 @@ pub(super) fn simd_bitmask(ctx: &mut NodeCheckCtx<'_>, vec: KirValId) {
     let vec_ty = ty_of(omega, vec);
     let ok = vec_ty.is_some_and(|ty| simd_info(omega, ty).is_some())
         && ctx.results.len() == 1
-        && ty_of(omega, ctx.results[0]).is_some_and(|ty| {
-            omega.types.get(ty) == Some(&KirType::U32)
-        });
+        && ty_of(omega, ctx.results[0])
+            .is_some_and(|ty| omega.types.get(ty) == Some(&KirType::U32));
     if !ok {
         ctx.fail("SimdBitmask operand or result type mismatch");
     }
