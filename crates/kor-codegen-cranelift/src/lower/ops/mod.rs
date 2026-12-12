@@ -80,6 +80,11 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::MemStore { .. }
             | KirOp::MemStoreUnaligned { .. }
             | KirOp::MemCopy { .. }
+            | KirOp::AtomicLoad { .. }
+            | KirOp::AtomicStore { .. }
+            | KirOp::AtomicRmw { .. }
+            | KirOp::AtomicCas { .. }
+            | KirOp::AtomicFence { .. }
             | KirOp::ElemPtr { .. }
             | KirOp::BoundsCheck { .. }
             | KirOp::SliceBoundsCheck { .. }

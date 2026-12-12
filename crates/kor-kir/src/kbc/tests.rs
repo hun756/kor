@@ -1189,3 +1189,108 @@ fn kbc3_roundtrip_all_ops_and_producer_reconstruction() {
         crate::text::emit_text(&decoded2.omega)
     );
 }
+
+#[test]
+fn atomic_ops_kbc_roundtrip_and_verify() {
+    fn build(ordering_load: u8, rmw_op: u8) -> Omega {
+        let mut builder = KirBuilder::new("atomic-ops");
+        let i32_ty = builder.ty_i32();
+        let state_ty = builder.ty_state_mem();
+        let ptr_ty = builder.ty(crate::types::KirType::Ptr {
+            pointee: i32_ty,
+            mutable: true,
+        });
+        let st0 = builder.alloc_value(state_ty);
+        let p = builder.alloc_value(ptr_ty);
+        let a = builder.alloc_value(i32_ty);
+        let b = builder.alloc_value(i32_ty);
+        let region = builder.begin_region(vec![st0, p, a, b]).unwrap();
+        let r1 = builder
+            .emit_op(
+                KirOp::AtomicLoad {
+                    state: st0,
+                    ptr: p,
+                    ordering: ordering_load,
+                },
+                vec![i32_ty, state_ty],
+            )
+            .unwrap();
+        let st2 = builder
+            .emit_op(
+                KirOp::AtomicStore {
+                    state: r1[1],
+                    ptr: p,
+                    value: a,
+                    ordering: 2,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+        let r3 = builder
+            .emit_op(
+                KirOp::AtomicRmw {
+                    state: st2,
+                    ptr: p,
+                    value: b,
+                    op: rmw_op,
+                    ordering: 4,
+                },
+                vec![i32_ty, state_ty],
+            )
+            .unwrap();
+        let r4 = builder
+            .emit_op(
+                KirOp::AtomicCas {
+                    state: r3[1],
+                    ptr: p,
+                    expected: a,
+                    desired: b,
+                    ordering: 3,
+                },
+                vec![i32_ty, state_ty],
+            )
+            .unwrap();
+        let st5 = builder
+            .emit_op(
+                KirOp::AtomicFence {
+                    state: r4[1],
+                    ordering: 4,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+        builder
+            .finish_region(region, vec![r1[0], r3[0], r4[0], st5])
+            .unwrap();
+        let sig = builder.ty_fn_sig(
+            vec![state_ty, ptr_ty, i32_ty, i32_ty],
+            vec![i32_ty, i32_ty, i32_ty, state_ty],
+        );
+        let draft = builder.begin_lambda("atomics", sig, CallingConv::Kor);
+        builder.finish_lambda(draft, region);
+        let mut omega = builder.finish();
+        omega.abi_version = KBC3_ABI_VERSION;
+        omega
+    }
+
+    let omega = build(1, 0);
+    let bytes3 = emit_kbc3(&omega, u64::MAX).unwrap();
+    assert_eq!(&bytes3[..4], b"KBC3");
+    let decoded3 = decode_kbc(&bytes3).unwrap();
+    assert_eq!(decoded3.omega, omega);
+    assert!(crate::verify::verify_module(&decoded3.omega, u64::MAX).is_ok());
+
+    let mut omega2 = omega.clone();
+    omega2.abi_version = KBC_ABI_VERSION;
+    let bytes2 = emit_kbc(&omega2, u64::MAX).unwrap();
+    assert_eq!(&bytes2[..4], b"KBC2");
+    let decoded2 = decode_kbc(&bytes2).unwrap();
+    assert_eq!(decoded2.omega, omega2);
+
+    // Rejected by the verifier: Release ordering on a load.
+    let bad_load = build(2, 0);
+    assert!(crate::verify::verify_module(&bad_load, u64::MAX).is_err());
+    // Rejected by the verifier: rmw op out of range.
+    let bad_rmw = build(1, 9);
+    assert!(crate::verify::verify_module(&bad_rmw, u64::MAX).is_err());
+}

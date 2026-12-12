@@ -66,6 +66,38 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_mkdir_all",
         kor_rt_mkdir_all as *const () as *const u8,
     );
+    builder.symbol(
+        "kor_rt_mutex_new",
+        kor_rt_mutex_new as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_mutex_lock",
+        kor_rt_mutex_lock as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_mutex_unlock",
+        kor_rt_mutex_unlock as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_mutex_free",
+        kor_rt_mutex_free as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_thread_spawn",
+        kor_rt_thread_spawn as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_thread_join",
+        kor_rt_thread_join as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_thread_yield",
+        kor_rt_thread_yield as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_thread_hw_threads",
+        kor_rt_thread_hw_threads as *const () as *const u8,
+    );
     builder.symbol("kor_rt_argc", kor_rt_argc as *const () as *const u8);
     builder.symbol("kor_rt_argv_len", kor_rt_argv_len as *const () as *const u8);
     builder.symbol(
@@ -449,6 +481,97 @@ unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i
         Ok(()) => 1,
         Err(_) => 0,
     }
+}
+
+// Sprint 33 native sync shims (JIT copy; the AOT RUNTIME_SHIM further
+// down carries an identical copy). `RawOsMutex` is a plain bool under a
+// std Mutex+Condvar: guards never cross FFI calls, so nothing is
+// forgotten or sent across threads unsoundly.
+struct RawOsMutex {
+    locked: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+unsafe extern "C" fn kor_rt_mutex_new() -> u64 {
+    let mutex = Box::new(RawOsMutex {
+        locked: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    Box::into_raw(mutex) as usize as u64
+}
+
+unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: handle comes from kor_rt_mutex_new and outlives the lock.
+    let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
+    let mut guard = match mutex.locked.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while *guard {
+        guard = match mutex.cv.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    *guard = true;
+}
+
+unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: handle comes from kor_rt_mutex_new and outlives the unlock.
+    let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
+    let mut guard = match mutex.locked.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = false;
+    mutex.cv.notify_one();
+}
+
+unsafe extern "C" fn kor_rt_mutex_free(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: handle came from kor_rt_mutex_new and is freed exactly once.
+    let mutex = unsafe { Box::from_raw(handle as usize as *mut RawOsMutex) };
+    drop(mutex);
+}
+
+unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
+    if entry == 0 {
+        return 0;
+    }
+    // SAFETY: entry is a kor lambda address obtained via FuncAddr; the
+    // worker signature is a single pointer-sized context argument
+    // (KIR state values are erased at the machine ABI).
+    let func: extern "C" fn(usize) = unsafe { std::mem::transmute(entry) };
+    let handle = std::thread::spawn(move || func(arg));
+    Box::into_raw(Box::new(handle)) as usize as u64
+}
+
+unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1;
+    }
+    // SAFETY: handle came from kor_rt_thread_spawn and is joined once.
+    let boxed = unsafe { Box::from_raw(handle as usize as *mut std::thread::JoinHandle<()>) };
+    match boxed.join() {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn kor_rt_thread_yield() {
+    std::thread::yield_now();
+}
+
+unsafe extern "C" fn kor_rt_thread_hw_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 static JIT_ARGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -1022,6 +1145,96 @@ pub extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 
     }
 }
 
+// Sprint 33 native sync shims (AOT copy; the JIT runtime above carries
+// an identical copy). Guards never cross FFI calls.
+struct RawOsMutex {
+    locked: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_mutex_new() -> u64 {
+    let mutex = Box::new(RawOsMutex {
+        locked: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    Box::into_raw(mutex) as usize as u64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
+    let mut guard = match mutex.locked.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while *guard {
+        guard = match mutex.cv.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    *guard = true;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
+    let mut guard = match mutex.locked.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = false;
+    mutex.cv.notify_one();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_mutex_free(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let mutex = unsafe { Box::from_raw(handle as usize as *mut RawOsMutex) };
+    drop(mutex);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
+    if entry == 0 {
+        return 0;
+    }
+    let func: extern "C" fn(usize) = unsafe { std::mem::transmute(entry) };
+    let handle = std::thread::spawn(move || func(arg));
+    Box::into_raw(Box::new(handle)) as usize as u64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1;
+    }
+    let boxed = unsafe { Box::from_raw(handle as usize as *mut std::thread::JoinHandle<()>) };
+    match boxed.join() {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_thread_yield() {
+    std::thread::yield_now();
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_thread_hw_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 
 #[no_mangle]
 pub extern "C" fn kor_rt_argc() -> usize {
@@ -1226,6 +1439,73 @@ mod tests {
             }
             assert_eq!(out, expected, "size {size}");
             assert_eq!(super::blake3_hash(&data), expected, "size {size}");
+        }
+    }
+
+    #[test]
+    fn thread_shim_spawns_and_joins_workers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        extern "C" fn worker(arg: usize) {
+            for _ in 0..arg {
+                COUNTER.fetch_add(1, Ordering::Relaxed);
+                // CAS loop exercises compare_exchange against contention.
+                let mut cur = COUNTER.load(Ordering::Relaxed);
+                while COUNTER
+                    .compare_exchange(cur, cur, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    cur = COUNTER.load(Ordering::Relaxed);
+                }
+            }
+        }
+
+        let entry = worker as *const () as usize;
+        let h1 = unsafe { super::kor_rt_thread_spawn(entry, 500) };
+        let h2 = unsafe { super::kor_rt_thread_spawn(entry, 500) };
+        assert_ne!(h1, 0);
+        assert_ne!(h2, 0);
+        assert_eq!(unsafe { super::kor_rt_thread_join(h1) }, 0);
+        assert_eq!(unsafe { super::kor_rt_thread_join(h2) }, 0);
+        assert_eq!(unsafe { super::kor_rt_thread_join(0) }, -1);
+        assert!(COUNTER.load(Ordering::Relaxed) >= 1000);
+        assert!(unsafe { super::kor_rt_thread_hw_threads() } >= 1);
+        unsafe {
+            super::kor_rt_thread_yield();
+        }
+    }
+
+    #[test]
+    fn mutex_shim_excludes_and_transfers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SUM: AtomicU64 = AtomicU64::new(0);
+
+        extern "C" fn transfer(arg: usize) {
+            let handle = arg as u64;
+            for _ in 0..1000 {
+                unsafe {
+                    super::kor_rt_mutex_lock(handle);
+                }
+                SUM.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    super::kor_rt_mutex_unlock(handle);
+                }
+            }
+        }
+
+        let handle = unsafe { super::kor_rt_mutex_new() };
+        assert_ne!(handle, 0);
+        let entry = transfer as *const () as usize;
+        let h1 = unsafe { super::kor_rt_thread_spawn(entry, handle as usize) };
+        let h2 = unsafe { super::kor_rt_thread_spawn(entry, handle as usize) };
+        assert_eq!(unsafe { super::kor_rt_thread_join(h1) }, 0);
+        assert_eq!(unsafe { super::kor_rt_thread_join(h2) }, 0);
+        assert_eq!(SUM.load(Ordering::Relaxed), 2000);
+        unsafe {
+            super::kor_rt_mutex_free(handle);
         }
     }
 

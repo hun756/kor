@@ -89,6 +89,32 @@ pub(super) fn check_node(
             ops_mem::mem_store(&mut ctx, mem, ptr, value)
         }
         KirOp::MemCopy { mem, dst, src } => ops_mem::mem_copy(&mut ctx, mem, dst, src),
+        KirOp::AtomicLoad {
+            state,
+            ptr,
+            ordering,
+        } => ops_mem::atomic_load(&mut ctx, state, ptr, ordering),
+        KirOp::AtomicStore {
+            state,
+            ptr,
+            value,
+            ordering,
+        } => ops_mem::atomic_store(&mut ctx, state, ptr, value, ordering),
+        KirOp::AtomicRmw {
+            state,
+            ptr,
+            value,
+            op,
+            ordering,
+        } => ops_mem::atomic_rmw(&mut ctx, state, ptr, value, op, ordering),
+        KirOp::AtomicCas {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => ops_mem::atomic_cas(&mut ctx, state, ptr, expected, desired, ordering),
+        KirOp::AtomicFence { state, ordering } => ops_mem::atomic_fence(&mut ctx, state, ordering),
         KirOp::Consume(value) => ops_call::consume(&mut ctx, value),
         KirOp::OpaqueBarrier(_) => {}
         KirOp::ResultOk { ok_val, result_ty } => ops_cf::result_ok(&mut ctx, ok_val, result_ty),

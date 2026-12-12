@@ -202,6 +202,44 @@ pub enum KirOp {
         callee: KirLambdaId,
         args: Vec<KirValId>,
     },
+    /// Hardware atomic load (Sprint 33, tags 81..85, `DIALECT_SYNC`).
+    /// `state` threads the memory-state chain in and out; results are
+    /// `[loaded value, next state]`. `ordering`: 0 Relaxed, 1 Acquire,
+    /// 2 Release, 3 AcqRel, 4 SeqCst (Release/AcqRel rejected on load).
+    AtomicLoad {
+        state: KirValId,
+        ptr: KirValId,
+        ordering: u8,
+    },
+    /// Hardware atomic store; Acquire/AcqRel rejected. Results: `[next state]`.
+    AtomicStore {
+        state: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+        ordering: u8,
+    },
+    /// Atomic read-modify-write; results `[old value, next state]`.
+    /// `op`: 0 Add, 1 Sub, 2 And, 3 Or, 4 Xor, 5 Xchg.
+    AtomicRmw {
+        state: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+        op: u8,
+        ordering: u8,
+    },
+    /// Atomic compare-exchange; results `[old value, next state]`.
+    AtomicCas {
+        state: KirValId,
+        ptr: KirValId,
+        expected: KirValId,
+        desired: KirValId,
+        ordering: u8,
+    },
+    /// Hardware fence; results `[next state]`.
+    AtomicFence {
+        state: KirValId,
+        ordering: u8,
+    },
     // Copies the pointee of `src` into `dst`. `dst` must be an exclusive
     // pointer; `src` may be read-only. Yields the next memory state.
     MemCopy {
@@ -329,6 +367,21 @@ impl KirOp {
             Self::PtrIsNull(value) => vec![*value],
             Self::BitNot(value) => vec![*value],
             Self::PtrCast { ptr, .. } | Self::IntCast { val: ptr, .. } => vec![*ptr],
+            Self::AtomicLoad { state, ptr, .. } => vec![*state, *ptr],
+            Self::AtomicStore {
+                state, ptr, value, ..
+            } => vec![*state, *ptr, *value],
+            Self::AtomicRmw {
+                state, ptr, value, ..
+            } => vec![*state, *ptr, *value],
+            Self::AtomicCas {
+                state,
+                ptr,
+                expected,
+                desired,
+                ..
+            } => vec![*state, *ptr, *expected, *desired],
+            Self::AtomicFence { state, .. } => vec![*state],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemLoadUnaligned { mem, ptr } => vec![*mem, *ptr],
             Self::MemStoreUnaligned { mem, ptr, value } => vec![*mem, *ptr, *value],

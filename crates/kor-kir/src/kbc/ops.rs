@@ -93,6 +93,11 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::FuncAddr { .. } => 78,
         KirOp::CallIndirect { .. } => 79,
         KirOp::TailCall { .. } => 80,
+        KirOp::AtomicLoad { .. } => 81,
+        KirOp::AtomicStore { .. } => 82,
+        KirOp::AtomicRmw { .. } => 83,
+        KirOp::AtomicCas { .. } => 84,
+        KirOp::AtomicFence { .. } => 85,
     };
     write_u8(output, tag);
     match op {
@@ -219,6 +224,56 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::TailCall { callee, args } => {
             write_u32(output, callee.raw_u32());
             write_id_list(output, args);
+        }
+        KirOp::AtomicLoad {
+            state,
+            ptr,
+            ordering,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicStore {
+            state,
+            ptr,
+            value,
+            ordering,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, value.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicRmw {
+            state,
+            ptr,
+            value,
+            op,
+            ordering,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, value.raw_u32());
+            write_u8(output, *op);
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicCas {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, expected.raw_u32());
+            write_u32(output, desired.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicFence { state, ordering } => {
+            write_u32(output, state.raw_u32());
+            write_u8(output, *ordering);
         }
         KirOp::MemCopy { mem, dst, src } => {
             write_u32(output, mem.raw_u32());
@@ -500,6 +555,35 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             callee: read_idx(reader)?,
             args: read_id_list(reader)?,
         },
+        81 => KirOp::AtomicLoad {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            ordering: reader.u8()?,
+        },
+        82 => KirOp::AtomicStore {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            value: read_idx(reader)?,
+            ordering: reader.u8()?,
+        },
+        83 => KirOp::AtomicRmw {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            value: read_idx(reader)?,
+            op: reader.u8()?,
+            ordering: reader.u8()?,
+        },
+        84 => KirOp::AtomicCas {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            expected: read_idx(reader)?,
+            desired: read_idx(reader)?,
+            ordering: reader.u8()?,
+        },
+        85 => KirOp::AtomicFence {
+            state: read_idx(reader)?,
+            ordering: reader.u8()?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }
@@ -587,6 +671,11 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::FuncAddr { .. } => 78,
         KirOp::CallIndirect { .. } => 79,
         KirOp::TailCall { .. } => 80,
+        KirOp::AtomicLoad { .. } => 81,
+        KirOp::AtomicStore { .. } => 82,
+        KirOp::AtomicRmw { .. } => 83,
+        KirOp::AtomicCas { .. } => 84,
+        KirOp::AtomicFence { .. } => 85,
     };
     write_u8(output, tag);
     match op {
@@ -629,6 +718,56 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::TailCall { callee, args } => {
             write_uleb32(output, callee.raw_u32());
             write_id_list_v3(output, args);
+        }
+        KirOp::AtomicLoad {
+            state,
+            ptr,
+            ordering,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicStore {
+            state,
+            ptr,
+            value,
+            ordering,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, value.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicRmw {
+            state,
+            ptr,
+            value,
+            op,
+            ordering,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, value.raw_u32());
+            write_u8(output, *op);
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicCas {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, expected.raw_u32());
+            write_uleb32(output, desired.raw_u32());
+            write_u8(output, *ordering);
+        }
+        KirOp::AtomicFence { state, ordering } => {
+            write_uleb32(output, state.raw_u32());
+            write_u8(output, *ordering);
         }
         KirOp::CallIndirect { sig, fn_ptr, args } => {
             write_uleb32(output, sig.raw_u32());
@@ -983,6 +1122,35 @@ pub(super) fn read_op_v3(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         80 => KirOp::TailCall {
             callee: read_idx_v3(reader)?,
             args: read_id_list_v3(reader)?,
+        },
+        81 => KirOp::AtomicLoad {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            ordering: reader.u8()?,
+        },
+        82 => KirOp::AtomicStore {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            value: read_idx_v3(reader)?,
+            ordering: reader.u8()?,
+        },
+        83 => KirOp::AtomicRmw {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            value: read_idx_v3(reader)?,
+            op: reader.u8()?,
+            ordering: reader.u8()?,
+        },
+        84 => KirOp::AtomicCas {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            expected: read_idx_v3(reader)?,
+            desired: read_idx_v3(reader)?,
+            ordering: reader.u8()?,
+        },
+        85 => KirOp::AtomicFence {
+            state: read_idx_v3(reader)?,
+            ordering: reader.u8()?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

@@ -555,6 +555,68 @@ fn write_op(output: &mut String, node: &KirNode) {
             write_value_list(output, args);
             Ok(())
         }
+        KirOp::AtomicLoad {
+            state,
+            ptr,
+            ordering,
+        } => write!(
+            output,
+            "atomic.load @v{}, @v{} ord={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            ordering
+        ),
+        KirOp::AtomicStore {
+            state,
+            ptr,
+            value,
+            ordering,
+        } => write!(
+            output,
+            "atomic.store @v{}, @v{}, @v{} ord={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            value.raw_u32(),
+            ordering
+        ),
+        KirOp::AtomicRmw {
+            state,
+            ptr,
+            value,
+            op,
+            ordering,
+        } => write!(
+            output,
+            "atomic.rmw{} @v{}, @v{}, @v{} ord={}",
+            op,
+            state.raw_u32(),
+            ptr.raw_u32(),
+            value.raw_u32(),
+            ordering
+        ),
+        KirOp::AtomicCas {
+            state,
+            ptr,
+            expected,
+            desired,
+            ordering,
+        } => write!(
+            output,
+            "atomic.cas @v{}, @v{}, @v{}, @v{} ord={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            expected.raw_u32(),
+            desired.raw_u32(),
+            ordering
+        ),
+        KirOp::AtomicFence { state, ordering } => {
+            write!(
+                output,
+                "atomic.fence @v{} ord={}",
+                state.raw_u32(),
+                ordering
+            )
+        }
     };
 }
 

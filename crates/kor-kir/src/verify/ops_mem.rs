@@ -3,7 +3,7 @@
 use super::ctx::NodeCheckCtx;
 use super::{KirValId, is_state_mem, same_type};
 use crate::ir::KirDeltaId;
-use crate::types::{KirType, KirTypeId};
+use crate::types::{KirType, KirTypeId, StateKind};
 
 pub(super) fn stack_slot(ctx: &mut NodeCheckCtx<'_>, elem_ty: KirTypeId) {
     let expected = KirType::Ptr {
@@ -376,5 +376,200 @@ pub(super) fn slice_len(ctx: &mut NodeCheckCtx<'_>, value: KirValId) {
         .is_some_and(|ty| matches!(ty, KirType::Slice { .. }));
     if !is_slice || !ctx.result_matches_kind(|ty| matches!(ty, KirType::Usize)) {
         ctx.fail("SliceLen requires a slice operand and usize result");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware atomics (Sprint 33, tags 81..85). The `state` operand threads
+// the memory-state chain (State(Mem) or State(Atomic); the result state
+// must carry the same kind) so atomics stay ordered against surrounding
+// plain accesses in the RVSDG state graph. Pointees are restricted to
+// scalar atomic widths; ordering codes: 0 Relaxed, 1 Acquire, 2 Release,
+// 3 AcqRel, 4 SeqCst. Load rejects Release/AcqRel; store rejects
+// Acquire/AcqRel (mirrors the C++ memory model).
+// ---------------------------------------------------------------------------
+
+fn atomic_state_kind(omega: &crate::ir::Omega, ty: KirTypeId) -> Option<StateKind> {
+    match omega.types.get(ty) {
+        Some(KirType::State(kind @ (StateKind::Mem | StateKind::Atomic))) => Some(*kind),
+        _ => None,
+    }
+}
+
+fn atomic_pointee(omega: &crate::ir::Omega, ptr_ty: KirTypeId) -> Option<KirTypeId> {
+    let KirType::Ptr { pointee, .. } = omega.types.get(ptr_ty)? else {
+        return None;
+    };
+    let ok = matches!(
+        omega.types.get(*pointee),
+        Some(
+            KirType::Bool
+                | KirType::I8
+                | KirType::I16
+                | KirType::I32
+                | KirType::I64
+                | KirType::U8
+                | KirType::U16
+                | KirType::U32
+                | KirType::U64
+                | KirType::Isize
+                | KirType::Usize
+                | KirType::Ptr { .. }
+        )
+    );
+    ok.then_some(*pointee)
+}
+
+fn atomic_value_result_ok(
+    omega: &crate::ir::Omega,
+    results: &[KirValId],
+    state_kind: StateKind,
+    pointee: KirTypeId,
+    arity: usize,
+) -> bool {
+    results.len() == arity
+        && omega
+            .value_type(results[0])
+            .is_some_and(|actual| same_type(omega, actual, pointee))
+        && omega
+            .value_type(results[arity - 1])
+            .and_then(|ty| omega.types.get(ty))
+            == Some(&KirType::State(state_kind))
+}
+
+pub(super) fn atomic_load(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    ordering: u8,
+) {
+    let omega = ctx.omega;
+    let state_kind = omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty));
+    let pointee = omega
+        .value_type(ptr)
+        .and_then(|ty| atomic_pointee(omega, ty));
+    let ordering_ok = ordering <= 4 && ordering != 2 && ordering != 3;
+    let results_ok = match (state_kind, pointee) {
+        (Some(kind), Some(pointee)) => atomic_value_result_ok(omega, ctx.results, kind, pointee, 2),
+        _ => false,
+    };
+    if !ordering_ok || !results_ok {
+        ctx.fail("AtomicLoad ordering, pointer, or result type mismatch");
+    }
+}
+
+pub(super) fn atomic_store(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    value: KirValId,
+    ordering: u8,
+) {
+    let omega = ctx.omega;
+    let state_kind = omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty));
+    let pointee = omega
+        .value_type(ptr)
+        .and_then(|ty| atomic_pointee(omega, ty));
+    let value_ok = match (pointee, omega.value_type(value)) {
+        (Some(pointee), Some(value_ty)) => same_type(omega, value_ty, pointee),
+        _ => false,
+    };
+    let ordering_ok = ordering <= 4 && ordering != 1 && ordering != 3;
+    let results_ok = match state_kind {
+        Some(kind) => {
+            ctx.results.len() == 1
+                && omega
+                    .value_type(ctx.results[0])
+                    .and_then(|ty| omega.types.get(ty))
+                    == Some(&KirType::State(kind))
+        }
+        None => false,
+    };
+    if !ordering_ok || !value_ok || !results_ok {
+        ctx.fail("AtomicStore ordering, pointer, value, or result type mismatch");
+    }
+}
+
+pub(super) fn atomic_rmw(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    value: KirValId,
+    op: u8,
+    ordering: u8,
+) {
+    let omega = ctx.omega;
+    let state_kind = omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty));
+    let pointee = omega
+        .value_type(ptr)
+        .and_then(|ty| atomic_pointee(omega, ty));
+    let value_ok = match (pointee, omega.value_type(value)) {
+        (Some(pointee), Some(value_ty)) => same_type(omega, value_ty, pointee),
+        _ => false,
+    };
+    let results_ok = match (state_kind, pointee) {
+        (Some(kind), Some(pointee)) => atomic_value_result_ok(omega, ctx.results, kind, pointee, 2),
+        _ => false,
+    };
+    if op > 5 || ordering > 4 || !value_ok || !results_ok {
+        ctx.fail("AtomicRmw op/ordering, pointer, value, or result type mismatch");
+    }
+}
+
+pub(super) fn atomic_cas(
+    ctx: &mut NodeCheckCtx<'_>,
+    state: KirValId,
+    ptr: KirValId,
+    expected: KirValId,
+    desired: KirValId,
+    ordering: u8,
+) {
+    let omega = ctx.omega;
+    let state_kind = omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty));
+    let pointee = omega
+        .value_type(ptr)
+        .and_then(|ty| atomic_pointee(omega, ty));
+    let operands_ok = pointee.is_some_and(|pointee| {
+        omega
+            .value_type(expected)
+            .is_some_and(|ty| same_type(omega, ty, pointee))
+            && omega
+                .value_type(desired)
+                .is_some_and(|ty| same_type(omega, ty, pointee))
+    });
+    let results_ok = match (state_kind, pointee) {
+        (Some(kind), Some(pointee)) => atomic_value_result_ok(omega, ctx.results, kind, pointee, 2),
+        _ => false,
+    };
+    if ordering > 4 || !operands_ok || !results_ok {
+        ctx.fail("AtomicCas ordering, pointer, value, or result type mismatch");
+    }
+}
+
+pub(super) fn atomic_fence(ctx: &mut NodeCheckCtx<'_>, state: KirValId, ordering: u8) {
+    let omega = ctx.omega;
+    let state_kind = omega
+        .value_type(state)
+        .and_then(|ty| atomic_state_kind(omega, ty));
+    let results_ok = match state_kind {
+        Some(kind) => {
+            ctx.results.len() == 1
+                && omega
+                    .value_type(ctx.results[0])
+                    .and_then(|ty| omega.types.get(ty))
+                    == Some(&KirType::State(kind))
+        }
+        None => false,
+    };
+    if ordering > 4 || !results_ok {
+        ctx.fail("AtomicFence ordering or result type mismatch");
     }
 }

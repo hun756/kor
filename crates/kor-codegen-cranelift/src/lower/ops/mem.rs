@@ -1,7 +1,8 @@
 //! Stack slots, memory access, pointer arithmetic, and slice/bounds checks.
 
 use cranelift_codegen::ir::{
-    InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode, Value, condcodes::IntCC, types,
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode, Type, Value, condcodes::IntCC,
+    types,
 };
 use kor_kir::{KirOp, KirType, KirTypeId, KirValId};
 
@@ -41,6 +42,34 @@ impl FunctionLowerer<'_, '_, '_> {
                 self.lower_store(*mem, *ptr, *value, results, false)
             }
             KirOp::MemCopy { mem, dst, src } => self.lower_mem_copy(*mem, *dst, *src, results),
+            KirOp::AtomicLoad {
+                state,
+                ptr,
+                ordering,
+            } => self.lower_atomic_load(*state, *ptr, *ordering, results),
+            KirOp::AtomicStore {
+                state,
+                ptr,
+                value,
+                ordering,
+            } => self.lower_atomic_store(*state, *ptr, *value, *ordering, results),
+            KirOp::AtomicRmw {
+                state,
+                ptr,
+                value,
+                op,
+                ordering,
+            } => self.lower_atomic_rmw(*state, *ptr, *value, *op, *ordering, results),
+            KirOp::AtomicCas {
+                state,
+                ptr,
+                expected,
+                desired,
+                ordering,
+            } => self.lower_atomic_cas(*state, *ptr, *expected, *desired, *ordering, results),
+            KirOp::AtomicFence { state, ordering } => {
+                self.lower_atomic_fence(*state, *ordering, results)
+            }
             KirOp::PtrCast { ptr, .. } => {
                 let _ = self.single_result(results)?;
                 Ok(single_lowered(self.value(*ptr)?))
@@ -329,6 +358,177 @@ impl FunctionLowerer<'_, '_, '_> {
         } else {
             let stored = self.eval_operand(value)?;
             self.builder.ins().store(flags, stored, pointer, 0);
+        }
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+
+    // Sprint 33 hardware atomics (tags 81..85). CLIF atomic ops are
+    // sequentially consistent; weaker orderings are realized with plain
+    // accesses plus fences (correct on x86_64 TSO and AArch64):
+    //   load  Relaxed -> load; Acquire -> load+fence; SeqCst -> atomic_load
+    //   store Relaxed -> store; Release -> fence+store;
+    //         SeqCst -> atomic_rmw Xchg (defeats store-buffer reordering)
+    //   rmw/cas -> CLIF atomic_rmw/atomic_cas (SC, stronger than asked)
+    //   fence Relaxed -> nothing; else fence
+    // Ordering codes: 0 Relaxed, 1 Acquire, 2 Release, 3 AcqRel, 4 SeqCst.
+    fn atomic_clif_ty(&mut self, ptr: KirValId, result: KirValId) -> Result<Type, CodegenError> {
+        let _ = ptr;
+        self.value_type_clif(result)?.ok_or_else(|| {
+            CodegenError::UnsupportedOp("atomic result is not a runtime type".into())
+        })
+    }
+
+    fn lower_atomic_load(
+        &mut self,
+        state: KirValId,
+        ptr: KirValId,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if results.len() != 2 {
+            return Err(CodegenError::UnsupportedOp(
+                "AtomicLoad must produce a value and a state".into(),
+            ));
+        }
+        let _ = self.value(state)?;
+        let pointer = self.eval_operand(ptr)?;
+        let ty = self.atomic_clif_ty(ptr, results[0])?;
+        let value = match ordering {
+            1 => {
+                let v = self.builder.ins().load(ty, MemFlags::trusted(), pointer, 0);
+                self.builder.ins().fence();
+                v
+            }
+            4 => self
+                .builder
+                .ins()
+                .atomic_load(ty, MemFlags::trusted(), pointer),
+            _ => self.builder.ins().load(ty, MemFlags::trusted(), pointer, 0),
+        };
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Scalar(value), LoweredVal::Void],
+            terminated: false,
+        })
+    }
+
+    fn lower_atomic_store(
+        &mut self,
+        state: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(state)?;
+        let pointer = self.eval_operand(ptr)?;
+        let stored = self.eval_operand(value)?;
+        match ordering {
+            2 => {
+                self.builder.ins().fence();
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), stored, pointer, 0);
+            }
+            4 => {
+                let ty = self.atomic_clif_ty(ptr, value)?;
+                let _ = self.builder.ins().atomic_rmw(
+                    ty,
+                    MemFlags::trusted(),
+                    cranelift_codegen::ir::AtomicRmwOp::Xchg,
+                    pointer,
+                    stored,
+                );
+            }
+            _ => {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), stored, pointer, 0);
+            }
+        }
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Void; results.len()],
+            terminated: false,
+        })
+    }
+
+    fn lower_atomic_rmw(
+        &mut self,
+        state: KirValId,
+        ptr: KirValId,
+        value: KirValId,
+        op: u8,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if results.len() != 2 {
+            return Err(CodegenError::UnsupportedOp(
+                "AtomicRmw must produce a value and a state".into(),
+            ));
+        }
+        let _ = ordering;
+        let _ = self.value(state)?;
+        let pointer = self.eval_operand(ptr)?;
+        let operand = self.eval_operand(value)?;
+        let ty = self.atomic_clif_ty(ptr, results[0])?;
+        let clif_op = match op {
+            0 => cranelift_codegen::ir::AtomicRmwOp::Add,
+            1 => cranelift_codegen::ir::AtomicRmwOp::Sub,
+            2 => cranelift_codegen::ir::AtomicRmwOp::And,
+            3 => cranelift_codegen::ir::AtomicRmwOp::Or,
+            4 => cranelift_codegen::ir::AtomicRmwOp::Xor,
+            _ => cranelift_codegen::ir::AtomicRmwOp::Xchg,
+        };
+        let old = self
+            .builder
+            .ins()
+            .atomic_rmw(ty, MemFlags::trusted(), clif_op, pointer, operand);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Scalar(old), LoweredVal::Void],
+            terminated: false,
+        })
+    }
+
+    fn lower_atomic_cas(
+        &mut self,
+        state: KirValId,
+        ptr: KirValId,
+        expected: KirValId,
+        desired: KirValId,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if results.len() != 2 {
+            return Err(CodegenError::UnsupportedOp(
+                "AtomicCas must produce a value and a state".into(),
+            ));
+        }
+        let _ = ordering;
+        let _ = self.value(state)?;
+        let pointer = self.eval_operand(ptr)?;
+        let exp = self.eval_operand(expected)?;
+        let des = self.eval_operand(desired)?;
+        let old = self
+            .builder
+            .ins()
+            .atomic_cas(MemFlags::trusted(), pointer, exp, des);
+        Ok(NodeOutcome {
+            values: vec![LoweredVal::Scalar(old), LoweredVal::Void],
+            terminated: false,
+        })
+    }
+
+    fn lower_atomic_fence(
+        &mut self,
+        state: KirValId,
+        ordering: u8,
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let _ = self.value(state)?;
+        if ordering != 0 {
+            self.builder.ins().fence();
         }
         Ok(NodeOutcome {
             values: vec![LoweredVal::Void; results.len()],
