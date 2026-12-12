@@ -7,7 +7,7 @@ use super::codec::{
     Reader, read_const_int_v3, read_id_list, read_id_list_v3, read_idx, read_idx_v3,
     read_opt_id_v3, read_optional_idx, read_u32_list_v3, write_const_int_v3, write_i128,
     write_id_list, write_id_list_v3, write_opt_id_v3, write_optional_idx, write_u8, write_u16,
-    write_u32, write_u32_list_v3, write_u64, write_uleb32,
+    write_u32, write_u32_list_v3, write_u64, write_uleb32, write_uleb64,
 };
 
 pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
@@ -98,6 +98,19 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicRmw { .. } => 83,
         KirOp::AtomicCas { .. } => 84,
         KirOp::AtomicFence { .. } => 85,
+        KirOp::SimdSplat { .. } => 86,
+        KirOp::SimdLoad { .. } => 87,
+        KirOp::SimdStore { .. } => 88,
+        KirOp::SimdUnary { .. } => 89,
+        KirOp::SimdBinary { .. } => 90,
+        KirOp::SimdFma { .. } => 91,
+        KirOp::SimdCmp { .. } => 92,
+        KirOp::SimdSelect { .. } => 93,
+        KirOp::SimdExtract { .. } => 94,
+        KirOp::SimdReplace { .. } => 95,
+        KirOp::SimdShuffle { .. } => 96,
+        KirOp::SimdBitmask { .. } => 97,
+        KirOp::SimdReduce { .. } => 98,
     };
     write_u8(output, tag);
     match op {
@@ -274,6 +287,87 @@ pub(super) fn write_op(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicFence { state, ordering } => {
             write_u32(output, state.raw_u32());
             write_u8(output, *ordering);
+        }
+        KirOp::SimdSplat { simd_ty, val } => {
+            write_u32(output, simd_ty.raw_u32());
+            write_u32(output, val.raw_u32());
+        }
+        KirOp::SimdLoad {
+            state,
+            ptr,
+            simd_ty,
+            aligned,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, simd_ty.raw_u32());
+            write_u8(output, u8::from(*aligned));
+        }
+        KirOp::SimdStore {
+            state,
+            ptr,
+            vec,
+            aligned,
+        } => {
+            write_u32(output, state.raw_u32());
+            write_u32(output, ptr.raw_u32());
+            write_u32(output, vec.raw_u32());
+            write_u8(output, u8::from(*aligned));
+        }
+        KirOp::SimdUnary { vec, op } => {
+            write_u32(output, vec.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdBinary { lhs, rhs, op } => {
+            write_u32(output, lhs.raw_u32());
+            write_u32(output, rhs.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdFma { a, b, c } => {
+            write_u32(output, a.raw_u32());
+            write_u32(output, b.raw_u32());
+            write_u32(output, c.raw_u32());
+        }
+        KirOp::SimdCmp { lhs, rhs, op } => {
+            write_u32(output, lhs.raw_u32());
+            write_u32(output, rhs.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdSelect {
+            mask,
+            on_true,
+            on_false,
+        } => {
+            write_u32(output, mask.raw_u32());
+            write_u32(output, on_true.raw_u32());
+            write_u32(output, on_false.raw_u32());
+        }
+        KirOp::SimdExtract { vec, lane } => {
+            write_u32(output, vec.raw_u32());
+            write_u8(output, *lane);
+        }
+        KirOp::SimdReplace { vec, val, lane } => {
+            write_u32(output, vec.raw_u32());
+            write_u32(output, val.raw_u32());
+            write_u8(output, *lane);
+        }
+        KirOp::SimdShuffle {
+            lhs,
+            rhs,
+            mask_lo,
+            mask_hi,
+        } => {
+            write_u32(output, lhs.raw_u32());
+            write_u32(output, rhs.raw_u32());
+            write_u64(output, *mask_lo);
+            write_u64(output, *mask_hi);
+        }
+        KirOp::SimdBitmask { vec } => {
+            write_u32(output, vec.raw_u32());
+        }
+        KirOp::SimdReduce { vec, op } => {
+            write_u32(output, vec.raw_u32());
+            write_u8(output, *op);
         }
         KirOp::MemCopy { mem, dst, src } => {
             write_u32(output, mem.raw_u32());
@@ -584,6 +678,68 @@ pub(super) fn read_op(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
             state: read_idx(reader)?,
             ordering: reader.u8()?,
         },
+        86 => KirOp::SimdSplat {
+            simd_ty: read_idx(reader)?,
+            val: read_idx(reader)?,
+        },
+        87 => KirOp::SimdLoad {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            simd_ty: read_idx(reader)?,
+            aligned: reader.u8()? != 0,
+        },
+        88 => KirOp::SimdStore {
+            state: read_idx(reader)?,
+            ptr: read_idx(reader)?,
+            vec: read_idx(reader)?,
+            aligned: reader.u8()? != 0,
+        },
+        89 => KirOp::SimdUnary {
+            vec: read_idx(reader)?,
+            op: reader.u8()?,
+        },
+        90 => KirOp::SimdBinary {
+            lhs: read_idx(reader)?,
+            rhs: read_idx(reader)?,
+            op: reader.u8()?,
+        },
+        91 => KirOp::SimdFma {
+            a: read_idx(reader)?,
+            b: read_idx(reader)?,
+            c: read_idx(reader)?,
+        },
+        92 => KirOp::SimdCmp {
+            lhs: read_idx(reader)?,
+            rhs: read_idx(reader)?,
+            op: reader.u8()?,
+        },
+        93 => KirOp::SimdSelect {
+            mask: read_idx(reader)?,
+            on_true: read_idx(reader)?,
+            on_false: read_idx(reader)?,
+        },
+        94 => KirOp::SimdExtract {
+            vec: read_idx(reader)?,
+            lane: reader.u8()?,
+        },
+        95 => KirOp::SimdReplace {
+            vec: read_idx(reader)?,
+            val: read_idx(reader)?,
+            lane: reader.u8()?,
+        },
+        96 => KirOp::SimdShuffle {
+            lhs: read_idx(reader)?,
+            rhs: read_idx(reader)?,
+            mask_lo: reader.u64()?,
+            mask_hi: reader.u64()?,
+        },
+        97 => KirOp::SimdBitmask {
+            vec: read_idx(reader)?,
+        },
+        98 => KirOp::SimdReduce {
+            vec: read_idx(reader)?,
+            op: reader.u8()?,
+        },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })
 }
@@ -676,6 +832,19 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicRmw { .. } => 83,
         KirOp::AtomicCas { .. } => 84,
         KirOp::AtomicFence { .. } => 85,
+        KirOp::SimdSplat { .. } => 86,
+        KirOp::SimdLoad { .. } => 87,
+        KirOp::SimdStore { .. } => 88,
+        KirOp::SimdUnary { .. } => 89,
+        KirOp::SimdBinary { .. } => 90,
+        KirOp::SimdFma { .. } => 91,
+        KirOp::SimdCmp { .. } => 92,
+        KirOp::SimdSelect { .. } => 93,
+        KirOp::SimdExtract { .. } => 94,
+        KirOp::SimdReplace { .. } => 95,
+        KirOp::SimdShuffle { .. } => 96,
+        KirOp::SimdBitmask { .. } => 97,
+        KirOp::SimdReduce { .. } => 98,
     };
     write_u8(output, tag);
     match op {
@@ -768,6 +937,87 @@ pub(super) fn write_op_v3(output: &mut Vec<u8>, op: &KirOp) {
         KirOp::AtomicFence { state, ordering } => {
             write_uleb32(output, state.raw_u32());
             write_u8(output, *ordering);
+        }
+        KirOp::SimdSplat { simd_ty, val } => {
+            write_uleb32(output, simd_ty.raw_u32());
+            write_uleb32(output, val.raw_u32());
+        }
+        KirOp::SimdLoad {
+            state,
+            ptr,
+            simd_ty,
+            aligned,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, simd_ty.raw_u32());
+            write_u8(output, u8::from(*aligned));
+        }
+        KirOp::SimdStore {
+            state,
+            ptr,
+            vec,
+            aligned,
+        } => {
+            write_uleb32(output, state.raw_u32());
+            write_uleb32(output, ptr.raw_u32());
+            write_uleb32(output, vec.raw_u32());
+            write_u8(output, u8::from(*aligned));
+        }
+        KirOp::SimdUnary { vec, op } => {
+            write_uleb32(output, vec.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdBinary { lhs, rhs, op } => {
+            write_uleb32(output, lhs.raw_u32());
+            write_uleb32(output, rhs.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdFma { a, b, c } => {
+            write_uleb32(output, a.raw_u32());
+            write_uleb32(output, b.raw_u32());
+            write_uleb32(output, c.raw_u32());
+        }
+        KirOp::SimdCmp { lhs, rhs, op } => {
+            write_uleb32(output, lhs.raw_u32());
+            write_uleb32(output, rhs.raw_u32());
+            write_u8(output, *op);
+        }
+        KirOp::SimdSelect {
+            mask,
+            on_true,
+            on_false,
+        } => {
+            write_uleb32(output, mask.raw_u32());
+            write_uleb32(output, on_true.raw_u32());
+            write_uleb32(output, on_false.raw_u32());
+        }
+        KirOp::SimdExtract { vec, lane } => {
+            write_uleb32(output, vec.raw_u32());
+            write_u8(output, *lane);
+        }
+        KirOp::SimdReplace { vec, val, lane } => {
+            write_uleb32(output, vec.raw_u32());
+            write_uleb32(output, val.raw_u32());
+            write_u8(output, *lane);
+        }
+        KirOp::SimdShuffle {
+            lhs,
+            rhs,
+            mask_lo,
+            mask_hi,
+        } => {
+            write_uleb32(output, lhs.raw_u32());
+            write_uleb32(output, rhs.raw_u32());
+            write_uleb64(output, *mask_lo);
+            write_uleb64(output, *mask_hi);
+        }
+        KirOp::SimdBitmask { vec } => {
+            write_uleb32(output, vec.raw_u32());
+        }
+        KirOp::SimdReduce { vec, op } => {
+            write_uleb32(output, vec.raw_u32());
+            write_u8(output, *op);
         }
         KirOp::CallIndirect { sig, fn_ptr, args } => {
             write_uleb32(output, sig.raw_u32());
@@ -1151,6 +1401,68 @@ pub(super) fn read_op_v3(reader: &mut Reader<'_>) -> Result<KirOp, KbcError> {
         85 => KirOp::AtomicFence {
             state: read_idx_v3(reader)?,
             ordering: reader.u8()?,
+        },
+        86 => KirOp::SimdSplat {
+            simd_ty: read_idx_v3(reader)?,
+            val: read_idx_v3(reader)?,
+        },
+        87 => KirOp::SimdLoad {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            simd_ty: read_idx_v3(reader)?,
+            aligned: reader.u8()? != 0,
+        },
+        88 => KirOp::SimdStore {
+            state: read_idx_v3(reader)?,
+            ptr: read_idx_v3(reader)?,
+            vec: read_idx_v3(reader)?,
+            aligned: reader.u8()? != 0,
+        },
+        89 => KirOp::SimdUnary {
+            vec: read_idx_v3(reader)?,
+            op: reader.u8()?,
+        },
+        90 => KirOp::SimdBinary {
+            lhs: read_idx_v3(reader)?,
+            rhs: read_idx_v3(reader)?,
+            op: reader.u8()?,
+        },
+        91 => KirOp::SimdFma {
+            a: read_idx_v3(reader)?,
+            b: read_idx_v3(reader)?,
+            c: read_idx_v3(reader)?,
+        },
+        92 => KirOp::SimdCmp {
+            lhs: read_idx_v3(reader)?,
+            rhs: read_idx_v3(reader)?,
+            op: reader.u8()?,
+        },
+        93 => KirOp::SimdSelect {
+            mask: read_idx_v3(reader)?,
+            on_true: read_idx_v3(reader)?,
+            on_false: read_idx_v3(reader)?,
+        },
+        94 => KirOp::SimdExtract {
+            vec: read_idx_v3(reader)?,
+            lane: reader.u8()?,
+        },
+        95 => KirOp::SimdReplace {
+            vec: read_idx_v3(reader)?,
+            val: read_idx_v3(reader)?,
+            lane: reader.u8()?,
+        },
+        96 => KirOp::SimdShuffle {
+            lhs: read_idx_v3(reader)?,
+            rhs: read_idx_v3(reader)?,
+            mask_lo: reader.uleb64()?,
+            mask_hi: reader.uleb64()?,
+        },
+        97 => KirOp::SimdBitmask {
+            vec: read_idx_v3(reader)?,
+        },
+        98 => KirOp::SimdReduce {
+            vec: read_idx_v3(reader)?,
+            op: reader.u8()?,
         },
         _ => return Err(KbcError::MalformedHeader("invalid opcode tag".into())),
     })

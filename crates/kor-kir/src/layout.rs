@@ -42,6 +42,10 @@ fn layout_at(omega: &Omega, ty: KirTypeId, depth: u32) -> KirLayout {
         KirType::I64 | KirType::U64 | KirType::Isize | KirType::Usize | KirType::F64 => {
             KirLayout { size: 8, align: 8 }
         }
+        KirType::Simd { .. } => KirLayout {
+            size: 16,
+            align: 16,
+        },
         KirType::Ptr { .. } => KirLayout { size: 8, align: 8 },
         KirType::Slice { .. } => KirLayout { size: 16, align: 8 },
         KirType::Array {

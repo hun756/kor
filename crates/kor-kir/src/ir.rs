@@ -240,6 +240,83 @@ pub enum KirOp {
         state: KirValId,
         ordering: u8,
     },
+    /// 128-bit SIMD ops (Sprint 34, tags 86..98, `DIALECT_SIMD`).
+    /// `simd_ty` results/operands are `KirType::Simd` values (16 bytes,
+    /// align 16); all vector ops produce exactly one vector result
+    /// except where noted. Operand immediates mirror the wire layout
+    /// shared with kor1 (`v1..v4` + `imm1`/`imm2` in KirNodeRec terms).
+    SimdSplat {
+        simd_ty: KirTypeId,
+        val: KirValId,
+    },
+    SimdLoad {
+        state: KirValId,
+        ptr: KirValId,
+        simd_ty: KirTypeId,
+        aligned: bool,
+    },
+    SimdStore {
+        state: KirValId,
+        ptr: KirValId,
+        vec: KirValId,
+        aligned: bool,
+    },
+    /// `op`: 0 Neg, 1 Abs, 2 Sqrt, 3 BitNot.
+    SimdUnary {
+        vec: KirValId,
+        op: u8,
+    },
+    /// `op`: 0 Add, 1 Sub, 2 Mul, 3 Div, 4 Min, 5 Max, 6 BitAnd,
+    /// 7 BitOr, 8 BitXor.
+    SimdBinary {
+        lhs: KirValId,
+        rhs: KirValId,
+        op: u8,
+    },
+    /// `a * b + c` on float vectors. Results `[vec]`.
+    SimdFma {
+        a: KirValId,
+        b: KirValId,
+        c: KirValId,
+    },
+    /// `op`: 0 Eq, 1 Ne, 2 Lt, 3 Le, 4 Gt, 5 Ge. Result is the
+    /// unsigned-integer mask vector of the same lane width.
+    SimdCmp {
+        lhs: KirValId,
+        rhs: KirValId,
+        op: u8,
+    },
+    SimdSelect {
+        mask: KirValId,
+        on_true: KirValId,
+        on_false: KirValId,
+    },
+    SimdExtract {
+        vec: KirValId,
+        lane: u8,
+    },
+    SimdReplace {
+        vec: KirValId,
+        val: KirValId,
+        lane: u8,
+    },
+    /// Byte-lane shuffle over two vectors; `mask_lo`/`mask_hi` carry
+    /// lane indices 0..31 for byte positions 0..8 and 8..16.
+    SimdShuffle {
+        lhs: KirValId,
+        rhs: KirValId,
+        mask_lo: u64,
+        mask_hi: u64,
+    },
+    /// High bits of each lane packed into a `u32` scalar.
+    SimdBitmask {
+        vec: KirValId,
+    },
+    /// `op`: 0 Sum, 1 Min, 2 Max. Result is the scalar element type.
+    SimdReduce {
+        vec: KirValId,
+        op: u8,
+    },
     // Copies the pointee of `src` into `dst`. `dst` must be an exclusive
     // pointer; `src` may be read-only. Yields the next memory state.
     MemCopy {
@@ -382,6 +459,26 @@ impl KirOp {
                 ..
             } => vec![*state, *ptr, *expected, *desired],
             Self::AtomicFence { state, .. } => vec![*state],
+            Self::SimdSplat { val, .. } => vec![*val],
+            Self::SimdLoad { state, ptr, .. } => vec![*state, *ptr],
+            Self::SimdStore {
+                state, ptr, vec, ..
+            } => vec![*state, *ptr, *vec],
+            Self::SimdUnary { vec, .. } => vec![*vec],
+            Self::SimdBinary { lhs, rhs, .. } | Self::SimdCmp { lhs, rhs, .. } => {
+                vec![*lhs, *rhs]
+            }
+            Self::SimdFma { a, b, c } => vec![*a, *b, *c],
+            Self::SimdSelect {
+                mask,
+                on_true,
+                on_false,
+            } => vec![*mask, *on_true, *on_false],
+            Self::SimdExtract { vec, .. } => vec![*vec],
+            Self::SimdReplace { vec, val, .. } => vec![*vec, *val],
+            Self::SimdShuffle { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Self::SimdBitmask { vec } => vec![*vec],
+            Self::SimdReduce { vec, .. } => vec![*vec],
             Self::MemLoad { mem, ptr } => vec![*mem, *ptr],
             Self::MemLoadUnaligned { mem, ptr } => vec![*mem, *ptr],
             Self::MemStoreUnaligned { mem, ptr, value } => vec![*mem, *ptr, *value],

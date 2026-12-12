@@ -104,6 +104,23 @@ pub(crate) struct DeclareOut {
     pub tail_set: std::collections::HashSet<usize>,
 }
 
+/// Host FMA availability for `SimdFma` lowering. The x86 `has_fma`
+/// setting lives in the ISA-specific flag group (not the shared
+/// `settings::Flags` reachable from a generic `Module`), and this
+/// backend only ever targets the host ISA, so std's runtime feature
+/// detection is the same fact. False on targets without detection:
+/// lowering falls back to `fmul`+`fadd` and can never panic in ISLE.
+fn detect_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
@@ -144,6 +161,7 @@ pub(crate) struct LowerCatalog {
     tail_set: std::collections::HashSet<usize>,
     pointer_type: Type,
     pointer_bits: u16,
+    has_fma: bool,
 }
 
 fn lower_one(
@@ -251,6 +269,7 @@ pub(crate) fn lower_module<M: Module>(
         tail_set: tail_set.clone(),
         pointer_type,
         pointer_bits,
+        has_fma: detect_fma(),
     };
 
     let mut indices: Vec<usize> = (0..omega.lambdas.len()).collect();

@@ -7,7 +7,7 @@
 
 use super::ctx::NodeCheckCtx;
 use super::{KirNodeId, KirRegionId, KirValId, KirVerifyError, Omega};
-use super::{ops_agg, ops_arith, ops_call, ops_cf, ops_mem};
+use super::{ops_agg, ops_arith, ops_call, ops_cf, ops_mem, ops_simd};
 use crate::ir::KirOp;
 
 pub(super) fn check_node(
@@ -115,6 +115,38 @@ pub(super) fn check_node(
             ordering,
         } => ops_mem::atomic_cas(&mut ctx, state, ptr, expected, desired, ordering),
         KirOp::AtomicFence { state, ordering } => ops_mem::atomic_fence(&mut ctx, state, ordering),
+        KirOp::SimdSplat { simd_ty, val } => ops_simd::simd_splat(&mut ctx, simd_ty, val),
+        KirOp::SimdLoad {
+            state,
+            ptr,
+            simd_ty,
+            aligned,
+        } => ops_simd::simd_load(&mut ctx, state, ptr, simd_ty, aligned),
+        KirOp::SimdStore {
+            state,
+            ptr,
+            vec,
+            aligned,
+        } => ops_simd::simd_store(&mut ctx, state, ptr, vec, aligned),
+        KirOp::SimdUnary { vec, op } => ops_simd::simd_unary(&mut ctx, vec, op),
+        KirOp::SimdBinary { lhs, rhs, op } => ops_simd::simd_binary(&mut ctx, lhs, rhs, op),
+        KirOp::SimdFma { a, b, c } => ops_simd::simd_fma(&mut ctx, a, b, c),
+        KirOp::SimdCmp { lhs, rhs, op } => ops_simd::simd_cmp(&mut ctx, lhs, rhs, op),
+        KirOp::SimdSelect {
+            mask,
+            on_true,
+            on_false,
+        } => ops_simd::simd_select(&mut ctx, mask, on_true, on_false),
+        KirOp::SimdExtract { vec, lane } => ops_simd::simd_extract(&mut ctx, vec, lane),
+        KirOp::SimdReplace { vec, val, lane } => ops_simd::simd_replace(&mut ctx, vec, val, lane),
+        KirOp::SimdShuffle {
+            lhs,
+            rhs,
+            mask_lo,
+            mask_hi,
+        } => ops_simd::simd_shuffle(&mut ctx, lhs, rhs, mask_lo, mask_hi),
+        KirOp::SimdBitmask { vec } => ops_simd::simd_bitmask(&mut ctx, vec),
+        KirOp::SimdReduce { vec, op } => ops_simd::simd_reduce(&mut ctx, vec, op),
         KirOp::Consume(value) => ops_call::consume(&mut ctx, value),
         KirOp::OpaqueBarrier(_) => {}
         KirOp::ResultOk { ok_val, result_ty } => ops_cf::result_ok(&mut ctx, ok_val, result_ty),

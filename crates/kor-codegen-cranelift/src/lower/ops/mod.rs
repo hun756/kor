@@ -16,6 +16,7 @@ mod agg;
 mod arith;
 mod call;
 mod mem;
+mod simd;
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn lower_op(
@@ -91,6 +92,19 @@ impl FunctionLowerer<'_, '_, '_> {
             | KirOp::SliceMake { .. }
             | KirOp::SlicePtr(..)
             | KirOp::SliceLen(..) => self.lower_mem(op, results),
+            KirOp::SimdSplat { .. }
+            | KirOp::SimdLoad { .. }
+            | KirOp::SimdStore { .. }
+            | KirOp::SimdUnary { .. }
+            | KirOp::SimdBinary { .. }
+            | KirOp::SimdFma { .. }
+            | KirOp::SimdCmp { .. }
+            | KirOp::SimdSelect { .. }
+            | KirOp::SimdExtract { .. }
+            | KirOp::SimdReplace { .. }
+            | KirOp::SimdShuffle { .. }
+            | KirOp::SimdBitmask { .. }
+            | KirOp::SimdReduce { .. } => self.lower_simd(op, results),
             KirOp::ResultOk { .. }
             | KirOp::ResultErr { .. }
             | KirOp::ResultIsOk(..)
@@ -151,6 +165,16 @@ impl FunctionLowerer<'_, '_, '_> {
                     CodegenError::UnsupportedOp("linear payload type is missing".into())
                 })?;
                 self.zero_value(&inner_ty, clif)
+            }
+            KirType::Simd { elem, .. } => {
+                let elem_ty = self.omega.types.get(*elem).cloned().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("simd element type is missing".into())
+                })?;
+                let elem_clif = self.clif_type_id(*elem)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("simd element is not a runtime type".into())
+                })?;
+                let zero = self.zero_value(&elem_ty, elem_clif)?;
+                Ok(self.builder.ins().splat(clif, zero))
             }
             _ => Err(CodegenError::UnsupportedOp(format!(
                 "zero value is not defined for {ty:?}"

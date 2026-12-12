@@ -70,6 +70,7 @@ import kir.emit {
     internFnSig,
     internOption,
     internPtr,
+    internSimdTy,
     internSlice,
     pushAux,
     withLists,
@@ -105,6 +106,7 @@ import kir.types {
     KTY_ISIZE,
     KTY_OPTION,
     KTY_PTR,
+    KTY_SIMD,
     KTY_SLICE,
     KTY_STRUCT,
     KTY_U16,
@@ -877,6 +879,53 @@ export func enumValueTy(inout m: KirModule, inout c: LCtx, itemIdx: u32): u32 ! 
     return internPtr(inout m, enumStructTyOf(inout m, inout c, itemIdx), true)
 }
 
+// Sprint 34: sys.simd.Simd<T, W> applications map straight to
+// KTY_SIMD (a scalar-like v128 value), never to a mono struct.
+// `W` arrives as a ConstIntArg TyId; a missing/non-const width
+// (`auto`) takes the element's natural 128-bit lane count.
+export func isSimdAppTy(c: LCtx, id: TyId): bool {
+    if c.simdItem == NO_ITEM {
+        return false
+    }
+    const n = c.pool.get(id)
+    return n.kind == .GenericApp && n.data == c.simdItem
+}
+
+export func simdNaturalLanes(tag: u32): u32 {
+    if tag == KTY_I8 || tag == KTY_U8 {
+        return 16
+    }
+    if tag == KTY_I16 || tag == KTY_U16 {
+        return 8
+    }
+    if tag == KTY_I32 || tag == KTY_U32 || tag == KTY_F32 {
+        return 4
+    }
+    return 2
+}
+
+export func simdAppKir(inout m: KirModule, inout c: LCtx, id: TyId): u32 ! Alloc {
+    if c.pool.genericArgCount(id) < 2 {
+        return NO_TY
+    }
+    const elemTyId = c.pool.genericArgAt(id, 0)
+    const elemKir = fieldTyKir(inout m, inout c, elemTyId, 0)
+    if elemKir == NO_TY || elemKir == voidOf(c) {
+        return NO_TY
+    }
+    const laneArg = c.pool.genericArgAt(id, 1)
+    const ln = c.pool.get(laneArg)
+    let lanes: u32 = if ln.kind == .ConstIntArg {
+        ln.data
+    } else {
+        0
+    }
+    if lanes == 0 {
+        lanes = simdNaturalLanes(typeTagOf(m, elemKir))
+    }
+    return internSimdTy(inout m, elemKir, lanes)
+}
+
 // The inline (kir_field_from_mono) shape: an aggregate stays a struct, so a
 func genericAppStructKir(c: LCtx, id: TyId): u32 {
     const n = c.pool.get(id)
@@ -939,6 +988,9 @@ export func fieldTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         return structTyAtDepth(inout m, inout c, n.data, depth + 1)
     }
     if n.kind == .GenericApp {
+        if isSimdAppTy(c, resolved) {
+            return simdAppKir(inout m, inout c, resolved)
+        }
         return genericAppStructKir(c, resolved)
     }
     if n.kind == TyKind.Enum {
@@ -984,6 +1036,9 @@ export func valueTyKir(inout m: KirModule, inout c: LCtx, id: TyId, depth: u32):
         return internPtr(inout m, st, true)
     }
     if n.kind == .GenericApp {
+        if isSimdAppTy(c, resolved) {
+            return simdAppKir(inout m, inout c, resolved)
+        }
         const st = genericAppStructKir(c, resolved)
         if st == NO_TY {
             return NO_TY
@@ -1138,6 +1193,15 @@ export func semaTyOfKir(inout m: KirModule, inout c: LCtx, kirTy: u32): TyId ! A
     if tag == KTY_VOID {
         return TY_VOID
     }
+    if tag == KTY_SIMD && c.simdItem != NO_ITEM {
+        let simdArgs = List<TyId>.new()
+        defer {
+            (move simdArgs).free()
+        }
+        simdArgs.push(semaTyOfKir(inout m, inout c, rec.a))
+        simdArgs.push(c.pool.intern(constArg(rec.b)))
+        return c.pool.internGenericApp(c.simdItem, simdArgs.asSlice())
+    }
     return TY_UNKNOWN
 }
 
@@ -1181,6 +1245,16 @@ export func paramTyKir(
         return internPtr(inout m, st, mutable)
     }
     if n.kind == .GenericApp {
+        if isSimdAppTy(c, resolved) {
+            let simdTy = simdAppKir(inout m, inout c, resolved)
+            if simdTy == NO_TY {
+                return NO_TY
+            }
+            if !mutable {
+                return simdTy
+            }
+            return internPtr(inout m, simdTy, true)
+        }
         const st = genericAppStructKir(c, resolved)
         if st == NO_TY {
             return NO_TY
@@ -1232,6 +1306,9 @@ export func declKind(c: LCtx, id: TyId): u32 ! Alloc {
         return D_VOID
     }
     n = c.pool.get(resolved)
+    if isSimdAppTy(c, resolved) {
+        return D_SCALAR
+    }
     if kindToTag(n.kind) != NO_TY {
         return D_SCALAR
     }

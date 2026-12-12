@@ -259,6 +259,7 @@ fn type_text(ty: &KirType) -> String {
         KirType::FnSig { params, results } => {
             format!("fnsig({}) -> ({})", type_list(params), type_list(results))
         }
+        KirType::Simd { elem, lanes } => format!("simd<@t{}; {lanes}>", elem.raw_u32()),
     }
 }
 
@@ -616,6 +617,104 @@ fn write_op(output: &mut String, node: &KirNode) {
                 state.raw_u32(),
                 ordering
             )
+        }
+        KirOp::SimdSplat { simd_ty, val } => write!(
+            output,
+            "simd.splat @t{}, @v{}",
+            simd_ty.raw_u32(),
+            val.raw_u32()
+        ),
+        KirOp::SimdLoad {
+            state,
+            ptr,
+            simd_ty,
+            aligned,
+        } => write!(
+            output,
+            "simd.load @v{}, @v{}, @t{} aligned={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            simd_ty.raw_u32(),
+            aligned
+        ),
+        KirOp::SimdStore {
+            state,
+            ptr,
+            vec,
+            aligned,
+        } => write!(
+            output,
+            "simd.store @v{}, @v{}, @v{} aligned={}",
+            state.raw_u32(),
+            ptr.raw_u32(),
+            vec.raw_u32(),
+            aligned
+        ),
+        KirOp::SimdUnary { vec, op } => {
+            write!(output, "simd.unary{} @v{}", op, vec.raw_u32())
+        }
+        KirOp::SimdBinary { lhs, rhs, op } => {
+            write!(
+                output,
+                "simd.binary{} @v{}, @v{}",
+                op,
+                lhs.raw_u32(),
+                rhs.raw_u32()
+            )
+        }
+        KirOp::SimdFma { a, b, c } => write!(
+            output,
+            "simd.fma @v{}, @v{}, @v{}",
+            a.raw_u32(),
+            b.raw_u32(),
+            c.raw_u32()
+        ),
+        KirOp::SimdCmp { lhs, rhs, op } => {
+            write!(
+                output,
+                "simd.cmp{} @v{}, @v{}",
+                op,
+                lhs.raw_u32(),
+                rhs.raw_u32()
+            )
+        }
+        KirOp::SimdSelect {
+            mask,
+            on_true,
+            on_false,
+        } => write!(
+            output,
+            "simd.select @v{}, @v{}, @v{}",
+            mask.raw_u32(),
+            on_true.raw_u32(),
+            on_false.raw_u32()
+        ),
+        KirOp::SimdExtract { vec, lane } => {
+            write!(output, "simd.extract @v{} lane={}", vec.raw_u32(), lane)
+        }
+        KirOp::SimdReplace { vec, val, lane } => write!(
+            output,
+            "simd.replace @v{}, @v{} lane={}",
+            vec.raw_u32(),
+            val.raw_u32(),
+            lane
+        ),
+        KirOp::SimdShuffle {
+            lhs,
+            rhs,
+            mask_lo,
+            mask_hi,
+        } => write!(
+            output,
+            "simd.shuffle @v{}, @v{} lo={} hi={}",
+            lhs.raw_u32(),
+            rhs.raw_u32(),
+            mask_lo,
+            mask_hi
+        ),
+        KirOp::SimdBitmask { vec } => write!(output, "simd.bitmask @v{}", vec.raw_u32()),
+        KirOp::SimdReduce { vec, op } => {
+            write!(output, "simd.reduce{} @v{}", op, vec.raw_u32())
         }
     };
 }

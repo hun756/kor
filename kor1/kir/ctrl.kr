@@ -62,6 +62,7 @@ import kir.ctx {
     findModuleFunc,
     findTypeItem,
     i32Of,
+    u32Of,
     intLitE,
     isAggregateKir,
     isFloatTy,
@@ -209,6 +210,7 @@ import kir.emit {
     internOption,
     internPtr,
     internResult,
+    internSimdTy,
     internSlice,
     loadAggregate,
     loadSlotIdx,
@@ -229,6 +231,19 @@ import kir.emit {
     setResults2,
     shiftOp,
     signExtendBits,
+    simdBinary,
+    simdBitmask,
+    simdCmp,
+    simdExtract,
+    simdFma,
+    simdLoad,
+    simdReduce,
+    simdReplace,
+    simdSelect,
+    simdShuffle,
+    simdSplat,
+    simdStore,
+    simdUnary,
     sliceBoundsCheck,
     sliceLen,
     sliceMake,
@@ -284,6 +299,9 @@ import kir.tymap {
     semaFieldTyOf,
     semaTyFromToks,
     semaTyOfKir,
+    simdAppKir,
+    simdNaturalLanes,
+    isSimdAppTy,
     structTyOf,
     typeKirFromToks,
     unitBackingOf,
@@ -329,10 +347,21 @@ import kir.types {
     KOP_SUB_SAT,
     KOP_SUB_WRAP,
     KTY_ARRAY,
+    KTY_F32,
+    KTY_F64,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_I8,
     KTY_OPTION,
     KTY_PTR,
     KTY_RESULT,
+    KTY_SIMD,
     KTY_SLICE,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_U8,
     KirModule,
 }
 
@@ -726,6 +755,31 @@ export func applyBinary(
         lowerAssign(inout m, inout c, inout interner, lhs, op, rhs)
         return badE()
     }
+    // Sprint 34: SIMD arithmetic/bitwise on KTY_SIMD operands.
+    if lhs.ty != NO_TY && typeTagOf(m, lhs.ty) == KTY_SIMD {
+        let code: u32 = if strEq(op, "+") {
+            0
+        } else if strEq(op, "-") {
+            1
+        } else if strEq(op, "*") {
+            2
+        } else if strEq(op, "/") {
+            3
+        } else if strEq(op, "&") {
+            6
+        } else if strEq(op, "|") {
+            7
+        } else if strEq(op, "^") {
+            8
+        } else {
+            0xFFFFFFFF
+        }
+        if code != 0xFFFFFFFF && rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_SIMD {
+            let a = simdValueOf(inout m, inout c, lhs, lhs.ty)
+            let b = simdValueOf(inout m, inout c, rhs, lhs.ty)
+            return valE(lhs.ty, simdBinary(inout m, inout c, a, b, code, lhs.ty))
+        }
+    }
     // An operand pair with no agreed type would leave the emitter without a
     // result type, and Stage-0 has no "unknown" port: fall back to i32 so the
     // operation is still well-typed IR.
@@ -1011,6 +1065,8 @@ func lowerAssign(
         let res = old
         if strEq(op, "<<=") || strEq(op, ">>=") {
             res = shiftOp(inout m, inout c, o, old, b, lhs.placeTy)
+        } else if lhs.placeTy != NO_TY && typeTagOf(m, lhs.placeTy) == KTY_SIMD && simdAssignCode(op) != 0xFFFFFFFF {
+            res = simdBinary(inout m, inout c, old, b, simdAssignCode(op), lhs.placeTy)
         } else {
             res = binOp(inout m, inout c, o, old, b, lhs.placeTy)
         }
@@ -1093,6 +1149,8 @@ func lowerAssign(
     let res = old
     if strEq(op, "<<=") || strEq(op, ">>=") {
         res = shiftOp(inout m, inout c, o, old, b, ty)
+    } else if ty != NO_TY && typeTagOf(m, ty) == KTY_SIMD && simdAssignCode(op) != 0xFFFFFFFF {
+        res = simdBinary(inout m, inout c, old, b, simdAssignCode(op), ty)
     } else {
         res = binOp(inout m, inout c, o, old, b, ty)
     }
@@ -2525,6 +2583,16 @@ export func lowerExprNode(
         if strEq(op, "!") {
             const b = coerce(inout m, inout c, rhs, boolOf(c))
             return valE(boolOf(c), boolNot(inout m, inout c, b))
+        }
+        // Sprint 34: unary - / ~ on SIMD vectors.
+        if rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_SIMD && (strEq(op, "-") || strEq(op, "~")) {
+            let code: u32 = if strEq(op, "-") {
+                0
+            } else {
+                3
+            }
+            let v = simdValueOf(inout m, inout c, rhs, rhs.ty)
+            return valE(rhs.ty, simdUnary(inout m, inout c, v, code, rhs.ty))
         }
         if rhs.lit == LIT_INT {
             const nlo = negLo(rhs.lo)
@@ -4806,6 +4874,484 @@ func syncFieldIndexOf(inout m: KirModule, inout c: LCtx, structTy: u32, nameSym:
     return 0xFFFFFFFF
 }
 
+// Sprint 34 SIMD helpers. A Simd value's KIR type is KTY_SIMD
+// (a=elem, b=lanes); receivers may arrive pointer-wrapped.
+func simdKirTyOf(m: KirModule, ty: u32): u32 {
+    let t = ty
+    if t != NO_TY && typeTagOf(m, t) == KTY_PTR {
+        t = pointeeOf(m, t)
+    }
+    if t == NO_TY || t.toUsize() >= m.types.len() {
+        return NO_TY
+    }
+    let rec = m.types.asSlice()[t.toUsize()]
+    if rec.tag != KTY_SIMD {
+        return NO_TY
+    }
+    return t
+}
+
+func simdAssignCode(op: Str): u32 {
+    if strEq(op, "+=") {
+        return 0
+    }
+    if strEq(op, "-=") {
+        return 1
+    }
+    if strEq(op, "*=") {
+        return 2
+    }
+    if strEq(op, "/=") {
+        return 3
+    }
+    if strEq(op, "&=") {
+        return 6
+    }
+    if strEq(op, "|=") {
+        return 7
+    }
+    if strEq(op, "^=") {
+        return 8
+    }
+    return 0xFFFFFFFF
+}
+
+// Receiver SIMD type: callee.ty is often NO_TY for method calls, so
+// fall back to the receiver local's slot type, then its sema type.
+func simdRecvTyOf(inout m: KirModule, inout c: LCtx, callee: EVal): u32 ! Alloc {
+    let t0 = simdKirTyOf(m, callee.ty)
+    if t0 != NO_TY {
+        return t0
+    }
+    if callee.sym != 0 {
+        const slot0 = bindFind(c, callee.sym)
+        if slot0 != NO_SLOT {
+            let t1 = simdKirTyOf(m, elemTy(c, slot0))
+            if t1 != NO_TY {
+                return t1
+            }
+        }
+    }
+    if isSimdAppTy(c, callee.placeId) {
+        return simdAppKir(inout m, inout c, callee.placeId)
+    }
+    return NO_TY
+}
+
+// Static Simd<T, W> type from the type-argument tokens cached in
+// callee.lo/callee.hi (set by lowerCalleeNode's TypeInstExpr arm):
+// first ident is the element name, an IntLit is the lane count, and
+// `auto` takes the element's natural 128-bit lane count.
+func simdStaticTyOf(inout m: KirModule, inout c: LCtx, callee: EVal, mv: ModView): u32 ! Alloc {
+    let lo = callee.lo.toUsize()
+    let hi = callee.hi.toUsize()
+    if hi <= lo || lo == 0 {
+        return NO_TY
+    }
+    let elemTag: u32 = 0
+    let lanes: u32 = 0
+    let i = lo
+    while i < hi && i < mv.toks.len {
+        const t = mv.toks[i]
+        if t.kind == TokKind.IntLit {
+            let acc: u32 = 0
+            for b in 0..t.len {
+                acc = acc * 10 + (mv.src[t.start + b].toU32() - 48)
+            }
+            lanes = acc
+        } else if t.kind == TokKind.Ident || t.kind == TokKind.Keyword {
+            let nm = tokText(mv.src, t)
+            if elemTag == 0 {
+                if strEq(nm, "f32") {
+                    elemTag = KTY_F32
+                } else if strEq(nm, "f64") {
+                    elemTag = KTY_F64
+                } else if strEq(nm, "i8") {
+                    elemTag = KTY_I8
+                } else if strEq(nm, "u8") {
+                    elemTag = KTY_U8
+                } else if strEq(nm, "i16") {
+                    elemTag = KTY_I16
+                } else if strEq(nm, "u16") {
+                    elemTag = KTY_U16
+                } else if strEq(nm, "i32") {
+                    elemTag = KTY_I32
+                } else if strEq(nm, "u32") {
+                    elemTag = KTY_U32
+                } else if strEq(nm, "i64") {
+                    elemTag = KTY_I64
+                } else if strEq(nm, "u64") {
+                    elemTag = KTY_U64
+                }
+            }
+        }
+        i += 1
+    }
+    if elemTag == 0 {
+        return NO_TY
+    }
+    let useLanes = if lanes == 0 {
+        simdNaturalLanes(elemTag)
+    } else {
+        lanes
+    }
+    return internSimdTy(inout m, scalarOf(c, elemTag), useLanes)
+}
+
+func simdValueOf(inout m: KirModule, inout c: LCtx, e: EVal, ty: u32): u32 ! Alloc {
+    if e.v != NO_VAL {
+        return e.v
+    }
+    if e.ptr != NO_VAL {
+        return memLoad(inout m, inout c, e.ptr, ty)
+    }
+    return NO_VAL
+}
+
+func simdUnsignedElemTag(tag: u32): u32 {
+    if tag == KTY_I8 {
+        return KTY_U8
+    }
+    if tag == KTY_I16 {
+        return KTY_U16
+    }
+    if tag == KTY_I32 || tag == KTY_F32 {
+        return KTY_U32
+    }
+    if tag == KTY_I64 || tag == KTY_F64 {
+        return KTY_U64
+    }
+    return tag
+}
+
+func simdMaskTyOf(inout m: KirModule, inout c: LCtx, simdTy: u32): u32 ! Alloc {
+    if simdTy == NO_TY || simdTy.toUsize() >= m.types.len() {
+        return NO_TY
+    }
+    let rec = m.types.asSlice()[simdTy.toUsize()]
+    if rec.tag != KTY_SIMD {
+        return NO_TY
+    }
+    return internSimdTy(inout m, scalarOf(c, simdUnsignedElemTag(typeTagOf(m, rec.a))), rec.b)
+}
+
+func simdIntLitArgOf(mv: ModView, nodeId: u32): u32 {
+    const n = mv.nodes[nodeId.toUsize()]
+    let v: u32 = 0
+    let i = n.firstTok
+    let stop = n.firstTok + n.tokCount
+    while i < stop && i < mv.toks.len {
+        const t = mv.toks[i]
+        if t.kind == TokKind.IntLit {
+            let acc: u32 = 0
+            for b in 0..t.len {
+                acc = acc * 10 + (mv.src[t.start + b].toU32() - 48)
+            }
+            v = acc
+        }
+        i += 1
+    }
+    return v
+}
+
+func simdArgIds(mv: ModView, argListId: u32, inout argIds: List<u32>) ! Alloc {
+    if argListId == NO_NODE {
+        return
+    }
+    let ch = firstChildOf(mv.nodes, argListId)
+    while ch != NO_NODE {
+        const unwrapped = if mv.nodes[ch.toUsize()].kind == NodeKind.Arg {
+            firstChildOf(mv.nodes, ch)
+        } else {
+            ch
+        }
+        argIds.push(unwrapped)
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+}
+
+func lowerSimdMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    simdArgIds(mv, argListId, inout argIds)
+    let isStatic = callee.sym != 0 && c.simdItem != NO_ITEM && findTypeItem(c, callee.sym) == c.simdItem
+    if isStatic {
+        // The declared Simd<T, W> application pins elem/lanes;
+        // literal args lowered with NO_TY would otherwise default
+        // to f64/i32 shapes. Sources, best first: the callee's sema
+        // application type, the caller's wanted type, then the type
+        // argument tokens cached in callee.lo/hi by lowerCalleeNode.
+        let staticTy0 = if isSimdAppTy(c, callee.placeId) {
+            simdAppKir(inout m, inout c, callee.placeId)
+        } else {
+            simdKirTyOf(m, want)
+        }
+        let staticTy = if staticTy0 != NO_TY {
+            staticTy0
+        } else {
+            simdStaticTyOf(inout m, inout c, callee, mv)
+        }
+        if strEq(mname, "splat") {
+            if argIds.len() < 1 {
+                return badE()
+            }
+            if staticTy == NO_TY || staticTy.toUsize() >= m.types.len() {
+                return badE()
+            }
+            let elemKir = m.types.asSlice()[staticTy.toUsize()].a
+            let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemKir, true, mv)
+            if av.v == NO_VAL {
+                return badE()
+            }
+            let v = simdSplat(inout m, inout c, staticTy, coerce(inout m, inout c, av, elemKir))
+            return valE(staticTy, v)
+        }
+        if strEq(mname, "zero") {
+            let simdTy = staticTy
+            if simdTy == NO_TY || simdTy.toUsize() >= m.types.len() {
+                return badE()
+            }
+            let elemKir = m.types.asSlice()[simdTy.toUsize()].a
+            let v = simdSplat(inout m, inout c, simdTy, zeroOf(inout m, inout c, elemKir))
+            return valE(simdTy, v)
+        }
+        if strEq(mname, "load") {
+            if argIds.len() < 2 {
+                return badE()
+            }
+            let src = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
+            let offE = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv)
+            let offV = coerce(inout m, inout c, offE, usizeOf(c))
+            let simdTy = staticTy
+            if simdTy == NO_TY || src.v == NO_VAL {
+                return badE()
+            }
+            let lanes = m.types.asSlice()[simdTy.toUsize()].b
+            let baseLen = sliceLen(inout m, inout c, src.v)
+            let endIdx = binOp(inout m, inout c, KOP_ADD_WRAP, offV, constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0), usizeOf(c))
+            // End-exclusive range check: off+lanes == len is legal, so
+            // BoundsCheck (strict idx < len) would wrongly trap at the end.
+            sliceBoundsCheck(inout m, inout c, offV, endIdx, baseLen, false)
+            let basePtr = slicePtr(inout m, inout c, src.v)
+            let ep = elemPtr(inout m, inout c, basePtr, offV, false)
+            let v = simdLoad(inout m, inout c, ep, simdTy, false)
+            return valE(simdTy, v)
+        }
+        if strEq(mname, "loadUnaligned") {
+            if argIds.len() < 1 {
+                return badE()
+            }
+            let pv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
+            let simdTy = staticTy
+            if simdTy == NO_TY || pv.v == NO_VAL {
+                return badE()
+            }
+            let v = simdLoad(inout m, inout c, pv.v, simdTy, false)
+            return valE(simdTy, v)
+        }
+        return badE()
+    }
+    let recvTy = simdRecvTyOf(inout m, inout c, callee)
+    if recvTy == NO_TY {
+        return badE()
+    }
+    let recvRec = m.types.asSlice()[recvTy.toUsize()]
+    let elemKir = recvRec.a
+    let lanes = recvRec.b
+    let recv = simdValueOf(inout m, inout c, callee, recvTy)
+    if recv == NO_VAL {
+        return badE()
+    }
+    if strEq(mname, "store") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let dst = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
+        let offE = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv)
+        if dst.v == NO_VAL {
+            return badE()
+        }
+        let offV = coerce(inout m, inout c, offE, usizeOf(c))
+        let baseLen = sliceLen(inout m, inout c, dst.v)
+        let endIdx = binOp(inout m, inout c, KOP_ADD_WRAP, offV, constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0), usizeOf(c))
+        sliceBoundsCheck(inout m, inout c, offV, endIdx, baseLen, false)
+        let basePtr = slicePtr(inout m, inout c, dst.v)
+        let ep = elemPtr(inout m, inout c, basePtr, offV, true)
+        simdStore(inout m, inout c, ep, recv, false)
+        return valE(voidOf(c), c.voidVal)
+    }
+    if strEq(mname, "abs") {
+        return valE(recvTy, simdUnary(inout m, inout c, recv, 1, recvTy))
+    }
+    if strEq(mname, "sqrt") {
+        return valE(recvTy, simdUnary(inout m, inout c, recv, 2, recvTy))
+    }
+    if strEq(mname, "min") || strEq(mname, "max") {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let code: u32 = if strEq(mname, "min") {
+            4
+        } else {
+            5
+        }
+        return valE(recvTy, simdBinary(inout m, inout c, recv, other, code, recvTy))
+    }
+    if strEq(mname, "fma") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let bv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let cv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv)
+        let b2 = simdValueOf(inout m, inout c, bv, recvTy)
+        let c2 = simdValueOf(inout m, inout c, cv, recvTy)
+        return valE(recvTy, simdFma(inout m, inout c, recv, b2, c2, recvTy))
+    }
+    let cmpOp: u32 = if strEq(mname, "cmpEq") {
+        0
+    } else if strEq(mname, "cmpNe") {
+        1
+    } else if strEq(mname, "cmpLt") {
+        2
+    } else if strEq(mname, "cmpLe") {
+        3
+    } else if strEq(mname, "cmpGt") {
+        4
+    } else if strEq(mname, "cmpGe") {
+        5
+    } else {
+        0xFFFFFFFF
+    }
+    if cmpOp != 0xFFFFFFFF {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let maskTy = simdMaskTyOf(inout m, inout c, recvTy)
+        return valE(maskTy, simdCmp(inout m, inout c, recv, other, cmpOp, maskTy))
+    }
+    if strEq(mname, "select") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let tv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let fv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv)
+        let resTy0 = simdKirTyOf(m, tv.ty)
+        let resTy = if resTy0 != NO_TY {
+            resTy0
+        } else {
+            recvTy
+        }
+        let t2 = simdValueOf(inout m, inout c, tv, resTy)
+        let f2 = simdValueOf(inout m, inout c, fv, resTy)
+        return valE(resTy, simdSelect(inout m, inout c, recv, t2, f2, resTy))
+    }
+    if strEq(mname, "bitmask") {
+        return valE(u32Of(c), simdBitmask(inout m, inout c, recv, u32Of(c)))
+    }
+    if strEq(mname, "extract") {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let lane = simdIntLitArgOf(mv, argIds.asSlice()[0])
+        return valE(elemKir, simdExtract(inout m, inout c, recv, lane, elemKir))
+    }
+    if strEq(mname, "replace") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let lane = simdIntLitArgOf(mv, argIds.asSlice()[0])
+        let vv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], elemKir, true, mv)
+        let val2 = coerce(inout m, inout c, vv, elemKir)
+        return valE(recvTy, simdReplace(inout m, inout c, recv, val2, lane, recvTy))
+    }
+    let redOp: u32 = if strEq(mname, "reduceSum") {
+        0
+    } else if strEq(mname, "reduceMin") {
+        1
+    } else if strEq(mname, "reduceMax") {
+        2
+    } else {
+        0xFFFFFFFF
+    }
+    if redOp != 0xFFFFFFFF {
+        return valE(elemKir, simdReduce(inout m, inout c, recv, redOp, elemKir))
+    }
+    if strEq(mname, "shuffle4") {
+        if argIds.len() < 5 || lanes != 4 {
+            return badE()
+        }
+        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let i0 = simdIntLitArgOf(mv, argIds.asSlice()[1])
+        let i1 = simdIntLitArgOf(mv, argIds.asSlice()[2])
+        let i2 = simdIntLitArgOf(mv, argIds.asSlice()[3])
+        let i3 = simdIntLitArgOf(mv, argIds.asSlice()[4])
+        let idxs = List<u32>.new()
+        defer {
+            (move idxs).free()
+        }
+        idxs.push(i0)
+        idxs.push(i1)
+        idxs.push(i2)
+        idxs.push(i3)
+        let loB = List<u8>.new()
+        defer {
+            (move loB).free()
+        }
+        let hiB = List<u8>.new()
+        defer {
+            (move hiB).free()
+        }
+        for lane in 0..4 {
+            let src = idxs.asSlice()[lane]
+            let base: u32 = if src >= 4 {
+                16
+            } else {
+                0
+            }
+            let within = base + (src % 4) * 4
+            for b in 0..4 {
+                let byteIdx = (within + b.toU32()).toU8()
+                if lane < 2 {
+                    loB.push(byteIdx)
+                } else {
+                    hiB.push(byteIdx)
+                }
+            }
+        }
+        let lo64 = packBytes8(loB.asSlice())
+        let hi64 = packBytes8(hiB.asSlice())
+        return valE(recvTy, simdShuffle(inout m, inout c, recv, other, lo64, hi64, recvTy))
+    }
+    if strEq(mname, "lanes") {
+        return valE(usizeOf(c), constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0))
+    }
+    return badE()
+}
+
+func packBytes8(bytes: u8[]): u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        if i < bytes.len {
+            out = out | (bytes.asSlice()[i].toU64() << (i * 8).toU64())
+        }
+    }
+    return out
+}
+
 func lowerAtomicMethodNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -5341,6 +5887,13 @@ func lowerCallNode(
                     return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
                 }
             }
+        }
+        // Sprint 34: SIMD method intercepts (sys.simd owner). The
+        // receiver KIR type is KTY_SIMD itself, so the tag check plus
+        // the member-name prefilter is the whole gate.
+        let simdish = strEq(gateName, "splat") || strEq(gateName, "zero") || strEq(gateName, "load") || strEq(gateName, "loadUnaligned") || strEq(gateName, "store") || strEq(gateName, "abs") || strEq(gateName, "sqrt") || strEq(gateName, "min") || strEq(gateName, "max") || strEq(gateName, "fma") || strEq(gateName, "cmpEq") || strEq(gateName, "cmpNe") || strEq(gateName, "cmpLt") || strEq(gateName, "cmpLe") || strEq(gateName, "cmpGt") || strEq(gateName, "cmpGe") || strEq(gateName, "select") || strEq(gateName, "bitmask") || strEq(gateName, "extract") || strEq(gateName, "replace") || strEq(gateName, "reduceSum") || strEq(gateName, "reduceMin") || strEq(gateName, "reduceMax") || strEq(gateName, "shuffle4") || strEq(gateName, "lanes")
+        if simdish && c.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
+            return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
         }
         if callee.sym != 0 && strEq(interner.resolve(callee.member), "spawn") {
             const tItem = findTypeItem(c, callee.sym)
@@ -8008,7 +8561,6 @@ func lowerForIterNode(
     c.iterPendLam.push(specLam)
     c.iterPendBodyLam.push(bodyLam)
     c.iterPendCtxTy.push(ctxTy)
-    c.iterPendRetField.push(retFieldIdx)
     c.iterPendErrField.push(errFieldIdx)
     ensureRetFlag(inout m, inout c)
     ensureRetValue(inout m, inout c)

@@ -73,6 +73,14 @@ pub enum KirType {
         params: Vec<KirTypeId>,
         results: Vec<KirTypeId>,
     },
+    /// Fixed-width 128-bit SIMD vector (Sprint 34, tag 24). Valid
+    /// KOR-1 combinations are exactly the 16-byte pairings enforced
+    /// by the verifier: (I8|U8, 16), (I16|U16, 8), (I32|U32|F32, 4),
+    /// (I64|U64|F64, 2).
+    Simd {
+        elem: KirTypeId,
+        lanes: u8,
+    },
 }
 
 impl KirType {

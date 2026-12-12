@@ -1,6 +1,6 @@
 workspace "kor1" {
     layer sys {
-        modules = ["sys.rt", "sys.fs", "sys.backend", "sys.sync"]
+        modules = ["sys.rt", "sys.fs", "sys.backend", "sys.sync", "sys.simd"]
         allow = []
     }
     layer std {
