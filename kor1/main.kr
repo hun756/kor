@@ -20,10 +20,13 @@ import ws.manifest { parseWorkspace }
 import sema.diag {
     DiagKind,
     DiagSpan,
+    LineCol,
     SemaDiag,
     diagCode,
     diagMessage,
     inferSpanLen,
+    lineColOf,
+    offsetToLineCol,
     renderRichDiag
 }
 import sema.model { SemaProgram }
@@ -217,7 +220,11 @@ if machine {
             DiagSpan {
                 modIdx: 0xFFFFFFFF,
                 byteStart: d.tokStart.toU32(),
-                byteLen: inferSpanLen(src, d.tokStart)
+                byteLen: if d.tokLen > 0 {
+                    d.tokLen
+                } else {
+                    inferSpanLen(src, d.tokStart)
+                }
             }
         )
         print(line.asStr())
@@ -1483,6 +1490,77 @@ func checkBlake3Native(): i32 ! Alloc {
     return 0
 }
 
+// Sprint 35: LF and CRLF line/col resolution plus rich rendering.
+func checkRichDiag(): i32 ! Alloc {
+    let srcLf: Str = "let x = 1\nlet y = foo\n"
+    let srcCr: Str = "let x = 1\r\nlet y = foo\r\n"
+    let offLf = offsetToLineCol(srcLf, 18)
+    if offLf.line != 2 || offLf.col != 9 {
+        return 1
+    }
+    let offCr = offsetToLineCol(srcCr, 19)
+    if offCr.line != 2 || offCr.col != 9 {
+        return 2
+    }
+    if offCr.lineEnd - offCr.lineStart != 11 {
+        return 3
+    }
+    let lc = lineColOf(srcCr, 19)
+    if lc.line != offCr.line || lc.col != offCr.col {
+        return 4
+    }
+    let buf = StrBuf.new()
+    defer {
+        (move buf).free()
+    }
+    renderRichDiag(inout buf, "src/main.kr", srcCr, "E0203", "imported symbol is undefined", DiagSpan {
+            modIdx: 0xFFFFFFFF,
+            byteStart: 19,
+            byteLen: 3
+        })
+    let text = buf.asStr()
+    if !strContains(text, "--> src/main.kr:2:9") {
+        return 5
+    }
+    if !strContains(text, "let y = foo") {
+        return 6
+    }
+    if !strContains(text, "^^^") {
+        return 7
+    }
+    if !strContains(text, "error[E0203]") {
+        return 8
+    }
+    return 0
+}
+
+func strContains(hay: Str, needle: Str): bool {
+    if needle.len == 0 {
+        return true
+    }
+    if hay.len < needle.len {
+        return false
+    }
+    let last = hay.len - needle.len
+    let i: usize = 0
+    while i <= last {
+        let j: usize = 0
+        let ok = true
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 func selftest(): i32 ! Alloc + Fs + Io {
     let interner = Interner.new()
     defer {
@@ -1533,6 +1611,9 @@ func selftest(): i32 ! Alloc + Fs + Io {
     }
     if checkBlake3Native() != 0 {
         return 93
+    }
+    if checkRichDiag() != 0 {
+        return 94
     }
     const hcResult = checkHierarchicalCst(inout interner)
     if hcResult != 0 {
@@ -1697,6 +1778,12 @@ export func main(args: Str[]): i32 ! Alloc + Fs + Io {
         "check" => {
             if args.len >= 4 && strEq(args[2], "--machine") {
                 return runCheckMode(args[3], true)
+            }
+            if args.len >= 4 && strEq(args[2], "--pretty") {
+                return runCheckMode(args[3], false)
+            }
+            if envIsSet("KOR1_PRETTY_DIAG") {
+                return runCheckMode(args[2], false)
             }
             return runCheck(args[2])
         }
