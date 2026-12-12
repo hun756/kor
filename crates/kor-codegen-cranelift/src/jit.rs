@@ -1510,6 +1510,318 @@ mod tests {
     }
 
     #[test]
+    fn simd_ops_jit_and_aot_execute() {
+        use kor_kir::builder::KirBuilder;
+        use kor_kir::{CallingConv, KirOp, KirType};
+
+        let mut b = KirBuilder::new("simd-jit");
+        let f32_ty = b.ty(KirType::F32);
+        let f64_ty = b.ty(KirType::F64);
+        let u8_ty = b.ty(KirType::U8);
+        let u32_ty = b.ty(KirType::U32);
+        let i32_ty = b.ty_i32();
+        let i64_ty = b.ty(KirType::I64);
+        let state_ty = b.ty_state_mem();
+        let f32x4 = b.ty(KirType::Simd {
+            elem: f32_ty,
+            lanes: 4,
+        });
+        let u32x4 = b.ty(KirType::Simd {
+            elem: u32_ty,
+            lanes: 4,
+        });
+        let u8x16 = b.ty(KirType::Simd {
+            elem: u8_ty,
+            lanes: 16,
+        });
+        let i64x2 = b.ty(KirType::Simd {
+            elem: i64_ty,
+            lanes: 2,
+        });
+        let f64x2 = b.ty(KirType::Simd {
+            elem: f64_ty,
+            lanes: 2,
+        });
+        let ptr_f32x4 = b.ty(KirType::Ptr {
+            pointee: f32x4,
+            mutable: true,
+        });
+
+        // Helper lambda: extract lane 2 of a vector parameter (internal
+        // v128 ABI crossing, exercised through a real Call).
+        let hv = b.alloc_value(f32x4);
+        let hs = b.alloc_value(state_ty);
+        let hreg = b.begin_region(vec![hv, hs]).unwrap();
+        let hext = b
+            .emit_op(KirOp::SimdExtract { vec: hv, lane: 2 }, vec![f32_ty])
+            .unwrap()[0];
+        b.finish_region(hreg, vec![hext, hs]).unwrap();
+        let hsig = b.ty_fn_sig(vec![f32x4, state_ty], vec![f32_ty, state_ty]);
+        let helper = b.begin_lambda("helper", hsig, CallingConv::Kor);
+        let helper = b.finish_lambda(helper, hreg);
+
+        let st0 = b.alloc_value(state_ty);
+        let region = b.begin_region(vec![st0]).unwrap();
+        let slot = b
+            .emit_op(
+                KirOp::StackSlot { elem_ty: f32x4 },
+                vec![ptr_f32x4],
+            )
+            .unwrap()[0];
+        let c2 = b.emit_const_float(f32_ty, u64::from(f32::to_bits(2.0))).unwrap();
+        let c3 = b.emit_const_float(f32_ty, u64::from(f32::to_bits(3.0))).unwrap();
+        let c16 = b
+            .emit_const_float(f32_ty, u64::from(f32::to_bits(16.0)))
+            .unwrap();
+        let c68 = b
+            .emit_const_float(f32_ty, u64::from(f32::to_bits(68.0)))
+            .unwrap();
+        let va = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c2 }, vec![f32x4])
+            .unwrap()[0];
+        let vb = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c3 }, vec![f32x4])
+            .unwrap()[0];
+        let sum = b
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: va,
+                    rhs: vb,
+                    op: 0,
+                },
+                vec![f32x4],
+            )
+            .unwrap()[0];
+        let st1 = b
+            .emit_op(
+                KirOp::SimdStore {
+                    state: st0,
+                    ptr: slot,
+                    vec: sum,
+                    aligned: true,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+        let loaded = b
+            .emit_op(
+                KirOp::SimdLoad {
+                    state: st1,
+                    ptr: slot,
+                    simd_ty: f32x4,
+                    aligned: true,
+                },
+                vec![f32x4, state_ty],
+            )
+            .unwrap();
+        let fma = b
+            .emit_op(
+                KirOp::SimdFma {
+                    a: sum,
+                    b: vb,
+                    c: va,
+                },
+                vec![f32x4],
+            )
+            .unwrap()[0];
+        let v16 = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c16 }, vec![f32x4])
+            .unwrap()[0];
+        let sq = b
+            .emit_op(KirOp::SimdUnary { vec: v16, op: 2 }, vec![f32x4])
+            .unwrap()[0];
+        let prod = b
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: fma,
+                    rhs: sq,
+                    op: 2,
+                },
+                vec![f32x4],
+            )
+            .unwrap()[0];
+        let v68 = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f32x4, val: c68 }, vec![f32x4])
+            .unwrap()[0];
+        let mask = b
+            .emit_op(
+                KirOp::SimdCmp {
+                    lhs: prod,
+                    rhs: v68,
+                    op: 0,
+                },
+                vec![u32x4],
+            )
+            .unwrap()[0];
+        let sel = b
+            .emit_op(
+                KirOp::SimdSelect {
+                    mask,
+                    on_true: prod,
+                    on_false: loaded[0],
+                },
+                vec![f32x4],
+            )
+            .unwrap()[0];
+        let red = b
+            .emit_op(KirOp::SimdReduce { vec: sel, op: 0 }, vec![f32_ty])
+            .unwrap()[0];
+        let red_i = b
+            .emit_op(KirOp::FloatToI32Sat(red), vec![i32_ty])
+            .unwrap()[0];
+        let bits = b
+            .emit_op(KirOp::SimdBitmask { vec: mask }, vec![u32_ty])
+            .unwrap()[0];
+        let bits_i = b
+            .emit_op(
+                KirOp::IntCast {
+                    val: bits,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0];
+        let ext = b
+            .emit_op(KirOp::SimdExtract { vec: prod, lane: 0 }, vec![f32_ty])
+            .unwrap()[0];
+        let ext_i = b
+            .emit_op(KirOp::FloatToI32Sat(ext), vec![i32_ty])
+            .unwrap()[0];
+        let help = b
+            .emit_call(helper, vec![sel, loaded[1]], vec![f32_ty, state_ty])
+            .unwrap();
+        let help_i = b
+            .emit_op(KirOp::FloatToI32Sat(help[0]), vec![i32_ty])
+            .unwrap()[0];
+        let shuf = b
+            .emit_op(
+                KirOp::SimdShuffle {
+                    lhs: sel,
+                    rhs: vb,
+                    mask_lo: u64::from_le_bytes([4, 5, 6, 7, 4, 5, 6, 7]),
+                    mask_hi: u64::from_le_bytes([4, 5, 6, 7, 4, 5, 6, 7]),
+                },
+                vec![f32x4],
+            )
+            .unwrap()[0];
+        let shuf_ext = b
+            .emit_op(KirOp::SimdExtract { vec: shuf, lane: 3 }, vec![f32_ty])
+            .unwrap()[0];
+        let shuf_i = b
+            .emit_op(KirOp::FloatToI32Sat(shuf_ext), vec![i32_ty])
+            .unwrap()[0];
+        let total = b.emit_add_exact(i32_ty, red_i, bits_i).unwrap();
+        let total = b.emit_add_exact(i32_ty, total, ext_i).unwrap();
+        let total = b.emit_add_exact(i32_ty, total, help_i).unwrap();
+        let total = b.emit_add_exact(i32_ty, total, shuf_i).unwrap();
+        // U8x16: splat 'A', cmpEq, bitmask == 65535.
+        let uc = b.emit_const_int(u8_ty, 65).unwrap();
+        let ua = b
+            .emit_op(KirOp::SimdSplat { simd_ty: u8x16, val: uc }, vec![u8x16])
+            .unwrap()[0];
+        let m8 = b
+            .emit_op(
+                KirOp::SimdCmp {
+                    lhs: ua,
+                    rhs: ua,
+                    op: 0,
+                },
+                vec![u8x16],
+            )
+            .unwrap()[0];
+        let bits8 = b
+            .emit_op(KirOp::SimdBitmask { vec: m8 }, vec![u32_ty])
+            .unwrap()[0];
+        let bits8_i = b
+            .emit_op(
+                KirOp::IntCast {
+                    val: bits8,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0];
+        let total = b.emit_add_exact(i32_ty, total, bits8_i).unwrap();
+        // I64x2: 20 + 22, extract lane 1 == 42.
+        let i20 = b.emit_const_int(i64_ty, 20).unwrap();
+        let i22 = b.emit_const_int(i64_ty, 22).unwrap();
+        let ia = b
+            .emit_op(KirOp::SimdSplat { simd_ty: i64x2, val: i20 }, vec![i64x2])
+            .unwrap()[0];
+        let ib = b
+            .emit_op(KirOp::SimdSplat { simd_ty: i64x2, val: i22 }, vec![i64x2])
+            .unwrap()[0];
+        let isum = b
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: ia,
+                    rhs: ib,
+                    op: 0,
+                },
+                vec![i64x2],
+            )
+            .unwrap()[0];
+        let iext = b
+            .emit_op(KirOp::SimdExtract { vec: isum, lane: 1 }, vec![i64_ty])
+            .unwrap()[0];
+        let iext_i = b
+            .emit_op(
+                KirOp::IntCast {
+                    val: iext,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0];
+        let total = b.emit_add_exact(i32_ty, total, iext_i).unwrap();
+        // F64x2: 1.5 + 2.5 per lane, reduceSum == 8.0 -> 8.
+        let d1 = b
+            .emit_const_float(f64_ty, f64::to_bits(1.5))
+            .unwrap();
+        let d2 = b
+            .emit_const_float(f64_ty, f64::to_bits(2.5))
+            .unwrap();
+        let da = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f64x2, val: d1 }, vec![f64x2])
+            .unwrap()[0];
+        let db = b
+            .emit_op(KirOp::SimdSplat { simd_ty: f64x2, val: d2 }, vec![f64x2])
+            .unwrap()[0];
+        let dsum = b
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: da,
+                    rhs: db,
+                    op: 0,
+                },
+                vec![f64x2],
+            )
+            .unwrap()[0];
+        let dred = b
+            .emit_op(KirOp::SimdReduce { vec: dsum, op: 0 }, vec![f64_ty])
+            .unwrap()[0];
+        let dred_i = b
+            .emit_op(KirOp::FloatToI32Sat(dred), vec![i32_ty])
+            .unwrap()[0];
+        let total = b.emit_add_exact(i32_ty, total, dred_i).unwrap();
+        b.finish_region(region, vec![total, help[1]]).unwrap();
+        let sig = b.ty_fn_sig(vec![state_ty], vec![i32_ty, state_ty]);
+        let main = b.begin_lambda("main", sig, CallingConv::Kor);
+        b.finish_lambda(main, region);
+        let omega = b.finish();
+
+        assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+        // AOT object emission must succeed (covers ISLE lowering without
+        // executing through the linker).
+        let object = crate::emit_object(&omega).expect("aot object");
+        assert!(!object.is_empty());
+        // JIT execution: 272 + 15 + 68 + 68(helper) + 68(shuffle)
+        //              + 65535 + 42 + 8 = 66076.
+        let jit = super::compile_verified(&omega).expect("jit compile");
+        assert_eq!(jit.call_i32_0("main").expect("jit run"), 66076);
+    }
+
+    #[test]
     fn portable_blake3_empty_vector() {
         let digest = super::blake3_hash(&[]);
         let expected: [u8; 32] = [

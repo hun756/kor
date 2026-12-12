@@ -1294,3 +1294,323 @@ fn atomic_ops_kbc_roundtrip_and_verify() {
     let bad_rmw = build(1, 9);
     assert!(crate::verify::verify_module(&bad_rmw, u64::MAX).is_err());
 }
+
+#[test]
+fn simd_ops_kbc_roundtrip_and_verify() {
+    fn build(mutate: &str) -> Omega {
+        let mut builder = KirBuilder::new("simd-ops");
+        let f32_ty = builder.ty(crate::types::KirType::F32);
+        let u32_ty = builder.ty(crate::types::KirType::U32);
+        let i32_ty = builder.ty_i32();
+        let state_ty = builder.ty_state_mem();
+        let simd_ty = builder.ty(crate::types::KirType::Simd {
+            elem: f32_ty,
+            lanes: 4,
+        });
+        let mask_ty = builder.ty(crate::types::KirType::Simd {
+            elem: u32_ty,
+            lanes: 4,
+        });
+        let bad_simd_ty = builder.ty(crate::types::KirType::Simd {
+            elem: f32_ty,
+            lanes: 3,
+        });
+        let i32x4_ty = builder.ty(crate::types::KirType::Simd {
+            elem: i32_ty,
+            lanes: 4,
+        });
+        let ptr_ty = builder.ty(crate::types::KirType::Ptr {
+            pointee: simd_ty,
+            mutable: true,
+        });
+        let st0 = builder.alloc_value(state_ty);
+        let p = builder.alloc_value(ptr_ty);
+        let a = builder.alloc_value(f32_ty);
+        let region = builder.begin_region(vec![st0, p, a]).unwrap();
+        let v1 = builder
+            .emit_op(
+                KirOp::SimdSplat {
+                    simd_ty,
+                    val: a,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let r2 = builder
+            .emit_op(
+                KirOp::SimdLoad {
+                    state: st0,
+                    ptr: p,
+                    simd_ty,
+                    aligned: true,
+                },
+                vec![simd_ty, state_ty],
+            )
+            .unwrap();
+        let v3 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v1,
+                    rhs: r2[0],
+                    op: 0,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v4 = builder
+            .emit_op(
+                KirOp::SimdFma {
+                    a: v3,
+                    b: v1,
+                    c: r2[0],
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v5 = builder
+            .emit_op(
+                KirOp::SimdUnary { vec: v4, op: 2 },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v6 = builder
+            .emit_op(
+                KirOp::SimdUnary { vec: v5, op: 1 },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v7 = builder
+            .emit_op(
+                KirOp::SimdUnary { vec: v6, op: 0 },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v8 = builder
+            .emit_op(
+                KirOp::SimdUnary { vec: v7, op: 3 },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v9 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v8,
+                    rhs: v1,
+                    op: 2,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v10 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v9,
+                    rhs: v1,
+                    op: 3,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v11 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v10,
+                    rhs: r2[0],
+                    op: 4,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v12 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v11,
+                    rhs: r2[0],
+                    op: 5,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v13 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v12,
+                    rhs: r2[0],
+                    op: 6,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v14 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v13,
+                    rhs: r2[0],
+                    op: 7,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v15 = builder
+            .emit_op(
+                KirOp::SimdBinary {
+                    lhs: v14,
+                    rhs: r2[0],
+                    op: 8,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let m1 = builder
+            .emit_op(
+                KirOp::SimdCmp {
+                    lhs: v15,
+                    rhs: r2[0],
+                    op: 0,
+                },
+                vec![mask_ty],
+            )
+            .unwrap()[0];
+        let m2 = builder
+            .emit_op(
+                KirOp::SimdCmp {
+                    lhs: v15,
+                    rhs: r2[0],
+                    op: 2,
+                },
+                vec![mask_ty],
+            )
+            .unwrap()[0];
+        let v16 = builder
+            .emit_op(
+                KirOp::SimdSelect {
+                    mask: m1,
+                    on_true: v15,
+                    on_false: r2[0],
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let (extract_lane, extract_ty) = if mutate == "lane_oob" {
+            (4u8, f32_ty)
+        } else {
+            (2u8, f32_ty)
+        };
+        let s1 = builder
+            .emit_op(
+                KirOp::SimdExtract {
+                    vec: v16,
+                    lane: extract_lane,
+                },
+                vec![extract_ty],
+            )
+            .unwrap()[0];
+        let v17 = builder
+            .emit_op(
+                KirOp::SimdReplace {
+                    vec: v16,
+                    val: a,
+                    lane: 1,
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let v18 = builder
+            .emit_op(
+                KirOp::SimdShuffle {
+                    lhs: v17,
+                    rhs: r2[0],
+                    mask_lo: u64::from_le_bytes([0, 5, 10, 15, 20, 21, 22, 23]),
+                    mask_hi: u64::from_le_bytes([24, 25, 26, 27, 28, 29, 30, 31]),
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+        let bits = builder
+            .emit_op(KirOp::SimdBitmask { vec: m2 }, vec![u32_ty])
+            .unwrap()[0];
+        let s2 = builder
+            .emit_op(KirOp::SimdReduce { vec: v18, op: 0 }, vec![f32_ty])
+            .unwrap()[0];
+        let s3 = builder
+            .emit_op(KirOp::SimdReduce { vec: v18, op: 1 }, vec![f32_ty])
+            .unwrap()[0];
+        let s4 = builder
+            .emit_op(KirOp::SimdReduce { vec: v18, op: 2 }, vec![f32_ty])
+            .unwrap()[0];
+        let st2 = builder
+            .emit_op(
+                KirOp::SimdStore {
+                    state: r2[1],
+                    ptr: p,
+                    vec: v18,
+                    aligned: true,
+                },
+                vec![state_ty],
+            )
+            .unwrap()[0];
+        // Mutation hooks for verifier rejection cases.
+        if mutate == "bad_combo" {
+            let _ = builder
+                .emit_op(
+                    KirOp::SimdSplat {
+                        simd_ty: bad_simd_ty,
+                        val: a,
+                    },
+                    vec![bad_simd_ty],
+                )
+                .unwrap();
+        }
+        if mutate == "int_sqrt" {
+            let iv = builder.emit_const_int(i32_ty, 3).unwrap();
+            let ivec = builder
+                .emit_op(
+                    KirOp::SimdSplat {
+                        simd_ty: i32x4_ty,
+                        val: iv,
+                    },
+                    vec![i32x4_ty],
+                )
+                .unwrap()[0];
+            let _ = builder
+                .emit_op(
+                    KirOp::SimdUnary { vec: ivec, op: 2 },
+                    vec![i32x4_ty],
+                )
+                .unwrap();
+        }
+        builder
+            .finish_region(region, vec![s1, s2, s3, s4, bits, st2])
+            .unwrap();
+        let sig = builder.ty_fn_sig(
+            vec![state_ty, ptr_ty, f32_ty],
+            vec![f32_ty, f32_ty, f32_ty, f32_ty, u32_ty, state_ty],
+        );
+        let draft = builder.begin_lambda("simd", sig, CallingConv::Kor);
+        builder.finish_lambda(draft, region);
+        let mut omega = builder.finish();
+        omega.abi_version = KBC3_ABI_VERSION;
+        omega
+    }
+
+    let omega = build("");
+    let bytes3 = emit_kbc3(&omega, u64::MAX).unwrap();
+    assert_eq!(&bytes3[..4], b"KBC3");
+    let decoded3 = decode_kbc(&bytes3).unwrap();
+    assert_eq!(decoded3.omega, omega);
+    assert!(crate::verify::verify_module(&decoded3.omega, u64::MAX).is_ok());
+
+    let mut omega2 = omega.clone();
+    omega2.abi_version = KBC_ABI_VERSION;
+    let bytes2 = emit_kbc(&omega2, u64::MAX).unwrap();
+    assert_eq!(&bytes2[..4], b"KBC2");
+    let decoded2 = decode_kbc(&bytes2).unwrap();
+    assert_eq!(decoded2.omega, omega2);
+
+    // Rejected: invalid (elem, lanes) combination.
+    assert!(crate::verify::verify_module(&build("bad_combo"), u64::MAX).is_err());
+    // Rejected: extract lane out of bounds.
+    assert!(crate::verify::verify_module(&build("lane_oob"), u64::MAX).is_err());
+    // Rejected: sqrt is float-only (int vector result type also mismatched).
+    assert!(crate::verify::verify_module(&build("int_sqrt"), u64::MAX).is_err());
+}
