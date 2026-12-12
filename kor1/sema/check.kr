@@ -2502,6 +2502,135 @@ func propagateAndCheckCeilings(
     }
 }
 
+// Sprint 34: SIMD spec validation (G0205). A Simd<T, W> spec is
+// checked against the 128-bit pairing table; `auto` width is legal
+// only as a register value (never inside a struct/class field, a
+// slice/array element, or a List). Invalid element/lane pairings
+// are rejected in every context.
+func simdSpecIsBad(prog: SemaProgram, inout interner: Interner, specIdx: u32, inAggregate: bool): bool ! Alloc {
+    if specIdx.toUsize() >= prog.typeSpecs.len() {
+        return false
+    }
+    let spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    let bad = false
+    // Heap containers make their element an aggregate context.
+    let innerAgg = inAggregate || spec.hasSlice || spec.hasArray
+    if spec.baseSym == interner.intern("Simd") {
+        if spec.argCount < 2 {
+            return true
+        }
+        let elemIdx = prog.typeArgSpecs.asSlice()[spec.argStart]
+        let laneIdx = prog.typeArgSpecs.asSlice()[spec.argStart + 1]
+        if elemIdx.toUsize() >= prog.typeSpecs.len() || laneIdx.toUsize() >= prog.typeSpecs.len() {
+            return true
+        }
+        let elemSpec = prog.typeSpecs.asSlice()[elemIdx.toUsize()]
+        let laneSpec = prog.typeSpecs.asSlice()[laneIdx.toUsize()]
+        let elemName = interner.resolve(elemSpec.baseSym)
+        let natural: u32 = if strEq(elemName, "i8") || strEq(elemName, "u8") {
+            16
+        } else if strEq(elemName, "i16") || strEq(elemName, "u16") {
+            8
+        } else if strEq(elemName, "i32") || strEq(elemName, "u32") || strEq(elemName, "f32") {
+            4
+        } else if strEq(elemName, "i64") || strEq(elemName, "u64") || strEq(elemName, "f64") {
+            2
+        } else {
+            0
+        }
+        if natural == 0 {
+            return true
+        }
+        if laneSpec.isConstArg {
+            if laneSpec.constVal != natural {
+                return true
+            }
+        } else if strEq(interner.resolve(laneSpec.baseSym), "auto") {
+            if innerAgg {
+                return true
+            }
+        } else {
+            return true
+        }
+        return bad
+    }
+    // Recurse into generic arguments (List<Simd<...>> and friends):
+    // a container argument is always an aggregate context.
+    for ai in 0..spec.argCount {
+        let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai]
+        if simdSpecIsBad(prog, inout interner, childIdx, true) {
+            bad = true
+        }
+    }
+    return bad
+}
+
+func checkSimdSpecs(inout prog: SemaProgram, inout interner: Interner, inout diags: List<SemaDiag>) ! Alloc {
+    // Only validate when sys.simd is part of this program at all.
+    let simdSym = interner.intern("Simd")
+    let simdModSym = interner.intern("sys.simd")
+    let simdLoaded = false
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.nameSym == simdSym && it.modIdx.toUsize() < prog.modules.len() && prog.modules.asSlice()[it.modIdx.toUsize()].modSym == simdModSym {
+            simdLoaded = true
+            break
+        }
+    }
+    if !simdLoaded {
+        return
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        let modSymV: u32 = 0
+        if it.modIdx.toUsize() < prog.modules.len() {
+            modSymV = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+        }
+        // Fields: aggregate context.
+        if it.fieldCount > 0 && it.fieldStart.toUsize() < prog.fields.len() {
+            for fi in 0..it.fieldCount {
+                let fIdx = (it.fieldStart + fi).toUsize()
+                if fIdx < prog.fields.len() {
+                    let fld = prog.fields.asSlice()[fIdx]
+                    if fld.specIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, fld.specIdx, true) {
+                        diags.push(SemaDiag {
+                                kind: .ScalableSimdNonRegister,
+                                modSym: modSymV,
+                                subjectSym: it.nameSym,
+                                tokStart: it.tokStart
+                            })
+                    }
+                }
+            }
+        }
+        // Params and return: register context at the top level.
+        if it.paramCount > 0 && it.paramStart.toUsize() < prog.params.len() {
+            for pi in 0..it.paramCount {
+                let pIdx = (it.paramStart + pi).toUsize()
+                if pIdx < prog.params.len() {
+                    let prm = prog.params.asSlice()[pIdx]
+                    if prm.specIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, prm.specIdx, false) {
+                        diags.push(SemaDiag {
+                                kind: .ScalableSimdNonRegister,
+                                modSym: modSymV,
+                                subjectSym: it.nameSym,
+                                tokStart: it.tokStart
+                            })
+                    }
+                }
+            }
+        }
+        if it.retSpecIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, it.retSpecIdx, false) {
+            diags.push(SemaDiag {
+                    kind: .ScalableSimdNonRegister,
+                    modSym: modSymV,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                })
+        }
+    }
+}
+
 export func resolveTypeRefSpec(
     inout prog: SemaProgram,
     modIdx: u32,
@@ -3027,6 +3156,7 @@ export func checkWorkspace(
     resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
     resolveAllSignatures(inout prog, inout interner, inout diags)
     checkParamRules(inout prog, inout interner, inout diags)
+    checkSimdSpecs(inout prog, inout interner, inout diags)
     nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
     // Mixins expand first (Sprint 31 §2.5): inheritance flattening must copy
