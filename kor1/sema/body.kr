@@ -28,6 +28,7 @@ import sema.bctx {
     OwnState,
     Provenance,
     SP_BOOL,
+    SP_STR,
     SP_VARIANT,
     SP_WILD,
     SRes,
@@ -156,6 +157,7 @@ import sema.ty {
     TY_I32,
     TY_INTLIT,
     TY_NONE,
+    TY_STR,
     TY_U8,
     TY_UNKNOWN,
     TY_USIZE,
@@ -295,7 +297,8 @@ func walkExprNode(
             return litE(TY_FLOATLIT)
         }
         if t.kind == TokKind.StringLit {
-            return litE(c.strTy)
+            // Sprint 36: string literals are first-class `str`.
+            return litE(TY_STR)
         }
         if t.kind == TokKind.ByteLit {
             return litE(TY_U8)
@@ -787,7 +790,29 @@ func walkExprNode(
             )
             return pathE(base, pt, member, NO_ITEM)
         }
-        let acc = memberAccess(inout c, base, member)
+        let acc0 = memberAccess(inout c, base, member)
+        // Sprint 36: first-class `str` members. `.len`/`.bytes` and the
+        // builtin text methods resolve here (kir intercepts the calls);
+        // everything else falls through to memberAccess above.
+        if base.ty == TY_STR && member != 0 {
+            let mname = interner.resolve(member)
+            if strEq(mname, "len") {
+                return pathE(base, TY_USIZE, member, acc0.owner)
+            }
+            if strEq(mname, "bytes") || strEq(mname, "asBytes") {
+                return pathE(base, c.strTy, member, acc0.owner)
+            }
+            if strEq(mname, "isEmpty") || strEq(mname, "startsWith") || strEq(mname, "endsWith") || strEq(mname, "contains") || strEq(mname, "eqIgnoreAsciiCase") {
+                return pathE(base, TY_BOOL, member, acc0.owner)
+            }
+            if strEq(mname, "findByte") {
+                return pathE(base, TY_I32, member, acc0.owner)
+            }
+            if strEq(mname, "trim") || strEq(mname, "sliceBytes") {
+                return pathE(base, TY_STR, member, acc0.owner)
+            }
+        }
+        let acc = acc0
         // Sprint 34/35: sqrt/fma are float-only on SIMD vectors (E0201).
         // memberAccess drops the receiver app type (the callee EInfo
         // carries TY_UNKNOWN for methods), so the check lives here
@@ -926,7 +951,11 @@ func walkExprNode(
                 }
             }
         }
-        if isSlice {
+        if base.ty == TY_STR {
+            // Sprint 36 (RFC-0001 §2.7.1): no direct indexing/slicing of
+            // `str`; go through `.bytes` instead.
+            emitTok(inout c, .DirectUtf8IndexingForbidden, base.sym, bracket)
+        } else if isSlice {
             if !isVague(c, base.ty) && !isSliceable(c, base.ty) {
                 emitTok(inout c, .TypeMismatch, base.sym, bracket)
             }
@@ -1723,6 +1752,10 @@ export func applyBinary(
             lhs.ty,
             rhs.ty
         ) && !compat(inout prog, c, rhs.ty, lhs.ty) {
+            emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        }
+        // Sprint 36: `str` supports equality only, never ordering.
+        if (lhs.ty == TY_STR || rhs.ty == TY_STR) && !strEq(op, "==") && !strEq(op, "!=") {
             emitTok(inout c, .TypeMismatch, lhs.sym, at)
         }
         return boolE()
@@ -4459,6 +4492,16 @@ func walkSwitchNode(
         armLive.push(0)
     }
     let hasWild = false
+    // Sprint 36: string-literal arm texts seen so far (byte spans),
+    // for duplicate-arm detection (E0411).
+    let seenStrStart = List<usize>.new()
+    defer {
+        (move seenStrStart).free()
+    }
+    let seenStrLen = List<usize>.new()
+    defer {
+        (move seenStrLen).free()
+    }
     let seenTrue = false
     let seenFalse = false
     let valueTy = TY_VOID
@@ -4590,6 +4633,35 @@ func walkSwitchNode(
                     }
                     if ps.kind == SP_WILD {
                         armWild = true
+                    }
+                    if ps.kind == SP_STR {
+                        const litTok = c.toks[beforePat]
+                        let dupStr = false
+                        let si: usize = 0
+                        while si < seenStrStart.len() {
+                            if seenStrLen.asSlice()[si] == litTok.len && seenStrStart.asSlice()[si] != litTok.start {
+                                let sa = seenStrStart.asSlice()[si]
+                                let sameBytes = true
+                                let bi: usize = 0
+                                while bi < litTok.len {
+                                    if c.src[sa + bi] != c.src[litTok.start + bi] {
+                                        sameBytes = false
+                                        break
+                                    }
+                                    bi += 1
+                                }
+                                if sameBytes {
+                                    dupStr = true
+                                }
+                            }
+                            si += 1
+                        }
+                        if dupStr {
+                            emitTok(inout c, .UnreachableSwitchArm, 0, beforePat)
+                        } else {
+                            seenStrStart.push(litTok.start)
+                            seenStrLen.push(litTok.len)
+                        }
                     }
                     if ps.kind == SP_BOOL {
                         if ps.lo != 0 {

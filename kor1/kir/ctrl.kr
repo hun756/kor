@@ -253,7 +253,13 @@ import kir.emit {
     stackSlot,
     storePlace,
     storeSlotIdx,
+    strContains,
+    strEndsWith,
+    strEqIgnoreCase,
+    strFindByte,
     strSliceEq,
+    strStartsWith,
+    strTrim,
     thetaState,
     valOf,
     zeroOf,
@@ -5070,6 +5076,113 @@ func simdArgIds(mv: ModView, argListId: u32, inout argIds: List<u32>) ! Alloc {
     }
 }
 
+// Sprint 36: `str`/`Str` builtin methods lower to inline emit
+// helpers (no helper item needs to exist in the program).
+func lowerStrArg(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argIds: List<u32>,
+    idx: usize,
+    wantTy: u32, mv: ModView): u32 ! Alloc {
+    if idx >= argIds.len() {
+        return NO_VAL
+    }
+    let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[idx], wantTy, true, mv)
+    if av.v != NO_VAL {
+        return coerce(inout m, inout c, av, wantTy)
+    }
+    if av.ptr != NO_VAL {
+        return memLoad(inout m, inout c, av.ptr, wantTy)
+    }
+    return NO_VAL
+}
+
+func lowerStrMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let recv = if callee.v != NO_VAL {
+        callee.v
+    } else if callee.ptr != NO_VAL {
+        memLoad(inout m, inout c, callee.ptr, callee.ty)
+    } else {
+        NO_VAL
+    }
+    if recv == NO_VAL {
+        return badE()
+    }
+    if strEq(mname, "bytes") || strEq(mname, "asBytes") {
+        return valE(callee.ty, recv)
+    }
+    if strEq(mname, "isEmpty") {
+        const ln = sliceLen(inout m, inout c, recv)
+        const z = constInt(inout m, inout c, usizeOf(c), 0, 0)
+        const eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ln, z)
+        return valE(boolOf(c), eq)
+    }
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    simdArgIds(mv, argListId, inout argIds)
+    if strEq(mname, "startsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strStartsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "endsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEndsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "contains") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strContains(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "eqIgnoreAsciiCase") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEqIgnoreCase(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "trim") {
+        return valE(callee.ty, strTrim(inout m, inout c, recv))
+    }
+    if strEq(mname, "findByte") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, u8Of(c), mv)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(i32Of(c), strFindByte(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "sliceBytes") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, usizeOf(c), mv)
+        let a1 = lowerStrArg(inout m, inout c, inout interner, argIds, 1, usizeOf(c), mv)
+        if a0 == NO_VAL || a1 == NO_VAL {
+            return badE()
+        }
+        let lenS = sliceLen(inout m, inout c, recv)
+        sliceBoundsCheck(inout m, inout c, a0, a1, lenS, false)
+        let base = elemPtr(inout m, inout c, slicePtr(inout m, inout c, recv), a0, false)
+        let ln2 = binOp(inout m, inout c, KOP_SUB_EXACT, a1, a0, usizeOf(c))
+        return valE(callee.ty, sliceMake(inout m, inout c, base, ln2, u8Of(c), sliceIsMut(m, callee.ty)))
+    }
+    return badE()
+}
+
 func lowerSimdMethodNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -5865,6 +5978,11 @@ func lowerCallNode(
                 )
                 return valE(pty, slicePtr(inout m, inout c, callee.v))
             }
+            // Sprint 36: `.bytes` / `.asBytes` on a u8 slice (incl. `str`)
+            // is the slice value itself.
+            if recvTag == KTY_SLICE && sliceElemOf(m, callee.ty) == u8Of(c) && (strEq(interner.resolve(callee.member), "bytes") || strEq(interner.resolve(callee.member), "asBytes")) {
+                return valE(callee.ty, callee.v)
+            }
         }
         // Sprint 33: Atomic<T> method intercepts (sys.sync owner) emit
         // KOP_ATOMIC_* directly; Thread.spawn emits FuncAddr + extern.
@@ -5894,6 +6012,13 @@ func lowerCallNode(
         let simdish = strEq(gateName, "splat") || strEq(gateName, "zero") || strEq(gateName, "load") || strEq(gateName, "loadUnaligned") || strEq(gateName, "store") || strEq(gateName, "abs") || strEq(gateName, "sqrt") || strEq(gateName, "min") || strEq(gateName, "max") || strEq(gateName, "fma") || strEq(gateName, "cmpEq") || strEq(gateName, "cmpNe") || strEq(gateName, "cmpLt") || strEq(gateName, "cmpLe") || strEq(gateName, "cmpGt") || strEq(gateName, "cmpGe") || strEq(gateName, "select") || strEq(gateName, "bitmask") || strEq(gateName, "extract") || strEq(gateName, "replace") || strEq(gateName, "reduceSum") || strEq(gateName, "reduceMin") || strEq(gateName, "reduceMax") || strEq(gateName, "shuffle4") || strEq(gateName, "lanes")
         if simdish && c.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
             return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+        }
+        // Sprint 36: `str`/`Str` builtin method intercepts. The KIR
+        // receiver type is a u8 slice for both, so the tag + element
+        // check plus the member-name prefilter is the whole gate.
+        let strish = strEq(gateName, "startsWith") || strEq(gateName, "endsWith") || strEq(gateName, "contains") || strEq(gateName, "eqIgnoreAsciiCase") || strEq(gateName, "trim") || strEq(gateName, "findByte") || strEq(gateName, "sliceBytes") || strEq(gateName, "isEmpty") || strEq(gateName, "asBytes")
+        if strish && recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_SLICE && sliceElemOf(m, recvTyA) == u8Of(c) {
+            return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
         }
         if callee.sym != 0 && strEq(interner.resolve(callee.member), "spawn") {
             const tItem = findTypeItem(c, callee.sym)
