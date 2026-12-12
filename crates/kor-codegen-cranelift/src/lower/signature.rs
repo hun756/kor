@@ -106,6 +106,23 @@ pub(super) fn clif_type(
         KirType::F32 => Ok(Some(types::F32)),
         KirType::F64 => Ok(Some(types::F64)),
         KirType::Linear(inner) => clif_type(omega, *inner, pointer_type),
+        KirType::Simd { elem, lanes } => {
+            let elem_ty = omega.types.get(*elem);
+            let clif = match (elem_ty, *lanes) {
+                (Some(KirType::I8 | KirType::U8), 16) => types::I8X16,
+                (Some(KirType::I16 | KirType::U16), 8) => types::I16X8,
+                (Some(KirType::I32 | KirType::U32), 4) => types::I32X4,
+                (Some(KirType::I64 | KirType::U64), 2) => types::I64X2,
+                (Some(KirType::F32), 4) => types::F32X4,
+                (Some(KirType::F64), 2) => types::F64X2,
+                _ => {
+                    return Err(CodegenError::UnsupportedOp(
+                        "invalid SIMD elem/lane combination".into(),
+                    ));
+                }
+            };
+            Ok(Some(clif))
+        }
         KirType::Struct { .. } => Err(CodegenError::UnsupportedOp(
             "aggregate values must be accessed through FieldPtr".into(),
         )),
