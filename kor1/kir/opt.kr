@@ -93,6 +93,34 @@ func resolveAlias(inout alias: List<u32>, v: u32): u32 {
     return root
 }
 
+// Sprint 32C diagnosis: the list1 loops below were natural `for` over a
+// cached slice view inside switch arms with an `inout` accumulator.
+// That exact shape (switch + inout + cached view) is what the stage-1
+// kir mislowered in the 32A `resolveCallGain` incident class: compiled
+// by B1, the optimizer's use-count missed a Call arg, DCE removed the
+// (pure) slice recompose chain, and compaction rewrote the arg to
+// NONE_INDEX (stage3 K0100 in runParse). The loops now go through this
+// helper: hoisted bounds, while form, and a fresh slice read per
+// element — no cached view survives a mutation of the arena.
+func pushList1Values(m: KirModule, start1: usize, cnt1: usize, inout out: List<u32>) ! Alloc {
+    let oi: usize = 0
+    while oi < cnt1 {
+        const at = start1 + oi
+        out.push(m.nodeOperands.asSlice()[at])
+        oi += 1
+    }
+}
+
+func resolveList1Operands(inout m: KirModule, start1: usize, cnt1: usize, inout alias: List<u32>) {
+    let oi: usize = 0
+    while oi < cnt1 {
+        const at = start1 + oi
+        const cur = m.nodeOperands.asSlice()[at]
+        const _ = m.nodeOperands.set(at, resolveAlias(inout alias, cur))
+        oi += 1
+    }
+}
+
 // Appends the *value* operands of `n` (type/lambda/extern/delta/region id
 // fields excluded) to `out`. Arm layout mirrors kir.encode writeOp.
 func operandValues(m: KirModule, idx: u32, inout out: List<u32>) ! Alloc {
@@ -101,31 +129,19 @@ func operandValues(m: KirModule, idx: u32, inout out: List<u32>) ! Alloc {
     switch n.op {
         18 => {
             out.push(n.v1)
-            const ops = m.nodeOperands.asSlice()
-            for i in 0..cnt1 {
-                out.push(ops[n.list1Start.toUsize() + i])
-            }
+            pushList1Values(m, n.list1Start.toUsize(), cnt1, inout out)
         }
         19 => {
-            const ops = m.nodeOperands.asSlice()
-            for i in 0..cnt1 {
-                out.push(ops[n.list1Start.toUsize() + i])
-            }
+            pushList1Values(m, n.list1Start.toUsize(), cnt1, inout out)
         }
         20,
         62,
         80 => {
-            const ops = m.nodeOperands.asSlice()
-            for i in 0..cnt1 {
-                out.push(ops[n.list1Start.toUsize() + i])
-            }
+            pushList1Values(m, n.list1Start.toUsize(), cnt1, inout out)
         }
         79 => {
             out.push(n.v2)
-            const ops = m.nodeOperands.asSlice()
-            for i in 0..cnt1 {
-                out.push(ops[n.list1Start.toUsize() + i])
-            }
+            pushList1Values(m, n.list1Start.toUsize(), cnt1, inout out)
         }
         27,
         30,
@@ -230,35 +246,19 @@ func resolveNodeOperands(inout m: KirModule, idx: u32, inout alias: List<u32>) !
     switch n.op {
         18 => {
             n.v1 = resolveAlias(inout alias, n.v1)
-            const ops = m.nodeOperands.asSlice()
-            for k in 0..cnt1 {
-                const at = start1 + k
-                const _ = m.nodeOperands.set(at, resolveAlias(inout alias, ops[at]))
-            }
+            resolveList1Operands(inout m, start1, cnt1, inout alias)
         }
         19 => {
-            const ops = m.nodeOperands.asSlice()
-            for k in 0..cnt1 {
-                const at = start1 + k
-                const _ = m.nodeOperands.set(at, resolveAlias(inout alias, ops[at]))
-            }
+            resolveList1Operands(inout m, start1, cnt1, inout alias)
         }
         20,
         62,
         80 => {
-            const ops = m.nodeOperands.asSlice()
-            for k in 0..cnt1 {
-                const at = start1 + k
-                const _ = m.nodeOperands.set(at, resolveAlias(inout alias, ops[at]))
-            }
+            resolveList1Operands(inout m, start1, cnt1, inout alias)
         }
         79 => {
             n.v2 = resolveAlias(inout alias, n.v2)
-            const ops = m.nodeOperands.asSlice()
-            for k in 0..cnt1 {
-                const at = start1 + k
-                const _ = m.nodeOperands.set(at, resolveAlias(inout alias, ops[at]))
-            }
+            resolveList1Operands(inout m, start1, cnt1, inout alias)
         }
         27,
         30,
@@ -431,16 +431,13 @@ func slotClassOf(m: KirModule, slotNode: u32, inout escapes: List<u32>, inout re
     if unsafeF.asSlice()[slotNode.toUsize()] != 0 {
         return 0
     }
-    // Class 2 (scalar promotion) is currently disabled: it fires correctly
-    // in a gen33-compiled optimizer but corrupts self-emit (stage3 K0100)
-    // when the same code is compiled by the stage-1 kir — reproduced on
-    // 2026-12-12 with computed-const SSA also disabled, so the miscompile
-    // lives in the optimizer's own lowering, not emit.kr. Dead-store
-    // elimination (class 1) with the corrected operand roles is retained;
-    // cross-region promotion is 32C work.
+    // Class 2 (scalar promotion) — Sprint 32C re-enables this under the
+    // stage2==stage3 fixed-point gate while the K0100 root cause is
+    // diagnosed (see commit history / drift log). Same-region only in
+    // practice so far: cross-region loads/stores mark the slot escaped.
     let elemTy = m.nodes.asSlice()[slotNode.toUsize()].v1
     if isScalarSlotTy(m, elemTy) {
-        return 0
+        return 2
     }
     return 0
 }
