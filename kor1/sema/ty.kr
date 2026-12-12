@@ -40,7 +40,8 @@ export enum TyKind: u8 {
     FnType,
     Closure,
     Poly,
-    Str
+    Str,
+    FieldLens
 }
 
 export struct FnSigRec {
@@ -188,6 +189,8 @@ export class TyPool {
     export unitDimItem: List<u32>
     export unitDimExp: List<i32>
     export fnTypes: List<FnSigRec>
+    // Sprint 37: field-lens chains as flat (ownerItem, fieldIdx) pairs.
+    export lensSteps: List<u32>
     export static func new(): TyPool ! Alloc {
         return TyPool {
             nodes: seedPrimitives(),
@@ -201,7 +204,8 @@ export class TyPool {
             unitDimCount: List<u32>.withCapacity(8),
             unitDimItem: List<u32>.withCapacity(16),
             unitDimExp: List<i32>.withCapacity(16),
-            fnTypes: List<FnSigRec>.withCapacity(8)
+            fnTypes: List<FnSigRec>.withCapacity(8),
+            lensSteps: List<u32>.withCapacity(16)
         }
     }
     export func get(id: TyId): TyNode {
@@ -219,6 +223,74 @@ export class TyPool {
         }
         this.nodes.push(node)
         return (this.nodes.len() - 1).toU32()
+    }
+    // Sprint 37: first-class field lenses. A concrete chain node packs
+    // (startPair << 8) | count in `data` and keeps its leaf TyId in
+    // `inner`; steps live in `lensSteps` as (ownerItem, fieldIdx)
+    // pairs. A template node (declared `FieldLens<T, V>` parameter
+    // type) has count 0 and start 0xFFFFFF; its chain is supplied by
+    // the call-site binding, never by this node.
+    export inout func internFieldLens(leafTy: TyId, stepItems: u32[], stepFields: u32[]): TyId ! Alloc {
+        // Dedup by content so independently walked identical chains
+        // share one TyId (compat relies on node equality).
+        for ni in 0..this.nodes.len {
+            let n0 = this.nodes.asSlice()[ni]
+            if n0.kind != .FieldLens || n0.inner != leafTy {
+                continue
+            }
+            let cnt0 = n0.data & 0xFF
+            if cnt0 != stepItems.len.toU32() {
+                continue
+            }
+            let base0 = (n0.data >> 8) * 2
+            let same = true
+            let si: usize = 0
+            while si < stepItems.len {
+                if this.lensSteps.asSlice()[base0.toUsize() + si * 2] != stepItems[si] || this.lensSteps.asSlice()[base0.toUsize() + si * 2 + 1] != stepFields[si] {
+                    same = false
+                    break
+                }
+                si += 1
+            }
+            if same {
+                return ni.toU32()
+            }
+        }
+        let start = (this.lensSteps.len() / 2).toU32()
+        let i: usize = 0
+        while i < stepItems.len {
+            this.lensSteps.push(stepItems[i])
+            this.lensSteps.push(stepFields[i])
+            i += 1
+        }
+        let count = stepItems.len.toU32()
+        return this.intern(wrappedTy(.FieldLens, leafTy, (start << 8) | count, false))
+    }
+    export inout func internFieldLensTemplate(leafTy: TyId): TyId ! Alloc {
+        return this.intern(wrappedTy(.FieldLens, leafTy, 0xFFFFFF00, false))
+    }
+    export func lensChainLen(id: TyId): u32 {
+        const n = this.get(id)
+        if n.kind != .FieldLens {
+            return 0
+        }
+        return n.data & 0xFF
+    }
+    export func lensStepItem(id: TyId, idx: u32): u32 {
+        const n = this.get(id)
+        let base = (n.data >> 8) * 2 + idx * 2
+        if base.toUsize() + 1 >= this.lensSteps.len() {
+            return NO_ITEM
+        }
+        return this.lensSteps.asSlice()[base.toUsize()]
+    }
+    export func lensStepField(id: TyId, idx: u32): u32 {
+        const n = this.get(id)
+        let base = (n.data >> 8) * 2 + idx * 2 + 1
+        if base.toUsize() >= this.lensSteps.len() {
+            return 0xFFFFFFFF
+        }
+        return this.lensSteps.asSlice()[base.toUsize()]
     }
     func findGenericMatch(baseItemIdx: u32, args: TyId[]): TyId {
         const nodes = this.nodes.asSlice()

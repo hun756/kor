@@ -62,6 +62,7 @@ import kir.ctx {
     findModuleFunc,
     findTypeItem,
     i32Of,
+    i64Of,
     u32Of,
     intLitE,
     isAggregateKir,
@@ -1074,7 +1075,25 @@ func lowerAssign(
         } else if lhs.placeTy != NO_TY && typeTagOf(m, lhs.placeTy) == KTY_SIMD && simdAssignCode(op) != 0xFFFFFFFF {
             res = simdBinary(inout m, inout c, old, b, simdAssignCode(op), lhs.placeTy)
         } else {
-            res = binOp(inout m, inout c, o, old, b, lhs.placeTy)
+            // Sprint 37: float compound assignment uses FADD/FSUB/...
+            // (assignId alone would emit the integer ADD_EXACT).
+            let ptag = typeTagOf(m, lhs.placeTy)
+            let effOp = if ptag == KTY_F32 || ptag == KTY_F64 {
+                if strEq(op, "+=") {
+                    farithId("+")
+                } else if strEq(op, "-=") {
+                    farithId("-")
+                } else if strEq(op, "*=") {
+                    farithId("*")
+                } else if strEq(op, "/=") {
+                    farithId("/")
+                } else {
+                    o
+                }
+            } else {
+                o
+            }
+            res = binOp(inout m, inout c, effOp, old, b, lhs.placeTy)
         }
         memStore(inout m, inout c, lhs.ptr, res)
         return
@@ -2627,6 +2646,59 @@ export func lowerExprNode(
             return valE(rhs.ty, rhs.v)
         }
         return valE(rhs.ty, bitNotOp(inout m, inout c, rhs.v, rhs.ty))
+    }
+    // Sprint 37: field lenses lower to a fixed FieldPtr chain (0-byte
+    // lens value; the chain is re-derived from the lens expression or
+    // from the call-site binding recorded for meta parameters).
+    if kind == NodeKind.LensExpr {
+        return valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0))
+    }
+    if kind == NodeKind.LensAccessExpr {
+        const lbaseId = firstChildOf(mv.nodes, nodeId)
+        if lbaseId == NO_NODE {
+            return badE()
+        }
+        let lensId = nextSiblingOf(mv.nodes, lbaseId)
+        if lensId == NO_NODE {
+            return badE()
+        }
+        let lbase = lowerExprNode(inout m, inout c, inout interner, lbaseId, want, true, mv)
+        let chainTy = lensChainTyOfNode(inout m, inout c, inout interner, lensId, mv)
+        if chainTy == TY_NONE || c.pool.lensChainLen(chainTy) == 0 {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+        let lptr0 = if lbase.ptr != NO_VAL { lbase.ptr } else { lbase.v }
+        let mut0 = lbase.placeMut
+        let agg0 = if lbase.ty != NO_TY && typeTagOf(m, lbase.ty) == KTY_PTR {
+            pointeeOf(m, lbase.ty)
+        } else {
+            lbase.ty
+        }
+        let steps0 = c.pool.lensChainLen(chainTy)
+        let curPtr = lptr0
+        let curAgg = agg0
+        let si0: u32 = 0
+        while si0 < steps0 {
+            let fIdx0 = c.pool.lensStepField(chainTy, si0)
+            let fsema0 = semaFieldTyOf(m, inout c, curAgg, fIdx0)
+            let fTy0 = semaFieldTypeAt(m, c, curAgg, fIdx0)
+            let fp0 = fieldPtr(inout m, inout c, curPtr, fIdx0, mut0)
+            if si0 + 1 == steps0 {
+                if isAggregateKir(m, fTy0) || typeTagOf(m, fTy0) == KTY_ARRAY {
+                    return placeEId(fTy0, fp0, fp0, fTy0, mut0, fsema0)
+                }
+                let loaded0 = memLoad(inout m, inout c, fp0, fTy0)
+                return placeEId(fTy0, loaded0, fp0, fTy0, mut0, fsema0)
+            }
+            curPtr = fp0
+            curAgg = if fTy0 != NO_TY && typeTagOf(m, fTy0) == KTY_PTR {
+                pointeeOf(m, fTy0)
+            } else {
+                fTy0
+            }
+            si0 += 1
+        }
+        return badE()
     }
     if kind == NodeKind.FieldExpr {
         const baseId = firstChildOf(mv.nodes, nodeId)
@@ -5901,6 +5973,151 @@ func lowerLockNode(
     return tail1
 }
 
+// Sprint 37: field-lens support. Chains are re-derived from the
+// lens expression's tokens (root type item + per-step field indices)
+// and interned in the shared TyPool, so they match the sema chains by
+// content. Meta parameters carry their chain through the MonoTable
+// binding recorded at each call site.
+func lensBindKeyOf(c: LCtx, declItem: u32, monoMIdx: u32): u32 {
+    if monoMIdx != NONE_MONO {
+        return 0x80000000 | monoMIdx
+    }
+    return declItem
+}
+
+func lensCurKey(c: LCtx): u32 {
+    if c.mono.curMonoIdx != NONE_MONO {
+        return 0x80000000 | c.mono.curMonoIdx
+    }
+    return c.slots.curItem
+}
+
+func recordLensBinding(inout c: LCtx, key: u32, sym: u32, chainTy: u32) ! Alloc {
+    let keys = c.mono.lensBindKey.asSlice()
+    let syms = c.mono.lensBindSym.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == key && syms[i] == sym {
+            let _ = c.mono.lensBindTy.set(i, chainTy)
+            return
+        }
+    }
+    c.mono.lensBindKey.push(key)
+    c.mono.lensBindSym.push(sym)
+    c.mono.lensBindTy.push(chainTy)
+}
+
+func lookupLensBinding(c: LCtx, key: u32, sym: u32): u32 {
+    let keys = c.mono.lensBindKey.asSlice()
+    let syms = c.mono.lensBindSym.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == key && syms[i] == sym {
+            return c.mono.lensBindTy.asSlice()[i]
+        }
+    }
+    return TY_NONE
+}
+
+func buildLensChainTyKir(
+    inout c: LCtx,
+    nodeId: u32, mv: ModView
+): u32 ! Alloc {
+    let node = mv.nodes[nodeId.toUsize()]
+    let stop = node.firstTok + node.tokCount
+    let rootSym: u32 = 0
+    let fieldSyms = List<u32>.new()
+    defer {
+        (move fieldSyms).free()
+    }
+    let p: usize = node.firstTok
+    while p < stop && p < mv.toks.len {
+        let tk = mv.toks[p]
+        if tk.kind == .Ident || tk.kind == .Keyword {
+            if rootSym == 0 {
+                rootSym = tk.sym
+            } else {
+                fieldSyms.push(tk.sym)
+            }
+        }
+        p += 1
+    }
+    if rootSym == 0 || fieldSyms.len() == 0 {
+        return TY_NONE
+    }
+    let rootItem = findTypeItem(c, rootSym)
+    if rootItem == NO_ITEM {
+        return TY_NONE
+    }
+    let stepItems = List<u32>.new()
+    defer {
+        (move stepItems).free()
+    }
+    let stepFields = List<u32>.new()
+    defer {
+        (move stepFields).free()
+    }
+    let cur0 = rootItem
+    let curItem = cur0
+    let leaf: u32 = TY_NONE
+    let si: usize = 0
+    while si < fieldSyms.len() {
+        let owner = c.items[curItem.toUsize()]
+        let fend = if owner.fieldStart + owner.fieldCount > c.sfields.len {
+            c.sfields.len
+        } else {
+            owner.fieldStart + owner.fieldCount
+        }
+        let found: u32 = 0xFFFFFFFF
+        let fj = owner.fieldStart
+        while fj < fend {
+            if c.sfields.asSlice()[fj].nameSym == fieldSyms.asSlice()[si] {
+                found = fj.toU32()
+                break
+            }
+            fj += 1
+        }
+        if found == 0xFFFFFFFF {
+            return TY_NONE
+        }
+        stepItems.push(curItem)
+        stepFields.push(found - owner.fieldStart.toU32())
+        leaf = c.sfields.asSlice()[found.toUsize()].tyId
+        if si + 1 < fieldSyms.len() {
+            let ft = c.pool.get(applySubst(inout c, leaf))
+            if ft.kind == .Aggregate || ft.kind == .GenericApp {
+                curItem = ft.data
+            } else {
+                return TY_NONE
+            }
+        }
+        si += 1
+    }
+    if leaf == TY_NONE {
+        return TY_NONE
+    }
+    return c.pool.internFieldLens(leaf, stepItems.asSlice(), stepFields.asSlice())
+}
+
+func lensChainTyOfNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lensId: u32, mv: ModView
+): u32 ! Alloc {
+    let lk = mv.nodes[lensId.toUsize()].kind
+    if lk == NodeKind.LensExpr {
+        return buildLensChainTyKir(inout c, lensId, mv)
+    }
+    if lk == NodeKind.IdentExpr {
+        let tk = mv.toks[mv.nodes[lensId.toUsize()].firstTok]
+        let byMono = lookupLensBinding(c, lensCurKey(c), tk.sym)
+        if byMono != TY_NONE {
+            return byMono
+        }
+        return lookupLensBinding(c, c.slots.curItem, tk.sym)
+    }
+    return TY_NONE
+}
+
 func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -7721,6 +7938,33 @@ func collectArgsCountedNode(
     for ai in 0..providedVals.len() {
         let pj = slotParam.asSlice()[ai]
         if pj < 0 {
+            continue
+        }
+        // Sprint 37: meta/lens parameters carry no runtime value; the
+        // chain is bound from the argument expression (or forwarded
+        // from the enclosing binding) and a dummy i64 is pushed.
+        let declParamTy = c.sparams[it.paramStart + pj.toUsize()].tyId
+        let argNode2 = providedVals.asSlice()[ai]
+        let argKind2 = mv.nodes[argNode2.toUsize()].kind
+        if c.pool.get(declParamTy).kind == TyKind.FieldLens || argKind2 == NodeKind.LensExpr {
+            let chainTy2: u32 = TY_NONE
+            if argKind2 == NodeKind.LensExpr {
+                chainTy2 = buildLensChainTyKir(inout c, argNode2, mv)
+            } else if argKind2 == NodeKind.IdentExpr {
+                let tk2 = mv.toks[mv.nodes[argNode2.toUsize()].firstTok]
+                chainTy2 = lookupLensBinding(c, lensCurKey(c), tk2.sym)
+                if chainTy2 == TY_NONE {
+                    chainTy2 = lookupLensBinding(c, c.slots.curItem, tk2.sym)
+                }
+            }
+            if chainTy2 != TY_NONE {
+                recordLensBinding(
+                    inout c,
+                    lensBindKeyOf(c, item, monoMIdx),
+                    c.sparams[it.paramStart + pj.toUsize()].nameSym,
+                    chainTy2)
+            }
+            let _ = slotVals.set(pj.toUsize(), valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0)))
             continue
         }
         let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, pj.toUsize())
