@@ -1,0 +1,134 @@
+// #expect_result(42)
+@profile(.native)
+module main
+
+import sys.sync { Channel, Mutex, Thread }
+
+// Sprint 41 (RFC-0007 S2.4): bounded MPMC channel — two producers
+// push PER values each through a capacity-bounded ring while two
+// consumers drain it; after close() the drained stream must match
+// the exact expected sum and count. A single-threaded probe first
+// pins down trySend/tryRecv full/empty edges.
+meta const CHAN_CAP: usize = 8
+meta const PER_PRODUCER: i32 = 250
+meta const PRODUCERS: i64 = 2
+meta const CONSUMERS: i32 = 2
+meta const EXPECTED_COUNT: i64 = 500
+meta const PROBE_FIRST: i64 = 10
+meta const PROBE_SECOND: i64 = 20
+meta const PROBE_THIRD: i64 = 30
+
+export class ChanShared {
+    export ch: Channel<i64>
+    export sum: Mutex<i64, rank: 10>
+    export received: Mutex<i64, rank: 10>
+}
+
+func producer(inout a: ChanShared) ! Thread + Alloc {
+    for i in 0..PER_PRODUCER {
+        a.ch.send(i.toI64())
+    }
+}
+
+func consumer(inout a: ChanShared) ! Thread + Alloc {
+    loop {
+        if const got = a.ch.recv() {
+            lock (s = a.sum) {
+                s += got
+            }
+            lock (c = a.received) {
+                c += 1
+            }
+            continue
+        }
+        return
+    }
+}
+
+func main(): i32 ! Thread + Alloc {
+    let probe = Channel<i64>.bounded(2)
+    if !probe.trySend(PROBE_FIRST) {
+        return -1
+    }
+    if !probe.trySend(PROBE_SECOND) {
+        return -2
+    }
+    if probe.trySend(PROBE_THIRD) {
+        return -3
+    }
+    if probe.len() != 2 {
+        return -4
+    }
+    if const first = probe.tryRecv() {
+        if first != PROBE_FIRST {
+            return -5
+        }
+    } else {
+        return -6
+    }
+    probe.send(PROBE_THIRD)
+    if const second = probe.recv() {
+        if second != PROBE_SECOND {
+            return -7
+        }
+    } else {
+        return -8
+    }
+    if const third = probe.recv() {
+        if third != PROBE_THIRD {
+            return -9
+        }
+    } else {
+        return -10
+    }
+    if probe.isClosed() {
+        return -11
+    }
+    probe.close()
+    if !probe.isClosed() {
+        return -12
+    }
+    if const none = probe.tryRecv() {
+        return -13
+    }
+
+    let expectedSum: i64 = 0
+    for i in 0..PER_PRODUCER {
+        expectedSum += i.toI64()
+    }
+    expectedSum *= PRODUCERS
+
+    let shared = ChanShared {
+        ch: Channel<i64>.bounded(CHAN_CAP),
+        sum: Mutex<i64, rank: 10>.new(0),
+        received: Mutex<i64, rank: 10>.new(0)
+    }
+    let c1 = Thread.spawn(consumer, shared)
+    let c2 = Thread.spawn(consumer, shared)
+    let p1 = Thread.spawn(producer, shared)
+    let p2 = Thread.spawn(producer, shared)
+    if !(move p1).join() {
+        return -14
+    }
+    if !(move p2).join() {
+        return -15
+    }
+    shared.ch.close()
+    if !(move c1).join() {
+        return -16
+    }
+    if !(move c2).join() {
+        return -17
+    }
+    lock (n = shared.received) {
+        if n != EXPECTED_COUNT {
+            return -18
+        }
+    }
+    lock (s = shared.sum) {
+        if s != expectedSum {
+            return -19
+        }
+    }
+    return 42
+}

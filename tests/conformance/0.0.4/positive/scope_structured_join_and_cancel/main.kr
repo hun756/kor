@@ -1,0 +1,98 @@
+// #expect_result(42)
+@profile(.native)
+module main
+
+import sys.sync { CancelToken, Mutex, TaskScope, Thread }
+
+// Sprint 41 (RFC-0007 S2.1.2): `scope (s)` binds a fresh TaskScope;
+// joinAll is guaranteed on exit, and a throw out of the block runs
+// cancel() before joinAll so workers observe CancelToken and stop.
+meta const WORKERS: i32 = 4
+meta const WORK_ITERS: i32 = 50
+meta const EXPECTED_HITS: i64 = 200
+meta const SLEEPER_MAX_ITERS: i32 = 100000
+
+enum TxErr {
+    Fail
+}
+
+export class ScopeArg {
+    export hits: Mutex<i64, rank: 10>
+    export sawCancel: Mutex<i64, rank: 10>
+    export token: CancelToken
+}
+
+func worker(inout arg: ScopeArg) ! Thread + Alloc {
+    for i in 0..WORK_ITERS {
+        if arg.token.isCancelled() {
+            return
+        }
+        lock (h = arg.hits) {
+            h += 1
+        }
+        Thread.yieldNow()
+    }
+}
+
+func sleeper(inout arg: ScopeArg) ! Thread + Alloc {
+    for i in 0..SLEEPER_MAX_ITERS {
+        if arg.token.isCancelled() {
+            lock (sc = arg.sawCancel) {
+                sc += 1
+            }
+            return
+        }
+        Thread.yieldNow()
+    }
+}
+
+func runThrowScope(inout arg: ScopeArg) ! TxErr + Thread + Alloc {
+    scope (s) {
+        arg.token = s.token()
+        s.spawn(sleeper, arg)
+        throw TxErr.Fail
+    }
+    return 0
+}
+
+func main(): i32 ! Thread + Alloc {
+    // NOTE: the mutexes are constructed inline in the struct literal
+    // (a pre-built class binding stored into a field copies its place
+    // image instead of sharing the object — see Sprint 41 report).
+    let arg = ScopeArg {
+        hits: Mutex<i64, rank: 10>.new(0),
+        sawCancel: Mutex<i64, rank: 10>.new(0),
+        token: CancelToken.new(raw {
+            ptrNull<u64>()
+        })
+    }
+    scope (s) {
+        arg.token = s.token()
+        s.spawn(worker, arg)
+        s.spawn(worker, arg)
+        s.spawn(worker, arg)
+        s.spawn(worker, arg)
+    }
+    lock (h = arg.hits) {
+        if h != EXPECTED_HITS {
+            return -1
+        }
+    }
+    let arg2 = ScopeArg {
+        hits: Mutex<i64, rank: 10>.new(0),
+        sawCancel: Mutex<i64, rank: 10>.new(0),
+        token: CancelToken.new(raw {
+            ptrNull<u64>()
+        })
+    }
+    // The throw exits the scope (cancel + joinAll run inside
+    // runThrowScope); the catch absorbs the error here. The proof of
+    // cancellation is the sleeper's sawCancel increment below.
+    const _ = runThrowScope(arg2) catch (err) => 7
+    lock (sc = arg2.sawCancel) {
+        if sc != 1 {
+            return -3
+        }
+    }
+    return 42
+}
