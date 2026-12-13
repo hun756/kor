@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.check
 
-import hir.types { BF_MSB, FN_INIT, FN_OVERRIDE, FN_VIRTUAL, HirItemKind, LAYOUT_BITFIELD, MOD_FINAL, MOD_OPEN, MOD_PINNED, MOD_SEALED }
+import hir.types { BF_MSB, FN_INIT, FN_OVERRIDE, FN_VIRTUAL, HirItemKind, ISO_LOCK_SYM, LAYOUT_BITFIELD, MOD_FINAL, MOD_ISOLATED, MOD_OPEN, MOD_PINNED, MOD_SEALED, Visibility }
 
 import sema.diag {
     DiagKind,
@@ -3178,7 +3178,7 @@ export func resolveAllSignatures(
     }
 }
 
-// Orthogonal ClassMod validity matrix (RFC-0004 §2.1, Sprint 31; extracted
+// Orthogonal ClassMod validity matrix (RFC-0004 S2.1, Sprint 31; extracted
 // as its own function in Sprint 32A after the resolveCallGain bucket
 // nameSym re-check root-cause fix): open/sealed/final are mutually
 // exclusive (at most one), linear classes are implicitly final
@@ -3207,11 +3207,11 @@ func checkClassMods(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
                 bad = true
             }
         } else if it.kind == HirItemKind.Struct || it.kind == HirItemKind.ViewStruct {
-            if (mods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN)) != 0 {
+            if (mods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN | MOD_ISOLATED)) != 0 {
                 bad = true
             }
         } else if it.kind == HirItemKind.SealedStruct {
-            if (mods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN)) != 0 {
+            if (mods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN | MOD_ISOLATED)) != 0 {
                 bad = true
             }
         }
@@ -3223,6 +3223,69 @@ func checkClassMods(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
                     tokStart: it.tokStart
                     tokLen: 0,
                 })
+        }
+    }
+}
+
+// Sprint 41 (RFC-0007 S2.3.3): isolated class state must never escape
+// the actor lock. Declaration-level half of E0604 IsolatedStateEscape
+// (the body-level half — external field access and re-entrant export
+// calls — lives in sema.body), split into single-loop helpers:
+//   (A) no export field on an isolated class (state leaves only
+//       through locked export methods);
+//   (C) no raw-pointer return from any method of an isolated class
+//       (a T*/T ro* result can alias the private state).
+func checkIsolatedClasses(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    checkIsolatedExportFields(prog, inout diags)
+    checkIsolatedPtrReturns(prog, inout diags)
+}
+
+func checkIsolatedExportFields(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) && (it.classMods & MOD_ISOLATED) != 0 {
+            checkIsolatedFieldsOf(prog, it, inout diags)
+        }
+    }
+}
+
+func checkIsolatedFieldsOf(prog: SemaProgram, it: SemaItem, inout diags: List<SemaDiag>) ! Alloc {
+    let fend: usize = it.fieldStart + it.fieldCount
+    let f: usize = it.fieldStart
+    while f < fend {
+        let fld = prog.fields.asSlice()[f]
+        let badField: bool = fld.vis == Visibility.Export && fld.nameSym != ISO_LOCK_SYM
+        if badField {
+            diags.push(SemaDiag {
+                    kind: .IsolatedStateEscape,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: fld.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0,
+                })
+        }
+        f += 1
+    }
+}
+
+func checkIsolatedPtrReturns(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    for i in 0..prog.items.len() {
+        let mit = prog.items.asSlice()[i]
+        if mit.kind == HirItemKind.Func && mit.ownerItemIdx != NO_ITEM && mit.ownerItemIdx.toUsize() < prog.items.len() {
+            let owner = prog.items.asSlice()[mit.ownerItemIdx.toUsize()]
+            let isPtrRet: bool = false
+            if mit.retTy != TY_NONE && mit.retTy != TY_UNKNOWN {
+                isPtrRet = prog.pool.get(mit.retTy).kind == TyKind.Ptr
+            }
+            if (owner.classMods & MOD_ISOLATED) != 0 && isPtrRet {
+                diags.push(SemaDiag {
+                        kind: .IsolatedStateEscape,
+                        modSym: modSymOfItem(prog, mit),
+                        subjectSym: mit.nameSym,
+                        tokStart: mit.tokStart,
+                        tokLen: 0,
+                    })
+            }
         }
     }
 }
@@ -3250,12 +3313,13 @@ export func checkWorkspace(
     checkSimdSpecs(inout prog, inout interner, inout diags)
     nameFieldDefaults(inout prog, inout interner)
     checkLayouts(inout prog, inout interner, inout diags)
-    // Mixins expand first (Sprint 31 §2.5): inheritance flattening must copy
+    // Mixins expand first (Sprint 31 S2.5): inheritance flattening must copy
     // the superclass's full field span including its mixin-appended fields,
     // otherwise derived layouts miss the base mixin prefix entirely.
     expandMixinsAndExtends(inout prog, inout interner, inout diags)
     checkClassMods(prog, inout diags)
     expandInheritanceAndVTables(inout prog, inout interner, inout diags)
+    checkIsolatedClasses(prog, inout diags)
     checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)

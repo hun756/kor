@@ -1,7 +1,7 @@
 @profile(.native)
 module kir.drop
 
-import hir.types { HirItemKind }
+import hir.types { HirItemKind, ISO_LOCK_SYM, MOD_ISOLATED }
 
 import kir.ctx {
     EVal,
@@ -15,10 +15,12 @@ import kir.ctx {
     boolOf,
     enumVariantBase,
     enumVariantFieldCount,
+    externSigOf,
     lambdaOf,
     listPut,
     loopTop,
     methodItemOf,
+    scalarOf,
     slotAuxOf,
     slotP,
     thisOf,
@@ -31,6 +33,7 @@ import kir.emit {
     allocSlotIdx,
     beginStateRegion,
     boolAnd,
+    callExtern,
     callRet,
     castPtr,
     cmpOp,
@@ -40,6 +43,7 @@ import kir.emit {
     endRegion,
     fieldPtr,
     gammaVoid,
+    internFnSig,
     loadSlotIdx,
     memLoad,
     optionIsSome,
@@ -63,9 +67,11 @@ import kir.tymap {
 }
 
 import kir.types {
+    KCC_C,
     KOP_CMP_EQ,
     KOP_ELEM_PTR,
     KOP_FIELD_PTR,
+    KTY_U64,
     KirModule,
     NONE_INDEX,
 }
@@ -293,6 +299,50 @@ export func ownedDisarmSym(inout m: KirModule, inout c: LCtx, sym: u32) ! Alloc 
     }
 }
 
+// Sprint 41: kor_rt_mutex_free emission for isolated-class drops.
+// Mirrors kir.ctrl's syncExternIdx/emitSyncMutexCall registration
+// (kir.drop cannot import kir.ctrl without a cycle).
+func emitIsoMutexFree(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    handle: u32
+) ! Alloc {
+    if handle == NO_VAL {
+        return
+    }
+    let nameSym = interner.intern("kor_rt_mutex_free")
+    let found = m.externFind(nameSym)
+    let idx: u32 = found
+    if idx == NONE_INDEX {
+        let ps = List<u32>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.push(scalarOf(c, KTY_U64))
+        ps.push(c.kState)
+        let rs = List<u32>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.push(voidOf(c))
+        rs.push(c.kState)
+        let sig = internFnSig(inout m, ps, rs)
+        idx = m.externIntern(nameSym, sig, KCC_C)
+    }
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(handle)
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
 func dropFieldTy(inout c: LCtx, declTy: TyId, subst: TyId[]): TyId ! Alloc {
     if subst.len == 0 {
         return declTy
@@ -454,6 +504,26 @@ export func emitDropValue(
                 )
                 dItem = c.items[dItem.toUsize()].superItemIdx
                 dHops += 1
+            }
+        }
+        // Sprint 41: free the hidden actor mutex of an isolated class
+        // after the user destroy chain, before field drops.
+        if itemKind == HirItemKind.Class && (c.items[item.toUsize()].classMods & MOD_ISOLATED) != 0 {
+            let isoIt = c.items[item.toUsize()]
+            let isoEnd = if isoIt.fieldStart + isoIt.fieldCount > c.sfields.len {
+                c.sfields.len
+            } else {
+                isoIt.fieldStart + isoIt.fieldCount
+            }
+            for fIso in isoIt.fieldStart..isoEnd {
+                if c.sfields[fIso].nameSym == ISO_LOCK_SYM {
+                    let fpIso = fieldPtr(inout m, inout c, ptr, (fIso - isoIt.fieldStart).toU32(), true)
+                    if fpIso != NO_VAL {
+                        let hvIso = memLoad(inout m, inout c, fpIso, scalarOf(c, KTY_U64))
+                        emitIsoMutexFree(inout m, inout c, inout interner, hvIso)
+                    }
+                    break
+                }
             }
         }
         const it = c.items[item.toUsize()]

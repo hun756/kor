@@ -2,6 +2,7 @@
 module sema.body
 
 import hir.types {
+    FN_DESTROY,
     FN_INIT,
     FN_ITER,
     FN_OVERRIDE,
@@ -10,6 +11,7 @@ import hir.types {
     FN_VIRTUAL,
     HirItemKind,
     LAYOUT_PACKED,
+    MOD_ISOLATED,
     MOD_OPEN,
     MOD_SEALED,
     Visibility,
@@ -811,7 +813,7 @@ func walkExprNode(
             node.firstTok
         }
         let calleeItem = resolveCallee(c, callee)
-        // Sprint 31 §1.1: inside `init`, a virtual/override call on `this`
+        // Sprint 31 S1.1: inside `init`, a virtual/override call on `this`
         // is always E0324 (the dynamic type is not yet constructed), even
         // once every field is assigned; and passing `this` to a thin/poly/
         // pointer parameter of an open/sealed class escapes the half-built
@@ -868,6 +870,28 @@ func walkExprNode(
                             emitTok(inout c, .OverlappingViewAccess, rmember, node.firstTok)
                         }
                     }
+                }
+            }
+        }
+        // Sprint 41 (RFC-0007 S2.3.3): E0604 rule D — an export method of
+        // an isolated class runs under the actor lock, so calling
+        // another (or the same) export method on the same `this` would
+        // re-enter the non-reentrant mutex. Private helpers do not lock
+        // and stay legal callees.
+        if calleeItem != NO_ITEM && calleeItem.toUsize() < c.items.len && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+            let cur41 = c.items[c.itemIdx.toUsize()]
+            let cal41 = c.items[calleeItem.toUsize()]
+            if cur41.vis == .Export && cur41.ownerItemIdx != NO_ITEM && cur41.ownerItemIdx.toUsize() < c.items.len && (c.items[cur41.ownerItemIdx.toUsize()].classMods & MOD_ISOLATED) != 0 && cal41.vis == .Export && cal41.ownerItemIdx == cur41.ownerItemIdx && !cal41.isStatic && (cal41.fnFlags & (FN_INIT | FN_DESTROY)) == 0 {
+                let recv41: bool = c.nodes[calleeId.toUsize()].kind != NodeKind.FieldExpr
+                if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+                    let fr41 = firstChildOf(c.nodes, calleeId)
+                    if fr41 != NO_NODE {
+                        let fk41 = c.nodes[fr41.toUsize()].kind
+                        recv41 = fk41 == NodeKind.ThisExpr || (fk41 == NodeKind.IdentExpr && c.toks[c.nodes[fr41.toUsize()].firstTok].sym == c.thisSym)
+                    }
+                }
+                if recv41 {
+                    emitTok(inout c, .IsolatedStateEscape, callee.member, node.firstTok)
                 }
             }
         }
@@ -1049,6 +1073,16 @@ func walkExprNode(
             }
         }
         let acc = acc0
+        // Sprint 41 (RFC-0007 S2.3.3): E0604 rule B — a field of an
+        // isolated class may only be touched through `this` inside the
+        // class itself; any external `obj.field` read/write escapes the
+        // actor lock. Method (and prop) names are not fields and pass.
+        if acc.owner != NO_ITEM && acc.owner.toUsize() < c.items.len && member != 0 && (c.items[acc.owner.toUsize()].classMods & MOD_ISOLATED) != 0 {
+            let recvIsOwnThis = base.bare && base.sym == c.thisSym && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && c.items[c.itemIdx.toUsize()].ownerItemIdx == acc.owner
+            if !recvIsOwnThis && thisFieldIndexOf(c, acc.owner, member) != NO_ITEM {
+                emitTok(inout c, .IsolatedStateEscape, member, node.firstTok)
+            }
+        }
         // Sprint 34/35: sqrt/fma are float-only on SIMD vectors (E0201).
         // memberAccess drops the receiver app type (the callee EInfo
         // carries TY_UNKNOWN for methods), so the check lives here
@@ -1188,7 +1222,7 @@ func walkExprNode(
             }
         }
         if base.ty == TY_STR {
-            // Sprint 36 (RFC-0001 §2.7.1): no direct indexing/slicing of
+            // Sprint 36 (RFC-0001 S2.7.1): no direct indexing/slicing of
             // a `str` value; go through `.bytes` instead. String
             // literals are exempt: slicing literal text is the corpus
             // idiom (subslices/ergonomics fixtures).
@@ -3402,7 +3436,7 @@ func lockBindingNameSym(c: BCtx, fromTok: usize, exprFirstTok: usize): u32 {
     return 0
 }
 
-// `lock (a = m1, b = m2) { ... }` (Sprint 33, RFC-0007 §2.3): each
+// `lock (a = m1, b = m2) { ... }` (Sprint 33, RFC-0007 S2.3): each
 // binding expression must be a `sys.sync.Mutex<T, rank: R>`; its rank
 // must exceed the currently held rank (E0601 direct order), ranks are
 // recorded into the per-item direct minimum for the transitive
@@ -3502,6 +3536,54 @@ func lockResolveMutexTy(
         }
     }
     return e.ty
+}
+
+// Sprint 41 (RFC-0007 S2.1.2): `scope (s) { ... }` binds `s` to a fresh
+// sys.sync TaskScope for the block. kir lowers the statement and
+// guarantees joinAll on every exit (cancel + joinAll when the block
+// throws); sema only needs the name in scope with the TaskScope type
+// so `s.spawn(...)` resolves like any other method call.
+func walkScopeNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32
+): SRes ! Alloc {
+    const node = c.nodes[stmtId.toUsize()]
+    let nameSym: u32 = 0
+    let nameTok: usize = node.firstTok
+    {
+        let ti = node.firstTok + 1
+        let stop = node.firstTok + node.tokCount
+        while ti < stop && ti < c.toks.len {
+            if tokIs(c.src, c.toks, ti, "(") {
+                let ni = firstSigTok(c, ti + 1, stop)
+                if ni < stop && ni < c.toks.len && c.toks[ni].kind == TokKind.Ident {
+                    nameSym = c.toks[ni].sym
+                    nameTok = ni
+                }
+                break
+            }
+            ti += 1
+        }
+    }
+    if nameSym != 0 {
+        let tsSym = interner.intern("TaskScope")
+        let tsItem = findNamed(c, tsSym, true)
+        if tsItem == NO_ITEM {
+            emitTok(inout c, .UnresolvedImport, tsSym, node.firstTok)
+            bindLocal(inout c, nameSym, TY_UNKNOWN, true, .Local, c.toks[nameTok].start)
+        } else {
+            let tsTy: TyId = prog.pool.intern(namedTy(.Aggregate, tsItem))
+            refreshPool(inout prog, inout c)
+            bindLocal(inout c, nameSym, tsTy, true, .Local, c.toks[nameTok].start)
+        }
+    }
+    const blockId = findChildKind(c.nodes, stmtId, NodeKind.Block)
+    if blockId == NO_NODE {
+        return SRes { ty: TY_NONE, diverges: false }
+    }
+    return walkBlockNode(inout prog, inout interner, inout c, blockId)
 }
 
 func walkLockNode(
@@ -3701,7 +3783,7 @@ func syncChecksAtCall(
 }
 
 // Transitive minLockRank fixpoint + E0601 for calls made under a held
-// lock (RFC-0007 §2.3.1): minLockRank[f] = min(direct[f], min over
+// lock (RFC-0007 S2.3.1): minLockRank[f] = min(direct[f], min over
 // callees g of minLockRank[g]); a callsite under held rank H violates
 // when the callee's transitive minimum is in (0, H].
 export func checkLockRankCalls(inout prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
@@ -3852,6 +3934,9 @@ func walkStmtNode(
     }
     if kind == NodeKind.GuardStmt {
         return walkGuardNode(inout prog, inout interner, inout c, stmtId)
+    }
+    if kind == NodeKind.ScopeStmt {
+        return walkScopeNode(inout prog, inout interner, inout c, stmtId)
     }
     if kind == NodeKind.LockStmt {
         return walkLockNode(inout prog, inout interner, inout c, stmtId)

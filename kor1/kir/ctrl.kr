@@ -33,8 +33,11 @@ import kir.ctx {
     deferBindAt,
     deferEndAt,
     deferKindAt,
+    DEFER_SCOPE_NODE,
     deferLockHandleAt,
     deferMark,
+    deferPushScopeVal,
+    deferScopeAt,
     deferNodeAt,
     deferPop,
     deferPush,
@@ -424,7 +427,7 @@ import kir.fmt {
     lowerFmtLiteral,
 }
 
-import hir.types { BF_BIG_ENDIAN, FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, LAYOUT_BITFIELD, LAYOUT_PACKED, MOD_OPEN, MOD_SEALED, Visibility }
+import hir.types { BF_BIG_ENDIAN, FN_DESTROY, FN_INIT, FN_PROP_GET, FN_PROP_YIELD, HirItemKind, ISO_LOCK_SYM, LAYOUT_BITFIELD, LAYOUT_PACKED, MOD_ISOLATED, MOD_OPEN, MOD_SEALED, Visibility }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -1281,6 +1284,43 @@ func runCondition(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
     return run
 }
 
+// Sprint 41: direct no-arg void method call on a TaskScope place
+// (cancel/joinAll from structured-scope cleanup). Mono is not needed:
+// TaskScope is a plain sys.sync class reached through its item.
+func callScopeMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ownerItem: u32,
+    scopePtr: u32,
+    name: Str
+) ! Alloc {
+    if ownerItem == NO_ITEM || scopePtr == NO_VAL {
+        return
+    }
+    let mit = methodItemOf(c, ownerItem, interner.intern(name))
+    if mit == NO_ITEM {
+        return
+    }
+    let lam = lambdaOf(c, mit)
+    if lam == NO_VAL {
+        return
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(scopePtr)
+    vals.push(c.state)
+    // joinAll returns the joined count (i32); cancel returns void.
+    let retTyS: u32 = voidOf(c)
+    if strEq(name, "joinAll") {
+        retTyS = i32Of(c)
+    }
+    const node = callRet(inout m, inout c, lam, vals, retTyS)
+    c.state = valOf(inout m, node, 1)
+}
+
 func emitDefers(
     inout m: KirModule,
     inout c: LCtx,
@@ -1298,6 +1338,14 @@ func emitDefers(
         const lockVal = deferLockHandleAt(c, i)
         if lockVal != NO_VAL {
             emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockVal)
+            continue
+        }
+        const scopePtrD = deferScopeAt(c, i)
+        if scopePtrD != NO_VAL {
+            if runErr {
+                callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "cancel")
+            }
+            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "joinAll")
             continue
         }
         if dnode == NO_NODE {
@@ -1353,6 +1401,11 @@ func becomeCleanupAll(
         const lockValB = deferLockHandleAt(c, i)
         if lockValB != NO_VAL {
             emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockValB)
+            continue
+        }
+        const scopePtrB = deferScopeAt(c, i)
+        if scopePtrB != NO_VAL {
+            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrB, "joinAll")
             continue
         }
         if dnode == NO_NODE {
@@ -2381,6 +2434,15 @@ func lowerStmtNode(
     }
     if kind == NodeKind.SwitchExpr {
         return lowerSwitchNode(
+            inout m,
+            inout c,
+            inout interner,
+            stmtId,
+            want,
+            exprPos, mv)
+    }
+    if kind == NodeKind.ScopeStmt {
+        return lowerScopeNode(
             inout m,
             inout c,
             inout interner,
@@ -4812,6 +4874,107 @@ func syncExternIdx(
     return m.externIntern(nameSym, sig, KCC_C)
 }
 
+// Sprint 41 (RFC-0007 S2.3.3): hidden actor-lock field index of an
+// isolated class (the trailing ISO_LOCK_SYM sentinel field sema
+// appends), or NO_ITEM when the class is not isolated.
+func isoLockFieldIndexOf(c: LCtx, ownerItem: u32): u32 {
+    if ownerItem == NO_ITEM || ownerItem.toUsize() >= c.items.len {
+        return NO_ITEM
+    }
+    let it = c.items[ownerItem.toUsize()]
+    let fend = if it.fieldStart + it.fieldCount > c.sfields.len {
+        c.sfields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..fend {
+        if c.sfields[f].nameSym == ISO_LOCK_SYM {
+            return (f - it.fieldStart).toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+func emitMutexNewVal(inout m: KirModule, inout c: LCtx, inout interner: Interner): u32 ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    const idx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_mutex_new", scalarOf(c, KTY_U64), ps)
+    if idx == NONE_INDEX {
+        return NO_VAL
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    return callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Sprint 41: at function-body entry for isolated-class methods.
+// FN_INIT creates the actor mutex; every non-static export method
+// (inout included) locks it and rides the defer stack so all exits
+// (return, throw, fallthrough via isoLockExit) unlock exactly once.
+// Returns the defer mark to hand to isoLockExit, or 0xFFFFFFFF when
+// the function must not lock (non-isolated owner, private helper,
+// static, destroy/init, prop-yield inline).
+export func isoLockEnter(inout m: KirModule, inout c: LCtx, inout interner: Interner, thisPtrVal: u32): u32 ! Alloc {
+    const noLock: u32 = 0xFFFFFFFF
+    const curItem = c.slots.curItem
+    if curItem == NO_ITEM || curItem.toUsize() >= c.items.len || thisPtrVal == NO_VAL {
+        return noLock
+    }
+    let it = c.items[curItem.toUsize()]
+    let owner = it.ownerItemIdx
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len || it.isStatic {
+        return noLock
+    }
+    if (c.items[owner.toUsize()].classMods & MOD_ISOLATED) == 0 {
+        return noLock
+    }
+    if (it.fnFlags & FN_PROP_YIELD) != 0 || (it.fnFlags & FN_DESTROY) != 0 {
+        return noLock
+    }
+    let fIdx = isoLockFieldIndexOf(c, owner)
+    if fIdx == NO_ITEM {
+        return noLock
+    }
+    let fp = fieldPtr(inout m, inout c, thisPtrVal, fIdx, true)
+    if fp == NO_VAL {
+        return noLock
+    }
+    if (it.fnFlags & FN_INIT) != 0 {
+        let hv = emitMutexNewVal(inout m, inout c, inout interner)
+        if hv != NO_VAL {
+            memStore(inout m, inout c, fp, hv)
+        }
+        return noLock
+    }
+    if it.vis != Visibility.Export {
+        return noLock
+    }
+    let handle = memLoad(inout m, inout c, fp, scalarOf(c, KTY_U64))
+    if handle == NO_VAL {
+        return noLock
+    }
+    let dmark = deferMark(c)
+    emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_lock", handle)
+    deferPushLockVal(inout c, handle)
+    return dmark
+}
+
+export func isoLockExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView) ! Alloc {
+    if dmark == 0xFFFFFFFF {
+        return
+    }
+    if c.defers.deferCount > dmark {
+        emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+        deferPop(inout c, dmark)
+    }
+}
+
 func emitSyncMutexCall(
     inout m: KirModule,
     inout c: LCtx,
@@ -5676,6 +5839,134 @@ func lowerAtomicMethodNode(
     return badE()
 }
 
+// Sprint 41: `s.spawn(entryIdent, arg)` on a TaskScope. Identical
+// spawn emission to lowerThreadSpawnNode, plus handle registration.
+func lowerScopeSpawnNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    scopeItem: u32,
+    argListId: u32, mv: ModView): EVal ! Alloc {
+    if argListId == NO_NODE {
+        return badE()
+    }
+    let a0raw = firstChildOf(mv.nodes, argListId)
+    if a0raw == NO_NODE {
+        return badE()
+    }
+    const a0 = if mv.nodes[a0raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a0raw)
+    } else {
+        a0raw
+    }
+    const a1raw = nextSiblingOf(mv.nodes, a0raw)
+    if a1raw == NO_NODE {
+        return badE()
+    }
+    const a1 = if mv.nodes[a1raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a1raw)
+    } else {
+        a1raw
+    }
+    const n0 = mv.nodes[a0.toUsize()]
+    let wSym: u32 = 0
+    {
+        let i = n0.firstTok
+        while i < n0.firstTok + n0.tokCount && i < mv.toks.len {
+            if mv.toks[i].kind == TokKind.Ident || mv.toks[i].kind == TokKind.Keyword {
+                wSym = mv.toks[i].sym
+                break
+            }
+            i += 1
+        }
+    }
+    if wSym == 0 {
+        return badE()
+    }
+    let wItem = NO_ITEM
+    for mi in 0..c.mods.len {
+        const hit = findModuleFunc(c, mi.toU32(), wSym)
+        if hit != NO_ITEM {
+            wItem = hit
+            break
+        }
+    }
+    if wItem == NO_ITEM {
+        return badE()
+    }
+    let substE = List<u32>.new()
+    defer {
+        (move substE).free()
+    }
+    const mono = ensureMonoFreeFunc(inout m, inout c, wItem, substE.asSlice(), inout interner)
+    if mono == NONE_MONO {
+        return badE()
+    }
+    const lam = c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+    const ctxE = lowerExprNode(inout m, inout c, inout interner, a1, NO_TY, true, mv)
+    const ctxV = if ctxE.ty != NO_TY && typeTagOf(m, ctxE.ty) == KTY_PTR && ctxE.v != NO_VAL {
+        ctxE.v
+    } else if ctxE.ptr != NO_VAL {
+        ctxE.ptr
+    } else {
+        ctxE.v
+    }
+    if ctxV == NO_VAL {
+        return badE()
+    }
+    const ptrTy = internPtr(inout m, scalarOf(c, KTY_U8), false)
+    const addrV = funcAddr(inout m, inout c, lam, ptrTy)
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(ptrTy)
+    ps.push(ptrTy)
+    const extIdx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_thread_spawn", scalarOf(c, KTY_U64), ps)
+    if extIdx == NONE_INDEX {
+        return badE()
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    const ctxPtrTy = internPtr(inout m, scalarOf(c, KTY_U8), true)
+    args.push(addrV)
+    args.push(castPtr(inout m, inout c, ctxV, ctxPtrTy))
+    args.push(c.state)
+    const sig = externSigOf(m, extIdx)
+    const rawHandle = callExtern(inout m, inout c, extIdx, args, sig)
+    let recvPtrS = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_PTR {
+        callee.v
+    } else if callee.ptr != NO_VAL {
+        callee.ptr
+    } else {
+        callee.v
+    }
+    if recvPtrS == NO_VAL {
+        return badE()
+    }
+    let pushItem = methodItemOf(c, scopeItem, interner.intern("__pushHandle"))
+    if pushItem == NO_ITEM {
+        return badE()
+    }
+    let pushLam = lambdaOf(c, pushItem)
+    if pushLam == NO_VAL {
+        return badE()
+    }
+    let pvals = List<u32>.new()
+    defer {
+        (move pvals).free()
+    }
+    pvals.push(recvPtrS)
+    pvals.push(rawHandle)
+    pvals.push(c.state)
+    const pnode = callRet(inout m, inout c, pushLam, pvals, voidOf(c))
+    c.state = valOf(inout m, pnode, 1)
+    return valE(voidOf(c), c.voidVal)
+}
+
 func lowerThreadSpawnNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -5824,6 +6115,105 @@ func emitTrapIfEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32) ! Alloc {
     c.state = st0
     const n = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
     c.state = valOf(inout m, n, 1)
+}
+
+// Sprint 41: the sys.sync TaskScope item (scope allocations and the
+// s.spawn intercept both resolve it by scan, since the using module
+// may mention `scope (s)` without importing TaskScope by that name).
+func findTaskScopeItemKir(c: LCtx, inout interner: Interner): u32 ! Alloc {
+    let want = interner.intern("TaskScope")
+    let wantMod = interner.intern("sys.sync")
+    for ji in 0..c.items.len {
+        const cand = c.items[ji]
+        if cand.nameSym == want && cand.modIdx.toUsize() < c.mods.len && c.mods[cand.modIdx.toUsize()].modSym == wantMod {
+            return ji.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+// Sprint 41 (RFC-0007 S2.1.2): `scope [(name)] { ... }` — allocate a
+// fresh TaskScope, bind the optional name, lower the block under a
+// scope-defer entry: normal/return exits joinAll, throw exits cancel
+// then joinAll (emitDefers runErr path), and the fallthrough emit
+// after the block covers plain completion.
+func lowerScopeNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    let blockId: u32 = NO_NODE
+    let nameSymS: u32 = 0
+    {
+        let chs = firstChildOf(mv.nodes, stmtId)
+        while chs != NO_NODE {
+            if mv.nodes[chs.toUsize()].kind == NodeKind.Block {
+                blockId = chs
+            }
+            chs = nextSiblingOf(mv.nodes, chs)
+        }
+        const sn = mv.nodes[stmtId.toUsize()]
+        let ti = sn.firstTok + 1
+        let stopS = sn.firstTok + sn.tokCount
+        while ti < stopS && ti < mv.toks.len {
+            if tokIs(mv.src, mv.toks, ti, "(") {
+                let ni = ti + 1
+                skipTrivia(mv.toks, inout ni)
+                if ni < stopS && ni < mv.toks.len && mv.toks[ni].kind == TokKind.Ident {
+                    nameSymS = mv.toks[ni].sym
+                }
+                break
+            }
+            ti += 1
+        }
+    }
+    if blockId == NO_NODE {
+        return badE()
+    }
+    let tsItem = findTaskScopeItemKir(c, inout interner)
+    if tsItem == NO_ITEM {
+        return badE()
+    }
+    let structTyS = itemTyKir(inout m, inout c, tsItem)
+    if structTyS == NO_TY {
+        return badE()
+    }
+    let slotPtrS = stackSlot(inout m, inout c, structTyS)
+    if slotPtrS == NO_VAL {
+        return badE()
+    }
+    zeroInitPlace(inout m, inout c, slotPtrS, structTyS)
+    let initItemS = methodItemOf(c, tsItem, interner.intern("__init"))
+    if initItemS != NO_ITEM {
+        let lamS = lambdaOf(c, initItemS)
+        if lamS != NO_VAL {
+            let valsS = List<u32>.new()
+            defer {
+                (move valsS).free()
+            }
+            valsS.push(slotPtrS)
+            valsS.push(c.state)
+            const nodeS = callRet(inout m, inout c, lamS, valsS, voidOf(c))
+            c.state = valOf(inout m, nodeS, 1)
+        }
+    }
+    let savedBindS = bindScope(c)
+    if nameSymS != 0 {
+        let ptrTyS = internPtr(inout m, structTyS, true)
+        let slotS = bindAliasSlot(inout c, nameSymS, structTyS, ptrTyS, slotPtrS, TY_NONE, SK_AGGREGATE)
+        bindPush(inout c, nameSymS, slotS)
+    }
+    let dmarkS = deferMark(c)
+    deferPushScopeVal(inout c, slotPtrS, tsItem)
+    let tailS = lowerBlockNode(inout m, inout c, inout interner, blockId, want, false, mv)
+    if c.defers.deferCount > dmarkS {
+        emitDefers(inout m, inout c, inout interner, dmarkS, false, mv)
+        deferPop(inout c, dmarkS)
+    }
+    bindRestore(inout c, savedBindS)
+    return tailS
 }
 
 func lockNameSymKir(mv: ModView, fromTok: usize, exprFirstTok: usize): u32 {
@@ -8099,6 +8489,13 @@ func lowerCallNode(
                     }
                 }
             }
+        }
+        // Sprint 41: TaskScope.spawn intercepts like Thread.spawn —
+        // the entry ident becomes a FuncAddr, the thread is spawned
+        // raw, and the handle is registered on the scope through its
+        // __pushHandle method so joinAll/cancel can reach it.
+        if callee.member != 0 && strEq(interner.resolve(callee.member), "spawn") && owner != NO_ITEM && owner.toUsize() < c.items.len && c.items[owner.toUsize()].nameSym == interner.intern("TaskScope") && c.items[owner.toUsize()].modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[c.items[owner.toUsize()].modIdx.toUsize()].modSym), "sys.sync") {
+            return lowerScopeSpawnNode(inout m, inout c, inout interner, callee, owner, argListId, mv)
         }
         const mitem = methodItemOf(c, owner, callee.member)
         if mitem == NO_ITEM {
@@ -11933,6 +12330,14 @@ func lowerStructLitNode(
                             memStore(inout m, inout c, fp, coerce(inout m, inout c, dv, fTy2))
                         }
                     }
+                }
+            } else if sfield.nameSym == ISO_LOCK_SYM {
+                // Sprint 41: struct-literal construction of an isolated
+                // class creates its hidden actor mutex (init lowering
+                // does the same on the FN_INIT path).
+                let hvLit = emitMutexNewVal(inout m, inout c, inout interner)
+                if hvLit != NO_VAL {
+                    memStore(inout m, inout c, fp, hvLit)
                 }
             } else {
                 zeroInitPlace(inout m, inout c, fp, fTy2)
