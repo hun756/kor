@@ -1,0 +1,149 @@
+// #expect_result(42)
+@profile(.native)
+module main
+
+import sys.sync { Mutex }
+
+// Sprint 42 (RFC-0010 S2.5.2): every @kabi surface compiles and runs
+// — mixed-alignment struct (u64/u8/f32/bool/enum fields), enum,
+// destroy-bearing class, linear class, and in/inout/move/str/fallible
+// export functions. The ABI model itself is exercised by e2e_kabi.
+meta const SEQ0: u64 = 40
+meta const SEQ_BUMP: u64 = 2
+meta const LEVEL: u8 = 7
+meta const TOKEN_RAW: u64 = 123456
+
+@kabi
+export enum Mode: u8 {
+    Idle,
+    Run,
+    Done
+}
+
+@kabi
+export struct Packet {
+    export seq: u64
+    export level: u8
+    export ratio: f32
+    export flag: bool
+    export kind: Mode
+}
+
+@kabi
+export class Session {
+    counter: Mutex<i64, rank: 10>
+
+    export init() ! Alloc {
+        this.counter = Mutex<i64, rank: 10>.new(0)
+    }
+
+    export inout func bump() {
+        lock (c = this.counter) {
+            c += 1
+        }
+    }
+
+    export func value(): i64 {
+        let out: i64 = 0
+        lock (c = this.counter) {
+            out = c
+        }
+        return out
+    }
+
+    destroy {
+    }
+}
+
+@kabi
+export linear class Token {
+    handle: u64
+
+    export init(handle: u64) {
+        this.handle = handle
+    }
+
+    export func peek(): u64 => this.handle
+
+    export move func take(): u64 {
+        let r = this.handle
+        consume(move this)
+        return r
+    }
+}
+
+enum PacketErr {
+    BadSeq
+}
+
+@kabi
+export func packet_advance(inout p: Packet, by: u64): i32 ! PacketErr {
+    if by == 0 {
+        throw PacketErr.BadSeq
+    }
+    p.seq += by
+    p.level += 1
+    return p.seq.toI32()
+}
+
+@kabi
+export func packet_label(p: Packet, name: str): u64 {
+    if p.flag {
+        return name.len.toU64()
+    }
+    return 0
+}
+
+@kabi
+export func session_bump(inout s: Session) {
+    s.bump()
+}
+
+@kabi(name: "tok_take")
+export func token_take(inout t: Token): u64 {
+    return t.peek()
+}
+
+func modeScore(m: Mode): i32 {
+    switch m {
+        .Idle => return 1
+        .Run => return 2
+        .Done => return 3
+    }
+}
+
+func main(): i32 ! Alloc {
+    let p = Packet { seq: SEQ0, level: LEVEL, ratio: 0.5, flag: true, kind: Mode.Run }
+    let adv = packet_advance(p, SEQ_BUMP) catch (err) => switch err {
+        .BadSeq => -1
+    }
+    if adv != 42 {
+        return -1
+    }
+    if p.seq != SEQ0 + SEQ_BUMP {
+        return -2
+    }
+    if p.level != LEVEL + 1 {
+        return -3
+    }
+    if modeScore(p.kind) != 2 {
+        return -4
+    }
+    if packet_label(p, "korlang") != 7 {
+        return -5
+    }
+    let s = Session()
+    session_bump(s)
+    session_bump(s)
+    if s.value() != 2 {
+        return -6
+    }
+    let t = Token(TOKEN_RAW)
+    if token_take(t) != TOKEN_RAW {
+        return -7
+    }
+    if (move t).take() != TOKEN_RAW {
+        return -8
+    }
+    return 42
+}
