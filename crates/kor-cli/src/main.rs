@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod daemon;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         println!("  build <file.kr> -o <exe>");
         println!("  fmt <path...> [--check|-w|--write]");
         println!("  lsp");
+        println!("  daemon <start [--foreground]|status|stop>");
         return ExitCode::SUCCESS;
     }
 
@@ -44,6 +47,7 @@ fn main() -> ExitCode {
         "build" => run_build(&arguments[1..]),
         "fmt" => run_fmt(&arguments[1..]),
         "lsp" => run_lsp(),
+        "daemon" => daemon::run_daemon(&arguments[1..]),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
@@ -169,9 +173,12 @@ fn run_check(arguments: &[String]) -> ExitCode {
         .iter()
         .any(|argument| argument == "--json" || argument == "--message-format=json");
     let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor check [--json] <file.kr>");
+        eprintln!("usage: kor check [--json] [--daemon] <file.kr>");
         return ExitCode::from(2);
     };
+    if daemon::requested(arguments) {
+        return daemon::check_via_daemon(Path::new(&path), json);
+    }
     match frontend(&path, json) {
         Ok(_) => ExitCode::SUCCESS,
         Err(code) => code,
@@ -194,6 +201,13 @@ fn run_build(arguments: &[String]) -> ExitCode {
     if object_output.is_none() && executable_output.is_none() {
         eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>]");
         return ExitCode::from(2);
+    }
+    if daemon::requested(arguments) {
+        return daemon::build_via_daemon(
+            Path::new(&path),
+            object_output.as_ref().map(|s| s.as_str()),
+            executable_output.as_ref().map(|s| s.as_str()),
+        );
     }
     let mut frontend = match frontend(&path, false) {
         Ok(frontend) => frontend,
