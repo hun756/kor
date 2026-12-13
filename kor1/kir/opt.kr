@@ -669,6 +669,179 @@ func slotClassOf(m: KirModule, slotNode: u32, inout escapes: List<u32>, inout re
     return 0
 }
 
+
+func optFillRegion(inout m: KirModule, r: u32, inout slotRegion: List<u32>, inout nodeRegion: List<u32>) {
+    const rr = m.regions.asSlice()[r.toUsize()]
+    let k: usize = 0
+    while k < rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        const _ = nodeRegion.set(nd.toUsize(), r)
+        if m.nodes.asSlice()[nd.toUsize()].op == KOP_STACK_SLOT {
+            const _ = slotRegion.set(nd.toUsize(), r)
+        }
+        k += 1
+    }
+}
+
+func optPrecheckRegion(inout m: KirModule, r: u32, inout seenIn: List<u32>, inout slotUnsafe: List<u32>, nodeCount: u32) {
+    const rr = m.regions.asSlice()[r.toUsize()]
+    let k: usize = 0
+    while k < rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        const n = m.nodes.asSlice()[nd.toUsize()]
+        if n.op == KOP_MEM_LOAD {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                if seenIn.asSlice()[p.toUsize()] != r {
+                    const _ = slotUnsafe.set(p.toUsize(), 1)
+                }
+            }
+        }
+        if n.op == KOP_MEM_STORE {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                const _ = seenIn.set(p.toUsize(), r)
+            }
+        }
+        k += 1
+    }
+}
+
+func optEscapesRegion(inout m: KirModule, r: u32, inout slotRegion: List<u32>, inout slotReads: List<u32>, inout slotEscapes: List<u32>, nodeCount: u32) {
+    const rr = m.regions.asSlice()[r.toUsize()]
+    let k: usize = 0
+    while k < rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        const n = m.nodes.asSlice()[nd.toUsize()]
+        if n.op == KOP_MEM_LOAD {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                const rd = slotReads.asSlice()[p.toUsize()] + 1
+                const _ = slotReads.set(p.toUsize(), rd)
+                if slotRegion.asSlice()[p.toUsize()] != r {
+                    const _ = slotEscapes.set(p.toUsize(), 1)
+                }
+            }
+        }
+        if n.op == KOP_MEM_STORE {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                if slotRegion.asSlice()[p.toUsize()] != r {
+                    const _ = slotEscapes.set(p.toUsize(), 1)
+                }
+            }
+        }
+        escapeScanNode(m, nd, inout slotEscapes, nodeCount)
+        k += 1
+    }
+    let kk: usize = 0
+    while kk < rr.resultCount.toUsize() {
+        const ov = m.regionResults.asSlice()[rr.resultStart.toUsize() + kk]
+        const p = producerOf(m, ov)
+        if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+            const _ = slotEscapes.set(p.toUsize(), 1)
+        }
+        kk += 1
+    }
+}
+
+func optForwardRegion(inout m: KirModule, r: u32, inout slotEscapes: List<u32>, inout slotReads: List<u32>, inout slotUnsafe: List<u32>, inout alias: List<u32>, inout slotCur: List<u32>, inout slotKeep: List<u32>, inout promoStoreSlot: List<u32>, inout promoStoreNode: List<u32>, inout nodeDead: List<u32>, nodeCount: u32, valueCount: u32) ! Alloc {
+    const rr = m.regions.asSlice()[r.toUsize()]
+    let k: usize = 0
+    while k < rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        let n = m.nodes.asSlice()[nd.toUsize()]
+        if n.op == KOP_STACK_SLOT {
+            const cls = slotClassOf(m, nd, inout slotEscapes, inout slotReads, inout slotUnsafe)
+            if cls != 0 {
+                const _ = nodeDead.set(nd.toUsize(), 1)
+            }
+            k += 1
+            continue
+        }
+        resolveNodeOperands(inout m, nd, inout alias)
+        n = m.nodes.asSlice()[nd.toUsize()]
+        if n.op == KOP_MEM_STORE {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
+                if cls != 0 {
+                    if cls == 2 {
+                        const cur = resolveAlias(inout alias, n.v3)
+                        const _ = slotCur.set(p.toUsize(), cur)
+                        promoStoreSlot.push(p)
+                        promoStoreNode.push(nd)
+                    }
+                    if n.resultCount > 0 {
+                        const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
+                        const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, n.v1))
+                    }
+                    const _ = nodeDead.set(nd.toUsize(), 1)
+                }
+            }
+        }
+        if n.op == KOP_MEM_LOAD {
+            const p = producerOf(m, n.v2)
+            if p != NONE_INDEX && p < nodeCount && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
+                const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
+                if cls == 2 && n.resultCount >= 2 {
+                    const cur = slotCur.asSlice()[p.toUsize()]
+                    let replacedLoad = false
+                    if cur != NONE_INDEX {
+                        const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
+                        const res1 = m.nodeResults.asSlice()[n.resultStart.toUsize() + 1]
+                        let tySame = false
+                        if res0 < valueCount && cur < valueCount {
+                            tySame = m.values.asSlice()[cur.toUsize()].ty == m.values.asSlice()[res0.toUsize()].ty
+                        }
+                        if tySame {
+                            const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, cur))
+                            const _ = alias.set(res1.toUsize(), resolveAlias(inout alias, n.v1))
+                            const _ = nodeDead.set(nd.toUsize(), 1)
+                            replacedLoad = true
+                        }
+                    }
+                    if !replacedLoad {
+                        const _ = slotKeep.set(p.toUsize(), 1)
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+func optRestorePromo(inout slotKeep: List<u32>, inout promoStoreSlot: List<u32>, inout promoStoreNode: List<u32>, inout nodeDead: List<u32>) {
+    let si: usize = 0
+    while si < promoStoreSlot.len() {
+        const sp = promoStoreSlot.asSlice()[si]
+        if slotKeep.asSlice()[sp.toUsize()] != 0 {
+            const _ = nodeDead.set(sp.toUsize(), 0)
+            const _ = nodeDead.set(promoStoreNode.asSlice()[si].toUsize(), 0)
+        }
+        si += 1
+    }
+}
+
+func optResolveRegion(inout m: KirModule, r: u32, inout alias: List<u32>, inout nodeDead: List<u32>) ! Alloc {
+    const rr = m.regions.asSlice()[r.toUsize()]
+    let k: usize = 0
+    while k < rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        if nodeDead.asSlice()[nd.toUsize()] == 0 {
+            resolveNodeOperands(inout m, nd, inout alias)
+        }
+        k += 1
+    }
+    let kk: usize = 0
+    while kk < rr.resultCount.toUsize() {
+        const at = rr.resultStart.toUsize() + kk
+        const cur = m.regionResults.asSlice()[at]
+        const _ = m.regionResults.set(at, resolveAlias(inout alias, cur))
+        kk += 1
+    }
+}
+
 export func optimizeKirModule(inout m: KirModule, inout interner: Interner): KirModule ! Alloc {
     const nodeCount = m.nodeCount()
     const valueCount = m.valueCount()
@@ -683,29 +856,8 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     defer {
         (move nodeRegion).free()
     }
-    {
-        const regions = m.regions.asSlice()
-        const rnodes = m.regionNodes.asSlice()
-        const nodes = m.nodes.asSlice()
-        {
-            let r: usize = 0
-            while r < regionCount {
-                const rr = regions[r]
-                let bound2 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound2 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        const _ = nodeRegion.set(nd.toUsize(), r.toU32())
-                        if nodes[nd.toUsize()].op == KOP_STACK_SLOT {
-                            const _ = slotRegion.set(nd.toUsize(), r.toU32())
-                        }
-                        k += 1
-                    }
-                }
-                r += 1
-            }
-        }
+    for r in 0..regionCount {
+        optFillRegion(inout m, r.toU32(), inout slotRegion, inout nodeRegion)
     }
     let slotEscapes = zerosU32(nodeCount, 0)
     defer {
@@ -719,252 +871,57 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     defer {
         (move slotUnsafe).free()
     }
-    // Pre-check: a load before any store in its own region disqualifies the
-    // slot from promotion (the memory would be read uninitialized).
-    {
-        const regions = m.regions.asSlice()
-        const rnodes = m.regionNodes.asSlice()
-        const nodes = m.nodes.asSlice()
-        let seenIn = zerosU32(nodeCount, NONE_INDEX)
-        defer {
-            (move seenIn).free()
-        }
-        {
-            let r: usize = 0
-            while r < regionCount {
-                const rr = regions[r]
-                let bound3 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound3 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        const n = nodes[nd.toUsize()]
-                        if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
-                                if seenIn.asSlice()[p.toUsize()] != r.toU32() {
-                                    const _ = slotUnsafe.set(p.toUsize(), 1)
-                                }
-                            }
-                        }
-                        if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
-                                const _ = seenIn.set(p.toUsize(), r.toU32())
-                            }
-                        }
-                        k += 1
-                    }
-                }
-                r += 1
-            }
-        }
+    let seenIn = zerosU32(nodeCount, NONE_INDEX)
+    defer {
+        (move seenIn).free()
     }
-    {
-        const regions = m.regions.asSlice()
-        const rnodes = m.regionNodes.asSlice()
-        const nodes = m.nodes.asSlice()
-        const rresults = m.regionResults.asSlice()
-        let scratch: List<u32> = List<u32>.withCapacity(8)
-        defer {
-            (move scratch).free()
-        }
-        {
-            let r: usize = 0
-            while r < regionCount {
-                const rr = regions[r]
-                let bound4 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound4 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        const n = nodes[nd.toUsize()]
-                        if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
-                                const rd = slotReads.asSlice()[p.toUsize()] + 1
-                                const _ = slotReads.set(p.toUsize(), rd)
-                                if slotRegion.asSlice()[p.toUsize()] != r.toU32() {
-                                    const _ = slotEscapes.set(p.toUsize(), 1)
-                                }
-                            }
-                        }
-                        if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
-                                if slotRegion.asSlice()[p.toUsize()] != r.toU32() {
-                                    const _ = slotEscapes.set(p.toUsize(), 1)
-                                }
-                            }
-                        }
-                        // Generic escape scan over value operands, skipping the
-                        // sanctioned slot-pointer roles: KirNodeRec MemLoad/
-                        // MemStore carry (mem, ptr, value) in v1/v2/v3, so the
-                        // pointer operand is index 1 in operandValues order.
-                        escapeScanNode(m, nd, inout slotEscapes, nodeCount.toU32())
-                        k += 1
-                    }
-                }
-                let bound6 = rr.resultCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound6 {
-                        const ov = rresults[rr.resultStart.toUsize() + k]
-                        const p = producerOf(m, ov)
-                        if p != NONE_INDEX && p < nodeCount.toU32() && nodes[p.toUsize()].op == KOP_STACK_SLOT {
-                            const _ = slotEscapes.set(p.toUsize(), 1)
-                        }
-                        k += 1
-                    }
-                }
-                r += 1
-            }
-        }
+    let alias = zerosU32(valueCount, NONE_INDEX)
+    defer {
+        (move alias).free()
     }
-
-    // ---- Pass 1 forward walk: mem2reg + dead stores ----
+    let slotCur = zerosU32(nodeCount, NONE_INDEX)
+    defer {
+        (move slotCur).free()
+    }
+    let slotKeep = zerosU32(nodeCount, 0)
+    defer {
+        (move slotKeep).free()
+    }
+    let promoStoreSlot = List<u32>.new()
+    let promoStoreNode = List<u32>.new()
+    defer {
+        (move promoStoreSlot).free()
+        (move promoStoreNode).free()
+    }
     let nodeDead = zerosU32(nodeCount, 0)
     defer {
         (move nodeDead).free()
     }
+
+    // Pre-check: a load before any store in its own region disqualifies the
+    // slot from promotion (the memory would be read uninitialized).
+    for r in 0..regionCount {
+        optPrecheckRegion(inout m, r.toU32(), inout seenIn, inout slotUnsafe, nodeCount.toU32())
+    }
+    for r in 0..regionCount {
+        optEscapesRegion(inout m, r.toU32(), inout slotRegion, inout slotReads, inout slotEscapes, nodeCount.toU32())
+    }
+
+    // ---- Pass 1 forward walk: mem2reg + dead stores ----
+    // Sprint 35 guard: a class-2 slot whose load cannot be replaced
+    // (stored value type differs, or no reaching store) must stay
+    // live together with its stores; otherwise the surviving load
+    // references a dead StackSlot (used-before-def). Track stores
+    // to promoted slots and slots with an unreplaced load.
     {
-        let alias = zerosU32(valueCount, NONE_INDEX)
-        defer {
-            (move alias).free()
-        }
-        let slotCur = zerosU32(nodeCount, NONE_INDEX)
-        defer {
-            (move slotCur).free()
-        }
-        // Sprint 35 guard: a class-2 slot whose load cannot be replaced
-        // (stored value type differs, or no reaching store) must stay
-        // live together with its stores; otherwise the surviving load
-        // references a dead StackSlot (used-before-def). Track stores
-        // to promoted slots and slots with an unreplaced load.
-        let slotKeep = zerosU32(nodeCount, 0)
-        defer {
-            (move slotKeep).free()
-        }
-        let promoStoreSlot = List<u32>.new()
-        let promoStoreNode = List<u32>.new()
-        defer {
-            (move promoStoreSlot).free()
-            (move promoStoreNode).free()
-        }
-        const regions = m.regions.asSlice()
-        const rnodes = m.regionNodes.asSlice()
-        {
-            let r: usize = 0
-            while r < regionCount {
-                const rr = regions[r]
-                let bound7 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound7 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        let n = m.nodes.asSlice()[nd.toUsize()]
-                        if n.op == KOP_STACK_SLOT {
-                            const cls = slotClassOf(m, nd, inout slotEscapes, inout slotReads, inout slotUnsafe)
-                            if cls != 0 {
-                                const _ = nodeDead.set(nd.toUsize(), 1)
-                            }
-                            k += 1
-                            continue
-                        }
-                        resolveNodeOperands(inout m, nd, inout alias)
-                        n = m.nodes.asSlice()[nd.toUsize()]
-                        if n.op == KOP_MEM_STORE {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
-                                const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
-                                if cls != 0 {
-                                    if cls == 2 {
-                                        const cur = resolveAlias(inout alias, n.v3)
-                                        const _ = slotCur.set(p.toUsize(), cur)
-                                        promoStoreSlot.push(p)
-                                        promoStoreNode.push(nd)
-                                    }
-                                    if n.resultCount > 0 {
-                                        const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
-                                        const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, n.v1))
-                                    }
-                                    const _ = nodeDead.set(nd.toUsize(), 1)
-                                }
-                            }
-                        }
-                        if n.op == KOP_MEM_LOAD {
-                            const p = producerOf(m, n.v2)
-                            if p != NONE_INDEX && p < nodeCount.toU32() && m.nodes.asSlice()[p.toUsize()].op == KOP_STACK_SLOT {
-                                const cls = slotClassOf(m, p, inout slotEscapes, inout slotReads, inout slotUnsafe)
-                                if cls == 2 && n.resultCount >= 2 {
-                                    const cur = slotCur.asSlice()[p.toUsize()]
-                                    let replacedLoad = false
-                                    if cur != NONE_INDEX {
-                                        const res0 = m.nodeResults.asSlice()[n.resultStart.toUsize()]
-                                        const res1 = m.nodeResults.asSlice()[n.resultStart.toUsize() + 1]
-                                        let tySame = false
-                                        if res0 < valueCount.toU32() && cur < valueCount.toU32() {
-                                            tySame = m.values.asSlice()[cur.toUsize()].ty == m.values.asSlice()[res0.toUsize()].ty
-                                        }
-                                        if tySame {
-                                            const _ = alias.set(res0.toUsize(), resolveAlias(inout alias, cur))
-                                            const _ = alias.set(res1.toUsize(), resolveAlias(inout alias, n.v1))
-                                            const _ = nodeDead.set(nd.toUsize(), 1)
-                                            replacedLoad = true
-                                        }
-                                    }
-                                    if !replacedLoad {
-                                        const _ = slotKeep.set(p.toUsize(), 1)
-                                    }
-                                }
-                            }
-                        }
-                        k += 1
-                    }
-                }
-                r += 1
-            }
+        for r in 0..regionCount {
+            optForwardRegion(inout m, r.toU32(), inout slotEscapes, inout slotReads, inout slotUnsafe, inout alias, inout slotCur, inout slotKeep, inout promoStoreSlot, inout promoStoreNode, inout nodeDead, nodeCount.toU32(), valueCount.toU32())
         }
         // Restore kept slots and their stores (see slotKeep above).
-        {
-            let si: usize = 0
-            while si < promoStoreSlot.len() {
-                const sp = promoStoreSlot.asSlice()[si]
-                if slotKeep.asSlice()[sp.toUsize()] != 0 {
-                    const _ = nodeDead.set(sp.toUsize(), 0)
-                    const _ = nodeDead.set(promoStoreNode.asSlice()[si].toUsize(), 0)
-                }
-                si += 1
-            }
-        }
+        optRestorePromo(inout slotKeep, inout promoStoreSlot, inout promoStoreNode, inout nodeDead)
         // Second resolve sweep: region results and live node operands.
-        {
-            let r: usize = 0
-            while r < regionCount {
-                const rr = regions[r]
-                let bound8 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound8 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        if nodeDead.asSlice()[nd.toUsize()] == 0 {
-                            resolveNodeOperands(inout m, nd, inout alias)
-                        }
-                        k += 1
-                    }
-                }
-                let bound9 = rr.resultCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound9 {
-                        const at = rr.resultStart.toUsize() + k
-                        const cur = m.regionResults.asSlice()[at]
-                        const _ = m.regionResults.set(at, resolveAlias(inout alias, cur))
-                        k += 1
-                    }
-                }
-                r += 1
-            }
+        for r in 0..regionCount {
+            optResolveRegion(inout m, r.toU32(), inout alias, inout nodeDead)
         }
     }
 
