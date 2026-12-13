@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.check
 
-import hir.types { BF_MSB, FN_INIT, FN_OVERRIDE, FN_VIRTUAL, HirItemKind, ISO_LOCK_SYM, LAYOUT_BITFIELD, MOD_FINAL, MOD_ISOLATED, MOD_OPEN, MOD_PINNED, MOD_SEALED, Visibility }
+import hir.types { BF_MSB, FN_INIT, FN_OVERRIDE, FN_VIRTUAL, HirItemKind, ISO_LOCK_SYM, LAYOUT_BITFIELD, LAYOUT_PACKED, MOD_FINAL, MOD_ISOLATED, MOD_OPEN, MOD_PINNED, MOD_SEALED, Visibility }
 
 import sema.diag {
     DiagKind,
@@ -3290,6 +3290,153 @@ func checkIsolatedPtrReturns(prog: SemaProgram, inout diags: List<SemaDiag>) ! A
     }
 }
 
+// Sprint 42 (RFC-0010 S2.5.2): @kabi lift validation (E0592). Runs
+// after signature resolution so every param/field type is a TyId:
+// generic items, non-natural layouts, tagged enums and any type
+// outside the ABI set (scalars, str, pointers, nested structs,
+// scalar enums, class handles in signature position) are rejected.
+func kabiScalarOk(k: TyKind): bool {
+    switch k {
+        .Bool,
+        .I8,
+        .I16,
+        .I32,
+        .I64,
+        .Isize,
+        .U8,
+        .U16,
+        .U32,
+        .U64,
+        .Usize,
+        .F32,
+        .F64,
+        .Str => return true
+        _ => return false
+    }
+}
+
+func kabiEnumTagged(prog: SemaProgram, it: SemaItem): bool {
+    let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    let f: usize = it.fieldStart
+    while f < fend {
+        if prog.fields.asSlice()[f].nameSym == 0 {
+            return true
+        }
+        f += 1
+    }
+    return false
+}
+
+func kabiAggOk(prog: SemaProgram, itemIdx: u32, structField: bool): bool {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    let ait = prog.items.asSlice()[itemIdx.toUsize()]
+    // Nested types must be exportable: either export themselves or
+    // carry @kabi (transitively included by bind model building).
+    if ait.vis != Visibility.Export {
+        let marked: bool = false
+        for ki2 in 0..prog.kabiItems.len() {
+            if prog.kabiItems.asSlice()[ki2] == itemIdx {
+                marked = true
+            }
+        }
+        if !marked {
+            return false
+        }
+    }
+    if ait.kind == HirItemKind.Struct {
+        return true
+    }
+    if ait.kind == HirItemKind.Enum {
+        return !kabiEnumTagged(prog, ait)
+    }
+    if structField {
+        return false
+    }
+    return ait.kind == HirItemKind.Class || ait.kind == HirItemKind.LinearClass
+}
+
+func kabiTyOk(prog: SemaProgram, ty: TyId, structField: bool, depth: u32): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN || depth > 4 {
+        return false
+    }
+    let node = prog.pool.get(ty)
+    if kabiScalarOk(node.kind) {
+        return true
+    }
+    if node.kind == TyKind.Ptr {
+        return kabiTyOk(prog, node.inner, structField, depth + 1)
+    }
+    if node.kind == TyKind.Aggregate {
+        return kabiAggOk(prog, node.data, structField)
+    }
+    if node.kind == TyKind.Enum {
+        return kabiAggOk(prog, node.data, structField)
+    }
+    return false
+}
+
+func checkKabiTypes(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    for ki in 0..prog.kabiItems.len() {
+        let itemIdx = prog.kabiItems.asSlice()[ki]
+        if itemIdx.toUsize() >= prog.items.len() {
+            continue
+        }
+        let it = prog.items.asSlice()[itemIdx.toUsize()]
+        let bad: bool = it.genericCount > 0
+        if it.kind == HirItemKind.Struct {
+            if it.layoutKind == LAYOUT_PACKED || it.layoutKind == LAYOUT_BITFIELD {
+                bad = true
+            }
+            let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+                prog.fields.len()
+            } else {
+                it.fieldStart + it.fieldCount
+            }
+            let f: usize = it.fieldStart
+            while f < fend {
+                if !kabiTyOk(prog, prog.fields.asSlice()[f].tyId, true, 0) {
+                    bad = true
+                }
+                f += 1
+            }
+        }
+        if it.kind == HirItemKind.Enum && kabiEnumTagged(prog, it) {
+            bad = true
+        }
+        if it.kind == HirItemKind.Func {
+            let pend = it.paramStart + it.paramCount
+            let p: usize = it.paramStart
+            while p < pend && p < prog.params.len() {
+                if !kabiTyOk(prog, prog.params.asSlice()[p].tyId, false, 0) {
+                    bad = true
+                }
+                p += 1
+            }
+            if it.retTy != TY_VOID && it.retTy != TY_NONE && !kabiTyOk(prog, it.retTy, false, 0) {
+                bad = true
+            }
+            if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN && prog.pool.get(it.errTy).kind != TyKind.Enum {
+                bad = true
+            }
+        }
+        if bad {
+            diags.push(SemaDiag {
+                    kind: .KabiInvalidLiftRule,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0,
+                })
+        }
+    }
+}
+
 export func checkWorkspace(
     inout prog: SemaProgram,
     ws: WsManifest,
@@ -3320,6 +3467,7 @@ export func checkWorkspace(
     checkClassMods(prog, inout diags)
     expandInheritanceAndVTables(inout prog, inout interner, inout diags)
     checkIsolatedClasses(prog, inout diags)
+    checkKabiTypes(prog, inout diags)
     checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
     checkOwnedAndView(inout prog, inout interner, inout diags)
     checkCyclicTypes(prog, inout diags)
