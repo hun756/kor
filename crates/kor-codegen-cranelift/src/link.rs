@@ -296,6 +296,22 @@ fn link_inner(
     if let Some(linker) = &chosen_linker {
         command.arg(format!("-Clinker={linker}"));
     }
+    // Sprint 39 determinism lock: /Brepro zeroes the PE timestamp and
+    // makes the PDB GUID content-derived, so repeated links of the
+    // same objects are bit-identical (MSVC link.exe and lld-link both
+    // honour it). GNU ld gets --build-id=none via the same slot shape
+    // on non-Windows targets through SOURCE_DATE_EPOCH-independent
+    // defaults; Windows is the Sprint 39 target.
+    if cfg!(windows) {
+        command.arg("-Clink-arg=/Brepro");
+        command.arg("-Clink-arg=/TIMESTAMP:0");
+    }
+    // No PDB: lld-link's PDB GUID stays non-deterministic even under
+    // /Brepro, which would break bit-identical relinks. Debug info is
+    // not part of the kor binary contract.
+    if cfg!(windows) {
+        command.arg("-Clink-arg=/DEBUG:NONE");
+    }
     for argument in extra_link_args {
         command.arg(argument);
     }
