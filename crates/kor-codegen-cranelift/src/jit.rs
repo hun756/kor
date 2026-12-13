@@ -132,6 +132,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_list_kr_files",
         kor_rt_list_kr_files as *const () as *const u8,
     );
+    builder.symbol(
+        "kor_rt_now_ms",
+        kor_rt_now_ms as *const () as *const u8,
+    );
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -146,6 +150,14 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         .finalize_definitions()
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     Ok(JitCompiledModule { module })
+}
+
+/// Monotonic milliseconds since process start (Sprint 39 Faz 0.2
+/// phase timing). Pure: no effect, safe under any layer ceiling.
+pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
 fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
@@ -911,6 +923,13 @@ pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
         return;
     };
     unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_now_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
 #[no_mangle]

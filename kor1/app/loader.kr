@@ -1,7 +1,7 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, envIsSet, print, println, printI32 }
+import sys.rt { Str, envIsSet, nowMs, print, println, printI32 }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
@@ -365,6 +365,17 @@ export func ingestDbFile(
     }
 }
 
+// Sprint 39: KOR1_TIMING phase accumulation. When the env flag is
+// unset this is a single env probe per file and no clock calls.
+func kor1TimingOn(): bool => envIsSet("KOR1_TIMING")
+
+func kor1Now(on: bool): i64 {
+    if on {
+        return nowMs()
+    }
+    return 0
+}
+
 // Parses `src` into the db (Q1, exactly once) and ingests it. Sprint
 // 32C: when the KRI2 cache holds this path with a byte-identical
 // srcHash, the file replays from cache (`loadCachedFileInto`, token
@@ -380,6 +391,7 @@ func ingestCandidateDb(
     inout diags: List<SemaDiag>,
     cache: KriCache
 ): i32 ! Alloc {
+    let timing = kor1TimingOn()
     if cache.ok {
         const recIdx = kriFindFile(cache, path)
         if recIdx >= 0 {
@@ -388,7 +400,8 @@ func ingestCandidateDb(
             (move curHash).free()
             if sameHash {
                 const fidHit = db.loadCachedFileInto(cache.files.asSlice()[recIdx.toUsize()], path, src, inout interner)
-                return ingestDbFile(
+                let tH0 = kor1Now(timing)
+                let rHit = ingestDbFile(
                     inout prog,
                     inout db,
                     fidHit,
@@ -397,11 +410,20 @@ func ingestCandidateDb(
                     inout seen,
                     inout diags
                 )
+                if timing {
+                    db.timingHirMs += nowMs() - tH0
+                }
+                return rHit
             }
         }
     }
+    let tP0 = kor1Now(timing)
     const fid = db.parseFileInto(path, src, inout interner)
-    return ingestDbFile(
+    if timing {
+        db.timingParseMs += nowMs() - tP0
+    }
+    let tH1 = kor1Now(timing)
+    let rMiss = ingestDbFile(
         inout prog,
         inout db,
         fid,
@@ -410,6 +432,10 @@ func ingestCandidateDb(
         inout seen,
         inout diags
     )
+    if timing {
+        db.timingHirMs += nowMs() - tH1
+    }
+    return rMiss
 }
 
 // Probes `<root>/<rel><suffix>`; returns -1 if missing, otherwise ingest status.
@@ -1187,6 +1213,8 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         println("KOR1_EMIT_ENTRY_MISSING")
         return List<u8>.new()
     }
+    let timing = kor1TimingOn()
+    let t0 = kor1Now(timing)
     let interner = Interner.new()
     defer {
         (move interner).free()
@@ -1251,6 +1279,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         kriCacheE,
         overlaysEmpty
     )
+    let t1 = kor1Now(timing)
     if !parseFailed {
         const semaDiags = checkWorkspace(
             inout prog,
@@ -1280,6 +1309,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     if !parseFailed {
         writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0, kriCacheE, inout interner)
     }
+    let t2 = kor1Now(timing)
     if parseFailed || diags.len() > 0 {
         println("KOR1_EMIT_FAIL")
         return List<u8>.new()
@@ -1346,8 +1376,14 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     // linear local at each defer, so a second defer after the move would flag the
     // now-Moved ctx. Fold kirMod + bytes cleanup into a single defer after ctx.
     let kirMod: KirModule = finishWorkspaceKir(move ctx)
+    let t3 = kor1Now(timing)
     const optKir: KirModule = optimizeKirModule(inout kirMod, inout interner)
+    let t4 = kor1Now(timing)
     const bytes = encodeKbc3(optKir, interner, KBC_ALLOW_ALL_CAPS)
+    if timing {
+        let t5 = nowMs()
+        println($"[kor1-timing] load_lex_parse={(db.timingParseMs).toI32()}ms hir_ingest={(db.timingHirMs).toI32()}ms sema={(t2 - t1).toI32()}ms kir_emit={(t3 - t2).toI32()}ms opt={(t4 - t3).toI32()}ms encode={(t5 - t4).toI32()}ms total={(t5 - t0).toI32()}ms")
+    }
     return move bytes
 }
 // The file-writing face of the same pipeline: emit the KBC3 image in memory,
