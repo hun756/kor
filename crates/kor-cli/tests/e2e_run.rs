@@ -1623,8 +1623,9 @@ fn checks_workspaces_with_kor1_sema() {
     // `kir` modules reach it only through `app.main`'s import list, and `fmt`
     // through its own. (51 since the two `lsp` modules joined in Sprint 35;
     // 56 since the text-core and JSON modules joined in Sprints 36-37;
-    // app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"56"), "{stdout}");
+    // 57 since kir.opt imported sys.sync for the parallel passes in
+    // Sprint 40; app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"57"), "{stdout}");
     assert!(
         tokens
             .get(2)
