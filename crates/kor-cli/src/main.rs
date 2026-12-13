@@ -263,11 +263,88 @@ fn run_build(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn kor_timing_on() -> bool {
+    std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0")
+}
+
+/// Sprint 39 Faz 2.2: `kor run --aot` links a temporary executable
+/// (CGU cache honoured), runs it with inherited stdio, then reports
+/// the exit code exactly like the JIT path (`result = N`, exit 0).
+fn run_linked_temp(
+    omega: &mut kor_kir::Omega,
+    args_tail: &[String],
+    verify_ms: u64,
+    started: std::time::Instant,
+) -> ExitCode {
+    let entry_ids = omega
+        .lambdas
+        .iter()
+        .filter(|(_, lambda)| lambda.name == "main")
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for id in entry_ids {
+        omega.lambdas[id].name = "kor_entry_main".into();
+    }
+    let extra = match capi_link_args(omega) {
+        Ok(extra) => extra,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let exe_name = if cfg!(windows) {
+        format!("kor-run-aot-{}.exe", std::process::id())
+    } else {
+        format!("kor-run-aot-{}", std::process::id())
+    };
+    let temp_exe = std::env::temp_dir().join(exe_name);
+    let timings =
+        match link_executable_preverified_timed(omega, &temp_exe, &extra) {
+            Ok(timings) => timings,
+            Err(error) => {
+                eprintln!("kor: {error}");
+                return ExitCode::from(1);
+            }
+        };
+    if kor_timing_on() {
+        print_timing_line(
+            0,
+            verify_ms,
+            &timings,
+            started.elapsed().as_millis() as u64,
+        );
+    }
+    let status = std::process::Command::new(&temp_exe)
+        .args(args_tail)
+        .status();
+    let _ = std::fs::remove_file(&temp_exe);
+    let pdb = temp_exe.with_extension("pdb");
+    let _ = std::fs::remove_file(&pdb);
+    match status {
+        Ok(status) => {
+            let code = status.code().unwrap_or(1);
+            println!("result = {code}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("kor: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_jit_cgu_line(compile_ms: u64) {
+    eprintln!(
+        "[kor-cgu] total=1 hits=0 compiled=1 verify_ms=0 compile_ms={compile_ms} link_ms=0 linker=jit"
+    );
+}
+
 fn run_source(arguments: &[String]) -> ExitCode {
     let split = arguments.iter().position(|argument| argument == "--");
     let source_arguments = split.map_or(arguments, |index| &arguments[..index]);
+    let aot = source_arguments.iter().any(|a| a == "--aot");
     let Some(path) = source_path(source_arguments) else {
-        eprintln!("usage: kor run <file.kr> [-- <args...>]");
+        eprintln!("usage: kor run <file.kr> [--aot] [-- <args...>]");
         return ExitCode::from(2);
     };
     let mut program_args = vec![path.clone()];
@@ -278,18 +355,26 @@ fn run_source(arguments: &[String]) -> ExitCode {
         Ok(frontend) => frontend,
         Err(code) => return code,
     };
-    let omega = match frontend.lower() {
+    let mut omega = match frontend.lower() {
         Ok(omega) => omega,
         Err(error) => {
             eprintln!("kor: {error}");
             return ExitCode::from(1);
         }
     };
+    let run_started = std::time::Instant::now();
+    let verify_started = std::time::Instant::now();
     if let Err(errors) = verify_module(&omega, u64::MAX) {
         return render_kir_errors(&errors, &frontend.views);
     }
+    let verify_ms = verify_started.elapsed().as_millis() as u64;
+    if aot {
+        let tail: Vec<String> = program_args.iter().skip(1).cloned().collect();
+        return run_linked_temp(&mut omega, &tail, verify_ms, run_started);
+    }
     let entry_takes_args = takes_slice_args(&omega, "main");
     register_capi_jit_symbols();
+    let jit_started = std::time::Instant::now();
     let jit = match compile_jit_with_args(&omega, program_args.clone()) {
         Ok(jit) => jit,
         Err(error) => {
@@ -297,6 +382,9 @@ fn run_source(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if kor_timing_on() {
+        print_jit_cgu_line(jit_started.elapsed().as_millis() as u64);
+    }
     let result = if entry_takes_args {
         jit.call_main_with_args(&program_args)
     } else {
@@ -759,25 +847,42 @@ fn print_timing_line(
         if timings.shim_hit { "hit" } else { "miss" },
         timings.link_ms,
     );
+    eprintln!(
+        "[kor-cgu] total={} hits={} compiled={} verify_ms={} compile_ms={} link_ms={} linker={}",
+        timings.cgu_total,
+        timings.cgu_hits,
+        timings.cgu_compiled,
+        timings.cgu_verify_ms,
+        timings.cgu_compile_ms,
+        timings.link_ms,
+        timings.linker,
+    );
 }
 
 fn run_ir_run(arguments: &[String]) -> ExitCode {
     let split = arguments.iter().position(|argument| argument == "--");
     let path_arguments = split.map_or(arguments, |index| &arguments[..index]);
+    let aot = path_arguments.iter().any(|a| a == "--aot");
     let Some(path) = source_path(path_arguments) else {
-        eprintln!("usage: kor ir run <file.kbc> [-- <args...>]");
+        eprintln!("usage: kor ir run <file.kbc> [--aot] [-- <args...>]");
         return ExitCode::from(2);
     };
-    let omega = match load_verified_kbc(&path) {
-        Ok((omega, _, _)) => omega,
+    let run_started = std::time::Instant::now();
+    let (mut omega, decode_ms, verify_ms) = match load_verified_kbc(&path) {
+        Ok(loaded) => loaded,
         Err(code) => return code,
     };
     let mut program_args = vec![path.clone()];
     if let Some(index) = split {
         program_args.extend(arguments[index + 1..].iter().cloned());
     }
+    if aot {
+        let tail: Vec<String> = program_args.iter().skip(1).cloned().collect();
+        return run_linked_temp(&mut omega, &tail, verify_ms, run_started);
+    }
     let entry_takes_args = takes_slice_args(&omega, "main");
     register_capi_jit_symbols();
+    let jit_started = std::time::Instant::now();
     let jit = match compile_jit_with_args(&omega, program_args.clone()) {
         Ok(jit) => jit,
         Err(error) => {
@@ -785,6 +890,10 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if kor_timing_on() {
+        let _ = decode_ms;
+        print_jit_cgu_line(jit_started.elapsed().as_millis() as u64);
+    }
     let result = if entry_takes_args {
         jit.call_main_with_args(&program_args)
     } else {
