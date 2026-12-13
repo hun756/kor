@@ -200,11 +200,6 @@ pub(crate) fn ensure_running() -> Result<DaemonInfo, String> {
 
 /// One client round-trip: sends `{token, method, params}` as a single
 /// JSON line and returns the worker's `result` (or an error string).
-pub(crate) fn call(method: &str, params: Value) -> Result<Value, String> {
-    let info = ensure_running()?;
-    call_info(&info, method, params)
-}
-
 pub(crate) fn call_info(info: &DaemonInfo, method: &str, params: Value) -> Result<Value, String> {
     let mut stream =
         TcpStream::connect(("127.0.0.1", info.port)).map_err(|error| error.to_string())?;
@@ -480,10 +475,24 @@ fn run_supervisor() -> Result<(), String> {
 /// `.kr` file under the entry's directory tree, absolute-pathed.
 fn collect_changed_files(entry: &Path, since_ms: u64) -> Vec<(PathBuf, String)> {
     let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
-    let dir = canonical
+    let mut dir = canonical
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Walk up to the kor.ws root so cross-layer files (e.g. lib/)
+    // are included in the delta set, mirroring the worker's own
+    // entry resolution.
+    let mut probe = dir.clone();
+    loop {
+        if probe.join("kor.ws").is_file() {
+            dir = probe;
+            break;
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => break,
+        }
+    }
     let mut files = Vec::new();
     crate::collect_kr_files(&dir, &mut files);
     // Delta send: only files modified after the daemon started are
