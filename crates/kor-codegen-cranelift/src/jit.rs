@@ -54,6 +54,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_write_stdout as *const () as *const u8,
     );
     builder.symbol(
+        "kor_rt_memset",
+        kor_rt_memset as *const () as *const u8,
+    );
+    builder.symbol(
         "kor_rt_write_stderr",
         kor_rt_write_stderr as *const () as *const u8,
     );
@@ -231,6 +235,14 @@ unsafe extern "C" fn kor_realloc_aligned(
 unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
     // SAFETY: forwards to the aligned runtime entry with the same layout.
     unsafe { kor_rt_free(ptr, size, align) }
+}
+
+unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
+    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
 }
 
 unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
@@ -965,6 +977,15 @@ pub unsafe extern "C" fn kor_realloc_aligned(
 #[no_mangle]
 pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
     unsafe { kor_rt_free(ptr, size, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
+    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
 }
 
 #[no_mangle]
