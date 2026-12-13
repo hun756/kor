@@ -186,11 +186,7 @@ fn find_in_path(prog: &str) -> Option<PathBuf> {
 }
 
 fn default_linker_name() -> &'static str {
-    if cfg!(windows) {
-        "link.exe"
-    } else {
-        "cc"
-    }
+    if cfg!(windows) { "link.exe" } else { "cc" }
 }
 
 /// Emits a host object for `omega` and links it into a native executable.
@@ -229,8 +225,8 @@ fn link_inner(
     let mut cgu_total: usize = 1;
     let mut cgu_hits: usize = 0;
     let mut cgu_compiled: usize = 1;
-    let mut cgu_verify_ms: u64 = 0;
-    let mut cgu_compile_ms: u64 = 0;
+    let cgu_verify_ms: u64;
+    let cgu_compile_ms: u64;
     let temp = temp_dir()?;
     std::fs::create_dir_all(&temp)
         .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;

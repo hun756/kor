@@ -53,10 +53,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_write_stdout",
         kor_rt_write_stdout as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_rt_memset",
-        kor_rt_memset as *const () as *const u8,
-    );
+    builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
     builder.symbol(
         "kor_rt_write_stderr",
         kor_rt_write_stderr as *const () as *const u8,
@@ -140,10 +137,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_list_kr_files",
         kor_rt_list_kr_files as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_rt_now_ms",
-        kor_rt_now_ms as *const () as *const u8,
-    );
+    builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -151,7 +145,15 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     let declared = declare_lambdas(&mut module, omega, None)?;
     let (func_ids, signatures, tail_set) =
         (declared.func_ids, declared.signatures, declared.tail_set);
-    let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set, None, None)?;
+    let mut lowered = lower_module(
+        &mut module,
+        omega,
+        &func_ids,
+        &signatures,
+        &tail_set,
+        None,
+        None,
+    )?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;
     module

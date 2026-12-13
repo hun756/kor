@@ -48,7 +48,15 @@ pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimin
         (declared.func_ids, declared.signatures, declared.tail_set);
     timings.declare_ms = elapsed_ms(started);
     let started = Instant::now();
-    let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set, None, None)?;
+    let mut lowered = lower_module(
+        &mut module,
+        omega,
+        &func_ids,
+        &signatures,
+        &tail_set,
+        None,
+        None,
+    )?;
     timings.lower_ms = elapsed_ms(started);
     let started = Instant::now();
     verify_lowered(omega, &mut lowered, module.isa())?;
@@ -73,12 +81,12 @@ pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimin
 /// timing line. `verify_ms`/`compile_ms` count only modules that
 /// were actually compiled (cache hits skip both entirely).
 #[derive(Debug, Default, Clone, Copy)]
-pub struct CguReport {
-    pub total: usize,
-    pub hits: usize,
-    pub compiled: usize,
-    pub verify_ms: u64,
-    pub compile_ms: u64,
+pub(crate) struct CguReport {
+    pub(crate) total: usize,
+    pub(crate) hits: usize,
+    pub(crate) compiled: usize,
+    pub(crate) verify_ms: u64,
+    pub(crate) compile_ms: u64,
 }
 
 /// Bump when backend lowering or CGU key material changes shape.
@@ -187,13 +195,12 @@ pub(crate) fn emit_object_cgus(
     // Delta ownership: first referencing CGU in lambda-index order.
     let mut delta_owner: BTreeMap<usize, String> = BTreeMap::new();
     for (idx, (_, refs)) in per_lambda.iter().enumerate() {
-        let owner = cgu_name(
-            &omega
-                .lambdas
-                .get(kor_kir::KirLambdaId::from_usize(idx).expect("lambda index"))
-                .expect("lambda")
-                .name,
-        );
+        let Some(lambda) =
+            kor_kir::KirLambdaId::from_usize(idx).and_then(|id| omega.lambdas.get(id))
+        else {
+            continue;
+        };
+        let owner = cgu_name(&lambda.name);
         for &d in &refs.deltas {
             delta_owner.entry(d).or_insert_with(|| owner.clone());
         }
@@ -221,8 +228,9 @@ pub(crate) fn emit_object_cgus(
         std::env::consts::FAMILY
     );
 
-    std::fs::create_dir_all(cache_dir)
-        .map_err(|error| CodegenError::CraneliftError(format!("cannot create {}: {error}", cache_dir.display())))?;
+    std::fs::create_dir_all(cache_dir).map_err(|error| {
+        CodegenError::CraneliftError(format!("cannot create {}: {error}", cache_dir.display()))
+    })?;
 
     let mut report = CguReport {
         total: groups.len(),
@@ -258,32 +266,28 @@ pub(crate) fn emit_object_cgus(
         material.extend_from_slice(triple_string.as_bytes());
         material.extend_from_slice(flags_string.as_bytes());
         material.extend_from_slice(types_hash.as_bytes());
+        let lambda_name = |idx: usize| -> String {
+            kor_kir::KirLambdaId::from_usize(idx)
+                .and_then(|id| omega.lambdas.get(id))
+                .map(|lambda| lambda.name.clone())
+                .unwrap_or_default()
+        };
         let mut sorted_members: Vec<usize> = members.clone();
-        sorted_members.sort_by(|&a, &b| {
-            omega
-                .lambdas
-                .get(kor_kir::KirLambdaId::from_usize(a).unwrap())
-                .unwrap()
-                .name
-                .cmp(
-                    &omega
-                        .lambdas
-                        .get(kor_kir::KirLambdaId::from_usize(b).unwrap())
-                        .unwrap()
-                        .name,
-                )
-        });
+        sorted_members.sort_by_key(|&a| lambda_name(a));
         for &idx in &sorted_members {
-            let lambda = omega
-                .lambdas
-                .get(kor_kir::KirLambdaId::from_usize(idx).unwrap())
-                .expect("lambda");
+            let Some(lambda) =
+                kor_kir::KirLambdaId::from_usize(idx).and_then(|id| omega.lambdas.get(id))
+            else {
+                continue;
+            };
             material.extend_from_slice(lambda.name.as_bytes());
             material.push(0xFF);
             material.extend_from_slice(&lambda.sig.raw_u32().to_le_bytes());
             material.extend_from_slice(format!("{:?}", lambda.calling_conv).as_bytes());
             for &rid in &per_lambda[idx].0 {
-                let region = omega.regions.get(rid).expect("region");
+                let Some(region) = omega.regions.get(rid) else {
+                    continue;
+                };
                 for &p in &region.params {
                     material.extend_from_slice(&p.raw_u32().to_le_bytes());
                 }
@@ -303,9 +307,8 @@ pub(crate) fn emit_object_cgus(
             }
         }
         for &c in &foreign_callees {
-            if let Some(lambda) = omega
-                .lambdas
-                .get(kor_kir::KirLambdaId::from_usize(c).unwrap())
+            if let Some(lambda) =
+                kor_kir::KirLambdaId::from_usize(c).and_then(|id| omega.lambdas.get(id))
             {
                 material.extend_from_slice(b"F");
                 material.extend_from_slice(lambda.name.as_bytes());
@@ -313,9 +316,8 @@ pub(crate) fn emit_object_cgus(
             }
         }
         for &d in &foreign_deltas {
-            if let Some(delta) = omega
-                .deltas
-                .get(kor_kir::KirDeltaId::from_usize(d).unwrap())
+            if let Some(delta) =
+                kor_kir::KirDeltaId::from_usize(d).and_then(|id| omega.deltas.get(id))
             {
                 material.extend_from_slice(b"D");
                 material.extend_from_slice(delta.name.as_bytes());
@@ -324,9 +326,8 @@ pub(crate) fn emit_object_cgus(
             }
         }
         for &e in &used_externs {
-            if let Some(ext) = omega
-                .externs
-                .get(kor_kir::KirExternId::from_usize(e).unwrap())
+            if let Some(ext) =
+                kor_kir::KirExternId::from_usize(e).and_then(|id| omega.externs.get(id))
             {
                 material.extend_from_slice(b"E");
                 material.extend_from_slice(ext.name.as_bytes());
@@ -337,9 +338,8 @@ pub(crate) fn emit_object_cgus(
             let mut owned_sorted: Vec<usize> = owned.iter().copied().collect();
             owned_sorted.sort_unstable();
             for d in owned_sorted {
-                if let Some(delta) = omega
-                    .deltas
-                    .get(kor_kir::KirDeltaId::from_usize(d).unwrap())
+                if let Some(delta) =
+                    kor_kir::KirDeltaId::from_usize(d).and_then(|id| omega.deltas.get(id))
                 {
                     material.extend_from_slice(b"O");
                     material.extend_from_slice(delta.name.as_bytes());
@@ -362,9 +362,12 @@ pub(crate) fn emit_object_cgus(
             continue;
         }
         // Cache miss: compile this CGU only.
-        let builder =
-            ObjectBuilder::new(isa.clone(), cgu.as_bytes().to_vec(), default_libcall_names())
-                .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+        let builder = ObjectBuilder::new(
+            isa.clone(),
+            cgu.as_bytes().to_vec(),
+            default_libcall_names(),
+        )
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         let mut module = ObjectModule::new(builder);
         let started = Instant::now();
         let declared = declare_lambdas(&mut module, omega, Some(&own_set))?;
@@ -393,8 +396,9 @@ pub(crate) fn emit_object_cgus(
         report.compile_ms += elapsed_ms(started);
         report.compiled += 1;
         let tmp_path = cache_dir.join(format!("{key}.o.tmp-{}", std::process::id()));
-        std::fs::write(&tmp_path, &bytes)
-            .map_err(|error| CodegenError::CraneliftError(format!("cannot write {}: {error}", tmp_path.display())))?;
+        std::fs::write(&tmp_path, &bytes).map_err(|error| {
+            CodegenError::CraneliftError(format!("cannot write {}: {error}", tmp_path.display()))
+        })?;
         match std::fs::rename(&tmp_path, &obj_path) {
             Ok(()) => {}
             Err(_) => {

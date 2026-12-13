@@ -298,21 +298,15 @@ fn run_linked_temp(
         format!("kor-run-aot-{}", std::process::id())
     };
     let temp_exe = std::env::temp_dir().join(exe_name);
-    let timings =
-        match link_executable_preverified_timed(omega, &temp_exe, &extra) {
-            Ok(timings) => timings,
-            Err(error) => {
-                eprintln!("kor: {error}");
-                return ExitCode::from(1);
-            }
-        };
+    let timings = match link_executable_preverified_timed(omega, &temp_exe, &extra) {
+        Ok(timings) => timings,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
     if kor_timing_on() {
-        print_timing_line(
-            0,
-            verify_ms,
-            &timings,
-            started.elapsed().as_millis() as u64,
-        );
+        print_timing_line(0, verify_ms, &timings, started.elapsed().as_millis() as u64);
     }
     let status = std::process::Command::new(&temp_exe)
         .args(args_tail)

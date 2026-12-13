@@ -22,8 +22,7 @@ pub use ir::{
     PROFILE_FREESTANDING, PROFILE_GPU, PROFILE_NATIVE, PROFILE_WASM,
 };
 pub use kbc::{
-    DecodedKbc, KbcError, KbcHeader, decode_kbc, emit_kbc, encode_op_v3_bytes,
-    encode_type_v3_bytes,
+    DecodedKbc, KbcError, KbcHeader, decode_kbc, emit_kbc, encode_op_v3_bytes, encode_type_v3_bytes,
 };
 pub use layout::{KirLayout, layout_of};
 pub use text::emit_text;

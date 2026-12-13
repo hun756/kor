@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Sprint 39: build-engine end-to-end tests — CGU object cache
 //! incremental hits, interface-change invalidation, zero-link JIT
@@ -204,15 +204,22 @@ fn ensure_capi_staticlib() {
 fn build_kor1_stage1(label: &str) -> PathBuf {
     ensure_capi_staticlib();
     let root = kor1_root();
-    let exe = std::env::temp_dir().join(format!("kor-e2e-timing-{}-{label}.exe", std::process::id()));
-    let s1 = std::env::temp_dir().join(format!("kor-e2e-timing-{}-{label}-seed.exe", std::process::id()));
+    let exe =
+        std::env::temp_dir().join(format!("kor-e2e-timing-{}-{label}.exe", std::process::id()));
+    let s1 = std::env::temp_dir().join(format!(
+        "kor-e2e-timing-{}-{label}-seed.exe",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&s1);
     let compressed = std::fs::read(root.join("seed/kor1.kbc.zlib")).unwrap();
     let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
     let mut raw = Vec::new();
     decoder.read_to_end(&mut raw).unwrap();
-    let seed_dir = std::env::temp_dir().join(format!("kor-e2e-timing-{}-seed-{label}", std::process::id()));
+    let seed_dir = std::env::temp_dir().join(format!(
+        "kor-e2e-timing-{}-seed-{label}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&seed_dir);
     std::fs::create_dir_all(&seed_dir).unwrap();
     let seed_kbc = seed_dir.join("seed.kbc");
