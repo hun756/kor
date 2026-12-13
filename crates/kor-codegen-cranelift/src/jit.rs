@@ -152,11 +152,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         &func_ids,
         &signatures,
         &tail_set,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &crate::lower::LowerOptions::default(),
     )?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;

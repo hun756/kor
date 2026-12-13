@@ -55,11 +55,7 @@ pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimin
         &func_ids,
         &signatures,
         &tail_set,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &crate::lower::LowerOptions::default(),
     )?;
     timings.lower_ms = elapsed_ms(started);
     let started = Instant::now();
@@ -178,6 +174,11 @@ fn hex32(bytes: &[u8; 32]) -> String {
     s
 }
 
+/// (verify span ms, compile span ms) for one compiled CGU.
+type CguSpans = (u64, u64);
+/// Worker result: (pending index, compile outcome).
+type CguJobOutcome = (usize, Result<CguSpans, CodegenError>);
+
 /// One cache-miss CGU awaiting compilation (Sprint 40 Faz 0.1: the
 /// compile phase runs these in parallel; each job is self-contained —
 /// own ObjectModule, trimmed import sets — so workers never share
@@ -207,7 +208,7 @@ fn compile_cgu(
     clif_types: &std::sync::Arc<
         std::collections::HashMap<kor_kir::KirTypeId, cranelift_codegen::ir::Type>,
     >,
-) -> Result<(u64, u64), CodegenError> {
+) -> Result<CguSpans, CodegenError> {
     let builder = ObjectBuilder::new(
         isa.clone(),
         job.cgu.as_bytes().to_vec(),
@@ -231,11 +232,13 @@ fn compile_cgu(
         &func_ids,
         &signatures,
         &tail_set,
-        Some(&job.members),
-        Some(&job.owned_set),
-        Some(&job.extern_only),
-        Some(&job.data_imports),
-        Some(clif_types.clone()),
+        &crate::lower::LowerOptions {
+            only: Some(&job.members),
+            data_owned: Some(&job.owned_set),
+            extern_only: Some(&job.extern_only),
+            data_imports: Some(&job.data_imports),
+            clif_types: Some(clif_types.clone()),
+        },
     )?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     let verify_span = elapsed_ms(started);
@@ -516,10 +519,9 @@ pub(crate) fn emit_object_cgus(
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(8)
-            .max(1);
+            .clamp(1, 8);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut slots: Vec<Option<Result<(u64, u64), CodegenError>>> =
+        let mut slots: Vec<Option<Result<CguSpans, CodegenError>>> =
             pending.iter().map(|_| None).collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -532,7 +534,7 @@ pub(crate) fn emit_object_cgus(
                 let tail_set_ref = &tail_set_shared;
                 let clif_types_ref = &clif_types_shared;
                 handles.push(scope.spawn(move || {
-                    let mut done: Vec<(usize, Result<(u64, u64), CodegenError>)> = Vec::new();
+                    let mut done: Vec<CguJobOutcome> = Vec::new();
                     loop {
                         let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if idx >= pending.len() {

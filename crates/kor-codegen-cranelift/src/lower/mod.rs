@@ -295,18 +295,32 @@ pub(crate) fn build_clif_types(
     std::sync::Arc::new(clif_types)
 }
 
+/// Optional CGU-mode narrowing for [`lower_module`] (Sprint 40):
+/// `only` restricts lowered lambdas, the sets trim which externs /
+/// foreign deltas get real declarations, and `clif_types` reuses the
+/// once-per-program type map. All-`None` is the legacy full lowering.
+#[derive(Default)]
+pub(crate) struct LowerOptions<'a> {
+    pub only: Option<&'a [usize]>,
+    pub data_owned: Option<&'a std::collections::HashSet<usize>>,
+    pub extern_only: Option<&'a std::collections::HashSet<usize>>,
+    pub data_imports: Option<&'a std::collections::HashSet<usize>>,
+    pub clif_types: Option<std::sync::Arc<HashMap<KirTypeId, Type>>>,
+}
+
 pub(crate) fn lower_module<M: Module>(
     module: &mut M,
     omega: &Omega,
     func_ids: &[FuncId],
     signatures: &[cranelift_codegen::ir::Signature],
     tail_set: &std::collections::HashSet<usize>,
-    only: Option<&[usize]>,
-    data_owned: Option<&std::collections::HashSet<usize>>,
-    extern_only: Option<&std::collections::HashSet<usize>>,
-    data_imports: Option<&std::collections::HashSet<usize>>,
-    clif_types_in: Option<std::sync::Arc<HashMap<KirTypeId, Type>>>,
+    options: &LowerOptions<'_>,
 ) -> Result<Vec<LoweredFunction>, CodegenError> {
+    let only = options.only;
+    let data_owned = options.data_owned;
+    let extern_only = options.extern_only;
+    let data_imports = options.data_imports;
+    let clif_types_in = options.clif_types.clone();
     if func_ids.len() != omega.lambdas.len() {
         return Err(CodegenError::CraneliftError(
             "function id table does not match lambda count".into(),
