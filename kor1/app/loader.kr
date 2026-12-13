@@ -1,11 +1,12 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, envIsSet, print, println, printI32 }
+import sys.rt { Str, envIsSet, kor_rt_write_stderr, nowMs, print, println, printI32 }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
+import std.string { String }
 import std.str { StrBuf, strEq }
 import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, parseWorkspace }
@@ -365,6 +366,57 @@ export func ingestDbFile(
     }
 }
 
+// Sprint 39: KOR1_TIMING phase accumulation. When the env flag is
+// unset this is a single env probe per file and no clock calls.
+func kor1TimingOn(): bool => envIsSet("KOR1_TIMING")
+
+func kor1Now(on: bool): i64 {
+    if on {
+        return nowMs()
+    }
+    return 0
+}
+
+// Sprint 39: decimal appenders for the KOR1_TIMING lines. String
+// interpolation is avoided on purpose: kor1's formatter counts
+// interpolation braces as block braces, so every line after an
+// interpolated string inside a nested block loses one indent level.
+func appendTimingU64(inout s: String, v: u64) ! Alloc {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let rev = List<u8>.new()
+    defer {
+        (move rev).free()
+    }
+    let mag = v
+    while mag > 0 {
+        rev.push((48 + (mag % 10).toU32()).toU8())
+        mag /= 10
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        s.appendByte(rev.asSlice()[i])
+    }
+}
+
+func appendTimingI64(inout s: String, v: i64) ! Alloc {
+    if v < 0 {
+        s.appendByte(b'-')
+        appendTimingU64(inout s, (- (v + 1)).toU64() + 1)
+        return
+    }
+    appendTimingU64(inout s, v.toU64())
+}
+
+func writeTimingLine(text: Str) ! Io {
+    raw {
+        kor_rt_write_stderr(text.ptr, text.len)
+    }
+}
+
 // Parses `src` into the db (Q1, exactly once) and ingests it. Sprint
 // 32C: when the KRI2 cache holds this path with a byte-identical
 // srcHash, the file replays from cache (`loadCachedFileInto`, token
@@ -380,6 +432,7 @@ func ingestCandidateDb(
     inout diags: List<SemaDiag>,
     cache: KriCache
 ): i32 ! Alloc {
+    let timing = kor1TimingOn()
     if cache.ok {
         const recIdx = kriFindFile(cache, path)
         if recIdx >= 0 {
@@ -388,7 +441,8 @@ func ingestCandidateDb(
             (move curHash).free()
             if sameHash {
                 const fidHit = db.loadCachedFileInto(cache.files.asSlice()[recIdx.toUsize()], path, src, inout interner)
-                return ingestDbFile(
+                let tH0 = kor1Now(timing)
+                let rHit = ingestDbFile(
                     inout prog,
                     inout db,
                     fidHit,
@@ -397,11 +451,20 @@ func ingestCandidateDb(
                     inout seen,
                     inout diags
                 )
+                if timing {
+                    db.timingHirMs += nowMs() - tH0
+                }
+                return rHit
             }
         }
     }
+    let tP0 = kor1Now(timing)
     const fid = db.parseFileInto(path, src, inout interner)
-    return ingestDbFile(
+    if timing {
+        db.timingParseMs += nowMs() - tP0
+    }
+    let tH1 = kor1Now(timing)
+    let rMiss = ingestDbFile(
         inout prog,
         inout db,
         fid,
@@ -410,6 +473,10 @@ func ingestCandidateDb(
         inout seen,
         inout diags
     )
+    if timing {
+        db.timingHirMs += nowMs() - tH1
+    }
+    return rMiss
 }
 
 // Probes `<root>/<rel><suffix>`; returns -1 if missing, otherwise ingest status.
@@ -966,6 +1033,45 @@ func checkDbBodies(
     return checked
 }
 
+// Sprint 39 (Faz 1.2): single-module body recheck for the LSP
+// early-cutoff path. The caller has already established via
+// QueryDb.updateFileAndCutoff that the module's item-tree hash is
+// unchanged (body-only edit), so signatures in the snapshot prog
+// stay valid; only this module's bodies are rewalked.
+export func recheckOneModuleBodies(
+    inout prog: SemaProgram,
+    db: QueryDb,
+    inout interner: Interner,
+    fid: FileId
+): List<SemaDiag> ! Alloc {
+    let diags = List<SemaDiag>.new()
+    const slot = db.slotAt(fid)
+    if slot.modIdx == 0xFFFFFFFF {
+        return diags
+    }
+    let modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
+    registerDerivesForModule(
+        inout prog,
+        db.srcSlice(fid),
+        db.tokSlice(fid),
+        db.nodeSlice(fid),
+        slot.modIdx,
+        modSym,
+        inout interner,
+        inout diags
+    )
+    checkModuleBodies(
+        db.srcSlice(fid),
+        db.tokSlice(fid),
+        db.nodeSlice(fid),
+        inout prog,
+        slot.modIdx,
+        inout interner,
+        inout diags
+    )
+    return diags
+}
+
 // Shared check pipeline behind runAndCheck and the LSP server's
 // overlay-aware recheck (Sprint 35). prog/db are caller-owned so the
 // server can keep them alive for hover/definition queries.
@@ -1021,6 +1127,8 @@ func checkPipeline(
     defer {
         (move manifestHash).free()
     }
+    let chkTiming = kor1TimingOn()
+    let ct0 = kor1Now(chkTiming)
     let parseFailed = loadWorkspaceIntoDb(
         entryPath,
         entrySrc,
@@ -1034,6 +1142,7 @@ func checkPipeline(
         kriCache,
         overlays
     )
+    let ct1 = kor1Now(chkTiming)
     parseFailedOut = parseFailed
     if !parseFailed {
         const semaDiags = checkWorkspace(
@@ -1057,18 +1166,35 @@ func checkPipeline(
         defer {
             (move sigHash).free()
         }
+        let ct2 = kor1Now(chkTiming)
         let checkedCount: u32 = 0
         if diags.len() == 0 {
             checkedCount = checkDbBodies(inout prog, db, inout interner, inout diags)
         }
+        if chkTiming {
+            let ct3 = nowMs()
+            let chkLine = String.new()
+            chkLine.appendBytes("[kor1-timing] check_load=")
+            appendTimingI64(inout chkLine, ct1 - ct0)
+            chkLine.appendBytes("ms check_sema=")
+            appendTimingI64(inout chkLine, ct2 - ct1)
+            chkLine.appendBytes("ms check_bodies=")
+            appendTimingI64(inout chkLine, ct3 - ct2)
+            chkLine.appendBytes("ms check_total=")
+            appendTimingI64(inout chkLine, ct3 - ct0)
+            chkLine.appendBytes("ms\n")
+            writeTimingLine(chkLine.asStr())
+        }
         if envIsSet("KOR1_TIMING") {
-            print("KOR1_TIMING q1_parse=")
-            printI32(db.q1ParseRuns.toI32())
-            print(" q1_hit=")
-            printI32(db.q1CacheHits.toI32())
-            print(" bodies_run=")
-            printI32(checkedCount.toI32())
-            println("")
+            let qLine = String.new()
+            qLine.appendBytes("KOR1_TIMING q1_parse=")
+            appendTimingU64(inout qLine, db.q1ParseRuns.toU64())
+            qLine.appendBytes(" q1_hit=")
+            appendTimingU64(inout qLine, db.q1CacheHits.toU64())
+            qLine.appendBytes(" bodies_run=")
+            appendTimingU64(inout qLine, checkedCount.toU64())
+            qLine.appendBytes("\n")
+            writeTimingLine(qLine.asStr())
         }
         if overlayIsEmpty(overlays) {
             writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0, kriCache, inout interner)
@@ -1187,6 +1313,8 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         println("KOR1_EMIT_ENTRY_MISSING")
         return List<u8>.new()
     }
+    let timing = kor1TimingOn()
+    let t0 = kor1Now(timing)
     let interner = Interner.new()
     defer {
         (move interner).free()
@@ -1251,6 +1379,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         kriCacheE,
         overlaysEmpty
     )
+    let t1 = kor1Now(timing)
     if !parseFailed {
         const semaDiags = checkWorkspace(
             inout prog,
@@ -1280,6 +1409,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     if !parseFailed {
         writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0, kriCacheE, inout interner)
     }
+    let t2 = kor1Now(timing)
     if parseFailed || diags.len() > 0 {
         println("KOR1_EMIT_FAIL")
         return List<u8>.new()
@@ -1346,8 +1476,30 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     // linear local at each defer, so a second defer after the move would flag the
     // now-Moved ctx. Fold kirMod + bytes cleanup into a single defer after ctx.
     let kirMod: KirModule = finishWorkspaceKir(move ctx)
+    let t3 = kor1Now(timing)
     const optKir: KirModule = optimizeKirModule(inout kirMod, inout interner)
+    let t4 = kor1Now(timing)
     const bytes = encodeKbc3(optKir, interner, KBC_ALLOW_ALL_CAPS)
+    if timing {
+        let t5 = nowMs()
+        let timingLine = String.new()
+        timingLine.appendBytes("[kor1-timing] load_lex_parse=")
+        appendTimingI64(inout timingLine, db.timingParseMs)
+        timingLine.appendBytes("ms hir_ingest=")
+        appendTimingI64(inout timingLine, db.timingHirMs)
+        timingLine.appendBytes("ms sema=")
+        appendTimingI64(inout timingLine, t2 - t1)
+        timingLine.appendBytes("ms kir_emit=")
+        appendTimingI64(inout timingLine, t3 - t2)
+        timingLine.appendBytes("ms opt=")
+        appendTimingI64(inout timingLine, t4 - t3)
+        timingLine.appendBytes("ms encode=")
+        appendTimingI64(inout timingLine, t5 - t4)
+        timingLine.appendBytes("ms total=")
+        appendTimingI64(inout timingLine, t5 - t0)
+        timingLine.appendBytes("ms\n")
+        writeTimingLine(timingLine.asStr())
+    }
     return move bytes
 }
 // The file-writing face of the same pipeline: emit the KBC3 image in memory,

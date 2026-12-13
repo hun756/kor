@@ -53,6 +53,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_write_stdout",
         kor_rt_write_stdout as *const () as *const u8,
     );
+    builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_write_stderr",
+        kor_rt_write_stderr as *const () as *const u8,
+    );
     builder.symbol(
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
@@ -132,20 +137,37 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_list_kr_files",
         kor_rt_list_kr_files as *const () as *const u8,
     );
+    builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
     let mut module = JITModule::new(builder);
-    let declared = declare_lambdas(&mut module, omega)?;
+    let declared = declare_lambdas(&mut module, omega, None)?;
     let (func_ids, signatures, tail_set) =
         (declared.func_ids, declared.signatures, declared.tail_set);
-    let mut lowered = lower_module(&mut module, omega, &func_ids, &signatures, &tail_set)?;
+    let mut lowered = lower_module(
+        &mut module,
+        omega,
+        &func_ids,
+        &signatures,
+        &tail_set,
+        None,
+        None,
+    )?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;
     module
         .finalize_definitions()
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     Ok(JitCompiledModule { module })
+}
+
+/// Monotonic milliseconds since process start (Sprint 39 Faz 0.2
+/// phase timing). Pure: no effect, safe under any layer ceiling.
+pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
 fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
@@ -217,6 +239,14 @@ unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
     unsafe { kor_rt_free(ptr, size, align) }
 }
 
+unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
+    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
+}
+
 unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -226,6 +256,17 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = std::io::Write::write_all(&mut stdout, bytes);
     let _ = std::io::Write::flush(&mut stdout);
+}
+
+unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stderr = std::io::stderr().lock();
+    let _ = std::io::Write::write_all(&mut stderr, bytes);
+    let _ = std::io::Write::flush(&mut stderr);
 }
 
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
@@ -914,6 +955,13 @@ pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
 }
 
 #[no_mangle]
+pub extern "C" fn kor_rt_now_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
     unsafe { kor_rt_alloc(size, align) }
 }
@@ -934,6 +982,15 @@ pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usiz
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
+    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -942,6 +999,17 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(bytes);
     let _ = stdout.flush();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes);
+    let _ = stderr.flush();
 }
 
 #[no_mangle]

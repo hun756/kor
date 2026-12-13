@@ -31,6 +31,21 @@ use codec::{
 use ops::{read_op, read_op_v3, write_op, write_op_v3};
 use types::{read_type, read_type_v3, write_type, write_type_v3};
 
+/// Sprint 39 CGU cache: canonical KBC3 encoding of one type,
+/// for content-addressed object-cache keys. Wire format unchanged.
+pub fn encode_type_v3_bytes(ty: &crate::types::KirType) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_type_v3(&mut out, ty);
+    out
+}
+
+/// Sprint 39 CGU cache: canonical KBC3 encoding of one op.
+pub fn encode_op_v3_bytes(op: &crate::ir::KirOp) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_op_v3(&mut out, op);
+    out
+}
+
 pub const KBC_MAGIC: &[u8; 4] = b"KBC2";
 pub const KBC_ABI_VERSION: u16 = 2;
 pub const KBC3_MAGIC: &[u8; 4] = b"KBC3";

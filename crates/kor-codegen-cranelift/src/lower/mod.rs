@@ -124,6 +124,7 @@ fn detect_fma() -> bool {
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
+    own: Option<&std::collections::HashSet<usize>>,
 ) -> Result<DeclareOut, CodegenError> {
     let call_conv = module.isa().default_call_conv();
     let tail_set = tail_cc_set(omega);
@@ -133,8 +134,12 @@ pub(crate) fn declare_lambdas<M: Module>(
     for (lambda_id, lambda) in omega.lambdas.iter() {
         let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
         let signature = build_signature(omega, lambda, conv, pointer_type)?;
+        let linkage = match own {
+            Some(own_set) if !own_set.contains(&lambda_id.into_usize()) => Linkage::Import,
+            _ => Linkage::Export,
+        };
         let id = module
-            .declare_function(&lambda.name, Linkage::Export, &signature)
+            .declare_function(&lambda.name, linkage, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         ids.push(id);
         signatures.push(signature);
@@ -198,6 +203,12 @@ fn lower_one(
         builder.seal_all_blocks();
         builder.finalize();
     }
+    if let Ok(want) = std::env::var("KOR_DUMP_CLIF")
+        && !want.is_empty()
+        && lambda.name.contains(&want)
+    {
+        eprintln!("{function}");
+    }
     Ok(LoweredFunction {
         lambda: lambda_id,
         function,
@@ -210,6 +221,8 @@ pub(crate) fn lower_module<M: Module>(
     func_ids: &[FuncId],
     signatures: &[cranelift_codegen::ir::Signature],
     tail_set: &std::collections::HashSet<usize>,
+    only: Option<&[usize]>,
+    data_owned: Option<&std::collections::HashSet<usize>>,
 ) -> Result<Vec<LoweredFunction>, CodegenError> {
     if func_ids.len() != omega.lambdas.len() {
         return Err(CodegenError::CraneliftError(
@@ -230,9 +243,25 @@ pub(crate) fn lower_module<M: Module>(
         extern_signatures.push(signature);
     }
     let mut data_ids = Vec::with_capacity(omega.deltas.len());
-    for (_, delta) in omega.deltas.iter() {
+    for (delta_id, delta) in omega.deltas.iter() {
+        let owned_here = match data_owned {
+            Some(owned) => owned.contains(&delta_id.into_usize()),
+            None => true,
+        };
+        if !owned_here {
+            let id = module
+                .declare_data(&delta.name, Linkage::Import, false, false)
+                .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+            data_ids.push(id);
+            continue;
+        }
+        let linkage = if data_owned.is_some() {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
         let id = module
-            .declare_data(&delta.name, Linkage::Local, false, false)
+            .declare_data(&delta.name, linkage, false, false)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         let mut description = DataDescription::new();
         description.define(delta.bytes.clone().into_boxed_slice());
@@ -272,16 +301,23 @@ pub(crate) fn lower_module<M: Module>(
         has_fma: detect_fma(),
     };
 
-    let mut indices: Vec<usize> = (0..omega.lambdas.len()).collect();
+    let mut indices: Vec<usize> = match only {
+        Some(only) => only.to_vec(),
+        None => (0..omega.lambdas.len()).collect(),
+    };
     let threads = compile_threads(indices.len());
     if threads <= 1 {
         let mut lowered = Vec::with_capacity(indices.len());
-        for (lambda_id, lambda) in omega.lambdas.iter() {
+        let lambda_refs: Vec<(KirLambdaId, &KirLambda)> = omega.lambdas.iter().collect();
+        for &index in &indices {
+            let (lambda_id, lambda) = lambda_refs[index];
             lowered.push(lower_one(omega, &catalog, lambda_id, lambda)?);
         }
         return Ok(lowered);
     }
     let lambda_refs: Vec<(KirLambdaId, &KirLambda)> = omega.lambdas.iter().collect();
+    // split_chunks drains `indices`; keep the collect order aside.
+    let collect_order = indices.clone();
     let mut chunks = split_chunks(&mut indices, threads);
     let mut slots: Vec<Option<Result<LoweredFunction, CodegenError>>> =
         (0..omega.lambdas.len()).map(|_| None).collect();
@@ -312,9 +348,9 @@ pub(crate) fn lower_module<M: Module>(
             }
         }
     });
-    let mut lowered = Vec::with_capacity(omega.lambdas.len());
-    for slot in slots {
-        match slot {
+    let mut lowered = Vec::with_capacity(collect_order.len());
+    for &index in &collect_order {
+        match slots[index].take() {
             Some(Ok(function)) => lowered.push(function),
             Some(Err(error)) => return Err(error),
             None => {

@@ -137,12 +137,56 @@ fn cached_shim_lib() -> Result<(PathBuf, bool), String> {
 }
 
 /// Per-phase timings for one executable link (Sprint 32A ten-phase view).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct LinkTimings {
     pub object: crate::ObjectTimings,
     pub shim_ms: u64,
     pub shim_hit: bool,
     pub link_ms: u64,
+    pub cgu_total: usize,
+    pub cgu_hits: usize,
+    pub cgu_compiled: usize,
+    pub cgu_verify_ms: u64,
+    pub cgu_compile_ms: u64,
+    pub linker: String,
+}
+
+/// Sprint 39 Faz 2.3: linker selection. `KOR_LINKER` wins;
+/// otherwise `lld-link` (Windows) / `mold` then `lld` (Unix) from
+/// PATH when present; `None` keeps the rustc-driver default.
+fn choose_linker() -> Option<String> {
+    if let Ok(value) = std::env::var("KOR_LINKER") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    let candidates: &[&str] = if cfg!(windows) {
+        &["lld-link.exe", "lld-link"]
+    } else {
+        &["mold", "lld", "ld.lld"]
+    };
+    for cand in candidates {
+        if find_in_path(cand).is_some() {
+            return Some((*cand).to_string());
+        }
+    }
+    None
+}
+
+fn find_in_path(prog: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(prog);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn default_linker_name() -> &'static str {
+    if cfg!(windows) { "link.exe" } else { "cc" }
 }
 
 /// Emits a host object for `omega` and links it into a native executable.
@@ -175,26 +219,58 @@ fn link_inner(
     extra_link_args: &[String],
     preverified: bool,
 ) -> Result<LinkTimings, String> {
-    let (object_bytes, object_timings) = if preverified {
-        crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+    let use_cgu = std::env::var_os("KOR_NO_OBJ_CACHE").is_none();
+    // Sprint 39 Faz 2: CGU object-cache path (skipped entirely
+    // under KOR_NO_OBJ_CACHE, e.g. during promote-seed/bootstrap).
+    let mut cgu_total: usize = 1;
+    let mut cgu_hits: usize = 0;
+    let mut cgu_compiled: usize = 1;
+    let cgu_verify_ms: u64;
+    let cgu_compile_ms: u64;
+    let temp = temp_dir()?;
+    std::fs::create_dir_all(&temp)
+        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+    let mut object_timings = crate::ObjectTimings::default();
+    let object_files: Vec<PathBuf> = if use_cgu {
+        if !preverified {
+            kor_kir::verify_module(omega, u64::MAX)
+                .map_err(|errors| format!("verification failed: {errors:?}"))?;
+        }
+        let cache_dir = std::env::current_dir()
+            .map_err(|error| format!("cannot read current dir: {error}"))?
+            .join(".kor-cache")
+            .join("obj");
+        let (paths, report) = crate::object::emit_object_cgus(omega, &cache_dir)
+            .map_err(|error| format!("{error:?}"))?;
+        cgu_total = report.total;
+        cgu_hits = report.hits;
+        cgu_compiled = report.compiled;
+        cgu_verify_ms = report.verify_ms;
+        cgu_compile_ms = report.compile_ms;
+        paths
     } else {
-        (
-            crate::emit_object(omega).map_err(|error| format!("{error:?}"))?,
-            crate::ObjectTimings::default(),
-        )
+        let (object_bytes, timings) = if preverified {
+            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+        } else {
+            (
+                crate::emit_object(omega).map_err(|error| format!("{error:?}"))?,
+                crate::ObjectTimings::default(),
+            )
+        };
+        object_timings = timings;
+        cgu_verify_ms = object_timings.verify_ms;
+        cgu_compile_ms = object_timings.compile_ms;
+        let object = temp.join("user.obj");
+        std::fs::write(&object, &object_bytes)
+            .map_err(|error| format!("cannot write {}: {error}", object.display()))?;
+        vec![object]
     };
 
     let shim_started = Instant::now();
     let (shim_lib, shim_hit) = cached_shim_lib()?;
     let shim_ms = shim_started.elapsed().as_millis() as u64;
 
-    let temp = temp_dir()?;
-    std::fs::create_dir_all(&temp)
-        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
-    let object = temp.join("user.obj");
     let main_file = temp.join("kor_entry_main.rs");
-    std::fs::write(&object, &object_bytes)
-        .map_err(|error| format!("cannot write {}: {error}", object.display()))?;
     let main_source = if takes_slice_args(omega, "kor_entry_main") {
         MAIN_WITH_ARGS
     } else {
@@ -203,14 +279,39 @@ fn link_inner(
     std::fs::write(&main_file, main_source)
         .map_err(|error| format!("cannot write {}: {error}", main_file.display()))?;
 
+    let chosen_linker = choose_linker();
+    let linker_name = chosen_linker
+        .clone()
+        .unwrap_or_else(|| default_linker_name().to_string());
     let link_started = Instant::now();
     let mut command = Command::new("rustc");
     command
         .arg("--edition=2021")
         .arg("-O")
         .arg(&main_file)
-        .arg(format!("-Clink-arg={}", shim_lib.display()))
-        .arg(format!("-Clink-arg={}", object.display()));
+        .arg(format!("-Clink-arg={}", shim_lib.display()));
+    for object in &object_files {
+        command.arg(format!("-Clink-arg={}", object.display()));
+    }
+    if let Some(linker) = &chosen_linker {
+        command.arg(format!("-Clinker={linker}"));
+    }
+    // Sprint 39 determinism lock: /Brepro zeroes the PE timestamp and
+    // makes the PDB GUID content-derived, so repeated links of the
+    // same objects are bit-identical (MSVC link.exe and lld-link both
+    // honour it). GNU ld gets --build-id=none via the same slot shape
+    // on non-Windows targets through SOURCE_DATE_EPOCH-independent
+    // defaults; Windows is the Sprint 39 target.
+    if cfg!(windows) {
+        command.arg("-Clink-arg=/Brepro");
+        command.arg("-Clink-arg=/TIMESTAMP:0");
+    }
+    // No PDB: lld-link's PDB GUID stays non-deterministic even under
+    // /Brepro, which would break bit-identical relinks. Debug info is
+    // not part of the kor binary contract.
+    if cfg!(windows) {
+        command.arg("-Clink-arg=/DEBUG:NONE");
+    }
     for argument in extra_link_args {
         command.arg(argument);
     }
@@ -229,6 +330,12 @@ fn link_inner(
         shim_ms,
         shim_hit,
         link_ms,
+        cgu_total,
+        cgu_hits,
+        cgu_compiled,
+        cgu_verify_ms,
+        cgu_compile_ms,
+        linker: linker_name,
     })
 }
 
