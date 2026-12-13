@@ -1,0 +1,1369 @@
+@profile(.native)
+module bind.emit
+
+import bind.kabi {
+    FNV_OFFSET,
+    KabiModel,
+    KabiParamMode,
+    KabiTypeKind,
+    kabiHashHex,
+    kabiModeName,
+    kabiTypeString,
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import std.string { String }
+
+// Sprint 42 (RFC-0010 S2.5.2): the four bridge emitters. Every
+// emitter reads the single KabiModel (bind.kabi) and writes text in
+// its target idiom; counts, hashes and offsets all come from the
+// model (kir.layout-derived), never re-derived here.
+
+func appU32(inout s: String, v: u32) ! Alloc {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let tmp: u8[10] = [0; 10]
+    let n: usize = 0
+    let x: u32 = v
+    while x != 0 {
+        tmp[n] = (48 + (x % 10)).toU8()
+        n += 1
+        x = x / 10
+    }
+    while n > 0 {
+        n -= 1
+        s.appendByte(tmp[n])
+    }
+}
+
+func nmOwned(interner: Interner, sym: u32): String ! Alloc {
+    if sym == 0 {
+        return ownedOf("")
+    }
+    return ownedOf(interner.resolve(sym))
+}
+
+func tyKindOf(model: KabiModel, tyIdx: u32): KabiTypeKind {
+    if tyIdx.toUsize() >= model.types.len() {
+        return KabiTypeKind.Void
+    }
+    return model.types.asSlice()[tyIdx.toUsize()].kind
+}
+
+func tyElemOf(model: KabiModel, tyIdx: u32): u32 {
+    if tyIdx.toUsize() >= model.types.len() {
+        return 0
+    }
+    return model.types.asSlice()[tyIdx.toUsize()].elem
+}
+
+func structNameOf(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let e: u32 = tyElemOf(model, tyIdx)
+    if e.toUsize() < model.structNameSyms.len() {
+        let tmp = nmOwned(interner, model.structNameSyms.asSlice()[e.toUsize()])
+        out.appendBytes(tmp.asStr())
+        (move tmp).free()
+    }
+    return move out
+}
+
+func enumNameOf(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let e: u32 = tyElemOf(model, tyIdx)
+    if e.toUsize() < model.enumNameSyms.len() {
+        let tmp = nmOwned(interner, model.enumNameSyms.asSlice()[e.toUsize()])
+        out.appendBytes(tmp.asStr())
+        (move tmp).free()
+    }
+    return move out
+}
+
+func handleNameOf(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let e: u32 = tyElemOf(model, tyIdx)
+    if e.toUsize() < model.handleNameSyms.len() {
+        let tmp = nmOwned(interner, model.handleNameSyms.asSlice()[e.toUsize()])
+        out.appendBytes(tmp.asStr())
+        (move tmp).free()
+    }
+    return move out
+}
+
+func ownedOf(s: Str): String ! Alloc {
+    let out = String.new()
+    out.appendBytes(s)
+    return move out
+}
+
+func hashDigits(model: KabiModel): String ! Alloc {
+    let hx = kabiHashHex(model.abiHash)
+    let out = String.new()
+    out.appendBytes(hx.asStr().bytes[2..hx.asStr().len])
+    (move hx).free()
+    return move out
+}
+
+// ------------------------------------------------------------ C99
+
+func cLeafType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    switch k {
+        .Void => out.appendBytes("void")
+        .Bool => out.appendBytes("bool")
+        .I8 => out.appendBytes("int8_t")
+        .I16 => out.appendBytes("int16_t")
+        .I32 => out.appendBytes("int32_t")
+        .I64 => out.appendBytes("int64_t")
+        .Isize => out.appendBytes("ptrdiff_t")
+        .U8 => out.appendBytes("uint8_t")
+        .U16 => out.appendBytes("uint16_t")
+        .U32 => out.appendBytes("uint32_t")
+        .U64 => out.appendBytes("uint64_t")
+        .Usize => out.appendBytes("size_t")
+        .F32 => out.appendBytes("float")
+        .F64 => out.appendBytes("double")
+        .Str => out.appendBytes("KorStr")
+        .StructRef => {
+            let tmp = structNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        .EnumRef => {
+            let tmp = enumNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        _ => {
+            let tmp = handleNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+    }
+    return move out
+}
+
+func cBaseType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    // Iterative pointer-chain walk (recursive aggregate returns
+    // mis-lower in kir): collect PtrMut/PtrRo layers outermost
+    // first, then wrap the leaf name appending stars innermost-out.
+    let layers: List<u32> = List<u32>.new()
+    defer {
+        (move layers).free()
+    }
+    let cur: u32 = tyIdx
+    let depth: u32 = 0
+    while depth < 8 {
+        let k: KabiTypeKind = tyKindOf(model, cur)
+        if k != KabiTypeKind.PtrMut && k != KabiTypeKind.PtrRo {
+            break
+        }
+        layers.push(if k == KabiTypeKind.PtrMut {
+                1
+            } else {
+                2
+            })
+        cur = tyElemOf(model, cur)
+        depth += 1
+    }
+    let out = cLeafType(model, interner, cur)
+    let j: usize = layers.len()
+    while j > 0 {
+        j -= 1
+        if layers.asSlice()[j] == 2 {
+            out.appendBytes("const ")
+        }
+        out.appendBytes("*")
+    }
+    return move out
+}
+
+func cParamType(model: KabiModel, interner: Interner, tyIdx: u32, mode: KabiParamMode): String ! Alloc {
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    if k == KabiTypeKind.StructRef {
+        let base = cBaseType(model, interner, tyIdx)
+        let out = String.new()
+        if mode == KabiParamMode.In {
+            out.appendBytes("const ")
+        }
+        out.appendBytes(base.asStr())
+        out.appendBytes("*")
+        (move base).free()
+        return move out
+    }
+    if k == KabiTypeKind.HandleRef {
+        let base = cBaseType(model, interner, tyIdx)
+        let out = String.new()
+        out.appendBytes(base.asStr())
+        out.appendBytes("*")
+        (move base).free()
+        return move out
+    }
+    return cBaseType(model, interner, tyIdx)
+}
+
+export func emitKabiC(model: KabiModel, interner: Interner): String ! Alloc {
+    let s = String.new()
+    s.appendBytes("// <auto-generated by kor1 bind — DO NOT EDIT>\n")
+    s.appendBytes("#pragma once\n")
+    s.appendBytes("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n")
+    s.appendBytes("#if defined(__cplusplus)\nextern \"C\" {\n#endif\n")
+    let hd = hashDigits(model)
+    s.appendBytes("#define KOR_ABI_HASH 0x")
+    s.appendBytes(hd.asStr())
+    s.appendBytes("ULL\n")
+    (move hd).free()
+    s.appendBytes("#ifndef KOR_STATIC_ASSERT\n")
+    s.appendBytes("#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)\n#define KOR_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)\n")
+    s.appendBytes("#elif defined(__cplusplus) && (__cplusplus >= 201103L)\n#define KOR_STATIC_ASSERT(cond, msg) static_assert(cond, msg)\n")
+    s.appendBytes("#else\n#define KOR_STATIC_ASSERT(cond, msg)\n#endif\n#endif\n")
+    s.appendBytes("typedef struct KorStr { const uint8_t* ptr; size_t len; } KorStr;\n")
+    s.appendBytes("KOR_STATIC_ASSERT(sizeof(KorStr) == 16, \"KorStr size\");\n")
+    s.appendBytes("KOR_STATIC_ASSERT(_Alignof(KorStr) == 8, \"KorStr align\");\n")
+    for ei in 0..model.enumItemIdxs.len() {
+        let enm = nmOwned(interner, model.enumNameSyms.asSlice()[ei])
+        s.appendBytes("typedef uint8_t ")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(";\nenum {\n")
+        let vs: u32 = model.enumVariantStarts.asSlice()[ei]
+        let vc: u32 = model.enumVariantCounts.asSlice()[ei]
+        for vj in vs..(vs + vc) {
+            s.appendBytes("    ")
+            s.appendBytes(enm.asStr())
+            s.appendBytes("_")
+            let tmpNm = nmOwned(interner, model.enumVariants.asSlice()[vj.toUsize()])
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" = ")
+            appU32(inout s, vj - vs)
+            if vj + 1 < vs + vc {
+                s.appendBytes(",")
+            }
+            s.appendBytes("\n")
+        }
+        s.appendBytes("};\n")
+        s.appendBytes("KOR_STATIC_ASSERT(sizeof(")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(") == 1, \"enum size\");\n")
+    }
+    for si in 0..model.structItemIdxs.len() {
+        let snm = nmOwned(interner, model.structNameSyms.asSlice()[si])
+        s.appendBytes("typedef struct ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n")
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let ft = cBaseType(model, interner, fld.tyIdx)
+            s.appendBytes("    ")
+            s.appendBytes(ft.asStr())
+            (move ft).free()
+            s.appendBytes(" ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(";\n")
+        }
+        s.appendBytes("} ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(";\n")
+        s.appendBytes("KOR_STATIC_ASSERT(sizeof(")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(") == ")
+        appU32(inout s, model.structSizes.asSlice()[si])
+        s.appendBytes(", \"struct size\");\n")
+        s.appendBytes("KOR_STATIC_ASSERT(_Alignof(")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(") == ")
+        appU32(inout s, model.structAligns.asSlice()[si])
+        s.appendBytes(", \"struct align\");\n")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            s.appendBytes("KOR_STATIC_ASSERT(offsetof(")
+            s.appendBytes(snm.asStr())
+            s.appendBytes(", ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(") == ")
+            appU32(inout s, fld.offset)
+            s.appendBytes(", \"field offset\");\n")
+        }
+    }
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        s.appendBytes("typedef struct ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes(" ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes(";\n")
+        if model.handleDestroys.asSlice()[hi] {
+            s.appendBytes("void ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy(")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("* handle);\n")
+        }
+    }
+    for fi in 0..model.funcItemIdxs.len() {
+        let csym = nmOwned(interner, model.funcCSymSyms.asSlice()[fi])
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[fi]
+        let fallible: bool = errSym != 0
+        let retIdx: u32 = model.funcRetTy.asSlice()[fi]
+        let retKind: KabiTypeKind = tyKindOf(model, retIdx)
+        if fallible {
+            s.appendBytes("int32_t ")
+        } else if retKind == KabiTypeKind.StructRef {
+            s.appendBytes("void ")
+        } else {
+            let rt = cBaseType(model, interner, retIdx)
+            s.appendBytes(rt.asStr())
+            s.appendBytes(" ")
+            (move rt).free()
+        }
+        s.appendBytes(csym.asStr())
+        s.appendBytes("(")
+        let ps: u32 = model.funcParamStarts.asSlice()[fi]
+        let pc: u32 = model.funcParamCounts.asSlice()[fi]
+        let needComma: bool = false
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let pt = cParamType(model, interner, prm.tyIdx, prm.mode)
+            s.appendBytes(pt.asStr())
+            (move pt).free()
+            let pn = nmOwned(interner, prm.nameSym)
+            if pn.length() > 0 {
+                s.appendBytes(" ")
+                s.appendBytes(pn.asStr())
+            }
+            (move pn).free()
+        }
+        if retKind == KabiTypeKind.StructRef {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let rt2 = cBaseType(model, interner, retIdx)
+            s.appendBytes(rt2.asStr())
+            s.appendBytes("* out_result")
+            (move rt2).free()
+        }
+        if fallible {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let tmpNm = nmOwned(interner, errSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes("* out_error")
+        }
+        if !needComma {
+            s.appendBytes("void")
+        }
+        s.appendBytes(");\n")
+    }
+    s.appendBytes("#if defined(__cplusplus)\n}\n#endif\n")
+    return move s
+} // ------------------------------------------------------------ Rust
+
+func rsLeafType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    switch k {
+        .Void => out.appendBytes("()")
+        .Bool => out.appendBytes("bool")
+        .I8 => out.appendBytes("i8")
+        .I16 => out.appendBytes("i16")
+        .I32 => out.appendBytes("i32")
+        .I64 => out.appendBytes("i64")
+        .Isize => out.appendBytes("isize")
+        .U8 => out.appendBytes("u8")
+        .U16 => out.appendBytes("u16")
+        .U32 => out.appendBytes("u32")
+        .U64 => out.appendBytes("u64")
+        .Usize => out.appendBytes("usize")
+        .F32 => out.appendBytes("f32")
+        .F64 => out.appendBytes("f64")
+        .Str => out.appendBytes("KorStr")
+        .StructRef => {
+            let tmp = structNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        .EnumRef => {
+            let tmp = enumNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        _ => {
+            let tmp = handleNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            out.appendBytes("Raw")
+            (move tmp).free()
+        }
+    }
+    return move out
+}
+
+func rsBaseType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let layers: List<u32> = List<u32>.new()
+    defer {
+        (move layers).free()
+    }
+    let cur: u32 = tyIdx
+    let depth: u32 = 0
+    while depth < 8 {
+        let k: KabiTypeKind = tyKindOf(model, cur)
+        if k != KabiTypeKind.PtrMut && k != KabiTypeKind.PtrRo {
+            break
+        }
+        layers.push(if k == KabiTypeKind.PtrMut {
+                1
+            } else {
+                2
+            })
+        cur = tyElemOf(model, cur)
+        depth += 1
+    }
+    let out = String.new()
+    for li in 0..layers.len() {
+        if layers.asSlice()[li] == 2 {
+            out.appendBytes("*const ")
+        } else {
+            out.appendBytes("*mut ")
+        }
+    }
+    let leaf = rsLeafType(model, interner, cur)
+    out.appendBytes(leaf.asStr())
+    (move leaf).free()
+    return move out
+}
+
+func rsParamType(model: KabiModel, interner: Interner, tyIdx: u32, mode: KabiParamMode): String ! Alloc {
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    if k == KabiTypeKind.StructRef {
+        let base = rsBaseType(model, interner, tyIdx)
+        let out = String.new()
+        if mode == KabiParamMode.In {
+            out.appendBytes("*const ")
+        } else {
+            out.appendBytes("*mut ")
+        }
+        out.appendBytes(base.asStr())
+        (move base).free()
+        return move out
+    }
+    if k == KabiTypeKind.HandleRef {
+        let base = rsBaseType(model, interner, tyIdx)
+        let out = String.new()
+        out.appendBytes("*mut ")
+        out.appendBytes(base.asStr())
+        (move base).free()
+        return move out
+    }
+    return rsBaseType(model, interner, tyIdx)
+}
+
+func isRustKeyword(s: Str): bool {
+    switch s {
+        "type",
+        "ref",
+        "move",
+        "loop",
+        "match",
+        "box",
+        "impl",
+        "fn",
+        "let",
+        "mut",
+        "crate",
+        "self",
+        "super",
+        "where",
+        "async",
+        "await",
+        "dyn",
+        "abstract",
+        "become",
+        "do",
+        "final",
+        "macro",
+        "override",
+        "priv",
+        "typeof",
+        "unsized",
+        "virtual",
+        "yield",
+        "try" => return true
+        _ => return false
+    }
+}
+
+func rsParamName(interner: Interner, sym: u32, fallbackIdx: u32): String ! Alloc {
+    let n = nmOwned(interner, sym)
+    if n.length() == 0 {
+        (move n).free()
+        let out = String.new()
+        out.appendBytes("a")
+        appU32(inout out, fallbackIdx)
+        return move out
+    }
+    if isRustKeyword(n.asStr()) {
+        let out = String.new()
+        out.appendBytes("r_")
+        out.appendBytes(n.asStr())
+        (move n).free()
+        return move out
+    }
+    return move n
+}
+
+export func emitKabiRust(model: KabiModel, interner: Interner, libName: Str): String ! Alloc {
+    let s = String.new()
+    s.appendBytes("// <auto-generated by kor1 bind — DO NOT EDIT>\n")
+    s.appendBytes("#![allow(non_camel_case_types, non_snake_case, dead_code)]\n")
+    let hd = hashDigits(model)
+    s.appendBytes("pub const KOR_ABI_HASH: u64 = 0x")
+    s.appendBytes(hd.asStr())
+    s.appendBytes(";\n")
+    (move hd).free()
+    s.appendBytes("#[repr(C)]\n#[derive(Debug, Copy, Clone)]\npub struct KorStr {\n    pub ptr: *const u8,\n    pub len: usize,\n}\n")
+    s.appendBytes("impl KorStr {\n    pub fn from_str(s: &str) -> Self {\n        Self { ptr: s.as_ptr(), len: s.len() }\n    }\n}\n")
+    s.appendBytes("const _: () = {\n    assert!(core::mem::size_of::<KorStr>() == 16);\n    assert!(core::mem::align_of::<KorStr>() == 8);\n    assert!(core::mem::offset_of!(KorStr, ptr) == 0);\n    assert!(core::mem::offset_of!(KorStr, len) == 8);\n};\n")
+    for ei in 0..model.enumItemIdxs.len() {
+        let enm = nmOwned(interner, model.enumNameSyms.asSlice()[ei])
+        s.appendBytes("#[repr(u8)]\n#[derive(Debug, Copy, Clone, PartialEq, Eq)]\npub enum ")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(" {\n")
+        let vs: u32 = model.enumVariantStarts.asSlice()[ei]
+        let vc: u32 = model.enumVariantCounts.asSlice()[ei]
+        for vj in vs..(vs + vc) {
+            s.appendBytes("    ")
+            let tmpNm = nmOwned(interner, model.enumVariants.asSlice()[vj.toUsize()])
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" = ")
+            appU32(inout s, vj - vs)
+            s.appendBytes(",\n")
+        }
+        s.appendBytes("}\n")
+        s.appendBytes("const _: () = {\n    assert!(core::mem::size_of::<")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(">() == 1);\n};\n")
+    }
+    for si in 0..model.structItemIdxs.len() {
+        let snm = nmOwned(interner, model.structNameSyms.asSlice()[si])
+        s.appendBytes("#[repr(C)]\n#[derive(Debug, Copy, Clone)]\npub struct ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n")
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let ft = rsBaseType(model, interner, fld.tyIdx)
+            s.appendBytes("    pub ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(": ")
+            s.appendBytes(ft.asStr())
+            (move ft).free()
+            s.appendBytes(",\n")
+        }
+        s.appendBytes("}\n")
+        s.appendBytes("const _: () = {\n")
+        s.appendBytes("    assert!(core::mem::size_of::<")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(">() == ")
+        appU32(inout s, model.structSizes.asSlice()[si])
+        s.appendBytes(");\n")
+        s.appendBytes("    assert!(core::mem::align_of::<")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(">() == ")
+        appU32(inout s, model.structAligns.asSlice()[si])
+        s.appendBytes(");\n")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            s.appendBytes("    assert!(core::mem::offset_of!(")
+            s.appendBytes(snm.asStr())
+            s.appendBytes(", ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(") == ")
+            appU32(inout s, fld.offset)
+            s.appendBytes(");\n")
+        }
+        s.appendBytes("};\n")
+    }
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        s.appendBytes("#[repr(C)]\npub struct ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Raw {\n    _private: [u8; 0],\n}\n")
+        s.appendBytes("pub struct ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes(" {\n    ptr: *mut ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Raw,\n}\n")
+        s.appendBytes("impl ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes(" {\n    pub fn from_raw(ptr: *mut ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Raw) -> Self {\n        Self { ptr }\n    }\n    pub fn as_raw(&self) -> *mut ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Raw {\n        self.ptr\n    }\n}\n")
+        if model.handleDestroys.asSlice()[hi] {
+            s.appendBytes("impl Drop for ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes(" {\n    fn drop(&mut self) {\n        if !self.ptr.is_null() {\n            unsafe { ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy(self.ptr); }\n        }\n    }\n}\n")
+        }
+    }
+    s.appendBytes("extern \"C\" {\n")
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        if model.handleDestroys.asSlice()[hi] {
+            s.appendBytes("    pub fn ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy(handle: *mut ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("Raw);\n")
+        }
+    }
+    for fi in 0..model.funcItemIdxs.len() {
+        let csym = nmOwned(interner, model.funcCSymSyms.asSlice()[fi])
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[fi]
+        let fallible: bool = errSym != 0
+        let retIdx: u32 = model.funcRetTy.asSlice()[fi]
+        let retKind: KabiTypeKind = tyKindOf(model, retIdx)
+        if fallible {
+            s.appendBytes("    pub fn ")
+            s.appendBytes(csym.asStr())
+            s.appendBytes("(")
+        } else if retKind == KabiTypeKind.StructRef {
+            s.appendBytes("    pub fn ")
+            s.appendBytes(csym.asStr())
+            s.appendBytes("(")
+        } else {
+            s.appendBytes("    pub fn ")
+            s.appendBytes(csym.asStr())
+            s.appendBytes("(")
+        }
+        let ps: u32 = model.funcParamStarts.asSlice()[fi]
+        let pc: u32 = model.funcParamCounts.asSlice()[fi]
+        let needComma: bool = false
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let pt = rsParamType(model, interner, prm.tyIdx, prm.mode)
+            let pn = rsParamName(interner, prm.nameSym, pj - ps)
+            s.appendBytes(pn.asStr())
+            s.appendBytes(": ")
+            s.appendBytes(pt.asStr())
+            (move pt).free()
+            (move pn).free()
+        }
+        if retKind == KabiTypeKind.StructRef {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let rt2 = rsBaseType(model, interner, retIdx)
+            s.appendBytes("out_result: *mut ")
+            s.appendBytes(rt2.asStr())
+            (move rt2).free()
+        }
+        if fallible {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            s.appendBytes("out_error: *mut ")
+            let tmpNm = nmOwned(interner, errSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+        }
+        s.appendBytes(")")
+        if fallible {
+            s.appendBytes(" -> i32;\n")
+        } else if retKind == KabiTypeKind.StructRef {
+            s.appendBytes(";\n")
+        } else {
+            let rt3 = rsBaseType(model, interner, retIdx)
+            s.appendBytes(" -> ")
+            s.appendBytes(rt3.asStr())
+            (move rt3).free()
+            s.appendBytes(";\n")
+        }
+    }
+    s.appendBytes("}\n")
+    return move s
+}
+// ------------------------------------------------------------ C# (Native AOT)
+
+func csBaseType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    switch k {
+        .Void => out.appendBytes("void")
+        .Bool => out.appendBytes("bool")
+        .I8 => out.appendBytes("sbyte")
+        .I16 => out.appendBytes("short")
+        .I32 => out.appendBytes("int")
+        .I64 => out.appendBytes("long")
+        .Isize => out.appendBytes("nint")
+        .U8 => out.appendBytes("byte")
+        .U16 => out.appendBytes("ushort")
+        .U32 => out.appendBytes("uint")
+        .U64 => out.appendBytes("ulong")
+        .Usize => out.appendBytes("nuint")
+        .F32 => out.appendBytes("float")
+        .F64 => out.appendBytes("double")
+        .Str => out.appendBytes("KorStr")
+        .PtrMut => out.appendBytes("nint")
+        .PtrRo => out.appendBytes("nint")
+        .StructRef => {
+            let tmp = structNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        .EnumRef => {
+            let tmp = enumNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        _ => out.appendBytes("nint")
+    }
+    return move out
+}
+
+func csParamName(interner: Interner, sym: u32, fallbackIdx: u32): String ! Alloc {
+    let n = nmOwned(interner, sym)
+    if n.length() == 0 {
+        (move n).free()
+        let out = String.new()
+        out.appendBytes("a")
+        appU32(inout out, fallbackIdx)
+        return move out
+    }
+    switch n.asStr() {
+        "event",
+        "base",
+        "object",
+        "params",
+        "ref",
+        "out",
+        "in",
+        "class",
+        "new",
+        "string",
+        "void",
+        "int",
+        "bool" => {
+            let out = String.new()
+            out.appendBytes("@")
+            out.appendBytes(n.asStr())
+            (move n).free()
+            return move out
+        }
+        _ => return move n
+    }
+}
+
+export func emitKabiCs(model: KabiModel, interner: Interner, libName: Str, csNs: Str): String ! Alloc {
+    let s = String.new()
+    s.appendBytes("// <auto-generated/>\n#nullable enable\nusing System;\nusing System.Runtime.InteropServices;\nnamespace ")
+    s.appendBytes(csNs)
+    s.appendBytes(";\n\n")
+    let hd = hashDigits(model)
+    s.appendBytes("public static partial class NativeMethods {\n")
+    s.appendBytes("    public const string LibName = \"")
+    s.appendBytes(libName)
+    s.appendBytes("\";\n")
+    s.appendBytes("    public const ulong AbiHash = 0x")
+    s.appendBytes(hd.asStr())
+    s.appendBytes("UL;\n")
+    (move hd).free()
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        if model.handleDestroys.asSlice()[hi] {
+            s.appendBytes("    [LibraryImport(LibName, EntryPoint = \"")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy\")]\n")
+            s.appendBytes("    public static partial void ")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy(nint handle);\n")
+        }
+    }
+    for fi in 0..model.funcItemIdxs.len() {
+        let csym = nmOwned(interner, model.funcCSymSyms.asSlice()[fi])
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[fi]
+        let fallible: bool = errSym != 0
+        let retIdx: u32 = model.funcRetTy.asSlice()[fi]
+        let retKind: KabiTypeKind = tyKindOf(model, retIdx)
+        s.appendBytes("    [LibraryImport(LibName, EntryPoint = \"")
+        s.appendBytes(csym.asStr())
+        s.appendBytes("\")]\n    public static partial ")
+        if fallible {
+            s.appendBytes("int ")
+        } else if retKind == KabiTypeKind.StructRef {
+            s.appendBytes("void ")
+        } else {
+            let rt = csBaseType(model, interner, retIdx)
+            s.appendBytes(rt.asStr())
+            s.appendBytes(" ")
+            (move rt).free()
+        }
+        s.appendBytes(csym.asStr())
+        s.appendBytes("(")
+        let ps: u32 = model.funcParamStarts.asSlice()[fi]
+        let pc: u32 = model.funcParamCounts.asSlice()[fi]
+        let needComma: bool = false
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let pk: KabiTypeKind = tyKindOf(model, prm.tyIdx)
+            let pn = csParamName(interner, prm.nameSym, pj - ps)
+            if prm.mode == KabiParamMode.Inout {
+                s.appendBytes("ref ")
+            } else if prm.mode == KabiParamMode.In && pk == KabiTypeKind.StructRef {
+                s.appendBytes("in ")
+            }
+            if pk == KabiTypeKind.Bool && prm.mode != KabiParamMode.Inout {
+                s.appendBytes("[MarshalAs(UnmanagedType.U1)] ")
+            }
+            if pk == KabiTypeKind.Bool && prm.mode == KabiParamMode.Inout {
+                s.appendBytes("[MarshalAs(UnmanagedType.U1)] ")
+            }
+            let pt = csBaseType(model, interner, prm.tyIdx)
+            s.appendBytes(pt.asStr())
+            (move pt).free()
+            s.appendBytes(" ")
+            s.appendBytes(pn.asStr())
+            (move pn).free()
+        }
+        if retKind == KabiTypeKind.StructRef {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let rt2 = csBaseType(model, interner, retIdx)
+            s.appendBytes("out ")
+            s.appendBytes(rt2.asStr())
+            s.appendBytes(" result")
+            (move rt2).free()
+        }
+        if fallible {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            s.appendBytes("out ")
+            let tmpNm = nmOwned(interner, errSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" error")
+        }
+        s.appendBytes(");\n")
+    }
+    s.appendBytes("}\n\n")
+    s.appendBytes("[StructLayout(LayoutKind.Sequential)]\npublic readonly struct KorStr {\n    public readonly nint Ptr;\n    public readonly nuint Len;\n}\n\n")
+    for ei in 0..model.enumItemIdxs.len() {
+        let enm = nmOwned(interner, model.enumNameSyms.asSlice()[ei])
+        s.appendBytes("public enum ")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(" : byte {\n")
+        let vs: u32 = model.enumVariantStarts.asSlice()[ei]
+        let vc: u32 = model.enumVariantCounts.asSlice()[ei]
+        for vj in vs..(vs + vc) {
+            s.appendBytes("    ")
+            let tmpNm = nmOwned(interner, model.enumVariants.asSlice()[vj.toUsize()])
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" = ")
+            appU32(inout s, vj - vs)
+            s.appendBytes(",\n")
+        }
+        s.appendBytes("}\n\n")
+    }
+    for si in 0..model.structItemIdxs.len() {
+        let snm = nmOwned(interner, model.structNameSyms.asSlice()[si])
+        s.appendBytes("[StructLayout(LayoutKind.Explicit, Size = ")
+        appU32(inout s, model.structSizes.asSlice()[si])
+        s.appendBytes(")]\npublic struct ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n")
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let ft = csBaseType(model, interner, fld.tyIdx)
+            s.appendBytes("    [FieldOffset(")
+            appU32(inout s, fld.offset)
+            s.appendBytes(")]\n    public ")
+            s.appendBytes(ft.asStr())
+            (move ft).free()
+            s.appendBytes(" ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(";\n")
+        }
+        s.appendBytes("}\n\n")
+    }
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        s.appendBytes("public sealed class ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Handle : IDisposable {\n    private nint _ptr;\n    internal ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Handle(nint ptr) { _ptr = ptr; }\n    public nint Raw => _ptr;\n    public void Dispose() {\n")
+        if model.handleDestroys.asSlice()[hi] {
+            s.appendBytes("        if (_ptr != 0) { NativeMethods.")
+            s.appendBytes(hnm.asStr())
+            s.appendBytes("_destroy(_ptr); _ptr = 0; }\n")
+        } else {
+            s.appendBytes("        _ptr = 0;\n")
+        }
+        s.appendBytes("        GC.SuppressFinalize(this);\n    }\n}\n\n")
+    }
+    return move s
+}
+// ------------------------------------------------------------ TypeScript
+
+func tsBaseType(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    switch k {
+        .Void => out.appendBytes("void")
+        .Bool => out.appendBytes("boolean")
+        .I64 => out.appendBytes("bigint")
+        .U64 => out.appendBytes("bigint")
+        .Isize => out.appendBytes("bigint")
+        .Usize => out.appendBytes("bigint")
+        .F32 => out.appendBytes("number")
+        .F64 => out.appendBytes("number")
+        .Str => out.appendBytes("string")
+        .PtrMut => out.appendBytes("number")
+        .PtrRo => out.appendBytes("number")
+        .StructRef => {
+            let tmp = structNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        .EnumRef => {
+            let tmp = enumNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            (move tmp).free()
+        }
+        .HandleRef => {
+            let tmp = handleNameOf(model, interner, tyIdx)
+            out.appendBytes(tmp.asStr())
+            out.appendBytes("Handle")
+            (move tmp).free()
+        }
+        _ => out.appendBytes("number")
+    }
+    return move out
+}
+
+func tsReaderCall(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    let out = String.new()
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    switch k {
+        .Bool => out.appendBytes("view.getUint8(off) !== 0")
+        .I8 => out.appendBytes("view.getInt8(off)")
+        .I16 => out.appendBytes("view.getInt16(off, true)")
+        .I32 => out.appendBytes("view.getInt32(off, true)")
+        .I64 => out.appendBytes("view.getBigInt64(off, true)")
+        .Isize => out.appendBytes("view.getBigInt64(off, true)")
+        .U8 => out.appendBytes("view.getUint8(off)")
+        .U16 => out.appendBytes("view.getUint16(off, true)")
+        .U32 => out.appendBytes("view.getUint32(off, true)")
+        .U64 => out.appendBytes("view.getBigUint64(off, true)")
+        .Usize => out.appendBytes("view.getBigUint64(off, true)")
+        .F32 => out.appendBytes("view.getFloat32(off, true)")
+        .F64 => out.appendBytes("view.getFloat64(off, true)")
+        .Str => out.appendBytes("readKorStr(view, off)")
+        .PtrMut => out.appendBytes("Number(view.getBigUint64(off, true))")
+        .PtrRo => out.appendBytes("Number(view.getBigUint64(off, true))")
+        .StructRef => {
+            let tmp = structNameOf(model, interner, tyIdx)
+            out.appendBytes("read")
+            out.appendBytes(tmp.asStr())
+            out.appendBytes("Inner(view, off)")
+            (move tmp).free()
+        }
+        .EnumRef => out.appendBytes("view.getUint8(off)")
+        .HandleRef => out.appendBytes("Number(view.getBigUint64(off, true)) as unknown as ")
+        _ => out.appendBytes("0")
+    }
+    return move out
+}
+
+func tsWriterCall(model: KabiModel, interner: Interner, tyIdx: u32, valueExpr: Str): String ! Alloc {
+    let k: KabiTypeKind = tyKindOf(model, tyIdx)
+    let out = String.new()
+    switch k {
+        .Bool => {
+            out.appendBytes("view.setUint8(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(" ? 1 : 0)")
+        }
+        .I8 => {
+            out.appendBytes("view.setInt8(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(")")
+        }
+        .I16 => {
+            out.appendBytes("view.setInt16(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .I32 => {
+            out.appendBytes("view.setInt32(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .I64 => {
+            out.appendBytes("view.setBigInt64(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .Isize => {
+            out.appendBytes("view.setBigInt64(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .U8 => {
+            out.appendBytes("view.setUint8(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(")")
+        }
+        .U16 => {
+            out.appendBytes("view.setUint16(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .U32 => {
+            out.appendBytes("view.setUint32(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .U64 => {
+            out.appendBytes("view.setBigUint64(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .Usize => {
+            out.appendBytes("view.setBigUint64(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .F32 => {
+            out.appendBytes("view.setFloat32(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .F64 => {
+            out.appendBytes("view.setFloat64(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(", true)")
+        }
+        .Str => {
+            out.appendBytes("writeKorStr(view, off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(")")
+        }
+        .PtrMut => {
+            out.appendBytes("view.setBigUint64(off, BigInt(")
+            out.appendBytes(valueExpr)
+            out.appendBytes("), true)")
+        }
+        .PtrRo => {
+            out.appendBytes("view.setBigUint64(off, BigInt(")
+            out.appendBytes(valueExpr)
+            out.appendBytes("), true)")
+        }
+        .StructRef => {
+            let sn = structNameOf(model, interner, tyIdx)
+            out.appendBytes("write")
+            out.appendBytes(sn.asStr())
+            out.appendBytes("Inner(view, off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(")")
+        }
+        .EnumRef => {
+            out.appendBytes("view.setUint8(off, ")
+            out.appendBytes(valueExpr)
+            out.appendBytes(")")
+        }
+        _ => {
+            out.appendBytes("view.setBigUint64(off, BigInt(")
+            out.appendBytes(valueExpr)
+            out.appendBytes("), true)")
+        }
+    }
+    return move out
+}
+
+func libPascalName(libName: Str): String ! Alloc {
+    let out = String.new()
+    let capitalize: bool = true
+    for i in 0..libName.len {
+        let c: u8 = libName.bytes[i]
+        let isAlnum: bool = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+        if isAlnum {
+            if capitalize && c >= b'a' && c <= b'z' {
+                out.appendByte(c - 32)
+            } else {
+                out.appendByte(c)
+            }
+            capitalize = false
+        } else {
+            capitalize = true
+        }
+    }
+    if out.length() == 0 {
+        out.appendBytes("Korlib")
+    }
+    return move out
+}
+
+export func emitKabiTs(model: KabiModel, interner: Interner, libName: Str): String ! Alloc {
+    let s = String.new()
+    s.appendBytes("// Auto-generated by kor1 bind — DO NOT EDIT\n")
+    let hd = hashDigits(model)
+    s.appendBytes("export const KOR_ABI_HASH = \"0x")
+    s.appendBytes(hd.asStr())
+    s.appendBytes("\" as const;\n")
+    (move hd).free()
+    s.appendBytes("function readKorStr(view: DataView, off: number): string {\n")
+    s.appendBytes("    const ptr = Number(view.getBigUint64(off, true));\n")
+    s.appendBytes("    const len = Number(view.getBigUint64(off + 8, true));\n")
+    s.appendBytes("    return new TextDecoder().decode(new Uint8Array(view.buffer, ptr, len));\n")
+    s.appendBytes("}\n")
+    s.appendBytes("function writeKorStr(view: DataView, off: number, value: string): void {\n")
+    s.appendBytes("    const bytes = new TextEncoder().encode(value);\n")
+    s.appendBytes("    view.setBigUint64(off, BigInt(off + 16), true);\n")
+    s.appendBytes("    view.setBigUint64(off + 8, BigInt(bytes.length), true);\n")
+    s.appendBytes("    new Uint8Array(view.buffer, off + 16, bytes.length).set(bytes);\n")
+    s.appendBytes("}\n")
+    for ei in 0..model.enumItemIdxs.len() {
+        let enm = nmOwned(interner, model.enumNameSyms.asSlice()[ei])
+        s.appendBytes("export enum ")
+        s.appendBytes(enm.asStr())
+        s.appendBytes(" {\n")
+        let vs: u32 = model.enumVariantStarts.asSlice()[ei]
+        let vc: u32 = model.enumVariantCounts.asSlice()[ei]
+        for vj in vs..(vs + vc) {
+            s.appendBytes("    ")
+            let tmpNm = nmOwned(interner, model.enumVariants.asSlice()[vj.toUsize()])
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" = ")
+            appU32(inout s, vj - vs)
+            s.appendBytes(",\n")
+        }
+        s.appendBytes("}\n")
+    }
+    for si in 0..model.structItemIdxs.len() {
+        let snm = nmOwned(interner, model.structNameSyms.asSlice()[si])
+        s.appendBytes("export interface ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n")
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let ft = tsBaseType(model, interner, fld.tyIdx)
+            s.appendBytes("    ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(": ")
+            s.appendBytes(ft.asStr())
+            (move ft).free()
+            s.appendBytes(";\n")
+        }
+        s.appendBytes("}\n")
+        s.appendBytes("export const ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("Layout = { size: ")
+        appU32(inout s, model.structSizes.asSlice()[si])
+        s.appendBytes(", align: ")
+        appU32(inout s, model.structAligns.asSlice()[si])
+        s.appendBytes(", offsets: { ")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            if fj > fs {
+                s.appendBytes(", ")
+            }
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(": ")
+            appU32(inout s, fld.offset)
+        }
+        s.appendBytes(" } } as const;\n")
+        s.appendBytes("function read")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("Inner(view: DataView, base: number): ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n    const off = base;\n    return {\n")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let rc = tsReaderCall(model, interner, fld.tyIdx)
+            s.appendBytes("        ")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(": ")
+            if tyKindOf(model, fld.tyIdx) == KabiTypeKind.HandleRef {
+                s.appendBytes(rc.asStr())
+                let tmpH = handleNameOf(model, interner, fld.tyIdx)
+                s.appendBytes(tmpH.asStr())
+                (move tmpH).free()
+            } else {
+                s.appendBytes(rc.asStr())
+            }
+            (move rc).free()
+            s.appendBytes(",\n")
+        }
+        s.appendBytes("    };\n}\n")
+        s.appendBytes("export function read")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("(view: DataView, base = 0): ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(" {\n    return read")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("Inner(view, base);\n}\n")
+        s.appendBytes("function write")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("Inner(view: DataView, base: number, value: ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("): void {\n    let off = base;\n")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let vexpr = String.new()
+            vexpr.appendBytes("value.")
+            let tmpNm = nmOwned(interner, fld.nameSym)
+            vexpr.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            let wc = tsWriterCall(model, interner, fld.tyIdx, vexpr.asStr())
+            s.appendBytes("    off = base + ")
+            appU32(inout s, fld.offset)
+            s.appendBytes(";\n    ")
+            s.appendBytes(wc.asStr())
+            (move wc).free()
+            (move vexpr).free()
+            s.appendBytes(";\n")
+        }
+        s.appendBytes("}\n")
+        s.appendBytes("export function write")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("(view: DataView, value: ")
+        s.appendBytes(snm.asStr())
+        s.appendBytes(", base = 0): void {\n    write")
+        s.appendBytes(snm.asStr())
+        s.appendBytes("Inner(view, base, value);\n}\n")
+    }
+    for hi in 0..model.handleItemIdxs.len() {
+        let hnm = nmOwned(interner, model.handleNameSyms.asSlice()[hi])
+        s.appendBytes("export type ")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("Handle = number & { readonly __brand: \"")
+        s.appendBytes(hnm.asStr())
+        s.appendBytes("\" };\n")
+    }
+    let lpn = libPascalName(libName)
+    s.appendBytes("export interface ")
+    s.appendBytes(lpn.asStr())
+    s.appendBytes("Bindings {\n")
+    for fi in 0..model.funcItemIdxs.len() {
+        let csym = nmOwned(interner, model.funcCSymSyms.asSlice()[fi])
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[fi]
+        let fallible: bool = errSym != 0
+        let retIdx: u32 = model.funcRetTy.asSlice()[fi]
+        let retKind: KabiTypeKind = tyKindOf(model, retIdx)
+        s.appendBytes("    ")
+        s.appendBytes(csym.asStr())
+        s.appendBytes("(")
+        let ps: u32 = model.funcParamStarts.asSlice()[fi]
+        let pc: u32 = model.funcParamCounts.asSlice()[fi]
+        let needComma: bool = false
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let pn = nmOwned(interner, prm.nameSym)
+            if pn.length() > 0 {
+                s.appendBytes(pn.asStr())
+            } else {
+                s.appendBytes("a")
+                appU32(inout s, pj - ps)
+            }
+            (move pn).free()
+            s.appendBytes(": ")
+            let pt = tsBaseType(model, interner, prm.tyIdx)
+            s.appendBytes(pt.asStr())
+            (move pt).free()
+        }
+        if retKind == KabiTypeKind.StructRef {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            let rt2 = tsBaseType(model, interner, retIdx)
+            s.appendBytes("out: { result: ")
+            s.appendBytes(rt2.asStr())
+            s.appendBytes(" }")
+            (move rt2).free()
+        }
+        if fallible {
+            if needComma {
+                s.appendBytes(", ")
+            }
+            needComma = true
+            s.appendBytes("out?: { error?: ")
+            let tmpNm = nmOwned(interner, errSym)
+            s.appendBytes(tmpNm.asStr())
+            (move tmpNm).free()
+            s.appendBytes(" }")
+        }
+        s.appendBytes("): ")
+        if fallible {
+            s.appendBytes("number")
+        } else if retKind == KabiTypeKind.StructRef {
+            s.appendBytes("void")
+        } else {
+            let rt3 = tsBaseType(model, interner, retIdx)
+            s.appendBytes(rt3.asStr())
+            (move rt3).free()
+        }
+        s.appendBytes(";\n")
+    }
+    s.appendBytes("}\n")
+    (move lpn).free()
+    return move s
+}
