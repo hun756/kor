@@ -198,6 +198,12 @@ fn lower_one(
         builder.seal_all_blocks();
         builder.finalize();
     }
+    if let Ok(want) = std::env::var("KOR_DUMP_CLIF")
+        && !want.is_empty()
+        && lambda.name.contains(&want)
+    {
+        eprintln!("{function}");
+    }
     Ok(LoweredFunction {
         lambda: lambda_id,
         function,

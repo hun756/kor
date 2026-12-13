@@ -198,7 +198,16 @@ impl FunctionLowerer<'_, '_, '_> {
             .func
             .create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                size,
+                // Sprint 39 (Faz 0.1): machinst frame layout
+                // misassigns offsets for explicit slots whose size
+                // is not a multiple of 16 (e.g. 72-byte HirItem
+                // temps overlapped their neighbors, silently
+                // corrupting KirEmitCtx/LCtx-adjacent lowering
+                // state whenever those sizes were present — the
+                // Sprint 35-38 "4176/4184-byte" corruption).
+                // Rounding the allocation up to 16 bytes keeps
+                // every slot range disjoint.
+                size.div_ceil(16) * 16,
                 align_shift,
             ));
         let address = self.builder.ins().stack_addr(self.pointer_type, slot, 0);
