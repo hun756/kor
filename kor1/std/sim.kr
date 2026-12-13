@@ -1,0 +1,198 @@
+@profile(.native)
+module std.sim
+
+import std.list { List }
+
+// Sprint 41 (RFC-0007 S2.7): deterministic chaos simulation.
+// SimRng is SplitMix64; SimScheduler runs synthetic tasks over a
+// virtual clock with seeded-random Ready selection, so a run is
+// bit-reproducible per seed and virtual sleeps cost no real time.
+// Every numeric constant is named (no magic numbers).
+
+meta const SM_ADD: u64 = 0x9E3779B97F4A7C15
+meta const SM_MUL1: u64 = 0xBF58476D1CE4E5B9
+meta const SM_MUL2: u64 = 0x94D049BB133111EB
+meta const SM_SHIFT1: u64 = 30
+meta const SM_SHIFT2: u64 = 27
+meta const SM_SHIFT3: u64 = 31
+meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
+meta const FNV_PRIME: u64 = 0x100000001B3
+meta const BYTE_MASK: u64 = 0xFF
+meta const BYTE_BITS: u64 = 8
+
+export class SimRng {
+    private state: u64
+
+    export static func seeded(seed: u64): SimRng {
+        return SimRng { state: seed }
+    }
+
+    export inout func nextU64(): u64 {
+        // SplitMix64 arithmetic wraps mod 2^64 by definition (*% / +%):
+        // plain * traps on values past the i64 range.
+        this.state = this.state +% SM_ADD
+        let z: u64 = this.state
+        z = (z ^ (z >> SM_SHIFT1)) *% SM_MUL1
+        z = (z ^ (z >> SM_SHIFT2)) *% SM_MUL2
+        return z ^ (z >> SM_SHIFT3)
+    }
+
+    export inout func nextRange(maxExclusive: u64): u64 {
+        if maxExclusive == 0 {
+            return 0
+        }
+        return this.nextU64() % maxExclusive
+    }
+
+    export inout func nextBool(): bool {
+        return (this.nextU64() & 1) == 1
+    }
+}
+
+export enum SimTaskState: u8 {
+    Ready,
+    Sleeping,
+    Done
+}
+
+export struct SimTask {
+    export id: u64
+    export state: SimTaskState
+    export wakeAtMs: u64
+    export remaining: u64
+    export sleepMs: u64
+}
+
+export struct SimReport {
+    export completedTasks: u64
+    export steps: u64
+    export virtualMs: u64
+    export traceHash: u64
+    export timedOut: bool
+}
+
+export class SimScheduler {
+    private rng: SimRng
+    private tasks: List<SimTask>
+    private taskTotal: u64
+    private nextId: u64
+    private nowMsVal: u64
+    private stepCountVal: u64
+    private traceHashVal: u64
+
+    export static func seeded(seed: u64): SimScheduler {
+        return SimScheduler {
+            rng: SimRng.seeded(seed),
+            tasks: List<SimTask>.new(),
+            taskTotal: 0,
+            nextId: 0,
+            nowMsVal: 0,
+            stepCountVal: 0,
+            traceHashVal: FNV_OFFSET
+        }
+    }
+
+    export func nowMs(): u64 => this.nowMsVal
+
+    export func stepCount(): u64 => this.stepCountVal
+
+    export func traceHash(): u64 => this.traceHashVal
+
+    export func taskCount(): u64 => this.taskTotal
+
+    export inout func spawnWork(work: u64, sleepMs: u64) ! Alloc {
+        let t = SimTask {
+            id: this.nextId,
+            state: SimTaskState.Ready,
+            wakeAtMs: 0,
+            remaining: work,
+            sleepMs
+        }
+        this.nextId += 1
+        this.taskTotal += 1
+        this.tasks.push(t)
+    }
+
+    inout func mixU64(v: u64) {
+        for byteIdx in 0..BYTE_BITS {
+            let shifted: u64 = v >> (byteIdx.toU64() * BYTE_BITS)
+            this.traceHashVal = (this.traceHashVal ^ (shifted & BYTE_MASK)) *% FNV_PRIME
+        }
+    }
+
+    func isReadyAt(t: SimTask): bool {
+        if t.state == SimTaskState.Ready {
+            return true
+        }
+        return t.state == SimTaskState.Sleeping && t.wakeAtMs <= this.nowMsVal
+    }
+
+    export inout func run(maxSteps: u64): SimReport ! Alloc {
+        let completed: u64 = 0
+        let timedOut: bool = false
+        loop {
+            if completed >= this.taskTotal {
+                break
+            }
+            if this.stepCountVal >= maxSteps {
+                timedOut = true
+                break
+            }
+            let readyCount: u64 = 0
+            let minWake: u64 = 0
+            let sawSleeping: bool = false
+            for idx in 0..this.tasks.len() {
+                let t = this.tasks.asSlice()[idx]
+                if this.isReadyAt(t) {
+                    readyCount += 1
+                } else if t.state == SimTaskState.Sleeping {
+                    if !sawSleeping || t.wakeAtMs < minWake {
+                        minWake = t.wakeAtMs
+                    }
+                    sawSleeping = true
+                }
+            }
+            if readyCount == 0 {
+                if !sawSleeping {
+                    break
+                }
+                this.nowMsVal = minWake
+                continue
+            }
+            let pick: u64 = this.rng.nextRange(readyCount)
+            let chosen: usize = 0
+            let seen: u64 = 0
+            for idx in 0..this.tasks.len() {
+                let t = this.tasks.asSlice()[idx]
+                if this.isReadyAt(t) {
+                    if seen == pick {
+                        chosen = idx
+                        break
+                    }
+                    seen += 1
+                }
+            }
+            let cur = this.tasks.asSlice()[chosen]
+            cur.remaining -= 1
+            if cur.remaining == 0 {
+                cur.state = SimTaskState.Done
+                completed += 1
+            } else {
+                cur.state = SimTaskState.Sleeping
+                cur.wakeAtMs = this.nowMsVal + cur.sleepMs
+            }
+            let _ = this.tasks.set(chosen, cur)
+            this.mixU64(cur.id)
+            this.mixU64(this.stepCountVal)
+            this.mixU64(this.nowMsVal)
+            this.stepCountVal += 1
+        }
+        return SimReport {
+            completedTasks: completed,
+            steps: this.stepCountVal,
+            virtualMs: this.nowMsVal,
+            traceHash: this.traceHashVal,
+            timedOut
+        }
+    }
+}

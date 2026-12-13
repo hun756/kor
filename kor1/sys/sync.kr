@@ -1,6 +1,8 @@
 @profile(.native)
 module sys.sync
 
+import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
+
 // Sprint 33 (RFC-0007): native synchronisation surface. Atomic<T>
 // methods and Thread.spawn are intercepted by kir lowering
 // (lowerCallNode) and emitted as KOP_ATOMIC_* / kor_rt_thread_spawn
@@ -134,6 +136,315 @@ export class Thread {
     export static func hardwareConcurrency(): usize ! Thread {
         return raw {
             kor_rt_thread_hw_threads()
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Sprint 41 (RFC-0007 S2.1.2): structured concurrency support.
+// CancelErr/CancelToken ride the TaskScope cancellation flag;
+// TaskScope is created by the `scope` statement lowering (kir.ctrl
+// lowerScopeNode) and handed to user code by name. The handle stack
+// is a raw growable u64 buffer: sys.sync sits in the sys layer and
+// cannot import std.list (List<u64>) without crossing the layer DAG.
+// ------------------------------------------------------------------
+
+export enum CancelErr {
+    Cancelled
+}
+
+// The token shares the scope's cancellation cell by pointer value:
+// copying the u64* cell handle is what makes the flag shared (an
+// Atomic<u32> class field would copy by value into the token).
+export class CancelToken {
+    private cell: u64*
+
+    export static func new(cell: u64*): CancelToken {
+        return CancelToken { cell }
+    }
+
+    export func isCancelled(): bool {
+        let v = raw {
+            ptrRead(this.cell)
+        }
+        return v != 0
+    }
+
+    export func check() ! CancelErr {
+        let v = raw {
+            ptrRead(this.cell)
+        }
+        if v != 0 {
+            throw CancelErr.Cancelled
+        }
+    }
+}
+
+meta const HANDLE_INIT_CAP: usize = 4
+
+meta const CELL_BYTES: usize = 8
+
+export class TaskScope {
+    private handles: u64*
+    private handleCount: usize
+    private handleCap: usize
+    private cancelledCell: u64*
+
+    export init() ! Alloc {
+        this.handles = raw {
+            ptrNull<u64>()
+        }
+        this.handleCount = 0
+        this.handleCap = 0
+        let cellRaw = raw {
+            kor_rt_alloc(CELL_BYTES, alignOf<u64>())
+        }
+        this.cancelledCell = raw {
+            ptrCast<u64>(cellRaw)
+        }
+        raw {
+            ptrWrite(this.cancelledCell, 0)
+        }
+    }
+
+    export func spawn<F, T>(entry: F, arg: T*) ! Thread + Alloc {
+        // Intercepted by kir lowering (s.spawn): the entry ident
+        // becomes a FuncAddr and the raw thread handle is registered
+        // through __pushHandle below. This body is unreachable.
+    }
+
+    export inout func __pushHandle(h: u64) ! Alloc {
+        if this.handleCount == this.handleCap {
+            let newCap: usize = if this.handleCap == 0 {
+                HANDLE_INIT_CAP
+            } else {
+                this.handleCap * 2
+            }
+            let nextPtr = raw {
+                const rawNew = kor_rt_realloc(
+                    ptrCast<u8>(this.handles),
+                    this.handleCap * sizeOf<u64>(),
+                    newCap * sizeOf<u64>(),
+                    alignOf<u64>()
+                )
+                ptrCast<u64>(rawNew)
+            }
+            this.handles = nextPtr
+            this.handleCap = newCap
+        }
+        raw {
+            ptrWrite(ptrAdd(this.handles, this.handleCount), h)
+        }
+        this.handleCount += 1
+    }
+
+    export func token(): CancelToken => CancelToken { cell: this.cancelledCell }
+
+    export inout func cancel() {
+        raw {
+            ptrWrite(this.cancelledCell, 1)
+        }
+    }
+
+    export func isCancelled(): bool {
+        let v = raw {
+            ptrRead(this.cancelledCell)
+        }
+        return v != 0
+    }
+
+    export inout func joinAll(): i32 {
+        let joined: i32 = 0
+        for i in 0..this.handleCount {
+            let h = raw {
+                ptrRead(ptrAdd(this.handles, i))
+            }
+            const rc = raw {
+                kor_rt_thread_join(h)
+            }
+            if rc == 0 {
+                joined += 1
+            }
+        }
+        this.handleCount = 0
+        return joined
+    }
+
+    destroy {
+        if this.handleCap > 0 {
+            raw {
+                kor_rt_free(
+                    ptrCast<u8>(this.handles),
+                    this.handleCap * sizeOf<u64>(),
+                    alignOf<u64>()
+                )
+            }
+        }
+        let nullCell = raw {
+            ptrNull<u64>()
+        }
+        if this.cancelledCell != nullCell {
+            raw {
+                kor_rt_free(
+                    ptrCast<u8>(this.cancelledCell),
+                    CELL_BYTES,
+                    alignOf<u64>()
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Sprint 41 (RFC-0007 S2.4): bounded MPMC channel. Ring buffer over
+// a preallocated slot array guarded by a kor_rt mutex; send/recv spin
+// through Thread.yieldNow with the lock released (never held across
+// the yield), so producers and consumers cannot deadlock on backpressure.
+// ------------------------------------------------------------------
+
+meta const CHANNEL_MIN_CAP: usize = 1
+
+export class Channel<T> {
+    private lockHandle: u64
+    private buf: T*
+    private head: usize
+    private count: usize
+    private cap: usize
+    private closedFlag: bool
+
+    export static func bounded(cap: usize): Channel<T> ! Alloc {
+        let wantCap: usize = if cap == 0 {
+            CHANNEL_MIN_CAP
+        } else {
+            cap
+        }
+        let rawPtr = raw {
+            kor_rt_alloc(wantCap * sizeOf<T>(), alignOf<T>())
+        }
+        let buf = raw {
+            ptrCast<T>(rawPtr)
+        }
+        let mtx = raw {
+            kor_rt_mutex_new()
+        }
+        return Channel<T> { lockHandle: mtx, buf, head: 0, count: 0, cap: wantCap, closedFlag: false }
+    }
+
+    func acquire() {
+        raw {
+            kor_rt_mutex_lock(this.lockHandle)
+        }
+    }
+
+    func release() {
+        raw {
+            kor_rt_mutex_unlock(this.lockHandle)
+        }
+    }
+
+    export inout func trySend(v: T): bool {
+        this.acquire()
+        if this.closedFlag || this.count == this.cap {
+            this.release()
+            return false
+        }
+        let tailIdx: usize = this.head + this.count
+        if tailIdx == this.cap {
+            for i in 0..this.count {
+                let mv = raw {
+                    ptrRead(ptrAdd(this.buf, this.head + i))
+                }
+                raw {
+                    ptrWrite(ptrAdd(this.buf, i), mv)
+                }
+            }
+            this.head = 0
+            tailIdx = this.count
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buf, tailIdx), v)
+        }
+        this.count += 1
+        this.release()
+        return true
+    }
+
+    export inout func send(v: T) ! Thread {
+        loop {
+            if this.trySend(v) {
+                return
+            }
+            if this.isClosed() {
+                return
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    export inout func tryRecv(): T? {
+        this.acquire()
+        if this.count == 0 {
+            this.release()
+            return null
+        }
+        let v = raw {
+            ptrRead(ptrAdd(this.buf, this.head))
+        }
+        this.head += 1
+        this.count -= 1
+        if this.count == 0 {
+            this.head = 0
+        }
+        this.release()
+        return v
+    }
+
+    export inout func recv(): T? ! Thread {
+        loop {
+            if const got = this.tryRecv() {
+                return got
+            }
+            if this.isClosed() {
+                return this.tryRecv()
+            }
+            Thread.yieldNow()
+        }
+    }
+
+    export inout func close() {
+        this.acquire()
+        this.closedFlag = true
+        this.release()
+    }
+
+    export func isClosed(): bool {
+        this.acquire()
+        let c = this.closedFlag
+        this.release()
+        return c
+    }
+
+    export func len(): usize {
+        this.acquire()
+        let n = this.count
+        this.release()
+        return n
+    }
+
+    export func capacity(): usize => this.cap
+
+    destroy {
+        raw {
+            kor_rt_mutex_free(this.lockHandle)
+        }
+        if this.cap > 0 {
+            raw {
+                kor_rt_free(
+                    ptrCast<u8>(this.buf),
+                    this.cap * sizeOf<T>(),
+                    alignOf<T>()
+                )
+            }
         }
     }
 }
