@@ -142,6 +142,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_cpu_count",
         kor_rt_cpu_count as *const () as *const u8,
     );
+    builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -558,6 +559,35 @@ unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> 
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+/// Sprint 40 Faz 1.1: copies an env var value into `out_ptr`
+/// (capacity `out_cap` bytes) and returns the byte length actually
+/// copied (truncated at capacity), or -1 when unset. Lets kor1 read
+/// values like `KOR1_JOBS`, not just presence.
+unsafe extern "C" fn kor_rt_env_get(
+    name_ptr: *const u8,
+    name_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if name_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: name_ptr/name_len describe a valid env var name;
+    // out_ptr has room for out_cap bytes per the contract.
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var(name.as_ref()) {
+        Ok(value) => {
+            let raw = value.as_bytes();
+            let n = raw.len().min(out_cap);
+            // SAFETY: out_ptr writable for out_cap bytes.
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
+            i32::try_from(n).unwrap_or(i32::MAX)
+        }
+        Err(_) => -1,
     }
 }
 
@@ -1280,6 +1310,29 @@ pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_env_get(
+    name_ptr: *const u8,
+    name_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if name_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var(name.as_ref()) {
+        Ok(value) => {
+            let raw = value.as_bytes();
+            let n = raw.len().min(out_cap);
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
+            i32::try_from(n).unwrap_or(i32::MAX)
+        }
+        Err(_) => -1,
     }
 }
 
