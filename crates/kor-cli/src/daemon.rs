@@ -28,6 +28,7 @@ pub(crate) struct DaemonInfo {
     pub(crate) port: u16,
     pub(crate) token: String,
     pub(crate) seed_hash: String,
+    pub(crate) started_at_ms: u64,
 }
 
 pub(crate) fn info_path() -> PathBuf {
@@ -80,6 +81,10 @@ pub(crate) fn read_info() -> Option<DaemonInfo> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        started_at_ms: value
+            .get("startedAtMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -90,6 +95,7 @@ fn write_info(info: &DaemonInfo) -> std::io::Result<()> {
         "port": info.port,
         "token": info.token,
         "seedHash": info.seed_hash,
+        "startedAtMs": info.started_at_ms,
     });
     std::fs::write(info_path(), body.to_string())
 }
@@ -206,7 +212,14 @@ pub(crate) fn call_info(info: &DaemonInfo, method: &str, params: Value) -> Resul
         .set_read_timeout(Some(Duration::from_secs(600)))
         .map_err(|error| error.to_string())?;
     let request = json!({"token": info.token, "method": method, "params": params});
-    writeln!(stream, "{request}").map_err(|error| error.to_string())?;
+    // Serialize once and write in bulk: streaming a Value Display
+    // through the socket writes per-token fragments and stalls on
+    // Nagle/delayed-ACK for multi-MB payloads.
+    let mut payload = request.to_string();
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
@@ -367,6 +380,9 @@ fn run_supervisor() -> Result<(), String> {
         port,
         token: token.clone(),
         seed_hash: seed_hash(),
+        started_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0)),
     };
     write_info(&info).map_err(|error| error.to_string())?;
     let Some(mut worker_in) = child.stdin.take() else {
@@ -462,7 +478,7 @@ fn run_supervisor() -> Result<(), String> {
 
 /// Collects workspace sources for a daemon check/emit call: every
 /// `.kr` file under the entry's directory tree, absolute-pathed.
-fn collect_changed_files(entry: &Path) -> Vec<(PathBuf, String)> {
+fn collect_changed_files(entry: &Path, since_ms: u64) -> Vec<(PathBuf, String)> {
     let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let dir = canonical
         .parent()
@@ -470,13 +486,34 @@ fn collect_changed_files(entry: &Path) -> Vec<(PathBuf, String)> {
         .unwrap_or_else(|| PathBuf::from("."));
     let mut files = Vec::new();
     crate::collect_kr_files(&dir, &mut files);
+    // Delta send: only files modified after the daemon started are
+    // re-sent (the worker's snapshot already holds the rest; a 2s
+    // skew guard re-sends borderline files harmlessly).
+    let since = since_ms.saturating_sub(2000);
     let mut out = Vec::new();
     for path in files {
+        if since_ms > 0
+            && let Ok(meta) = std::fs::metadata(&path)
+            && let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+            && u64::try_from(dur.as_millis()).unwrap_or(0) <= since
+        {
+            continue;
+        }
         if let Ok(text) = std::fs::read_to_string(&path) {
             out.push((path, text));
         }
     }
     out
+}
+
+fn plain_path(path: &Path) -> String {
+    // Strip the verbatim `\\?\` prefix canonicalize adds on
+    // Windows so worker-side path normalization matches plain paths.
+    let shown = path.display().to_string();
+    shown
+        .strip_prefix(r"\\?\")
+        .map_or(shown.clone(), str::to_string)
 }
 
 fn changed_params(files: &[(PathBuf, String)]) -> Value {
@@ -487,9 +524,7 @@ fn changed_params(files: &[(PathBuf, String)]) -> Value {
                 // Strip the verbatim `\\?\` prefix canonicalize adds
                 // on Windows; the worker normalizes separators anyway
                 // but diagnostics should show plain paths.
-                let shown = path.display().to_string();
-                let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string();
-                json!({"path": shown, "text": text})
+                json!({"path": plain_path(path), "text": text})
             })
             .collect(),
     )
@@ -508,13 +543,21 @@ pub(crate) fn requested(arguments: &[String]) -> bool {
 /// `kor check --daemon <entry.kr>`: warm incremental check through
 /// the kord supervisor; diagnostics render like `kor check`.
 pub(crate) fn check_via_daemon(entry: &Path, json: bool) -> ExitCode {
-    let files = collect_changed_files(entry);
+    let collect_started = Instant::now();
+    let info = match ensure_running() {
+        Ok(info) => info,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let files = collect_changed_files(entry, info.started_at_ms);
     let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let params = json!({
-        "entry": canonical.display().to_string(),
+        "entry": plain_path(&canonical),
         "changedFiles": changed_params(&files),
     });
-    let result = match call("kord/check", params) {
+    let result = match call_info(&info, "kord/check", params) {
         Ok(result) => result,
         Err(message) => {
             eprintln!("kor: {message}");
@@ -523,7 +566,10 @@ pub(crate) fn check_via_daemon(entry: &Path, json: bool) -> ExitCode {
     };
     let elapsed = result.get("elapsedMs").and_then(Value::as_i64).unwrap_or(0);
     if std::env::var_os("KOR_TIMING").is_some_and(|v| v != "0") {
-        eprintln!("[kor-daemon] kord/check elapsed_ms={elapsed}");
+        eprintln!(
+            "[kor-daemon] kord/check elapsed_ms={elapsed} collect_ms={}",
+            collect_started.elapsed().as_millis()
+        );
     }
     let mut by_path: HashMap<String, (FileId, String)> = HashMap::new();
     let mut views: Vec<SourceFileView> = Vec::new();
@@ -586,15 +632,22 @@ pub(crate) fn build_via_daemon(
     executable_output: Option<&str>,
 ) -> ExitCode {
     let started = Instant::now();
-    let files = collect_changed_files(entry);
+    let info = match ensure_running() {
+        Ok(info) => info,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let files = collect_changed_files(entry, info.started_at_ms);
     let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let temp_kbc = std::env::temp_dir().join(format!("kor-daemon-emit-{}.kbc", std::process::id()));
     let params = json!({
-        "entry": canonical.display().to_string(),
+        "entry": plain_path(&canonical),
         "outKbc": temp_kbc.display().to_string(),
         "changedFiles": changed_params(&files),
     });
-    let result = match call("kord/emit", params) {
+    let result = match call_info(&info, "kord/emit", params) {
         Ok(result) => result,
         Err(message) => {
             eprintln!("kor: {message}");
