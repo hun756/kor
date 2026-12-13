@@ -352,6 +352,76 @@ fn kord_daemon_warm_check_and_invalidation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Sprint 41 Faz 0: `kor daemon start` spawned under piped stdio
+/// (the `Command::output()` shape) must have its PROCESS exit
+/// promptly — the supervisor is spawned detached with stdio
+/// redirected to `.kor-cache/kord.log` (DETACHED_PROCESS |
+/// CREATE_NO_WINDOW on Windows), and the start command returns as
+/// soon as the supervisor is up, leaving the daemon running.
+///
+/// Windows caveat (documented in daemon.rs): CreateProcess copies
+/// the caller's inheritable pipe handles into the daemon tree, so
+/// pipe EOF arrives only after `daemon stop`; safe std has no
+/// handle-list restriction. The assertion here is therefore on
+/// process exit (try_wait polling), not on pipe EOF.
+#[test]
+fn daemon_start_via_piped_output_returns_promptly() {
+    let (dir, _main_path, _lib_good) = daemon_ws_project("pipe");
+    let worker = build_kor1_stage1().clone();
+    let worker_str = worker.display().to_string();
+    let envs: [(&str, &str); 2] = [("KOR1_BIN", &worker_str), ("KOR1_NO_CACHE", "1")];
+    let _ = run_kor_to_files(&["daemon", "stop"], &dir, &envs);
+
+    let mut start_cmd = Command::new(kor());
+    start_cmd
+        .args(["daemon", "start"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &envs {
+        start_cmd.env(key, value);
+    }
+    let mut child = start_cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "kor daemon start under piped stdio did not exit within 30s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "piped daemon start failed: {status:?}");
+    // The daemon outlived its spawner: connection info exists and the
+    // supervisor port answers while the start process is already gone.
+    let info_path = dir.join(".kor-cache/kord.json");
+    assert!(info_path.is_file(), "kord.json not written");
+    let info: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&info_path).unwrap()).unwrap();
+    let port = info
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    let reachable = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap_or(0))),
+        Duration::from_millis(500),
+    )
+    .is_ok();
+    assert!(
+        reachable,
+        "daemon supervisor not reachable after start exited"
+    );
+    drop(child);
+
+    let (code, out, err) = run_kor_to_files(&["daemon", "stop"], &dir, &envs);
+    assert_eq!(code, 0, "daemon stop failed: {out} {err}");
+    assert!(!info_path.exists(), "kord.json not cleaned up");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct LspClient {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
