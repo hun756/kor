@@ -171,18 +171,40 @@ pub(crate) fn ensure_running() -> Result<DaemonInfo, String> {
     remove_info();
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     std::fs::create_dir_all(cache_dir()).map_err(|error| error.to_string())?;
-    // Stdio is nulled. Note: on Windows the detached supervisor (and
-    // its worker) still inherit the parent's inheritable handles, so
-    // a pipe-capturing parent waits for EOF until the daemon exits
-    // (idle timeout) while terminal/file-redirected parents return
-    // immediately. Capturing harnesses should redirect to files;
-    // `--foreground` stays chatty for debugging.
+    // Sprint 41 Faz 0: the supervisor's stdout/stderr go to
+    // `.kor-cache/kord.log` (never the caller's stdio) and stdin is
+    // nulled; on Windows it is additionally created DETACHED_PROCESS |
+    // CREATE_NO_WINDOW. The spawning `kor daemon start` process exits
+    // as soon as the supervisor is up. Caveat (Windows): CreateProcess
+    // still copies the caller's inheritable pipe handles into the
+    // daemon tree, so a pipe-capturing parent sees EOF only after
+    // `daemon stop` — safe std offers no handle-list restriction and
+    // this crate may not use unsafe/WinAPI. Harnesses that need the
+    // start line should poll process exit (try_wait) or redirect to
+    // files. `--foreground` stays chatty for debugging.
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    Command::new(&exe)
+    let log_path = cache_dir().join("kord.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
+    let log_file_err = log_file
+        .try_clone()
+        .map_err(|error| format!("cannot clone {}: {error}", log_path.display()))?;
+    let mut supervisor = Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NO_WINDOW (winbase.h): no console
+        // inheritance and no window for the daemon tree.
+        supervisor.creation_flags(0x0000_0008 | 0x0800_0000);
+    }
+    supervisor
         .args(["daemon", "run"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file_err))
         .current_dir(&cwd)
         .spawn()
         .map_err(|error| format!("cannot start kord supervisor: {error}"))?;
