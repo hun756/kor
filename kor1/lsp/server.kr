@@ -24,7 +24,7 @@ import sema.model { ParamMode, SemaItem, SemaProgram }
 import sema.ty { TY_NONE, TY_VOID, TyId, TyKind }
 import query.db { FileId, QueryDb }
 import syntax.kind { TokKind, Token }
-import app.loader { OverlaySet, checkWithOverlays, newOverlaySet, overlayRemove, overlaySetText }
+import app.loader { OverlaySet, checkWithOverlays, newOverlaySet, overlayRemove, overlaySetText, recheckOneModuleBodies }
 import lsp.json { JsonDoc, jArrAt, jArrLen, jGet, jInt, jIsArr, jKind, jStr, jsonParse, newJsonDoc }
 
 // ============================================================================
@@ -1656,6 +1656,40 @@ export linear class LspServer {
                 const fid = FileId { raw: existingFid.toU32() }
                 if ws.db.srcSlice(fid) == text {
                     return
+                }
+                // Sprint 39 (Faz 1.2): early cutoff. A body-only
+                // edit keeps the item-tree hash, so snapshot
+                // signatures stay valid: update just this file in
+                // the snapshot db, rewalk only its module bodies,
+                // and carry over other modules' diagnostics.
+                let dbL = move ws.db
+                let sameTree = dbL.updateFileAndCutoff(fid, text, inout ws.interner)
+                ws.db = move dbL
+                if sameTree {
+                    overlaySetText(inout this.overlays, path, text)
+                    this.ensureEntry(path)
+                    let slot2 = ws.db.slotAt(fid)
+                    let modIdx2 = slot2.modIdx
+                    if modIdx2 != 0xFFFFFFFF {
+                        let modSym2 = ws.prog.modules.asSlice()[modIdx2.toUsize()].modSym
+                        let progL = move ws.prog
+                        let freshDiags = recheckOneModuleBodies(inout progL, ws.db, inout ws.interner, fid)
+                        ws.prog = move progL
+                        let kept = List<SemaDiag>.new()
+                        for d in ws.diags.asSlice() {
+                            if d.modSym != modSym2 {
+                                kept.push(d)
+                            }
+                        }
+                        for d in freshDiags.asSlice() {
+                            kept.push(d)
+                        }
+                        (move freshDiags).free()
+                        (move ws.diags).free()
+                        ws.diags = move kept
+                        this.publishDiagnostics(ws)
+                        return
+                    }
                 }
             }
         }

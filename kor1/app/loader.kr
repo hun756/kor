@@ -1,7 +1,7 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, envIsSet, nowMs, print, println, printI32 }
+import sys.rt { Str, envIsSet, kor_rt_write_stderr, nowMs, print, println, printI32 }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
@@ -992,6 +992,45 @@ func checkDbBodies(
     return checked
 }
 
+// Sprint 39 (Faz 1.2): single-module body recheck for the LSP
+// early-cutoff path. The caller has already established via
+// QueryDb.updateFileAndCutoff that the module's item-tree hash is
+// unchanged (body-only edit), so signatures in the snapshot prog
+// stay valid; only this module's bodies are rewalked.
+export func recheckOneModuleBodies(
+    inout prog: SemaProgram,
+    db: QueryDb,
+    inout interner: Interner,
+    fid: FileId
+): List<SemaDiag> ! Alloc {
+    let diags = List<SemaDiag>.new()
+    const slot = db.slotAt(fid)
+    if slot.modIdx == 0xFFFFFFFF {
+        return diags
+    }
+    let modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
+    registerDerivesForModule(
+        inout prog,
+        db.srcSlice(fid),
+        db.tokSlice(fid),
+        db.nodeSlice(fid),
+        slot.modIdx,
+        modSym,
+        inout interner,
+        inout diags
+    )
+    checkModuleBodies(
+        db.srcSlice(fid),
+        db.tokSlice(fid),
+        db.nodeSlice(fid),
+        inout prog,
+        slot.modIdx,
+        inout interner,
+        inout diags
+    )
+    return diags
+}
+
 // Shared check pipeline behind runAndCheck and the LSP server's
 // overlay-aware recheck (Sprint 35). prog/db are caller-owned so the
 // server can keep them alive for hover/definition queries.
@@ -1047,6 +1086,8 @@ func checkPipeline(
     defer {
         (move manifestHash).free()
     }
+    let chkTiming = kor1TimingOn()
+    let ct0 = kor1Now(chkTiming)
     let parseFailed = loadWorkspaceIntoDb(
         entryPath,
         entrySrc,
@@ -1060,6 +1101,7 @@ func checkPipeline(
         kriCache,
         overlays
     )
+    let ct1 = kor1Now(chkTiming)
     parseFailedOut = parseFailed
     if !parseFailed {
         const semaDiags = checkWorkspace(
@@ -1083,18 +1125,25 @@ func checkPipeline(
         defer {
             (move sigHash).free()
         }
+        let ct2 = kor1Now(chkTiming)
         let checkedCount: u32 = 0
         if diags.len() == 0 {
             checkedCount = checkDbBodies(inout prog, db, inout interner, inout diags)
         }
+        if chkTiming {
+            let ct3 = nowMs()
+            let chkLine = $"[kor1-timing] check_load={(ct1 - ct0).toI32()}ms check_sema={(ct2 - ct1).toI32()}ms check_bodies={(ct3 - ct2).toI32()}ms check_total={(ct3 - ct0).toI32()}ms\n"
+            let chkStr = chkLine.asStr()
+            raw {
+                kor_rt_write_stderr(chkStr.ptr, chkStr.len)
+            }
+        }
         if envIsSet("KOR1_TIMING") {
-            print("KOR1_TIMING q1_parse=")
-            printI32(db.q1ParseRuns.toI32())
-            print(" q1_hit=")
-            printI32(db.q1CacheHits.toI32())
-            print(" bodies_run=")
-            printI32(checkedCount.toI32())
-            println("")
+            let qLine = $"KOR1_TIMING q1_parse={db.q1ParseRuns.toI32()} q1_hit={db.q1CacheHits.toI32()} bodies_run={checkedCount.toI32()}\n"
+            let qStr = qLine.asStr()
+            raw {
+                kor_rt_write_stderr(qStr.ptr, qStr.len)
+            }
         }
         if overlayIsEmpty(overlays) {
             writeKriCache(root, db, manifestHash.asSlice(), sigHash.asSlice(), diags.len() == 0, kriCache, inout interner)
@@ -1382,7 +1431,11 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     const bytes = encodeKbc3(optKir, interner, KBC_ALLOW_ALL_CAPS)
     if timing {
         let t5 = nowMs()
-        println($"[kor1-timing] load_lex_parse={(db.timingParseMs).toI32()}ms hir_ingest={(db.timingHirMs).toI32()}ms sema={(t2 - t1).toI32()}ms kir_emit={(t3 - t2).toI32()}ms opt={(t4 - t3).toI32()}ms encode={(t5 - t4).toI32()}ms total={(t5 - t0).toI32()}ms")
+        let timingLine = $"[kor1-timing] load_lex_parse={(db.timingParseMs).toI32()}ms hir_ingest={(db.timingHirMs).toI32()}ms sema={(t2 - t1).toI32()}ms kir_emit={(t3 - t2).toI32()}ms opt={(t4 - t3).toI32()}ms encode={(t5 - t4).toI32()}ms total={(t5 - t0).toI32()}ms\n"
+        let timingStr = timingLine.asStr()
+        raw {
+            kor_rt_write_stderr(timingStr.ptr, timingStr.len)
+        }
     }
     return move bytes
 }

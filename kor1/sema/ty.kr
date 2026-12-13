@@ -3,6 +3,7 @@ module sema.ty
 
 import std.str { Str }
 import std.list { List }
+import std.map { IntMap, hashU64 }
 
 export type TyId = u32
 
@@ -140,6 +141,53 @@ export func wrappedTy(k: TyKind, inner: TyId, data: u32, isMut: bool): TyNode =>
 
 func tyNodeEq(a: TyNode, b: TyNode): bool => a.kind == b.kind && a.data == b.data && a.inner == b.inner && a.isMut == b.isMut
 
+func tyKindByte(k: TyKind): u64 => switch k {
+    .Void => 0,
+    .Bool => 1,
+    .I8 => 2,
+    .I16 => 3,
+    .I32 => 4,
+    .I64 => 5,
+    .Isize => 6,
+    .U8 => 7,
+    .U16 => 8,
+    .U32 => 9,
+    .U64 => 10,
+    .Usize => 11,
+    .F32 => 12,
+    .F64 => 13,
+    .IntLit => 14,
+    .FloatLit => 15,
+    .NullLit => 16,
+    .Aggregate => 17,
+    .Enum => 18,
+    .Slice => 19,
+    .Array => 20,
+    .Ptr => 21,
+    .Option => 22,
+    .GenericApp => 23,
+    .TypeParam => 24,
+    .Unknown => 25,
+    .Error => 26,
+    .ConstIntArg => 27,
+    .FnType => 28,
+    .Closure => 29,
+    .Poly => 30,
+    .Str => 31,
+    _ => 32
+}
+
+func tyHash(node: TyNode): u64 {
+    let m: u64 = if node.isMut {
+        1
+    } else {
+        0
+    }
+    let h1 = hashU64(tyKindByte(node.kind) ^ node.data.toU64())
+    let h2 = hashU64(h1 ^ node.inner.toU64())
+    return hashU64(h2 ^ m)
+}
+
 func isLitKind(k: TyKind): bool => switch k {
     .IntLit,
     .FloatLit,
@@ -216,6 +264,10 @@ export class TyPool {
     // Sprint 37: field-lens chains as flat (ownerItem, fieldIdx) pairs.
     export lensSteps: List<u32>
     export lensBinds: LensBinds
+    // Sprint 39: hash-consing index for intern() (tyHash -> TyId);
+    // hits always re-verify the full node, misses fall back to the
+    // linear scan (seed primitives are never inserted).
+    export hashIndex: IntMap<u32>
     export static func new(): TyPool ! Alloc {
         return TyPool {
             nodes: seedPrimitives(),
@@ -231,7 +283,8 @@ export class TyPool {
             unitDimExp: List<i32>.withCapacity(16),
             fnTypes: List<FnSigRec>.withCapacity(8),
             lensSteps: List<u32>.withCapacity(16),
-            lensBinds: LensBinds.new()
+            lensBinds: LensBinds.new(),
+            hashIndex: IntMap<u32>.new()
         }
     }
     export func get(id: TyId): TyNode {
@@ -248,7 +301,9 @@ export class TyPool {
             return found
         }
         this.nodes.push(node)
-        return (this.nodes.len() - 1).toU32()
+        let newId = (this.nodes.len() - 1).toU32()
+        const _ = this.hashIndex.insert(tyHash(node), newId)
+        return newId
     }
     // Sprint 37: first-class field lenses. A concrete chain node packs
     // (startPair << 8) | count in `data` and keeps its leaf TyId in
@@ -373,7 +428,17 @@ export class TyPool {
                 inner: spanIdx,
                 isMut: false
             })
-        return (this.nodes.len() - 1).toU32()
+        let newId = (this.nodes.len() - 1).toU32()
+        const _ = this.hashIndex.insert(
+            tyHash(TyNode {
+                kind: .GenericApp,
+                data: baseItemIdx,
+                inner: spanIdx,
+                isMut: false
+            }),
+            newId
+        )
+        return newId
     }
     export func genericArgCount(id: TyId): usize {
         const n = this.get(id)
@@ -446,6 +511,15 @@ export class TyPool {
                 inner: spanIdx,
                 isMut: false
             })
+        const _ = this.hashIndex.insert(
+            tyHash(TyNode {
+                kind: .FnType,
+                data: fnIdx,
+                inner: spanIdx,
+                isMut: false
+            }),
+            newId
+        )
         return newId
     }
     export func fnSigOf(id: TyId): FnSigRec {
@@ -494,6 +568,13 @@ export class TyPool {
             })
     }
     func findMatch(node: TyNode): TyId {
+        let hit = this.hashIndex.get(tyHash(node))
+        if hit != none {
+            let idx = hit.unwrap()
+            if idx.toUsize() < this.nodes.len() && tyNodeEq(this.nodes.asSlice()[idx.toUsize()], node) {
+                return idx
+            }
+        }
         const nodes = this.nodes.asSlice()
         for i in 0..nodes.len {
             if tyNodeEq(nodes[i], node) {

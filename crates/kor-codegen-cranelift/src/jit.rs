@@ -54,6 +54,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_write_stdout as *const () as *const u8,
     );
     builder.symbol(
+        "kor_rt_write_stderr",
+        kor_rt_write_stderr as *const () as *const u8,
+    );
+    builder.symbol(
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
     );
@@ -238,6 +242,17 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = std::io::Write::write_all(&mut stdout, bytes);
     let _ = std::io::Write::flush(&mut stdout);
+}
+
+unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stderr = std::io::stderr().lock();
+    let _ = std::io::Write::write_all(&mut stderr, bytes);
+    let _ = std::io::Write::flush(&mut stderr);
 }
 
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
@@ -961,6 +976,17 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(bytes);
     let _ = stdout.flush();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes);
+    let _ = stderr.flush();
 }
 
 #[no_mangle]
