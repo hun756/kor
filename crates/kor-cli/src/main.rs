@@ -37,6 +37,9 @@ fn main() -> ExitCode {
         println!("  fmt <path...> [--check|-w|--write]");
         println!("  lsp");
         println!("  daemon <start [--foreground]|status|stop>");
+        println!(
+            "  bind <file.kr> [--abi-out <f>] [--check-abi <f>] [--c <f>] [--rust <f>] [--cs <f>] [--ts <f>] [--export-all]"
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -48,9 +51,46 @@ fn main() -> ExitCode {
         "fmt" => run_fmt(&arguments[1..]),
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
+        "bind" => run_bind(&arguments[1..]),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Sprint 42 (RFC-0010 S2.5.2): thin `kor bind` forwarder to the
+/// kor1 compiler's `bind` subcommand (canonical `.kabi.json` + C /
+/// Rust / C# / TypeScript bridge generation lives in kor1/bind).
+/// Locates the kor1 worker exactly like the daemon (`$KOR1_BIN`, else
+/// the newest Stage-1 build under `target/kor1-cache`) and streams
+/// stdio through, exiting with the child's code.
+fn run_bind(arguments: &[String]) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("bind")
+        .args(arguments)
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 bind ({}): {error}", worker.display());
+            ExitCode::from(1)
         }
     }
 }
