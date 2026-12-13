@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use kor_base::FileId;
 use kor_codegen_cranelift::{
-    compile_jit_with_args, link_executable_preverified_timed, takes_slice_args,
+    compile_jit_with_args, link_executable_preverified_timed, link_executable_timed,
+    takes_slice_args,
 };
 use kor_db::QueryDb;
 use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView};
@@ -275,6 +276,8 @@ fn run_linked_temp(
     args_tail: &[String],
     verify_ms: u64,
     started: std::time::Instant,
+    preverified: bool,
+    decode_ms: u64,
 ) -> ExitCode {
     let entry_ids = omega
         .lambdas
@@ -298,7 +301,7 @@ fn run_linked_temp(
         format!("kor-run-aot-{}", std::process::id())
     };
     let temp_exe = std::env::temp_dir().join(exe_name);
-    let timings = match link_executable_preverified_timed(omega, &temp_exe, &extra) {
+    let timings = match link_executable_timed(omega, &temp_exe, &extra, preverified) {
         Ok(timings) => timings,
         Err(error) => {
             eprintln!("kor: {error}");
@@ -306,7 +309,12 @@ fn run_linked_temp(
         }
     };
     if kor_timing_on() {
-        print_timing_line(0, verify_ms, &timings, started.elapsed().as_millis() as u64);
+        print_timing_line(
+            decode_ms,
+            verify_ms,
+            &timings,
+            started.elapsed().as_millis() as u64,
+        );
     }
     let status = std::process::Command::new(&temp_exe)
         .args(args_tail)
@@ -329,7 +337,7 @@ fn run_linked_temp(
 
 fn print_jit_cgu_line(compile_ms: u64) {
     eprintln!(
-        "[kor-cgu] total=1 hits=0 compiled=1 verify_ms=0 compile_ms={compile_ms} link_ms=0 linker=jit"
+        "[kor-cgu] total=1 hits=0 compiled=1 decode_ms=0 hash_ms=0 verify_ms=0 compile_ms={compile_ms} link_ms=0 linker=jit"
     );
 }
 
@@ -364,7 +372,7 @@ fn run_source(arguments: &[String]) -> ExitCode {
     let verify_ms = verify_started.elapsed().as_millis() as u64;
     if aot {
         let tail: Vec<String> = program_args.iter().skip(1).cloned().collect();
-        return run_linked_temp(&mut omega, &tail, verify_ms, run_started);
+        return run_linked_temp(&mut omega, &tail, verify_ms, run_started, true, 0);
     }
     let entry_takes_args = takes_slice_args(&omega, "main");
     register_capi_jit_symbols();
@@ -789,7 +797,11 @@ fn run_ir_verify(arguments: &[String]) -> ExitCode {
 // decode -> verify -> codegen path under test on a byte-exact IR snapshot, so a
 // codegen regression is attributable to the backend rather than to a frontend change.
 
-fn load_verified_kbc(path: &str) -> Result<(Omega, u64, u64), ExitCode> {
+/// Sprint 40 Faz 0.1: decode without verifying. The CGU link path
+/// verifies KIR inside `emit_object_cgus` only when a cache miss
+/// actually compiles, so a full-hit `ir build` skips verification
+/// entirely. Returns (omega, decode_ms, allowed_cap_mask).
+fn load_decoded_kbc(path: &str) -> Result<(Omega, u64, u64), ExitCode> {
     if !path.ends_with(".kbc") {
         eprintln!("kor: IR modules must use the .kbc extension: {path}");
         return Err(ExitCode::from(2));
@@ -810,11 +822,16 @@ fn load_verified_kbc(path: &str) -> Result<(Omega, u64, u64), ExitCode> {
         }
     };
     let decode_ms = started.elapsed().as_millis() as u64;
+    Ok((decoded.omega, decode_ms, decoded.allowed_cap_mask))
+}
+
+fn load_verified_kbc(path: &str) -> Result<(Omega, u64, u64), ExitCode> {
+    let (omega, decode_ms, cap_mask) = load_decoded_kbc(path)?;
     let verify_started = std::time::Instant::now();
-    let verified = verify_module(&decoded.omega, decoded.allowed_cap_mask);
+    let verified = verify_module(&omega, cap_mask);
     let verify_ms = verify_started.elapsed().as_millis() as u64;
     match verified {
-        Ok(_) => Ok((decoded.omega, decode_ms, verify_ms)),
+        Ok(_) => Ok((omega, decode_ms, verify_ms)),
         Err(errors) => {
             let file = SourceFileView::new(FileId(0), path, "");
             Err(render_kir_errors(&errors, std::slice::from_ref(&file)))
@@ -829,8 +846,12 @@ fn print_timing_line(
     total_ms: u64,
 ) {
     let o = &timings.object;
+    // Sprint 40: caller-side verify_ms and link-side kir_verify_ms are
+    // mutually exclusive (preverified vs deferred-on-miss), so summing
+    // reports the true verification cost in both flows.
+    let kir_verify_ms = verify_ms + timings.kir_verify_ms;
     eprintln!(
-        "[kor-timing] decode={decode_ms}ms kir_verify={verify_ms}ms clif_declare={}ms clif_lower={}ms clif_verify={}ms clif_compile={}ms obj_define={}ms obj_emit={}ms shim={}ms shim_cache={} link={}ms total={total_ms}ms",
+        "[kor-timing] decode={decode_ms}ms kir_verify={kir_verify_ms}ms clif_declare={}ms clif_lower={}ms clif_verify={}ms clif_compile={}ms obj_define={}ms obj_emit={}ms shim={}ms shim_cache={} link={}ms total={total_ms}ms",
         o.declare_ms,
         o.lower_ms,
         o.verify_ms,
@@ -842,10 +863,12 @@ fn print_timing_line(
         timings.link_ms,
     );
     eprintln!(
-        "[kor-cgu] total={} hits={} compiled={} verify_ms={} compile_ms={} link_ms={} linker={}",
+        "[kor-cgu] total={} hits={} compiled={} decode_ms={} hash_ms={} verify_ms={} compile_ms={} link_ms={} linker={}",
         timings.cgu_total,
         timings.cgu_hits,
         timings.cgu_compiled,
+        decode_ms,
+        timings.cgu_hash_ms,
         timings.cgu_verify_ms,
         timings.cgu_compile_ms,
         timings.link_ms,
@@ -862,18 +885,24 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let run_started = std::time::Instant::now();
-    let (mut omega, decode_ms, verify_ms) = match load_verified_kbc(&path) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
-    };
     let mut program_args = vec![path.clone()];
     if let Some(index) = split {
         program_args.extend(arguments[index + 1..].iter().cloned());
     }
     if aot {
+        // Sprint 40 Faz 0.1: decode-only; the CGU link verifies on
+        // cache misses only.
+        let (mut omega, decode_ms, _cap_mask) = match load_decoded_kbc(&path) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
         let tail: Vec<String> = program_args.iter().skip(1).cloned().collect();
-        return run_linked_temp(&mut omega, &tail, verify_ms, run_started);
+        return run_linked_temp(&mut omega, &tail, 0, run_started, false, decode_ms);
     }
+    let (omega, decode_ms, _verify_ms) = match load_verified_kbc(&path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
     let entry_takes_args = takes_slice_args(&omega, "main");
     register_capi_jit_symbols();
     let jit_started = std::time::Instant::now();
@@ -919,7 +948,9 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
         eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
         return ExitCode::from(2);
     };
-    let (mut omega, decode_ms, verify_ms) = match load_verified_kbc(&path) {
+    // Sprint 40 Faz 0.1: decode-only load; KIR verification happens
+    // inside the CGU link only on cache misses (full hits skip it).
+    let (mut omega, decode_ms, _cap_mask) = match load_decoded_kbc(&path) {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
@@ -939,7 +970,7 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let timings = match link_executable_preverified_timed(&omega, Path::new(output), &extra) {
+    let timings = match link_executable_timed(&omega, Path::new(output), &extra, false) {
         Ok(timings) => timings,
         Err(error) => {
             eprintln!("kor: {error}");
@@ -947,12 +978,7 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
         }
     };
     if timing {
-        print_timing_line(
-            decode_ms,
-            verify_ms,
-            &timings,
-            started.elapsed().as_millis() as u64,
-        );
+        print_timing_line(decode_ms, 0, &timings, started.elapsed().as_millis() as u64);
     }
     println!("OK: built executable {output}");
     ExitCode::SUCCESS

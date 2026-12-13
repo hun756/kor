@@ -142,7 +142,8 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         builder.symbol(name, address);
     }
     let mut module = JITModule::new(builder);
-    let declared = declare_lambdas(&mut module, omega, None)?;
+    let tail_set_pre = crate::lower::tail_cc_set(omega);
+    let declared = declare_lambdas(&mut module, omega, None, None, &tail_set_pre)?;
     let (func_ids, signatures, tail_set) =
         (declared.func_ids, declared.signatures, declared.tail_set);
     let mut lowered = lower_module(
@@ -151,6 +152,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         &func_ids,
         &signatures,
         &tail_set,
+        None,
+        None,
+        None,
         None,
         None,
     )?;
