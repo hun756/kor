@@ -1376,6 +1376,22 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread
         println("KOR1_EMIT_ENTRY_MISSING")
         return List<u8>.new()
     }
+    let emptyOverlays = newOverlaySet()
+    defer {
+        (move emptyOverlays).free()
+    }
+    return emitWorkspaceBytesOverlaid(inPath, emptyOverlays)
+}
+
+// Sprint 40 Faz 2.1: overlay-aware emit for the kord daemon worker.
+// Identical pipeline to emitWorkspaceBytes, but file texts come from
+// the caller's overlay set (changed files stay in RAM; the KRI cache
+// is bypassed while overlays are present, mirroring checkPipeline).
+export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
     let timing = kor1TimingOn()
     let t0 = kor1Now(timing)
     let interner = Interner.new()
@@ -1407,7 +1423,11 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread
         (move entry).free()
     }
     const resolveImports = isWorkspaceEntry(inPath, hasWs)
-    let kriCacheE = loadKriCache(root)
+    let kriCacheE = if overlayIsEmpty(overlays) {
+        loadKriCache(root)
+    } else {
+        emptyKriCache()
+    }
     defer {
         (move kriCacheE.manifestHash).free()
         (move kriCacheE.workspaceSigHash).free()
@@ -1425,13 +1445,15 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread
     // skipped silently), so generic stdlib instantiations (List<T> mono)
     // resolve even for single-file entries. Diagnostic strictness below keeps
     // the historical resolveImports policy for checkWorkspace.
-    let overlaysEmpty = newOverlaySet()
-    defer {
-        (move overlaysEmpty).free()
+    const ovIdxE = overlayFind(overlays, inPath)
+    const entrySrcE: Str = if ovIdxE >= 0 {
+        overlayText(overlays, ovIdxE)
+    } else {
+        entry.asSlice()
     }
     let parseFailed = loadWorkspaceIntoDb(
         inPath,
-        entry.asSlice(),
+        entrySrcE,
         root,
         entryDir,
         true,
@@ -1440,7 +1462,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread
         inout interner,
         inout diags,
         kriCacheE,
-        overlaysEmpty
+        overlays
     )
     let t1 = kor1Now(timing)
     if !parseFailed {
