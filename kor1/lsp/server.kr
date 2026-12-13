@@ -6,6 +6,7 @@ import std.list { List }
 import std.interner { Interner }
 import std.str { startsWith, eqIgnoreAsciiCase, trim, findByte }
 import std.json { JsonSink }
+import std.string { String }
 import hir.types { HirItemKind, MOD_FINAL, MOD_OPEN, MOD_PINNED, MOD_SEALED, MOD_THIN }
 import sema.diag { SemaDiag, diagCode, diagMessage, inferSpanLen, offsetToLineCol }
 import sema.effects {
@@ -211,9 +212,25 @@ func parseContentLengthHeader(line: Str): i64 {
 // 3. UTF-8 <-> UTF-16 LSP Position Codec
 // ============================================================================
 
+// Sprint 38 dogfood: LspPos/LspRange/LspServerInfo serialize via
+// @derive(Json) on the low-frequency definition/initialize paths;
+// the hot publishDiagnostics loop keeps the zero-alloc JsonSink flow.
+@derive(Json)
 struct LspPos {
     export line: i32
     export character: i32
+}
+
+@derive(Json)
+struct LspRange {
+    export start: LspPos
+    export end: LspPos
+}
+
+@derive(Json)
+struct LspServerInfo {
+    export name: String
+    export version: String
 }
 
 func utf8SeqLen(lead: u8): usize {
@@ -1438,6 +1455,7 @@ export linear class LspServer {
     export activeDiagFiles: DiagnosticTracker
     export tx: JsonSink
     export scratch: JsonSink
+    export resultCopy: List<u8>
     export pathScratch: List<u8>
 
     export static func new(): LspServer ! Alloc {
@@ -1449,6 +1467,7 @@ export linear class LspServer {
             activeDiagFiles: DiagnosticTracker.new(),
             tx: JsonSink.new(),
             scratch: JsonSink.new(),
+            resultCopy: List<u8>.new(),
             pathScratch: List<u8>.withCapacity(256)
         }
     }
@@ -1460,11 +1479,21 @@ export linear class LspServer {
 
     inout func sendResult(doc: JsonDoc, idNode: i32, resultJson: Str) ! Alloc + Io {
         guard idNode >= 0 else { return }
+        // Sprint 38: callers may pass a view into this.scratch
+        // itself (handleInitialize builds its result there), so
+        // copy the result bytes out before clearing the sink.
+        this.resultCopy.clear()
+        for i in 0..resultJson.len {
+            this.resultCopy.push(resultJson[i])
+        }
         this.scratch.clear()
         this.scratch.writeRaw("{\"jsonrpc\":\"2.0\",\"id\":")
         writeRpcId(this.scratch, doc, idNode)
         this.scratch.writeRaw(",\"result\":")
-        this.scratch.writeRaw(resultJson)
+        for i in 0..this.resultCopy.len() {
+            const rb = this.resultCopy.asSlice()[i]
+            this.scratch.writeByte(rb)
+        }
         this.scratch.writeByte(b'}')
         emitFrame(inout this.tx, this.scratch.asStr())
     }
@@ -1598,11 +1627,12 @@ export linear class LspServer {
             this.rootPath.push(pb)
         }
         this.phase = ServerPhase.Running
-        this.sendResult(
-            doc,
-            idNode,
-            "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"kor1-lsp\",\"version\":\"0.1.0\"}}"
-        )
+        let info = LspServerInfo { name: String.fromStr("kor1-lsp"), version: String.fromStr("0.1.0") }
+        this.scratch.clear()
+        this.scratch.writeRaw("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":")
+        this.scratch.writeRaw(info.toJson().asStr())
+        this.scratch.writeByte(b'}')
+        this.sendResult(doc, idNode, this.scratch.asStr())
     }
 
     inout func handleDocumentSync(
@@ -1730,7 +1760,11 @@ export linear class LspServer {
         res.writeRaw("{\"uri\":")
         writeFileUriVal(res, ws.db.pathSlice(tfid))
         res.writeRaw(",\"range\":")
-        writeRangeObj(res, tsrc, loc.span.start, loc.span.start + loc.span.len.toUsize())
+        let rng = LspRange {
+            start: byteOffsetToLspPos(tsrc, loc.span.start),
+            end: byteOffsetToLspPos(tsrc, loc.span.start + loc.span.len.toUsize())
+        }
+        res.writeRaw(rng.toJson().asStr())
         res.writeByte(b'}')
         this.sendResult(doc, idNode, res.asStr())
     }
