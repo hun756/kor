@@ -89,8 +89,18 @@ fn temp_project(label: &str) -> PathBuf {
 /// Runs kor capturing stdout/stderr to files (daemon-spawning
 /// commands must not use pipes: detached grandchildren inherit
 /// pipe handles on Windows and would block EOF).
-fn run_kor_to_files(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> (i32, String, String) {
-    let tag = format!("kor-e2e-daemon-io-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+fn run_kor_to_files(
+    args: &[&str],
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let tag = format!(
+        "kor-e2e-daemon-io-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
     let out_path = std::env::temp_dir().join(format!("{tag}.out"));
     let err_path = std::env::temp_dir().join(format!("{tag}.err"));
     let out_file = std::fs::File::create(&out_path).unwrap();
@@ -131,7 +141,8 @@ fn parse_cgu(stderr: &str) -> Option<(i64, i64, i64)> {
 
 #[test]
 fn cgu_cold_and_warm_correctness_with_trimmed_imports() {
-    let fixture = kor1_root().join("tests/conformance/0.0.4/positive/cgu_large_multimodule_import_trim");
+    let fixture =
+        kor1_root().join("tests/conformance/0.0.4/positive/cgu_large_multimodule_import_trim");
     // Inside the repo so kor1's std/sys resolution finds kor1/ the
     // same way in-repo fixtures do. Stage-0 `kor build` cannot
     // resolve kor1 modules, so emit goes through kor1 and the AOT
@@ -139,7 +150,15 @@ fn cgu_cold_and_warm_correctness_with_trimmed_imports() {
     let dir = kor1_root().join(format!("target/e2e-daemon-cgu-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["main.kr", "geo.kr", "mathx.kr", "textx.kr", "clockx.kr", "listx.kr", "enumx.kr"] {
+    for name in [
+        "main.kr",
+        "geo.kr",
+        "mathx.kr",
+        "textx.kr",
+        "clockx.kr",
+        "listx.kr",
+        "enumx.kr",
+    ] {
         std::fs::copy(fixture.join(name), dir.join(name)).unwrap();
     }
     let kor1 = build_kor1_stage1().clone();
@@ -149,14 +168,23 @@ fn cgu_cold_and_warm_correctness_with_trimmed_imports() {
         let emit = Command::new(&kor1)
             .current_dir(&dir)
             .env("KOR1_NO_CACHE", "1")
-            .args(["emit", dir.join("main.kr").to_str().unwrap(), "-o", kbc.to_str().unwrap()])
+            .args([
+                "emit",
+                dir.join("main.kr").to_str().unwrap(),
+                "-o",
+                kbc.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert!(emit.status.success(), "{label} emit: {emit:?}");
         let mut cmd = Command::new(kor());
-        cmd.current_dir(&dir)
-            .env("KOR_TIMING", "1")
-            .args(["ir", "build", kbc.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+        cmd.current_dir(&dir).env("KOR_TIMING", "1").args([
+            "ir",
+            "build",
+            kbc.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ]);
         if no_cache {
             cmd.env("KOR_NO_OBJ_CACHE", "1");
         } else {
@@ -201,7 +229,8 @@ fn parallel_emit_bit_identical_to_single_thread() {
     let exe = build_kor1_stage1().clone();
     let root = kor1_root();
     let emit = |jobs: Option<&str>, tag: &str| -> String {
-        let out = std::env::temp_dir().join(format!("kor-e2e-daemon-{tag}-{}.kbc", std::process::id()));
+        let out =
+            std::env::temp_dir().join(format!("kor-e2e-daemon-{tag}-{}.kbc", std::process::id()));
         let mut cmd = Command::new(&exe);
         cmd.current_dir(&root)
             .arg("emit")
@@ -241,7 +270,8 @@ fn daemon_ws_project(label: &str) -> (PathBuf, PathBuf, String) {
         "workspace \"dws\" {\n    layer lib {\n        modules = [\"lib.core\"]\n        allow = []\n    }\n    layer app {\n        modules = [\"app.main\"]\n        allow = [\"lib\"]\n    }\n}\n",
     )
     .unwrap();
-    let lib_src = "module lib.core\n\nexport func add(a: i32, b: i32): i32 ! Alloc {\n    return a + b\n}\n";
+    let lib_src =
+        "module lib.core\n\nexport func add(a: i32, b: i32): i32 ! Alloc {\n    return a + b\n}\n";
     std::fs::write(dir.join("lib/core.kr"), lib_src).unwrap();
     let main_src = "@profile(.native)\nmodule app.main\n\nimport lib.core { add }\n\nfunc main(): i32 ! Alloc {\n    return add(20, 22)\n}\n";
     let main_path = dir.join("app/main.kr");
@@ -269,7 +299,10 @@ fn kord_daemon_warm_check_and_invalidation() {
     assert!(info_path.is_file(), "kord.json not written");
     let info: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&info_path).unwrap()).unwrap();
-    let port = info.get("port").and_then(serde_json::Value::as_u64).unwrap();
+    let port = info
+        .get("port")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
 
     // Inject a type error (E0201 argument mismatch) into app/main.kr;
     // the warm check must catch it through the cutoff path.
@@ -294,11 +327,18 @@ fn kord_daemon_warm_check_and_invalidation() {
         .lines()
         .find_map(|line| {
             let rest = line.split("elapsed_ms=").nth(1)?;
-            let digits: String = rest.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
             digits.parse::<i64>().ok()
         })
         .expect("missing [kor-daemon] timing line");
-    assert!(elapsed_ms <= 80, "warm daemon check elapsed_ms={elapsed_ms} exceeds 80ms");
+    assert!(
+        elapsed_ms <= 80,
+        "warm daemon check elapsed_ms={elapsed_ms} exceeds 80ms"
+    );
 
     let (code, out, err) = run_kor_to_files(&["daemon", "stop"], &dir, &envs);
     assert_eq!(code, 0, "daemon stop failed: {out} {err}");
@@ -335,15 +375,12 @@ impl LspClient {
             let mut reader = BufReader::new(&mut stdout);
             loop {
                 let mut content_len = 0usize;
-                let mut saw_header = false;
                 loop {
                     let mut header = String::new();
                     match reader.read_line(&mut header) {
                         Ok(0) | Err(_) => return,
                         Ok(_) => {}
                     }
-                    saw_header = true;
-                    let _ = saw_header;
                     let trimmed = header.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
                         break;
@@ -352,7 +389,7 @@ impl LspClient {
                         content_len = trimmed[15..].trim().parse().unwrap_or(0);
                     }
                 }
-                if !saw_header || content_len == 0 {
+                if content_len == 0 {
                     continue;
                 }
                 let mut body = vec![0u8; content_len];
@@ -470,7 +507,9 @@ fn lsp_57_module_kor1_subdir_open_and_didchange() {
         diags.iter().any(|d| d["code"] == "E0203"),
         "expected E0203 diagnostic, got {diags:?}"
     );
-    client.send(serde_json::json!({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null}));
+    client.send(
+        serde_json::json!({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": null}),
+    );
     let _ = client.rx.recv_timeout(Duration::from_secs(10));
     client.finish();
 }
@@ -480,7 +519,9 @@ fn vscode_extension_manifests_valid_json() {
     let base = kor1_root().join("editors/vscode");
     let package: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(base.join("package.json")).unwrap()).unwrap();
-    let languages = package["contributes"]["languages"].as_array().expect("languages");
+    let languages = package["contributes"]["languages"]
+        .as_array()
+        .expect("languages");
     let kor_lang = languages
         .iter()
         .find(|l| l["id"] == "kor")
@@ -499,15 +540,29 @@ fn vscode_extension_manifests_valid_json() {
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    assert!(activation.contains(&"onLanguage:kor"), "activation: {activation:?}");
-    let grammars = package["contributes"]["grammars"].as_array().expect("grammars");
+    assert!(
+        activation.contains(&"onLanguage:kor"),
+        "activation: {activation:?}"
+    );
+    let grammars = package["contributes"]["grammars"]
+        .as_array()
+        .expect("grammars");
     assert_eq!(grammars[0]["scopeName"], "source.kor");
     let config = package["contributes"]["configuration"]["properties"]
         .as_object()
         .expect("configuration properties");
-    assert!(config.contains_key("kor.lsp.path"), "kor.lsp.path setting missing");
-    assert!(config.contains_key("kor.lsp.args"), "kor.lsp.args setting missing");
-    assert!(config.contains_key("kor.trace.server"), "kor.trace.server setting missing");
+    assert!(
+        config.contains_key("kor.lsp.path"),
+        "kor.lsp.path setting missing"
+    );
+    assert!(
+        config.contains_key("kor.lsp.args"),
+        "kor.lsp.args setting missing"
+    );
+    assert!(
+        config.contains_key("kor.trace.server"),
+        "kor.trace.server setting missing"
+    );
 
     let lang_config: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(base.join("language-configuration.json")).unwrap(),
@@ -524,6 +579,9 @@ fn vscode_extension_manifests_valid_json() {
     assert_eq!(grammar["scopeName"], "source.kor");
     let patterns = grammar["patterns"].as_array().expect("grammar patterns");
     assert!(!patterns.is_empty(), "grammar has no patterns");
-    assert!(base.join("src/extension.ts").is_file(), "extension.ts missing");
+    assert!(
+        base.join("src/extension.ts").is_file(),
+        "extension.ts missing"
+    );
     assert!(base.join("README.md").is_file(), "README.md missing");
 }
