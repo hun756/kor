@@ -33,7 +33,7 @@ pub(crate) struct LoweredFunction {
 /// `return_call` to carry the tail convention; all other lambdas keep the
 /// target default (C ABI), so entry points called from Rust shims are
 /// unaffected unless they themselves participate in tail calls.
-fn tail_cc_set(omega: &Omega) -> std::collections::HashSet<usize> {
+pub(crate) fn tail_cc_set(omega: &Omega) -> std::collections::HashSet<usize> {
     // Entry points invoked through C shims (`main`, `kor_entry_main`) keep
     // the default convention: their TailCall nodes fall back to call+return
     // in the lowering, which is always available.
@@ -121,21 +121,86 @@ fn detect_fma() -> bool {
     }
 }
 
+/// Sprint 40 Faz 0.1: declares and defines a Local dummy function
+/// whose body traps. CGU modules slot this id for lambdas/externs
+/// they never reference; an Import dummy would be an undefined symbol
+/// at link time, and a trap body makes any accidental call loud
+/// instead of silently wrong.
+fn define_dummy_func<M: Module>(
+    module: &mut M,
+    name: &str,
+    sig: &cranelift_codegen::ir::Signature,
+) -> Result<FuncId, CodegenError> {
+    let id = module
+        .declare_function(name, Linkage::Local, sig)
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    let mut function =
+        Function::with_name_signature(UserFuncName::user(0, u32::MAX - 1), sig.clone());
+    let mut builder_context = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut function, &mut builder_context);
+        let block = builder.create_block();
+        builder.switch_to_block(block);
+        builder
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        builder.seal_block(block);
+        builder.finalize();
+    }
+    let mut ctx = cranelift_codegen::Context::new();
+    ctx.func = function;
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    Ok(id)
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
     own: Option<&std::collections::HashSet<usize>>,
+    imports: Option<&std::collections::HashSet<usize>>,
+    tail_set: &std::collections::HashSet<usize>,
 ) -> Result<DeclareOut, CodegenError> {
     let call_conv = module.isa().default_call_conv();
-    let tail_set = tail_cc_set(omega);
+    let tail_set = tail_set.clone();
     let pointer_type = module.target_config().pointer_type();
     let mut ids = Vec::with_capacity(omega.lambdas.len());
     let mut signatures = Vec::with_capacity(omega.lambdas.len());
+    // Sprint 40 Faz 0.1: in CGU mode, foreign lambdas the CGU never
+    // calls are not declared at all (one shared dummy import takes
+    // their slots; lowering only ever reads slots for called callees
+    // and delta-reloc targets, which the caller includes in
+    // `imports`). This turns 53 x 2015 declarations into own +
+    // actually-referenced ones.
+    let mut dummy_func: Option<FuncId> = None;
+    let dummy_sig = cranelift_codegen::ir::Signature::new(call_conv);
     for (lambda_id, lambda) in omega.lambdas.iter() {
+        let idx = lambda_id.into_usize();
+        let needed = match (own, imports) {
+            (Some(own_set), Some(import_set)) => {
+                own_set.contains(&idx) || import_set.contains(&idx)
+            }
+            _ => true,
+        };
+        if !needed {
+            if dummy_func.is_none() {
+                dummy_func = Some(define_dummy_func(
+                    module,
+                    "__kor_cgu_unused_9f3a",
+                    &dummy_sig,
+                )?);
+            }
+            if let Some(id) = dummy_func {
+                ids.push(id);
+            }
+            signatures.push(dummy_sig.clone());
+            continue;
+        }
         let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
         let signature = build_signature(omega, lambda, conv, pointer_type)?;
         let linkage = match own {
-            Some(own_set) if !own_set.contains(&lambda_id.into_usize()) => Linkage::Import,
+            Some(own_set) if !own_set.contains(&idx) => Linkage::Import,
             _ => Linkage::Export,
         };
         let id = module
@@ -162,7 +227,7 @@ pub(crate) struct LowerCatalog {
     extern_ids: Vec<FuncId>,
     extern_signatures: Vec<cranelift_codegen::ir::Signature>,
     data_ids: Vec<cranelift_module::DataId>,
-    clif_types: HashMap<KirTypeId, Type>,
+    clif_types: std::sync::Arc<HashMap<KirTypeId, Type>>,
     tail_set: std::collections::HashSet<usize>,
     pointer_type: Type,
     pointer_bits: u16,
@@ -215,15 +280,47 @@ fn lower_one(
     })
 }
 
+/// Sprint 40 Faz 0.1: the KirType→CLIF type map, built once per
+/// program instead of once per CGU.
+pub(crate) fn build_clif_types(
+    omega: &Omega,
+    pointer_type: Type,
+) -> std::sync::Arc<HashMap<KirTypeId, Type>> {
+    let mut clif_types = HashMap::new();
+    for (ty_id, _) in omega.types.iter() {
+        if let Ok(Some(clif)) = signature::clif_type(omega, ty_id, pointer_type) {
+            clif_types.insert(ty_id, clif);
+        }
+    }
+    std::sync::Arc::new(clif_types)
+}
+
+/// Optional CGU-mode narrowing for [`lower_module`] (Sprint 40):
+/// `only` restricts lowered lambdas, the sets trim which externs /
+/// foreign deltas get real declarations, and `clif_types` reuses the
+/// once-per-program type map. All-`None` is the legacy full lowering.
+#[derive(Default)]
+pub(crate) struct LowerOptions<'a> {
+    pub only: Option<&'a [usize]>,
+    pub data_owned: Option<&'a std::collections::HashSet<usize>>,
+    pub extern_only: Option<&'a std::collections::HashSet<usize>>,
+    pub data_imports: Option<&'a std::collections::HashSet<usize>>,
+    pub clif_types: Option<std::sync::Arc<HashMap<KirTypeId, Type>>>,
+}
+
 pub(crate) fn lower_module<M: Module>(
     module: &mut M,
     omega: &Omega,
     func_ids: &[FuncId],
     signatures: &[cranelift_codegen::ir::Signature],
     tail_set: &std::collections::HashSet<usize>,
-    only: Option<&[usize]>,
-    data_owned: Option<&std::collections::HashSet<usize>>,
+    options: &LowerOptions<'_>,
 ) -> Result<Vec<LoweredFunction>, CodegenError> {
+    let only = options.only;
+    let data_owned = options.data_owned;
+    let extern_only = options.extern_only;
+    let data_imports = options.data_imports;
+    let clif_types_in = options.clif_types.clone();
     if func_ids.len() != omega.lambdas.len() {
         return Err(CodegenError::CraneliftError(
             "function id table does not match lambda count".into(),
@@ -234,7 +331,28 @@ pub(crate) fn lower_module<M: Module>(
     let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
     let mut extern_ids = Vec::with_capacity(omega.externs.len());
     let mut extern_signatures = Vec::with_capacity(omega.externs.len());
-    for (_, extern_func) in omega.externs.iter() {
+    // Sprint 40 Faz 0.1: in CGU mode only externs the CGU actually
+    // calls are declared; the rest share one dummy import slot.
+    let mut dummy_extern: Option<FuncId> = None;
+    let dummy_sig = cranelift_codegen::ir::Signature::new(call_conv);
+    for (extern_id, extern_func) in omega.externs.iter() {
+        let idx = extern_id.into_usize();
+        if let Some(only_set) = extern_only
+            && !only_set.contains(&idx)
+        {
+            if dummy_extern.is_none() {
+                dummy_extern = Some(define_dummy_func(
+                    module,
+                    "__kor_cgu_unused_extern_9f3a",
+                    &dummy_sig,
+                )?);
+            }
+            if let Some(id) = dummy_extern {
+                extern_ids.push(id);
+            }
+            extern_signatures.push(dummy_sig.clone());
+            continue;
+        }
         let signature = build_signature_of(omega, extern_func.sig, call_conv, pointer_type)?;
         let id = module
             .declare_function(&extern_func.name, Linkage::Import, &signature)
@@ -243,12 +361,35 @@ pub(crate) fn lower_module<M: Module>(
         extern_signatures.push(signature);
     }
     let mut data_ids = Vec::with_capacity(omega.deltas.len());
+    // Sprint 40 Faz 0.1: foreign deltas the CGU never references share
+    // one dummy data slot instead of an Import declaration each.
+    let mut dummy_data: Option<cranelift_module::DataId> = None;
     for (delta_id, delta) in omega.deltas.iter() {
+        let didx = delta_id.into_usize();
         let owned_here = match data_owned {
-            Some(owned) => owned.contains(&delta_id.into_usize()),
+            Some(owned) => owned.contains(&didx),
             None => true,
         };
         if !owned_here {
+            if let Some(imports_set) = data_imports
+                && !imports_set.contains(&didx)
+            {
+                if dummy_data.is_none() {
+                    let id = module
+                        .declare_data("__kor_cgu_unused_data_9f3a", Linkage::Local, false, false)
+                        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+                    let mut description = DataDescription::new();
+                    description.define(vec![0u8].into_boxed_slice());
+                    module
+                        .define_data(id, &description)
+                        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+                    dummy_data = Some(id);
+                }
+                if let Some(id) = dummy_data {
+                    data_ids.push(id);
+                }
+                continue;
+            }
             let id = module
                 .declare_data(&delta.name, Linkage::Import, false, false)
                 .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
@@ -282,12 +423,7 @@ pub(crate) fn lower_module<M: Module>(
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         data_ids.push(id);
     }
-    let mut clif_types = HashMap::new();
-    for (ty_id, _) in omega.types.iter() {
-        if let Ok(Some(clif)) = signature::clif_type(omega, ty_id, pointer_type) {
-            clif_types.insert(ty_id, clif);
-        }
-    }
+    let clif_types = clif_types_in.unwrap_or_else(|| build_clif_types(omega, pointer_type));
     let catalog = LowerCatalog {
         func_ids: func_ids.to_vec(),
         signatures: signatures.to_vec(),
@@ -393,6 +529,17 @@ fn split_chunks<T>(items: &mut Vec<T>, threads: usize) -> Vec<Vec<T>> {
     chunks
 }
 
+/// Sprint 40 Faz 0.1: the CLIF verifier is a debug/test aid. IR that
+/// passed `kor_kir::verify_module` does not need it again on the
+/// production path (53 CGUs re-verified serially cost ~5 s), so it runs
+/// only under `KOR_VERIFY_CLIF=1` or in debug builds.
+fn clif_verify_enabled() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    std::env::var_os("KOR_VERIFY_CLIF").is_some_and(|value| value != "0")
+}
+
 /// Runs Cranelift's CLIF verifier on every lowered function before machine
 /// lowering, naming the failing lambda and its IR in the error. With at
 /// least [`PARALLEL_MIN_FUNCTIONS`] functions the work is spread over
@@ -403,6 +550,9 @@ pub(crate) fn verify_lowered(
     lowered: &mut Vec<LoweredFunction>,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<(), CodegenError> {
+    if !clif_verify_enabled() {
+        return Ok(());
+    }
     let threads = compile_threads(lowered.len());
     if threads <= 1 {
         for function in lowered.iter() {

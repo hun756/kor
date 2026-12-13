@@ -146,6 +146,8 @@ pub struct LinkTimings {
     pub cgu_total: usize,
     pub cgu_hits: usize,
     pub cgu_compiled: usize,
+    pub cgu_hash_ms: u64,
+    pub kir_verify_ms: u64,
     pub cgu_verify_ms: u64,
     pub cgu_compile_ms: u64,
     pub linker: String,
@@ -213,6 +215,19 @@ pub fn link_executable_preverified_timed(
     link_inner(omega, output, extra_link_args, true)
 }
 
+/// Timed link with caller-controlled preverification. Sprint 40 Faz 0.1:
+/// the CGU path verifies KIR inside `emit_object_cgus` only when a
+/// cache miss actually compiles, so `ir build` can decode without
+/// verifying and skip the verify entirely on a full cache hit.
+pub fn link_executable_timed(
+    omega: &Omega,
+    output: &Path,
+    extra_link_args: &[String],
+    preverified: bool,
+) -> Result<LinkTimings, String> {
+    link_inner(omega, output, extra_link_args, preverified)
+}
+
 fn link_inner(
     omega: &Omega,
     output: &Path,
@@ -225,6 +240,8 @@ fn link_inner(
     let mut cgu_total: usize = 1;
     let mut cgu_hits: usize = 0;
     let mut cgu_compiled: usize = 1;
+    let cgu_hash_ms: u64;
+    let kir_verify_ms: u64;
     let cgu_verify_ms: u64;
     let cgu_compile_ms: u64;
     let temp = temp_dir()?;
@@ -232,32 +249,35 @@ fn link_inner(
         .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
     let mut object_timings = crate::ObjectTimings::default();
     let object_files: Vec<PathBuf> = if use_cgu {
-        if !preverified {
-            kor_kir::verify_module(omega, u64::MAX)
-                .map_err(|errors| format!("verification failed: {errors:?}"))?;
-        }
         let cache_dir = std::env::current_dir()
             .map_err(|error| format!("cannot read current dir: {error}"))?
             .join(".kor-cache")
             .join("obj");
-        let (paths, report) = crate::object::emit_object_cgus(omega, &cache_dir)
+        let (paths, report) = crate::object::emit_object_cgus(omega, &cache_dir, preverified)
             .map_err(|error| format!("{error:?}"))?;
         cgu_total = report.total;
         cgu_hits = report.hits;
         cgu_compiled = report.compiled;
+        cgu_hash_ms = report.hash_ms;
+        kir_verify_ms = report.kir_verify_ms;
         cgu_verify_ms = report.verify_ms;
         cgu_compile_ms = report.compile_ms;
         paths
     } else {
         let (object_bytes, timings) = if preverified {
+            kir_verify_ms = 0;
             crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
         } else {
-            (
-                crate::emit_object(omega).map_err(|error| format!("{error:?}"))?,
-                crate::ObjectTimings::default(),
-            )
+            // Sprint 40: keep the timed breakdown honest on this path
+            // too (verify here instead of inside emit_object).
+            let verify_started = Instant::now();
+            kor_kir::verify_module(omega, u64::MAX)
+                .map_err(|errors| format!("verification failed: {errors:?}"))?;
+            kir_verify_ms = verify_started.elapsed().as_millis() as u64;
+            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
         };
         object_timings = timings;
+        cgu_hash_ms = 0;
         cgu_verify_ms = object_timings.verify_ms;
         cgu_compile_ms = object_timings.compile_ms;
         let object = temp.join("user.obj");
@@ -333,6 +353,8 @@ fn link_inner(
         cgu_total,
         cgu_hits,
         cgu_compiled,
+        cgu_hash_ms,
+        kir_verify_ms,
         cgu_verify_ms,
         cgu_compile_ms,
         linker: linker_name,

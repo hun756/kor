@@ -283,6 +283,69 @@ func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc + Fs {
     return false
 }
 
+// Sprint 40 Faz 0.2: workspace entry resolution for LSP/daemon opens.
+// Walks up from the file's directory (bounded by `rootBound`; empty
+// means unbounded) looking for a kor.ws manifest or a main.kr; the
+// first hit becomes the entry (main.kr preferred inside a manifest
+// root). Falls back to the file itself so a lone file is always
+// checked as its own entry — never silently skipped. Without this, a
+// sub-directory file (e.g. kor1/fmt/format.kr) locks the LSP entry to
+// the file itself and `isWorkspaceEntry` checks it as a lone module
+// with unresolved imports: body checks pass vacuously and no
+// diagnostics ever publish.
+export func resolveEntryPath(path: Str, rootBound: Str): List<u8> ! Alloc + Fs {
+    // Returns the entry path bytes by move (an `inout` out-list loses
+    // its pushes on the early returns below in this compiler).
+    let out = List<u8>.new()
+    let dir = dirOf(path)
+    loop {
+        if dir.len > 0 {
+            let probeWs = StrBuf.new()
+            defer {
+                (move probeWs).free()
+            }
+            probeWs.pushStr(dir)
+            probeWs.pushStr("/kor.ws")
+            let probeMain = StrBuf.new()
+            defer {
+                (move probeMain).free()
+            }
+            probeMain.pushStr(dir)
+            probeMain.pushStr("/main.kr")
+            if fileExists(probeWs.asStr()) {
+                if fileExists(probeMain.asStr()) {
+                    for i in 0..probeMain.len() {
+                        out.push(probeMain.asStr()[i])
+                    }
+                } else {
+                    for i in 0..path.len {
+                        out.push(path[i])
+                    }
+                }
+                return move out
+            }
+            if fileExists(probeMain.asStr()) {
+                for i in 0..probeMain.len() {
+                    out.push(probeMain.asStr()[i])
+                }
+                return move out
+            }
+        }
+        if rootBound.len > 0 && strEq(dir, rootBound) {
+            break
+        }
+        const parent = dirOf(dir)
+        if parent.len == 0 || strEq(parent, dir) {
+            break
+        }
+        dir = parent
+    }
+    for i in 0..path.len {
+        out.push(path[i])
+    }
+    return move out
+}
+
 func buildRelPath(modPath: Str, inout rel: StrBuf) ! Alloc {
     for i in 0..modPath.len {
         const c = modPath[i]
@@ -381,7 +444,7 @@ func kor1Now(on: bool): i64 {
 // interpolation is avoided on purpose: kor1's formatter counts
 // interpolation braces as block braces, so every line after an
 // interpolated string inside a nested block loses one indent level.
-func appendTimingU64(inout s: String, v: u64) ! Alloc {
+export func appendTimingU64(inout s: String, v: u64) ! Alloc {
     if v == 0 {
         s.appendByte(b'0')
         return
@@ -1308,7 +1371,23 @@ export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDia
 // prove the workspace (parse + sema + bodies) clean, then fold all modules
 // into one KirModule via the three-step kir.lower workspace API over db
 // slices. No file is ever re-read or re-parsed after Pass 1.
-export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
+export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let emptyOverlays = newOverlaySet()
+    defer {
+        (move emptyOverlays).free()
+    }
+    return emitWorkspaceBytesOverlaid(inPath, emptyOverlays)
+}
+
+// Sprint 40 Faz 2.1: overlay-aware emit for the kord daemon worker.
+// Identical pipeline to emitWorkspaceBytes, but file texts come from
+// the caller's overlay set (changed files stay in RAM; the KRI cache
+// is bypassed while overlays are present, mirroring checkPipeline).
+export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<u8> ! Alloc + Fs + Io + Thread {
     if !fileExists(inPath) {
         println("KOR1_EMIT_ENTRY_MISSING")
         return List<u8>.new()
@@ -1344,7 +1423,11 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         (move entry).free()
     }
     const resolveImports = isWorkspaceEntry(inPath, hasWs)
-    let kriCacheE = loadKriCache(root)
+    let kriCacheE = if overlayIsEmpty(overlays) {
+        loadKriCache(root)
+    } else {
+        emptyKriCache()
+    }
     defer {
         (move kriCacheE.manifestHash).free()
         (move kriCacheE.workspaceSigHash).free()
@@ -1362,13 +1445,15 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
     // skipped silently), so generic stdlib instantiations (List<T> mono)
     // resolve even for single-file entries. Diagnostic strictness below keeps
     // the historical resolveImports policy for checkWorkspace.
-    let overlaysEmpty = newOverlaySet()
-    defer {
-        (move overlaysEmpty).free()
+    const ovIdxE = overlayFind(overlays, inPath)
+    const entrySrcE: Str = if ovIdxE >= 0 {
+        overlayText(overlays, ovIdxE)
+    } else {
+        entry.asSlice()
     }
     let parseFailed = loadWorkspaceIntoDb(
         inPath,
-        entry.asSlice(),
+        entrySrcE,
         root,
         entryDir,
         true,
@@ -1377,7 +1462,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
         inout interner,
         inout diags,
         kriCacheE,
-        overlaysEmpty
+        overlays
     )
     let t1 = kor1Now(timing)
     if !parseFailed {
@@ -1504,7 +1589,7 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io {
 }
 // The file-writing face of the same pipeline: emit the KBC3 image in memory,
 // then persist it. `kor1 emit` keeps its historical status line.
-export func emitWorkspaceFile(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io {
+export func emitWorkspaceFile(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {
     const bytes = emitWorkspaceBytes(inPath)
     defer {
         (move bytes).free()

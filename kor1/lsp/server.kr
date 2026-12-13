@@ -1,7 +1,8 @@
 @profile(.native)
 module lsp.server
 
-import sys.rt { Str, stdinRead, stdoutWriteStr }
+import sys.rt { Str, nowMs, stdinRead, stdoutWriteStr }
+import sys.fs { fileExists, writeFile }
 import std.list { List }
 import std.interner { Interner }
 import std.str { startsWith, eqIgnoreAsciiCase, trim, findByte }
@@ -24,7 +25,7 @@ import sema.model { ParamMode, SemaItem, SemaProgram }
 import sema.ty { TY_NONE, TY_VOID, TyId, TyKind }
 import query.db { FileId, QueryDb }
 import syntax.kind { TokKind, Token }
-import app.loader { OverlaySet, checkWithOverlays, newOverlaySet, overlayRemove, overlaySetText, recheckOneModuleBodies }
+import app.loader { OverlaySet, checkWithOverlays, emitWorkspaceBytesOverlaid, newOverlaySet, overlayRemove, overlaySetText, recheckOneModuleBodies, resolveEntryPath }
 import lsp.json { JsonDoc, jArrAt, jArrLen, jGet, jInt, jIsArr, jKind, jStr, jsonParse, newJsonDoc }
 
 // ============================================================================
@@ -1598,10 +1599,18 @@ export linear class LspServer {
         this.publishDiagnostics(ws)
     }
 
-    inout func ensureEntry(path: Str) ! Alloc {
+    // Sprint 40 Faz 0.2: resolve the workspace entry by walking up
+    // from the opened file (kor.ws or main.kr hit wins; the file
+    // itself is the fallback) instead of locking onto the first
+    // opened file verbatim.
+    inout func ensureEntry(path: Str) ! Alloc + Fs {
         if this.entryPath.len() == 0 {
-            for i in 0..path.len {
-                this.entryPath.push(path[i])
+            let resolved = resolveEntryPath(path, this.rootPath.asSlice())
+            defer {
+                (move resolved).free()
+            }
+            for i in 0..resolved.len() {
+                this.entryPath.push(resolved.asSlice()[i])
             }
         }
     }
@@ -1676,13 +1685,17 @@ export linear class LspServer {
                         let freshDiags = recheckOneModuleBodies(inout progL, ws.db, inout ws.interner, fid)
                         ws.prog = move progL
                         let kept = List<SemaDiag>.new()
-                        for d in ws.diags.asSlice() {
+                        // Indexed loops: `for d in slice.asSlice()`
+                        // currently iterates zero times in this
+                        // compiler (gen43 latent bug, Sprint 40 note).
+                        for i in 0..ws.diags.len() {
+                            let d = ws.diags.asSlice()[i]
                             if d.modSym != modSym2 {
                                 kept.push(d)
                             }
                         }
-                        for d in freshDiags.asSlice() {
-                            kept.push(d)
+                        for i in 0..freshDiags.len() {
+                            kept.push(freshDiags.asSlice()[i])
                         }
                         (move freshDiags).free()
                         (move ws.diags).free()
@@ -1970,4 +1983,323 @@ export func runLspStdio(): i32 ! Alloc + Fs + Io {
     (move ws).dispose()
     (move server).close()
     return rc
+}
+
+// ============================================================================
+// 11. kord Daemon Worker (Sprint 40 Faz 2.1: persistent warm checker)
+//
+// Same TransportReader/WorkspaceSnapshot/OverlaySet engine as the LSP
+// server, driven by the Rust `kor daemon` supervisor over stdio
+// JSON-RPC: kord/check (warm incremental check with body-cutoff),
+// kord/emit (overlay-aware KBC emit), kord/status, kord/shutdown.
+// The supervisor speaks Content-Length framing identically.
+// ============================================================================
+
+func daemonCutoffOne(inout ws: WorkspaceSnapshot, fid: FileId, text: Str): bool ! Alloc {
+    let dbL = move ws.db
+    let sameTree = dbL.updateFileAndCutoff(fid, text, inout ws.interner)
+    ws.db = move dbL
+    if !sameTree {
+        return false
+    }
+    let slot2 = ws.db.slotAt(fid)
+    let modIdx2 = slot2.modIdx
+    if modIdx2 == 0xFFFFFFFF {
+        return false
+    }
+    let modSym2 = ws.prog.modules.asSlice()[modIdx2.toUsize()].modSym
+    let progL = move ws.prog
+    let freshDiags = recheckOneModuleBodies(inout progL, ws.db, inout ws.interner, fid)
+    ws.prog = move progL
+    let kept = List<SemaDiag>.new()
+    for i in 0..ws.diags.len() {
+        let d = ws.diags.asSlice()[i]
+        if d.modSym != modSym2 {
+            kept.push(d)
+        }
+    }
+    for i in 0..freshDiags.len() {
+        kept.push(freshDiags.asSlice()[i])
+    }
+    (move freshDiags).free()
+    (move ws.diags).free()
+    ws.diags = move kept
+    return true
+}
+
+export linear class DaemonWorker {
+    export overlays: OverlaySet
+    export ws: WorkspaceSnapshot
+    export entryPath: List<u8>
+    export rootPath: List<u8>
+    export tx: JsonSink
+    export scratch: JsonSink
+    export startedMs: i64
+    export requests: u32
+
+    export static func new(): DaemonWorker ! Alloc {
+        return DaemonWorker {
+            overlays: newOverlaySet(),
+            ws: WorkspaceSnapshot.empty(),
+            entryPath: List<u8>.withCapacity(128),
+            rootPath: List<u8>.withCapacity(128),
+            tx: JsonSink.new(),
+            scratch: JsonSink.new(),
+            startedMs: nowMs(),
+            requests: 0
+        }
+    }
+
+    inout func sendDaemonResult(doc: JsonDoc, idNode: i32) ! Alloc + Io {
+        guard idNode >= 0 else { return }
+        this.scratch.writeRaw("}")
+        this.scratch.writeByte(b'}')
+        emitFrame(inout this.tx, this.scratch.asStr())
+    }
+
+    inout func beginResult(doc: JsonDoc, idNode: i32) ! Alloc {
+        this.scratch.clear()
+        this.scratch.writeRaw("{\"jsonrpc\":\"2.0\",\"id\":")
+        writeRpcId(this.scratch, doc, idNode)
+        this.scratch.writeRaw(",\"result\":{\"ok\":")
+    }
+
+    inout func ensureDaemonEntry(entry: Str) ! Alloc + Fs {
+        if this.entryPath.len() == 0 {
+            let resolved = resolveEntryPath(entry, this.rootPath.asSlice())
+            defer {
+                (move resolved).free()
+            }
+            for i in 0..resolved.len() {
+                this.entryPath.push(resolved.asSlice()[i])
+            }
+            return
+        }
+        let resolved = resolveEntryPath(entry, this.rootPath.asSlice())
+        defer {
+            (move resolved).free()
+        }
+        if !pathsEqualNormalized(this.entryPath.asSlice(), resolved.asSlice()) {
+            this.entryPath.clear()
+            for i in 0..resolved.len() {
+                this.entryPath.push(resolved.asSlice()[i])
+            }
+            if this.ws.valid {
+                let freshEmpty = WorkspaceSnapshot.empty()
+                (move this.ws.interner).free()
+                this.ws.interner = move freshEmpty.interner
+                (move this.ws.prog).free()
+                this.ws.prog = move freshEmpty.prog
+                (move this.ws.db).free()
+                this.ws.db = move freshEmpty.db
+                (move this.ws.diags).free()
+                this.ws.diags = move freshEmpty.diags
+                this.ws.valid = freshEmpty.valid
+                (move freshEmpty).detach()
+            }
+        }
+    }
+
+    inout func rebuildDaemon() ! Alloc + Fs + Io {
+        let fresh = WorkspaceSnapshot.analyze(this.entryPath.asSlice(), this.overlays)
+        (move this.ws.interner).free()
+        this.ws.interner = move fresh.interner
+        (move this.ws.prog).free()
+        this.ws.prog = move fresh.prog
+        (move this.ws.db).free()
+        this.ws.db = move fresh.db
+        (move this.ws.diags).free()
+        this.ws.diags = move fresh.diags
+        this.ws.valid = fresh.valid
+        (move fresh).detach()
+    }
+
+    // Applies changedFiles overlays; returns false when the caller
+    // must fall back to a full analyze.
+    inout func applyChangedCutoff(doc: JsonDoc, params: i32): bool ! Alloc {
+        const changed = jGet(doc, params, "changedFiles")
+        if !jIsArr(doc, changed) {
+            return this.ws.valid
+        }
+        // Hoist ws to a local: inout this.ws + inout this.overlays in
+        // one function trips the exclusivity check (shared root).
+        let wsLocal = move this.ws
+        let allCutoff = wsLocal.valid
+        let ci: i32 = 0
+        while ci < jArrLen(doc, changed) {
+            let cf = jArrAt(doc, changed, ci)
+            let p = jStr(doc, jGet(doc, cf, "path"))
+            let text = jStr(doc, jGet(doc, cf, "text"))
+            if p.len > 0 {
+                overlaySetText(inout this.overlays, p, text)
+                if allCutoff {
+                    let fidRaw = wsLocal.findFileByPath(p)
+                    if fidRaw < 0 {
+                        allCutoff = false
+                    } else {
+                        let fid = FileId { raw: fidRaw.toU32() }
+                        if wsLocal.db.srcSlice(fid) != text {
+                            if !daemonCutoffOne(inout wsLocal, fid, text) {
+                                allCutoff = false
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+        this.ws = move wsLocal
+        return allCutoff
+    }
+
+    inout func handleDaemonCheck(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io {
+        const t0 = nowMs()
+        const entry = jStr(doc, jGet(doc, params, "entry"))
+        this.ensureDaemonEntry(entry)
+        if !this.applyChangedCutoff(doc, params) {
+            this.rebuildDaemon()
+        }
+        const elapsed = nowMs() - t0
+        this.beginResult(doc, idNode)
+        // Hoist ws: field-root exclusivity (this.ws + this.entryPath
+        // in one call) trips E0310; local roots are disjoint.
+        let wsLocal = move this.ws
+        let entrySlice: Str = this.entryPath.asSlice()
+        if wsLocal.diags.len() == 0 {
+            this.scratch.writeRaw("true")
+        } else {
+            this.scratch.writeRaw("false")
+        }
+        this.scratch.writeRaw(",\"elapsedMs\":")
+        this.scratch.writeI64(elapsed)
+        this.scratch.writeRaw(",\"diagnostics\":[")
+        for di in 0..wsLocal.diags.len() {
+            let d = wsLocal.diags.asSlice()[di]
+            if di > 0 {
+                this.scratch.writeByte(b',')
+            }
+            this.scratch.writeRaw("{\"code\":")
+            this.scratch.writeStr(diagCode(d.kind))
+            this.scratch.writeRaw(",\"message\":")
+            this.scratch.writeStr(diagMessage(d.kind))
+            this.scratch.writeRaw(",\"path\":")
+            let fi = wsLocal.fileForDiag(d, entrySlice)
+            if fi >= 0 {
+                this.scratch.writeStr(wsLocal.db.pathSlice(FileId { raw: fi.toU32() }))
+            } else {
+                this.scratch.writeStr(entrySlice)
+            }
+            this.scratch.writeRaw(",\"offset\":")
+            this.scratch.writeI64(d.tokStart.toI64())
+            this.scratch.writeRaw("}")
+        }
+        this.scratch.writeRaw("]")
+        this.ws = move wsLocal
+        this.sendDaemonResult(doc, idNode)
+    }
+
+    inout func handleDaemonEmit(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io + Thread {
+        const t0 = nowMs()
+        const entry = jStr(doc, jGet(doc, params, "entry"))
+        const outKbc = jStr(doc, jGet(doc, params, "outKbc"))
+        this.ensureDaemonEntry(entry)
+        const _cutoff = this.applyChangedCutoff(doc, params)
+        this.beginResult(doc, idNode)
+        if !fileExists(this.entryPath.asSlice()) {
+            this.scratch.writeRaw("false,\"elapsedMs\":")
+            this.scratch.writeI64(nowMs() - t0)
+            this.scratch.writeRaw(",\"bytes\":0")
+            this.sendDaemonResult(doc, idNode)
+            return
+        }
+        let bytes = emitWorkspaceBytesOverlaid(this.entryPath.asSlice(), this.overlays)
+        let wrote = false
+        if bytes.len() > 0 {
+            wrote = writeFile(outKbc, bytes.asSlice())
+        }
+        let nbytes = bytes.len()
+        (move bytes).free()
+        if wrote {
+            this.scratch.writeRaw("true")
+        } else {
+            this.scratch.writeRaw("false")
+        }
+        this.scratch.writeRaw(",\"elapsedMs\":")
+        this.scratch.writeI64(nowMs() - t0)
+        this.scratch.writeRaw(",\"bytes\":")
+        this.scratch.writeI64(nbytes.toI64())
+        this.sendDaemonResult(doc, idNode)
+    }
+
+    inout func handleDaemonStatus(doc: JsonDoc, idNode: i32) ! Alloc + Io {
+        this.beginResult(doc, idNode)
+        this.scratch.writeRaw("true,\"uptimeMs\":")
+        this.scratch.writeI64(nowMs() - this.startedMs)
+        this.scratch.writeRaw(",\"warmModules\":")
+        let warm: i64 = 0
+        if this.ws.valid {
+            warm = this.ws.db.fileCount().toI64()
+        }
+        this.scratch.writeI64(warm)
+        this.scratch.writeRaw(",\"requests\":")
+        this.scratch.writeI64(this.requests.toI64())
+        this.sendDaemonResult(doc, idNode)
+    }
+
+    export move func close() {
+        (move this.overlays).free()
+        (move this.entryPath).free()
+        (move this.rootPath).free()
+        consume(move this.tx)
+        consume(move this.scratch)
+        consume(move this)
+    }
+}
+
+export func runDaemonWorker(): i32 ! Alloc + Fs + Io + Thread {
+    let worker = DaemonWorker.new()
+    let reader = TransportReader.new()
+    let frameBody = List<u8>.withCapacity(4096)
+    let hdrScratch = List<u8>.withCapacity(128)
+
+    while reader.readFrame(inout frameBody, inout hdrScratch) {
+        let doc = newJsonDoc()
+        if jsonParse(inout doc, frameBody.asSlice()) {
+            let method = jStr(doc, jGet(doc, 0, "method"))
+            let idNode = jGet(doc, 0, "id")
+            let params = jGet(doc, 0, "params")
+            worker.requests += 1
+            let stop = false
+            switch method {
+                "kord/check" => worker.handleDaemonCheck(doc, idNode, params),
+                "kord/emit" => worker.handleDaemonEmit(doc, idNode, params),
+                "kord/status" => worker.handleDaemonStatus(doc, idNode),
+                "kord/shutdown" => {
+                    worker.beginResult(doc, idNode)
+                    worker.scratch.writeRaw("true")
+                    worker.sendDaemonResult(doc, idNode)
+                    stop = true
+                },
+                _ => {
+                    if idNode >= 0 {
+                        worker.beginResult(doc, idNode)
+                        worker.scratch.writeRaw("false,\"elapsedMs\":0,\"diagnostics\":[]")
+                        worker.sendDaemonResult(doc, idNode)
+                    }
+                }
+            }
+            (move doc).free()
+            if stop {
+                break
+            }
+        } else {
+            (move doc).free()
+        }
+    }
+
+    (move hdrScratch).free()
+    (move frameBody).free()
+    (move reader).free()
+    (move worker).close()
+    return 0
 }

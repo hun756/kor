@@ -138,11 +138,17 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_list_kr_files as *const () as *const u8,
     );
     builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_cpu_count",
+        kor_rt_cpu_count as *const () as *const u8,
+    );
+    builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
     let mut module = JITModule::new(builder);
-    let declared = declare_lambdas(&mut module, omega, None)?;
+    let tail_set_pre = crate::lower::tail_cc_set(omega);
+    let declared = declare_lambdas(&mut module, omega, None, None, &tail_set_pre)?;
     let (func_ids, signatures, tail_set) =
         (declared.func_ids, declared.signatures, declared.tail_set);
     let mut lowered = lower_module(
@@ -151,8 +157,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         &func_ids,
         &signatures,
         &tail_set,
-        None,
-        None,
+        &crate::lower::LowerOptions::default(),
     )?;
     verify_lowered(omega, &mut lowered, module.isa())?;
     compile_and_define(&mut module, lowered, &func_ids)?;
@@ -168,6 +173,14 @@ pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Sprint 40 Faz 1.1: hardware thread count for the parallel
+/// front-end (`KOR1_JOBS`). Pure: no effect, safe under any ceiling.
+pub(crate) extern "C" fn kor_rt_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| u32::try_from(n.get()).unwrap_or(1))
+        .unwrap_or(1)
 }
 
 fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
@@ -546,6 +559,35 @@ unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> 
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+/// Sprint 40 Faz 1.1: copies an env var value into `out_ptr`
+/// (capacity `out_cap` bytes) and returns the byte length actually
+/// copied (truncated at capacity), or -1 when unset. Lets kor1 read
+/// values like `KOR1_JOBS`, not just presence.
+unsafe extern "C" fn kor_rt_env_get(
+    name_ptr: *const u8,
+    name_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if name_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: name_ptr/name_len describe a valid env var name;
+    // out_ptr has room for out_cap bytes per the contract.
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var(name.as_ref()) {
+        Ok(value) => {
+            let raw = value.as_bytes();
+            let n = raw.len().min(out_cap);
+            // SAFETY: out_ptr writable for out_cap bytes.
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
+            i32::try_from(n).unwrap_or(i32::MAX)
+        }
+        Err(_) => -1,
     }
 }
 
@@ -962,6 +1004,13 @@ pub extern "C" fn kor_rt_now_ms() -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn kor_rt_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| u32::try_from(n.get()).unwrap_or(1))
+        .unwrap_or(1)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
     unsafe { kor_rt_alloc(size, align) }
 }
@@ -1261,6 +1310,29 @@ pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32
     match std::env::var_os(name.as_ref()) {
         Some(value) if !value.is_empty() && value != "0" => 1,
         _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_env_get(
+    name_ptr: *const u8,
+    name_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if name_ptr.is_null() || out_ptr.is_null() {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+    let name = String::from_utf8_lossy(bytes);
+    match std::env::var(name.as_ref()) {
+        Ok(value) => {
+            let raw = value.as_bytes();
+            let n = raw.len().min(out_cap);
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
+            i32::try_from(n).unwrap_or(i32::MAX)
+        }
+        Err(_) => -1,
     }
 }
 
