@@ -3,6 +3,70 @@ module std.map
 
 import std.list { List }
 
+import std.str { strEq }
+
+// Sprint 38 (RFC-0006 Faz 2): shared open-addressing parameters.
+// Slot-state and load constants are named so no literal state or
+// threshold appears in the map bodies below.
+meta const MAP_MIN_CAP: usize = 16
+
+meta const SLOT_EMPTY: u8 = 0
+
+meta const SLOT_OCCUPIED: u8 = 1
+
+meta const SLOT_TOMBSTONE: u8 = 2
+
+meta const LOAD_NUM: usize = 3
+
+meta const LOAD_DEN: usize = 4
+
+meta const HASH_GOLDEN: u64 = 0x9E3779B97F4A7C15
+
+meta const HASH_MIX1: u64 = 0xBF58476D1CE4E5B9
+
+meta const HASH_MIX2: u64 = 0x94D049BB133111EB
+
+meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
+
+meta const FNV_PRIME: u64 = 0x100000001B3
+
+meta const HASH_MULT_32: u32 = 2654435761
+
+// SplitMix64 finalizer over a golden-ratio-xored key.
+func hashU64(key: u64): u64 {
+    let z0 = key ^ HASH_GOLDEN
+    let z1 = (z0 ^ (z0 >> 30)) *% HASH_MIX1
+    let z2 = (z1 ^ (z1 >> 27)) *% HASH_MIX2
+    return z2 ^ (z2 >> 31)
+}
+
+func hashU32(key: u32): u64 => hashU64(key.toU64())
+
+// FNV-1a over the key bytes.
+func hashBytes(key: Str): u64 {
+    let h = FNV_OFFSET
+    for i in 0..key.len {
+        h = (h ^ key[i].toU64()) *% FNV_PRIME
+    }
+    return h
+}
+
+func zeroU64s(cap: usize): List<u64> ! Alloc {
+    let keys = List<u64>.withCapacity(cap)
+    for i in 0..cap {
+        keys.push(0)
+    }
+    return move keys
+}
+
+func zeroUsizes(cap: usize): List<usize> ! Alloc {
+    let vals = List<usize>.withCapacity(cap)
+    for i in 0..cap {
+        vals.push(0)
+    }
+    return move vals
+}
+
 func zeroStates(cap: usize): List<u8> ! Alloc {
     let states = List<u8>.withCapacity(cap)
     for i in 0..cap {
@@ -30,11 +94,11 @@ export class SymMap<V> {
     private cap: usize
     export static func new(): SymMap<V> ! Alloc {
         return SymMap<V> {
-            keys: zeroKeys(16),
-            states: zeroStates(16),
-            vals: List<V>.withCapacity(16),
+            keys: zeroKeys(MAP_MIN_CAP),
+            states: zeroStates(MAP_MIN_CAP),
+            vals: List<V>.withCapacity(MAP_MIN_CAP),
             count: 0,
-            cap: 16
+            cap: MAP_MIN_CAP
         }
     }
     export func len(): usize => this.count
@@ -45,12 +109,12 @@ export class SymMap<V> {
     }
     export inout func clear() {
         for i in 0..this.cap {
-            const _ = this.states.set(i, 0)
+            const _ = this.states.set(i, SLOT_EMPTY)
         }
         this.count = 0
     }
     func slotOf(key: u32, cap: usize): usize {
-        const mixed = key *% 2654435761 u32
+        const mixed = key *% HASH_MULT_32
         return (mixed & (cap.toU32() - 1)).toUsize()
     }
     func findSlot(key: u32): usize {
@@ -59,7 +123,7 @@ export class SymMap<V> {
         let slot = this.slotOf(key, this.cap)
         let probes: usize = 0
         while probes < this.cap {
-            if states[slot] == 0 {
+            if states[slot] == SLOT_EMPTY {
                 return slot
             }
             if keys[slot] == key {
@@ -72,11 +136,11 @@ export class SymMap<V> {
     }
     export func contains(key: u32): bool {
         const slot = this.findSlot(key)
-        return this.states.asSlice()[slot] == 1 && this.keys.asSlice()[slot] == key
+        return this.states.asSlice()[slot] == SLOT_OCCUPIED && this.keys.asSlice()[slot] == key
     }
     export func get(key: u32): V? {
         const slot = this.findSlot(key)
-        if this.states.asSlice()[slot] == 0 {
+        if this.states.asSlice()[slot] == SLOT_EMPTY {
             return null
         }
         if this.keys.asSlice()[slot] != key {
@@ -86,11 +150,11 @@ export class SymMap<V> {
         return found
     }
     export inout func insert(key: u32, val: V): bool ! Alloc {
-        if (this.count + 1) * 10 >= this.cap * 7 {
+        if (this.count + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
             this.grow(val)
         }
         const slot = this.findSlot(key)
-        if this.states.asSlice()[slot] == 1 && this.keys.asSlice()[slot] == key {
+        if this.states.asSlice()[slot] == SLOT_OCCUPIED && this.keys.asSlice()[slot] == key {
             const _ = this.vals.set(slot, val)
             return false
         }
@@ -100,7 +164,7 @@ export class SymMap<V> {
             }
         }
         const _ = this.keys.set(slot, key)
-        const _ = this.states.set(slot, 1)
+        const _ = this.states.set(slot, SLOT_OCCUPIED)
         const _ = this.vals.set(slot, val)
         this.count += 1
         return true
@@ -120,14 +184,14 @@ export class SymMap<V> {
         const vals = this.vals.asSlice()
         const nextStatesView = nextStates.asSlice()
         for i in 0..this.cap {
-            if states[i] == 1 {
+            if states[i] == SLOT_OCCUPIED {
                 const key = keys[i]
                 let slot = this.slotOf(key, newCap)
-                while nextStatesView[slot] != 0 {
+                while nextStatesView[slot] != SLOT_EMPTY {
                     slot = (slot + 1) & (newCap - 1)
                 }
                 const _ = nextKeys.set(slot, key)
-                const _ = nextStates.set(slot, 1)
+                const _ = nextStates.set(slot, SLOT_OCCUPIED)
                 const _ = nextVals.set(slot, vals[i])
             }
         }
@@ -140,3 +204,394 @@ export class SymMap<V> {
         this.cap = newCap
     }
 }
+
+// Open-addressed u64 -> V map with linear probing, tombstone reuse,
+// and doubling growth at LOAD_NUM/LOAD_DEN load (tombstones count
+// as used slots). vals is seeded on first insert so the generic V
+// never needs a default constructor (same contract as SymMap).
+export class IntMap<V> {
+    private keys: List<u64>
+    private states: List<u8>
+    private vals: List<V>
+    private count: usize
+    private cap: usize
+    private tombs: usize
+    export static func new(): IntMap<V> ! Alloc {
+        return IntMap<V> {
+            keys: zeroU64s(MAP_MIN_CAP),
+            states: zeroStates(MAP_MIN_CAP),
+            vals: List<V>.withCapacity(MAP_MIN_CAP),
+            count: 0,
+            cap: MAP_MIN_CAP,
+            tombs: 0
+        }
+    }
+    export func len(): usize => this.count
+    export func capacity(): usize => this.cap
+    export move func free() {
+        (move this.keys).free()
+        (move this.states).free()
+        (move this.vals).free()
+    }
+    destroy {
+        (move this.keys).free()
+        (move this.states).free()
+        (move this.vals).free()
+    }
+    export inout func clear() {
+        for i in 0..this.cap {
+            const _ = this.states.set(i, SLOT_EMPTY)
+        }
+        this.count = 0
+        this.tombs = 0
+    }
+    func homeOf(hash: u64, cap: usize): usize {
+        return (hash & (cap.toU64() - 1)).toUsize()
+    }
+    // Probe for `key`; sets `found` when an occupied slot matches.
+    // Stops at the first empty slot (tombstones are skipped).
+    func probe(key: u64, hash: u64, inout found: bool): usize {
+        const states = this.states.asSlice()
+        const keys = this.keys.asSlice()
+        let slot = this.homeOf(hash, this.cap)
+        let probes: usize = 0
+        found = false
+        while probes < this.cap {
+            if states[slot] == SLOT_EMPTY {
+                return slot
+            }
+            if states[slot] == SLOT_OCCUPIED && keys[slot] == key {
+                found = true
+                return slot
+            }
+            slot = (slot + 1) & (this.cap - 1)
+            probes += 1
+        }
+        return slot
+    }
+    // Probe for insertion: returns the matching slot when present,
+    // otherwise the first tombstone seen (reused) or the empty slot
+    // that ended the probe.
+    func probeInsert(key: u64, hash: u64, inout found: bool): usize {
+        const states = this.states.asSlice()
+        const keys = this.keys.asSlice()
+        let slot = this.homeOf(hash, this.cap)
+        let firstTomb: usize = this.cap
+        let probes: usize = 0
+        found = false
+        while probes < this.cap {
+            if states[slot] == SLOT_EMPTY {
+                if firstTomb != this.cap {
+                    return firstTomb
+                }
+                return slot
+            }
+            if states[slot] == SLOT_TOMBSTONE && firstTomb == this.cap {
+                firstTomb = slot
+            }
+            if states[slot] == SLOT_OCCUPIED && keys[slot] == key {
+                found = true
+                return slot
+            }
+            slot = (slot + 1) & (this.cap - 1)
+            probes += 1
+        }
+        if firstTomb != this.cap {
+            return firstTomb
+        }
+        return slot
+    }
+    export func contains(key: u64): bool {
+        let found = false
+        const _slot = this.probe(key, hashU64(key), inout found)
+        return found
+    }
+    export func get(key: u64): V? {
+        let found = false
+        let slot = this.probe(key, hashU64(key), inout found)
+        if !found {
+            return null
+        }
+        const val = this.vals.asSlice()[slot]
+        return val
+    }
+    export inout func insert(key: u64, val: V): bool ! Alloc {
+        let used = this.count + this.tombs
+        if (used + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
+            this.grow(val)
+        }
+        let found = false
+        let slot = this.probeInsert(key, hashU64(key), inout found)
+        if found {
+            const _ = this.vals.set(slot, val)
+            return false
+        }
+        if this.vals.len() == 0 {
+            for i in 0..this.cap {
+                this.vals.push(val)
+            }
+        }
+        if this.states.asSlice()[slot] == SLOT_TOMBSTONE {
+            this.tombs -= 1
+        }
+        const _ = this.keys.set(slot, key)
+        const _ = this.states.set(slot, SLOT_OCCUPIED)
+        const _ = this.vals.set(slot, val)
+        this.count += 1
+        return true
+    }
+    export inout func remove(key: u64): bool {
+        let found = false
+        let slot = this.probe(key, hashU64(key), inout found)
+        if !found {
+            return false
+        }
+        const _ = this.states.set(slot, SLOT_TOMBSTONE)
+        this.count -= 1
+        this.tombs += 1
+        return true
+    }
+    inout func grow(seed: V) ! Alloc {
+        const newCap = this.cap * 2
+        let nextKeys = zeroU64s(newCap)
+        let nextStates = zeroStates(newCap)
+        let nextVals = List<V>.withCapacity(newCap)
+        if this.vals.len() > 0 {
+            for i in 0..newCap {
+                nextVals.push(seed)
+            }
+        }
+        const states = this.states.asSlice()
+        const keys = this.keys.asSlice()
+        const vals = this.vals.asSlice()
+        const nextStatesView = nextStates.asSlice()
+        for i in 0..this.cap {
+            if states[i] == SLOT_OCCUPIED {
+                const key = keys[i]
+                let slot = this.homeOf(hashU64(key), newCap)
+                while nextStatesView[slot] != SLOT_EMPTY {
+                    slot = (slot + 1) & (newCap - 1)
+                }
+                const _ = nextKeys.set(slot, key)
+                const _ = nextStates.set(slot, SLOT_OCCUPIED)
+                const _ = nextVals.set(slot, vals[i])
+            }
+        }
+        (move this.keys).free()
+        (move this.states).free()
+        (move this.vals).free()
+        this.keys = move nextKeys
+        this.states = move nextStates
+        this.vals = move nextVals
+        this.cap = newCap
+        this.tombs = 0
+    }
+}
+
+// Open-addressed str -> V map. Keys are copied into a byte arena
+// on first insert; slots record (offset, len) into the arena, so
+// arena growth (realloc) never invalidates stored keys. Probing,
+// tombstones, and growth mirror IntMap.
+export class StrMap<V> {
+    private offs: List<usize>
+    private lens: List<usize>
+    private arena: List<u8>
+    private states: List<u8>
+    private vals: List<V>
+    private count: usize
+    private cap: usize
+    private tombs: usize
+    export static func new(): StrMap<V> ! Alloc {
+        return StrMap<V> {
+            offs: zeroUsizes(MAP_MIN_CAP),
+            lens: zeroUsizes(MAP_MIN_CAP),
+            arena: List<u8>.new(),
+            states: zeroStates(MAP_MIN_CAP),
+            vals: List<V>.withCapacity(MAP_MIN_CAP),
+            count: 0,
+            cap: MAP_MIN_CAP,
+            tombs: 0
+        }
+    }
+    export func len(): usize => this.count
+    export func capacity(): usize => this.cap
+    export move func free() {
+        (move this.offs).free()
+        (move this.lens).free()
+        (move this.arena).free()
+        (move this.states).free()
+        (move this.vals).free()
+    }
+    destroy {
+        (move this.offs).free()
+        (move this.lens).free()
+        (move this.arena).free()
+        (move this.states).free()
+        (move this.vals).free()
+    }
+    export inout func clear() {
+        for i in 0..this.cap {
+            const _ = this.states.set(i, SLOT_EMPTY)
+        }
+        this.arena.clear()
+        this.count = 0
+        this.tombs = 0
+    }
+    func homeOf(hash: u64, cap: usize): usize {
+        return (hash & (cap.toU64() - 1)).toUsize()
+    }
+    func keyEqAt(slot: usize, key: str): bool {
+        const off = this.offs.asSlice()[slot]
+        const len = this.lens.asSlice()[slot]
+        if len != key.len {
+            return false
+        }
+        const seg = this.arena.asSlice()[off..off + len]
+        return strEq(seg, key)
+    }
+    func probe(key: str, hash: u64, inout found: bool): usize {
+        const states = this.states.asSlice()
+        let slot = this.homeOf(hash, this.cap)
+        let probes: usize = 0
+        found = false
+        while probes < this.cap {
+            if states[slot] == SLOT_EMPTY {
+                return slot
+            }
+            if states[slot] == SLOT_OCCUPIED && this.keyEqAt(slot, key) {
+                found = true
+                return slot
+            }
+            slot = (slot + 1) & (this.cap - 1)
+            probes += 1
+        }
+        return slot
+    }
+    func probeInsert(key: str, hash: u64, inout found: bool): usize {
+        const states = this.states.asSlice()
+        let slot = this.homeOf(hash, this.cap)
+        let firstTomb: usize = this.cap
+        let probes: usize = 0
+        found = false
+        while probes < this.cap {
+            if states[slot] == SLOT_EMPTY {
+                if firstTomb != this.cap {
+                    return firstTomb
+                }
+                return slot
+            }
+            if states[slot] == SLOT_TOMBSTONE && firstTomb == this.cap {
+                firstTomb = slot
+            }
+            if states[slot] == SLOT_OCCUPIED && this.keyEqAt(slot, key) {
+                found = true
+                return slot
+            }
+            slot = (slot + 1) & (this.cap - 1)
+            probes += 1
+        }
+        if firstTomb != this.cap {
+            return firstTomb
+        }
+        return slot
+    }
+    export func contains(key: str): bool {
+        let found = false
+        const _slot = this.probe(key, hashBytes(key), inout found)
+        return found
+    }
+    export func get(key: str): V? {
+        let found = false
+        let slot = this.probe(key, hashBytes(key), inout found)
+        if !found {
+            return null
+        }
+        const val = this.vals.asSlice()[slot]
+        return val
+    }
+    export inout func insert(key: str, val: V): bool ! Alloc {
+        let used = this.count + this.tombs
+        if (used + 1) * LOAD_DEN >= this.cap * LOAD_NUM {
+            this.grow(val)
+        }
+        let found = false
+        let slot = this.probeInsert(key, hashBytes(key), inout found)
+        if found {
+            const _ = this.vals.set(slot, val)
+            return false
+        }
+        if this.vals.len() == 0 {
+            for i in 0..this.cap {
+                this.vals.push(val)
+            }
+        }
+        if this.states.asSlice()[slot] == SLOT_TOMBSTONE {
+            this.tombs -= 1
+        }
+        let off: usize = this.arena.len()
+        for i in 0..key.len {
+            this.arena.push(key.bytes[i])
+        }
+        const _ = this.offs.set(slot, off)
+        const _ = this.lens.set(slot, key.len)
+        const _ = this.states.set(slot, SLOT_OCCUPIED)
+        const _ = this.vals.set(slot, val)
+        this.count += 1
+        return true
+    }
+    export inout func remove(key: str): bool {
+        let found = false
+        let slot = this.probe(key, hashBytes(key), inout found)
+        if !found {
+            return false
+        }
+        const _ = this.states.set(slot, SLOT_TOMBSTONE)
+        this.count -= 1
+        this.tombs += 1
+        return true
+    }
+    inout func grow(seed: V) ! Alloc {
+        const newCap = this.cap * 2
+        let nextOffs = zeroUsizes(newCap)
+        let nextLens = zeroUsizes(newCap)
+        let nextStates = zeroStates(newCap)
+        let nextVals = List<V>.withCapacity(newCap)
+        if this.vals.len() > 0 {
+            for i in 0..newCap {
+                nextVals.push(seed)
+            }
+        }
+        const states = this.states.asSlice()
+        const offs = this.offs.asSlice()
+        const lens = this.lens.asSlice()
+        const vals = this.vals.asSlice()
+        const arena = this.arena.asSlice()
+        const nextStatesView = nextStates.asSlice()
+        for i in 0..this.cap {
+            if states[i] == SLOT_OCCUPIED {
+                const off = offs[i]
+                const len = lens[i]
+                const seg = arena[off..off + len]
+                let slot = this.homeOf(hashBytes(seg), newCap)
+                while nextStatesView[slot] != SLOT_EMPTY {
+                    slot = (slot + 1) & (newCap - 1)
+                }
+                const _ = nextOffs.set(slot, off)
+                const _ = nextLens.set(slot, len)
+                const _ = nextStates.set(slot, SLOT_OCCUPIED)
+                const _ = nextVals.set(slot, vals[i])
+            }
+        }
+        (move this.offs).free()
+        (move this.lens).free()
+        (move this.states).free()
+        (move this.vals).free()
+        this.offs = move nextOffs
+        this.lens = move nextLens
+        this.states = move nextStates
+        this.vals = move nextVals
+        this.cap = newCap
+        this.tombs = 0
+    }
+}
+
