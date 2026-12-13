@@ -138,6 +138,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_list_kr_files as *const () as *const u8,
     );
     builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_cpu_count",
+        kor_rt_cpu_count as *const () as *const u8,
+    );
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -168,6 +172,14 @@ pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Sprint 40 Faz 1.1: hardware thread count for the parallel
+/// front-end (`KOR1_JOBS`). Pure: no effect, safe under any ceiling.
+pub(crate) extern "C" fn kor_rt_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| u32::try_from(n.get()).unwrap_or(1))
+        .unwrap_or(1)
 }
 
 fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
@@ -959,6 +971,13 @@ pub extern "C" fn kor_rt_now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| u32::try_from(n.get()).unwrap_or(1))
+        .unwrap_or(1)
 }
 
 #[no_mangle]
