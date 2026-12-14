@@ -10,8 +10,11 @@ import syntax.parser_core { tokIs, skipTrivia }
 import hir.types { HirItemKind, Visibility }
 import sema.model {
     GENK_EFFECTS,
+    NONE_ITEM,
     SemaProgram,
     SemaItem,
+    buildProgramIndices,
+    findLocalTopItem,
     genDefaultMaskAt,
     genKindAt,
     itemWithFx,
@@ -85,6 +88,12 @@ export meta const EFF_SPAWN: u64 = 1024
 export meta const EFF_SUSPEND: u64 = 2048
 export meta const EFF_FOREIGN: u64 = 4096
 export meta const EFF_DIAG: u64 = 8192
+
+// Sprint 48: bare `extern "C"` without `@trust_effects` carries the
+// maximal untrusted set: Foreign | Alloc.Heap | Fs.Read | Fs.Write |
+// Net.Connect | Net.Listen | Io.Console | Clock | Rand | Env | Suspend
+// (literal value: meta-const `A | B` folding yields 0 in kor1).
+export meta const EFF_UNTRUSTED_EXTERN_ALL: u64 = 7165
 
 export meta const PROP_BLOCKING: u32 = 1
 export meta const PROP_UNBOUNDED: u32 = 2
@@ -694,36 +703,20 @@ func fxFindItem(prog: SemaProgram, nameSym: u32, preferMod: u32): u32 {
     return fxFindItemRange(prog, nameSym, preferMod, 0, prog.items.len())
 }
 
+// Sprint 48 perf: resolve a callee by (preferMod, nameSym) through the
+// program top-level item bucket index (O(1) hash lookup) instead of
+// rescanning every item for each call site. Cross-module and extern
+// fallbacks use the first-by-name maps built once at capture start.
 func fxFindItemRange(prog: SemaProgram, nameSym: u32, preferMod: u32, rangeStart: usize, rangeEnd: usize): u32 {
-    let items = prog.items.asSlice()
-    let rEnd: usize = if rangeEnd > items.len {
-        items.len
-    } else {
-        rangeEnd
-    }
-    for i in rangeStart..rEnd {
-        let it = items[i]
-        if it.nameSym == nameSym && it.modIdx == preferMod && it.ownerItemIdx == FX_NO_ITEM && it.kind != HirItemKind.ExternFunc {
-            return i.toU32()
-        }
-    }
-    for i in 0..items.len {
-        let it = items[i]
-        if it.nameSym == nameSym && it.modIdx == preferMod && it.kind == HirItemKind.ExternFunc {
-            return i.toU32()
-        }
-    }
-    for i in rangeStart..rEnd {
-        let it = items[i]
-        if it.nameSym == nameSym && it.kind == HirItemKind.ExternFunc {
-            return i.toU32()
-        }
+    const local = findLocalTopItem(prog, preferMod, nameSym)
+    if local != NONE_ITEM {
+        return local
     }
     if const hitE = prog.fxExternFirst.get(nameSym) {
         return hitE
     }
     if const hitA = prog.fxNameFirst.get(nameSym) {
-        let itA = items[hitA.toUsize()]
+        let itA = prog.items.asSlice()[hitA.toUsize()]
         if itA.kind != HirItemKind.ExternFunc {
             return hitA
         }
@@ -1039,12 +1032,62 @@ func fxWithStripAt(
 // unary bitwise not conservatively).
 func fxAttenuate(bits: u64, strip: u64): u64 => bits & (bits ^ (bits & strip))
 
+// Sprint 48 (Yasa 5): implementation effect of a `with` handler. Only
+// the real OS read-only directory handler (`DirReadOnly`, built through
+// `Dir.readOnly()` or a direct `DirReadOnly` expression) contributes
+// `Fs.Read` to the enclosing function; pure in-memory handlers
+// (`MemFs`, `SimScheduler`, `DiagCapture`, `Arena`) contribute 0.
+func fxWithImplUses(
+    inout interner: Interner,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    withId: u32
+): u64 {
+    let out: u64 = 0
+    const wnode = nodes[withId.toUsize()]
+    let ch = wnode.firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        const cn = nodes[ch.toUsize()]
+        if cn.kind == NodeKind.WithBinding && cn.firstTok < toks.len && toks[cn.firstTok].kind == .Ident {
+            if tokIs(src, toks, cn.firstTok, "fs") {
+                const eid = cn.firstChild
+                if eid != NO_NODE && eid.toUsize() < nodes.len {
+                    const en = nodes[eid.toUsize()]
+                    const stop = en.firstTok + en.tokCount
+                    let isOs = false
+                    let isPure = false
+                    let ti = en.firstTok
+                    while ti < stop && ti < toks.len {
+                        const tk = toks[ti].kind
+                        if tk == .Ident || tk == .Keyword {
+                            if tokIs(src, toks, ti, "readOnly") || tokIs(src, toks, ti, "DirReadOnly") {
+                                isOs = true
+                            }
+                            if tokIs(src, toks, ti, "MemFs") {
+                                isPure = true
+                            }
+                        }
+                        ti += 1
+                    }
+                    if isOs && !isPure {
+                        out = out | EFF_FS_READ
+                    }
+                }
+            }
+        }
+        ch = cn.nextSibling
+    }
+    return out
+}
+
 func fxWalkBody(
     inout prog: SemaProgram,
     src: Str,
     toks: Token[],
     nodes: SyntaxNode[],
     itemIdx: u32,
+    hasWith: bool,
     inout interner: Interner,
     inout diags: List<SemaDiag>
 ) ! Alloc {
@@ -1090,8 +1133,15 @@ func fxWalkBody(
         // Foreign direct effects come from untrusted extern calls
         // (classified at their call sites below); a raw block by
         // itself — ptr arithmetic, trusted externs — adds nothing.
+        if nd.kind == NodeKind.WithStmt {
+            mutDirect |= fxWithImplUses(inout interner, src, toks, nodes, nid)
+        }
         if nd.kind == NodeKind.CallExpr {
-            const callStrip: u64 = fxWithStripAt(inout interner, src, toks, nodes, nid)
+            const callStrip: u64 = if hasWith {
+                fxWithStripAt(inout interner, src, toks, nodes, nid)
+            } else {
+                0
+            }
             let calleeId: u32 = nd.firstChild
             if calleeId != NO_NODE && calleeId.toUsize() < nodes.len {
                 let cn3 = nodes[calleeId.toUsize()]
@@ -1122,17 +1172,17 @@ func fxWalkBody(
                                 } else if (calleeIt.fxFlags & FXF_HAS_USES) != 0 {
                                     mutDirect |= fxAttenuate(calleeIt.fxUses, callStrip)
                                 } else {
-                                    mutDirect |= EFF_FOREIGN
+                                    mutDirect |= EFF_UNTRUSTED_EXTERN_ALL
                                 }
                             } else {
-                                let line2: usize = fxLineOfTok(prog, toks, cn3.firstTok)
-                                let label2: u32 = fxLabelOf(
-                                    inout prog, inout interner, itemIdx, line2
-                                )
+                                // Sprint 48 perf: store the source line only;
+                                // labels are materialized on demand when a
+                                // causal chain is rendered (no per-edge String).
+                                const line2: usize = fxLineOfTok(prog, toks, cn3.firstTok)
                                 prog.fxEdgeFrom.push(itemIdx)
                                 prog.fxEdgeTo.push(calleeIdx)
                                 prog.fxEdgeTok.push(toks[cn3.firstTok].start)
-                                prog.fxEdgeLabel.push(label2)
+                                prog.fxEdgeLabel.push(line2.toU32())
                                 prog.fxEdgeStrip.push(callStrip)
                             }
                         }
@@ -1159,6 +1209,10 @@ export func fxCaptureModule(
     inout diags: List<SemaDiag>
 ) ! Alloc {
     if prog.fxDirect.len() == 0 {
+        // Sprint 48 perf: build the top-level item bucket index now so
+        // fxFindItemRange resolves callees in O(1). checkWorkspace
+        // rebuilds the same index later (identical layout).
+        buildProgramIndices(inout prog)
         for i in 0..prog.items.len() {
             prog.fxDirect.push(0)
             prog.fxItemLabel.push(0)
@@ -1199,12 +1253,19 @@ export func fxCaptureModule(
     } else {
         mm.itemStart + mm.itemCount
     }
+    let hasWith = false
+    for ni in 0..nodes.len {
+        if nodes[ni].kind == NodeKind.WithStmt {
+            hasWith = true
+            break
+        }
+    }
     for ii in mm.itemStart..end {
         let it = prog.items.asSlice()[ii]
         if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
             fxCaptureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
             if it.kind == HirItemKind.Func {
-                fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+                fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
             }
         }
     }
@@ -1233,6 +1294,26 @@ func fxEdgeLabelOf(prog: SemaProgram, from: u32, to: u32): u32 {
         }
     }
     return 0
+}
+
+// Sprint 48 perf: render the `name (module:line)` label for an edge on
+// demand from the stored line number.
+func fxAppendEdgeLabel(
+    inout out: String,
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    line: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    out.appendBytes(interner.resolve(it.nameSym))
+    out.appendBytes(" (")
+    if it.modIdx.toUsize() < prog.modules.len {
+        out.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+    }
+    out.appendByte(b':')
+    fxAppendUsize(inout out, line.toUsize())
+    out.appendByte(b')')
 }
 
 func fxIsLeaf(prog: SemaProgram, idx: u32, bit: u64, propBit: u32, propMode: bool): bool {
@@ -1329,7 +1410,7 @@ func fxBuildChain(
             let nxt: u32 = path.asSlice()[plen - 2 - si]
             let lab: u32 = fxEdgeLabelOf(prog, nodeRev, nxt)
             if lab != 0 {
-                out.appendBytes(interner.resolve(lab))
+                fxAppendEdgeLabel(inout out, inout interner, prog, nodeRev, lab)
             } else {
                 out.appendBytes(interner.resolve(prog.fxItemLabel.asSlice()[nodeRev.toUsize()]))
             }

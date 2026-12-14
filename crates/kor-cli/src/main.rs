@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod daemon;
+mod wasm;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -31,11 +32,13 @@ fn main() -> ExitCode {
         println!("  ir verify <file.kbc>");
         println!("  ir run <file.kbc> [-- <args...>]");
         println!("  ir build <file.kbc> [-o <exe>] [--shared|--static]");
+        println!("  ir build <file.kbc> -o <file.wasm> --target wasm32 [--shared|--lib]");
         println!("  new <name> [--lib]");
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe>");
         println!("  build <file.kr> -o <lib> [--shared|--static]");
+        println!("  build <file.kr> -o <file.wasm> --target wasm32 [--shared|--lib]");
         println!("  fmt <path...> [--check|-w|--write]");
         println!("  audit <file.kr> [--json] [--deny-untrusted]");
         println!("  lsp");
@@ -810,7 +813,163 @@ fn run_check_stage1(path: &str, machine: bool) -> ExitCode {
     }
 }
 
+/// Sprint 48 (Faz 1): `--target wasm32` extraction. Returns the
+/// argument list with the `--target` pair removed when the target is
+/// wasm32, `Err(code)` for a missing/unsupported target value, and
+/// `None` when no `--target` flag is present at all.
+fn wasm32_arguments(arguments: &[String]) -> Option<Result<Vec<String>, ExitCode>> {
+    let mut filtered: Vec<String> = Vec::with_capacity(arguments.len());
+    let mut i = 0;
+    let mut found = false;
+    while i < arguments.len() {
+        let arg = &arguments[i];
+        if arg == "--target" {
+            found = true;
+            let Some(value) = arguments.get(i + 1) else {
+                eprintln!("kor: --target requires a value (wasm32)");
+                return Some(Err(ExitCode::from(2)));
+            };
+            if value != "wasm32" {
+                eprintln!("kor: unsupported target '{value}' (only wasm32 is supported)");
+                return Some(Err(ExitCode::from(2)));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--target=") {
+            found = true;
+            if value != "wasm32" {
+                eprintln!("kor: unsupported target '{value}' (only wasm32 is supported)");
+                return Some(Err(ExitCode::from(2)));
+            }
+            i += 1;
+            continue;
+        }
+        filtered.push(arg.clone());
+        i += 1;
+    }
+    if found { Some(Ok(filtered)) } else { None }
+}
+
+fn wasm_output_path(arguments: &[String]) -> Option<String> {
+    arguments
+        .iter()
+        .position(|argument| argument == "-o" || argument == "--out")
+        .and_then(|index| arguments.get(index + 1).cloned())
+}
+
+/// Sprint 48: `kor build --target wasm32 [--shared|--lib] -o <file.wasm>`.
+/// Mirrors `run_build_library`: the kor1 worker emits KBC (synthesizing
+/// `__kabi_export__` thunks in library mode), then the wasm backend
+/// lowers the decoded Omega graph to a `.wasm` module.
+fn run_build_wasm32(path: &str, output: &str, library: bool) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let temp_kbc = std::env::temp_dir().join(format!("kor-wasm32-{}.kbc", std::process::id()));
+    let mut emit = std::process::Command::new(&worker);
+    emit.arg("emit");
+    if library {
+        emit.arg("--lib");
+    }
+    emit.arg(path)
+        .arg("-o")
+        .arg(&temp_kbc)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1");
+    let status = match emit.status() {
+        Ok(status) if status.success() => status,
+        Ok(status) => {
+            let _ = std::fs::remove_file(&temp_kbc);
+            return ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_kbc);
+            eprintln!("kor: cannot run kor1 emit ({}): {error}", worker.display());
+            return ExitCode::from(1);
+        }
+    };
+    let _ = status;
+    let loaded = load_decoded_kbc(&temp_kbc.to_string_lossy());
+    let _ = std::fs::remove_file(&temp_kbc);
+    let (omega, _decode_ms, _cap_mask) = match loaded {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let mode = if library {
+        wasm::WasmMode::Library
+    } else {
+        wasm::WasmMode::Binary
+    };
+    let bytes = match wasm::build_wasm(&omega, mode) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::fs::write(output, &bytes) {
+        eprintln!("kor: cannot write {output}: {error}");
+        return ExitCode::from(1);
+    }
+    println!("OK: built wasm32 module {output} ({} bytes)", bytes.len());
+    ExitCode::SUCCESS
+}
+
+/// Sprint 48: `kor ir build --target wasm32 [--shared|--lib] -o <file.wasm>`.
+fn run_ir_build_wasm32(path: &str, output: &str, library: bool) -> ExitCode {
+    let (omega, _decode_ms, _cap_mask) = match load_decoded_kbc(path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let mode = if library {
+        wasm::WasmMode::Library
+    } else {
+        wasm::WasmMode::Binary
+    };
+    let bytes = match wasm::build_wasm(&omega, mode) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::fs::write(output, &bytes) {
+        eprintln!("kor: cannot write {output}: {error}");
+        return ExitCode::from(1);
+    }
+    println!("OK: built wasm32 module {output} ({} bytes)", bytes.len());
+    ExitCode::SUCCESS
+}
+
 fn run_build(arguments: &[String]) -> ExitCode {
+    if let Some(target) = wasm32_arguments(arguments) {
+        let arguments = match target {
+            Ok(filtered) => filtered,
+            Err(code) => return code,
+        };
+        if arguments.iter().any(|a| a == "--static") {
+            eprintln!("kor: --target wasm32 does not support --static (use --shared or --lib)");
+            return ExitCode::from(2);
+        }
+        if arguments.iter().any(|a| a == "--emit-obj") {
+            eprintln!("kor: --emit-obj cannot be combined with --target wasm32");
+            return ExitCode::from(2);
+        }
+        let Some(path) = source_path(&arguments) else {
+            eprintln!("usage: kor build <file.kr> -o <file.wasm> --target wasm32 [--shared|--lib]");
+            return ExitCode::from(2);
+        };
+        let Some(output) = wasm_output_path(&arguments) else {
+            eprintln!("usage: kor build <file.kr> -o <file.wasm> --target wasm32 [--shared|--lib]");
+            return ExitCode::from(2);
+        };
+        let library = arguments.iter().any(|a| a == "--shared" || a == "--lib");
+        return run_build_wasm32(&path, &output, library);
+    }
     let Some(path) = source_path(arguments) else {
         eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>] [--shared|--static]");
         return ExitCode::from(2);
@@ -1669,6 +1828,30 @@ fn run_ir_run(arguments: &[String]) -> ExitCode {
 }
 
 fn run_ir_build(arguments: &[String]) -> ExitCode {
+    if let Some(target) = wasm32_arguments(arguments) {
+        let arguments = match target {
+            Ok(filtered) => filtered,
+            Err(code) => return code,
+        };
+        if arguments.iter().any(|a| a == "--static") {
+            eprintln!("kor: --target wasm32 does not support --static (use --shared or --lib)");
+            return ExitCode::from(2);
+        }
+        let Some(path) = source_path(&arguments) else {
+            eprintln!(
+                "usage: kor ir build <file.kbc> -o <file.wasm> --target wasm32 [--shared|--lib]"
+            );
+            return ExitCode::from(2);
+        };
+        let Some(output) = wasm_output_path(&arguments) else {
+            eprintln!(
+                "usage: kor ir build <file.kbc> -o <file.wasm> --target wasm32 [--shared|--lib]"
+            );
+            return ExitCode::from(2);
+        };
+        let library = arguments.iter().any(|a| a == "--shared" || a == "--lib");
+        return run_ir_build_wasm32(&path, &output, library);
+    }
     let timing = std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0");
     let started = std::time::Instant::now();
     let Some(path) = source_path(arguments) else {
