@@ -22,9 +22,28 @@ import sema.diag { SemaDiag }
 import sema.effects {
     EFF_NONE,
     effectBit,
+    EFF_ALLOC_HEAP,
+    EFF_ALLOC_FRAME,
+    EFF_FS_READ,
+    EFF_FS_WRITE,
+    EFF_NET_CONNECT,
+    EFF_NET_LISTEN,
+    EFF_IO_CONSOLE,
+    NEFF_CLOCK,
+    NEFF_RAND,
+    EFF_ENV,
+    EFF_SPAWN,
+    EFF_SUSPEND,
+    EFF_FOREIGN,
+    EFF_DIAG,
 }
 
 import sema.model {
+    GENK_TYPE,
+    GENK_ERROR,
+    GENK_EFFECTS,
+    GEN_NEVER_SPEC,
+    GEN_NO_DEFAULT,
     ArenaSpan,
     CallSite,
     FuncScan,
@@ -771,6 +790,81 @@ export func pushTypeSpec(
     return idx
 }
 
+// Sprint 47: effect atom mask for the effect-list defaults of
+// `E: effects = { ... }` kind parameters. Returns 0 for unknown names.
+func genEffAtomMask(src: Str, toks: Token[], idx: usize): u64 {
+    if tokIs(src, toks, idx, "Alloc") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Heap") {
+                return EFF_ALLOC_HEAP
+            }
+            if tokIs(src, toks, m, "Frame") {
+                return EFF_ALLOC_FRAME
+            }
+        }
+        return EFF_ALLOC_HEAP | EFF_ALLOC_FRAME
+    }
+    if tokIs(src, toks, idx, "Fs") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Read") {
+                return EFF_FS_READ
+            }
+            if tokIs(src, toks, m, "Write") {
+                return EFF_FS_WRITE
+            }
+        }
+        return EFF_FS_READ | EFF_FS_WRITE
+    }
+    if tokIs(src, toks, idx, "Net") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Connect") {
+                return EFF_NET_CONNECT
+            }
+            if tokIs(src, toks, m, "Listen") {
+                return EFF_NET_LISTEN
+            }
+        }
+        return EFF_NET_CONNECT | EFF_NET_LISTEN
+    }
+    if tokIs(src, toks, idx, "Io") {
+        return EFF_IO_CONSOLE
+    }
+    if tokIs(src, toks, idx, "Clock") {
+        return NEFF_CLOCK
+    }
+    if tokIs(src, toks, idx, "Rand") {
+        return NEFF_RAND
+    }
+    if tokIs(src, toks, idx, "Env") {
+        return EFF_ENV
+    }
+    if tokIs(src, toks, idx, "Spawn") || tokIs(src, toks, idx, "Thread") {
+        return EFF_SPAWN
+    }
+    if tokIs(src, toks, idx, "Suspend") || tokIs(src, toks, idx, "Fiber") {
+        return EFF_SUSPEND
+    }
+    if tokIs(src, toks, idx, "Foreign") {
+        return EFF_FOREIGN
+    }
+    if tokIs(src, toks, idx, "Diag") {
+        return EFF_DIAG
+    }
+    return 0
+}
+
 func collectGenerics(
     src: Str,
     toks: Token[],
@@ -778,30 +872,140 @@ func collectGenerics(
     close: usize,
     inout prog: SemaProgram
 ) ! Alloc {
-    let depth: i32 = 1
-    let afterColon = false
     let i = open + 1
     while i < close {
-        const d = delimDelta(src, toks, i)
-        if d != 0 {
-            depth += d
-            if depth < 0 {
-                depth = 0
-            }
-            afterColon = false
-            i += 1
+        let q = i
+        skipTrivia(toks, inout q)
+        if q >= close {
+            break
+        }
+        if tokIs(src, toks, q, ",") {
+            i = q + 1
             continue
         }
-        if depth == 1 && !afterColon {
-            if tokIs(src, toks, i, ",") {
-                afterColon = false
-            } else if tokIs(src, toks, i, ":") {
-                afterColon = true
-            } else if toks[i].kind == .Ident {
-                prog.genericParams.push(toks[i].sym)
+        let segEnd = q
+        let depth: i32 = 0
+        let brace: i32 = 0
+        while segEnd < close {
+            if tokIs(src, toks, segEnd, "{") {
+                brace += 1
+            } else if tokIs(src, toks, segEnd, "}") {
+                brace -= 1
+            } else if brace == 0 {
+                const d = delimDelta(src, toks, segEnd)
+                if d != 0 {
+                    depth += d
+                }
             }
+            if depth == 0 && brace == 0 && tokIs(src, toks, segEnd, ",") {
+                break
+            }
+            segEnd += 1
         }
-        i += 1
+        if tokIs(src, toks, q, "meta") {
+            // `meta N: usize` or `meta const N: usize`: the parameter
+            // name is the first Ident after `meta` (skipping `const`).
+            let ni = q + 1
+            while ni < segEnd && toks[ni].kind != .Ident {
+                ni += 1
+            }
+            if ni < segEnd {
+                prog.genericParams.push(toks[ni].sym)
+                prog.genKind.push(GENK_TYPE)
+                prog.genDefaultSpec.push(GEN_NO_DEFAULT)
+                prog.genDefaultMask.push(0)
+                prog.genDefaultTy.push(0)
+            }
+        } else if toks[q].kind == .Ident {
+            prog.genericParams.push(toks[q].sym)
+            let k: u8 = GENK_TYPE
+            let dspec: u32 = GEN_NO_DEFAULT
+            let dmask: u64 = 0
+            let j = q + 1
+            let bd: i32 = 0
+            let hasColon = false
+            let hasEq = false
+            while j < segEnd {
+                if tokIs(src, toks, j, "{") {
+                    bd += 1
+                } else if tokIs(src, toks, j, "}") {
+                    bd -= 1
+                } else if bd == 0 && !hasColon && tokIs(src, toks, j, ":") {
+                    hasColon = true
+                    let kt = j + 1
+                    skipTrivia(toks, inout kt)
+                    if tokIs(src, toks, kt, "error") {
+                        k = GENK_ERROR
+                    } else if tokIs(src, toks, kt, "effects") {
+                        k = GENK_EFFECTS
+                    }
+                } else if bd == 0 && hasColon && !hasEq && tokIs(src, toks, j, "=") {
+                    hasEq = true
+                    let dt = j + 1
+                    skipTrivia(toks, inout dt)
+                    if k == GENK_ERROR {
+                        if tokIs(src, toks, dt, "never") {
+                            dspec = GEN_NEVER_SPEC
+                        } else if dt < segEnd {
+                            let de = segEnd
+                            while de > dt && isTrivia(toks[de - 1].kind) {
+                                de -= 1
+                            }
+                            dspec = pushTypeSpec(src, toks, dt, de, inout prog)
+                        }
+                    } else if k == GENK_EFFECTS {
+                        let di = dt
+                        if di < segEnd && tokIs(src, toks, di, "{") {
+                            di += 1
+                            let m: u64 = 0
+                            while di < segEnd {
+                                skipTrivia(toks, inout di)
+                                if di >= segEnd {
+                                    break
+                                }
+                                if tokIs(src, toks, di, "}") {
+                                    di += 1
+                                    break
+                                }
+                                if tokIs(src, toks, di, ",") {
+                                    di += 1
+                                    continue
+                                }
+                                if toks[di].kind == .Ident || toks[di].kind == .Keyword {
+                                    m = m | genEffAtomMask(src, toks, di)
+                                    di += 1
+                                    loop {
+                                        let d2 = di
+                                        skipTrivia(toks, inout d2)
+                                        if d2 < segEnd && tokIs(src, toks, d2, ".") {
+                                            let e2 = d2 + 1
+                                            skipTrivia(toks, inout e2)
+                                            if e2 < segEnd && (toks[e2].kind == .Ident || toks[e2].kind == .Keyword) {
+                                                di = e2 + 1
+                                                continue
+                                            }
+                                        }
+                                        break
+                                    }
+                                } else {
+                                    di += 1
+                                }
+                            }
+                            dmask = m
+                        }
+                    }
+                }
+                j += 1
+            }
+            prog.genKind.push(k)
+            prog.genDefaultSpec.push(dspec)
+            prog.genDefaultMask.push(dmask)
+            prog.genDefaultTy.push(0)
+        }
+        i = segEnd
+        if i < close && tokIs(src, toks, i, ",") {
+            i += 1
+        }
     }
 }
 
@@ -1077,7 +1281,7 @@ func scanFuncSig(
                     toks,
                     eTo,
                     "{"
-                ) && !tokIs(src, toks, eTo, "=>") && toks[eTo].kind != .Newline {
+                ) && !tokIs(src, toks, eTo, "=>") && !tokIs(src, toks, eTo, "uses") && !tokIs(src, toks, eTo, "forbids") && toks[eTo].kind != .Newline {
                     eTo += 1
                 }
                 let eTrim = eTo

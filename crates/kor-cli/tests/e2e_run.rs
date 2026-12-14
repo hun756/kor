@@ -1484,8 +1484,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 58 since std.sim (Sprint 41 deterministic SimScheduler) joined
     // the std layer manifest; 61 since the three bind modules joined
     // the app layer in Sprint 42; 65 since std.path/std.fs/std.time/
-    // std.arena joined the std layer in Sprint 45.
-    assert_eq!(ws_tokens.get(2), Some(&"65"), "{ws_stdout}");
+    // std.arena joined the std layer in Sprint 45; 66 since std.context
+    // (TLS KorContext helpers + DiagCapture) joined in Sprint 47.
+    assert_eq!(ws_tokens.get(2), Some(&"66"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1634,8 +1635,9 @@ fn checks_workspaces_with_kor1_sema() {
     // stayed 57; 60 since the bind.kabi/emit/run modules joined the
     // app layer in Sprint 42 (app.main imports bind.run); 61 since
     // bind.thunk joined in Sprint 43 (app.loader imports it for
-    // `emit --lib`); app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"61"), "{stdout}");
+    // `emit --lib`); 62 since std.list imports std.arena for the
+    // Sprint 47 UnmanagedList<T>; app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"62"), "{stdout}");
     assert!(
         tokens
             .get(2)

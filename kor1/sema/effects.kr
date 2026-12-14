@@ -8,7 +8,14 @@ import std.interner { Interner }
 import syntax.kind { NodeKind, TokKind, NO_NODE, SyntaxNode, Token }
 import syntax.parser_core { tokIs, skipTrivia }
 import hir.types { HirItemKind, Visibility }
-import sema.model { SemaProgram, SemaItem, itemWithFx }
+import sema.model {
+    GENK_EFFECTS,
+    SemaProgram,
+    SemaItem,
+    genDefaultMaskAt,
+    genKindAt,
+    itemWithFx,
+}
 import sema.diag { SemaDiag, DiagKind }
 
 export meta const EFF_NONE: u32 = 0
@@ -86,6 +93,100 @@ export meta const PROP_OBSERVABILITY: u32 = 8
 
 export meta const FXF_PURE: u8 = 1
 export meta const FXF_HAS_USES: u8 = 2
+// Sprint 47: extern carries an explicit `@trust_effects(...)` audit.
+export meta const FXF_TRUSTED: u8 = 4
+// Sprint 47: `uses E` carried an effects-kind generic parameter's
+// default set; that set propagates to callers in effect inference.
+export meta const FXF_PARAM_USES: u8 = 8
+
+// Sprint 47: `with` handler families and channels. Every channel closes
+// one whole family; a handler may only provide a subset of it.
+// Literal values (meta const evaluator does not fold `A | B` over
+// imported constants): 3 = Heap|Frame, 12 = Read|Write, 48 = Connect|Listen,
+// 3072 = Spawn|Suspend; the rest are single EFF_* bits.
+export meta const FAM_ALLOC: u64 = 3
+export meta const FAM_FS: u64 = 12
+export meta const FAM_NET: u64 = 48
+export meta const FAM_IO: u64 = 64
+export meta const FAM_DIAG: u64 = 8192
+export meta const FAM_SPAWN: u64 = 3072
+export meta const FAM_CLOCK: u64 = 128
+export meta const FAM_RAND: u64 = 256
+export meta const FAM_ENV: u64 = 512
+export meta const FAM_FOREIGN: u64 = 4096
+
+export meta const CH_NONE: u32 = 0
+export meta const CH_ALLOC: u32 = 1
+export meta const CH_FS: u32 = 2
+export meta const CH_DIAG: u32 = 3
+export meta const CH_SPAWN: u32 = 4
+export meta const CH_CLOCK: u32 = 5
+export meta const CH_RAND: u32 = 6
+export meta const CH_NET: u32 = 7
+export meta const CH_IO: u32 = 8
+export meta const CH_ENV: u32 = 9
+
+export func channelOfName(name: Str): u32 => switch name {
+    "alloc" => CH_ALLOC
+    "fs" => CH_FS
+    "diag" => CH_DIAG
+    "spawn" => CH_SPAWN
+    "clock" => CH_CLOCK
+    "rand" => CH_RAND
+    "net" => CH_NET
+    "io" => CH_IO
+    "env" => CH_ENV
+    _ => CH_NONE
+}
+
+export func familyOfChannel(ch: u32): u64 {
+    if ch == CH_ALLOC {
+        return FAM_ALLOC
+    }
+    if ch == CH_FS {
+        return FAM_FS
+    }
+    if ch == CH_DIAG {
+        return FAM_DIAG
+    }
+    if ch == CH_SPAWN {
+        return FAM_SPAWN
+    }
+    if ch == CH_CLOCK {
+        return FAM_CLOCK
+    }
+    if ch == CH_RAND {
+        return FAM_RAND
+    }
+    if ch == CH_NET {
+        return FAM_NET
+    }
+    if ch == CH_IO {
+        return FAM_IO
+    }
+    if ch == CH_ENV {
+        return FAM_ENV
+    }
+    return 0
+}
+
+// Effects a concrete handler type can serve. Unknown handler types get
+// 0, which the `with` scope walk reports as E0277.
+export func providedOfHandler(typeName: Str): u64 => switch typeName {
+    "Arena" => EFF_ALLOC_FRAME
+    "DirReadOnly" => EFF_FS_READ
+    "DiagCapture" => EFF_DIAG
+    "SimScheduler" => EFF_SPAWN
+    "SimRng" => NEFF_RAND
+    _ => 0
+}
+
+export func providedOfHandlerSym(inout interner: Interner, sym: u32): u64 {
+    if sym == 0 {
+        return 0
+    }
+    return providedOfHandler(interner.resolve(sym))
+}
 
 export meta const FX_NO_ITEM: u32 = 0xFFFFFFFF
 
@@ -796,6 +897,22 @@ func fxCaptureItem(
                     } else {
                         0
                     }
+                    // Sprint 47: `uses E` where E is an effects-kind
+                    // generic parameter carries E's declared default set.
+                    let gpi: i32 = -1
+                    const gitPre = prog.items.asSlice()[itemIdx.toUsize()]
+                    const gpPre = prog.genericParams.asSlice()
+                    for gz in 0..gitPre.genericCount {
+                        if gitPre.genericStart + gz < gpPre.len && gpPre[gitPre.genericStart + gz] == aliasSym {
+                            gpi = (gitPre.genericStart + gz).toI32()
+                        }
+                    }
+                    if gpi >= 0 && genKindAt(prog, gpi.toUsize()) == GENK_EFFECTS {
+                        mutUses = mutUses | genDefaultMaskAt(prog, gpi.toUsize())
+                        mutFlags |= FXF_HAS_USES | FXF_PARAM_USES
+                        child = cn.nextSibling
+                        continue
+                    }
                     if !fxAliasExists(prog, aliasSym) {
                         child = cn.nextSibling
                         continue
@@ -847,6 +964,7 @@ func fxCaptureItem(
                     if !set2.bad {
                         mutUses = fxSetEff(set2)
                         mutFlags |= FXF_HAS_USES
+                        mutFlags |= FXF_TRUSTED
                     }
                 }
             } else {
@@ -867,6 +985,59 @@ func fxCaptureItem(
         let _ = prog.fxItemLabel.set(itemIdx.toUsize(), label)
     }
 }
+
+// Sprint 47: union of every `with` family whose body lexically encloses
+// the node. A WithStmt's direct Block child is the body; binding
+// initialisers are outer-scope expressions and stay unattenuated.
+func fxWithFamilyAt(
+    inout interner: Interner,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    withId: u32
+): u64 {
+    const n = nodes[withId.toUsize()]
+    let out: u64 = 0
+    let i = n.firstTok + 1
+    const stop = n.firstTok + n.tokCount
+    while i < stop && i < toks.len {
+        if toks[i].kind == .Ident {
+            let eq = i + 1
+            skipTrivia(toks, inout eq)
+            if eq < stop && tokIs(src, toks, eq, "=") {
+                out = out | familyOfChannel(channelOfName(interner.resolve(toks[i].sym)))
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+func fxWithStripAt(
+    inout interner: Interner,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    callId: u32
+): u64 {
+    let out: u64 = 0
+    let cur = callId
+    while cur != NO_NODE && cur.toUsize() < nodes.len {
+        const p = nodes[cur.toUsize()].parent
+        if p == NO_NODE || p.toUsize() >= nodes.len {
+            break
+        }
+        if nodes[p.toUsize()].kind == NodeKind.WithStmt && nodes[cur.toUsize()].kind == NodeKind.Block {
+            out = out | fxWithFamilyAt(inout interner, src, toks, nodes, p)
+        }
+        cur = p
+    }
+    return out
+}
+
+// `bits` minus the families in `strip`; never invokes `~` (kor1 lowers
+// unary bitwise not conservatively).
+func fxAttenuate(bits: u64, strip: u64): u64 => bits & (bits ^ (bits & strip))
 
 func fxWalkBody(
     inout prog: SemaProgram,
@@ -920,6 +1091,7 @@ func fxWalkBody(
         // (classified at their call sites below); a raw block by
         // itself — ptr arithmetic, trusted externs — adds nothing.
         if nd.kind == NodeKind.CallExpr {
+            const callStrip: u64 = fxWithStripAt(inout interner, src, toks, nodes, nid)
             let calleeId: u32 = nd.firstChild
             if calleeId != NO_NODE && calleeId.toUsize() < nodes.len {
                 let cn3 = nodes[calleeId.toUsize()]
@@ -927,7 +1099,7 @@ func fxWalkBody(
                 let mutDiag: bool = false
                 if cn3.kind == NodeKind.FieldExpr {
                     if fxIsDiagMember(inout interner, src, toks, nodes, calleeId) {
-                        mutDirect |= EFF_DIAG
+                        mutDirect |= fxAttenuate(EFF_DIAG, callStrip)
                         mutDiag = true
                     }
                     mutNameSym = fxLastIdentSym(toks, cn3)
@@ -946,9 +1118,9 @@ func fxWalkBody(
                                     // Compiler runtime ABI: effects are
                                     // the declaration's own legacy set,
                                     // not unsandboxed user FFI.
-                                    mutDirect |= oldMaskToNew(calleeIt.declaredEff)
+                                    mutDirect |= fxAttenuate(oldMaskToNew(calleeIt.declaredEff), callStrip)
                                 } else if (calleeIt.fxFlags & FXF_HAS_USES) != 0 {
-                                    mutDirect |= calleeIt.fxUses
+                                    mutDirect |= fxAttenuate(calleeIt.fxUses, callStrip)
                                 } else {
                                     mutDirect |= EFF_FOREIGN
                                 }
@@ -961,6 +1133,7 @@ func fxWalkBody(
                                 prog.fxEdgeTo.push(calleeIdx)
                                 prog.fxEdgeTok.push(toks[cn3.firstTok].start)
                                 prog.fxEdgeLabel.push(label2)
+                                prog.fxEdgeStrip.push(callStrip)
                             }
                         }
                     }
@@ -1043,7 +1216,14 @@ func fxLeafBits(prog: SemaProgram, idx: u32): u64 {
     if idx.toUsize() >= prog.fxDirect.len() || idx.toUsize() >= prog.items.len() {
         return 0
     }
-    return prog.fxDirect.asSlice()[idx.toUsize()] | oldMaskToNew(prog.items.asSlice()[idx.toUsize()].declaredEff)
+    const it = prog.items.asSlice()[idx.toUsize()]
+    let bits: u64 = prog.fxDirect.asSlice()[idx.toUsize()] | oldMaskToNew(it.declaredEff)
+    // Sprint 47: `uses E` carries the effects-kind parameter's default set
+    // through the call graph (so callsite forbids gates see it).
+    if (it.fxFlags & FXF_PARAM_USES) != 0 {
+        bits = bits | it.fxUses
+    }
+    return bits
 }
 
 func fxEdgeLabelOf(prog: SemaProgram, from: u32, to: u32): u32 {
@@ -1217,11 +1397,17 @@ export func runFxGates(
             if f.toUsize() >= n || t.toUsize() >= n {
                 continue
             }
-            let tBits: u64 = inferred.asSlice()[t.toUsize()]
+            let tRaw: u64 = inferred.asSlice()[t.toUsize()]
+            let strip: u64 = if ei < prog.fxEdgeStrip.len() {
+                prog.fxEdgeStrip.asSlice()[ei]
+            } else {
+                0
+            }
+            const tBits: u64 = fxAttenuate(tRaw, strip)
             let fBits: u64 = inferred.asSlice()[f.toUsize()]
             let add: u64 = tBits ^ (tBits & fBits)
             if add != 0 {
-                let nv: u64 = inferred.asSlice()[f.toUsize()] | inferred.asSlice()[t.toUsize()]
+                let nv: u64 = fBits | tBits
                 let _ = inferred.set(f.toUsize(), nv)
                 changed = true
             }

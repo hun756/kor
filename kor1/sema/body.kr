@@ -34,6 +34,7 @@ import sema.bctx {
     SP_VARIANT,
     SP_WILD,
     SRes,
+    WithScope,
     aggregateOf,
     arrayLitCount,
     bindLocal,
@@ -65,6 +66,7 @@ import sema.bctx {
     enumVariantPayloadCount,
     enumVariantPayloadTy,
     enumVariantTotal,
+    modSym,
     fieldSpan,
     fieldTyByName,
     isContainerKind,
@@ -141,7 +143,19 @@ import sema.effects {
     EFF_IO,
     EFF_MAIN_THREAD,
     effectBit,
-    , fxCaptureModule, newMaskToOld, FXF_HAS_USES, FXF_PURE }
+    fxCaptureModule,
+    newMaskToOld,
+    oldMaskToNew,
+    channelOfName,
+    familyOfChannel,
+    lowestEffBit,
+    effNameOfBit,
+    providedOfHandlerSym,
+    CH_ALLOC,
+    CH_NONE,
+    FXF_HAS_USES,
+    FXF_PURE,
+}
 
 import sema.derive { DERIVE_JSON }
 
@@ -149,6 +163,8 @@ import sema.model {
     CAP_MOVE,
     CAP_REF_IN,
     CAP_REF_INOUT,
+    GENK_EFFECTS,
+    GEN_NO_DEFAULT,
     SemaProgram,
     boundIfaceOfItem,
     findTypeItem,
@@ -179,6 +195,7 @@ import sema.ty {
 import sema.units { isAffineUnit }
 
 import std.interner { Interner }
+import std.string { String }
 
 import std.list { List }
 
@@ -1141,6 +1158,26 @@ func walkExprNode(
             // (default rank 1000); the lock walk supplies it from the
             // application arity.
             let arityOk = got == expected.toU32()
+            if !arityOk && got < expected.toU32() {
+                let reqd: usize = 0
+                const genIt = c.items[e.typeName.toUsize()]
+                for gz in 0..genIt.genericCount {
+                    const gflat = genIt.genericStart + gz
+                    let gHasDef = false
+                    if gflat < prog.genKind.len() && prog.genKind.asSlice()[gflat] == GENK_EFFECTS {
+                        gHasDef = true
+                    }
+                    if gflat < prog.genDefaultSpec.len() && prog.genDefaultSpec.asSlice()[gflat] != GEN_NO_DEFAULT {
+                        gHasDef = true
+                    }
+                    if !gHasDef {
+                        reqd += 1
+                    }
+                }
+                if got >= reqd.toU32() {
+                    arityOk = true
+                }
+            }
             if !arityOk && got == 1 && expected == 2 && syncOwnerIs(c, e.typeName, c.mutexSym, c.mutexModSym) {
                 arityOk = true
             }
@@ -1975,6 +2012,61 @@ func finishCall(
     let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "dbg")) || (callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag"))
     if !callerFxDecl && !isFxBuiltin && (need & ~allowEff) != 0 {
         emitTok(inout c, .UnhandledEffect, it.nameSym, at)
+    }
+    // Sprint 47: `with` family closure. A call inside a handler block may
+    // not use an effect in the handler's closed family that the handler
+    // does not provide (E0277).
+    if c.withStack.len() > 0 {
+        const wCalleeUses: u64 = it.fxUses | oldMaskToNew(it.declaredEff) | oldMaskToNew(it.transEff)
+        if wCalleeUses != 0 {
+            const wsub = if callee.member != 0 {
+                callee.member
+            } else if callee.sym != 0 {
+                callee.sym
+            } else {
+                it.nameSym
+            }
+            for wi in 0..c.withStack.len() {
+                const sc = c.withStack.asSlice()[wi]
+                const closed = sc.family & (sc.family ^ sc.provided)
+                const denied = wCalleeUses & closed
+                if denied != 0 {
+                    let msg = String.new()
+                    msg.appendBytes("with handler family closed: callee '")
+                    msg.appendBytes(interner.resolve(wsub))
+                    msg.appendBytes("' uses '")
+                    msg.appendBytes(effNameOfBit(lowestEffBit(denied)))
+                    msg.appendBytes("' outside the provided subset")
+                    const msgSym = interner.intern(msg.asStr())
+                    (move msg).free()
+                    const tokAt = if at < c.toks.len {
+                        c.toks[at].start
+                    } else {
+                        0
+                    }
+                    const tokLen = if at < c.toks.len {
+                        c.toks[at].len.toU32()
+                    } else {
+                        0
+                    }
+                    const wDiag = SemaDiag {
+                        msgSym: msgSym,
+                        kind: .WithFamilyCapabilityDenied,
+                        modSym: modSym(c),
+                        subjectSym: wsub,
+                        tokStart: tokAt,
+                        tokLen: tokLen
+                    }
+                    if c.diagTop == c.diags.len() {
+                        c.diags.push(wDiag)
+                    } else {
+                        const _ = c.diags.set(c.diagTop, wDiag)
+                    }
+                    c.diagTop += 1
+                    break
+                }
+            }
+        }
     }
     const ty = if it.retTy == TY_NONE {
         TY_UNKNOWN
@@ -3632,6 +3724,138 @@ func walkScopeNode(
     return walkBlockNode(inout prog, inout interner, inout c, blockId)
 }
 
+// Sprint 47 (RFC-0003 §with): handler block. All handler expressions
+// are evaluated in the outer scope, then every binding closes its whole
+// effect family for the body. E0277 fires when a handler type cannot
+// serve its channel or a body call escapes the provided subset.
+func handlerNameSymOf(c: BCtx, ty: TyId): u32 {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        if n.data.toUsize() < c.items.len {
+            return c.items[n.data.toUsize()].nameSym
+        }
+    }
+    if n.kind == .Ptr {
+        const inner = poolGet(c, n.inner)
+        if inner.data.toUsize() < c.items.len {
+            return c.items[inner.data.toUsize()].nameSym
+        }
+    }
+    return 0
+}
+
+// Sprint 47: true when the expression is `<sym>.method(...)` or a bare
+// `<sym>` reference. Used by the with-alloc region escape check without
+// changing global borrow-root inference for str-returning methods.
+func exprRootsSym(c: BCtx, exprId: u32, sym: u32): bool {
+    if sym == 0 || exprId == NO_NODE || exprId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[exprId.toUsize()]
+    if n.kind == NodeKind.CallExpr {
+        const calleeId = firstChildOf(c.nodes, exprId)
+        if calleeId != NO_NODE && calleeId.toUsize() < c.nodes.len && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            const baseId = firstChildOf(c.nodes, calleeId)
+            if baseId != NO_NODE && baseId.toUsize() < c.nodes.len {
+                const bn = c.nodes[baseId.toUsize()]
+                if bn.kind == NodeKind.IdentExpr && bn.firstTok < c.toks.len && c.toks[bn.firstTok].sym == sym {
+                    return true
+                }
+            }
+        }
+    }
+    if n.kind == NodeKind.IdentExpr && n.firstTok < c.toks.len && c.toks[n.firstTok].sym == sym {
+        return true
+    }
+    return false
+}
+
+func walkWithBindingExpr(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    bindId: u32
+): EInfo ! Alloc {
+    const exprId = firstChildOf(c.nodes, bindId)
+    if exprId == NO_NODE {
+        return blankE()
+    }
+    return walkExprNode(inout prog, inout interner, inout c, exprId)
+}
+
+func walkWithNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32
+): SRes ! Alloc {
+    const kids = childList(c, stmtId)
+    defer {
+        (move kids).free()
+    }
+    let blockId: u32 = NO_NODE
+    if kids.len() > 0 {
+        const last = kids.asSlice()[kids.len() - 1]
+        if c.nodes[last.toUsize()].kind == NodeKind.Block {
+            blockId = last
+        }
+    }
+    const baseStack = c.withStack.len()
+    const baseRegion = c.regionSyms.len()
+    for bi in 0..kids.len() {
+        const bid = kids.asSlice()[bi]
+        if c.nodes[bid.toUsize()].kind != NodeKind.WithBinding {
+            continue
+        }
+        const bn = c.nodes[bid.toUsize()]
+        const nameTok = bn.firstTok
+        let nameSym: u32 = 0
+        if nameTok < c.toks.len && c.toks[nameTok].kind == TokKind.Ident {
+            nameSym = c.toks[nameTok].sym
+        }
+        const init = walkWithBindingExpr(inout prog, inout interner, inout c, bid)
+        const ch = if nameSym != 0 {
+            channelOfName(interner.resolve(nameSym))
+        } else {
+            CH_NONE
+        }
+        const hitSym = handlerNameSymOf(c, init.ty)
+        let prov = providedOfHandlerSym(inout interner, hitSym)
+        const fam = familyOfChannel(ch)
+        if ch == CH_NONE || prov == 0 || fam == 0 {
+            emitTok(inout c, .WithFamilyCapabilityDenied, nameSym, nameTok)
+            prov = 0
+        }
+        if nameSym != 0 && !strEqDiagFx(interner.resolve(nameSym)) {
+            const byteAt = if nameTok < c.toks.len {
+                c.toks[nameTok].start
+            } else {
+                0
+            }
+            bindLocal(inout c, nameSym, init.ty, true, init.prov, byteAt)
+        }
+        c.withStack.push(WithScope {
+                channel: ch,
+                family: fam,
+                provided: prov,
+                bindSym: nameSym,
+                handlerSym: init.sym,
+                tok: bn.firstTok,
+                regionBase: c.regionSyms.len()
+            })
+    }
+    let res = SRes { ty: TY_NONE, diverges: false }
+    if blockId != NO_NODE {
+        res = walkBlockNode(inout prog, inout interner, inout c, blockId)
+    }
+    c.withStack.truncate(baseStack)
+    c.regionSyms.truncate(baseRegion)
+    return res
+}
+
 func walkLockNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -3984,6 +4208,9 @@ func walkStmtNode(
     if kind == NodeKind.ScopeStmt {
         return walkScopeNode(inout prog, inout interner, inout c, stmtId)
     }
+    if kind == NodeKind.WithStmt {
+        return walkWithNode(inout prog, inout interner, inout c, stmtId)
+    }
     if kind == NodeKind.LockStmt {
         return walkLockNode(inout prog, inout interner, inout c, stmtId)
     }
@@ -4132,6 +4359,7 @@ func walkVarNode(
     let initTy = TY_UNKNOWN
     let initProv: Provenance = .Global
     let initId: u32 = NO_NODE
+    let initRootSym: u32 = 0
     let first = firstChildOf(c.nodes, stmtId)
     if first != NO_NODE && c.nodes[first.toUsize()].kind != NodeKind.TypeRef {
         initId = first
@@ -4150,6 +4378,7 @@ func walkVarNode(
         c.expectedFnTy = savedExpV
         initTy = init.ty
         initProv = init.prov
+        initRootSym = init.sym
         if isPinnedTy(c, init.ty) && !init.isFreshInit {
             emitTok(inout c, .MoveOfPinnedClass, nameSym, kwIdx)
         }
@@ -4228,6 +4457,30 @@ func walkVarNode(
     }
     const nameByte = c.toks[nameTok].start
     bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
+    // Sprint 47: propagate the with-alloc region taint through locals so
+    // `let s = arena.allocStr(...)` cannot be returned either.
+    if c.withStack.len() > 0 && (kindOf(c, ty) == .Ptr || kindOf(c, ty) == .Slice || kindOf(c, ty) == .Str || strLike(c, ty)) {
+        let tainted = false
+        for wi in 0..c.withStack.len() {
+            const scT = c.withStack.asSlice()[wi]
+            if scT.channel == CH_ALLOC {
+                if initRootSym != 0 && (initRootSym == scT.bindSym || initRootSym == scT.handlerSym) {
+                    tainted = true
+                }
+                if exprRootsSym(c, initId, scT.bindSym) || exprRootsSym(c, initId, scT.handlerSym) {
+                    tainted = true
+                }
+                for ri in 0..c.regionSyms.len() {
+                    if ri >= scT.regionBase && initRootSym != 0 && c.regionSyms.asSlice()[ri] == initRootSym {
+                        tainted = true
+                    }
+                }
+            }
+        }
+        if tainted {
+            c.regionSyms.push(nameSym)
+        }
+    }
     if annSpecIdx != 0xFFFFFFFF {
         const atIdx = findLocal(c, nameSym)
         if atIdx < c.locals.len() {
@@ -4263,6 +4516,31 @@ func walkReturnNode(
             emitTok(inout c, .TypeMismatch, 0, kwIdx)
         }
         const v = walkExprNode(inout prog, inout interner, inout c, exprId)
+        // Sprint 47: a pointer/slice/str tied to the enclosing with-alloc
+        // arena cannot escape the block (E0365); copy into an outer
+        // allocator instead.
+        if c.withStack.len() > 0 && (kindOf(c, v.ty) == .Ptr || kindOf(c, v.ty) == .Slice || kindOf(c, v.ty) == .Str || strLike(c, v.ty)) {
+            let esc = false
+            for wi in 0..c.withStack.len() {
+                const scE = c.withStack.asSlice()[wi]
+                if scE.channel == CH_ALLOC {
+                    if v.sym == scE.bindSym || v.sym == scE.handlerSym {
+                        esc = true
+                    }
+                    if exprRootsSym(c, exprId, scE.bindSym) || exprRootsSym(c, exprId, scE.handlerSym) {
+                        esc = true
+                    }
+                    for ri in 0..c.regionSyms.len() {
+                        if ri >= scE.regionBase && c.regionSyms.asSlice()[ri] == v.sym {
+                            esc = true
+                        }
+                    }
+                }
+            }
+            if esc {
+                emitTok(inout c, .RegionEscapeViolation, v.sym, kwIdx)
+            }
+        }
         if c.fnRetTy == TY_UNKNOWN {
             c.fnRetTy = v.ty
         }
@@ -5590,7 +5868,9 @@ export func checkModuleBodies(
         propItemIdxs: propItemIdxs,
         loopLbl: List<u32>.new(),
         loopBrkTy: List<u32>.new(),
-        expectedFnTy: TY_NONE
+        expectedFnTy: TY_NONE,
+        withStack: List<WithScope>.withCapacity(4),
+        regionSyms: List<u32>.withCapacity(8)
     }
     defer {
         (move ctx).free()
