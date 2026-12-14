@@ -9,5 +9,7 @@
 //! addresses are narrowed with `i32.wrap_i64` at the memory boundary.
 
 pub(crate) mod encode;
+pub(crate) mod lower;
 pub(crate) mod runtime;
 
+pub(crate) use lower::{WasmMode, build_wasm};
