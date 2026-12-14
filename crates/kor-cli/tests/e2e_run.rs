@@ -1477,14 +1477,16 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     let ws_stdout = String::from_utf8_lossy(&ws.stdout);
     let ws_tokens = ws_stdout.split_whitespace().collect::<Vec<_>>();
     assert_eq!(ws_tokens.first(), Some(&"KOR1_WS_OK"), "{ws_stdout}");
-    // Eleven layers since the `lsp` layer joined; sixteen ceilings are the eight
-    // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
+    // Eleven layers since the `lsp` layer joined; fifteen ceilings are the
+    // seven `-Io -Fs` layers (syntax, hir, ws, sema, query, kir, fmt) plus
+    // the std layer's `-Io` (Sprint 45: std.fs needs the Fs effect).
     assert_eq!(ws_tokens.get(1), Some(&"11"), "{ws_stdout}");
     // 58 since std.sim (Sprint 41 deterministic SimScheduler) joined
     // the std layer manifest; 61 since the three bind modules joined
-    // the app layer in Sprint 42.
-    assert_eq!(ws_tokens.get(2), Some(&"61"), "{ws_stdout}");
-    assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
+    // the app layer in Sprint 42; 65 since std.path/std.fs/std.time/
+    // std.arena joined the std layer in Sprint 45.
+    assert_eq!(ws_tokens.get(2), Some(&"65"), "{ws_stdout}");
+    assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
     let missing = Command::new(&exe)
