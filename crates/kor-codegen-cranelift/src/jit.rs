@@ -41,6 +41,14 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     // bind to (kor1/bind/thunk.kr declares them without `! Alloc`).
     builder.symbol("kor_kabi_alloc", kor_rt_alloc as *const () as *const u8);
     builder.symbol("kor_kabi_free", kor_rt_free as *const () as *const u8);
+    // Sprint 44: panic/trap report entry (kor1 kir emits calls to it).
+    builder.symbol("kor_rt_trap_at", kor_rt_trap_at as *const () as *const u8);
+    // Sprint 44: test-harness stdout alias (harness source declares
+    // this name to avoid clashing with a user sys.rt import).
+    builder.symbol(
+        "kor_test_write_stdout",
+        kor_rt_write_stdout as *const () as *const u8,
+    );
     builder.symbol(
         "kor_alloc_aligned",
         kor_alloc_aligned as *const () as *const u8,
@@ -231,6 +239,57 @@ unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
     };
     // SAFETY: `ptr` was allocated with `layout` and is not used afterwards.
     unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+/// Sprint 44: runtime panic/trap report. Prints one clean stderr line
+/// (`kor panic[T<code>]: <reason> at <file>:<line>:<col> in <fn>`),
+/// flushes, then exits 101. JIT callers reach this through the symbol
+/// table; `kor test` runs JIT in a child process precisely so this
+/// exit cannot take the runner down with it.
+unsafe extern "C" fn kor_rt_trap_at(
+    code: u32,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+    fn_ptr: *const u8,
+    fn_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    let reason_static = match code {
+        1 => "assertion failed",
+        2 => "unwrap on null Option",
+        3 => "index out of bounds",
+        4 => "integer overflow",
+        5 => "division by zero",
+        6 => "explicit panic",
+        _ => "runtime trap",
+    };
+    // SAFETY: the caller passes valid UTF-8 slices or zero lengths.
+    let msg = if msg_len > 0 && !msg_ptr.is_null() {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(msg_ptr, msg_len)) }
+    } else {
+        reason_static
+    };
+    // SAFETY: same contract as `msg`.
+    let func = if fn_len > 0 && !fn_ptr.is_null() {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(fn_ptr, fn_len)) }
+    } else {
+        "<unknown>"
+    };
+    if file_len > 0 && !file_ptr.is_null() {
+        // SAFETY: same contract as `msg`.
+        let file = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(file_ptr, file_len))
+        };
+        eprintln!("kor panic[T{code}]: {msg} at {file}:{line}:{col} in {func}");
+    } else {
+        eprintln!("kor panic[T{code}]: {msg} at <unknown> in {func}");
+    }
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    std::process::exit(101);
 }
 
 /// Aligned-allocation aliases with the `(size, align)` ABI. `std::alloc::Layout`
@@ -1009,6 +1068,53 @@ pub unsafe extern "C" fn kor_kabi_alloc(bytes: usize, align: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn kor_kabi_free(ptr: *mut u8, bytes: usize, align: usize) {
     unsafe { kor_rt_free(ptr, bytes, align) }
+}
+
+// Sprint 44: runtime panic/trap report (stderr line, then exit 101).
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_trap_at(
+    code: u32,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+    fn_ptr: *const u8,
+    fn_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    let reason_static = match code {
+        1 => "assertion failed",
+        2 => "unwrap on null Option",
+        3 => "index out of bounds",
+        4 => "integer overflow",
+        5 => "division by zero",
+        6 => "explicit panic",
+        _ => "runtime trap",
+    };
+    let msg = if msg_len > 0 && !msg_ptr.is_null() {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(msg_ptr, msg_len)) }
+    } else {
+        reason_static
+    };
+    let func = if fn_len > 0 && !fn_ptr.is_null() {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(fn_ptr, fn_len)) }
+    } else {
+        "<unknown>"
+    };
+    if file_len > 0 && !file_ptr.is_null() {
+        let file = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(file_ptr, file_len)) };
+        eprintln!("kor panic[T{code}]: {msg} at {file}:{line}:{col} in {func}");
+    } else {
+        eprintln!("kor panic[T{code}]: {msg} at <unknown> in {func}");
+    }
+    let _ = std::io::stderr().flush();
+    std::process::exit(101);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_test_write_stdout(ptr: *const u8, len: usize) {
+    unsafe { kor_rt_write_stdout(ptr, len) }
 }
 
 #[no_mangle]

@@ -93,9 +93,11 @@ impl FunctionLowerer<'_, '_, '_> {
                     self.builder
                         .ins()
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
-                self.builder
-                    .ins()
-                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                self.emit_cond_trap(
+                    out_of_bounds,
+                    crate::lower::TRAP_CODE_BOUNDS,
+                    TrapCode::HEAP_OUT_OF_BOUNDS,
+                );
                 Ok(NodeOutcome {
                     values: vec![LoweredVal::Void; results.len()],
                     terminated: false,
@@ -123,9 +125,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 };
                 let bad_end = self.builder.ins().icmp(end_cc, end, len);
                 let out_of_bounds = self.builder.ins().bor(bad_order, bad_end);
-                self.builder
-                    .ins()
-                    .trapnz(out_of_bounds, TrapCode::HEAP_OUT_OF_BOUNDS);
+                self.emit_cond_trap(
+                    out_of_bounds,
+                    crate::lower::TRAP_CODE_BOUNDS,
+                    TrapCode::HEAP_OUT_OF_BOUNDS,
+                );
                 Ok(NodeOutcome {
                     values: vec![LoweredVal::Void; results.len()],
                     terminated: false,

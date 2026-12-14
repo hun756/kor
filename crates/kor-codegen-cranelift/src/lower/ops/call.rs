@@ -25,6 +25,8 @@ impl FunctionLowerer<'_, '_, '_> {
                     .ok()
                     .and_then(TrapCode::user)
                     .unwrap_or(TrapCode::INTEGER_OVERFLOW);
+                // Sprint 44: report with the enclosing lambda name first.
+                self.emit_trap_at_call(u32::from(*code));
                 self.builder.ins().trap(trap_code);
                 Ok(NodeOutcome {
                     values: vec![LoweredVal::Void; results.len()],

@@ -133,9 +133,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 } else {
                     return Err(unsupported_integer_op("AddExact", &ty));
                 };
-                self.builder
-                    .ins()
-                    .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+                self.emit_cond_trap(
+                    overflow,
+                    crate::lower::TRAP_CODE_OVERFLOW,
+                    TrapCode::INTEGER_OVERFLOW,
+                );
                 value
             }
             KirOp::SubExact(..) => {
@@ -146,9 +148,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 } else {
                     return Err(unsupported_integer_op("SubExact", &ty));
                 };
-                self.builder
-                    .ins()
-                    .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+                self.emit_cond_trap(
+                    overflow,
+                    crate::lower::TRAP_CODE_OVERFLOW,
+                    TrapCode::INTEGER_OVERFLOW,
+                );
                 value
             }
             KirOp::MulExact(..) => {
@@ -159,9 +163,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 } else {
                     return Err(unsupported_integer_op("MulExact", &ty));
                 };
-                self.builder
-                    .ins()
-                    .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+                self.emit_cond_trap(
+                    overflow,
+                    crate::lower::TRAP_CODE_OVERFLOW,
+                    TrapCode::INTEGER_OVERFLOW,
+                );
                 value
             }
             KirOp::AddWrap(..) => self.builder.ins().iadd(lhs, rhs),
@@ -298,9 +304,13 @@ impl FunctionLowerer<'_, '_, '_> {
         clif: Type,
         remainder: bool,
     ) -> Result<Value, CodegenError> {
-        self.builder
-            .ins()
-            .trapz(rhs, TrapCode::INTEGER_DIVISION_BY_ZERO);
+        let zero_clif = self.builder.ins().iconst(clif, 0);
+        let rhs_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero_clif);
+        self.emit_cond_trap(
+            rhs_zero,
+            crate::lower::TRAP_CODE_DIV_ZERO,
+            TrapCode::INTEGER_DIVISION_BY_ZERO,
+        );
         if is_signed(ty) {
             let bits = self.bits_for_type(ty);
             if bits > 0 {
@@ -314,9 +324,11 @@ impl FunctionLowerer<'_, '_, '_> {
                 let lhs_min = self.builder.ins().icmp(IntCC::Equal, lhs, min_value);
                 let rhs_neg_one = self.builder.ins().icmp(IntCC::Equal, rhs, neg_one);
                 let overflow = self.builder.ins().band(lhs_min, rhs_neg_one);
-                self.builder
-                    .ins()
-                    .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+                self.emit_cond_trap(
+                    overflow,
+                    crate::lower::TRAP_CODE_OVERFLOW,
+                    TrapCode::INTEGER_OVERFLOW,
+                );
             }
             Ok(if remainder {
                 self.builder.ins().srem(lhs, rhs)
@@ -489,9 +501,11 @@ impl FunctionLowerer<'_, '_, '_> {
             self.builder
                 .ins()
                 .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, width);
-        self.builder
-            .ins()
-            .trapnz(out_of_range, TrapCode::INTEGER_OVERFLOW);
+        self.emit_cond_trap(
+            out_of_range,
+            crate::lower::TRAP_CODE_OVERFLOW,
+            TrapCode::INTEGER_OVERFLOW,
+        );
         let value = match op {
             KirOp::ShlExact(..) => self.builder.ins().ishl(lhs, rhs),
             KirOp::ShrExact(..) if is_signed(&ty) => self.builder.ins().sshr(lhs, rhs),

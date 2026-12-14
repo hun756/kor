@@ -238,6 +238,7 @@ import kir.emit {
     resultUnwrapErr,
     resultUnwrapOk,
     rodataAddr,
+    rodataDelta,
     rodataDeltaBytes,
     rodataSlice,
     rodataStringLit,
@@ -3562,6 +3563,8 @@ func lowerIndexSliceNode(
             ut,
             true, mv)
         const idxV = coerce(inout m, inout c, idxE, ut)
+        let inBounds = cmpOp(inout m, inout c, KOP_CMP_SLT, idxV, baseLen)
+        let _bg = emitTrapGuardValue(inout m, inout c, inout interner, mv, nodeId, inBounds, TRAP_BOUNDS, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
         boundsCheck(inout m, inout c, idxV, baseLen)
         const ep = elemPtr(inout m, inout c, basePtr, idxV, isMut)
         if isAggregateKir(m, elem) || typeTagOf(m, elem) == KTY_ARRAY {
@@ -4258,6 +4261,8 @@ func lowerOptChainNode(
                 utI,
                 true, mv)
             let idxV = coerce(inout m, inout c, idxE, utI)
+            let inBoundsI = cmpOp(inout m, inout c, KOP_CMP_SLT, idxV, baseLenI)
+            let _bg2 = emitTrapGuardValue(inout m, inout c, inout interner, mv, idxId, inBoundsI, TRAP_BOUNDS, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
             boundsCheck(inout m, inout c, idxV, baseLenI)
             let ep = elemPtr(inout m, inout c, basePtrI, idxV, mutI)
             resTy = elemI
@@ -8144,6 +8149,260 @@ func bytesOfStr(s: Str): List<u8> ! Alloc {
     return out
 }
 
+// Sprint 44: trap diagnostics. `kor_rt_trap_at` reports the exact
+// `file:line:col` of the trapping construct; the gamma guard below
+// routes the failure edge through the report call + KOP_TRAP while
+// the ok edge carries the original value untouched.
+meta const TRAP_LINE_SHIFT: u32 = 32
+meta const TRAP_COL_MASK: u64 = 0xFFFFFFFF
+
+func trapLineColPacked(mv: ModView, nodeId: u32): u64 {
+    if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
+        return 0
+    }
+    const node = mv.nodes[nodeId.toUsize()]
+    if node.firstTok >= mv.toks.len {
+        return 0
+    }
+    const start = mv.toks[node.firstTok].start
+    let line: u64 = 1
+    let lineStart: u64 = 0
+    let i: usize = 0
+    while i < start && i < mv.src.len {
+        if mv.src[i] == b'\n' {
+            line += 1
+            lineStart = (i + 1).toU64()
+        }
+        i += 1
+    }
+    const col: u64 = start.toU64() - lineStart + 1
+    return (line << TRAP_LINE_SHIFT.toU64()) | col
+}
+
+func trapExternIdx(inout m: KirModule, inout c: LCtx, inout interner: Interner): u32 ! Alloc {
+    let nameSym = interner.intern("kor_rt_trap_at")
+    let found = m.externFind(nameSym)
+    if found != NONE_INDEX {
+        return found
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(c.kState)
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    rs.push(voidOf(c))
+    rs.push(c.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    return m.externIntern(nameSym, sig, KCC_C)
+}
+
+func emitTrapAtCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32
+) ! Alloc {
+    let idx: u32 = trapExternIdx(inout m, inout c, inout interner)
+    if idx == NONE_INDEX {
+        return
+    }
+    let u32Ty = scalarOf(c, KTY_U32)
+    let ut = usizeOf(c)
+    let filePtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let fileLen: u32 = constInt(inout m, inout c, ut, 0, 0)
+    if c.modIdx.toUsize() < c.meta.modPaths.len() {
+        let psym = c.meta.modPaths.asSlice()[c.modIdx.toUsize()]
+        if psym != 0 {
+            let ftext = interner.resolve(psym)
+            let didx = rodataDelta(inout m, inout interner, ftext)
+            if didx != NO_VAL {
+                filePtr = rodataAddr(inout m, inout c, didx)
+                fileLen = constInt(inout m, inout c, ut, ftext.len.toU64(), 0)
+            }
+        }
+    }
+    let fnPtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let fnLen: u32 = constInt(inout m, inout c, ut, 0, 0)
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.items.len {
+        let nsym = c.items[c.slots.curItem.toUsize()].nameSym
+        if nsym != 0 {
+            let ntext = interner.resolve(nsym)
+            // Key the delta with a control-byte prefix: a bare fn-name
+            // delta would collide with the function's own symbol.
+            let kb = StrBuf.new()
+            defer {
+                (move kb).free()
+            }
+            kb.pushByte(1)
+            kb.pushStr(ntext)
+            let didx2 = rodataDeltaBytes(inout m, inout interner, kb.asStr(), bytesOfStr(ntext))
+            if didx2 != NO_VAL {
+                fnPtr = rodataAddr(inout m, inout c, didx2)
+                fnLen = constInt(inout m, inout c, ut, ntext.len.toU64(), 0)
+            }
+        }
+    }
+    let packed = trapLineColPacked(mv, nodeId)
+    let line = ((packed >> TRAP_LINE_SHIFT.toU64()) & TRAP_COL_MASK).toU32()
+    let col = (packed & TRAP_COL_MASK).toU32()
+    let useMsgPtr: u32 = if msgPtr != NO_VAL {
+        msgPtr
+    } else {
+        nullPtr(inout m, inout c, u8Of(c), false)
+    }
+    let useMsgLen: u32 = if msgLen != NO_VAL {
+        msgLen
+    } else {
+        constInt(inout m, inout c, ut, 0, 0)
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(constInt(inout m, inout c, u32Ty, code.toU64(), 0))
+    args.push(filePtr)
+    args.push(fileLen)
+    args.push(constInt(inout m, inout c, u32Ty, line.toU64(), 0))
+    args.push(constInt(inout m, inout c, u32Ty, col.toU64(), 0))
+    args.push(fnPtr)
+    args.push(fnLen)
+    args.push(useMsgPtr)
+    args.push(useMsgLen)
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Conditional trap guard: when `condTrue` holds the ok value flows
+// through untouched; otherwise the trap branch reports via
+// `kor_rt_trap_at` and terminates with KOP_TRAP.
+func emitTrapGuardValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    condTrue: u32,
+    code: u32,
+    ty: u32,
+    okVal: u32,
+    msgPtr: u32,
+    msgLen: u32
+): EVal ! Alloc {
+    const st0 = c.state
+    const scope = bindScope(c)
+    const okReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, okReg, okVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const trapReg = beginStateRegion(inout m, inout c)
+    emitTrapAtCall(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen)
+    emitTrap(inout m, inout c, code)
+    setResults2(inout m, trapReg, zeroOf(inout m, inout c, ty), c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    ownedStateDegradeAll(inout c)
+    const g = gammaTy(inout m, inout c, condTrue, st0, okReg, trapReg, ty)
+    c.state = valOf(inout m, g, 1)
+    return valE(ty, valOf(inout m, g, 0))
+}
+
+func lowerTrapBuiltin(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    name: Str,
+    argListId: u32,
+    want: u32, mv: ModView): EVal ! Alloc {
+    let a0 = if argListId != NO_NODE {
+        firstChildOf(mv.nodes, argListId)
+    } else {
+        NO_NODE
+    }
+    let a0v = if a0 != NO_NODE {
+        argValueOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1 = if a0 != NO_NODE {
+        nextSiblingOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1v = if a1 != NO_NODE {
+        argValueOf(mv.nodes, a1)
+    } else {
+        NO_NODE
+    }
+    if strEq(name, "panic") {
+        let msgPtr: u32 = NO_VAL
+        let msgLen: u32 = NO_VAL
+        if a0v != NO_NODE {
+            let mvE = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
+            if mvE.v != NO_VAL && typeTagOf(m, mvE.ty) == KTY_SLICE {
+                msgPtr = slicePtr(inout m, inout c, mvE.v)
+                msgLen = sliceLen(inout m, inout c, mvE.v)
+            }
+        }
+        emitTrapAtCall(inout m, inout c, inout interner, mv, argListId, TRAP_PANIC, msgPtr, msgLen)
+        emitTrap(inout m, inout c, TRAP_PANIC)
+        let tty: u32 = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+        return valE(tty, zeroOf(inout m, inout c, tty))
+    }
+    if strEq(name, "assert") || strEq(name, "assertMsg") {
+        if a0v == NO_NODE {
+            return valE(voidOf(c), c.voidVal)
+        }
+        let ce = lowerExprNode(inout m, inout c, inout interner, a0v, boolOf(c), true, mv)
+        let cv = coerce(inout m, inout c, ce, boolOf(c))
+        let msgPtr2: u32 = NO_VAL
+        let msgLen2: u32 = NO_VAL
+        if strEq(name, "assertMsg") && a1v != NO_NODE {
+            let me = lowerExprNode(inout m, inout c, inout interner, a1v, NO_TY, true, mv)
+            if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
+                msgPtr2 = slicePtr(inout m, inout c, me.v)
+                msgLen2 = sliceLen(inout m, inout c, me.v)
+            }
+        }
+        let _g = emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, cv, TRAP_ASSERT, voidOf(c), c.voidVal, msgPtr2, msgLen2)
+        return valE(voidOf(c), c.voidVal)
+    }
+    // expectEq(actual, expected): scalar equality or a no-op.
+    if a0v != NO_NODE && a1v != NO_NODE {
+        let ea = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
+        let eb = lowerExprNode(inout m, inout c, inout interner, a1v, NO_TY, true, mv)
+        if ea.ty != NO_TY && ea.v != NO_VAL && eb.v != NO_VAL && !isAggregateKir(m, ea.ty) && typeTagOf(m, ea.ty) != KTY_SLICE && typeTagOf(m, ea.ty) != KTY_OPTION && typeTagOf(m, ea.ty) != KTY_RESULT {
+            let bv = coerce(inout m, inout c, eb, ea.ty)
+            let eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ea.v, bv)
+            let _g2 = emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, eq, TRAP_ASSERT, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
+        }
+    }
+    return valE(voidOf(c), c.voidVal)
+}
+
 func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -8177,17 +8436,33 @@ func lowerCallNode(
         }
         // Sprint 37: Option::unwrap() is a builtin with no item method;
         // without this intercept it degenerates to zeroOf(want).
-        if strEq(interner.resolve(callee.member), "unwrap") && callee.v != NO_VAL {
-            let optTyU = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_OPTION {
+        // Sprint 44: the receiver type is recovered from the value
+        // itself when the walked callee type is vague (annotated or
+        // call-result receivers), and a place receiver is loaded —
+        // the none arm now traps with file:line:col diagnostics.
+        if strEq(interner.resolve(callee.member), "unwrap") {
+            let optTyU: u32 = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_OPTION {
                 callee.ty
             } else if callee.placeTy != NO_TY && typeTagOf(m, callee.placeTy) == KTY_OPTION {
                 callee.placeTy
             } else {
                 NO_TY
             }
-            if optTyU != NO_TY {
+            let recvVal: u32 = callee.v
+            if optTyU == NO_TY && recvVal != NO_VAL {
+                let vt2 = valueType(m, recvVal)
+                if vt2 != NO_TY && typeTagOf(m, vt2) == KTY_OPTION {
+                    optTyU = vt2
+                }
+            }
+            if optTyU != NO_TY && recvVal == NO_VAL && callee.ptr != NO_VAL {
+                recvVal = memLoad(inout m, inout c, callee.ptr, optTyU)
+            }
+            if optTyU != NO_TY && recvVal != NO_VAL {
                 let innerU = optInnerOf(m, optTyU)
-                return valE(innerU, optionUnwrap(inout m, inout c, callee.v))
+                let payloadU = optionUnwrap(inout m, inout c, recvVal)
+                let isSomeU = optionIsSome(inout m, inout c, recvVal)
+                return emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, isSomeU, TRAP_UNWRAP, innerU, payloadU, NO_VAL, NO_VAL)
             }
         }
         // Slice/array `len()` and slice `ptr()` are builtins, not item
@@ -8753,6 +9028,14 @@ func lowerCallNode(
         item = findFuncItem(c, callee.sym)
     }
     if item == NO_ITEM {
+        // Sprint 44: trap builtins recognized by name when no user
+        // item resolves (assert/assertMsg/panic/expectEq).
+        if callee.sym != 0 {
+            let tname = interner.resolve(callee.sym)
+            if strEq(tname, "assert") || strEq(tname, "assertMsg") || strEq(tname, "panic") || strEq(tname, "expectEq") {
+                return lowerTrapBuiltin(inout m, inout c, inout interner, tname, argListId, want, mv)
+            }
+        }
         return valE(want, zeroOf(inout m, inout c, want))
     }
     let freeMonoMIdx = NONE_MONO
