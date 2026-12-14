@@ -206,7 +206,9 @@ func korTypeOf(model: KabiModel, interner: Interner, tyIdx: u32, depth: u32): St
 
 // Boundary (C-facing) kor type of one model type: structs and handles
 // cross as pointers, str crosses as the KabiKorStr value struct.
-func bTypeOf(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+// Sprint 44: scalar/enum/ptr `inout` also crosses as a pointer so the
+// thunk reads the caller's slot and writes the result back.
+func bTypeOf(model: KabiModel, interner: Interner, tyIdx: u32, mode: KabiParamMode): String ! Alloc {
     let k: KabiTypeKind = thKindOf(model, tyIdx)
     if k == KabiTypeKind.StructRef {
         let nm = thStructName(model, interner, thElemOf(model, tyIdx))
@@ -221,6 +223,14 @@ func bTypeOf(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
     }
     if k == KabiTypeKind.Str {
         return thOwned("KabiKorStr")
+    }
+    if mode == KabiParamMode.Inout {
+        let inner = korTypeOf(model, interner, tyIdx, 0)
+        let out = String.new()
+        out.appendBytes(inner.asStr())
+        out.appendBytes("*")
+        (move inner).free()
+        return move out
     }
     return korTypeOf(model, interner, tyIdx, 0)
 }
@@ -412,6 +422,99 @@ func appFieldWrite(
     (move ft).free()
 }
 
+// Sprint 44: model-side zeroability (mirrors semaZeroable).
+func modelZeroable(model: KabiModel, tyIdx: u32, depth: u32): bool {
+    if depth > KABI_MAX_DEPTH {
+        return false
+    }
+    let k: KabiTypeKind = thKindOf(model, tyIdx)
+    switch k {
+        .Bool => return true
+        .I8 => return true
+        .I16 => return true
+        .I32 => return true
+        .I64 => return true
+        .Isize => return true
+        .U8 => return true
+        .U16 => return true
+        .U32 => return true
+        .U64 => return true
+        .Usize => return true
+        .F32 => return true
+        .F64 => return true
+        .Str => return true
+        .PtrMut => return true
+        .PtrRo => return true
+        .EnumRef => {
+            let e2: u32 = thElemOf(model, tyIdx)
+            if e2.toUsize() < model.enumVariantCounts.len() {
+                return model.enumVariantCounts.asSlice()[e2.toUsize()] > 0
+            }
+            return false
+        }
+        .StructRef => {
+            let s2: u32 = thElemOf(model, tyIdx)
+            if s2.toUsize() >= model.structFieldCounts.len() {
+                return false
+            }
+            let fs2: u32 = model.structFieldStarts.asSlice()[s2.toUsize()]
+            let fc2: u32 = model.structFieldCounts.asSlice()[s2.toUsize()]
+            for fj in fs2..(fs2 + fc2) {
+                if !modelZeroable(model, model.fields.asSlice()[fj.toUsize()].tyIdx, depth + 1) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+func appModelZeroExpr(inout out: String, model: KabiModel, interner: Interner, tyIdx: u32) ! Alloc {
+    let k: KabiTypeKind = thKindOf(model, tyIdx)
+    if k == KabiTypeKind.PtrMut || k == KabiTypeKind.PtrRo {
+        let inner = korTypeOf(model, interner, thElemOf(model, tyIdx), 0)
+        out.appendBytes("raw {\n        ptrNull<")
+        out.appendBytes(inner.asStr())
+        out.appendBytes(">()\n    }")
+        (move inner).free()
+        return
+    }
+    if k == KabiTypeKind.EnumRef {
+        let e3: u32 = thElemOf(model, tyIdx)
+        let nm3 = thEnumName(model, interner, e3)
+        out.appendBytes(nm3.asStr())
+        out.appendBytes(".")
+        let vs3: u32 = model.enumVariantStarts.asSlice()[e3.toUsize()]
+        let vnm3 = thNm(interner, model.enumVariants.asSlice()[vs3.toUsize()])
+        out.appendBytes(vnm3.asStr())
+        (move vnm3).free()
+        (move nm3).free()
+        return
+    }
+    if k == KabiTypeKind.StructRef {
+        let nm4 = thStructName(model, interner, thElemOf(model, tyIdx))
+        out.appendBytes("__kabi_zero_")
+        out.appendBytes(nm4.asStr())
+        out.appendBytes("()")
+        (move nm4).free()
+        return
+    }
+    if k == KabiTypeKind.Bool {
+        out.appendBytes("false")
+        return
+    }
+    if k == KabiTypeKind.F32 || k == KabiTypeKind.F64 {
+        out.appendBytes("0.0")
+        return
+    }
+    if k == KabiTypeKind.Str {
+        out.appendBytes("\"\"")
+        return
+    }
+    out.appendBytes("0")
+}
+
 func genStructHelpers(inout s: String, model: KabiModel, interner: Interner, si: u32) ! Alloc {
     let nm = thStructName(model, interner, si)
     let fs: u32 = model.structFieldStarts.asSlice()[si.toUsize()]
@@ -460,6 +563,36 @@ func genStructHelpers(inout s: String, model: KabiModel, interner: Interner, si:
         (move vexpr).free()
     }
     s.appendBytes("}\n\n")
+    // Sprint 44: zero-value helper for custom-init handle fills.
+    let zeroOk: bool = true
+    for fj in fs..(fs + fc) {
+        if !modelZeroable(model, model.fields.asSlice()[fj.toUsize()].tyIdx, 0) {
+            zeroOk = false
+        }
+    }
+    if zeroOk {
+        s.appendBytes("func __kabi_zero_")
+        s.appendBytes(nm.asStr())
+        s.appendBytes("(): ")
+        s.appendBytes(nm.asStr())
+        s.appendBytes(" {\n    return ")
+        s.appendBytes(nm.asStr())
+        s.appendBytes(" {\n")
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let fname = thNm(interner, fld.nameSym)
+            s.appendBytes("        ")
+            s.appendBytes(fname.asStr())
+            s.appendBytes(": ")
+            (move fname).free()
+            appModelZeroExpr(inout s, model, interner, fld.tyIdx)
+            if fj + 1 < fs + fc {
+                s.appendBytes(",")
+            }
+            s.appendBytes("\n")
+        }
+        s.appendBytes("    }\n}\n\n")
+    }
     (move nm).free()
 }
 
@@ -510,39 +643,30 @@ func handleFieldOffsets(
 }
 
 func handleInitParamCount(prog: SemaProgram, inout interner: Interner, itemIdx: u32): u32 ! Alloc {
-    let initSym = interner.intern("__init")
-    for i in 0..prog.items.len() {
-        let cand = prog.items.asSlice()[i]
-        if cand.ownerItemIdx == itemIdx && cand.nameSym == initSym {
-            return cand.paramCount
-        }
+    let initIdx: u32 = handleInitItemIdx(prog, inout interner, itemIdx)
+    if initIdx == KABI_NONE_U32 {
+        return KABI_NONE_U32
     }
-    return KABI_NONE_U32
+    return prog.items.asSlice()[initIdx.toUsize()].paramCount
 }
 
-// Append one field-read binding line (`let kp_fN: T = ...`) for a
-// class field read from kp_ptr at byte offset.
-func appHandleFieldRead(
+// Append one field-read expression for a class field read from
+// kp_ptr at byte offset (no trailing newline; callers add their own).
+func appHandleReadExpr(
     inout out: String,
     prog: SemaProgram,
     interner: Interner,
     fldTy: u32,
-    offset: u32,
-    idx: u32
+    offset: u32
 ) ! Alloc {
     let ft = semaKorType(prog, interner, fldTy, 0)
     let node = prog.pool.get(fldTy)
-    out.appendBytes("    let kp_f")
-    thAppU32(inout out, idx)
-    out.appendBytes(": ")
-    out.appendBytes(ft.asStr())
-    out.appendBytes(" = ")
     if node.kind == TyKind.Str {
         out.appendBytes("raw {\n        ptrSlice<u8>(ptrRead<u8*>(ptrCast<u8*>(ptrAdd(ptrCast<u8>(kp_ptr), ")
         thAppU32(inout out, offset)
         out.appendBytes("))), ptrRead<usize>(ptrCast<usize>(ptrAdd(ptrCast<u8>(kp_ptr), ")
         thAppU32(inout out, offset + KABI_PTR_BYTES.toU32())
-        out.appendBytes("))))\n    }\n")
+        out.appendBytes("))))\n    }")
     } else if node.kind == TyKind.Aggregate {
         let ownerIdx = node.data.toUsize()
         let subKind: HirItemKind = if ownerIdx < prog.items.len() {
@@ -557,13 +681,13 @@ func appHandleFieldRead(
             out.appendBytes(ft.asStr())
             out.appendBytes(">(ptrAdd(ptrCast<u8>(kp_ptr), ")
             thAppU32(inout out, offset)
-            out.appendBytes(")))\n")
+            out.appendBytes(")))")
         } else {
             out.appendBytes("__kabi_make_")
             out.appendBytes(ft.asStr())
             out.appendBytes("(ptrRead<u8*>(ptrCast<u8*>(ptrAdd(ptrCast<u8>(kp_ptr), ")
             thAppU32(inout out, offset)
-            out.appendBytes("))))\n")
+            out.appendBytes("))))")
         }
     } else {
         out.appendBytes("raw {\n        ptrRead<")
@@ -572,9 +696,154 @@ func appHandleFieldRead(
         out.appendBytes(ft.asStr())
         out.appendBytes(">(ptrAdd(ptrCast<u8>(kp_ptr), ")
         thAppU32(inout out, offset)
-        out.appendBytes(")))\n    }\n")
+        out.appendBytes(")))\n    }")
     }
     (move ft).free()
+}
+
+// Append one field-read binding line (`let kp_fN: T = ...`) for a
+// class field read from kp_ptr at byte offset.
+func appHandleFieldRead(
+    inout out: String,
+    prog: SemaProgram,
+    interner: Interner,
+    fldTy: u32,
+    offset: u32,
+    idx: u32
+) ! Alloc {
+    let ft = semaKorType(prog, interner, fldTy, 0)
+    out.appendBytes("    let kp_f")
+    thAppU32(inout out, idx)
+    out.appendBytes(": ")
+    out.appendBytes(ft.asStr())
+    out.appendBytes(" = ")
+    (move ft).free()
+    appHandleReadExpr(inout out, prog, interner, fldTy, offset)
+    out.appendBytes("\n")
+}
+
+func semaZeroable(prog: SemaProgram, ty: u32, depth: u32): bool {
+    if depth > KABI_MAX_DEPTH || ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    let node = prog.pool.get(ty)
+    if node.kind == TyKind.Ptr {
+        return true
+    }
+    if node.kind == TyKind.Aggregate {
+        let ownerIdx = node.data.toUsize()
+        if ownerIdx >= prog.items.len() {
+            return false
+        }
+        let owner = prog.items.asSlice()[ownerIdx]
+        if owner.kind == HirItemKind.Enum {
+            return owner.fieldCount > 0
+        }
+        if owner.kind != HirItemKind.Struct {
+            return false
+        }
+        let fend = if owner.fieldStart + owner.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            owner.fieldStart + owner.fieldCount
+        }
+        for f in owner.fieldStart..fend {
+            if !semaZeroable(prog, prog.fields.asSlice()[f].tyId, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    switch node.kind {
+        .Bool => return true
+        .I8 => return true
+        .I16 => return true
+        .I32 => return true
+        .I64 => return true
+        .Isize => return true
+        .U8 => return true
+        .U16 => return true
+        .U32 => return true
+        .U64 => return true
+        .Usize => return true
+        .F32 => return true
+        .F64 => return true
+        .Str => return true
+        _ => return false
+    }
+}
+
+// Sprint 44: zero literal for a sema type (caller checked zeroable).
+func appSemaZeroExpr(inout out: String, prog: SemaProgram, interner: Interner, ty: u32) ! Alloc {
+    let node = prog.pool.get(ty)
+    if node.kind == TyKind.Ptr {
+        let inner = semaKorType(prog, interner, node.inner, 0)
+        out.appendBytes("raw {\n        ptrNull<")
+        out.appendBytes(inner.asStr())
+        out.appendBytes(">()\n    }")
+        (move inner).free()
+        return
+    }
+    if node.kind == TyKind.Aggregate {
+        let ownerIdx = node.data.toUsize()
+        let owner = prog.items.asSlice()[ownerIdx]
+        let nm = thNm(interner, owner.nameSym)
+        if owner.kind == HirItemKind.Enum {
+            out.appendBytes(nm.asStr())
+            out.appendBytes(".")
+            let vnm = thNm(interner, prog.fields.asSlice()[owner.fieldStart].nameSym)
+            out.appendBytes(vnm.asStr())
+            (move vnm).free()
+        } else {
+            out.appendBytes("__kabi_zero_")
+            out.appendBytes(nm.asStr())
+            out.appendBytes("()")
+        }
+        (move nm).free()
+        return
+    }
+    if node.kind == TyKind.Bool {
+        out.appendBytes("false")
+        return
+    }
+    if node.kind == TyKind.F32 || node.kind == TyKind.F64 {
+        out.appendBytes("0.0")
+        return
+    }
+    if node.kind == TyKind.Str {
+        out.appendBytes("\"\"")
+        return
+    }
+    out.appendBytes("0")
+}
+
+func handleInitItemIdx(prog: SemaProgram, inout interner: Interner, itemIdx: u32): u32 ! Alloc {
+    let initSym = interner.intern("__init")
+    for i in 0..prog.items.len() {
+        let cand = prog.items.asSlice()[i]
+        if cand.ownerItemIdx == itemIdx && cand.nameSym == initSym {
+            return i.toU32()
+        }
+    }
+    return KABI_NONE_U32
+}
+
+func handleInitParamsZeroable(prog: SemaProgram, inout interner: Interner, itemIdx: u32): bool ! Alloc {
+    let initIdx: u32 = handleInitItemIdx(prog, inout interner, itemIdx)
+    if initIdx == KABI_NONE_U32 {
+        return false
+    }
+    let iit = prog.items.asSlice()[initIdx.toUsize()]
+    for pi in 0..iit.paramCount {
+        let pidx = iit.paramStart + pi
+        if pidx.toUsize() >= prog.params.len() {
+            return false
+        }
+        if !semaZeroable(prog, prog.params.asSlice()[pidx.toUsize()].tyId, 0) {
+            return false
+        }
+    }
+    return true
 }
 
 func appHandleFieldWrite(
@@ -628,6 +897,8 @@ func genHandleHelpers(
     let hasLayout = handleFieldOffsets(inout ctx, prog, itemIdx, inout offs)
     let initParams: u32 = handleInitParamCount(prog, inout interner, itemIdx)
     let useInit: bool = hasLayout && initParams == ait.fieldCount
+    // Sprint 44: custom-init handles reconstruct via zero-init + fill.
+    let zeroFill: bool = hasLayout && !useInit && handleInitParamsZeroable(prog, inout interner, itemIdx)
     // make: u8* -> class value (field reads + init call, or deref copy)
     out.appendBytes("func __kabi_make_")
     out.appendBytes(hnm.asStr())
@@ -655,6 +926,24 @@ func genHandleHelpers(
             thAppU32(inout out, ai)
         }
         out.appendBytes(")\n    return kp_obj\n")
+    } else if zeroFill {
+        let initIdx2: u32 = handleInitItemIdx(prog, inout interner, itemIdx)
+        let iit2 = prog.items.asSlice()[initIdx2.toUsize()]
+        out.appendBytes("    let kp_obj = ")
+        out.appendBytes(hnm.asStr())
+        out.appendBytes("(")
+        for pi2 in 0..iit2.paramCount {
+            let pidx2 = iit2.paramStart + pi2
+            if pi2 > 0 {
+                out.appendBytes(", ")
+            }
+            appSemaZeroExpr(inout out, prog, interner, prog.params.asSlice()[pidx2.toUsize()].tyId)
+        }
+        out.appendBytes(")\n")
+        out.appendBytes("    __kabi_fill_")
+        out.appendBytes(hnm.asStr())
+        out.appendBytes("(inout kp_obj, kp_ptr)\n")
+        out.appendBytes("    return kp_obj\n")
     } else {
         out.appendBytes("    let kp_cp = raw {\n        ptrCast<")
         out.appendBytes(hnm.asStr())
@@ -662,6 +951,29 @@ func genHandleHelpers(
         out.appendBytes("    let kp_obj = kp_cp.*\n    return kp_obj\n")
     }
     out.appendBytes("}\n\n")
+    if zeroFill {
+        out.appendBytes("func __kabi_fill_")
+        out.appendBytes(hnm.asStr())
+        out.appendBytes("(inout kp_obj: ")
+        out.appendBytes(hnm.asStr())
+        out.appendBytes(", kp_ptr: u8*) {\n")
+        for rel3 in 0..ait.fieldCount {
+            let fld3 = prog.fields.asSlice()[ait.fieldStart + rel3]
+            let off3: u32 = if rel3 < offs.len() {
+                offs.asSlice()[rel3]
+            } else {
+                0
+            }
+            let fname3 = thNm(interner, fld3.nameSym)
+            out.appendBytes("    kp_obj.")
+            out.appendBytes(fname3.asStr())
+            out.appendBytes(" = ")
+            (move fname3).free()
+            appHandleReadExpr(inout out, prog, interner, fld3.tyId, off3)
+            out.appendBytes("\n")
+        }
+        out.appendBytes("}\n\n")
+    }
     // store: class value -> u8* block (consumes the value)
     out.appendBytes("func __kabi_store_")
     out.appendBytes(hnm.asStr())
@@ -758,7 +1070,7 @@ func genFuncThunk(
         out.appendBytes("kp_")
         thAppU32(inout out, pj - ps)
         out.appendBytes(": ")
-        let bt = bTypeOf(model, interner, prm.tyIdx)
+        let bt = bTypeOf(model, interner, prm.tyIdx, prm.mode)
         out.appendBytes(bt.asStr())
         (move bt).free()
     }
@@ -773,13 +1085,30 @@ func genFuncThunk(
         out.appendBytes("*")
         (move snm).free()
     }
+    // Sprint 44: fallible non-struct returns travel through kp_out.
+    if fallible && retKind != KabiTypeKind.Void && !retStruct {
+        if needComma {
+            out.appendBytes(", ")
+        }
+        needComma = true
+        out.appendBytes("kp_out: ")
+        if retKind == KabiTypeKind.HandleRef {
+            out.appendBytes("u8*")
+        } else if retKind == KabiTypeKind.Str {
+            out.appendBytes("KabiKorStr*")
+        } else {
+            let rt4 = korTypeOf(model, interner, retIdx, 0)
+            out.appendBytes(rt4.asStr())
+            out.appendBytes("*")
+            (move rt4).free()
+        }
+    }
     if fallible {
         if needComma {
             out.appendBytes(", ")
         }
-        out.appendBytes("kp_err: ")
-        out.appendBytes(errNm.asStr())
-        out.appendBytes("*")
+        // Sprint 44: error channel is a plain i32 variant code.
+        out.appendBytes("kp_err: i32*")
     }
     out.appendBytes(")")
     if fallible {
@@ -789,11 +1118,29 @@ func genFuncThunk(
     } else if retKind == KabiTypeKind.Void {
         out.appendBytes(" {\n")
     } else {
-        let rt = bTypeOf(model, interner, retIdx)
+        let rt = bTypeOf(model, interner, retIdx, KabiParamMode.In)
         out.appendBytes(": ")
         out.appendBytes(rt.asStr())
         out.appendBytes(" {\n")
         (move rt).free()
+    }
+
+    // Sprint 44: fallible out slots are null-checked before writing.
+    if fallible {
+        out.appendBytes("    let kp_enp = raw {\n        ptrNull<i32>()\n    }\n")
+        if retKind != KabiTypeKind.Void && !retStruct {
+            out.appendBytes("    let kp_onp = raw {\n        ptrNull<")
+            if retKind == KabiTypeKind.HandleRef {
+                out.appendBytes("u8")
+            } else if retKind == KabiTypeKind.Str {
+                out.appendBytes("KabiKorStr")
+            } else {
+                let nt5 = korTypeOf(model, interner, retIdx, 0)
+                out.appendBytes(nt5.asStr())
+                (move nt5).free()
+            }
+            out.appendBytes(">()\n    }\n")
+        }
     }
 
     // boundary conversions
@@ -836,16 +1183,21 @@ func genFuncThunk(
             out.appendBytes(")\n")
             (move hnm).free()
         }
-        // Scalar/enum/ptr inout: boundary params are immutable places,
-        // so route through a mutable temp (writes stay local — the C
-        // contract carries no scalar-inout writeback channel).
+        // Sprint 44: scalar/enum/ptr inout arrives as a pointer; read
+        // the caller's slot into a mutable temp, write back below.
         if pk != KabiTypeKind.StructRef && pk != KabiTypeKind.Str && pk != KabiTypeKind.HandleRef {
             if prm.mode == KabiParamMode.Inout {
+                let ft6 = korTypeOf(model, interner, prm.tyIdx, 0)
                 out.appendBytes("    let kp_o")
                 thAppU32(inout out, rel)
-                out.appendBytes(" = kp_")
+                out.appendBytes(": ")
+                out.appendBytes(ft6.asStr())
+                out.appendBytes(" = raw {\n        ptrRead<")
+                out.appendBytes(ft6.asStr())
+                out.appendBytes(">(kp_")
                 thAppU32(inout out, rel)
-                out.appendBytes("\n")
+                out.appendBytes(")\n    }\n")
+                (move ft6).free()
             }
         }
     }
@@ -896,7 +1248,9 @@ func genFuncThunk(
                 let vnm = thNm(interner, model.enumVariants.asSlice()[vj.toUsize()])
                 out.appendBytes("        .")
                 out.appendBytes(vnm.asStr())
-                out.appendBytes(" => {\n            raw {\n                ptrWrite(kp_err, e)\n            }\n            return 1\n        }\n")
+                out.appendBytes(" => {\n            if kp_err != kp_enp {\n                raw {\n                    ptrWrite(kp_err, ")
+                thAppU32(inout out, vj - vs)
+                out.appendBytes(")\n                }\n            }\n            return 1\n        }\n")
                 (move vnm).free()
             }
         }
@@ -940,6 +1294,14 @@ func genFuncThunk(
                 out.appendBytes(")\n")
                 (move hnm).free()
             }
+            // Sprint 44: scalar/enum/ptr inout writeback to the caller.
+            if pk != KabiTypeKind.StructRef && pk != KabiTypeKind.Str && pk != KabiTypeKind.HandleRef {
+                out.appendBytes("    raw {\n        ptrWrite(kp_")
+                thAppU32(inout out, rel)
+                out.appendBytes(", kp_o")
+                thAppU32(inout out, rel)
+                out.appendBytes(")\n    }\n")
+            }
         }
     }
 
@@ -963,6 +1325,30 @@ func genFuncThunk(
             out.appendBytes(snm.asStr())
             out.appendBytes("(kp_out, kp_r)\n")
             (move snm).free()
+        } else if retKind == KabiTypeKind.HandleRef {
+            // Sprint 44: heap-copy the ready object, publish through
+            // the out slot (or free it when the slot is null).
+            let hnm2 = thHandleName(model, interner, thElemOf(model, retIdx))
+            out.appendBytes("    let kp_raw = raw {\n        kor_kabi_alloc(sizeOf<")
+            out.appendBytes(hnm2.asStr())
+            out.appendBytes(">(), alignOf<")
+            out.appendBytes(hnm2.asStr())
+            out.appendBytes(">())\n    }\n")
+            out.appendBytes("    let kp_np2 = raw {\n        ptrNull<u8>()\n    }\n")
+            out.appendBytes("    if kp_raw == kp_np2 {\n        consume(move kp_r)\n        return 1\n    }\n")
+            out.appendBytes("    __kabi_store_")
+            out.appendBytes(hnm2.asStr())
+            out.appendBytes("(kp_raw, kp_r)\n")
+            out.appendBytes("    if kp_out != kp_onp {\n        raw {\n            ptrWrite(kp_out, kp_raw)\n        }\n    } else {\n        raw {\n            kor_kabi_free(kp_raw, sizeOf<")
+            out.appendBytes(hnm2.asStr())
+            out.appendBytes(">(), alignOf<")
+            out.appendBytes(hnm2.asStr())
+            out.appendBytes(">())\n        }\n    }\n")
+            (move hnm2).free()
+        } else if retKind == KabiTypeKind.Str {
+            out.appendBytes("    if kp_out != kp_onp {\n        raw {\n            ptrWrite(ptrCast<u8*>(ptrAdd(ptrCast<u8>(kp_out), 0)), kp_r.ptr)\n        }\n        raw {\n            ptrWrite(ptrCast<usize>(ptrAdd(ptrCast<u8>(kp_out), 8)), kp_r.len)\n        }\n    }\n")
+        } else if retKind != KabiTypeKind.Void {
+            out.appendBytes("    if kp_out != kp_onp {\n        raw {\n            ptrWrite(kp_out, kp_r)\n        }\n    }\n")
         }
         out.appendBytes("    return 0\n")
     } else if retStruct {
