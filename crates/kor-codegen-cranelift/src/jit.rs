@@ -52,6 +52,34 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_diag_emit",
         kor_rt_diag_emit as *const () as *const u8,
     );
+    // Sprint 47: TLS KorContext handler stack + DiagCapture shims.
+    builder.symbol("kor_rt_ctx_push", kor_rt_ctx_push as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_ctx_push_ptr",
+        kor_rt_ctx_push_ptr as *const () as *const u8,
+    );
+    builder.symbol("kor_rt_ctx_pop", kor_rt_ctx_pop as *const () as *const u8);
+    builder.symbol("kor_rt_ctx_cur", kor_rt_ctx_cur as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_ctx_depth",
+        kor_rt_ctx_depth as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_diag_capture_new",
+        kor_rt_diag_capture_new as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_diag_capture_free",
+        kor_rt_diag_capture_free as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_diag_capture_count",
+        kor_rt_diag_capture_count as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_diag_capture_slot",
+        kor_rt_diag_capture_slot as *const () as *const u8,
+    );
     builder.symbol("kor_rt_dbg_emit", kor_rt_dbg_emit as *const () as *const u8);
     builder.symbol(
         "kor_rt_fs_remove",
@@ -209,9 +237,126 @@ pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
+// Sprint 47: fixed-depth TLS KorContext handler stack. A foreign thread
+// starts at depth 0; overflow and mismatched pops trap deterministically.
+pub(crate) const KOR_CTX_MAX: usize = 32;
+const KOR_CTX_DIAG: u32 = 3;
+const KOR_DIAG_RING: usize = 256;
+
+struct KorCtxStack {
+    channels: [u32; KOR_CTX_MAX],
+    handles: [u64; KOR_CTX_MAX],
+    len: usize,
+}
+
+impl KorCtxStack {
+    const fn new() -> Self {
+        Self {
+            channels: [0; KOR_CTX_MAX],
+            handles: [0; KOR_CTX_MAX],
+            len: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static KOR_CTX: std::cell::RefCell<KorCtxStack> =
+        const { std::cell::RefCell::new(KorCtxStack::new()) };
+}
+
+#[repr(C)]
+struct KorDiagCapture {
+    slots: [u64; KOR_DIAG_RING],
+    count: u64,
+}
+
+pub(crate) extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
+    KOR_CTX.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.len >= KOR_CTX_MAX {
+            std::process::abort();
+        }
+        let idx = st.len;
+        st.channels[idx] = channel;
+        st.handles[idx] = handle;
+        st.len = idx + 1;
+        st.len as u32
+    })
+}
+
+pub(crate) extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
+    kor_rt_ctx_push(channel, handle as usize as u64)
+}
+
+pub(crate) extern "C" fn kor_rt_ctx_pop(channel: u32) {
+    KOR_CTX.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.len == 0 {
+            std::process::abort();
+        }
+        st.len -= 1;
+        if st.channels[st.len] != channel {
+            std::process::abort();
+        }
+    })
+}
+
+pub(crate) extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
+    KOR_CTX.with(|cell| {
+        let st = cell.borrow();
+        let mut i = st.len;
+        while i > 0 {
+            i -= 1;
+            if st.channels[i] == channel {
+                return st.handles[i];
+            }
+        }
+        0
+    })
+}
+
+pub(crate) extern "C" fn kor_rt_ctx_depth() -> u32 {
+    KOR_CTX.with(|cell| cell.borrow().len as u32)
+}
+
+pub(crate) extern "C" fn kor_rt_diag_capture_new() -> u64 {
+    let state = Box::new(KorDiagCapture {
+        slots: [0u64; KOR_DIAG_RING],
+        count: 0,
+    });
+    Box::into_raw(state) as usize as u64
+}
+
+pub(crate) extern "C" fn kor_rt_diag_capture_free(handle: u64) {
+    if handle != 0 {
+        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
+        unsafe {
+            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
+        }
+    }
+}
+
+pub(crate) extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
+    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
+}
+
+pub(crate) extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
+    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
+        return 0;
+    }
+    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
+    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
+}
+
 /// Sprint 46: observability ring sink. Zero allocation, fixed-size
 /// static ring of (tag hash, value) slots; writes nothing anywhere
 /// (pure sink) so `diag.warn` is hermetic and inlinable. Returns void.
+/// Sprint 47: when a DiagCapture handler is on the TLS stack, records
+/// route into its ring instead (still zero allocation).
 pub(crate) extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
     const RING: usize = 256;
     static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
@@ -225,6 +370,22 @@ pub(crate) extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, va
         }
     }
     let bits = val.to_bits() ^ hash;
+    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
+    if cap_obj != 0 {
+        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
+        // object, whose first u64 field is the KorDiagCapture handle.
+        let cap = unsafe { *((cap_obj as usize) as *const u64) };
+        if cap != 0 {
+            // SAFETY: cap is a live KorDiagCapture pointer.
+            unsafe {
+                let state = &mut *((cap as usize) as *mut KorDiagCapture);
+                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
+                state.slots[idx] = bits;
+                state.count += 1;
+            }
+            return;
+        }
+    }
     if let Ok(mut slots) = SLOTS.lock() {
         let idx = (hash as usize) & (RING - 1);
         slots[idx] = bits;
@@ -1435,6 +1596,128 @@ pub extern "C" fn kor_rt_sleep_ms(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
+const KOR_CTX_MAX: usize = 32;
+const KOR_CTX_DIAG: u32 = 3;
+const KOR_DIAG_RING: usize = 256;
+
+struct KorCtxStack {
+    channels: [u32; KOR_CTX_MAX],
+    handles: [u64; KOR_CTX_MAX],
+    len: usize,
+}
+
+impl KorCtxStack {
+    const fn new() -> Self {
+        Self {
+            channels: [0; KOR_CTX_MAX],
+            handles: [0; KOR_CTX_MAX],
+            len: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static KOR_CTX: std::cell::RefCell<KorCtxStack> =
+        const { std::cell::RefCell::new(KorCtxStack::new()) };
+}
+
+#[repr(C)]
+struct KorDiagCapture {
+    slots: [u64; KOR_DIAG_RING],
+    count: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
+    KOR_CTX.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.len >= KOR_CTX_MAX {
+            std::process::abort();
+        }
+        let idx = st.len;
+        st.channels[idx] = channel;
+        st.handles[idx] = handle;
+        st.len = idx + 1;
+        st.len as u32
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
+    kor_rt_ctx_push(channel, handle as usize as u64)
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_ctx_pop(channel: u32) {
+    KOR_CTX.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.len == 0 {
+            std::process::abort();
+        }
+        st.len -= 1;
+        if st.channels[st.len] != channel {
+            std::process::abort();
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
+    KOR_CTX.with(|cell| {
+        let st = cell.borrow();
+        let mut i = st.len;
+        while i > 0 {
+            i -= 1;
+            if st.channels[i] == channel {
+                return st.handles[i];
+            }
+        }
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_ctx_depth() -> u32 {
+    KOR_CTX.with(|cell| cell.borrow().len as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_diag_capture_new() -> u64 {
+    let state = Box::new(KorDiagCapture {
+        slots: [0u64; KOR_DIAG_RING],
+        count: 0,
+    });
+    Box::into_raw(state) as usize as u64
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_diag_capture_free(handle: u64) {
+    if handle != 0 {
+        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
+        unsafe {
+            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
+    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
+    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
+        return 0;
+    }
+    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
+    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
+}
+
 #[no_mangle]
 pub extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
     const RING: usize = 256;
@@ -1449,6 +1732,22 @@ pub extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64)
         }
     }
     let bits = val.to_bits() ^ hash;
+    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
+    if cap_obj != 0 {
+        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
+        // object, whose first u64 field is the KorDiagCapture handle.
+        let cap = unsafe { *((cap_obj as usize) as *const u64) };
+        if cap != 0 {
+            // SAFETY: cap is a live KorDiagCapture pointer.
+            unsafe {
+                let state = &mut *((cap as usize) as *mut KorDiagCapture);
+                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
+                state.slots[idx] = bits;
+                state.count += 1;
+            }
+            return;
+        }
+    }
     if let Ok(mut slots) = SLOTS.lock() {
         let idx = (hash as usize) & (RING - 1);
         slots[idx] = bits;
