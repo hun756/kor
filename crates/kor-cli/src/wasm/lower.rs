@@ -21,50 +21,14 @@ use kor_kir::{KirLambdaId, KirOp, KirRegionId, KirType, KirTypeId, KirValId, Ome
 use super::encode::*;
 use super::runtime;
 
-impl<'a> Ctx<'a> {
-    fn lower_node(&mut self, node_id: kor_kir::KirNodeId) -> WResult<bool> {
-        let node = self
-            .omega
-            .nodes
-            .get(node_id)
-            .ok_or_else(|| unsupported_op("unknown node"))?
-            .clone();
-        let results = node.results.as_slice();
-        match &node.op {
-            KirOp::ConstInt { ty, value } => {
-                let result = results
-                    .first()
-                    .ok_or_else(|| unsupported_op("ConstInt has no result"))?;
-                let info = scalar_info(self.omega, *ty)
-                    .or_else(|| self.info_of(*result).ok())
-                    .ok_or_else(|| unsupported_op("ConstInt result is not a runtime type"))?;
-                self.push_const_int(info, *value as i64);
-                self.set_comp(*result, 0)?;
-                Ok(false)
-            }
-            KirOp::Trap { .. } => {
-                unreachable(&mut self.code);
-                Ok(true)
-            }
-            KirOp::Gamma {
-                cond,
-                inputs,
-                branches,
-            } => self.lower_gamma(*cond, inputs, branches, results),
-            KirOp::Theta {
-                init_args,
-                body,
-                continue_cond_idx,
-            } => self.lower_theta(init_args, *body, *continue_cond_idx, results),
-            KirOp::Call { callee, args } => {
-                self.lower_call(*callee, args, results)?;
-                Ok(false)
-            }
-            KirOp::TailCall { callee, args } => self.lower_tail_call(*callee, args),
-            _ => Err(unsupported_op("operation lowering is not available yet")),
-        }
+fn single(results: &[KirValId]) -> WResult<KirValId> {
+    if results.len() != 1 {
+        return Err(unsupported_op("operation expected exactly one result"));
     }
+    Ok(results[0])
 }
+
+mod ops;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WasmMode {
