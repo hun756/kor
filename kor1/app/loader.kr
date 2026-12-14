@@ -20,7 +20,7 @@ import sema.effects { runFxGates, fxCaptureModule, FXF_TRUSTED, effNameOfBit }
 import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
 import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
-import syntax.kind { SyntaxNode, Token }
+import syntax.kind { NodeKind, SyntaxNode, Token }
 import query.cache {
     KriCache,
     KriFileRec,
@@ -1387,6 +1387,62 @@ func auditAppendUsize(inout s: String, v: usize) ! Alloc {
     }
 }
 
+func auditAppendJsonStr(inout s: String, text: Str) ! Alloc {
+    for i in 0..text.len {
+        const b = text.bytes[i]
+        if b == b'"' || b == b'\\' {
+            s.appendByte(b'\\')
+        }
+        s.appendByte(b)
+    }
+}
+
+// Sprint 48: collect every `raw { ... }` block in the loaded files in
+// deterministic (file order, preorder) order: module sym, path sym, line.
+func auditCollectRawBlocks(
+    inout db: QueryDb,
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout rawMod: List<u32>,
+    inout rawPath: List<u32>,
+    inout rawLine: List<u32>
+) ! Alloc {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == 0xFFFFFFFF {
+            continue
+        }
+        if slot.modIdx.toUsize() >= prog.modules.len() {
+            continue
+        }
+        const src = db.srcSlice(fid)
+        const toks = db.tokSlice(fid)
+        const nodes = db.nodeSlice(fid)
+        const modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
+        const pathSym = interner.intern(db.pathSlice(fid))
+        for ni in 0..nodes.len {
+            if nodes[ni].kind != NodeKind.RawBlockExpr {
+                continue
+            }
+            let byteStart: usize = 0
+            const tokIdx = nodes[ni].firstTok
+            if tokIdx < toks.len {
+                byteStart = toks[tokIdx].start
+            }
+            let line: usize = 1
+            for bi in 0..byteStart {
+                if src.bytes[bi] == 10 {
+                    line += 1
+                }
+            }
+            rawMod.push(modSym)
+            rawPath.push(pathSym)
+            rawLine.push(line.toU32())
+        }
+    }
+}
+
 export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! Alloc + Fs + Io {
     if !fileExists(path) {
         println("KOR_AUDIT_ENTRY_MISSING")
@@ -1424,6 +1480,20 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
             untrustedCount += 1
         }
     }
+    let rawMod = List<u32>.new()
+    defer {
+        (move rawMod).free()
+    }
+    let rawPath = List<u32>.new()
+    defer {
+        (move rawPath).free()
+    }
+    let rawLine = List<u32>.new()
+    defer {
+        (move rawLine).free()
+    }
+    auditCollectRawBlocks(inout db, inout prog, inout interner, inout rawMod, inout rawPath, inout rawLine)
+    const rawBlockCount = rawMod.len()
     if json {
         let out = String.new()
         defer {
@@ -1437,6 +1507,8 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
         auditAppendUsize(inout out, trustedCount)
         out.appendBytes(",\"untrusted\":")
         auditAppendUsize(inout out, untrustedCount)
+        out.appendBytes(",\"raw_blocks\":")
+        auditAppendUsize(inout out, rawBlockCount)
         out.appendBytes(",\"entries\":[")
         let firstEntry = true
         for i in 0..prog.items.len() {
@@ -1453,10 +1525,10 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
             } else {
                 "?"
             }
-            out.appendBytes("{\"name\":\"")
-            out.appendBytes(interner.resolve(it.nameSym))
+            out.appendBytes("{\"kind\":\"extern\",\"name\":\"")
+            auditAppendJsonStr(inout out, interner.resolve(it.nameSym))
             out.appendBytes("\",\"module\":\"")
-            out.appendBytes(modName)
+            auditAppendJsonStr(inout out, modName)
             out.appendBytes("\",\"trusted\":")
             if (it.fxFlags & FXF_TRUSTED) != 0 {
                 out.appendBytes("true")
@@ -1480,10 +1552,23 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
             }
             out.appendBytes("]}")
         }
+        for ri in 0..rawBlockCount {
+            if !firstEntry {
+                out.appendByte(b',')
+            }
+            firstEntry = false
+            out.appendBytes("{\"kind\":\"raw_block\",\"module\":\"")
+            auditAppendJsonStr(inout out, interner.resolve(rawMod.asSlice()[ri]))
+            out.appendBytes("\",\"file\":\"")
+            auditAppendJsonStr(inout out, interner.resolve(rawPath.asSlice()[ri]))
+            out.appendBytes("\",\"line\":")
+            auditAppendUsize(inout out, rawLine.asSlice()[ri].toUsize())
+            out.appendByte(b'}')
+        }
         out.appendBytes("]}")
         println(out.asStr())
     } else {
-        println(f"KOR_AUDIT modules={prog.modules.len().toI32()} externs={totalExt.toI32()} trusted={trustedCount.toI32()} untrusted={untrustedCount.toI32()}")
+        println(f"KOR_AUDIT modules={prog.modules.len().toI32()} externs={totalExt.toI32()} trusted={trustedCount.toI32()} untrusted={untrustedCount.toI32()} raw_blocks={rawBlockCount.toI32()}")
 for i in 0..prog.items.len() {
     const it = prog.items.asSlice()[i]
     if it.kind != HirItemKind.ExternFunc {
@@ -1517,8 +1602,21 @@ for i in 0..prog.items.len() {
     }
     println(line.asStr())
 }
+for ri in 0..rawBlockCount {
+    let rline = String.new()
+    defer {
+        (move rline).free()
+    }
+    rline.appendBytes("  raw_block ")
+    rline.appendBytes(interner.resolve(rawMod.asSlice()[ri]))
+    rline.appendByte(b' ')
+    rline.appendBytes(interner.resolve(rawPath.asSlice()[ri]))
+    rline.appendByte(b':')
+    auditAppendUsize(inout rline, rawLine.asSlice()[ri].toUsize())
+    println(rline.asStr())
 }
-if denyUntrusted && untrustedCount > 0 {
+}
+if denyUntrusted && (untrustedCount > 0 || rawBlockCount > 0) {
     return 1
 }
 return 0
