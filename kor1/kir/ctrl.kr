@@ -231,6 +231,7 @@ import kir.emit {
     optionNone,
     optionSome,
     optionUnwrap,
+    operandOf,
     resultErr,
     resultIsOk,
     resultOk,
@@ -831,6 +832,48 @@ export func applyBinary(
                     eq0
                 }
                 return valE(boolOf(c), res0)
+            }
+        }
+    }
+    // Sprint 45: String <-> str cross equality by content through
+    // the String.asStr() view (zero-copy for SSO and heap alike).
+    if (strEq(op, "==") || strEq(op, "!=")) && lhs.ty != NO_TY && rhs.ty != NO_TY {
+        let lSliceX: bool = typeTagOf(m, lhs.ty) == KTY_SLICE && sliceElemOf(m, lhs.ty) == u8Of(c)
+        let rSliceX: bool = typeTagOf(m, rhs.ty) == KTY_SLICE && sliceElemOf(m, rhs.ty) == u8Of(c)
+        if lSliceX && !rSliceX {
+            let sownL = ownerItemOfStructTy(inout m, inout c, rhs.ty, inout interner)
+            if sownL != NO_ITEM && sownL.toUsize() < c.items.len && c.items[sownL.toUsize()].nameSym == interner.intern("String") {
+                let srecvL = if rhs.ptr != NO_VAL {
+                    rhs.ptr
+                } else {
+                    rhs.v
+                }
+                let sviewL = stringSliceView(inout m, inout c, srecvL)
+                let eqL = strSliceEq(inout m, inout c, sviewL, lhs.v)
+                let resL = if strEq(op, "!=") {
+                    boolNot(inout m, inout c, eqL)
+                } else {
+                    eqL
+                }
+                return valE(boolOf(c), resL)
+            }
+        }
+        if rSliceX && !lSliceX {
+            let sownR = ownerItemOfStructTy(inout m, inout c, lhs.ty, inout interner)
+            if sownR != NO_ITEM && sownR.toUsize() < c.items.len && c.items[sownR.toUsize()].nameSym == interner.intern("String") {
+                let srecvR = if lhs.ptr != NO_VAL {
+                    lhs.ptr
+                } else {
+                    lhs.v
+                }
+                let sviewR = stringSliceView(inout m, inout c, srecvR)
+                let eqR = strSliceEq(inout m, inout c, sviewR, rhs.v)
+                let resR = if strEq(op, "!=") {
+                    boolNot(inout m, inout c, eqR)
+                } else {
+                    eqR
+                }
+                return valE(boolOf(c), resR)
             }
         }
     }
@@ -3563,8 +3606,8 @@ func lowerIndexSliceNode(
             ut,
             true, mv)
         const idxV = coerce(inout m, inout c, idxE, ut)
-        let inBounds = cmpOp(inout m, inout c, KOP_CMP_SLT, idxV, baseLen)
-        let _bg = emitTrapGuardValue(inout m, inout c, inout interner, mv, nodeId, inBounds, TRAP_BOUNDS, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
+        let outBounds = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLen)
+        emitTrapIf2Call(inout m, inout c, inout interner, mv, nodeId, outBounds, TRAP_BOUNDS)
         boundsCheck(inout m, inout c, idxV, baseLen)
         const ep = elemPtr(inout m, inout c, basePtr, idxV, isMut)
         if isAggregateKir(m, elem) || typeTagOf(m, elem) == KTY_ARRAY {
@@ -4261,8 +4304,8 @@ func lowerOptChainNode(
                 utI,
                 true, mv)
             let idxV = coerce(inout m, inout c, idxE, utI)
-            let inBoundsI = cmpOp(inout m, inout c, KOP_CMP_SLT, idxV, baseLenI)
-            let _bg2 = emitTrapGuardValue(inout m, inout c, inout interner, mv, idxId, inBoundsI, TRAP_BOUNDS, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
+            let outBoundsI = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLenI)
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, idxId, outBoundsI, TRAP_BOUNDS)
             boundsCheck(inout m, inout c, idxV, baseLenI)
             let ep = elemPtr(inout m, inout c, basePtrI, idxV, mutI)
             resTy = elemI
@@ -8156,7 +8199,10 @@ func bytesOfStr(s: Str): List<u8> ! Alloc {
 meta const TRAP_LINE_SHIFT: u32 = 32
 meta const TRAP_COL_MASK: u64 = 0xFFFFFFFF
 
-func trapLineColPacked(mv: ModView, nodeId: u32): u64 {
+// Sprint 45: line starts are indexed once per module (cached in
+// LCtxMeta) and binary-searched — the Sprint 44 linear scan made
+// trap-heavy modules quadratic in file size.
+func trapLineColPacked(mv: ModView, inout c: LCtx, nodeId: u32): u64 ! Alloc {
     if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
         return 0
     }
@@ -8165,22 +8211,35 @@ func trapLineColPacked(mv: ModView, nodeId: u32): u64 {
         return 0
     }
     const start = mv.toks[node.firstTok].start
-    let line: u64 = 1
-    let lineStart: u64 = 0
-    let i: usize = 0
-    while i < start && i < mv.src.len {
-        if mv.src[i] == b'\n' {
-            line += 1
-            lineStart = (i + 1).toU64()
+    if c.meta.trapLineMod != c.modIdx {
+        c.meta.trapLineMod = c.modIdx
+        c.meta.trapLineStarts.clear()
+        c.meta.trapLineStarts.push(0)
+        let i: usize = 0
+        while i < mv.src.len {
+            if mv.src[i] == b'\n' {
+                c.meta.trapLineStarts.push((i + 1).toU64())
+            }
+            i += 1
         }
-        i += 1
     }
-    const col: u64 = start.toU64() - lineStart + 1
+    let lo: usize = 0
+    let hi: usize = c.meta.trapLineStarts.len()
+    while lo + 1 < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if c.meta.trapLineStarts.asSlice()[mid] <= start.toU64() {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    const line: u64 = (lo + 1).toU64()
+    const col: u64 = start.toU64() - c.meta.trapLineStarts.asSlice()[lo] + 1
     return (line << TRAP_LINE_SHIFT.toU64()) | col
 }
 
-func trapExternIdx(inout m: KirModule, inout c: LCtx, inout interner: Interner): u32 ! Alloc {
-    let nameSym = interner.intern("kor_rt_trap_at")
+func trapExternIdx(inout m: KirModule, inout c: LCtx, inout interner: Interner, name: Str, withCond: bool): u32 ! Alloc {
+    let nameSym = interner.intern(name)
     let found = m.externFind(nameSym)
     if found != NONE_INDEX {
         return found
@@ -8188,6 +8247,9 @@ func trapExternIdx(inout m: KirModule, inout c: LCtx, inout interner: Interner):
     let ps = List<u32>.new()
     defer {
         (move ps).free()
+    }
+    if withCond {
+        ps.push(boolOf(c))
     }
     ps.push(scalarOf(c, KTY_U32))
     ps.push(internPtr(inout m, u8Of(c), false))
@@ -8219,7 +8281,218 @@ func emitTrapAtCall(
     msgPtr: u32,
     msgLen: u32
 ) ! Alloc {
-    let idx: u32 = trapExternIdx(inout m, inout c, inout interner)
+    emitTrapCommon(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen, NO_VAL)
+}
+
+// Sprint 45: single cold conditional-trap call replacing the gamma
+// guard — the runtime prints and exits only when `failCond` holds.
+func emitTrapIfCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    failCond: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32
+) ! Alloc {
+    emitTrapCommon(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen, failCond)
+}
+
+// Sprint 45: per-function cache for trap loc addresses (values are
+// function-scoped; resetFrame clears). The loop bound is hoisted —
+// seed-era compilers mis-lower method-call bounds on nested fields.
+func trapAddrCached(inout m: KirModule, inout c: LCtx, deltaId: u32): u32 ! Alloc {
+    let nk: usize = c.meta.trapAddrKeys.len()
+    for i in 0..nk {
+        if c.meta.trapAddrKeys.asSlice()[i] == deltaId {
+            return c.meta.trapAddrVals.asSlice()[i]
+        }
+    }
+    const v = rodataAddr(inout m, inout c, deltaId)
+    c.meta.trapAddrKeys.push(deltaId)
+    c.meta.trapAddrVals.push(v)
+    return v
+}
+
+// Sprint 45: compact conditional trap — one cold call carrying a
+// combined `file\0fn` loc blob instead of the gamma guard.
+func emitTrapIf2Call(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    failCond: u32,
+    code: u32
+) ! Alloc {
+    if !trapGuardWanted(c, interner) {
+        return
+    }
+    let nameSym = interner.intern("kor_rt_trap_if2")
+    let found = m.externFind(nameSym)
+    let idx: u32 = found
+    if idx == NONE_INDEX {
+        let ps = List<u32>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.push(boolOf(c))
+        ps.push(usizeOf(c))
+        ps.push(internPtr(inout m, u8Of(c), false))
+        ps.push(c.kState)
+        let rs = List<u32>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.push(voidOf(c))
+        rs.push(c.kState)
+        let sig0 = internFnSig(inout m, ps, rs)
+        idx = m.externIntern(nameSym, sig0, KCC_C)
+    }
+    if idx == NONE_INDEX {
+        return
+    }
+    let ftext: Str = ""
+    if c.modIdx.toUsize() < c.meta.modPaths.len() {
+        let psym = c.meta.modPaths.asSlice()[c.modIdx.toUsize()]
+        if psym != 0 {
+            ftext = interner.resolve(psym)
+        }
+    }
+    let ntext: Str = ""
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.items.len {
+        let nsym = c.items[c.slots.curItem.toUsize()].nameSym
+        if nsym != 0 {
+            ntext = interner.resolve(nsym)
+        }
+    }
+    let locBytes = bytesOfStr(ftext)
+    defer {
+        (move locBytes).free()
+    }
+    locBytes.push(0)
+    for bi in 0..ntext.len {
+        locBytes.push(ntext.bytes[bi])
+    }
+    let kb = StrBuf.new()
+    defer {
+        (move kb).free()
+    }
+    kb.pushByte(2)
+    kb.pushStr(ftext)
+    kb.pushByte(3)
+    kb.pushStr(ntext)
+    let didx = rodataDeltaBytes(inout m, inout interner, kb.asStr(), locBytes)
+    let u32Ty = scalarOf(c, KTY_U32)
+    let ut = usizeOf(c)
+    let locPtr: u32 = if didx != NO_VAL {
+        rodataAddr(inout m, inout c, didx)
+    } else {
+        nullPtr(inout m, inout c, u8Of(c), false)
+    }
+    let packed = trapLineColPacked(mv, inout c, nodeId)
+    let line = ((packed >> TRAP_LINE_SHIFT.toU64()) & TRAP_COL_MASK).toU32()
+    let col = (packed & TRAP_COL_MASK).toU32()
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    // Sprint 45: code/locLen/line/col pack into one const
+    // (code<<56 | locLen<<48 | line<<24 | col).
+    let packedAll: u64 = (code.toU64() << 56) | (locBytes.len().toU64() << 48) | (line.toU64() << 24) | col.toU64()
+    args.push(failCond)
+    args.push(constInt(inout m, inout c, ut, packedAll, 0))
+    args.push(locPtr)
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Sprint 45: trap guards exist for USER programs. The kor1
+// compiler's own modules (app/bind/hir/kir/query/sema/syntax/ws/
+// sys/lsp/fmt) skip them — their index sites dominate the seed
+// size, and the backend bounds trap still reports their fn name.
+func trapSegEq(name: Str, segEnd: usize, lit: Str): bool {
+    if lit.len != segEnd {
+        return false
+    }
+    for j in 0..segEnd {
+        if name.bytes[j] != lit.bytes[j] {
+            return false
+        }
+    }
+    return true
+}
+
+func trapGuardWanted(c: LCtx, interner: Interner): bool {
+    if c.modIdx.toUsize() >= c.mods.len {
+        return true
+    }
+    let mname = interner.resolve(c.mods[c.modIdx.toUsize()].modSym)
+    let segEnd: usize = mname.len
+    for i in 0..mname.len {
+        if mname.bytes[i] == b'.' && segEnd == mname.len {
+            segEnd = i
+        }
+    }
+    if trapSegEq(mname, segEnd, "app") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "bind") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "hir") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "kir") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "query") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "sema") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "syntax") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "ws") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "sys") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "lsp") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "fmt") {
+        return false
+    }
+    return true
+}
+
+func emitTrapCommon(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32,
+    condVal: u32
+) ! Alloc {
+    if !trapGuardWanted(c, interner) {
+        return
+    }
+    let withCond: bool = condVal != NO_VAL
+    let idx: u32 = trapExternIdx(inout m, inout c, inout interner, if withCond {
+            "kor_rt_trap_if"
+        } else {
+            "kor_rt_trap_at"
+        }, withCond)
     if idx == NONE_INDEX {
         return
     }
@@ -8259,7 +8532,7 @@ func emitTrapAtCall(
             }
         }
     }
-    let packed = trapLineColPacked(mv, nodeId)
+    let packed = trapLineColPacked(mv, inout c, nodeId)
     let line = ((packed >> TRAP_LINE_SHIFT.toU64()) & TRAP_COL_MASK).toU32()
     let col = (packed & TRAP_COL_MASK).toU32()
     let useMsgPtr: u32 = if msgPtr != NO_VAL {
@@ -8276,6 +8549,9 @@ func emitTrapAtCall(
     defer {
         (move args).free()
     }
+    if withCond {
+        args.push(condVal)
+    }
     args.push(constInt(inout m, inout c, u32Ty, code.toU64(), 0))
     args.push(filePtr)
     args.push(fileLen)
@@ -8288,42 +8564,6 @@ func emitTrapAtCall(
     args.push(c.state)
     const sig = externSigOf(m, idx)
     const _rv = callExtern(inout m, inout c, idx, args, sig)
-}
-
-// Conditional trap guard: when `condTrue` holds the ok value flows
-// through untouched; otherwise the trap branch reports via
-// `kor_rt_trap_at` and terminates with KOP_TRAP.
-func emitTrapGuardValue(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    mv: ModView,
-    nodeId: u32,
-    condTrue: u32,
-    code: u32,
-    ty: u32,
-    okVal: u32,
-    msgPtr: u32,
-    msgLen: u32
-): EVal ! Alloc {
-    const st0 = c.state
-    const scope = bindScope(c)
-    const okReg = beginStateRegion(inout m, inout c)
-    setResults2(inout m, okReg, okVal, c.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.state = st0
-    const trapReg = beginStateRegion(inout m, inout c)
-    emitTrapAtCall(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen)
-    emitTrap(inout m, inout c, code)
-    setResults2(inout m, trapReg, zeroOf(inout m, inout c, ty), c.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.state = st0
-    ownedStateDegradeAll(inout c)
-    const g = gammaTy(inout m, inout c, condTrue, st0, okReg, trapReg, ty)
-    c.state = valOf(inout m, g, 1)
-    return valE(ty, valOf(inout m, g, 0))
 }
 
 func lowerTrapBuiltin(
@@ -8387,7 +8627,12 @@ func lowerTrapBuiltin(
                 msgLen2 = sliceLen(inout m, inout c, me.v)
             }
         }
-        let _g = emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, cv, TRAP_ASSERT, voidOf(c), c.voidVal, msgPtr2, msgLen2)
+        let failCond = boolNot(inout m, inout c, cv)
+        if strEq(name, "assertMsg") {
+            emitTrapIfCall(inout m, inout c, inout interner, mv, argListId, failCond, TRAP_ASSERT, msgPtr2, msgLen2)
+        } else {
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failCond, TRAP_ASSERT)
+        }
         return valE(voidOf(c), c.voidVal)
     }
     // expectEq(actual, expected): scalar equality or a no-op.
@@ -8397,10 +8642,55 @@ func lowerTrapBuiltin(
         if ea.ty != NO_TY && ea.v != NO_VAL && eb.v != NO_VAL && !isAggregateKir(m, ea.ty) && typeTagOf(m, ea.ty) != KTY_SLICE && typeTagOf(m, ea.ty) != KTY_OPTION && typeTagOf(m, ea.ty) != KTY_RESULT {
             let bv = coerce(inout m, inout c, eb, ea.ty)
             let eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ea.v, bv)
-            let _g2 = emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, eq, TRAP_ASSERT, voidOf(c), c.voidVal, NO_VAL, NO_VAL)
+            let failEq = boolNot(inout m, inout c, eq)
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failEq, TRAP_ASSERT)
         }
     }
     return valE(voidOf(c), c.voidVal)
+}
+
+// Sprint 45: String content view for cross equality — mirrors
+// std.string.String.asStr layout (buf u8[16] @0, len u32 @16,
+// cap u32 @20; cap > SSO_CAP means buf holds a heap pointer).
+meta const STRX_SSO_CAP: u32 = 16
+
+func stringSliceView(inout m: KirModule, inout c: LCtx, recv: u32): u32 ! Alloc {
+    let ptrTy = internPtr(inout m, u8Of(c), false)
+    let lenPtr = fieldPtr(inout m, inout c, recv, 1, true)
+    let capPtr = fieldPtr(inout m, inout c, recv, 2, true)
+    let bufPtr = fieldPtr(inout m, inout c, recv, 0, true)
+    let lenV = memLoad(inout m, inout c, lenPtr, scalarOf(c, KTY_U32))
+    let capV = memLoad(inout m, inout c, capPtr, scalarOf(c, KTY_U32))
+    let bufAddr: u32 = if valueType(m, bufPtr) != ptrTy {
+        castPtr(inout m, inout c, bufPtr, ptrTy)
+    } else {
+        bufPtr
+    }
+    let bufPtrTy = internPtr(inout m, ptrTy, false)
+    let bufPtr2: u32 = if valueType(m, bufAddr) != bufPtrTy {
+        castPtr(inout m, inout c, bufAddr, bufPtrTy)
+    } else {
+        bufAddr
+    }
+    let heapP = memLoad(inout m, inout c, bufPtr2, ptrTy)
+    let isHeap = cmpOp(inout m, inout c, KOP_CMP_SGT, capV, constInt(inout m, inout c, scalarOf(c, KTY_U32), STRX_SSO_CAP.toU64(), 0))
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, thenReg, heapP, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, bufAddr, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaTy(inout m, inout c, isHeap, st0, thenReg, elseReg, ptrTy)
+    c.state = valOf(inout m, g, 1)
+    let dataPtr = valOf(inout m, g, 0)
+    let lenE = coerce(inout m, inout c, valE(scalarOf(c, KTY_U32), lenV), usizeOf(c))
+    return sliceMake(inout m, inout c, dataPtr, lenE.v, u8Of(c), false)
 }
 
 func lowerCallNode(
@@ -8462,7 +8752,9 @@ func lowerCallNode(
                 let innerU = optInnerOf(m, optTyU)
                 let payloadU = optionUnwrap(inout m, inout c, recvVal)
                 let isSomeU = optionIsSome(inout m, inout c, recvVal)
-                return emitTrapGuardValue(inout m, inout c, inout interner, mv, argListId, isSomeU, TRAP_UNWRAP, innerU, payloadU, NO_VAL, NO_VAL)
+                let failSome = boolNot(inout m, inout c, isSomeU)
+                emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failSome, TRAP_UNWRAP)
+                return valE(innerU, payloadU)
             }
         }
         // Slice/array `len()` and slice `ptr()` are builtins, not item

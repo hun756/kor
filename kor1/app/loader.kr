@@ -1414,6 +1414,66 @@ export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread
 // Identical pipeline to emitWorkspaceBytes, but file texts come from
 // the caller's overlay set (changed files stay in RAM; the KRI cache
 // is bypassed while overlays are present, mirroring checkPipeline).
+// Sprint 45: canonical trap path — POSIX separators, relative to
+// the workspace root when under it, basename otherwise. Keeps
+// emitted KBC bit-identical for relative vs absolute invocation.
+func canonTrapPathSym(inout interner: Interner, rawPath: Str, rootPath: Str): u32 ! Alloc {
+    let norm = String.new()
+    for i in 0..rawPath.len {
+        let b = rawPath.bytes[i]
+        if b == b'\\' {
+            norm.appendByte(b'/')
+        } else {
+            norm.appendByte(b)
+        }
+    }
+    let rnorm = String.new()
+    for i in 0..rootPath.len {
+        let b = rootPath.bytes[i]
+        if b == b'\\' {
+            rnorm.appendByte(b'/')
+        } else {
+            rnorm.appendByte(b)
+        }
+    }
+    let rlen: usize = rnorm.asStr().len
+    let trimmed: usize = if rlen > 1 && rnorm.asStr().bytes[rlen - 1] == b'/' {
+        rlen - 1
+    } else {
+        rlen
+    }
+    let ns: Str = norm.asStr()
+    let rs: Str = rnorm.asStr()
+    let picked: Str = ns
+    let underRoot: bool = trimmed > 0 && ns.len > trimmed + 1 && ns.bytes[trimmed] == b'/'
+    let prefixEq: bool = underRoot
+    if underRoot {
+        for i in 0..trimmed {
+            if ns.bytes[i] != rs.bytes[i] {
+                prefixEq = false
+            }
+        }
+    }
+    if prefixEq {
+        picked = ns[trimmed + 1..ns.len]
+    } else {
+        let isAbs: bool = (ns.len > 0 && ns.bytes[0] == b'/') || (ns.len >= 2 && ns.bytes[1] == b':' && ((ns.bytes[0] >= b'A' && ns.bytes[0] <= b'Z') || (ns.bytes[0] >= b'a' && ns.bytes[0] <= b'z')))
+        if isAbs {
+            let baseStart: usize = 0
+            for i in 0..ns.len {
+                if ns.bytes[i] == b'/' {
+                    baseStart = i + 1
+                }
+            }
+            picked = ns[baseStart..ns.len]
+        }
+    }
+    let sym = interner.intern(picked)
+    (move norm).free()
+    (move rnorm).free()
+    return sym
+}
+
 export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<u8> ! Alloc + Fs + Io + Thread {
     if !fileExists(inPath) {
         println("KOR1_EMIT_ENTRY_MISSING")
@@ -1536,7 +1596,7 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
         const mfid = FileId { raw: mfi.toU32() }
         const mslot = db.slotAt(mfid)
         if mslot.modIdx != 0xFFFFFFFF && mslot.modIdx.toUsize() < ctx.c.meta.modPaths.len() {
-            const msym = interner.intern(db.pathSlice(mfid))
+            const msym = canonTrapPathSym(inout interner, db.pathSlice(mfid), root)
             const _mset = ctx.c.meta.modPaths.set(mslot.modIdx.toUsize(), msym)
         }
     }
