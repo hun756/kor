@@ -53,6 +53,8 @@ fn main() -> ExitCode {
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
+        "test" => run_test(&arguments[1..]),
+        "__kor_test_child" => run_test_child(&arguments[1..]),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
@@ -167,6 +169,328 @@ fn run_build_library(path: &str, output: &str, shared: bool) -> ExitCode {
         timings.exports
     );
     ExitCode::SUCCESS
+}
+
+/// Sprint 44: zero-link JIT child for `kor test`. Runs the
+/// synthesized `__kor_test_main` harness in-process; the parent
+/// (`kor test`) spawns this hidden mode so a trapping test
+/// (assert/unwrap/bounds -> exit 101) cannot take the runner down.
+fn run_test_child(arguments: &[String]) -> ExitCode {
+    let Some(path) = arguments.first() else {
+        eprintln!("usage: kor __kor_test_child <file.kbc>");
+        return ExitCode::from(2);
+    };
+    let (omega, _decode_ms, _cap_mask) = match load_decoded_kbc(path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    register_capi_jit_symbols();
+    let jit = match compile_jit_with_args(&omega, vec![path.clone()]) {
+        Ok(jit) => jit,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match jit.call_i32_0("__kor_test_main") {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(error) => {
+            eprintln!("kor: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Sprint 44: `kor test <file.kr | dir> [--filter <pat>] [--seed
+/// <u64|0x...>] [--aot]`. Each file is emitted by the kor1 worker
+/// (`kor1 emit --test`, harness synthesized in kor1/app/loader.kr)
+/// and run through the zero-link JIT child (default) or a linked
+/// AOT binary. Filter/seed travel as KOR_TEST_FILTER /
+/// KOR_TEST_SEED environment variables read by the harness/tests.
+fn run_test(arguments: &[String]) -> ExitCode {
+    let mut target: Option<String> = None;
+    let mut filter: Option<String> = None;
+    let mut seed: Option<u64> = None;
+    let mut aot = false;
+    let mut i = 0;
+    while i < arguments.len() {
+        let a = &arguments[i];
+        if a == "--filter" && i + 1 < arguments.len() {
+            filter = Some(arguments[i + 1].clone());
+            i += 2;
+        } else if a == "--seed" && i + 1 < arguments.len() {
+            let raw = &arguments[i + 1];
+            let parsed =
+                if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else {
+                    raw.parse::<u64>().ok()
+                };
+            let Some(parsed) = parsed else {
+                eprintln!("kor: invalid --seed value: {raw}");
+                return ExitCode::from(2);
+            };
+            seed = Some(parsed);
+            i += 2;
+        } else if a == "--aot" {
+            aot = true;
+            i += 1;
+        } else if !a.starts_with('-') && target.is_none() {
+            target = Some(a.clone());
+            i += 1;
+        } else {
+            eprintln!(
+                "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--aot]"
+            );
+            return ExitCode::from(2);
+        }
+    }
+    let Some(target) = target else {
+        eprintln!("usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--aot]");
+        return ExitCode::from(2);
+    };
+    let target_path = Path::new(&target);
+    let mut files: Vec<PathBuf> = Vec::new();
+    if target_path.is_dir() {
+        collect_kr_files(target_path, &mut files);
+        files.sort();
+        // Directory mode only runs files that declare @test cases.
+        files.retain(|f| {
+            std::fs::read_to_string(f)
+                .map(|text| text.contains("@test"))
+                .unwrap_or(false)
+        });
+        if files.is_empty() {
+            println!("test result: ok. 0 passed; 0 failed; 0 filtered");
+            return ExitCode::SUCCESS;
+        }
+    } else {
+        files.push(target_path.to_path_buf());
+    }
+    let multi = files.len() > 1;
+    let mut total_passed: u64 = 0;
+    let mut total_failed: u64 = 0;
+    let mut total_filtered: u64 = 0;
+    let mut any_failed = false;
+    for file in &files {
+        let (passed, failed, filtered, ok) =
+            match run_one_test_file(file, filter.as_deref(), seed, aot, multi) {
+                Ok(counts) => counts,
+                Err(code) => return code,
+            };
+        total_passed += passed;
+        total_failed += failed;
+        total_filtered += filtered;
+        if !ok {
+            any_failed = true;
+        }
+    }
+    if multi {
+        let verdict = if any_failed { "FAILED" } else { "ok" };
+        println!(
+            "test result: {verdict}. {total_passed} passed; {total_failed} failed; {total_filtered} filtered"
+        );
+    }
+    if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Emits + runs one test file; returns (passed, failed, filtered, ok).
+/// `verbose_header` prints a per-file heading in directory mode.
+fn run_one_test_file(
+    file: &Path,
+    filter: Option<&str>,
+    seed: Option<u64>,
+    aot: bool,
+    verbose_header: bool,
+) -> Result<(u64, u64, u64, bool), ExitCode> {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return Err(ExitCode::from(1));
+    };
+    if verbose_header {
+        println!("running {}", file.display());
+    }
+    let temp_kbc = std::env::temp_dir().join(format!(
+        "kor-test-{}-{}.kbc",
+        std::process::id(),
+        file.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "test".to_string())
+    ));
+    let parent = file.parent().unwrap_or_else(|| Path::new("."));
+    let emitted = std::process::Command::new(&worker)
+        .arg("emit")
+        .arg("--test")
+        .arg(file)
+        .arg("-o")
+        .arg(&temp_kbc)
+        .current_dir(parent)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1")
+        .output();
+    match emitted {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let _ = std::fs::remove_file(&temp_kbc);
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            let code = out
+                .status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            return Err(ExitCode::from(code));
+        }
+        Err(error) => {
+            eprintln!(
+                "kor: cannot run kor1 emit --test ({}): {error}",
+                worker.display()
+            );
+            return Err(ExitCode::from(1));
+        }
+    }
+    let output = if aot {
+        run_test_aot(&temp_kbc, filter, seed)
+    } else {
+        run_test_jit_child(&temp_kbc, filter, seed)
+    };
+    let _ = std::fs::remove_file(&temp_kbc);
+    let output = output?;
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    if !stderr_text.is_empty() {
+        eprint!("{stderr_text}");
+    }
+    let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
+    let (passed, failed, filtered, has_summary) = parse_test_summary(&stdout_text);
+    let ok = output.status.success() && has_summary && failed == 0;
+    if !has_summary {
+        // The harness died mid-run (trap/assert exit): report failure.
+        println!("test result: FAILED. (test process exited without a summary)");
+        return Ok((passed, failed + 1, filtered, false));
+    }
+    Ok((passed, failed, filtered, ok))
+}
+
+fn parse_test_summary(stdout_text: &str) -> (u64, u64, u64, bool) {
+    // Last `test result: ok. P passed; F failed; S filtered` line wins.
+    let mut found: Option<(u64, u64, u64)> = None;
+    for line in stdout_text.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result:") else {
+            continue;
+        };
+        let nums: Vec<u64> = rest
+            .split(|c: char| !(c.is_ascii_digit()))
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            found = Some((nums[0], nums[1], nums[2]));
+        }
+    }
+    match found {
+        Some((p, f, s)) => (p, f, s, true),
+        None => (0, 0, 0, false),
+    }
+}
+
+fn test_env_command(
+    mut command: std::process::Command,
+    filter: Option<&str>,
+    seed: Option<u64>,
+) -> std::process::Command {
+    match filter {
+        Some(value) => {
+            command.env("KOR_TEST_FILTER", value);
+        }
+        None => {
+            command.env_remove("KOR_TEST_FILTER");
+        }
+    }
+    match seed {
+        Some(value) => {
+            command.env("KOR_TEST_SEED", value.to_string());
+        }
+        None => {
+            command.env_remove("KOR_TEST_SEED");
+        }
+    }
+    command
+}
+
+fn run_test_jit_child(
+    kbc: &Path,
+    filter: Option<&str>,
+    seed: Option<u64>,
+) -> Result<std::process::Output, ExitCode> {
+    let exe = std::env::current_exe().map_err(|_| ExitCode::from(1))?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("__kor_test_child")
+        .arg(kbc)
+        .stdin(std::process::Stdio::null());
+    test_env_command(command, filter, seed)
+        .output()
+        .map_err(|_| ExitCode::from(1))
+}
+
+fn run_test_aot(
+    kbc: &Path,
+    filter: Option<&str>,
+    seed: Option<u64>,
+) -> Result<std::process::Output, ExitCode> {
+    let (mut omega, _decode_ms, _cap_mask) = load_decoded_kbc(&kbc.to_string_lossy())?;
+    // The harness entry becomes the process entry; a user `main`
+    // (when present) is renamed away to avoid a duplicate symbol.
+    let user_main_ids = omega
+        .lambdas
+        .iter()
+        .filter(|(_, lambda)| lambda.name == "main")
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for id in user_main_ids {
+        omega.lambdas[id].name = "__kor_user_main".into();
+    }
+    let entry_ids = omega
+        .lambdas
+        .iter()
+        .filter(|(_, lambda)| lambda.name == "__kor_test_main")
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    for id in entry_ids {
+        omega.lambdas[id].name = "kor_entry_main".into();
+    }
+    let extra = match capi_link_args(&omega) {
+        Ok(extra) => extra,
+        Err(message) => {
+            eprintln!("kor: {message}");
+            return Err(ExitCode::from(1));
+        }
+    };
+    let exe = std::env::temp_dir().join(format!("kor-test-aot-{}.exe", std::process::id()));
+    let timed = match link_executable_timed(&omega, &exe, &extra, false) {
+        Ok(timed) => timed,
+        Err(error) => {
+            eprintln!("kor: {error}");
+            return Err(ExitCode::from(1));
+        }
+    };
+    let _ = timed;
+    let mut command = std::process::Command::new(&exe);
+    command.stdin(std::process::Stdio::null());
+    let output = test_env_command(command, filter, seed)
+        .output()
+        .map_err(|_| ExitCode::from(1));
+    let _ = std::fs::remove_file(&exe);
+    let pdb = exe.with_extension("pdb");
+    let _ = std::fs::remove_file(&pdb);
+    output
 }
 
 fn run_fmt(arguments: &[String]) -> ExitCode {
