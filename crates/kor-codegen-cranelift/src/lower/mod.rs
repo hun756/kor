@@ -27,6 +27,12 @@ pub(crate) struct LoweredFunction {
     pub function: Function,
 }
 
+/// Sprint 44 trap-report codes (mirror of kor1 `TRAP_*` meta consts in
+/// sys/rt.kr; the runtime shim maps them to reason strings).
+pub(crate) const TRAP_CODE_BOUNDS: u32 = 3;
+pub(crate) const TRAP_CODE_OVERFLOW: u32 = 4;
+pub(crate) const TRAP_CODE_DIV_ZERO: u32 = 5;
+
 /// Lambdas that must use `CallConv::Tail`: every lambda containing a
 /// `TailCall` node plus every lambda reachable as a tail-call target from
 /// that set (closure). Cranelift's verifier requires both sides of a
@@ -277,6 +283,11 @@ pub(crate) struct LowerCatalog {
     pointer_type: Type,
     pointer_bits: u16,
     has_fma: bool,
+    /// Sprint 44: `kor_rt_trap_at` import + per-lambda name data so
+    /// backend traps can report `kor panic[T<code>]: ... in <fn>`.
+    trap_extern: Option<FuncId>,
+    trap_sig: cranelift_codegen::ir::Signature,
+    trap_names: Vec<Option<(cranelift_module::DataId, u32)>>,
 }
 
 fn lower_one(
@@ -308,6 +319,8 @@ fn lower_one(
             pointer_type: catalog.pointer_type,
             pointer_bits: catalog.pointer_bits,
             clif_types: &catalog.clif_types,
+            cur_lambda: lambda_id.into_usize(),
+            trap_ref: None,
         };
         lowerer.lower_lambda(lambda)?;
         builder.seal_all_blocks();
@@ -468,6 +481,61 @@ pub(crate) fn lower_module<M: Module>(
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         data_ids.push(id);
     }
+    // Sprint 44: trap-report support — one Import declaration plus a
+    // Local rodata blob per lowered lambda carrying its readable name.
+    let mut trap_sig = cranelift_codegen::ir::Signature::new(call_conv);
+    trap_sig.params.push(cranelift_codegen::ir::AbiParam::new(
+        cranelift_codegen::ir::types::I32,
+    ));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    trap_sig.params.push(cranelift_codegen::ir::AbiParam::new(
+        cranelift_codegen::ir::types::I32,
+    ));
+    trap_sig.params.push(cranelift_codegen::ir::AbiParam::new(
+        cranelift_codegen::ir::types::I32,
+    ));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    trap_sig
+        .params
+        .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
+    let trap_extern = module
+        .declare_function("kor_rt_trap_at", Linkage::Import, &trap_sig)
+        .ok();
+    let mut trap_names: Vec<Option<(cranelift_module::DataId, u32)>> =
+        vec![None; omega.lambdas.len()];
+    {
+        let lambda_refs: Vec<(KirLambdaId, &KirLambda)> = omega.lambdas.iter().collect();
+        let wanted: Vec<usize> = match only {
+            Some(list) => list.to_vec(),
+            None => (0..omega.lambdas.len()).collect(),
+        };
+        for index in wanted {
+            let Some(&(_, lambda)) = lambda_refs.get(index) else {
+                continue;
+            };
+            let data_name = format!("__kor_trap_fn_{index}");
+            if let Ok(data_id) = module.declare_data(&data_name, Linkage::Local, false, false) {
+                let mut description = DataDescription::new();
+                description.define(lambda.name.as_bytes().to_vec().into_boxed_slice());
+                if module.define_data(data_id, &description).is_ok() {
+                    trap_names[index] = Some((data_id, lambda.name.len() as u32));
+                }
+            }
+        }
+    }
     let clif_types = clif_types_in.unwrap_or_else(|| build_clif_types(omega, pointer_type));
     let catalog = LowerCatalog {
         func_ids: func_ids.to_vec(),
@@ -480,6 +548,9 @@ pub(crate) fn lower_module<M: Module>(
         pointer_type,
         pointer_bits,
         has_fma: detect_fma(),
+        trap_extern,
+        trap_sig,
+        trap_names,
     };
 
     let mut indices: Vec<usize> = match only {
@@ -792,6 +863,8 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     pointer_type: Type,
     pointer_bits: u16,
     clif_types: &'omega HashMap<KirTypeId, Type>,
+    cur_lambda: usize,
+    trap_ref: Option<FuncRef>,
 }
 
 fn import_func_ref(
@@ -917,6 +990,98 @@ impl FunctionLowerer<'_, '_, '_> {
             });
         self.data_refs.insert(delta, global);
         Ok(global)
+    }
+
+    /// Sprint 44: lazily import `kor_rt_trap_at` into this function.
+    fn trap_func_ref(&mut self) -> Option<FuncRef> {
+        if let Some(existing) = self.trap_ref {
+            return Some(existing);
+        }
+        let func_id = self.catalog.trap_extern?;
+        let imported = import_func_ref(self.builder.func, func_id, self.catalog.trap_sig.clone());
+        self.trap_ref = Some(imported);
+        Some(imported)
+    }
+
+    /// Sprint 44: emit a `kor_rt_trap_at(code, null, 0, 0, 0, fn, len,
+    /// null, 0)` call naming the current lambda. The runtime prints
+    /// the `kor panic[...]` line and exits; the caller still emits
+    /// its own trap afterwards, preserving the existing trap contract
+    /// on every path the report cannot reach.
+    pub(crate) fn emit_trap_at_call(&mut self, code: u32) {
+        use cranelift_codegen::ir::{
+            ExternalName, GlobalValueData, UserExternalName, immediates::Imm64,
+        };
+        let Some(func_ref) = self.trap_func_ref() else {
+            return;
+        };
+        let pt = self.pointer_type;
+        let null_ptr = self.builder.ins().iconst(pt, 0);
+        let zero = self.builder.ins().iconst(pt, 0);
+        let (fn_ptr, fn_len) = match self
+            .catalog
+            .trap_names
+            .get(self.cur_lambda)
+            .copied()
+            .flatten()
+        {
+            Some((data_id, len)) => {
+                let user_ref = self
+                    .builder
+                    .func
+                    .declare_imported_user_function(UserExternalName {
+                        namespace: 1,
+                        index: data_id.as_u32(),
+                    });
+                let global = self
+                    .builder
+                    .func
+                    .create_global_value(GlobalValueData::Symbol {
+                        name: ExternalName::user(user_ref),
+                        offset: Imm64::new(0),
+                        colocated: true,
+                        tls: false,
+                    });
+                let ptr = self.builder.ins().global_value(pt, global);
+                let len_val = self.builder.ins().iconst(pt, i64::from(len));
+                (ptr, len_val)
+            }
+            None => (null_ptr, zero),
+        };
+        let code_val = self
+            .builder
+            .ins()
+            .iconst(cranelift_codegen::ir::types::I32, i64::from(code));
+        let zero32 = self
+            .builder
+            .ins()
+            .iconst(cranelift_codegen::ir::types::I32, 0);
+        self.builder.ins().call(
+            func_ref,
+            &[
+                code_val, null_ptr, zero, zero32, zero32, fn_ptr, fn_len, null_ptr, zero,
+            ],
+        );
+    }
+
+    /// Sprint 44: conditional backend trap with a preceding report
+    /// call — replaces a bare `trapnz` so overflow/div-zero/bounds
+    /// failures print `kor panic[T<code>]: ... in <fn>` first.
+    pub(crate) fn emit_cond_trap(
+        &mut self,
+        cond: Value,
+        code: u32,
+        trap: cranelift_codegen::ir::TrapCode,
+    ) {
+        let trap_blk = self.builder.create_block();
+        let after_blk = self.builder.create_block();
+        self.builder.ins().brif(cond, trap_blk, &[], after_blk, &[]);
+        self.builder.switch_to_block(trap_blk);
+        self.builder.seal_block(trap_blk);
+        self.emit_trap_at_call(code);
+        self.builder.ins().trap(trap);
+        self.builder.switch_to_block(after_blk);
+        self.builder.seal_block(after_blk);
     }
 
     fn lower_lambda(&mut self, lambda: &KirLambda) -> Result<(), CodegenError> {
