@@ -155,6 +155,24 @@ fn define_dummy_func<M: Module>(
     Ok(id)
 }
 
+/// Sprint 43: C-ABI export thunks synthesized by kor1 bind carry the
+/// `__kabi_export__` marker in their lambda name; the suffix after the
+/// last marker is the real C symbol. Thunks are declared `Export` with
+/// the plain platform C calling convention (never the tail-call conv).
+pub(crate) fn kabi_export_symbol(name: &str) -> Option<&str> {
+    let marker = "__kabi_export__";
+    let pos = name.rfind(marker)?;
+    let suffix = &name[pos + marker.len()..];
+    if suffix.is_empty()
+        || !suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(suffix)
+}
+
 pub(crate) fn declare_lambdas<M: Module>(
     module: &mut M,
     omega: &Omega,
@@ -173,16 +191,30 @@ pub(crate) fn declare_lambdas<M: Module>(
     // and delta-reloc targets, which the caller includes in
     // `imports`). This turns 53 x 2015 declarations into own +
     // actually-referenced ones.
+    // Sprint 43: C symbols claimed by `__kabi_export__` thunks. An
+    // ordinary lambda whose own (entry-module, unmangled) name equals
+    // a claimed symbol — the very kor func the thunk wraps — is
+    // declared under a `<name>__kor_local` alias so the thunk alone
+    // owns the C symbol; the alias is a pure function of the name, so
+    // every CGU agrees on it.
+    let kabi_syms: std::collections::HashSet<String> = omega
+        .lambdas
+        .iter()
+        .map(|(_, lambda)| lambda.name.as_str())
+        .filter_map(kabi_export_symbol)
+        .map(str::to_string)
+        .collect();
     let mut dummy_func: Option<FuncId> = None;
     let dummy_sig = cranelift_codegen::ir::Signature::new(call_conv);
     for (lambda_id, lambda) in omega.lambdas.iter() {
         let idx = lambda_id.into_usize();
+        let kabi_sym = kabi_export_symbol(&lambda.name);
         let needed = match (own, imports) {
             (Some(own_set), Some(import_set)) => {
                 own_set.contains(&idx) || import_set.contains(&idx)
             }
             _ => true,
-        };
+        } || kabi_sym.is_some();
         if !needed {
             if dummy_func.is_none() {
                 dummy_func = Some(define_dummy_func(
@@ -197,14 +229,27 @@ pub(crate) fn declare_lambdas<M: Module>(
             signatures.push(dummy_sig.clone());
             continue;
         }
-        let conv = lambda_call_conv(call_conv, &tail_set, lambda_id);
+        let conv = if kabi_sym.is_some() {
+            call_conv
+        } else {
+            lambda_call_conv(call_conv, &tail_set, lambda_id)
+        };
         let signature = build_signature(omega, lambda, conv, pointer_type)?;
-        let linkage = match own {
-            Some(own_set) if !own_set.contains(&idx) => Linkage::Import,
-            _ => Linkage::Export,
+        let linkage = if kabi_sym.is_some() {
+            Linkage::Export
+        } else {
+            match own {
+                Some(own_set) if !own_set.contains(&idx) => Linkage::Import,
+                _ => Linkage::Export,
+            }
+        };
+        let decl_name: String = match kabi_sym {
+            Some(sym) => sym.to_string(),
+            None if kabi_syms.contains(&lambda.name) => format!("{}__kor_local", lambda.name),
+            None => lambda.name.clone(),
         };
         let id = module
-            .declare_function(&lambda.name, linkage, &signature)
+            .declare_function(&decl_name, linkage, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         ids.push(id);
         signatures.push(signature);

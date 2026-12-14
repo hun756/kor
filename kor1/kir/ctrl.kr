@@ -1637,9 +1637,21 @@ func switchChain(
     outTy: u32,
     swMode: u32, mv: ModView): EVal ! Alloc {
     const asl = arms.asSlice()
+    // Sprint 43 Faz 0.3: aggregate switch results join on the
+    // pointer type (arms yield place pointers; joining on the
+    // struct type failed verification — Ptr vs Struct gamma).
+    let aggRes: bool = exprPos && isAggregateKir(m, resTy)
+    let joinTy: u32 = outTy
+    if aggRes {
+        joinTy = internPtr(inout m, resTy, true)
+    }
     if idx >= asl.len {
         if !exprPos {
             return badE()
+        }
+        if aggRes {
+            let zeroP: u32 = zeroOf(inout m, inout c, joinTy)
+            return placeE(resTy, zeroP, zeroP, resTy, true)
         }
         return valE(resTy, zeroOf(inout m, inout c, resTy))
     }
@@ -1704,7 +1716,7 @@ func switchChain(
             badE()
         }
         const gThenV = if exprPos {
-            coerce(inout m, inout c, gv, resTy)
+            coerce(inout m, inout c, gv, joinTy)
         } else {
             c.voidVal
         }
@@ -1736,7 +1748,7 @@ func switchChain(
             outTy,
             swMode, mv)
         const gElseV = if exprPos {
-            coerce(inout m, inout c, rest2, resTy)
+            coerce(inout m, inout c, rest2, joinTy)
         } else {
             c.voidVal
         }
@@ -1748,9 +1760,11 @@ func switchChain(
         c.mayBreak = c.mayBreak || gThenMayB
         c.mayContinue = c.mayContinue || gThenMayC
         ownedStateJoinSnap(inout c, gSnapThen)
-        const gg = gammaTy(inout m, inout c, guardVal, gSt0, gThen, gElse, outTy)
+        const gg = gammaTy(inout m, inout c, guardVal, gSt0, gThen, gElse, joinTy)
         c.state = valOf(inout m, gg, 1)
-        armVal = if exprPos {
+        armVal = if aggRes {
+            placeE(resTy, valOf(inout m, gg, 0), valOf(inout m, gg, 0), resTy, true)
+        } else if exprPos {
             valE(resTy, valOf(inout m, gg, 0))
         } else {
             badE()
@@ -1759,7 +1773,7 @@ func switchChain(
         armVal = armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
     }
     const thenV = if exprPos {
-        coerce(inout m, inout c, armVal, resTy)
+        coerce(inout m, inout c, armVal, joinTy)
     } else {
         c.voidVal
     }
@@ -1791,7 +1805,7 @@ func switchChain(
         outTy,
         swMode, mv)
     const elseV = if exprPos {
-        coerce(inout m, inout c, rest, resTy)
+        coerce(inout m, inout c, rest, joinTy)
     } else {
         c.voidVal
     }
@@ -1803,10 +1817,13 @@ func switchChain(
     c.mayBreak = c.mayBreak || thenMayBrk
     c.mayContinue = c.mayContinue || thenMayCont
     ownedStateJoinSnap(inout c, snapThen)
-    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, joinTy)
     c.state = valOf(inout m, n, 1)
     if !exprPos {
         return badE()
+    }
+    if aggRes {
+        return placeE(resTy, valOf(inout m, n, 0), valOf(inout m, n, 0), resTy, true)
     }
     return valE(resTy, valOf(inout m, n, 0))
 }
@@ -3294,6 +3311,47 @@ export func lowerExprNode(
         }
         c.mayReturn = true
         const okTy = resultOkTy(m, inner.ty)
+        // Sprint 43 Faz 0.1: aggregate ok values unwrap to a payload
+        // POINTER, while the err branch produced a struct zero — the
+        // gamma then failed verification (Ptr vs Struct). Join on the
+        // pointer type instead: err branch yields a null pointer
+        // (never read — the errFlag guard skips downstream code).
+        if isAggregateKir(m, okTy) {
+            const ptrTyA = internPtr(inout m, okTy, true)
+            const isOkA = resultIsOk(inout m, inout c, inner.v)
+            const st0A = c.state
+            const scopeA = bindScope(c)
+            const thenRegA = beginStateRegion(inout m, inout c)
+            setResults2(inout m, thenRegA, resultUnwrapOk(inout m, inout c, inner.v), c.state)
+            bindRestore(inout c, scopeA)
+            endRegion(inout c)
+            c.state = st0A
+            const elseRegA = beginStateRegion(inout m, inout c)
+            if c.defers.errTy != NO_TY {
+                ensureErrSlots(inout m, inout c)
+                let etyA = c.defers.errTy
+                let evSlotA = c.defers.errVal
+                let efA = c.defers.errFlag
+                let evA = resultUnwrapErr(inout m, inout c, inner.v)
+                slotStoreE(inout m, inout c, evSlotA, valE(etyA, evA))
+                emitDefers(inout m, inout c, inout interner, 0, true, mv)
+                storeSlotIdx(
+                    inout m,
+                    inout c,
+                    efA,
+                    constBool(inout m, inout c, true)
+                )
+            }
+            setResults2(inout m, elseRegA, zeroOf(inout m, inout c, ptrTyA), c.state)
+            bindRestore(inout c, scopeA)
+            endRegion(inout c)
+            c.state = st0A
+            ownedStateDegradeAll(inout c)
+            const gA = gammaTy(inout m, inout c, isOkA, st0A, thenRegA, elseRegA, ptrTyA)
+            c.state = valOf(inout m, gA, 1)
+            let payloadPtr: u32 = valOf(inout m, gA, 0)
+            return placeE(okTy, payloadPtr, payloadPtr, okTy, true)
+        }
         const isOk = resultIsOk(inout m, inout c, inner.v)
         const st0 = c.state
         const scope = bindScope(c)
@@ -4335,6 +4393,46 @@ func lowerCatchNode(
         const g = gammaVoid(inout m, inout c, isOk, st0, thenReg, elseReg)
         c.state = valOf(inout m, g, 1)
         return placeE(lhs.placeTy, lhs.ptr, lhs.ptr, lhs.placeTy, true)
+    }
+    // Sprint 43 Faz 0.1: aggregate ok values unwrap to a payload
+    // pointer — join on the pointer type (mirrors the TryExpr fix);
+    // the err branch contributes the rhs aggregate's place pointer.
+    if isAggregateKir(m, okTy) {
+        const peerPtrTy: u32 = internPtr(inout m, okTy, true)
+        const thenRegP = beginStateRegion(inout m, inout c)
+        setResults2(inout m, thenRegP, resultUnwrapOk(inout m, inout c, lhs.v), c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        const elseRegP = beginStateRegion(inout m, inout c)
+        if bindSym != 0 {
+            let errKirP = resultErrTy(m, lhs.ty)
+            if errKirP != NO_TY {
+                let eslotP = allocSlotIdx(inout m, inout c, 0, errKirP)
+                storeSlotIdx(inout m, inout c, eslotP, resultUnwrapErr(inout m, inout c, lhs.v))
+                bindPush(inout c, bindSym, eslotP)
+            }
+        }
+        const rhsP = lowerExprNode(
+            inout m,
+            inout c,
+            inout interner,
+            rightId,
+            okTy,
+            true, mv)
+        let rhsPtrP: u32 = rhsP.ptr
+        if rhsPtrP == NO_VAL {
+            rhsPtrP = rhsP.v
+        }
+        setResults2(inout m, elseRegP, rhsPtrP, c.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.state = st0
+        ownedStateDegradeAll(inout c)
+        const gP = gammaTy(inout m, inout c, isOk, st0, thenRegP, elseRegP, peerPtrTy)
+        c.state = valOf(inout m, gP, 1)
+        let payloadPtrP: u32 = valOf(inout m, gP, 0)
+        return placeE(okTy, payloadPtrP, payloadPtrP, okTy, true)
     }
     const thenReg = beginStateRegion(inout m, inout c)
     const unwrapped = resultUnwrapOk(inout m, inout c, lhs.v)

@@ -1630,9 +1630,10 @@ fn checks_workspaces_with_kor1_sema() {
     // Sprint 40; std.sim joined the manifest in Sprint 41 but is a
     // user-facing library app.main does not import, so the loaded set
     // stayed 57; 60 since the bind.kabi/emit/run modules joined the
-    // app layer in Sprint 42 (app.main imports bind.run);
-    // app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"60"), "{stdout}");
+    // app layer in Sprint 42 (app.main imports bind.run); 61 since
+    // bind.thunk joined in Sprint 43 (app.loader imports it for
+    // `emit --lib`); app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"61"), "{stdout}");
     assert!(
         tokens
             .get(2)

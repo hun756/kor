@@ -20,7 +20,7 @@ mod object;
 pub use jit::JitCompiledModule;
 pub use link::{
     LinkTimings, link_executable, link_executable_preverified_timed, link_executable_timed,
-    takes_slice_args,
+    link_library, takes_slice_args,
 };
 pub use object::ObjectTimings;
 

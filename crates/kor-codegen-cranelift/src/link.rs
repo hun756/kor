@@ -151,6 +151,8 @@ pub struct LinkTimings {
     pub cgu_verify_ms: u64,
     pub cgu_compile_ms: u64,
     pub linker: String,
+    /// Sprint 43: number of `__kabi_export__` C symbols exported.
+    pub exports: usize,
 }
 
 /// Sprint 39 Faz 2.3: linker selection. `KOR_LINKER` wins;
@@ -358,7 +360,230 @@ fn link_inner(
         cgu_verify_ms,
         cgu_compile_ms,
         linker: linker_name,
+        exports: 0,
     })
+}
+
+/// Sprint 43: link a native shared library (`.dll`/`.so`/`.dylib`,
+/// plus the Windows import `.lib` rustc emits beside it) or a static
+/// archive (`.lib`/`.a`) from `omega`'s objects + the runtime shim.
+/// `__kabi_export__` thunks carry `Linkage::Export` with real C
+/// symbols; on Windows each is also named via `/EXPORT:` because
+/// MSVC-flavoured lld-link does not auto-export object globals. The
+/// returned timings count exported C symbols in `exports`.
+pub fn link_library(
+    omega: &Omega,
+    output: &Path,
+    shared: bool,
+    preverified: bool,
+) -> Result<LinkTimings, String> {
+    let use_cgu = std::env::var_os("KOR_NO_OBJ_CACHE").is_none();
+    let mut cgu_total: usize = 1;
+    let mut cgu_hits: usize = 0;
+    let mut cgu_compiled: usize = 1;
+    let cgu_hash_ms: u64;
+    let kir_verify_ms: u64;
+    let cgu_verify_ms: u64;
+    let cgu_compile_ms: u64;
+    let exports: Vec<String>;
+    let temp = temp_dir()?;
+    std::fs::create_dir_all(&temp)
+        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+    let mut object_timings = crate::ObjectTimings::default();
+    let object_files: Vec<PathBuf> = if use_cgu {
+        let cache_dir = std::env::current_dir()
+            .map_err(|error| format!("cannot read current dir: {error}"))?
+            .join(".kor-cache")
+            .join("obj");
+        let (paths, report) = crate::object::emit_object_cgus(omega, &cache_dir, preverified)
+            .map_err(|error| format!("{error:?}"))?;
+        cgu_total = report.total;
+        cgu_hits = report.hits;
+        cgu_compiled = report.compiled;
+        cgu_hash_ms = report.hash_ms;
+        kir_verify_ms = report.kir_verify_ms;
+        cgu_verify_ms = report.verify_ms;
+        cgu_compile_ms = report.compile_ms;
+        exports = report.exports;
+        paths
+    } else {
+        let (object_bytes, timings) = if preverified {
+            kir_verify_ms = 0;
+            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+        } else {
+            let verify_started = Instant::now();
+            kor_kir::verify_module(omega, u64::MAX)
+                .map_err(|errors| format!("verification failed: {errors:?}"))?;
+            kir_verify_ms = verify_started.elapsed().as_millis() as u64;
+            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+        };
+        object_timings = timings;
+        cgu_hash_ms = 0;
+        cgu_verify_ms = object_timings.verify_ms;
+        cgu_compile_ms = object_timings.compile_ms;
+        exports = crate::object::kabi_export_symbols(omega);
+        let object = temp.join("user.obj");
+        std::fs::write(&object, &object_bytes)
+            .map_err(|error| format!("cannot write {}: {error}", object.display()))?;
+        vec![object]
+    };
+    let export_count = exports.len();
+
+    let shim_started = Instant::now();
+    let (shim_lib, shim_hit) = cached_shim_lib()?;
+    let shim_ms = shim_started.elapsed().as_millis() as u64;
+
+    let dummy_file = temp.join("kor_lib_anchor.rs");
+    std::fs::write(&dummy_file, "pub fn kor_lib_anchor() {}\n")
+        .map_err(|error| format!("cannot write {}: {error}", dummy_file.display()))?;
+    let crate_stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "korlib".to_string());
+    let crate_name: String = crate_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    let chosen_linker = choose_linker();
+    let linker_name = chosen_linker
+        .clone()
+        .unwrap_or_else(|| default_linker_name().to_string());
+    let link_started = Instant::now();
+    let result = if shared {
+        let mut command = Command::new("rustc");
+        command
+            .arg("--edition=2021")
+            .arg("-O")
+            .arg("--crate-type")
+            .arg("cdylib")
+            .arg(format!("--crate-name={crate_name}"))
+            .arg(&dummy_file)
+            .arg(format!("-Clink-arg={}", shim_lib.display()));
+        for object in &object_files {
+            command.arg(format!("-Clink-arg={}", object.display()));
+        }
+        if let Some(linker) = &chosen_linker {
+            command.arg(format!("-Clinker={linker}"));
+        }
+        if cfg!(windows) {
+            command.arg("-Clink-arg=/Brepro");
+            command.arg("-Clink-arg=/TIMESTAMP:0");
+            command.arg("-Clink-arg=/DEBUG:NONE");
+            // MSVC-flavoured lld-link does not auto-export regular
+            // object globals into a DLL; name each thunk explicitly.
+            for sym in &exports {
+                command.arg(format!("-Clink-arg=/EXPORT:{sym}"));
+            }
+        }
+        command.arg("-o").arg(output).output()
+    } else {
+        link_static_archive(output, &object_files, &shim_lib, &dummy_file)
+    };
+    let link_ms = link_started.elapsed().as_millis() as u64;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(format!("failed to run linker driver: {error}"));
+        }
+    };
+    let _ = std::fs::remove_dir_all(&temp);
+    if !result.status.success() {
+        return Err(format!(
+            "linking {} library failed:\n{}",
+            if shared { "shared" } else { "static" },
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    if shared && cfg!(windows) {
+        // rustc names the import lib `<stem>.dll.lib`; MSVC-link
+        // consumers (`-l <stem>`) look for `<stem>.lib`. Mirror it.
+        let stem_lib = output.with_extension("lib");
+        let dll_lib = output.with_extension("dll.lib");
+        if dll_lib.is_file() && stem_lib != dll_lib {
+            let _ = std::fs::copy(&dll_lib, &stem_lib);
+        }
+    }
+    Ok(LinkTimings {
+        object: object_timings,
+        shim_ms,
+        shim_hit,
+        link_ms,
+        cgu_total,
+        cgu_hits,
+        cgu_compiled,
+        cgu_hash_ms,
+        kir_verify_ms,
+        cgu_verify_ms,
+        cgu_compile_ms,
+        linker: linker_name,
+        exports: export_count,
+    })
+}
+
+fn link_static_archive(
+    output: &Path,
+    object_files: &[PathBuf],
+    shim_lib: &Path,
+    dummy_file: &Path,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        if let Some(llvm_lib) = find_in_path("llvm-lib.exe").or_else(|| find_in_path("llvm-lib")) {
+            let mut command = Command::new(llvm_lib);
+            command.arg(format!("/OUT:{}", output.display()));
+            for object in object_files {
+                command.arg(object);
+            }
+            command.arg(shim_lib);
+            return command.output();
+        }
+        if let Some(lib_exe) = find_in_path("lib.exe") {
+            let mut command = Command::new(lib_exe);
+            command.arg(format!("/OUT:{}", output.display()));
+            for object in object_files {
+                command.arg(object);
+            }
+            command.arg(shim_lib);
+            return command.output();
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("ar");
+        command.arg("rcs").arg(output);
+        for object in object_files {
+            command.arg(object);
+        }
+        command.arg(shim_lib);
+        return command.output();
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut command = Command::new("rustc");
+        command
+            .arg("--edition=2021")
+            .arg("-O")
+            .arg("--crate-type")
+            .arg("staticlib")
+            .arg("--crate-name=korlib")
+            .arg(dummy_file)
+            .arg("-o")
+            .arg(output);
+        for object in object_files {
+            command.arg(object);
+        }
+        command.arg(shim_lib);
+        command.output()
+    }
 }
 
 fn temp_dir() -> Result<PathBuf, String> {

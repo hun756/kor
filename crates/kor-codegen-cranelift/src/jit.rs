@@ -37,6 +37,10 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_rt_alloc", kor_rt_alloc as *const () as *const u8);
     builder.symbol("kor_rt_realloc", kor_rt_realloc as *const () as *const u8);
     builder.symbol("kor_rt_free", kor_rt_free as *const () as *const u8);
+    // Sprint 43: infallible aliases the synthesized library thunks
+    // bind to (kor1/bind/thunk.kr declares them without `! Alloc`).
+    builder.symbol("kor_kabi_alloc", kor_rt_alloc as *const () as *const u8);
+    builder.symbol("kor_kabi_free", kor_rt_free as *const () as *const u8);
     builder.symbol(
         "kor_alloc_aligned",
         kor_alloc_aligned as *const () as *const u8,
@@ -994,6 +998,17 @@ pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
         return;
     };
     unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+// Sprint 43: infallible aliases for synthesized library thunks.
+#[no_mangle]
+pub unsafe extern "C" fn kor_kabi_alloc(bytes: usize, align: usize) -> *mut u8 {
+    unsafe { kor_rt_alloc(bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_kabi_free(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe { kor_rt_free(ptr, bytes, align) }
 }
 
 #[no_mangle]

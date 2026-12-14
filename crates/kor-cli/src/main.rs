@@ -30,10 +30,11 @@ fn main() -> ExitCode {
         println!("  ir emit <file.kr> [--out <file.kbc>]");
         println!("  ir verify <file.kbc>");
         println!("  ir run <file.kbc> [-- <args...>]");
-        println!("  ir build <file.kbc> [-o <exe>]");
+        println!("  ir build <file.kbc> [-o <exe>] [--shared|--static]");
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe>");
+        println!("  build <file.kr> -o <lib> [--shared|--static]");
         println!("  fmt <path...> [--check|-w|--write]");
         println!("  lsp");
         println!("  daemon <start [--foreground]|status|stop>");
@@ -93,6 +94,79 @@ fn run_bind(arguments: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Sprint 43: `kor build [--shared|--static]` — kor1 synthesizes the
+/// `__kabi_export__` thunks (`kor1 emit --lib`), then this process
+/// decodes + links the library. Mirrors the thin `kor bind`
+/// forwarder's worker discovery (`$KOR1_BIN`, else the newest
+/// Stage-1 build under `target/kor1-cache`).
+fn run_build_library(path: &str, output: &str, shared: bool) -> ExitCode {
+    let mode = if shared { "shared" } else { "static" };
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let started = std::time::Instant::now();
+    let temp_kbc = std::env::temp_dir().join(format!("kor-lib-{}.kbc", std::process::id()));
+    let status = std::process::Command::new(&worker)
+        .arg("emit")
+        .arg("--lib")
+        .arg(path)
+        .arg("-o")
+        .arg(&temp_kbc)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1")
+        .status();
+    let status = match status {
+        Ok(status) if status.success() => status,
+        Ok(status) => {
+            let _ = std::fs::remove_file(&temp_kbc);
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            return ExitCode::from(code);
+        }
+        Err(error) => {
+            eprintln!(
+                "kor: cannot run kor1 emit --lib ({}): {error}",
+                worker.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let _ = status;
+    let loaded = load_decoded_kbc(&temp_kbc.to_string_lossy());
+    let _ = std::fs::remove_file(&temp_kbc);
+    let (omega, decode_ms, _cap_mask) = match loaded {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let timings =
+        match kor_codegen_cranelift::link_library(&omega, Path::new(output), shared, false) {
+            Ok(timings) => timings,
+            Err(error) => {
+                eprintln!("kor: {error}");
+                return ExitCode::from(1);
+            }
+        };
+    if std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0") {
+        print_timing_line_mode(
+            decode_ms,
+            0,
+            &timings,
+            started.elapsed().as_millis() as u64,
+            mode,
+        );
+    }
+    println!(
+        "OK: built {mode} library {output} ({} exports)",
+        timings.exports
+    );
+    ExitCode::SUCCESS
 }
 
 fn run_fmt(arguments: &[String]) -> ExitCode {
@@ -227,9 +301,33 @@ fn run_check(arguments: &[String]) -> ExitCode {
 
 fn run_build(arguments: &[String]) -> ExitCode {
     let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>]");
+        eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>] [--shared|--static]");
         return ExitCode::from(2);
     };
+    // Sprint 43: library builds delegate emit to the kor1 worker
+    // (`kor1 emit --lib` synthesizes `__kabi_export__` thunks), then
+    // link the resulting KBC as a shared/static native library here.
+    let lib_shared = arguments.iter().any(|a| a == "--shared");
+    let lib_static = arguments.iter().any(|a| a == "--static");
+    if lib_shared || lib_static {
+        if lib_shared && lib_static {
+            eprintln!("kor: --shared and --static are mutually exclusive");
+            return ExitCode::from(2);
+        }
+        if arguments.iter().any(|a| a == "--emit-obj") {
+            eprintln!("kor: --emit-obj cannot be combined with --shared/--static");
+            return ExitCode::from(2);
+        }
+        let Some(output) = arguments
+            .iter()
+            .position(|argument| argument == "-o" || argument == "--out")
+            .and_then(|index| arguments.get(index + 1))
+        else {
+            eprintln!("usage: kor build <file.kr> -o <lib> [--shared|--static]");
+            return ExitCode::from(2);
+        };
+        return run_build_library(&path, output, lib_shared);
+    }
     let object_output = arguments
         .iter()
         .position(|argument| argument == "--emit-obj")
@@ -899,6 +997,16 @@ fn print_timing_line(
     timings: &kor_codegen_cranelift::LinkTimings,
     total_ms: u64,
 ) {
+    print_timing_line_mode(decode_ms, verify_ms, timings, total_ms, "exe");
+}
+
+fn print_timing_line_mode(
+    decode_ms: u64,
+    verify_ms: u64,
+    timings: &kor_codegen_cranelift::LinkTimings,
+    total_ms: u64,
+    mode: &str,
+) {
     let o = &timings.object;
     // Sprint 40: caller-side verify_ms and link-side kir_verify_ms are
     // mutually exclusive (preverified vs deferred-on-miss), so summing
@@ -928,6 +1036,10 @@ fn print_timing_line(
         timings.link_ms,
         timings.linker,
     );
+    // Sprint 43: library links report their mode + export count.
+    if mode != "exe" {
+        eprintln!("[kor-cgu] mode={mode} exports={}", timings.exports);
+    }
 }
 
 fn run_ir_run(arguments: &[String]) -> ExitCode {
@@ -991,7 +1103,7 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
     let timing = std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0");
     let started = std::time::Instant::now();
     let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
+        eprintln!("usage: kor ir build <file.kbc> [-o <exe>] [--shared|--static]");
         return ExitCode::from(2);
     };
     let output = arguments
@@ -999,9 +1111,47 @@ fn run_ir_build(arguments: &[String]) -> ExitCode {
         .position(|argument| argument == "-o" || argument == "--out")
         .and_then(|index| arguments.get(index + 1));
     let Some(output) = output else {
-        eprintln!("usage: kor ir build <file.kbc> [-o <exe>]");
+        eprintln!("usage: kor ir build <file.kbc> [-o <exe>] [--shared|--static]");
         return ExitCode::from(2);
     };
+    // Sprint 43: native-library links. `__kabi_export__` thunks carry
+    // unmangled C symbols, so the shared link needs no /EXPORT flags.
+    let lib_shared = arguments.iter().any(|a| a == "--shared");
+    let lib_static = arguments.iter().any(|a| a == "--static");
+    if lib_shared && lib_static {
+        eprintln!("kor: --shared and --static are mutually exclusive");
+        return ExitCode::from(2);
+    }
+    if lib_shared || lib_static {
+        let (omega, decode_ms, _cap_mask) = match load_decoded_kbc(&path) {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+        let mode = if lib_shared { "shared" } else { "static" };
+        let timings =
+            match kor_codegen_cranelift::link_library(&omega, Path::new(output), lib_shared, false)
+            {
+                Ok(timings) => timings,
+                Err(error) => {
+                    eprintln!("kor: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+        if timing {
+            print_timing_line_mode(
+                decode_ms,
+                0,
+                &timings,
+                started.elapsed().as_millis() as u64,
+                mode,
+            );
+        }
+        println!(
+            "OK: built {mode} library {output} ({} exports)",
+            timings.exports
+        );
+        return ExitCode::SUCCESS;
+    }
     // Sprint 40 Faz 0.1: decode-only load; KIR verification happens
     // inside the CGU link only on cache misses (full hits skip it).
     let (mut omega, decode_ms, _cap_mask) = match load_decoded_kbc(&path) {
