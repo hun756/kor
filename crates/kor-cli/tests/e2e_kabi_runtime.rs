@@ -79,9 +79,16 @@ const SAMPLE_LIB: &str = r#"@profile(.native)
 module samplelib
 
 @kabi
+export enum EngineErr: u8 {
+    None,
+    DivZero,
+    Overflow
+}
+
+@kabi
 export enum RayErr: u8 {
-    Miss,
-    Bad
+    Bad,
+    Miss
 }
 
 @kabi
@@ -134,6 +141,42 @@ export func div_maybe(a: i64, b: i64, inout acc: i64): i32 ! RayErr {
     acc = a / b
     return 0
 }
+
+@kabi
+export func checked_div(a: i64, b: i64): i64 ! EngineErr {
+    if b == 0 {
+        throw EngineErr.DivZero
+    }
+    return a / b
+}
+
+@kabi
+export func bump_scalar(inout x: i32, by: i32): i32 {
+    x += by
+    return x
+}
+
+@kabi
+export class Token2 {
+    handle: u64
+    doubled: u64
+
+    export init(seed: u64) {
+        this.handle = seed
+        this.doubled = seed * 2
+    }
+
+    export func peek(): u64 => this.doubled
+
+    destroy {
+    }
+}
+
+@kabi
+export func token2_new(seed: u64): Token2 => Token2(seed)
+
+@kabi
+export func token2_peek(t: Token2): u64 => t.peek()
 "#;
 
 const DRIVER_MAIN: &str = r#"
@@ -185,20 +228,64 @@ fn main() {
             }
             drop(c);
         }
-        let mut err = RayErr::Bad;
-        let st = div_maybe(84, 2, 0, &mut err);
-        if st != 0 {
-            println!("FAIL div_maybe ok status {st}");
+        // Sprint 44: scalar inout writeback + fallible out_result.
+        let mut acc: i64 = 0;
+        let mut res: i32 = -1;
+        let mut err: i32 = -7;
+        let st = div_maybe(84, 2, &mut acc, &mut res, &mut err);
+        if st != 0 || acc != 42 || res != 0 {
+            println!("FAIL div_maybe ok st={st} acc={acc} res={res} err={err}");
             failures += 1;
         } else {
             println!("ok div_maybe ok");
         }
-        let st = div_maybe(1, 0, 0, &mut err);
-        if st == 0 || err != RayErr::Miss {
-            println!("FAIL div_maybe err status {st} err {err:?}");
+        err = -7;
+        let st = div_maybe(1, 0, &mut acc, &mut res, &mut err);
+        if st == 0 || err != 1 {
+            println!("FAIL div_maybe err st={st} err={err}");
             failures += 1;
         } else {
             println!("ok div_maybe err");
+        }
+        let mut outv: i64 = 0;
+        let mut err3: i32 = -7;
+        let st = checked_div(84, 2, &mut outv, &mut err3);
+        if st != 0 || outv != 42 {
+            println!("FAIL checked_div ok st={st} out={outv} err={err3}");
+            failures += 1;
+        } else {
+            println!("ok checked_div ok");
+        }
+        err3 = -7;
+        let st = checked_div(10, 0, &mut outv, &mut err3);
+        if st == 0 || err3 != 1 {
+            println!("FAIL checked_div err st={st} err={err3}");
+            failures += 1;
+        } else {
+            println!("ok checked_div err");
+        }
+        let mut v: i32 = 10;
+        let bumped = bump_scalar(&mut v, 32);
+        if bumped != 42 || v != 42 {
+            println!("FAIL bump_scalar r={bumped} v={v}");
+            failures += 1;
+        } else {
+            println!("ok bump_scalar");
+        }
+        let traw = token2_new(21);
+        if traw.is_null() {
+            println!("FAIL token2_new null");
+            failures += 1;
+        } else {
+            let t = Token2::from_raw(traw);
+            let pk = token2_peek(t.as_raw());
+            if pk != 42 {
+                println!("FAIL token2_peek {pk}");
+                failures += 1;
+            } else {
+                println!("ok token2 custom init");
+            }
+            drop(t);
         }
     }
     if failures > 0 {
@@ -260,21 +347,62 @@ int main(void) {
         }
         Counter_destroy(c);
     }
-    RayErr err = RayErr_Bad;
-    int st = div_maybe(84, 2, 0, &err);
-    if (st != 0) {
-        printf("FAIL div_maybe ok status\n");
+    int64_t acc = 0;
+    int32_t res = -1;
+    int32_t err = -7;
+    int st = div_maybe(84, 2, &acc, &res, &err);
+    if (st != 0 || acc != 42 || res != 0) {
+        printf("FAIL div_maybe ok st=%d acc=%lld res=%d err=%d\n", st, (long long)acc, res, err);
         fails += 1;
     } else {
         printf("ok div_maybe ok\n");
     }
-    err = RayErr_Bad;
-    st = div_maybe(1, 0, 0, &err);
-    if (st == 0 || err != RayErr_Miss) {
-        printf("FAIL div_maybe err\n");
+    err = -7;
+    st = div_maybe(1, 0, &acc, &res, &err);
+    if (st == 0 || err != 1) {
+        printf("FAIL div_maybe err st=%d err=%d\n", st, err);
         fails += 1;
     } else {
         printf("ok div_maybe err\n");
+    }
+    int64_t outv = 0;
+    int32_t err3 = -7;
+    st = checked_div(84, 2, &outv, &err3);
+    if (st != 0 || outv != 42) {
+        printf("FAIL checked_div ok st=%d out=%lld err=%d\n", st, (long long)outv, err3);
+        fails += 1;
+    } else {
+        printf("ok checked_div ok\n");
+    }
+    err3 = -7;
+    st = checked_div(10, 0, &outv, &err3);
+    if (st == 0 || err3 != 1) {
+        printf("FAIL checked_div err st=%d err=%d\n", st, err3);
+        fails += 1;
+    } else {
+        printf("ok checked_div err\n");
+    }
+    int32_t bv = 10;
+    int32_t bumped = bump_scalar(&bv, 32);
+    if (bumped != 42 || bv != 42) {
+        printf("FAIL bump_scalar r=%d v=%d\n", bumped, bv);
+        fails += 1;
+    } else {
+        printf("ok bump_scalar\n");
+    }
+    Token2 *t = token2_new(21);
+    if (t == 0) {
+        printf("FAIL token2_new null\n");
+        fails += 1;
+    } else {
+        uint64_t pk = token2_peek(t);
+        if (pk != 42) {
+            printf("FAIL token2_peek\n");
+            fails += 1;
+        } else {
+            printf("ok token2 custom init\n");
+        }
+        Token2_destroy(t);
     }
     if (fails != 0) {
         printf("FAILURES %d\n", fails);
@@ -369,7 +497,7 @@ fn build_shared(dir: &Path, kbc: &Path, stem: &str) -> PathBuf {
     assert_eq!(code, 0, "kor ir build --shared failed: {out} {err}");
     assert!(dll.is_file(), "dll not written");
     assert!(
-        out.contains("(8 exports)"),
+        out.contains("(13 exports)"),
         "expected 8 exports in output: {out} {err}"
     );
     dll
@@ -391,7 +519,7 @@ fn build_static(dir: &Path, kbc: &Path, stem: &str) -> PathBuf {
     assert_eq!(code, 0, "kor ir build --static failed: {out} {err}");
     assert!(lib.is_file(), "static lib not written");
     assert!(
-        out.contains("(8 exports)"),
+        out.contains("(13 exports)"),
         "expected 8 exports in output: {out} {err}"
     );
     lib
@@ -425,6 +553,10 @@ fn run_rust_driver(dir: &Path, bindings_rs: &Path, link_dir: &Path, link_name: &
         "ok counter_new/add",
         "ok div_maybe ok",
         "ok div_maybe err",
+        "ok checked_div ok",
+        "ok checked_div err",
+        "ok bump_scalar",
+        "ok token2 custom init",
         "ALL_OK",
     ] {
         assert!(
@@ -574,7 +706,7 @@ fn kabi_library_mode_no_main_required_and_exports_present() {
     assert_eq!(code, 0, "kor build --shared failed: {out} {err}");
     assert!(via_build.is_file(), "kor build --shared wrote no dll");
     assert!(
-        out.contains("(8 exports)"),
+        out.contains("(13 exports)"),
         "expected 8 exports via kor build: {out} {err}"
     );
 }
