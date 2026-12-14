@@ -80,7 +80,7 @@ pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimin
 /// Sprint 39 Faz 2.1: per-CGU compile report for the `[kor-cgu]`
 /// timing line. `verify_ms`/`compile_ms` count only modules that
 /// were actually compiled (cache hits skip both entirely).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct CguReport {
     pub(crate) total: usize,
     pub(crate) hits: usize,
@@ -89,6 +89,24 @@ pub(crate) struct CguReport {
     pub(crate) kir_verify_ms: u64,
     pub(crate) verify_ms: u64,
     pub(crate) compile_ms: u64,
+    /// Sprint 43: C-ABI export symbols (`__kabi_export__` thunks),
+    /// sorted and deduplicated; empty for ordinary programs.
+    pub(crate) exports: Vec<String>,
+}
+
+/// Sprint 43: every `__kabi_export__<cSym>` lambda in the module,
+/// mapped to its real C symbol, sorted + deduplicated.
+pub(crate) fn kabi_export_symbols(omega: &Omega) -> Vec<String> {
+    let mut out: Vec<String> = omega
+        .lambdas
+        .iter()
+        .map(|(_, lambda)| lambda.name.as_str())
+        .filter_map(crate::lower::kabi_export_symbol)
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Bump when backend lowering or CGU key material changes shape.
@@ -340,6 +358,7 @@ pub(crate) fn emit_object_cgus(
         kir_verify_ms: 0,
         verify_ms: 0,
         compile_ms: 0,
+        exports: kabi_export_symbols(omega),
     };
     // Sprint 40 Faz 0.1: keys/hits are resolved for every CGU first;
     // cache-miss compiles then run in parallel below.
