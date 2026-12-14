@@ -44,6 +44,8 @@ import kir.encode {
 import kir.opt {
     optimizeKirModule
 }
+import bind.kabi { buildKabiModel }
+import bind.thunk { genThunkSource, kabiModelHasExports }
 
 // Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
 // passes u64::MAX). A pure scalar workspace carries capMask 0, so verify_module
@@ -1599,6 +1601,90 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     }
     return move bytes
 }
+// Sprint 43: library emit. Pass 1 checks the workspace and builds
+// the canonical KabiModel (the same one `kor1 bind` renders); the
+// thunk source synthesized from it (bind.thunk) is appended to the
+// entry module text and pass 2 runs the ordinary overlay pipeline
+// over the combined source, so `__kabi_export__` lambdas lower and
+// optimize exactly like hand-written code (opt.kr roots them).
+// A program with no @kabi surface fails with
+// KOR1_EMIT_LIB_NO_EXPORTS instead of silently emitting an empty
+// library.
+export func emitWorkspaceBytesLib(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let diags = checkWithOverlays(inPath, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() > 0 {
+        println("KOR1_EMIT_FAIL")
+        return List<u8>.new()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let model = buildKabiModel(inout prog, inout ctx, inout interner, false)
+    defer {
+        (move model).free()
+    }
+    let hasExports: bool = kabiModelHasExports(model)
+    let thunkSrc = genThunkSource(model, inout prog, inout ctx, inout interner)
+    defer {
+        (move thunkSrc).free()
+    }
+    (move ctx).free()
+    if !hasExports {
+        println("KOR1_EMIT_LIB_NO_EXPORTS")
+        return List<u8>.new()
+    }
+    let entryBuf = readIfExists(inPath)
+    defer {
+        (move entryBuf).free()
+    }
+    let combined = String.new()
+    combined.appendBytes(entryBuf.asSlice())
+    combined.appendBytes(thunkSrc.asStr())
+    let libOverlays = newOverlaySet()
+    defer {
+        (move libOverlays).free()
+    }
+    overlaySetText(inout libOverlays, inPath, combined.asStr())
+    (move combined).free()
+    return emitWorkspaceBytesOverlaid(inPath, libOverlays)
+}
+
+export func emitWorkspaceFileLib(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {
+    const bytes = emitWorkspaceBytesLib(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
+}
+
 // The file-writing face of the same pipeline: emit the KBC3 image in memory,
 // then persist it. `kor1 emit` keeps its historical status line.
 export func emitWorkspaceFile(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {

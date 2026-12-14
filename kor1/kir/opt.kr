@@ -12,6 +12,7 @@ import std.list { List }
 import sys.rt { ENV_VALUE_CAP, cpuCount, envCopy }
 import sys.sync { Atomic, Ordering, Thread }
 import std.interner { Interner }
+import std.str { Str }
 import kir.types {
     KirModule,
     KirDeltaRec,
@@ -1030,6 +1031,29 @@ func optSpawnForward(inout s: OptShared, n: u32) ! Thread + Alloc {
     const _ = (move h).join()
 }
 
+// Sprint 43: true when `name` contains the `__kabi_export__` marker
+// (native-library thunk lambdas; see bind.thunk). Linear scan — lambda
+// counts are module-sized and this runs once per optimize pass.
+func optNameHasMark(name: Str, markSym: u32, interner: Interner): bool {
+    let mark = interner.resolve(markSym)
+    if mark.len == 0 || mark.len > name.len {
+        return false
+    }
+    let last: usize = name.len - mark.len
+    for start in 0..(last + 1) {
+        let matched: bool = true
+        for j in 0..mark.len {
+            if name.bytes[start + j] != mark.bytes[j] {
+                matched = false
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    return false
+}
+
 export func optimizeKirModule(inout m: KirModule, inout interner: Interner): KirModule ! Alloc + Thread {
     const nodeCount = m.nodeCount()
     const valueCount = m.valueCount()
@@ -1386,11 +1410,22 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         let anyRoot = false
         let bound17 = m.lambdaCount()
         {
+            // Sprint 43: synthesized native-library thunks carry the
+            // `__kabi_export__` marker and are roots in their own right
+            // (a library module may have no `main` to reach them, and a
+            // program's `main` never calls them by construction).
+            let kabiMark = interner.intern("__kabi_export__")
             let li: usize = 0
             while li < bound17 {
                 if lambdas[li].nameSym == mainSym || lambdas[li].nameSym == entrySym {
                     lamStack.push(li.toU32())
                     anyRoot = true
+                } else if lambdas[li].nameSym != 0 {
+                    let lname = interner.resolve(lambdas[li].nameSym)
+                    if optNameHasMark(lname, kabiMark, interner) {
+                        lamStack.push(li.toU32())
+                        anyRoot = true
+                    }
                 }
                 li += 1
             }
