@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         println!("  build <file.kr> -o <exe>");
         println!("  build <file.kr> -o <lib> [--shared|--static]");
         println!("  fmt <path...> [--check|-w|--write]");
+        println!("  audit <file.kr> [--json] [--deny-untrusted]");
         println!("  lsp");
         println!("  daemon <start [--foreground]|status|stop>");
         println!(
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         "run" => run_source(&arguments[1..]),
         "build" => run_build(&arguments[1..]),
         "fmt" => run_fmt(&arguments[1..]),
+        "audit" => run_audit(&arguments[1..]),
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
@@ -202,6 +204,39 @@ fn run_bind(arguments: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("kor: cannot run kor1 bind ({}): {error}", worker.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Sprint 47: thin `kor audit` forwarder to the kor1 compiler's `audit`
+/// subcommand (lists raw / `@trust_effects` externs in the dependency
+/// tree; `--json` and `--deny-untrusted` are passed through).
+fn run_audit(arguments: &[String]) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("audit")
+        .args(arguments)
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 audit ({}): {error}", worker.display());
             ExitCode::from(1)
         }
     }
