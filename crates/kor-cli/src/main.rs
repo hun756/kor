@@ -15,7 +15,7 @@ use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView
 use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 use kor_kir_capi::{capi_link_args, register_capi_jit_symbols};
 
-const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp> ...";
+const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp|daemon|bind|test|new> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         println!("  ir verify <file.kbc>");
         println!("  ir run <file.kbc> [-- <args...>]");
         println!("  ir build <file.kbc> [-o <exe>] [--shared|--static]");
+        println!("  new <name> [--lib]");
         println!("  run <file.kr>");
         println!("  build <file.kr> --emit-obj <path>");
         println!("  build <file.kr> -o <exe>");
@@ -54,12 +55,120 @@ fn main() -> ExitCode {
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
         "test" => run_test(&arguments[1..]),
+        "new" => run_new(&arguments[1..]),
         "__kor_test_child" => run_test_child(&arguments[1..]),
         _ => {
             eprintln!("kor: `{command}` is not available");
             ExitCode::from(2)
         }
     }
+}
+
+/// Sprint 45: `kor new <name> [--lib]` scaffolds a fresh project
+/// (`kor.ws`, `src/main.kr` or `src/lib.kr`, `README.md`) in a new
+/// directory. Refuses a non-empty target directory.
+fn run_new(arguments: &[String]) -> ExitCode {
+    let lib = arguments.iter().any(|a| a == "--lib");
+    let name = arguments.iter().find(|a| !a.starts_with('-'));
+    let Some(name) = name else {
+        eprintln!("usage: kor new <name> [--lib]");
+        return ExitCode::from(2);
+    };
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        eprintln!("kor: invalid project name `{name}`");
+        return ExitCode::from(2);
+    }
+    let root_dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("kor: cannot read current directory: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let project = root_dir.join(name);
+    if project.exists() {
+        let empty = std::fs::read_dir(&project).is_ok_and(|mut entries| entries.next().is_none());
+        if !empty {
+            eprintln!("kor: `{name}` already exists and is not empty");
+            return ExitCode::from(1);
+        }
+    }
+    let module_name = new_module_ident(name);
+    let ws = "workspace \"__NAME__\" {\n    layer app {\n        modules = [\"__MODULE__\"]\n        allow = [\"sys\", \"std\"]\n    }\n}\n"
+        .replace("__NAME__", name)
+        .replace("__MODULE__", &module_name);
+    let (src_rel, src_body) = if lib {
+        (
+            "src/lib.kr",
+            "@profile(.native)\nmodule __MODULE__\n\n@kabi\nexport func answer(): i64 => 42\n\n@kabi\nexport func add(a: i64, b: i64): i64 => a + b\n",
+        )
+    } else {
+        (
+            "src/main.kr",
+            "@profile(.native)\nmodule main\n\nimport sys.rt { println }\n\n@test\nfunc test_smoke() {\n    assert(20 + 22 == 42)\n}\n\nfunc main(): i32 ! Alloc + Io {\n    println(\"hello from __NAME__\")\n    return 0\n}\n",
+        )
+    };
+    let readme = format!(
+        "# {name}\n\nA Kor project created with `kor new`.\n\n- `kor check {src_rel}` - type-check\n- `kor run {src_rel}` - run the binary (library projects: `kor bind {src_rel} --c bindings.h`)\n- `kor test {src_rel}` - run tests\n",
+        src_rel = src_rel
+    );
+    let files: [(&str, String); 3] = [
+        ("kor.ws", ws),
+        (
+            src_rel,
+            src_body
+                .replace("__MODULE__", &module_name)
+                .replace("__NAME__", name),
+        ),
+        ("README.md", readme),
+    ];
+    for (rel, body) in files {
+        let path = project.join(rel);
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("kor: cannot create {}: {error}", parent.display());
+            return ExitCode::from(1);
+        }
+        if let Err(error) = std::fs::write(&path, body) {
+            eprintln!("kor: cannot write {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    }
+    println!(
+        "created {} project `{name}`",
+        if lib { "library" } else { "binary" }
+    );
+    ExitCode::SUCCESS
+}
+
+/// Module identifier derived from a project directory name:
+/// dashes and dots become underscores, and a leading digit gets an
+/// underscore prefix so the result is always a valid identifier.
+fn new_module_ident(name: &str) -> String {
+    let mut ident: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if ident.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        ident.insert(0, '_');
+    }
+    if ident.is_empty() {
+        ident.push('_');
+    }
+    ident
 }
 
 /// Sprint 42 (RFC-0010 S2.5.2): thin `kor bind` forwarder to the
@@ -611,15 +720,58 @@ fn run_check(arguments: &[String]) -> ExitCode {
         .iter()
         .any(|argument| argument == "--json" || argument == "--message-format=json");
     let Some(path) = source_path(arguments) else {
-        eprintln!("usage: kor check [--json] [--daemon] <file.kr>");
+        eprintln!("usage: kor check [--json] [--daemon] [--stage0] [--machine] <file.kr>");
         return ExitCode::from(2);
     };
     if daemon::requested(arguments) {
         return daemon::check_via_daemon(Path::new(&path), json);
     }
+    // Sprint 45: Stage-1 (kor1) is the default frontend; --stage0
+    // and --json keep the Stage-0 Rust frontend paths.
+    let stage0 = arguments.iter().any(|a| a == "--stage0");
+    if !stage0 && !json {
+        let machine = arguments.iter().any(|a| a == "--machine");
+        return run_check_stage1(&path, machine);
+    }
     match frontend(&path, json) {
         Ok(_) => ExitCode::SUCCESS,
         Err(code) => code,
+    }
+}
+
+/// Sprint 45: `kor check` via the kor1 worker (`kor1 check`),
+/// streaming its diagnostics and exit code straight through.
+fn run_check_stage1(path: &str, machine: bool) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let mut cmd = std::process::Command::new(&worker);
+    cmd.arg("check");
+    if machine {
+        cmd.arg("--machine");
+    }
+    cmd.arg(path)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1");
+    match cmd.status() {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 check ({}): {error}", worker.display());
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -817,38 +969,96 @@ fn print_jit_cgu_line(compile_ms: u64) {
     );
 }
 
+/// Sprint 45: emit one entry file through the kor1 worker and load
+/// the resulting KBC module (shared by `kor run` default mode).
+fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return Err(ExitCode::from(1));
+    };
+    let temp_kbc = std::env::temp_dir().join(format!("kor-run-s1-{}.kbc", std::process::id()));
+    let parent = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let emitted = std::process::Command::new(&worker)
+        .arg("emit")
+        .arg(path)
+        .arg("-o")
+        .arg(&temp_kbc)
+        .current_dir(parent)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1")
+        .output();
+    let loaded = match emitted {
+        Ok(out) if out.status.success() => load_decoded_kbc(&temp_kbc.to_string_lossy()),
+        Ok(out) => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            let _ = std::fs::remove_file(&temp_kbc);
+            let code = out
+                .status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            return Err(ExitCode::from(code));
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 emit ({}): {error}", worker.display());
+            return Err(ExitCode::from(1));
+        }
+    };
+    let _ = std::fs::remove_file(&temp_kbc);
+    match loaded {
+        Ok((omega, _decode_ms, _cap_mask)) => Ok(omega),
+        Err(code) => Err(code),
+    }
+}
+
 fn run_source(arguments: &[String]) -> ExitCode {
     let split = arguments.iter().position(|argument| argument == "--");
     let source_arguments = split.map_or(arguments, |index| &arguments[..index]);
     let aot = source_arguments.iter().any(|a| a == "--aot");
+    // Sprint 45: Stage-1 (kor1) is the default frontend for `kor run`;
+    // --stage0 keeps the Rust Stage-0 frontend + lowering.
+    let stage0 = source_arguments.iter().any(|a| a == "--stage0");
     let Some(path) = source_path(source_arguments) else {
-        eprintln!("usage: kor run <file.kr> [--aot] [-- <args...>]");
+        eprintln!("usage: kor run <file.kr> [--aot] [--stage0] [-- <args...>]");
         return ExitCode::from(2);
     };
     let mut program_args = vec![path.clone()];
     if let Some(index) = split {
         program_args.extend(arguments[index + 1..].iter().cloned());
     }
-    let mut frontend = match frontend(&path, false) {
-        Ok(frontend) => frontend,
-        Err(code) => return code,
-    };
-    let mut omega = match frontend.lower() {
-        Ok(omega) => omega,
-        Err(error) => {
-            eprintln!("kor: {error}");
-            return ExitCode::from(1);
+    let run_started = std::time::Instant::now();
+    let (mut omega, verify_ms, preverified) = if stage0 {
+        let mut frontend = match frontend(&path, false) {
+            Ok(frontend) => frontend,
+            Err(code) => return code,
+        };
+        let omega = match frontend.lower() {
+            Ok(omega) => omega,
+            Err(error) => {
+                eprintln!("kor: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let verify_started = std::time::Instant::now();
+        if let Err(errors) = verify_module(&omega, u64::MAX) {
+            return render_kir_errors(&errors, &frontend.views);
+        }
+        (omega, verify_started.elapsed().as_millis() as u64, true)
+    } else {
+        match emit_stage1_kbc(&path) {
+            Ok(omega) => (omega, 0, false),
+            Err(code) => return code,
         }
     };
-    let run_started = std::time::Instant::now();
-    let verify_started = std::time::Instant::now();
-    if let Err(errors) = verify_module(&omega, u64::MAX) {
-        return render_kir_errors(&errors, &frontend.views);
-    }
-    let verify_ms = verify_started.elapsed().as_millis() as u64;
     if aot {
         let tail: Vec<String> = program_args.iter().skip(1).cloned().collect();
-        return run_linked_temp(&mut omega, &tail, verify_ms, run_started, true, 0);
+        return run_linked_temp(&mut omega, &tail, verify_ms, run_started, preverified, 0);
     }
     let entry_takes_args = takes_slice_args(&omega, "main");
     register_capi_jit_symbols();

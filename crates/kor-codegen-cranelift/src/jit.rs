@@ -43,6 +43,23 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_kabi_free", kor_rt_free as *const () as *const u8);
     // Sprint 44: panic/trap report entry (kor1 kir emits calls to it).
     builder.symbol("kor_rt_trap_at", kor_rt_trap_at as *const () as *const u8);
+    builder.symbol("kor_rt_trap_if", kor_rt_trap_if as *const () as *const u8);
+    builder.symbol("kor_rt_trap_if2", kor_rt_trap_if2 as *const () as *const u8);
+    builder.symbol("kor_rt_now_ns", kor_rt_now_ns as *const () as *const u8);
+    builder.symbol("kor_rt_wall_ms", kor_rt_wall_ms as *const () as *const u8);
+    builder.symbol("kor_rt_sleep_ms", kor_rt_sleep_ms as *const () as *const u8);
+    builder.symbol(
+        "kor_rt_fs_remove",
+        kor_rt_fs_remove as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_fs_rename",
+        kor_rt_fs_rename as *const () as *const u8,
+    );
+    builder.symbol(
+        "kor_rt_fs_list_dir",
+        kor_rt_fs_list_dir as *const () as *const u8,
+    );
     // Sprint 44: test-harness stdout alias (harness source declares
     // this name to avoid clashing with a user sys.rt import).
     builder.symbol(
@@ -187,6 +204,99 @@ pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
+/// Sprint 45: monotonic nanoseconds since process start.
+pub(crate) extern "C" fn kor_rt_now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Sprint 45: wall-clock Unix epoch milliseconds.
+pub(crate) extern "C" fn kor_rt_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Sprint 45: sleep for the given milliseconds.
+pub(crate) extern "C" fn kor_rt_sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// Sprint 45: shared fs error mapping (0 ok; -1 NotFound,
+/// -2 PermissionDenied, -3 AlreadyExists, -4 IoFailure).
+fn kor_fs_err_code(error: &std::io::Error) -> i32 {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => -1,
+        ErrorKind::PermissionDenied => -2,
+        ErrorKind::AlreadyExists => -3,
+        _ => -4,
+    }
+}
+
+pub(crate) extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
+    let Some(path) = raw_path(path_ptr, path_len) else {
+        return -4;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => 0,
+        Err(e) => kor_fs_err_code(&e),
+    }
+}
+
+pub(crate) extern "C" fn kor_rt_fs_rename(
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+) -> i32 {
+    let (Some(src), Some(dst)) = (raw_path(src_ptr, src_len), raw_path(dst_ptr, dst_len)) else {
+        return -4;
+    };
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => 0,
+        Err(e) => kor_fs_err_code(&e),
+    }
+}
+
+/// Sprint 45: sorted newline-joined entry names (each name followed
+/// by a newline). Null/small buffer returns the needed byte count;
+/// errors are negative spec codes.
+pub(crate) extern "C" fn kor_rt_fs_list_dir(
+    path_ptr: *const u8,
+    path_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(dir) = raw_path(path_ptr, path_len) else {
+        return -4;
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => return i64::from(kor_fs_err_code(&e)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let mut text = String::new();
+    for name in &names {
+        text.push_str(name);
+        text.push('\n');
+    }
+    let bytes = text.as_bytes();
+    let needed = i64::try_from(bytes.len()).unwrap_or(-4);
+    if out_ptr.is_null() || out_cap < bytes.len() {
+        return needed;
+    }
+    // SAFETY: the caller guarantees `out_cap` writable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()) };
+    needed
+}
+
 /// Sprint 40 Faz 1.1: hardware thread count for the parallel
 /// front-end (`KOR1_JOBS`). Pure: no effect, safe under any ceiling.
 pub(crate) extern "C" fn kor_rt_cpu_count() -> u32 {
@@ -286,6 +396,76 @@ unsafe extern "C" fn kor_rt_trap_at(
         eprintln!("kor panic[T{code}]: {msg} at {file}:{line}:{col} in {func}");
     } else {
         eprintln!("kor panic[T{code}]: {msg} at <unknown> in {func}");
+    }
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    std::process::exit(101);
+}
+
+/// Sprint 45: conditional trap report — prints and exits only when
+/// `cond` is non-zero. Lets kir guards stay a single cold call with
+/// no gamma scaffolding at every bounds/unwrap/assert site.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn kor_rt_trap_if(
+    cond: bool,
+    code: u32,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+    fn_ptr: *const u8,
+    fn_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    if cond {
+        // SAFETY: forwards the caller's valid trap arguments.
+        unsafe {
+            kor_rt_trap_at(
+                code, file_ptr, file_len, line, col, fn_ptr, fn_len, msg_ptr, msg_len,
+            )
+        };
+    }
+}
+
+/// Sprint 45: compact conditional trap. `loc` is one rodata blob
+/// holding `"<file>\0<fn>"`; the split happens here so guard sites
+/// stay a single cold call with deduplicated location strings.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn kor_rt_trap_if2(cond: bool, packed: u64, loc_ptr: *const u8) {
+    if !cond {
+        return;
+    }
+    let code = (packed >> 56) as u32;
+    let loc_len = ((packed >> 48) & 0xFF) as usize;
+    let line = ((packed >> 24) & 0xFF_FFFF) as u32;
+    let col = (packed & 0xFF_FFFF) as u32;
+    // SAFETY: the caller passes a valid `file\0fn` UTF-8 blob.
+    let loc = if loc_ptr.is_null() || loc_len == 0 {
+        b"<unknown>\0<unknown>".as_slice()
+    } else {
+        unsafe { std::slice::from_raw_parts(loc_ptr, loc_len) }
+    };
+    let split = loc.iter().position(|b| *b == 0).unwrap_or(loc.len());
+    let file = String::from_utf8_lossy(&loc[..split]).into_owned();
+    let func = if split < loc.len() {
+        String::from_utf8_lossy(&loc[split + 1..]).into_owned()
+    } else {
+        "<unknown>".to_string()
+    };
+    let reason = match code {
+        1 => "assertion failed",
+        2 => "unwrap on null Option",
+        3 => "index out of bounds",
+        4 => "integer overflow",
+        5 => "division by zero",
+        6 => "explicit panic",
+        _ => "runtime trap",
+    };
+    if file.is_empty() || file == "<unknown>" {
+        eprintln!("kor panic[T{code}]: {reason} at <unknown> in {func}");
+    } else {
+        eprintln!("kor panic[T{code}]: {reason} at {file}:{line}:{col} in {func}");
     }
     use std::io::Write;
     let _ = std::io::stderr().flush();
@@ -1112,6 +1292,76 @@ pub unsafe extern "C" fn kor_rt_trap_at(
     std::process::exit(101);
 }
 
+// Sprint 45: conditional trap report (cold guard call).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kor_rt_trap_if(
+    cond: bool,
+    code: u32,
+    file_ptr: *const u8,
+    file_len: usize,
+    line: u32,
+    col: u32,
+    fn_ptr: *const u8,
+    fn_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+) {
+    if cond {
+        // SAFETY: forwards the caller's valid trap arguments.
+        unsafe { kor_rt_trap_at(code, file_ptr, file_len, line, col, fn_ptr, fn_len, msg_ptr, msg_len) };
+    }
+}
+
+/// Sprint 45: compact conditional trap. `loc` is one rodata blob
+/// holding `"<file>\0<fn>"`; the split happens here so guard sites
+/// stay a single cold call with deduplicated location strings.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kor_rt_trap_if2(
+    cond: bool,
+    packed: u64,
+    loc_ptr: *const u8,
+) {
+    if !cond {
+        return;
+    }
+    let code = (packed >> 56) as u32;
+    let loc_len = ((packed >> 48) & 0xFF) as usize;
+    let line = ((packed >> 24) & 0xFF_FFFF) as u32;
+    let col = (packed & 0xFF_FFFF) as u32;
+    // SAFETY: the caller passes a valid `file\0fn` UTF-8 blob.
+    let loc = if loc_ptr.is_null() || loc_len == 0 {
+        b"<unknown>\0<unknown>".as_slice()
+    } else {
+        unsafe { std::slice::from_raw_parts(loc_ptr, loc_len) }
+    };
+    let split = loc.iter().position(|b| *b == 0).unwrap_or(loc.len());
+    let file = String::from_utf8_lossy(&loc[..split]).into_owned();
+    let func = if split < loc.len() {
+        String::from_utf8_lossy(&loc[split + 1..]).into_owned()
+    } else {
+        "<unknown>".to_string()
+    };
+    let reason = match code {
+        1 => "assertion failed",
+        2 => "unwrap on null Option",
+        3 => "index out of bounds",
+        4 => "integer overflow",
+        5 => "division by zero",
+        6 => "explicit panic",
+        _ => "runtime trap",
+    };
+    if file.is_empty() || file == "<unknown>" {
+        eprintln!("kor panic[T{code}]: {reason} at <unknown> in {func}");
+    } else {
+        eprintln!("kor panic[T{code}]: {reason} at {file}:{line}:{col} in {func}");
+    }
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    std::process::exit(101);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kor_test_write_stdout(ptr: *const u8, len: usize) {
     unsafe { kor_rt_write_stdout(ptr, len) }
@@ -1122,6 +1372,106 @@ pub extern "C" fn kor_rt_now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+fn kor_fs_err_code(error: &std::io::Error) -> i32 {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => -1,
+        ErrorKind::PermissionDenied => -2,
+        ErrorKind::AlreadyExists => -3,
+        _ => -4,
+    }
+}
+
+fn kor_raw_path(ptr: *const u8, len: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes a valid UTF-8-ish path slice.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
+    let Some(path) = kor_raw_path(path_ptr, path_len) else {
+        return -4;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => 0,
+        Err(e) => kor_fs_err_code(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_fs_rename(
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *const u8,
+    dst_len: usize,
+) -> i32 {
+    let (Some(src), Some(dst)) = (kor_raw_path(src_ptr, src_len), kor_raw_path(dst_ptr, dst_len)) else {
+        return -4;
+    };
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => 0,
+        Err(e) => kor_fs_err_code(&e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_fs_list_dir(
+    path_ptr: *const u8,
+    path_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(dir) = kor_raw_path(path_ptr, path_len) else {
+        return -4;
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => return i64::from(kor_fs_err_code(&e)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let mut text = String::new();
+    for name in &names {
+        text.push_str(name);
+        text.push('\n');
+    }
+    let bytes = text.as_bytes();
+    let needed = i64::try_from(bytes.len()).unwrap_or(-4);
+    if out_ptr.is_null() || out_cap < bytes.len() {
+        return needed;
+    }
+    // SAFETY: the caller guarantees `out_cap` writable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, bytes.len()) };
+    needed
 }
 
 #[no_mangle]

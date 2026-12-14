@@ -46,6 +46,19 @@ fn repo_root() -> Option<PathBuf> {
             return Some(dir);
         }
         if !dir.pop() {
+            break;
+        }
+    }
+    // Sprint 45: fall back to the executable-relative root so
+    // Stage-1 defaults (`kor run` / `kor check`) also work from
+    // directories outside the workspace (e.g. e2e tempdirs).
+    let mut exe_dir = std::env::current_exe().ok()?;
+    exe_dir.pop();
+    loop {
+        if exe_dir.join("seed/kor1.kbc.zlib").is_file() && exe_dir.join("Cargo.toml").is_file() {
+            return Some(exe_dir);
+        }
+        if !exe_dir.pop() {
             return None;
         }
     }

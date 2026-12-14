@@ -1,0 +1,112 @@
+@profile(.native)
+module std.arena
+
+import sys.rt { kor_rt_alloc, kor_rt_free }
+
+// Sprint 45: fixed-capacity bump-pointer arena. Allocation never
+// traps: a full arena returns a null pointer from `allocRaw` and an
+// empty string from `allocStr`. `reset` is O(1) (cursor rewind, no
+// syscalls); the single backing block is released by `destroy`.
+
+export meta const ARENA_MIN_ALIGN: usize = 8
+export meta const ARENA_BASE_ALIGN: usize = 16
+
+func arenaPow2Align(a: usize): usize {
+    let out: usize = 1
+    while out < a {
+        out *= 2
+    }
+    if out < ARENA_MIN_ALIGN {
+        return ARENA_MIN_ALIGN
+    }
+    return out
+}
+
+export class Arena {
+    private base: u8*
+    private cap: usize
+    private used: usize
+    private peak: usize
+
+    export static func withCapacity(bytes: usize): Arena ! Alloc {
+        let want: usize = if bytes < ARENA_BASE_ALIGN {
+            ARENA_BASE_ALIGN
+        } else {
+            bytes
+        }
+        let cap: usize = (want + ARENA_BASE_ALIGN - 1) / ARENA_BASE_ALIGN * ARENA_BASE_ALIGN
+        let p = raw {
+            kor_rt_alloc(cap, ARENA_BASE_ALIGN)
+        }
+        return Arena { base: p, cap: cap, used: 0, peak: 0 }
+    }
+
+    export inout func allocRaw(size: usize, align: usize): u8* {
+        let a: usize = arenaPow2Align(align)
+        let aligned: usize = (this.used + a - 1) / a * a
+        let ok: bool = aligned <= this.cap && size <= this.cap - aligned
+        if ok {
+            this.used = aligned + size
+            if this.used > this.peak {
+                this.peak = this.used
+            }
+            let p: u8* = raw {
+                ptrAdd(this.base, aligned)
+            }
+            return p
+        }
+        let np = raw {
+            ptrNull<u8>()
+        }
+        return np
+    }
+
+    export inout func allocStr(s: str): str {
+        let p = this.allocRaw(s.len, 1)
+        let np = raw {
+            ptrNull<u8>()
+        }
+        if p == np {
+            return ""
+        }
+        for i in 0..s.len {
+            raw {
+                ptrWrite(ptrAdd(p, i), s.bytes[i])
+            }
+        }
+        let out: str = raw {
+            ptrSlice<u8>(p, s.len)
+        }
+        return out
+    }
+
+    export inout func reset() {
+        this.used = 0
+    }
+
+    export func usedBytes(): usize => this.used
+
+    export func remainingBytes(): usize => this.cap - this.used
+
+    export func capacityBytes(): usize => this.cap
+
+    export func peakBytes(): usize => this.peak
+
+    destroy {
+        let np = raw {
+            ptrNull<u8>()
+        }
+        if this.base != np {
+            raw {
+                kor_rt_free(this.base, this.cap, ARENA_BASE_ALIGN)
+            }
+        }
+    }
+}
+
+export func ptrIsNull(p: u8*): bool {
+    let np = raw {
+        ptrNull<u8>()
+    }
+    return p == np
+}
