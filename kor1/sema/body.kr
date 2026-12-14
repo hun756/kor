@@ -141,7 +141,7 @@ import sema.effects {
     EFF_IO,
     EFF_MAIN_THREAD,
     effectBit,
-}
+    , fxCaptureModule, newMaskToOld, FXF_HAS_USES, FXF_PURE }
 
 import sema.derive { DERIVE_JSON }
 
@@ -955,7 +955,7 @@ func walkExprNode(
         // Silent-missing-import lock: a bare root that is neither a local,
         // a type, a module alias, nor a resolvable value is undefined (E0203).
         if base.bare && base.sym != 0 && base.sym != c.thisSym && base.typeName == NO_ITEM && base.ty == TY_UNKNOWN && !tokIs(c.src, c.toks, c.nodes[baseId.toUsize()].firstTok, "super") {
-            if findLocal(c, base.sym) >= c.localTop && !patBindContainsText(inout c, base.sym, inout interner) && !importAliasExists(c, base.sym) && !importedBySelector(c, base.sym) && findAnyTopItem(c, base.sym) == NO_ITEM && findNamed(c, base.sym, false) == NO_ITEM {
+            if findLocal(c, base.sym) >= c.localTop && !patBindContainsText(inout c, base.sym, inout interner) && !importAliasExists(c, base.sym) && !importedBySelector(c, base.sym) && findAnyTopItem(c, base.sym) == NO_ITEM && findNamed(c, base.sym, false) == NO_ITEM && !strEqDiagFx(interner.resolve(base.sym)) {
                 emitTok(inout c, .UnresolvedImport, base.sym, c.nodes[baseId.toUsize()].firstTok)
             }
         }
@@ -1713,6 +1713,8 @@ func fmtWriterSupports(c: BCtx, e: EInfo): bool {
     }
     return false
 }
+func strEqDiagFx(name: Str): bool => strEq(name, "diag")
+
 func isBuiltinCallName(name: Str): bool => switch name {
     "consume" => true
     "ptrNull" => true
@@ -1732,6 +1734,8 @@ func isBuiltinCallName(name: Str): bool => switch name {
     "assertMsg" => true
     "panic" => true
     "expectEq" => true
+    // Sprint 46: dbg is a compiler-recognized no-effect builtin.
+    "dbg" => true
     _ => false
 }
 
@@ -1961,7 +1965,15 @@ func finishCall(
         }
     }
     const need = it.transEff
-    if (need & ~c.fnDeclaredEff) != 0 {
+    let allowEff: u32 = c.fnDeclaredEff
+    let callerFxDecl: bool = false
+    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+        let curFx = c.items[c.itemIdx.toUsize()]
+        allowEff = allowEff | newMaskToOld(curFx.fxUses)
+        callerFxDecl = (curFx.fxFlags & FXF_HAS_USES) != 0 || (curFx.fxFlags & FXF_PURE) != 0 || curFx.fxForbids != 0 || curFx.fxForbidsProp != 0
+    }
+    let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "dbg")) || (callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag"))
+    if !callerFxDecl && !isFxBuiltin && (need & ~allowEff) != 0 {
         emitTok(inout c, .UnhandledEffect, it.nameSym, at)
     }
     const ty = if it.retTy == TY_NONE {
@@ -3872,7 +3884,7 @@ export func checkLockRankCalls(inout prog: SemaProgram, inout diags: List<SemaDi
                     modSymV = prog.modules.asSlice()[cMod.toUsize()].modSym
                 }
             }
-            diags.push(SemaDiag {
+            diags.push(SemaDiag { msgSym: 0,
                     kind: DiagKind.LockRankOrderViolation,
                     modSym: modSymV,
                     subjectSym: 0,
