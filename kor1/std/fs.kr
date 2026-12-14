@@ -1,0 +1,145 @@
+@profile(.native)
+module std.fs
+
+import sys.rt { kor_rt_fs_remove, kor_rt_fs_rename, kor_rt_fs_list_dir }
+import sys.fs { ByteBuf, fileExists, kor_rt_file_size, makeDirs, readFile, writeFile }
+import std.string { String }
+import std.list { List }
+
+// Sprint 45: clean filesystem surface over the thin runtime shims.
+// Fallible operations report a status code instead of throwing:
+// 0 = ok, 1 = not found, 2 = permission denied, 3 = already
+// exists, 4 = generic I/O failure (see the FS_CODE_* constants).
+
+export meta const FS_CODE_OK: i64 = 0
+export meta const FS_CODE_NOT_FOUND: i64 = 1
+export meta const FS_CODE_PERMISSION: i64 = 2
+export meta const FS_CODE_EXISTS: i64 = 3
+export meta const FS_CODE_IO: i64 = 4
+
+func codeOfSysErr(code: i64): i64 {
+    if code == FS_CODE_OK {
+        return FS_CODE_OK
+    }
+    if code == FS_CODE_NOT_FOUND {
+        return FS_CODE_NOT_FOUND
+    }
+    if code == FS_CODE_PERMISSION {
+        return FS_CODE_PERMISSION
+    }
+    if code == FS_CODE_EXISTS {
+        return FS_CODE_EXISTS
+    }
+    return FS_CODE_IO
+}
+
+export func exists(path: str): bool ! Fs {
+    return fileExists(path)
+}
+
+export func readText(path: str, inout out: String): i64 ! Alloc + Fs {
+    let size = raw {
+        kor_rt_file_size(path.ptr, path.len)
+    }
+    if size == -1 {
+        return FS_CODE_NOT_FOUND
+    }
+    if size < 0 {
+        return FS_CODE_IO
+    }
+    let buf = readFile(path) catch ByteBuf.withLen(0)
+    errdefer {
+        (move buf).free()
+    }
+    out = String.fromStr(buf.asSlice())
+    (move buf).free()
+    return FS_CODE_OK
+}
+
+export func writeText(path: str, content: str): i64 ! Fs {
+    if writeFile(path, content) {
+        return FS_CODE_OK
+    }
+    return FS_CODE_IO
+}
+
+export func mkdirAll(path: str): i64 ! Fs {
+    if makeDirs(path) {
+        return FS_CODE_OK
+    }
+    return FS_CODE_IO
+}
+
+export func removeFile(path: str): i64 ! Fs {
+    let rc = raw {
+        kor_rt_fs_remove(path.ptr, path.len)
+    }
+    return codeOfSysErr(rc.toI64())
+}
+
+export func rename(src: str, dst: str): i64 ! Fs {
+    let rc = raw {
+        kor_rt_fs_rename(src.ptr, src.len, dst.ptr, dst.len)
+    }
+    return codeOfSysErr(rc.toI64())
+}
+
+export func writeAtomic(path: str, content: str): i64 ! Alloc + Fs {
+    let tmp = String.new()
+    tmp.appendBytes(path)
+    tmp.appendBytes(".kor_tmp")
+    let wrc: i64 = writeText(tmp.asStr(), content)
+    if wrc != FS_CODE_OK {
+        (move tmp).free()
+        return wrc
+    }
+    let rc = raw {
+        kor_rt_fs_rename(tmp.asStr().ptr, tmp.asStr().len, path.ptr, path.len)
+    }
+    if rc != 0 {
+        let _rm = raw {
+            kor_rt_fs_remove(tmp.asStr().ptr, tmp.asStr().len)
+        }
+        (move tmp).free()
+        return codeOfSysErr(rc.toI64())
+    }
+    (move tmp).free()
+    return FS_CODE_OK
+}
+
+export func listDir(path: str, inout out: List<String>): i64 ! Alloc + Fs {
+    let need = raw {
+        kor_rt_fs_list_dir(path.ptr, path.len, ptrNull<u8>(), 0)
+    }
+    if need < 0 {
+        return codeOfSysErr(need)
+    }
+    if need == 0 {
+        return FS_CODE_OK
+    }
+    let buf = ByteBuf.withLen(need.toUsize())
+    errdefer {
+        (move buf).free()
+    }
+    let got = raw {
+        kor_rt_fs_list_dir(path.ptr, path.len, buf.asMutPtr(), need.toUsize())
+    }
+    if got < 0 {
+        return codeOfSysErr(got)
+    }
+    let text: str = buf.asSlice()
+    let start: usize = 0
+    for i in 0..text.len {
+        if text.bytes[i] == 10 {
+            if i > start {
+                out.push(String.fromStr(text.bytes[start..i]))
+            }
+            start = i + 1
+        }
+    }
+    if start < text.len {
+        out.push(String.fromStr(text.bytes[start..text.len]))
+    }
+    (move buf).free()
+    return FS_CODE_OK
+}

@@ -4,9 +4,9 @@ workspace "kor1" {
         allow = []
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena"]
         allow = ["sys"]
-        ceilings = ["-Io", "-Fs"]
+        ceilings = ["-Io"]
     }
     layer syntax {
         modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast_gen", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser"]
