@@ -6,10 +6,9 @@ import sys.fs { ByteBuf, fileExists, kor_rt_file_size, makeDirs, readFile, write
 import std.string { String }
 import std.list { List }
 
-// Sprint 45: clean filesystem surface over the thin runtime shims.
-// Fallible operations report a status code instead of throwing:
-// 0 = ok, 1 = not found, 2 = permission denied, 3 = already
-// exists, 4 = generic I/O failure (see the FS_CODE_* constants).
+// Sprint 45/46: clean filesystem surface over the thin runtime shims.
+// Fallible aggregate reads throw FsErr (q=0 error channel, caught with
+// `catch` at the call site); simple mutations report an FS_CODE_* status.
 
 export meta const FS_CODE_OK: i64 = 0
 export meta const FS_CODE_NOT_FOUND: i64 = 1
@@ -17,43 +16,82 @@ export meta const FS_CODE_PERMISSION: i64 = 2
 export meta const FS_CODE_EXISTS: i64 = 3
 export meta const FS_CODE_IO: i64 = 4
 
+export enum FsErr {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    IoFailure
+}
+
+func errOfCode(code: i64): FsErr {
+    if code == -1 {
+        return FsErr.NotFound
+    }
+    if code == -2 {
+        return FsErr.PermissionDenied
+    }
+    if code == -3 {
+        return FsErr.AlreadyExists
+    }
+    return FsErr.IoFailure
+}
+
 func codeOfSysErr(code: i64): i64 {
     if code == FS_CODE_OK {
         return FS_CODE_OK
     }
-    if code == FS_CODE_NOT_FOUND {
+    if code == -1 {
         return FS_CODE_NOT_FOUND
     }
-    if code == FS_CODE_PERMISSION {
+    if code == -2 {
         return FS_CODE_PERMISSION
     }
-    if code == FS_CODE_EXISTS {
+    if code == -3 {
         return FS_CODE_EXISTS
     }
     return FS_CODE_IO
+}
+
+func throwForSize(size: i64): void ! FsErr {
+    if size == -1 {
+        throw FsErr.NotFound
+    }
+    if size < 0 {
+        throw FsErr.IoFailure
+    }
 }
 
 export func exists(path: str): bool ! Fs {
     return fileExists(path)
 }
 
-export func readText(path: str, inout out: String): i64 ! Alloc + Fs {
+export func readText(path: str): String ! Alloc + Fs + FsErr {
+    if !fileExists(path) {
+        throw FsErr.NotFound
+    }
     let size = raw {
         kor_rt_file_size(path.ptr, path.len)
     }
-    if size == -1 {
-        return FS_CODE_NOT_FOUND
-    }
-    if size < 0 {
-        return FS_CODE_IO
-    }
+    throwForSize(size)
     let buf = readFile(path) catch ByteBuf.withLen(0)
     errdefer {
         (move buf).free()
     }
-    out = String.fromStr(buf.asSlice())
+    let out = String.fromStr(buf.asSlice())
     (move buf).free()
-    return FS_CODE_OK
+    return out
+}
+
+export func readBytes(path: str): ByteBuf ! Alloc + Fs + FsErr {
+    if !fileExists(path) {
+        throw FsErr.NotFound
+    }
+    let size = raw {
+        kor_rt_file_size(path.ptr, path.len)
+    }
+    throwForSize(size)
+    let buf = readFile(path) catch ByteBuf.withLen(0)
+    return buf
 }
 
 export func writeText(path: str, content: str): i64 ! Fs {
@@ -107,39 +145,43 @@ export func writeAtomic(path: str, content: str): i64 ! Alloc + Fs {
     return FS_CODE_OK
 }
 
-export func listDir(path: str, inout out: List<String>): i64 ! Alloc + Fs {
+export func listDir(path: str): List<String> ! Alloc + Fs + FsErr {
     let need = raw {
         kor_rt_fs_list_dir(path.ptr, path.len, ptrNull<u8>(), 0)
     }
     if need < 0 {
-        return codeOfSysErr(need)
+        throw errOfCode(need)
     }
+    let names = List<String>.new()
     if need == 0 {
-        return FS_CODE_OK
+        return names
     }
     let buf = ByteBuf.withLen(need.toUsize())
     errdefer {
         (move buf).free()
     }
+    errdefer {
+        (move names).free()
+    }
     let got = raw {
         kor_rt_fs_list_dir(path.ptr, path.len, buf.asMutPtr(), need.toUsize())
     }
     if got < 0 {
-        return codeOfSysErr(got)
+        throw errOfCode(got)
     }
     let text: str = buf.asSlice()
     let start: usize = 0
     for i in 0..text.len {
         if text.bytes[i] == 10 {
             if i > start {
-                out.push(String.fromStr(text.bytes[start..i]))
+                names.push(String.fromStr(text.bytes[start..i]))
             }
             start = i + 1
         }
     }
     if start < text.len {
-        out.push(String.fromStr(text.bytes[start..text.len]))
+        names.push(String.fromStr(text.bytes[start..text.len]))
     }
     (move buf).free()
-    return FS_CODE_OK
+    return names
 }

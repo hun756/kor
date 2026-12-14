@@ -240,9 +240,46 @@ fn kor_run_defaults_to_stage1_and_stage0_flag_preserved() {
 const FS_LIFECYCLE_PROGRAM: &str = r#"@profile(.native)
 module main
 
-import std.fs { exists, readText, writeText, writeAtomic, mkdirAll, removeFile, rename, listDir }
+import std.fs { exists, readText, writeText, writeAtomic, mkdirAll, removeFile, rename, listDir, FsErr }
 import std.list { List }
 import std.string { String }
+
+func codeOf(e: FsErr): i32 {
+    let c: i32 = 4
+    switch e {
+        .NotFound => {
+            c = 1
+        }
+        .PermissionDenied => {
+            c = 2
+        }
+        .AlreadyExists => {
+            c = 3
+        }
+        .IoFailure => {
+            c = 4
+        }
+    }
+    return c
+}
+
+func tryReadText(path: str, inout out: String): i32 ! Alloc + Fs {
+    let code: i32 = 0
+    out = readText(path) catch (e) => {
+        code = codeOf(e)
+        String.new()
+    }
+    return code
+}
+
+func tryListDir(path: str, inout out: List<String>): i32 ! Alloc + Fs {
+    let code: i32 = 0
+    out = listDir(path) catch (e) => {
+        code = codeOf(e)
+        List<String>.new()
+    }
+    return code
+}
 
 func hasName(inout names: List<String>, want: str): bool {
     for i in 0..names.len() {
@@ -267,7 +304,7 @@ func main(): i32 ! Alloc + Fs {
         return -3
     }
     let names = List<String>.new()
-    let lrc = listDir("work/sub", inout names)
+    let lrc = tryListDir("work/sub", inout names)
     if lrc != 0 {
         return -4
     }
@@ -291,7 +328,7 @@ func main(): i32 ! Alloc + Fs {
         return -10
     }
     let back = String.new()
-    let readRc = readText("work/sub/c.txt", inout back)
+    let readRc = tryReadText("work/sub/c.txt", inout back)
     if readRc != 0 {
         return -11
     }

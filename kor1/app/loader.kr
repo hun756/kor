@@ -1,7 +1,7 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, envIsSet, kor_rt_write_stderr, nowMs, print, println, printI32 }
+import sys.rt { Str, envIsSet, kor_rt_trap_at, kor_rt_write_stderr, nowMs, print, println, printI32 }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
 import std.list { List }
 import std.interner { Interner }
@@ -15,6 +15,7 @@ import sema.ty { TY_NONE, TY_UNKNOWN, TyKind }
 import sema.scan { ingestModule }
 import sema.check { checkWorkspace }
 import sema.body { checkLockRankCalls, checkModuleBodies }
+import sema.effects { runFxGates, fxCaptureModule }
 import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
 import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
@@ -398,7 +399,7 @@ export func ingestDbFile(
         const codes = db.diagCodeSlice(fid)
         const starts = db.diagStartSlice(fid)
         for k in 0..codes.len {
-            diags.push(SemaDiag {
+            diags.push(SemaDiag { msgSym: 0,
                     kind: syntaxDiagKind(codes[k]),
                     modSym: hir.moduleSym,
                     subjectSym: 0,
@@ -1118,6 +1119,8 @@ func checkDbBodies(
             inout diags
         )
     }
+    // Sprint 46: effect constitution v2 fixed-point gates (E0274/E0573).
+    runFxGates(inout prog, inout interner, inout diags)
     // Sprint 33: transitive lock-rank (E0601) over the recorded call graph.
     checkLockRankCalls(inout prog, inout diags)
     return checked
@@ -1235,6 +1238,26 @@ func checkPipeline(
     let ct1 = kor1Now(chkTiming)
     parseFailedOut = parseFailed
     if !parseFailed {
+        // Sprint 46: capture v2 declarations before checkWorkspace so
+        // legacy transitive-effect propagation already sees fxFlags
+        // (fxLegacyGain exclusion); body-pass capture stays as the
+        // LSP single-module fallback.
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModule(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
         const semaDiags = checkWorkspace(
             inout prog,
             ws,
@@ -1553,6 +1576,22 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     )
     let t1 = kor1Now(timing)
     if !parseFailed {
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModule(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
         const semaDiags = checkWorkspace(
             inout prog,
             ws,

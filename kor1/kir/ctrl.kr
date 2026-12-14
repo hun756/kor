@@ -1,6 +1,7 @@
 @profile(.native)
 module kir.ctrl
 
+import sys.rt { envIsSet }
 import kir.ctx {
     EVal,
     LCtx,
@@ -8566,6 +8567,99 @@ func emitTrapCommon(
     const _rv = callExtern(inout m, inout c, idx, args, sig)
 }
 
+// Sprint 46: emits one kor_rt_diag_emit / kor_rt_dbg_emit extern call
+// for the diag.warn* / dbg builtins. Args: (text: str, value) where the
+// value defaults to zero when omitted (diag.warn) and is i64 for dbg,
+// f64 for diag.warnOnce.
+func emitFxDiagCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argListId: u32,
+    isDbg: bool,
+    mv: ModView
+) ! Alloc {
+    let a0 = if argListId != NO_NODE {
+        firstChildOf(mv.nodes, argListId)
+    } else {
+        NO_NODE
+    }
+    let a0v = if a0 != NO_NODE {
+        argValueOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1 = if a0 != NO_NODE {
+        nextSiblingOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1v = if a1 != NO_NODE {
+        argValueOf(mv.nodes, a1)
+    } else {
+        NO_NODE
+    }
+    let ptrTy = internPtr(inout m, u8Of(c), false)
+    let msgPtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let msgLen: u32 = zeroOf(inout m, inout c, usizeOf(c))
+    if a0v != NO_NODE {
+        let me = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
+        if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
+            msgPtr = slicePtr(inout m, inout c, me.v)
+            msgLen = sliceLen(inout m, inout c, me.v)
+        }
+    }
+    let valTy: u32 = if isDbg {
+        i64Of(c)
+    } else {
+        f64Of(c)
+    }
+    let valV: u32 = zeroOf(inout m, inout c, valTy)
+    if a1v != NO_NODE {
+        let ve = lowerExprNode(inout m, inout c, inout interner, a1v, valTy, true, mv)
+        let vc = coerce(inout m, inout c, ve, valTy)
+        valV = vc.v
+    }
+    let nameSym = interner.intern(if isDbg {
+            "kor_rt_dbg_emit"
+        } else {
+            "kor_rt_diag_emit"
+        })
+    let found = m.externFind(nameSym)
+    let idx: u32 = found
+    if idx == NONE_INDEX {
+        let ps = List<u32>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.push(ptrTy)
+        ps.push(usizeOf(c))
+        ps.push(valTy)
+        ps.push(c.kState)
+        let rs = List<u32>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.push(voidOf(c))
+        rs.push(c.kState)
+        let sig0 = internFnSig(inout m, ps, rs)
+        idx = m.externIntern(nameSym, sig0, KCC_C)
+    }
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(msgPtr)
+    args.push(msgLen)
+    args.push(valV)
+    args.push(c.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
 func lowerTrapBuiltin(
     inout m: KirModule,
     inout c: LCtx,
@@ -8592,6 +8686,14 @@ func lowerTrapBuiltin(
         argValueOf(mv.nodes, a1)
     } else {
         NO_NODE
+    }
+    // Sprint 46: dbg(msg, val) — debug-only emit, stripped to zero
+    // nodes in release builds (KOR_RELEASE=1 at compile time).
+    if strEq(name, "dbg") {
+        if !envIsSet("KOR_RELEASE") {
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, true, mv)
+        }
+        return valE(voidOf(c), c.voidVal)
     }
     if strEq(name, "panic") {
         let msgPtr: u32 = NO_VAL
@@ -9324,7 +9426,7 @@ func lowerCallNode(
         // item resolves (assert/assertMsg/panic/expectEq).
         if callee.sym != 0 {
             let tname = interner.resolve(callee.sym)
-            if strEq(tname, "assert") || strEq(tname, "assertMsg") || strEq(tname, "panic") || strEq(tname, "expectEq") {
+            if strEq(tname, "assert") || strEq(tname, "assertMsg") || strEq(tname, "panic") || strEq(tname, "expectEq") || strEq(tname, "dbg") {
                 return lowerTrapBuiltin(inout m, inout c, inout interner, tname, argListId, want, mv)
             }
         }
@@ -10213,6 +10315,15 @@ func finishItemCallNode(
     callee: EVal,
     argListId: u32,
     want: u32, mv: ModView, tailMode: bool): EVal ! Alloc {
+    // Sprint 46: diag.warn / diag.warnOnce builtins (member calls on
+    // the `diag` pseudo-module); lowered straight to the ring sink.
+    if callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag") {
+        let memName = interner.resolve(callee.member)
+        if strEq(memName, "warn") || strEq(memName, "warnOnce") {
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv)
+            return valE(voidOf(c), c.voidVal)
+        }
+    }
     const isExt = itemKindOf(c, item) == 4
     let wantLambda = lambdaOf(c, item)
     let sretStruct = sretOf(c, item)

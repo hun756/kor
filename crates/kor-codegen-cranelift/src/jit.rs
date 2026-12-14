@@ -49,6 +49,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_rt_wall_ms", kor_rt_wall_ms as *const () as *const u8);
     builder.symbol("kor_rt_sleep_ms", kor_rt_sleep_ms as *const () as *const u8);
     builder.symbol(
+        "kor_rt_diag_emit",
+        kor_rt_diag_emit as *const () as *const u8,
+    );
+    builder.symbol("kor_rt_dbg_emit", kor_rt_dbg_emit as *const () as *const u8);
+    builder.symbol(
         "kor_rt_fs_remove",
         kor_rt_fs_remove as *const () as *const u8,
     );
@@ -202,6 +207,42 @@ pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Sprint 46: observability ring sink. Zero allocation, fixed-size
+/// static ring of (tag hash, value) slots; writes nothing anywhere
+/// (pure sink) so `diag.warn` is hermetic and inlinable. Returns void.
+pub(crate) extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
+    const RING: usize = 256;
+    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if !tag_ptr.is_null() && tag_len > 0 {
+        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let bits = val.to_bits() ^ hash;
+    if let Ok(mut slots) = SLOTS.lock() {
+        let idx = (hash as usize) & (RING - 1);
+        slots[idx] = bits;
+    }
+}
+
+/// Sprint 46: debug-only stderr line. Emitted calls are stripped at
+/// compile time in release mode (KOR_RELEASE=1); this shim is the
+/// debug-path sink.
+pub(crate) extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
+    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
+    let msg = if msg_ptr.is_null() || msg_len == 0 {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) })
+            .unwrap_or_default()
+    };
+    eprintln!("[kor-dbg] {msg} {val}");
 }
 
 /// Sprint 45: monotonic nanoseconds since process start.
@@ -1392,6 +1433,37 @@ pub extern "C" fn kor_rt_wall_ms() -> u64 {
 #[no_mangle]
 pub extern "C" fn kor_rt_sleep_ms(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
+    const RING: usize = 256;
+    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if !tag_ptr.is_null() && tag_len > 0 {
+        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let bits = val.to_bits() ^ hash;
+    if let Ok(mut slots) = SLOTS.lock() {
+        let idx = (hash as usize) & (RING - 1);
+        slots[idx] = bits;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
+    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
+    let msg = if msg_ptr.is_null() || msg_len == 0 {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) }).unwrap_or_default()
+    };
+    eprintln!("[kor-dbg] {msg} {val}");
 }
 
 fn kor_fs_err_code(error: &std::io::Error) -> i32 {
