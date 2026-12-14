@@ -1481,8 +1481,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // `-Io -Fs` layers (std, syntax, hir, ws, sema, query, kir, fmt).
     assert_eq!(ws_tokens.get(1), Some(&"11"), "{ws_stdout}");
     // 58 since std.sim (Sprint 41 deterministic SimScheduler) joined
-    // the std layer manifest.
-    assert_eq!(ws_tokens.get(2), Some(&"58"), "{ws_stdout}");
+    // the std layer manifest; 61 since the three bind modules joined
+    // the app layer in Sprint 42.
+    assert_eq!(ws_tokens.get(2), Some(&"61"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"16"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1628,8 +1629,10 @@ fn checks_workspaces_with_kor1_sema() {
     // 57 since kir.opt imported sys.sync for the parallel passes in
     // Sprint 40; std.sim joined the manifest in Sprint 41 but is a
     // user-facing library app.main does not import, so the loaded set
-    // stays 57; app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"57"), "{stdout}");
+    // stayed 57; 60 since the bind.kabi/emit/run modules joined the
+    // app layer in Sprint 42 (app.main imports bind.run);
+    // app.main itself is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"60"), "{stdout}");
     assert!(
         tokens
             .get(2)

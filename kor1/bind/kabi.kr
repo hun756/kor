@@ -1,0 +1,846 @@
+@profile(.native)
+module bind.kabi
+
+import hir.types { HirItemKind, Visibility }
+import kir.ctx { NO_TY, fieldCountOf, fieldTypeAt }
+import kir.layout { fieldOffsets, layoutOf }
+import kir.lower { KirEmitCtx, beginWorkspaceKir }
+import kir.tymap { structTyOf }
+import sema.model { NONE_ITEM, ParamMode, SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TyId, TyKind }
+import std.interner { Interner }
+import std.json { JsonSink }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import std.string { String }
+
+// Sprint 42 (RFC-0010 S2.5.2): the canonical ABI model. One
+// deterministic model is built from the checked SemaProgram plus
+// the real kir layout (size/align/offsets come from kir.layout,
+// never re-derived), then rendered to .kabi.json and to the four
+// bridge targets in bind.emit. `kor1 bind` is the entry point.
+
+export meta const KABI_ABI_VERSION: u32 = 2
+export meta const PTR_SIZE: u32 = 8
+export meta const FNV_OFFSET: u64 = 0xCBF29CE484222325
+export meta const FNV_PRIME: u64 = 0x100000001B3
+func hexLoDigits(): Str => "0123456789abcdef"
+export meta const U8_MASK: u64 = 0xFF
+export meta const BYTE_BITS: u64 = 8
+export meta const NO_TY_IDX: u32 = 0xFFFFFFFF
+
+export enum KabiParamMode: u8 {
+    In,
+    Inout,
+    Move
+}
+
+export enum KabiTypeKind: u8 {
+    Void,
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    Str,
+    PtrMut,
+    PtrRo,
+    StructRef,
+    EnumRef,
+    HandleRef
+}
+
+export struct KabiType {
+    export kind: KabiTypeKind
+    export elem: u32
+}
+
+export struct KabiField {
+    export nameSym: u32
+    export tyIdx: u32
+    export offset: u32
+    export size: u32
+}
+
+export struct KabiParam {
+    export nameSym: u32
+    export tyIdx: u32
+    export mode: KabiParamMode
+}
+
+export linear class KabiModel {
+    export types: List<KabiType>
+    export structNameSyms: List<u32>
+    export structItemIdxs: List<u32>
+    export structSizes: List<u32>
+    export structAligns: List<u32>
+    export structFieldStarts: List<u32>
+    export structFieldCounts: List<u32>
+    export fields: List<KabiField>
+    export enumNameSyms: List<u32>
+    export enumItemIdxs: List<u32>
+    export enumVariantStarts: List<u32>
+    export enumVariantCounts: List<u32>
+    export enumVariants: List<u32>
+    export handleNameSyms: List<u32>
+    export handleItemIdxs: List<u32>
+    export handleLinears: List<bool>
+    export handleDestroys: List<bool>
+    export funcNameSyms: List<u32>
+    export funcCSymSyms: List<u32>
+    export funcItemIdxs: List<u32>
+    export funcParamStarts: List<u32>
+    export funcParamCounts: List<u32>
+    export funcParams: List<KabiParam>
+    export funcRetTy: List<u32>
+    export funcErrNameSyms: List<u32>
+    export abiHash: u64
+
+    export static func new(): KabiModel {
+        return KabiModel {
+            types: List<KabiType>.new(),
+            structNameSyms: List<u32>.new(),
+            structItemIdxs: List<u32>.new(),
+            structSizes: List<u32>.new(),
+            structAligns: List<u32>.new(),
+            structFieldStarts: List<u32>.new(),
+            structFieldCounts: List<u32>.new(),
+            fields: List<KabiField>.new(),
+            enumNameSyms: List<u32>.new(),
+            enumItemIdxs: List<u32>.new(),
+            enumVariantStarts: List<u32>.new(),
+            enumVariantCounts: List<u32>.new(),
+            enumVariants: List<u32>.new(),
+            handleNameSyms: List<u32>.new(),
+            handleItemIdxs: List<u32>.new(),
+            handleLinears: List<bool>.new(),
+            handleDestroys: List<bool>.new(),
+            funcNameSyms: List<u32>.new(),
+            funcCSymSyms: List<u32>.new(),
+            funcItemIdxs: List<u32>.new(),
+            funcParamStarts: List<u32>.new(),
+            funcParamCounts: List<u32>.new(),
+            funcParams: List<KabiParam>.new(),
+            funcRetTy: List<u32>.new(),
+            funcErrNameSyms: List<u32>.new(),
+            abiHash: 0
+        }
+    }
+
+    export move func free() {
+        (move this.types).free()
+        (move this.structNameSyms).free()
+        (move this.structItemIdxs).free()
+        (move this.structSizes).free()
+        (move this.structAligns).free()
+        (move this.structFieldStarts).free()
+        (move this.structFieldCounts).free()
+        (move this.fields).free()
+        (move this.enumNameSyms).free()
+        (move this.enumItemIdxs).free()
+        (move this.enumVariantStarts).free()
+        (move this.enumVariantCounts).free()
+        (move this.enumVariants).free()
+        (move this.handleNameSyms).free()
+        (move this.handleItemIdxs).free()
+        (move this.handleLinears).free()
+        (move this.handleDestroys).free()
+        (move this.funcNameSyms).free()
+        (move this.funcCSymSyms).free()
+        (move this.funcItemIdxs).free()
+        (move this.funcParamStarts).free()
+        (move this.funcParamCounts).free()
+        (move this.funcParams).free()
+        (move this.funcRetTy).free()
+        (move this.funcErrNameSyms).free()
+        consume(move this)
+    }
+}
+
+// ------------------------------------------------------------ hashing
+
+func fnvMixByte(h: u64, b: u8): u64 => (h ^ b.toU64()) *% FNV_PRIME
+
+func fnvMixStr(h0: u64, s: Str): u64 {
+    let h: u64 = h0
+    for i in 0..s.len {
+        h = fnvMixByte(h, s.bytes[i])
+    }
+    return h
+}
+
+func fnvMixU64(h0: u64, v: u64): u64 {
+    let h: u64 = h0
+    for bi in 0..BYTE_BITS {
+        let shifted: u64 = v >> (bi.toU64() * BYTE_BITS)
+        h = fnvMixByte(h, (shifted & U8_MASK).toU8())
+    }
+    return h
+}
+
+export func kabiHashHex(h: u64): String ! Alloc {
+    let out = String.new()
+    out.appendBytes("0x")
+    let shift: i32 = 60
+    while shift >= 0 {
+        let nib: u64 = (h >> shift.toU64()) & 15
+        out.appendByte(hexLoDigits().bytes[nib.toUsize()])
+        shift -= 4
+    }
+    return move out
+}
+
+// ------------------------------------------------------------ type pool
+
+func addKabiType(inout model: KabiModel, kind: KabiTypeKind, elem: u32): u32 ! Alloc {
+    for i in 0..model.types.len() {
+        let t = model.types.asSlice()[i]
+        if t.kind == kind && t.elem == elem {
+            return i.toU32()
+        }
+    }
+    model.types.push(KabiType { kind, elem })
+    return (model.types.len() - 1).toU32()
+}
+
+func scalarKindOf(k: TyKind): KabiTypeKind {
+    switch k {
+        .Bool => return KabiTypeKind.Bool
+        .I8 => return KabiTypeKind.I8
+        .I16 => return KabiTypeKind.I16
+        .I32 => return KabiTypeKind.I32
+        .I64 => return KabiTypeKind.I64
+        .Isize => return KabiTypeKind.Isize
+        .U8 => return KabiTypeKind.U8
+        .U16 => return KabiTypeKind.U16
+        .U32 => return KabiTypeKind.U32
+        .U64 => return KabiTypeKind.U64
+        .Usize => return KabiTypeKind.Usize
+        .F32 => return KabiTypeKind.F32
+        .F64 => return KabiTypeKind.F64
+        .Str => return KabiTypeKind.Str
+        _ => return KabiTypeKind.Void
+    }
+}
+
+func isScalarKind(k: TyKind): bool {
+    switch k {
+        .Bool,
+        .I8,
+        .I16,
+        .I32,
+        .I64,
+        .Isize,
+        .U8,
+        .U16,
+        .U32,
+        .U64,
+        .Usize,
+        .F32,
+        .F64,
+        .Str => return true
+        _ => return false
+    }
+}
+
+// ------------------------------------------------------------ inclusion
+
+func findStructInModel(model: KabiModel, itemIdx: u32): u32 {
+    for i in 0..model.structItemIdxs.len() {
+        if model.structItemIdxs.asSlice()[i] == itemIdx {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM_KABI_ITEM
+}
+
+export meta const NO_ITEM_KABI_ITEM: u32 = 0xFFFFFFFF
+
+func findEnumInModel(model: KabiModel, itemIdx: u32): u32 {
+    for i in 0..model.enumItemIdxs.len() {
+        if model.enumItemIdxs.asSlice()[i] == itemIdx {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM_KABI_ITEM
+}
+
+func findHandleInModel(model: KabiModel, itemIdx: u32): u32 {
+    for i in 0..model.handleItemIdxs.len() {
+        if model.handleItemIdxs.asSlice()[i] == itemIdx {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM_KABI_ITEM
+}
+
+func tyFromSema(
+    inout model: KabiModel,
+    inout prog: SemaProgram,
+    inout ctx: KirEmitCtx,
+    inout interner: Interner,
+    ty: TyId,
+    depth: u32
+): u32 ! Alloc {
+    if ty == TY_NONE || ty == TY_UNKNOWN || depth > 8 {
+        return addKabiType(inout model, KabiTypeKind.Void, 0)
+    }
+    let node = prog.pool.get(ty)
+    if isScalarKind(node.kind) {
+        return addKabiType(inout model, scalarKindOf(node.kind), 0)
+    }
+    if node.kind == TyKind.Ptr {
+        let elemIdx = tyFromSema(inout model, inout prog, inout ctx, inout interner, node.inner, depth + 1)
+        let pk: KabiTypeKind = if node.isMut {
+            KabiTypeKind.PtrMut
+        } else {
+            KabiTypeKind.PtrRo
+        }
+        return addKabiType(inout model, pk, elemIdx)
+    }
+    if node.kind == TyKind.Aggregate {
+        let ait = prog.items.asSlice()[node.data.toUsize()]
+        if ait.kind == HirItemKind.Struct {
+            let sIdx = ensureStructKabi(inout model, inout prog, inout ctx, inout interner, node.data)
+            return addKabiType(inout model, KabiTypeKind.StructRef, sIdx)
+        }
+        if ait.kind == HirItemKind.Enum {
+            let eIdx = ensureEnumKabi(inout model, inout prog, node.data)
+            return addKabiType(inout model, KabiTypeKind.EnumRef, eIdx)
+        }
+        let hIdx = ensureHandleKabi(inout model, inout prog, inout interner, node.data)
+        return addKabiType(inout model, KabiTypeKind.HandleRef, hIdx)
+    }
+    return addKabiType(inout model, KabiTypeKind.Void, 0)
+}
+
+func ensureHandleKabi(
+    inout model: KabiModel,
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    itemIdx: u32
+): u32 ! Alloc {
+    let ait: SemaItem = prog.items.asSlice()[itemIdx.toUsize()]
+    let found = findHandleInModel(model, itemIdx)
+    if found != NO_ITEM_KABI_ITEM {
+        return found
+    }
+    let destroySym = interner.intern("__destroy")
+    let hasDestroy: bool = false
+    for i in 0..prog.items.len() {
+        let cand = prog.items.asSlice()[i]
+        if cand.ownerItemIdx == itemIdx && cand.nameSym == destroySym {
+            hasDestroy = true
+        }
+    }
+    model.handleNameSyms.push(ait.nameSym)
+    model.handleItemIdxs.push(itemIdx)
+    model.handleLinears.push(ait.kind == HirItemKind.LinearClass)
+    model.handleDestroys.push(hasDestroy)
+    return (model.handleItemIdxs.len() - 1).toU32()
+}
+
+func ensureEnumKabi(
+    inout model: KabiModel,
+    inout prog: SemaProgram,
+    itemIdx: u32
+): u32 ! Alloc {
+    let ait: SemaItem = prog.items.asSlice()[itemIdx.toUsize()]
+    let found = findEnumInModel(model, itemIdx)
+    if found != NO_ITEM_KABI_ITEM {
+        return found
+    }
+    let start: u32 = model.enumVariants.len().toU32()
+    let fend = if ait.fieldStart + ait.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        ait.fieldStart + ait.fieldCount
+    }
+    let f: usize = ait.fieldStart
+    while f < fend {
+        let fld = prog.fields.asSlice()[f]
+        if fld.nameSym != 0 {
+            model.enumVariants.push(fld.nameSym)
+        }
+        f += 1
+    }
+    model.enumNameSyms.push(ait.nameSym)
+    model.enumItemIdxs.push(itemIdx)
+    model.enumVariantStarts.push(start)
+    model.enumVariantCounts.push(model.enumVariants.len().toU32() - start)
+    return (model.enumItemIdxs.len() - 1).toU32()
+}
+
+func ensureStructKabi(
+    inout model: KabiModel,
+    inout prog: SemaProgram,
+    inout ctx: KirEmitCtx,
+    inout interner: Interner,
+    itemIdx: u32
+): u32 ! Alloc {
+    let found = findStructInModel(model, itemIdx)
+    if found != NO_ITEM_KABI_ITEM {
+        return found
+    }
+    // Placeholder first so self-references through pointers resolve.
+    let idx: u32 = model.structItemIdxs.len().toU32()
+    model.structNameSyms.push(0)
+    model.structItemIdxs.push(itemIdx)
+    model.structSizes.push(0)
+    model.structAligns.push(0)
+    model.structFieldStarts.push(0)
+    model.structFieldCounts.push(0)
+    let ait = prog.items.asSlice()[itemIdx.toUsize()]
+    let kirTy = structTyOf(inout ctx.m, inout ctx.c, itemIdx)
+    if kirTy == NO_TY {
+        let _ = model.structNameSyms.set(idx.toUsize(), ait.nameSym)
+        return idx
+    }
+    let lay = layoutOf(ctx.m, kirTy)
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let _offCount = fieldOffsets(ctx.m, kirTy, inout offs)
+    let kirCount: usize = fieldCountOf(ctx.m, kirTy).toUsize()
+    let hdr: usize = if kirCount > ait.fieldCount {
+        kirCount - ait.fieldCount
+    } else {
+        0
+    }
+    let fstart: u32 = model.fields.len().toU32()
+    let fend = if ait.fieldStart + ait.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        ait.fieldStart + ait.fieldCount
+    }
+    let f: usize = ait.fieldStart
+    while f < fend {
+        let fld = prog.fields.asSlice()[f]
+        let rel: usize = f - ait.fieldStart
+        let kirIdx: u32 = (rel + hdr).toU32()
+        let off: u32 = if kirIdx.toUsize() < offs.len() {
+            offs.asSlice()[kirIdx.toUsize()]
+        } else {
+            0
+        }
+        let ftyKir = fieldTypeAt(ctx.m, kirTy, kirIdx)
+        let fsize: u32 = layoutOf(ctx.m, ftyKir).size
+        let tyIdx = tyFromSema(inout model, inout prog, inout ctx, inout interner, fld.tyId, 0)
+        model.fields.push(KabiField { nameSym: fld.nameSym, tyIdx, offset: off, size: fsize })
+        f += 1
+    }
+    let _ = model.structNameSyms.set(idx.toUsize(), ait.nameSym)
+    let _ = model.structSizes.set(idx.toUsize(), lay.size)
+    let _ = model.structAligns.set(idx.toUsize(), lay.align)
+    let _ = model.structFieldStarts.set(idx.toUsize(), fstart)
+    let _ = model.structFieldCounts.set(idx.toUsize(), model.fields.len().toU32() - fstart)
+    return idx
+}
+
+func paramModeOf(m: ParamMode): KabiParamMode {
+    switch m {
+        .In => return KabiParamMode.In
+        .Inout => return KabiParamMode.Inout
+        _ => return KabiParamMode.Move
+    }
+}
+
+func ensureFuncKabi(
+    inout model: KabiModel,
+    inout prog: SemaProgram,
+    inout ctx: KirEmitCtx,
+    inout interner: Interner,
+    itemIdx: u32,
+    cSymOverride: u32
+) ! Alloc {
+    let ait: SemaItem = prog.items.asSlice()[itemIdx.toUsize()]
+    let pstart: u32 = model.funcParams.len().toU32()
+    let pend = ait.paramStart + ait.paramCount
+    let p: usize = ait.paramStart
+    while p < pend && p < prog.params.len() {
+        let prm = prog.params.asSlice()[p]
+        let tyIdx = tyFromSema(inout model, inout prog, inout ctx, inout interner, prm.tyId, 0)
+        model.funcParams.push(KabiParam { nameSym: prm.nameSym, tyIdx, mode: paramModeOf(prm.mode) })
+        p += 1
+    }
+    let retIdx = tyFromSema(inout model, inout prog, inout ctx, inout interner, ait.retTy, 0)
+    let errNameSym: u32 = 0
+    if ait.errTy != TY_NONE && ait.errTy != TY_UNKNOWN {
+        let enode = prog.pool.get(ait.errTy)
+        if enode.kind == TyKind.Enum && enode.data.toUsize() < prog.items.len() {
+            errNameSym = prog.items.asSlice()[enode.data.toUsize()].nameSym
+            let eItem = prog.items.asSlice()[enode.data.toUsize()]
+            let _eIdx = ensureEnumKabi(inout model, inout prog, enode.data)
+        }
+    }
+    let cSym: u32 = if cSymOverride != 0 {
+        cSymOverride
+    } else {
+        ait.nameSym
+    }
+    model.funcNameSyms.push(ait.nameSym)
+    model.funcCSymSyms.push(cSym)
+    model.funcItemIdxs.push(itemIdx)
+    model.funcParamStarts.push(pstart)
+    model.funcParamCounts.push(model.funcParams.len().toU32() - pstart)
+    model.funcRetTy.push(retIdx)
+    model.funcErrNameSyms.push(errNameSym)
+}
+
+// ------------------------------------------------------------ type names
+
+export func kabiTypeKindName(k: KabiTypeKind): Str {
+    switch k {
+        .Void => return "void"
+        .Bool => return "bool"
+        .I8 => return "i8"
+        .I16 => return "i16"
+        .I32 => return "i32"
+        .I64 => return "i64"
+        .Isize => return "isize"
+        .U8 => return "u8"
+        .U16 => return "u16"
+        .U32 => return "u32"
+        .U64 => return "u64"
+        .Usize => return "usize"
+        .F32 => return "f32"
+        .F64 => return "f64"
+        .Str => return "str"
+        .PtrMut => return "*mut"
+        .PtrRo => return "*ro"
+        .StructRef => return "struct"
+        .EnumRef => return "enum"
+        _ => return "handle"
+    }
+}
+
+func ownedStr(s: Str): String ! Alloc {
+    let out = String.new()
+    out.appendBytes(s)
+    return move out
+}
+
+export func kabiTypeString(model: KabiModel, interner: Interner, tyIdx: u32): String ! Alloc {
+    if tyIdx.toUsize() >= model.types.len() {
+        return ownedStr("void")
+    }
+    let t = model.types.asSlice()[tyIdx.toUsize()]
+    switch t.kind {
+        .PtrMut => {
+            let inner = kabiTypeString(model, interner, t.elem)
+            let holder = String.new()
+            holder.appendBytes("*mut ")
+            holder.appendBytes(inner.asStr())
+            (move inner).free()
+            return move holder
+        }
+        .PtrRo => {
+            let inner = kabiTypeString(model, interner, t.elem)
+            let holder = String.new()
+            holder.appendBytes("*ro ")
+            holder.appendBytes(inner.asStr())
+            (move inner).free()
+            return move holder
+        }
+        .StructRef => {
+            if t.elem.toUsize() < model.structNameSyms.len() {
+                return ownedStr(interner.resolve(model.structNameSyms.asSlice()[t.elem.toUsize()]))
+            }
+            return ownedStr("void")
+        }
+        .EnumRef => {
+            if t.elem.toUsize() < model.enumNameSyms.len() {
+                return ownedStr(interner.resolve(model.enumNameSyms.asSlice()[t.elem.toUsize()]))
+            }
+            return ownedStr("void")
+        }
+        .HandleRef => {
+            if t.elem.toUsize() < model.handleNameSyms.len() {
+                return ownedStr(interner.resolve(model.handleNameSyms.asSlice()[t.elem.toUsize()]))
+            }
+            return ownedStr("void")
+        }
+        _ => return ownedStr(kabiTypeKindName(t.kind))
+    }
+}
+
+export func kabiModeName(m: KabiParamMode): Str {
+    switch m {
+        .In => return "in"
+        .Inout => return "inout"
+        _ => return "move"
+    }
+}
+
+// ------------------------------------------------------------ hash + JSON
+
+func computeAbiHash(inout model: KabiModel, interner: Interner) ! Alloc {
+    let h: u64 = FNV_OFFSET
+    h = fnvMixStr(h, "kabi")
+    h = fnvMixU64(h, KABI_ABI_VERSION.toU64())
+    for i in 0..model.structItemIdxs.len() {
+        h = fnvMixStr(h, "struct:")
+        h = fnvMixStr(h, interner.resolve(model.structNameSyms.asSlice()[i]))
+        h = fnvMixU64(h, model.structSizes.asSlice()[i].toU64())
+        h = fnvMixU64(h, model.structAligns.asSlice()[i].toU64())
+        let fs: u32 = model.structFieldStarts.asSlice()[i]
+        let fc: u32 = model.structFieldCounts.asSlice()[i]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            h = fnvMixStr(h, interner.resolve(fld.nameSym))
+            let fts = kabiTypeString(model, interner, fld.tyIdx)
+            h = fnvMixStr(h, fts.asStr())
+            (move fts).free()
+            h = fnvMixU64(h, fld.offset.toU64())
+            h = fnvMixU64(h, fld.size.toU64())
+        }
+    }
+    for i in 0..model.enumItemIdxs.len() {
+        h = fnvMixStr(h, "enum:")
+        h = fnvMixStr(h, interner.resolve(model.enumNameSyms.asSlice()[i]))
+        let vs: u32 = model.enumVariantStarts.asSlice()[i]
+        let vc: u32 = model.enumVariantCounts.asSlice()[i]
+        for vj in vs..(vs + vc) {
+            h = fnvMixStr(h, interner.resolve(model.enumVariants.asSlice()[vj.toUsize()]))
+            h = fnvMixU64(h, (vj - vs).toU64())
+        }
+    }
+    for i in 0..model.handleItemIdxs.len() {
+        h = fnvMixStr(h, "handle:")
+        h = fnvMixStr(h, interner.resolve(model.handleNameSyms.asSlice()[i]))
+        h = fnvMixU64(h, if model.handleLinears.asSlice()[i] {
+                1
+            } else {
+                0
+            })
+        h = fnvMixU64(h, if model.handleDestroys.asSlice()[i] {
+                1
+            } else {
+                0
+            })
+    }
+    for i in 0..model.funcItemIdxs.len() {
+        h = fnvMixStr(h, "func:")
+        h = fnvMixStr(h, interner.resolve(model.funcCSymSyms.asSlice()[i]))
+        let ps: u32 = model.funcParamStarts.asSlice()[i]
+        let pc: u32 = model.funcParamCounts.asSlice()[i]
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            h = fnvMixStr(h, interner.resolve(prm.nameSym))
+            let pts = kabiTypeString(model, interner, prm.tyIdx)
+            h = fnvMixStr(h, pts.asStr())
+            (move pts).free()
+            h = fnvMixStr(h, kabiModeName(prm.mode))
+        }
+        let rts = kabiTypeString(model, interner, model.funcRetTy.asSlice()[i])
+        h = fnvMixStr(h, rts.asStr())
+        (move rts).free()
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[i]
+        if errSym != 0 {
+            h = fnvMixStr(h, interner.resolve(errSym))
+        }
+    }
+    model.abiHash = h
+}
+
+export func writeKabiJson(model: KabiModel, interner: Interner): String ! Alloc {
+    let sink = JsonSink.new()
+    defer {
+        (move sink).free()
+    }
+    sink.writeRaw("{\n")
+    sink.writeRaw("  \"abiVersion\": ")
+    sink.writeU64(KABI_ABI_VERSION.toU64())
+    sink.writeRaw(",\n  \"ptrBytes\": ")
+    sink.writeU64(PTR_SIZE.toU64())
+    sink.writeRaw(",\n  \"endian\": \"little\",\n  \"abiHash\": ")
+    let hashStr = kabiHashHex(model.abiHash)
+    sink.writeStr(hashStr.asStr())
+    (move hashStr).free()
+    sink.writeRaw(",\n  \"enums\": [")
+    for ei in 0..model.enumItemIdxs.len() {
+        if ei > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeRaw("\n    { \"name\": ")
+        sink.writeStr(interner.resolve(model.enumNameSyms.asSlice()[ei]))
+        sink.writeRaw(", \"repr\": \"u8\", \"size\": 1, \"variants\": [")
+        let vs: u32 = model.enumVariantStarts.asSlice()[ei]
+        let vc: u32 = model.enumVariantCounts.asSlice()[ei]
+        for vj in vs..(vs + vc) {
+            if vj > vs {
+                sink.writeRaw(", ")
+            }
+            sink.writeRaw("{ \"name\": ")
+            sink.writeStr(interner.resolve(model.enumVariants.asSlice()[vj.toUsize()]))
+            sink.writeRaw(", \"value\": ")
+            sink.writeU64((vj - vs).toU64())
+            sink.writeRaw(" }")
+        }
+        sink.writeRaw(" ] }")
+    }
+    sink.writeRaw("\n  ],\n  \"structs\": [")
+    for si in 0..model.structItemIdxs.len() {
+        if si > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeRaw("\n    { \"name\": ")
+        sink.writeStr(interner.resolve(model.structNameSyms.asSlice()[si]))
+        sink.writeRaw(", \"size\": ")
+        sink.writeU64(model.structSizes.asSlice()[si].toU64())
+        sink.writeRaw(", \"align\": ")
+        sink.writeU64(model.structAligns.asSlice()[si].toU64())
+        sink.writeRaw(", \"fields\": [")
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            if fj > fs {
+                sink.writeRaw(", ")
+            }
+            sink.writeRaw("{ \"name\": ")
+            sink.writeStr(interner.resolve(fld.nameSym))
+            sink.writeRaw(", \"type\": ")
+            let fts2 = kabiTypeString(model, interner, fld.tyIdx)
+            sink.writeStr(fts2.asStr())
+            (move fts2).free()
+            sink.writeRaw(", \"offset\": ")
+            sink.writeU64(fld.offset.toU64())
+            sink.writeRaw(", \"size\": ")
+            sink.writeU64(fld.size.toU64())
+            sink.writeRaw(" }")
+        }
+        sink.writeRaw(" ] }")
+    }
+    sink.writeRaw("\n  ],\n  \"handles\": [")
+    for hi in 0..model.handleItemIdxs.len() {
+        if hi > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeRaw("\n    { \"name\": ")
+        sink.writeStr(interner.resolve(model.handleNameSyms.asSlice()[hi]))
+        sink.writeRaw(", \"isLinear\": ")
+        sink.writeBool(model.handleLinears.asSlice()[hi])
+        sink.writeRaw(", \"hasDestroy\": ")
+        sink.writeBool(model.handleDestroys.asSlice()[hi])
+        sink.writeRaw(", \"destroy\": ")
+        if model.handleDestroys.asSlice()[hi] {
+            let dname = String.new()
+            dname.appendBytes(interner.resolve(model.handleNameSyms.asSlice()[hi]))
+            dname.appendBytes("_destroy")
+            sink.writeStr(dname.asStr())
+            (move dname).free()
+        } else {
+            sink.writeNull()
+        }
+        sink.writeRaw(" }")
+    }
+    sink.writeRaw("\n  ],\n  \"functions\": [")
+    for fi in 0..model.funcItemIdxs.len() {
+        if fi > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeRaw("\n    { \"name\": ")
+        sink.writeStr(interner.resolve(model.funcNameSyms.asSlice()[fi]))
+        sink.writeRaw(", \"cSym\": ")
+        sink.writeStr(interner.resolve(model.funcCSymSyms.asSlice()[fi]))
+        sink.writeRaw(", \"params\": [")
+        let ps: u32 = model.funcParamStarts.asSlice()[fi]
+        let pc: u32 = model.funcParamCounts.asSlice()[fi]
+        for pj in ps..(ps + pc) {
+            let prm = model.funcParams.asSlice()[pj.toUsize()]
+            if pj > ps {
+                sink.writeRaw(", ")
+            }
+            sink.writeRaw("{ \"name\": ")
+            sink.writeStr(interner.resolve(prm.nameSym))
+            sink.writeRaw(", \"type\": ")
+            let pts2 = kabiTypeString(model, interner, prm.tyIdx)
+            sink.writeStr(pts2.asStr())
+            (move pts2).free()
+            sink.writeRaw(", \"mode\": ")
+            sink.writeStr(kabiModeName(prm.mode))
+            sink.writeRaw(" }")
+        }
+        sink.writeRaw(" ], \"return\": ")
+        let retStr = kabiTypeString(model, interner, model.funcRetTy.asSlice()[fi])
+        if strEq(retStr.asStr(), "void") {
+            sink.writeNull()
+        } else {
+            sink.writeStr(retStr.asStr())
+        }
+        (move retStr).free()
+        sink.writeRaw(", \"error\": ")
+        let errSym: u32 = model.funcErrNameSyms.asSlice()[fi]
+        if errSym != 0 {
+            sink.writeStr(interner.resolve(errSym))
+        } else {
+            sink.writeNull()
+        }
+        sink.writeRaw(" }")
+    }
+    sink.writeRaw("\n  ]\n}\n")
+    return sink.intoString()
+}
+
+// ------------------------------------------------------------ model build
+export func buildKabiModel(
+    inout prog: SemaProgram,
+    inout ctx: KirEmitCtx,
+    inout interner: Interner,
+    exportAll: bool
+): KabiModel ! Alloc {
+    let model = KabiModel.new()
+    if prog.kabiItems.len() > 0 {
+        for ki in 0..prog.kabiItems.len() {
+            let itemIdx = prog.kabiItems.asSlice()[ki]
+            if itemIdx.toUsize() >= prog.items.len() {
+                continue
+            }
+            let it = prog.items.asSlice()[itemIdx.toUsize()]
+            let ovSym: u32 = prog.kabiNameSyms.asSlice()[ki]
+            if it.kind == HirItemKind.Struct {
+                let _s = ensureStructKabi(inout model, inout prog, inout ctx, inout interner, itemIdx)
+            }
+            if it.kind == HirItemKind.Enum {
+                let _e = ensureEnumKabi(inout model, inout prog, itemIdx)
+            }
+            if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass {
+                let _h = ensureHandleKabi(inout model, inout prog, inout interner, itemIdx)
+            }
+            if it.kind == HirItemKind.Func {
+                ensureFuncKabi(inout model, inout prog, inout ctx, inout interner, itemIdx, ovSym)
+            }
+        }
+    } else if exportAll {
+        for i in 0..prog.items.len() {
+            let it = prog.items.asSlice()[i]
+            if it.vis != Visibility.Export || it.ownerItemIdx != NONE_ITEM || it.genericCount > 0 {
+                continue
+            }
+            if it.kind == HirItemKind.Struct {
+                let _s = ensureStructKabi(inout model, inout prog, inout ctx, inout interner, i.toU32())
+            }
+            if it.kind == HirItemKind.Enum {
+                let _e = ensureEnumKabi(inout model, inout prog, i.toU32())
+            }
+            if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass {
+                let _h = ensureHandleKabi(inout model, inout prog, inout interner, i.toU32())
+            }
+            if it.kind == HirItemKind.Func {
+                ensureFuncKabi(inout model, inout prog, inout ctx, inout interner, i.toU32(), 0)
+            }
+        }
+    }
+    computeAbiHash(inout model, interner)
+    return move model
+}

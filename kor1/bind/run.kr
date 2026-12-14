@@ -1,0 +1,449 @@
+@profile(.native)
+module bind.run
+
+import app.loader { checkWithOverlays, newOverlaySet }
+import bind.emit { emitKabiC, emitKabiCs, emitKabiRust, emitKabiTs }
+import bind.kabi {
+    KabiModel,
+    buildKabiModel,
+    kabiHashHex,
+    writeKabiJson,
+}
+import kir.lower { beginWorkspaceKir }
+import query.db { QueryDb }
+import sema.diag { DiagSpan, SemaDiag, diagCode, diagMessage, inferSpanLen, renderRichDiag }
+import sema.model { SemaProgram }
+import std.interner { Interner }
+import std.list { List }
+import std.fmt { StrBuf }
+import std.str { Str, strEq }
+import std.string { String }
+import sys.fs { ByteBuf, fileExists, kor_rt_file_read_into, kor_rt_file_size, writeFile }
+import sys.rt { eprintln, println }
+
+// Sprint 42 (RFC-0010 S2.5.2): `kor1 bind` CLI driver — check the
+// workspace, build the canonical KabiModel, drift-check against a
+// baseline when asked, and write the requested bridge outputs.
+
+func ownedStrR(s: Str): String ! Alloc {
+    let out = String.new()
+    out.appendBytes(s)
+    return move out
+}
+
+// ------------------------------------------------------------ drift check
+
+func findSubstr(src: Str, needle: Str, from: usize): usize {
+    if needle.len == 0 || src.len < needle.len {
+        return 0xFFFFFFFF
+    }
+    let i: usize = from
+    while i + needle.len <= src.len {
+        let matched: bool = true
+        for j in 0..needle.len {
+            if src.bytes[i + j] != needle.bytes[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i
+        }
+        i += 1
+    }
+    return 0xFFFFFFFF
+}
+
+func parseHexU64(s: Str, from: usize, stop: usize): u64 {
+    let h: u64 = 0
+    let i: usize = from
+    let digits: u32 = 0
+    while i < stop && i < s.len && digits < 16 {
+        let c = s.bytes[i]
+        let digit: u64 = if c >= b'0' && c <= b'9' {
+            (c - b'0').toU64()
+        } else if c >= b'a' && c <= b'f' {
+            (c - b'a' + 10).toU64()
+        } else if c >= b'A' && c <= b'F' {
+            (c - b'A' + 10).toU64()
+        } else {
+            16
+        }
+        if digit > 15 {
+            break
+        }
+        h = h * 16 + digit
+        digits += 1
+        i += 1
+    }
+    return h
+}
+
+func baselineHashOf(src: Str): u64 {
+    let at = findSubstr(src, "\"abiHash\"", 0)
+    if at == 0xFFFFFFFF {
+        return 0
+    }
+    let colon = findSubstr(src, ":", at)
+    if colon == 0xFFFFFFFF {
+        return 0
+    }
+    let q1 = findSubstr(src, "\"", colon)
+    if q1 == 0xFFFFFFFF {
+        return 0
+    }
+    let start: usize = q1 + 1
+    if start + 1 < src.len && src.bytes[start] == b'0' && src.bytes[start + 1] == b'x' {
+        start += 2
+    }
+    let q2 = findSubstr(src, "\"", start)
+    let stop: usize = if q2 == 0xFFFFFFFF {
+        src.len
+    } else {
+        q2
+    }
+    return parseHexU64(src, start, stop)
+}
+
+func parseJsonUintAfter(src: Str, key: Str, from: usize): u32 {
+    let at = findSubstr(src, key, from)
+    if at == 0xFFFFFFFF {
+        return 0xFFFFFFFF
+    }
+    let colon = findSubstr(src, ":", at)
+    if colon == 0xFFFFFFFF {
+        return 0xFFFFFFFF
+    }
+    let i: usize = colon + 1
+    while i < src.len && (src.bytes[i] == b' ' || src.bytes[i] == b'\t') {
+        i += 1
+    }
+    let v: u64 = 0
+    let startDigits: usize = i
+    while i < src.len && src.bytes[i] >= b'0' && src.bytes[i] <= b'9' {
+        i += 1
+    }
+    if i == startDigits {
+        return 0xFFFFFFFF
+    }
+    return parseHexU64(src, startDigits, i).toU32()
+}
+
+// First struct/enum/handle/func whose recorded size/offset in the
+// baseline disagrees with the model ("" when only the hash differs).
+func driftFirstDiffName(baseline: Str, model: KabiModel, interner: Interner): String ! Alloc {
+    for si in 0..model.structItemIdxs.len() {
+        let nm = interner.resolve(model.structNameSyms.asSlice()[si])
+        let needle = String.new()
+        needle.appendBytes("\"name\": \"")
+        needle.appendBytes(nm)
+        needle.appendBytes("\"")
+        let at = findSubstr(baseline, needle.asStr(), 0)
+        (move needle).free()
+        if at == 0xFFFFFFFF {
+            return ownedStrR(nm)
+        }
+        if parseJsonUintAfter(baseline, "\"size\"", at) != model.structSizes.asSlice()[si] {
+            return ownedStrR(nm)
+        }
+        let fs: u32 = model.structFieldStarts.asSlice()[si]
+        let fc: u32 = model.structFieldCounts.asSlice()[si]
+        for fj in fs..(fs + fc) {
+            let fld = model.fields.asSlice()[fj.toUsize()]
+            let fname = interner.resolve(fld.nameSym)
+            let fneedle = String.new()
+            fneedle.appendBytes("\"")
+            fneedle.appendBytes(fname)
+            let fat = findSubstr(baseline, fneedle.asStr(), at)
+            (move fneedle).free()
+            if fat == 0xFFFFFFFF {
+                return ownedStrR(nm)
+            }
+            if parseJsonUintAfter(baseline, "\"offset\"", fat) != fld.offset {
+                return ownedStrR(nm)
+            }
+        }
+    }
+    return ownedStrR("")
+}
+
+// ------------------------------------------------------------ CLI driver
+
+// Non-fallible whole-file read built on the raw sys.fs externs:
+// bind stays off the FsErr path entirely (a handled `try` in this
+// frame proved unreliable for the drift exit code).
+func readTextFile(path: Str): ByteBuf ! Alloc + Fs {
+    let size = raw {
+        kor_rt_file_size(path.ptr, path.len)
+    }
+    if size < 0 {
+        return ByteBuf.withLen(0)
+    }
+    let buf = ByteBuf.withLen(size.toUsize())
+    let got = raw {
+        kor_rt_file_read_into(path.ptr, path.len, buf.asMutPtr(), size.toUsize())
+    }
+    if got < 0 {
+        (move buf).free()
+        return ByteBuf.withLen(0)
+    }
+    return move buf
+}
+
+func bindPrintDiags(path: Str, diags: List<SemaDiag>, interner: Interner) ! Alloc + Fs + Io {
+    let buf = readTextFile(path)
+    defer {
+        (move buf).free()
+    }
+    const src = buf.asSlice()
+    let line = StrBuf.new()
+    defer {
+        (move line).free()
+    }
+    for i in 0..diags.len() {
+        const d = diags.asSlice()[i]
+        line.clear()
+        renderRichDiag(
+            inout line,
+            path,
+            src,
+            diagCode(d.kind),
+            diagMessage(d.kind),
+            DiagSpan {
+                modIdx: 0xFFFFFFFF,
+                byteStart: d.tokStart.toU32(),
+                byteLen: if d.tokLen > 0 {
+                    d.tokLen
+                } else {
+                    inferSpanLen(src, d.tokStart)
+                }
+            }
+        )
+        println(line.asStr())
+    }
+}
+
+func defaultAbiOut(entry: Str): String ! Alloc {
+    let out = String.new()
+    let n: usize = entry.len
+    let strip: bool = false
+    if n >= 3 {
+        strip = entry.bytes[n - 3] == b'.' && entry.bytes[n - 2] == b'k' && entry.bytes[n - 1] == b'r'
+    }
+    if strip {
+        out.appendBytes(entry.bytes[0..(n - 3)])
+    } else {
+        out.appendBytes(entry)
+    }
+    out.appendBytes(".kabi.json")
+    return move out
+}
+
+func moduleRootName(model: KabiModel, prog: SemaProgram, interner: Interner): String ! Alloc {
+    if prog.modules.len() == 0 {
+        return ownedStrR("korlib")
+    }
+    let full = interner.resolve(prog.modules.asSlice()[0].modSym)
+    let lastDot: usize = 0xFFFFFFFF
+    for i in 0..full.len {
+        if full.bytes[i] == b'.' {
+            lastDot = i
+        }
+    }
+    if lastDot == 0xFFFFFFFF {
+        return ownedStrR(full)
+    }
+    return ownedStrR(full.bytes[(lastDot + 1)..full.len])
+}
+
+export func runBindArgs(args: Str[]): i32 ! Alloc + Fs + Io + Thread {
+    let entry: Str = ""
+    let libNameArg: Str = ""
+    let csNs: Str = "Kor.Native"
+    let abiOutArg: Str = ""
+    let checkAbiArg: Str = ""
+    let cOut: Str = ""
+    let rustOut: Str = ""
+    let csOut: Str = ""
+    let tsOut: Str = ""
+    let exportAll: bool = false
+    let ai: usize = 2
+    while ai < args.len {
+        let a: Str = args[ai]
+        if strEq(a, "--export-all") {
+            exportAll = true
+            ai += 1
+        } else if strEq(a, "--lib") && ai + 1 < args.len {
+            libNameArg = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--cs-ns") && ai + 1 < args.len {
+            csNs = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--abi-out") && ai + 1 < args.len {
+            abiOutArg = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--check-abi") && ai + 1 < args.len {
+            checkAbiArg = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--c") && ai + 1 < args.len {
+            cOut = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--rust") && ai + 1 < args.len {
+            rustOut = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--cs") && ai + 1 < args.len {
+            csOut = args[ai + 1]
+            ai += 2
+        } else if strEq(a, "--ts") && ai + 1 < args.len {
+            tsOut = args[ai + 1]
+            ai += 2
+        } else if entry.len == 0 && a.len > 0 && a.bytes[0] != b'-' {
+            entry = a
+            ai += 1
+        } else {
+            eprintln("kor1 bind: unknown or incomplete argument")
+            return 2
+        }
+    }
+    if entry.len == 0 {
+        eprintln("usage: kor1 bind <entry.kr> [--lib <name>] [--cs-ns <Namespace>] [--abi-out <out.kabi.json>] [--check-abi <base.kabi.json>] [--c <out.h>] [--rust <out.rs>] [--cs <out.g.cs>] [--ts <out.g.ts>] [--export-all]")
+        return 2
+    }
+    if !fileExists(entry) {
+        eprintln("kor1 bind: entry not found")
+        return 1
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let diags = checkWithOverlays(entry, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() > 0 {
+        bindPrintDiags(entry, diags, interner)
+        return 1
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let model = buildKabiModel(inout prog, inout ctx, inout interner, exportAll)
+    defer {
+        (move model).free()
+    }
+    (move ctx).free()
+    let jsonText = writeKabiJson(model, interner)
+    defer {
+        (move jsonText).free()
+    }
+    let hashText = kabiHashHex(model.abiHash)
+    defer {
+        (move hashText).free()
+    }
+    let driftFailed: bool = false
+    if checkAbiArg.len > 0 {
+        if !fileExists(checkAbiArg) {
+            eprintln("kor1 bind: baseline .kabi.json not found")
+            return 1
+        }
+        let baseBuf = readTextFile(checkAbiArg)
+        defer {
+            (move baseBuf).free()
+        }
+        let baseSrc: Str = baseBuf.asSlice()
+        let baseHash: u64 = baselineHashOf(baseSrc)
+        if baseHash != model.abiHash {
+            driftFailed = true
+            let diffName = driftFirstDiffName(baseSrc, model, interner)
+            let baseHex = kabiHashHex(baseHash)
+            let msg = String.new()
+            msg.appendBytes("error[E0590]: KabiSignatureDrift: abiHash drift baseline ")
+            msg.appendBytes(baseHex.asStr())
+            msg.appendBytes(" != current ")
+            msg.appendBytes(hashText.asStr())
+            if diffName.length() > 0 {
+                msg.appendBytes(" (first difference near ")
+                msg.appendBytes(diffName.asStr())
+                msg.appendBytes(")")
+            }
+            msg.appendBytes("\n")
+            eprintln(msg.asStr())
+            (move msg).free()
+            (move baseHex).free()
+            (move diffName).free()
+        }
+    }
+    if driftFailed {
+        return 1
+    }
+    let libNameOwned: String = if libNameArg.len > 0 {
+        ownedStrR(libNameArg)
+    } else {
+        moduleRootName(model, prog, interner)
+    }
+    defer {
+        (move libNameOwned).free()
+    }
+    let abiOutOwned: String = if abiOutArg.len > 0 {
+        ownedStrR(abiOutArg)
+    } else {
+        defaultAbiOut(entry)
+    }
+    defer {
+        (move abiOutOwned).free()
+    }
+    if !writeFile(abiOutOwned.asStr(), jsonText.asStr().bytes) {
+        eprintln("kor1 bind: cannot write .kabi.json")
+        return 1
+    }
+    if cOut.len > 0 {
+        let text = emitKabiC(model, interner)
+        defer {
+            (move text).free()
+        }
+        if !writeFile(cOut, text.asStr().bytes) {
+            eprintln("kor1 bind: cannot write C header")
+            return 1
+        }
+    }
+    if rustOut.len > 0 {
+        let text = emitKabiRust(model, interner, libNameOwned.asStr())
+        defer {
+            (move text).free()
+        }
+        if !writeFile(rustOut, text.asStr().bytes) {
+            eprintln("kor1 bind: cannot write Rust bindings")
+            return 1
+        }
+    }
+    if csOut.len > 0 {
+        let text = emitKabiCs(model, interner, libNameOwned.asStr(), csNs)
+        defer {
+            (move text).free()
+        }
+        if !writeFile(csOut, text.asStr().bytes) {
+            eprintln("kor1 bind: cannot write C# bindings")
+            return 1
+        }
+    }
+    if tsOut.len > 0 {
+        let text = emitKabiTs(model, interner, libNameOwned.asStr())
+        defer {
+            (move text).free()
+        }
+        if !writeFile(tsOut, text.asStr().bytes) {
+            eprintln("kor1 bind: cannot write TypeScript bindings")
+            return 1
+        }
+    }
+    println("KOR1_BIND_OK")
+    return 0
+}

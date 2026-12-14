@@ -5,6 +5,7 @@ import hir.types {
     HirItemKind,
 }
 import sema.model {
+    NONE_ITEM,
     SemaProgram,
 }
 import sema.ty {
@@ -618,6 +619,97 @@ func checkEqFields(
             pushDiag(inout diags, .TypeMismatch, modSym, fld.specIdx.toUsize(), 1)
         }
         fj += 1
+    }
+}
+
+// Sprint 42 (RFC-0010 S2.5.2): `@kabi` / `@kabi(name: "sym")` export
+// registration. Mirrors the derive scan: preceding attributes of a
+// declaration are parsed with the same helpers; only the optional
+// `name:` string override is a legal argument (anything else is
+// E0592), and only struct/enum/class/linear class/free func targets
+// are liftable (kind-level rejection here; type-level rejection in
+// sema.check.checkKabiTypes once signatures are resolved).
+func applyKabiAttr(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    itemIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    let declNode = prog.items.asSlice()[itemIdx.toUsize()].cstNodeId
+    if declNode == 0xFFFFFFFF || declNode.toUsize() >= nodes.len {
+        return
+    }
+    let preceding = List<u32>.new()
+    defer {
+        (move preceding).free()
+    }
+    collectPrecedingAttrs(nodes, declNode, inout preceding)
+    let kabiSym = interner.intern("kabi")
+    let nameArgSym = interner.intern("name")
+    for pai in 0..preceding.len() {
+        let sib = preceding.asSlice()[pai]
+        let info = parseAttrAt(src, toks, nodes, sib, inout interner)
+        if info.nameSym != kabiSym {
+            continue
+        }
+        let it = prog.items.asSlice()[itemIdx.toUsize()]
+        let kindOk = it.kind == HirItemKind.Struct || it.kind == HirItemKind.Enum || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.Func
+        if !kindOk || it.ownerItemIdx != NONE_ITEM {
+            pushDiag(inout diags, .KabiInvalidLiftRule, modSym, info.nameTok, toks[info.nameTok].len.toU32())
+            continue
+        }
+        let args = List<AttrArgInfo>.new()
+        defer {
+            (move args).free()
+        }
+        collectAttrArgs(src, toks, info, inout interner, inout args)
+        let overrideSym: u32 = 0
+        let argsOk: bool = true
+        for ai in 0..args.len() {
+            let a = args.asSlice()[ai]
+            if a.nameSym == nameArgSym && argIsStringLit(toks, a) {
+                overrideSym = interner.intern(argText(src, toks, a, inout interner))
+            } else {
+                argsOk = false
+                pushDiag(inout diags, .KabiInvalidLiftRule, modSym, a.valFirst, toks[a.valFirst].len.toU32())
+            }
+        }
+        if !argsOk {
+            continue
+        }
+        let already: bool = false
+        for ki in 0..prog.kabiItems.len() {
+            if prog.kabiItems.asSlice()[ki] == itemIdx {
+                already = true
+            }
+        }
+        if !already {
+            prog.kabiItems.push(itemIdx)
+            prog.kabiNameSyms.push(overrideSym)
+        }
+    }
+}
+
+export func registerKabiForModule(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    modSym: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.modIdx != modIdx {
+            continue
+        }
+        applyKabiAttr(inout prog, src, toks, nodes, i.toU32(), modSym, inout interner, inout diags)
     }
 }
 
