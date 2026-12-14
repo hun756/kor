@@ -10,8 +10,11 @@ import syntax.parser_core { tokIs, skipTrivia }
 import hir.types { HirItemKind, Visibility }
 import sema.model {
     GENK_EFFECTS,
+    NONE_ITEM,
     SemaProgram,
     SemaItem,
+    buildProgramIndices,
+    findLocalTopItem,
     genDefaultMaskAt,
     genKindAt,
     itemWithFx,
@@ -694,36 +697,20 @@ func fxFindItem(prog: SemaProgram, nameSym: u32, preferMod: u32): u32 {
     return fxFindItemRange(prog, nameSym, preferMod, 0, prog.items.len())
 }
 
+// Sprint 48 perf: resolve a callee by (preferMod, nameSym) through the
+// program top-level item bucket index (O(1) hash lookup) instead of
+// rescanning every item for each call site. Cross-module and extern
+// fallbacks use the first-by-name maps built once at capture start.
 func fxFindItemRange(prog: SemaProgram, nameSym: u32, preferMod: u32, rangeStart: usize, rangeEnd: usize): u32 {
-    let items = prog.items.asSlice()
-    let rEnd: usize = if rangeEnd > items.len {
-        items.len
-    } else {
-        rangeEnd
-    }
-    for i in rangeStart..rEnd {
-        let it = items[i]
-        if it.nameSym == nameSym && it.modIdx == preferMod && it.ownerItemIdx == FX_NO_ITEM && it.kind != HirItemKind.ExternFunc {
-            return i.toU32()
-        }
-    }
-    for i in 0..items.len {
-        let it = items[i]
-        if it.nameSym == nameSym && it.modIdx == preferMod && it.kind == HirItemKind.ExternFunc {
-            return i.toU32()
-        }
-    }
-    for i in rangeStart..rEnd {
-        let it = items[i]
-        if it.nameSym == nameSym && it.kind == HirItemKind.ExternFunc {
-            return i.toU32()
-        }
+    const local = findLocalTopItem(prog, preferMod, nameSym)
+    if local != NONE_ITEM {
+        return local
     }
     if const hitE = prog.fxExternFirst.get(nameSym) {
         return hitE
     }
     if const hitA = prog.fxNameFirst.get(nameSym) {
-        let itA = items[hitA.toUsize()]
+        let itA = prog.items.asSlice()[hitA.toUsize()]
         if itA.kind != HirItemKind.ExternFunc {
             return hitA
         }
@@ -1045,6 +1032,7 @@ func fxWalkBody(
     toks: Token[],
     nodes: SyntaxNode[],
     itemIdx: u32,
+    hasWith: bool,
     inout interner: Interner,
     inout diags: List<SemaDiag>
 ) ! Alloc {
@@ -1091,7 +1079,11 @@ func fxWalkBody(
         // (classified at their call sites below); a raw block by
         // itself — ptr arithmetic, trusted externs — adds nothing.
         if nd.kind == NodeKind.CallExpr {
-            const callStrip: u64 = fxWithStripAt(inout interner, src, toks, nodes, nid)
+            const callStrip: u64 = if hasWith {
+                fxWithStripAt(inout interner, src, toks, nodes, nid)
+            } else {
+                0
+            }
             let calleeId: u32 = nd.firstChild
             if calleeId != NO_NODE && calleeId.toUsize() < nodes.len {
                 let cn3 = nodes[calleeId.toUsize()]
@@ -1125,14 +1117,14 @@ func fxWalkBody(
                                     mutDirect |= EFF_FOREIGN
                                 }
                             } else {
-                                let line2: usize = fxLineOfTok(prog, toks, cn3.firstTok)
-                                let label2: u32 = fxLabelOf(
-                                    inout prog, inout interner, itemIdx, line2
-                                )
+                                // Sprint 48 perf: store the source line only;
+                                // labels are materialized on demand when a
+                                // causal chain is rendered (no per-edge String).
+                                const line2: usize = fxLineOfTok(prog, toks, cn3.firstTok)
                                 prog.fxEdgeFrom.push(itemIdx)
                                 prog.fxEdgeTo.push(calleeIdx)
                                 prog.fxEdgeTok.push(toks[cn3.firstTok].start)
-                                prog.fxEdgeLabel.push(label2)
+                                prog.fxEdgeLabel.push(line2.toU32())
                                 prog.fxEdgeStrip.push(callStrip)
                             }
                         }
@@ -1159,6 +1151,10 @@ export func fxCaptureModule(
     inout diags: List<SemaDiag>
 ) ! Alloc {
     if prog.fxDirect.len() == 0 {
+        // Sprint 48 perf: build the top-level item bucket index now so
+        // fxFindItemRange resolves callees in O(1). checkWorkspace
+        // rebuilds the same index later (identical layout).
+        buildProgramIndices(inout prog)
         for i in 0..prog.items.len() {
             prog.fxDirect.push(0)
             prog.fxItemLabel.push(0)
@@ -1199,12 +1195,19 @@ export func fxCaptureModule(
     } else {
         mm.itemStart + mm.itemCount
     }
+    let hasWith = false
+    for ni in 0..nodes.len {
+        if nodes[ni].kind == NodeKind.WithStmt {
+            hasWith = true
+            break
+        }
+    }
     for ii in mm.itemStart..end {
         let it = prog.items.asSlice()[ii]
         if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
             fxCaptureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
             if it.kind == HirItemKind.Func {
-                fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+                fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
             }
         }
     }
@@ -1233,6 +1236,26 @@ func fxEdgeLabelOf(prog: SemaProgram, from: u32, to: u32): u32 {
         }
     }
     return 0
+}
+
+// Sprint 48 perf: render the `name (module:line)` label for an edge on
+// demand from the stored line number.
+func fxAppendEdgeLabel(
+    inout out: String,
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    line: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    out.appendBytes(interner.resolve(it.nameSym))
+    out.appendBytes(" (")
+    if it.modIdx.toUsize() < prog.modules.len {
+        out.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+    }
+    out.appendByte(b':')
+    fxAppendUsize(inout out, line.toUsize())
+    out.appendByte(b')')
 }
 
 func fxIsLeaf(prog: SemaProgram, idx: u32, bit: u64, propBit: u32, propMode: bool): bool {
@@ -1329,7 +1352,7 @@ func fxBuildChain(
             let nxt: u32 = path.asSlice()[plen - 2 - si]
             let lab: u32 = fxEdgeLabelOf(prog, nodeRev, nxt)
             if lab != 0 {
-                out.appendBytes(interner.resolve(lab))
+                fxAppendEdgeLabel(inout out, inout interner, prog, nodeRev, lab)
             } else {
                 out.appendBytes(interner.resolve(prog.fxItemLabel.asSlice()[nodeRev.toUsize()]))
             }

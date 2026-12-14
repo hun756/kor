@@ -1891,14 +1891,9 @@ func isLinearDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
 }
 
 func hasDestroyLikeDecl(prog: SemaProgram, itemIdx: u32, destroySym: u32): bool {
-    const items = prog.items.asSlice()
-    for i in 0..items.len {
-        const mit = items[i]
-        if mit.ownerItemIdx == itemIdx && mit.kind == .Func && mit.nameSym == destroySym {
-            return true
-        }
-    }
-    return false
+    // Sprint 48 perf: O(1) method bucket lookup (findMethodOf falls back
+    // to a linear scan only when the index has not been built).
+    return findMethodOf(prog, itemIdx, destroySym) != NONE_ITEM
 }
 
 func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, destroySym: u32): bool ! Alloc {
@@ -2115,6 +2110,23 @@ func checkOwnedAndView(
 ) ! Alloc {
     const destroySym = interner.intern("__destroy")
     const items = prog.items.asSlice()
+    // Sprint 48 perf: one pass over the items counts owned `__destroy`
+    // methods instead of rescanning every item for every owner.
+    let destroyCounts = List<u32>.withCapacity(items.len)
+    defer {
+        (move destroyCounts).free()
+    }
+    for i in 0..items.len {
+        destroyCounts.push(0)
+    }
+    for m in 0..items.len {
+        const mit0 = items[m]
+        if mit0.kind == .Func && mit0.nameSym == destroySym && mit0.ownerItemIdx != NONE_ITEM && mit0.ownerItemIdx.toUsize() < items.len {
+            const ow = mit0.ownerItemIdx.toUsize()
+            const cnt = destroyCounts.asSlice()[ow] + 1
+            const _ = destroyCounts.set(ow, cnt)
+        }
+    }
     for idx in 0..items.len {
         const it = items[idx]
         const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
@@ -2122,13 +2134,7 @@ func checkOwnedAndView(
         } else {
             it.fieldStart + it.fieldCount
         }
-        let destroyCount: u32 = 0
-        for m in 0..items.len {
-            const mit0 = items[m]
-            if mit0.ownerItemIdx == idx.toU32() && mit0.kind == .Func && mit0.nameSym == destroySym {
-                destroyCount += 1
-            }
-        }
+        const destroyCount: u32 = destroyCounts.asSlice()[idx]
         if destroyCount > 1 {
             diags.push(ownedViewDiag(prog, it, .DuplicateSymbol, destroySym))
         }
