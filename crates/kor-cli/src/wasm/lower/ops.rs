@@ -1146,9 +1146,7 @@ impl<'a> Ctx<'a> {
             | KirOp::SimdReplace { .. }
             | KirOp::SimdShuffle { .. }
             | KirOp::SimdBitmask { .. }
-            | KirOp::SimdReduce { .. } => {
-                Err(unsupported_op("SIMD lowering is not available yet"))
-            }
+            | KirOp::SimdReduce { .. } => self.lower_simd_node(&node.op, results),
         }
     }
 

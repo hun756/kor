@@ -29,6 +29,7 @@ fn single(results: &[KirValId]) -> WResult<KirValId> {
 }
 
 mod ops;
+mod simd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WasmMode {
