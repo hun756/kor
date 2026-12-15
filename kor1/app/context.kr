@@ -1,0 +1,778 @@
+@profile(.native)
+module app.context
+
+import sys.fs { fileExists }
+import sys.rt { Str, println }
+import std.list { List }
+import std.interner { Interner }
+import std.json { JsonSink }
+import std.str { StrBuf, strEq }
+import std.string { String }
+import hir.types { HirItemKind, Visibility }
+import sema.model { NONE_ITEM, SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TyId, TyKind }
+import sema.effects {
+    FXF_HAS_USES,
+    FXF_PURE,
+    effNameOfBit,
+    fxComputeInferred,
+    propNameOfBit
+}
+import query.db { FileId, QueryDb }
+import ws.manifest { WsManifest }
+import kir.layout { fieldOffsets, layoutOf }
+import kir.ctx { NO_TY, fieldCountOf }
+import kir.tymap { structTyOf }
+import kir.lower { KirEmitCtx, beginWorkspaceKir }
+import bind.kabi { buildKabiModel, kabiHashHex }
+import app.loader {
+    checkWithOverlays,
+    findWorkspaceRoot,
+    loadManifest,
+    newOverlaySet
+}
+
+meta const EFFECT_SLOTS: u32 = 16
+meta const PROP_SLOTS: u32 = 4
+meta const DIGIT_BASE: u64 = 10
+meta const ASCII_ZERO: u32 = 48
+
+func ctxKey(inout sink: JsonSink, key: Str) ! Alloc {
+    sink.writeStr(key)
+    sink.writeRaw(":")
+}
+
+func ctxStrLess(a: Str, b: Str): bool {
+    const n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    let i: usize = 0
+    while i < n {
+        if a.bytes[i] < b.bytes[i] {
+            return true
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return false
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+func ctxSortModules(inout idxs: List<u32>, prog: SemaProgram, interner: Interner) {
+    let i: usize = 1
+    while i < idxs.len() {
+        const cur = idxs.asSlice()[i]
+        const curName = interner.resolve(prog.modules.asSlice()[cur.toUsize()].modSym)
+        let j = i
+        while j > 0 {
+            const prev = idxs.asSlice()[j - 1]
+            const prevName = interner.resolve(prog.modules.asSlice()[prev.toUsize()].modSym)
+            if !ctxStrLess(curName, prevName) {
+                break
+            }
+            const _ = idxs.set(j, prev)
+            j -= 1
+        }
+        const _ = idxs.set(j, cur)
+        i += 1
+    }
+}
+
+func ctxSortItems(inout idxs: List<u32>, prog: SemaProgram, interner: Interner) {
+    const items = prog.items.asSlice()
+    let i: usize = 1
+    while i < idxs.len() {
+        const cur = idxs.asSlice()[i]
+        const curName = interner.resolve(items[cur.toUsize()].nameSym)
+        let j = i
+        while j > 0 {
+            const prev = idxs.asSlice()[j - 1]
+            const prevName = interner.resolve(items[prev.toUsize()].nameSym)
+            if !ctxStrLess(curName, prevName) {
+                break
+            }
+            const _ = idxs.set(j, prev)
+            j -= 1
+        }
+        const _ = idxs.set(j, cur)
+        i += 1
+    }
+}
+
+func ctxSortSymsByName(inout syms: List<u32>, interner: Interner) {
+    let i: usize = 1
+    while i < syms.len() {
+        const cur = syms.asSlice()[i]
+        const curName = interner.resolve(cur)
+        let j = i
+        while j > 0 {
+            const prev = syms.asSlice()[j - 1]
+            const prevName = interner.resolve(prev)
+            if !ctxStrLess(curName, prevName) {
+                break
+            }
+            const _ = syms.set(j, prev)
+            j -= 1
+        }
+        const _ = syms.set(j, cur)
+        i += 1
+    }
+}
+
+func ctxImportSyms(prog: SemaProgram, modIdx: u32, interner: Interner): List<u32> ! Alloc {
+    let syms = List<u32>.new()
+    for i in 0..prog.imports.len() {
+        const imp = prog.imports.asSlice()[i]
+        if imp.fromModIdx != modIdx {
+            continue
+        }
+        let seen = false
+        for j in 0..syms.len() {
+            if syms.asSlice()[j] == imp.targetModSym {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            syms.push(imp.targetModSym)
+        }
+    }
+    ctxSortSymsByName(inout syms, interner)
+    return move syms
+}
+
+func ctxCanonPath(rawPath: Str, rootPath: Str): String ! Alloc {
+    let norm = String.new()
+    for i in 0..rawPath.len {
+        const b = rawPath.bytes[i]
+        if b == b'\\' {
+            norm.appendByte(b'/')
+        } else {
+            norm.appendByte(b)
+        }
+    }
+    let rnorm = String.new()
+    for i in 0..rootPath.len {
+        const b = rootPath.bytes[i]
+        if b == b'\\' {
+            rnorm.appendByte(b'/')
+        } else {
+            rnorm.appendByte(b)
+        }
+    }
+    const ns = norm.asStr()
+    const rs = rnorm.asStr()
+    const rlen: usize = rs.len
+    const trimmed: usize = if rlen > 1 && rs.bytes[rlen - 1] == b'/' {
+        rlen - 1
+    } else {
+        rlen
+    }
+    let underRoot: bool = trimmed > 0 && ns.len > trimmed + 1 && ns.bytes[trimmed] == b'/'
+    if underRoot {
+        for i in 0..trimmed {
+            if ns.bytes[i] != rs.bytes[i] {
+                underRoot = false
+            }
+        }
+    }
+    let picked = String.new()
+    if underRoot {
+        picked.appendBytes(ns[trimmed + 1..ns.len])
+    } else {
+        const isAbs: bool = (ns.len > 0 && ns.bytes[0] == b'/') || (ns.len >= 2 && ns.bytes[1] == b':' && ((ns.bytes[0] >= b'A' && ns.bytes[0] <= b'Z') || (ns.bytes[0] >= b'a' && ns.bytes[0] <= b'z')))
+        if isAbs {
+            let baseStart: usize = 0
+            for i in 0..ns.len {
+                if ns.bytes[i] == b'/' {
+                    baseStart = i + 1
+                }
+            }
+            picked.appendBytes(ns[baseStart..ns.len])
+        } else {
+            picked.appendBytes(ns)
+        }
+    }
+    (move norm).free()
+    (move rnorm).free()
+    return move picked
+}
+
+func ctxModuleFile(db: QueryDb, modIdx: u32, root: Str): String ! Alloc {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == modIdx {
+            return ctxCanonPath(db.pathSlice(fid), root)
+        }
+    }
+    return String.new()
+}
+
+func ctxAppendUsize(inout s: String, v: usize) ! Alloc {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let rev = List<u8>.new()
+    defer {
+        (move rev).free()
+    }
+    let n: usize = v
+    while n > 0 {
+        rev.push((ASCII_ZERO + (n % DIGIT_BASE.toUsize()).toU32()).toU8())
+        n /= DIGIT_BASE.toUsize()
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        s.appendByte(rev.asSlice()[i])
+    }
+}
+
+func ctxTyName(prog: SemaProgram, interner: Interner, tyId: TyId): String ! Alloc {
+    let out = String.new()
+    if tyId == TY_NONE || tyId == TY_UNKNOWN {
+        out.appendBytes("unknown")
+        return move out
+    }
+    const node = prog.pool.get(tyId)
+    switch node.kind {
+        .Void => out.appendBytes("void")
+        .Bool => out.appendBytes("bool")
+        .I8 => out.appendBytes("i8")
+        .I16 => out.appendBytes("i16")
+        .I32 => out.appendBytes("i32")
+        .I64 => out.appendBytes("i64")
+        .Isize => out.appendBytes("isize")
+        .U8 => out.appendBytes("u8")
+        .U16 => out.appendBytes("u16")
+        .U32 => out.appendBytes("u32")
+        .U64 => out.appendBytes("u64")
+        .Usize => out.appendBytes("usize")
+        .F32 => out.appendBytes("f32")
+        .F64 => out.appendBytes("f64")
+        .Str => out.appendBytes("str")
+        .Aggregate,.Enum => {
+            if node.data.toUsize() < prog.items.len() {
+                out.appendBytes(interner.resolve(prog.items.asSlice()[node.data.toUsize()].nameSym))
+            } else {
+                out.appendBytes("unknown")
+            }
+        }
+        .TypeParam => {
+            if node.data != 0 {
+                out.appendBytes(interner.resolve(node.data))
+            } else {
+                out.appendBytes("unknown")
+            }
+        }
+        .Array => {
+            const inner = ctxTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'[')
+            ctxAppendUsize(inout out, node.data.toUsize())
+            out.appendByte(b']')
+        }
+        .Slice => {
+            const inner = ctxTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendBytes("[]")
+        }
+        .Ptr => {
+            const inner = ctxTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'*')
+        }
+        .Option => {
+            const inner = ctxTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'?')
+        }
+        _ => out.appendBytes("unknown")
+    }
+    return move out
+}
+
+func ctxIsKabi(prog: SemaProgram, itemIdx: u32): bool {
+    for i in 0..prog.kabiItems.len() {
+        if prog.kabiItems.asSlice()[i] == itemIdx {
+            return true
+        }
+    }
+    return false
+}
+
+func ctxModuleHasKabi(prog: SemaProgram, modIdx: u32): bool {
+    for i in 0..prog.kabiItems.len() {
+        const itemIdx = prog.kabiItems.asSlice()[i]
+        if itemIdx.toUsize() < prog.items.len() && prog.items.asSlice()[itemIdx.toUsize()].modIdx == modIdx {
+            return true
+        }
+    }
+    return false
+}
+
+func ctxWriteEffects(inout sink: JsonSink, mask: u64) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..EFFECT_SLOTS {
+        if (mask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+func ctxWriteForbids(inout sink: JsonSink, effMask: u64, propMask: u32) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..EFFECT_SLOTS {
+        if (effMask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    let pbit: u32 = 1
+    for _p in 0..PROP_SLOTS {
+        if (propMask & pbit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(propNameOfBit(pbit))
+        }
+        pbit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+func ctxWriteStrArray(inout sink: JsonSink, syms: List<u32>, interner: Interner) ! Alloc {
+    sink.writeRaw("[")
+    for i in 0..syms.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeStr(interner.resolve(syms.asSlice()[i]))
+    }
+    sink.writeRaw("]")
+}
+
+func ctxWriteLayers(
+    inout sink: JsonSink,
+    manifest: WsManifest,
+    interner: Interner
+) ! Alloc {
+    sink.writeRaw("[")
+    const layers = manifest.layers.asSlice()
+    const mods = manifest.modules.asSlice()
+    const allows = manifest.allows.asSlice()
+    const ceils = manifest.ceilings.asSlice()
+    for i in 0..layers.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        const l = layers[i]
+        sink.writeRaw("{")
+        ctxKey(inout sink, "name")
+        sink.writeStr(interner.resolve(l.nameSym))
+        sink.writeRaw(",")
+        ctxKey(inout sink, "modules")
+        sink.writeRaw("[")
+        for j in 0..l.modCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(mods[l.modStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        ctxKey(inout sink, "allow")
+        sink.writeRaw("[")
+        for j in 0..l.allowCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(allows[l.allowStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        ctxKey(inout sink, "ceilings")
+        sink.writeRaw("[")
+        for j in 0..l.ceilCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(ceils[l.ceilStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw("}")
+    }
+    sink.writeRaw("]")
+}
+
+func ctxWriteType(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const items = prog.items.asSlice()
+    const it = items[itemIdx.toUsize()]
+    let kind: Str = "struct"
+    switch it.kind {
+        .Struct => kind = "struct"
+        .Class => kind = "class"
+        .LinearClass => kind = "linear_class"
+        _ => kind = "enum"
+    }
+    let size: u32 = 1
+    let align: u32 = 1
+    const isEnum = it.kind == HirItemKind.Enum
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let kirCount: usize = 0
+    let kirTy: u32 = NO_TY
+    if !isEnum {
+        kirTy = structTyOf(inout ctx.m, inout ctx.c, itemIdx)
+        if kirTy != NO_TY {
+            const lay = layoutOf(ctx.m, kirTy)
+            size = lay.size
+            align = lay.align
+            const _c = fieldOffsets(ctx.m, kirTy, inout offs)
+            kirCount = fieldCountOf(ctx.m, kirTy).toUsize()
+        }
+    }
+    sink.writeRaw("{")
+    ctxKey(inout sink, "name")
+    sink.writeStr(interner.resolve(it.nameSym))
+    sink.writeRaw(",")
+    ctxKey(inout sink, "kind")
+    sink.writeStr(kind)
+    sink.writeRaw(",")
+    ctxKey(inout sink, "size")
+    sink.writeU64(size.toU64())
+    sink.writeRaw(",")
+    ctxKey(inout sink, "align")
+    sink.writeU64(align.toU64())
+    sink.writeRaw(",")
+    ctxKey(inout sink, "fields")
+    sink.writeRaw("[")
+    if !isEnum {
+        const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        const hdr: usize = if kirCount > it.fieldCount {
+            kirCount - it.fieldCount
+        } else {
+            0
+        }
+        let first = true
+        let f: usize = it.fieldStart
+        while f < fend {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            const fld = prog.fields.asSlice()[f]
+            const rel: usize = f - it.fieldStart
+            const kirIdx: usize = rel + hdr
+            const off: u32 = if kirIdx < offs.len() {
+                offs.asSlice()[kirIdx]
+            } else {
+                0
+            }
+            sink.writeRaw("{")
+            ctxKey(inout sink, "name")
+            sink.writeStr(interner.resolve(fld.nameSym))
+            sink.writeRaw(",")
+            ctxKey(inout sink, "type")
+            const tn = ctxTyName(prog, interner, fld.tyId)
+            sink.writeStr(tn.asStr())
+            (move tn).free()
+            sink.writeRaw(",")
+            ctxKey(inout sink, "offset")
+            sink.writeU64(off.toU64())
+            sink.writeRaw("}")
+            f += 1
+        }
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+}
+
+func ctxWriteFunction(
+    inout sink: JsonSink,
+    prog: SemaProgram,
+    inferred: List<u64>,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const declared: u64 = if (it.fxFlags & FXF_HAS_USES) != 0 {
+        it.fxUses
+    } else {
+        0
+    }
+    const inf: u64 = if itemIdx.toUsize() < inferred.len() {
+        inferred.asSlice()[itemIdx.toUsize()]
+    } else {
+        0
+    }
+    sink.writeRaw("{")
+    ctxKey(inout sink, "name")
+    sink.writeStr(interner.resolve(it.nameSym))
+    sink.writeRaw(",")
+    ctxKey(inout sink, "pure")
+    sink.writeBool((it.fxFlags & FXF_PURE) != 0)
+    sink.writeRaw(",")
+    ctxKey(inout sink, "kabi")
+    sink.writeBool(ctxIsKabi(prog, itemIdx))
+    sink.writeRaw(",")
+    ctxKey(inout sink, "uses")
+    ctxWriteEffects(inout sink, declared)
+    sink.writeRaw(",")
+    ctxKey(inout sink, "forbids")
+    ctxWriteForbids(inout sink, it.fxForbids, it.fxForbidsProp)
+    sink.writeRaw(",")
+    ctxKey(inout sink, "inferred_effects")
+    ctxWriteEffects(inout sink, inf)
+    sink.writeRaw(",")
+    ctxKey(inout sink, "error")
+    if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN {
+        const en = ctxTyName(prog, interner, it.errTy)
+        sink.writeStr(en.asStr())
+        (move en).free()
+    } else {
+        sink.writeNull()
+    }
+    sink.writeRaw("}")
+}
+
+func ctxWriteModule(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    inferred: List<u64>,
+    interner: Interner,
+    root: Str,
+    modIdx: u32,
+    abi: AuditAbiValue
+) ! Alloc {
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    sink.writeRaw("{")
+    ctxKey(inout sink, "name")
+    sink.writeStr(interner.resolve(mm.modSym))
+    sink.writeRaw(",")
+    ctxKey(inout sink, "file")
+    const mfile = ctxModuleFile(db, modIdx, root)
+    sink.writeStr(mfile.asStr())
+    (move mfile).free()
+    sink.writeRaw(",")
+    ctxKey(inout sink, "imports")
+    const imps = ctxImportSyms(prog, modIdx, interner)
+    ctxWriteStrArray(inout sink, imps, interner)
+    (move imps).free()
+    sink.writeRaw(",")
+    ctxKey(inout sink, "abi_hash")
+    if abi.has && ctxModuleHasKabi(prog, modIdx) {
+        const hx = kabiHashHex(abi.hash)
+        sink.writeStr(hx.asStr())
+        (move hx).free()
+    } else {
+        sink.writeNull()
+    }
+    sink.writeRaw(",")
+    ctxKey(inout sink, "types")
+    let types = List<u32>.new()
+    defer {
+        (move types).free()
+    }
+    let funcs = List<u32>.new()
+    defer {
+        (move funcs).free()
+    }
+    const items = prog.items.asSlice()
+    for i in 0..items.len() {
+        const it = items[i]
+        if it.modIdx != modIdx || it.vis != Visibility.Export || it.ownerItemIdx != NONE_ITEM {
+            continue
+        }
+        switch it.kind {
+            .Struct,.Class,.LinearClass,.Enum => types.push(i.toU32())
+            .Func => funcs.push(i.toU32())
+            _ => {}
+        }
+    }
+    ctxSortItems(inout types, prog, interner)
+    ctxSortItems(inout funcs, prog, interner)
+    sink.writeRaw("[")
+    for i in 0..types.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        ctxWriteType(inout sink, inout ctx, prog, interner, types.asSlice()[i])
+    }
+    sink.writeRaw("]")
+    sink.writeRaw(",")
+    ctxKey(inout sink, "functions")
+    sink.writeRaw("[")
+    for i in 0..funcs.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        ctxWriteFunction(inout sink, prog, inferred, interner, funcs.asSlice()[i])
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+}
+
+// Small carrier for the canonical abi hash + presence flag shared with
+// app.audit's equivalent struct without introducing a cross-layer type.
+struct AuditAbiValue {
+    export has: bool
+    export hash: u64
+}
+
+export func runContextCommand(entry: Str, moduleFilter: Str): i32 ! Alloc + Fs + Io {
+    if !fileExists(entry) {
+        println("KOR_CONTEXT_ENTRY_MISSING")
+        return 1
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let diags = checkWithOverlays(entry, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    let rootBuf = StrBuf.new()
+    defer {
+        (move rootBuf).free()
+    }
+    const hasWs = findWorkspaceRoot(entry, inout rootBuf)
+    const root = rootBuf.asStr()
+    const manifest = loadManifest(root, inout interner)
+    defer {
+        (move manifest).free()
+    }
+    let modIdxs = List<u32>.new()
+    defer {
+        (move modIdxs).free()
+    }
+    if moduleFilter.len > 0 {
+        let target: u32 = 0xFFFFFFFF
+        for i in 0..prog.modules.len() {
+            if strEq(interner.resolve(prog.modules.asSlice()[i].modSym), moduleFilter) {
+                target = i.toU32()
+                break
+            }
+        }
+        if target == 0xFFFFFFFF {
+            println("KOR_CONTEXT_MODULE_NOT_FOUND")
+            return 1
+        }
+        modIdxs.push(target)
+        for i in 0..prog.imports.len() {
+            const imp = prog.imports.asSlice()[i]
+            if imp.fromModIdx != target {
+                continue
+            }
+            if const hit = prog.modBySym.get(imp.targetModSym) {
+                if hit.toUsize() < prog.modules.len() {
+                    let seen = false
+                    for j in 0..modIdxs.len() {
+                        if modIdxs.asSlice()[j] == hit {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen {
+                        modIdxs.push(hit)
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..prog.modules.len() {
+            modIdxs.push(i.toU32())
+        }
+    }
+    ctxSortModules(inout modIdxs, prog, interner)
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let abi = AuditAbiValue { has: false, hash: 0 }
+    if prog.kabiItems.len() > 0 {
+        let model = buildKabiModel(inout prog, inout ctx, inout interner, false)
+        abi = AuditAbiValue { has: true, hash: model.abiHash }
+        (move model).free()
+    }
+    let sink = JsonSink.new()
+    defer {
+        (move sink).free()
+    }
+    sink.writeRaw("{")
+    ctxKey(inout sink, "schema")
+    sink.writeStr("kor.context.v1")
+    sink.writeRaw(",")
+    ctxKey(inout sink, "workspace")
+    sink.writeRaw("{")
+    ctxKey(inout sink, "layers")
+    if hasWs {
+        ctxWriteLayers(inout sink, manifest, interner)
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw("}")
+    sink.writeRaw(",")
+    ctxKey(inout sink, "modules")
+    sink.writeRaw("[")
+    for i in 0..modIdxs.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        ctxWriteModule(inout sink, inout ctx, prog, db, inferred, interner, root, modIdxs.asSlice()[i], abi)
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+    println(sink.asStr())
+    (move ctx).free()
+    return 0
+}

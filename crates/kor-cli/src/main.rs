@@ -16,7 +16,8 @@ use kor_diag::{DiagCode, DiagRenderer, Diagnostic, DiagnosticBag, SourceFileView
 use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 use kor_kir_capi::{capi_link_args, register_capi_jit_symbols};
 
-const USAGE: &str = "usage: kor <check|ir|run|build|fmt|lsp|daemon|bind|test|new> ...";
+const USAGE: &str =
+    "usage: kor <check|ir|run|build|fmt|context|audit|lsp|daemon|bind|test|new> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -40,7 +41,8 @@ fn main() -> ExitCode {
         println!("  build <file.kr> -o <lib> [--shared|--static]");
         println!("  build <file.kr> -o <file.wasm> --target wasm32 [--shared|--lib]");
         println!("  fmt <path...> [--check|-w|--write]");
-        println!("  audit <file.kr> [--json] [--deny-untrusted]");
+        println!("  audit <file.kr> [--json] [--deny-untrusted] [--diff <baseline.json>]");
+        println!("  context <file.kr> [--for-agent] [--module <name>]");
         println!("  lsp");
         println!("  daemon <start [--foreground]|status|stop>");
         println!(
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
         "build" => run_build(&arguments[1..]),
         "fmt" => run_fmt(&arguments[1..]),
         "audit" => run_audit(&arguments[1..]),
+        "context" => run_context(&arguments[1..]),
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
@@ -212,9 +215,45 @@ fn run_bind(arguments: &[String]) -> ExitCode {
     }
 }
 
+/// Sprint 49: thin `kor context` forwarder to the kor1 compiler's
+/// `context` subcommand (deterministic `kor.context.v1` machine
+/// context package; `--for-agent` and `--module <name>` pass through).
+fn run_context(arguments: &[String]) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("context")
+        .args(arguments)
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "kor: cannot run kor1 context ({}): {error}",
+                worker.display()
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// Sprint 47: thin `kor audit` forwarder to the kor1 compiler's `audit`
 /// subcommand (lists raw / `@trust_effects` externs in the dependency
-/// tree; `--json` and `--deny-untrusted` are passed through).
+/// tree; `--json`, `--deny-untrusted` and `--diff` are passed through).
 fn run_audit(arguments: &[String]) -> ExitCode {
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
