@@ -17,9 +17,12 @@ import sema.model {
     ArenaSpan,
     CallSite,
     GENK_ERROR,
+    GENK_EFFECTS,
     GEN_NEVER_SPEC,
     GEN_NO_DEFAULT,
     buildProgramIndices,
+    genDefaultMaskAt,
+    genKindAt,
     hashPairU32,
     ModMeta,
     NONE_ITEM,
@@ -2722,6 +2725,36 @@ func checkSimdSpecs(inout prog: SemaProgram, inout interner: Interner, inout dia
     }
 }
 
+func resolveFxSymMask(
+    prog: SemaProgram,
+    sym: u32,
+    ownerGenericStart: usize,
+    ownerGenericCount: usize,
+    itemGenericStart: usize,
+    itemGenericCount: usize
+): u64 {
+    if sym == 0 {
+        return 0
+    }
+    for ai in 0..prog.fxAliasName.len() {
+        if prog.fxAliasName.asSlice()[ai] == sym {
+            return prog.fxAliasMask.asSlice()[ai]
+        }
+    }
+    const gp = prog.genericParams.asSlice()
+    for gi in itemGenericStart..itemGenericStart + itemGenericCount {
+        if gi < gp.len && gp[gi] == sym && genKindAt(prog, gi) == GENK_EFFECTS {
+            return genDefaultMaskAt(prog, gi)
+        }
+    }
+    for gi in ownerGenericStart..ownerGenericStart + ownerGenericCount {
+        if gi < gp.len && gp[gi] == sym && genKindAt(prog, gi) == GENK_EFFECTS {
+            return genDefaultMaskAt(prog, gi)
+        }
+    }
+    return 0
+}
+
 export func resolveTypeRefSpec(
     inout prog: SemaProgram,
     modIdx: u32,
@@ -2732,6 +2765,12 @@ export func resolveTypeRefSpec(
     itemGenericCount: usize,
     inout interner: Interner
 ): TyId ! Alloc {
+    if spec.isFxArg {
+        return prog.pool.intern(constArg(0x80000000 | (spec.fxArgMask & 0xFFFFFFFF).toU32()))
+    }
+    if spec.isNeverArg {
+        return TY_VOID
+    }
     if spec.isConstArg {
         return prog.pool.intern(constArg(spec.constVal))
     }
@@ -2771,7 +2810,45 @@ export func resolveTypeRefSpec(
                 inout interner
             )
         }
-        return prog.pool.internFnType(fargs.asSlice(), fret, 0, TY_NONE)
+        let ferr: TyId = TY_NONE
+        if spec.fnErrSpec != 0xFFFFFFFF && spec.fnErrSpec.toUsize() < prog.typeSpecs.len() {
+            let errSpec = prog.typeSpecs.asSlice()[spec.fnErrSpec.toUsize()]
+            const ety = resolveTypeRefSpec(
+                inout prog,
+                modIdx,
+                errSpec,
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount,
+                inout interner
+            )
+            if ety != TY_NONE && ety != TY_UNKNOWN {
+                ferr = ety
+            }
+        }
+        let usesMask: u64 = spec.fnUsesMask
+        if spec.fnUsesSym != 0 {
+            usesMask = usesMask | resolveFxSymMask(
+                prog,
+                spec.fnUsesSym,
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount
+            )
+        }
+        let forbMask: u64 = spec.fnForbidsMask
+        let forbProp: u32 = spec.fnForbidsProp
+        return prog.pool.internFnType(
+            fargs.asSlice(),
+            fret,
+            0,
+            ferr,
+            usesMask,
+            forbMask,
+            forbProp
+        )
     }
     if spec.isPoly {
         if spec.argCount == 0 {
@@ -2799,7 +2876,22 @@ export func resolveTypeRefSpec(
         if ik != .Aggregate && ik != .GenericApp {
             return TY_UNKNOWN
         }
-        return prog.pool.intern(namedTy(.Poly, prog.pool.get(innerTy).data))
+        let ikey = prog.pool.get(innerTy).data
+        let forbMask: u64 = spec.polyForbidsMask
+        let forbProp: u32 = spec.polyForbidsProp
+        let forbSym: u32 = spec.polyForbidsSym
+        if forbSym != 0 {
+            const sm = resolveFxSymMask(
+                prog,
+                forbSym,
+                ownerGenericStart,
+                ownerGenericCount,
+                itemGenericStart,
+                itemGenericCount
+            )
+            forbMask = forbMask | sm
+        }
+        return prog.internPolyMeta(ikey, innerTy, forbMask, forbProp, forbSym)
     }
     if spec.isThin {
         if spec.argCount == 0 {
