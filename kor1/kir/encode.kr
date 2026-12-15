@@ -10,7 +10,7 @@ import std.list { List }
 import std.str { Str }
 import std.interner { Interner }
 import kir.types { KirModule, KirNodeRec, KirTypeRec, KIR_ABI_VERSION, KIR_EDITION }
-import sys.rt { blake3Digest }
+import sys.rt { blake3Digest, kor_rt_alloc, kor_rt_realloc, kor_rt_free }
 
 export meta const KBC_MAGIC_0: u32 = 0x4B
 
@@ -73,17 +73,54 @@ meta const B3_IV7: u32 = 0x5BE0CD19 // Widened inputs keep call sites free of na
 // no unaligned field, so this writer deliberately offers nothing else: a
 // variable-length encoding here would decode as garbage in kor_kir::codec.
 export linear class ByteBufWriter {
-    private bytes: List<u8>
+    private ptr: u8*
+    private len: usize
+    private cap: usize
     export static func new(): ByteBufWriter ! Alloc {
-        return ByteBufWriter { bytes: List<u8>.withCapacity(64) }
+        const p = raw {
+            ptrNull<u8>()
+        }
+        return ByteBufWriter { ptr: p, len: 0, cap: 0 }
     }
     export static func withCapacity(cap: usize): ByteBufWriter ! Alloc {
-        return ByteBufWriter { bytes: List<u8>.withCapacity(cap) }
+        if cap == 0 {
+            return ByteBufWriter.new()
+        }
+        const p = raw {
+            kor_rt_alloc(cap, 1)
+        }
+        return ByteBufWriter { ptr: p, len: 0, cap }
     }
-    export func len(): usize => this.bytes.len()
-    export func at(i: usize): u8 => this.bytes.asSlice()[i]
+    export func len(): usize => this.len
+    export func at(i: usize): u8 => raw {
+        ptrRead(ptrAdd(this.ptr, i))
+    }
+    inout func ensureCap(need: usize) ! Alloc {
+        if need <= this.cap {
+            return
+        }
+        let newCap: usize = if this.cap == 0 {
+            64
+        } else {
+            this.cap
+        }
+        while newCap < need {
+            newCap = newCap * 2
+        }
+        const np = raw {
+            kor_rt_realloc(this.ptr, this.cap, newCap, 1)
+        }
+        this.ptr = np
+        this.cap = newCap
+    }
     export inout func writeU8(v: u32) ! Alloc {
-        this.bytes.push((v & 0xFF).toU8())
+        if this.len == this.cap {
+            this.ensureCap(this.len + 1)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.len), (v & 0xFF).toU8())
+        }
+        this.len += 1
     }
     export inout func writeU16Le(v: u32) ! Alloc {
         this.writeU8(v)
@@ -109,9 +146,27 @@ export linear class ByteBufWriter {
         this.writeU64Le(hi)
     }
     export inout func writeBytes(src: Str) ! Alloc {
-        for i in 0..src.len {
-            this.writeU8(src[i].toU32())
+        const n = src.len
+        if n == 0 {
+            return
         }
+        if this.len + n > this.cap {
+            this.ensureCap(this.len + n)
+        }
+        let i: usize = 0
+        while i < n {
+            raw {
+                ptrWrite(ptrAdd(this.ptr, this.len + i), src[i])
+            }
+            i += 1
+        }
+        this.len += n
+    }
+    export func copyInto(inout dst: List<u8>, at: usize) ! Alloc {
+        const s = raw {
+            ptrSlice<u8>(this.ptr, this.len)
+        }
+        dst.copyFromSlice(at, s)
     }
     // u32 length prefix then that many u32 entries, matching write_id_list,
     // write_node_id_list and read_type_ids.
@@ -131,27 +186,45 @@ export linear class ByteBufWriter {
     // KBC3 variable-length writers. Layout contract lives in
     // crates/kor-kir/src/kbc/{codec,types,ops,mod}.rs (v3 sections only).
     export inout func writeUleb32(v: u32) ! Alloc {
+        if this.len + 5 > this.cap {
+            this.ensureCap(this.len + 5)
+        }
         let x = v
         loop {
             let b = x & 0x7F
             x = x >> 7
             if x != 0 {
-                this.writeU8(b | 0x80)
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, this.len), (b | 0x80).toU8())
+                }
+                this.len += 1
             } else {
-                this.writeU8(b)
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, this.len), b.toU8())
+                }
+                this.len += 1
                 break
             }
         }
     }
     export inout func writeUleb64(v: u64) ! Alloc {
+        if this.len + 10 > this.cap {
+            this.ensureCap(this.len + 10)
+        }
         let x = v
         loop {
             let b = (x & 0x7F).toU32()
             x = x >> 7
             if x != 0 {
-                this.writeU8(b | 0x80)
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, this.len), (b | 0x80).toU8())
+                }
+                this.len += 1
             } else {
-                this.writeU8(b)
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, this.len), b.toU8())
+                }
+                this.len += 1
                 break
             }
         }
@@ -207,7 +280,11 @@ export linear class ByteBufWriter {
         this.writeBytes(s)
     }
     export move func free() {
-        (move this.bytes).free()
+        if this.cap > 0 {
+            raw {
+                kor_rt_free(this.ptr, this.cap, 1)
+            }
+        }
         consume(move this)
     }
 }
@@ -566,11 +643,8 @@ func putU64At(inout bytes: List<u8>, at: usize, v: u64) {
     putU32At(inout bytes, at + 4, hi)
 }
 
-func copyWriter(inout dst: List<u8>, at: usize, src: ByteBufWriter) {
-    const n = src.len()
-    for i in 0..n {
-        putU8At(inout dst, at + i, src.at(i).toU32())
-    }
+func copyWriter(inout dst: List<u8>, at: usize, src: ByteBufWriter) ! Alloc {
+    src.copyInto(inout dst, at)
 }
 
 func putCvAt(inout bytes: List<u8>, at: usize, cv: B3Cv) {
@@ -1554,9 +1628,7 @@ export func encodeKbc2(m: KirModule, interner: Interner, allowedCapMask: u64): L
     }
     const total = align8(cursor)
     let bytes = List<u8>.withCapacity(total)
-    for i in 0..total {
-        bytes.push(0)
-    }
+    bytes.fillBytes(total, 0)
     let entry = tableOff
     putSectionEntry(
         inout bytes,
@@ -1714,9 +1786,7 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     }
     const total = align8(cursor)
     let bytes = List<u8>.withCapacity(total)
-    for i in 0..total {
-        bytes.push(0)
-    }
+    bytes.fillBytes(total, 0)
     let entry = tableOff
     putSectionEntry(
         inout bytes,

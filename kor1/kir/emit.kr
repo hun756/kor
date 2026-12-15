@@ -47,6 +47,7 @@ import kir.ctx {
     pushStack,
     resultErrTy,
     resultOkTy,
+    scalarOf,
     sigResult,
     sliceDecl,
     sliceElemOf,
@@ -95,6 +96,7 @@ import kir.types {
     KOP_BOUNDS_CHECK,
     KOP_CALL,
     KOP_CMP_EQ,
+    KOP_CMP_SGT,
     KOP_CMP_NE,
     KOP_CONST_BOOL,
     KOP_CONST_FLOAT,
@@ -4491,4 +4493,48 @@ export func ensureErrSlots(inout m: KirModule, inout c: LCtx) ! Alloc {
         const ety = c.defers.errTy
         c.defers.errVal = allocKirSlot(inout m, inout c, 0, ety)
     }
+}
+
+// Sprint 45: String content view for cross equality — mirrors
+// std.string.String.asStr layout (buf u8[16] @0, len u32 @16,
+// cap u32 @20; cap > SSO_CAP means buf holds a heap pointer).
+meta const STRX_SSO_CAP: u32 = 16
+
+export func stringSliceView(inout m: KirModule, inout c: LCtx, recv: u32): u32 ! Alloc {
+    let ptrTy = internPtr(inout m, u8Of(c), false)
+    let lenPtr = fieldPtr(inout m, inout c, recv, 1, true)
+    let capPtr = fieldPtr(inout m, inout c, recv, 2, true)
+    let bufPtr = fieldPtr(inout m, inout c, recv, 0, true)
+    let lenV = memLoad(inout m, inout c, lenPtr, scalarOf(c, KTY_U32))
+    let capV = memLoad(inout m, inout c, capPtr, scalarOf(c, KTY_U32))
+    let bufAddr: u32 = if valueType(m, bufPtr) != ptrTy {
+        castPtr(inout m, inout c, bufPtr, ptrTy)
+    } else {
+        bufPtr
+    }
+    let bufPtrTy = internPtr(inout m, ptrTy, false)
+    let bufPtr2: u32 = if valueType(m, bufAddr) != bufPtrTy {
+        castPtr(inout m, inout c, bufAddr, bufPtrTy)
+    } else {
+        bufAddr
+    }
+    let heapP = memLoad(inout m, inout c, bufPtr2, ptrTy)
+    let isHeap = cmpOp(inout m, inout c, KOP_CMP_SGT, capV, constInt(inout m, inout c, scalarOf(c, KTY_U32), STRX_SSO_CAP.toU64(), 0))
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, thenReg, heapP, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, bufAddr, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaTy(inout m, inout c, isHeap, st0, thenReg, elseReg, ptrTy)
+    c.state = valOf(inout m, g, 1)
+    let dataPtr = valOf(inout m, g, 0)
+    let lenE = coerce(inout m, inout c, valE(scalarOf(c, KTY_U32), lenV), usizeOf(c))
+    return sliceMake(inout m, inout c, dataPtr, lenE.v, u8Of(c), false)
 }
