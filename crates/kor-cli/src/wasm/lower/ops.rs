@@ -996,7 +996,7 @@ impl<'a> Ctx<'a> {
             KirOp::BoundsCheck { index, len } => {
                 self.push_as_i64(*index)?;
                 self.push_as_i64(*len)?;
-                self.code.push(0x57); // i64.ge_u
+                self.code.push(0x5a); // i64.ge_u
                 if_(&mut self.code);
                 unreachable(&mut self.code);
                 end(&mut self.code);
@@ -1012,15 +1012,13 @@ impl<'a> Ctx<'a> {
                 let flag = self.scratch(ValType::I32, 0)?;
                 self.push_as_i64(*start)?;
                 self.push_as_i64(*endv)?;
-                self.code.push(0x56); // gt_u
-                self.code.push(0xa7);
+                self.code.push(0x56); // i64.gt_u -> i32 flag
                 local_set(&mut self.code, flag);
                 self.push_as_i64(*endv)?;
                 self.push_as_i64(*len)?;
-                self.code.push(if *inclusive { 0x57 } else { 0x56 });
-                self.code.push(0xa7);
+                self.code.push(if *inclusive { 0x5a } else { 0x56 }); // ge_u / gt_u
                 local_get(&mut self.code, flag);
-                self.code.push(0x72);
+                self.code.push(0x72); // i32.or
                 local_set(&mut self.code, flag);
                 local_get(&mut self.code, flag);
                 if_(&mut self.code);

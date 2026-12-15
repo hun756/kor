@@ -295,7 +295,8 @@ enum ExternKind {
     Memcpy,
     Memzero,
     Memeq,
-    Trap,
+    TrapAt,
+    TrapIf,
     Stub,
 }
 
@@ -311,7 +312,8 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_memcpy" => ExternKind::Memcpy,
         "kor_rt_memzero" => ExternKind::Memzero,
         "kor_rt_memeq" => ExternKind::Memeq,
-        "kor_rt_trap_at" | "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::Trap,
+        "kor_rt_trap_at" => ExternKind::TrapAt,
+        "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::TrapIf,
         // Implemented as zero-returning runtime shims in this backend.
         "kor_rt_ctx_pop"
         | "kor_rt_ctx_cur"
@@ -842,9 +844,25 @@ impl<'a> Ctx<'a> {
             .get(callee)
             .copied()
             .ok_or_else(|| unsupported_op("unknown extern callee"))?;
-        if kind == ExternKind::Trap {
-            unreachable(&mut self.code);
-            return Ok(true);
+        match kind {
+            ExternKind::TrapAt => {
+                unreachable(&mut self.code);
+                return Ok(true);
+            }
+            ExternKind::TrapIf => {
+                // `kor_rt_trap_if(cond, ...)` / `kor_rt_trap_if2(cond, ...)`:
+                // the runtime trips only when the leading condition is true,
+                // otherwise it returns and lowering continues.
+                let cond = args
+                    .first()
+                    .ok_or_else(|| unsupported_op("conditional trap missing condition"))?;
+                self.push_scalar(*cond)?;
+                if_(&mut self.code);
+                unreachable(&mut self.code);
+                end(&mut self.code);
+                return Ok(false);
+            }
+            _ => {}
         }
         let func_index = self
             .extern_funcs
@@ -1161,7 +1179,7 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             ExternKind::Memcpy => runtime_base + runtime::IDX_MEMCPY as u32,
             ExternKind::Memzero => runtime_base + runtime::IDX_MEMZERO as u32,
             ExternKind::Memeq => runtime_base + runtime::IDX_MEMEQ as u32,
-            ExternKind::Trap => u32::MAX,
+            ExternKind::TrapAt | ExternKind::TrapIf => u32::MAX,
             ExternKind::Stub => {
                 let f = next_stub;
                 next_stub += 1;
