@@ -2858,6 +2858,28 @@ export func ingestModule(
     }
     const itemBase = prog.items.len()
     const hirItems = hir.items.asSlice()
+    // Sprint 49: collect the module's meta const declarations so forward
+    // references and cyclic definitions resolve deterministically.
+    let metaSyms = List<u32>.new()
+    defer {
+        (move metaSyms).free()
+    }
+    let metaStarts = List<usize>.new()
+    defer {
+        (move metaStarts).free()
+    }
+    let metaEnds = List<usize>.new()
+    defer {
+        (move metaEnds).free()
+    }
+    for mk in 0..hirItems.len {
+        const mit = hirItems[mk]
+        if mit.kind == .MetaConst {
+            metaSyms.push(mit.nameSym)
+            metaStarts.push(mit.sigStartTok)
+            metaEnds.push(mit.sigEndTok)
+        }
+    }
     for k in 0..hirItems.len {
         const it = hirItems[k]
         const ownerItemIdx = if it.ownerIdx != NONE_ITEM {
@@ -3191,7 +3213,10 @@ export func ingestModule(
                 it.sigStartTok,
                 it.sigEndTok,
                 it.nameSym,
-                hir.moduleSym
+                hir.moduleSym,
+                metaSyms,
+                metaStarts,
+                metaEnds
             )
         }
     }
@@ -3243,11 +3268,32 @@ func profileMaskOf(src: Str, toks: Token[]): u32 {
 struct MetaEval {
     export ok: bool
     export divZero: bool
+    export evalErr: bool
 }
 
-// Folds the integer initializer of a `meta const`. A name that is not an
-// earlier meta const makes it non-constant (E0260); division by zero is an
-// evaluation error (E0261).
+// Sprint 49: folds the integer initializer of a `meta const` with
+// bitwise/arithmetic precedence (| ^ & shifts + - * / % unary minus).
+// References resolve against previously evaluated meta consts, then the
+// current module's declarations (recursively, with a visiting set so
+// cyclic definitions report E0261 instead of overflowing the stack).
+func metaLocalDeclIdx(syms: u32[], sym: u32): usize {
+    for i in 0..syms.len {
+        if syms[i] == sym {
+            return i
+        }
+    }
+    return syms.len
+}
+
+func metaVisitingContains(vis: u32[], sym: u32): bool {
+    for i in 0..vis.len {
+        if vis[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
 func evalMetaConst(
     inout prog: SemaProgram,
     src: Str,
@@ -3255,7 +3301,10 @@ func evalMetaConst(
     from: usize,
     to: usize,
     nameSym: u32,
-    modSym: u32
+    modSym: u32,
+    modSyms: List<u32>,
+    modStarts: List<usize>,
+    modEnds: List<usize>
 ) ! Alloc {
     const stop = if to > toks.len {
         toks.len
@@ -3269,10 +3318,24 @@ func evalMetaConst(
     if eq >= stop {
         return
     }
-    let pos = eq + 1
-    skipTrivia(toks, inout pos)
-    let st = MetaEval { ok: true, divZero: false }
-    const v = evalMetaAdd(prog, src, toks, inout pos, stop, inout st)
+    let visiting = List<u32>.new()
+    defer {
+        (move visiting).free()
+    }
+    visiting.push(nameSym)
+    let st = MetaEval { ok: true, divZero: false, evalErr: false }
+    const v = evalMetaExprSpan(
+        prog,
+        src,
+        toks,
+        from,
+        stop,
+        modSyms.asSlice(),
+        modStarts.asSlice(),
+        modEnds.asSlice(),
+        inout visiting,
+        inout st
+    )
     if !st.ok {
         prog.deferred.push(SemaDiag { msgSym: 0,
                 kind: .NonConstantMetaExpr,
@@ -3281,7 +3344,7 @@ func evalMetaConst(
                 tokStart: from
                 tokLen: 0,
             })
-    } else if st.divZero {
+    } else if st.divZero || st.evalErr {
         prog.deferred.push(SemaDiag { msgSym: 0,
                 kind: .MetaConstEvalError,
                 modSym,
@@ -3295,15 +3358,172 @@ func evalMetaConst(
     }
 }
 
+func evalMetaExprSpan(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let eq = from
+    while eq < stop && !tokIs(src, toks, eq, "=") {
+        eq += 1
+    }
+    if eq >= stop {
+        return 0
+    }
+    let pos = eq + 1
+    skipTrivia(toks, inout pos)
+    return evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+}
+
+func evalMetaBitOr(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaBitXor(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "|") {
+            pos += 1
+            const r = evalMetaBitXor(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v | r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalMetaBitXor(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaBitAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "^") {
+            pos += 1
+            const r = evalMetaBitAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v ^ r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalMetaBitAnd(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaShift(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "&") {
+            pos += 1
+            const r = evalMetaShift(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v & r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalMetaShift(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaAdd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "<<") || tokIs(src, toks, pos, ">>") {
+            const isLeft = tokIs(src, toks, pos, "<<")
+            pos += 1
+            const r = evalMetaAdd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            if r < 0 || r >= 64 {
+                st.evalErr = true
+                v = 0
+            } else if isLeft {
+                v = v << r
+            } else {
+                v = v >> r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
 func evalMetaAdd(
     prog: SemaProgram,
     src: Str,
     toks: Token[],
     inout pos: usize,
     stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
     inout st: MetaEval
-): i64 {
-    let v = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+): i64 ! Alloc {
+    let v = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
     loop {
         skipTrivia(toks, inout pos)
         if pos >= stop {
@@ -3311,13 +3531,13 @@ func evalMetaAdd(
         }
         if tokIs(src, toks, pos, "+") {
             pos += 1
-            const r = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
             v = v +% r
             continue
         }
         if tokIs(src, toks, pos, "-") {
             pos += 1
-            const r = evalMetaMul(prog, src, toks, inout pos, stop, inout st)
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
             v = v -% r
             continue
         }
@@ -3332,9 +3552,13 @@ func evalMetaMul(
     toks: Token[],
     inout pos: usize,
     stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
     inout st: MetaEval
-): i64 {
-    let v = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+): i64 ! Alloc {
+    let v = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
     loop {
         skipTrivia(toks, inout pos)
         if pos >= stop {
@@ -3342,14 +3566,14 @@ func evalMetaMul(
         }
         if tokIs(src, toks, pos, "*") {
             pos += 1
-            const r = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
             v = v *% r
             continue
         }
         if tokIs(src, toks, pos, "/") || tokIs(src, toks, pos, "%") {
             const isDiv = tokIs(src, toks, pos, "/")
             pos += 1
-            const r = evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
             if r == 0 {
                 st.divZero = true
                 v = 0
@@ -3371,19 +3595,23 @@ func evalMetaUnary(
     toks: Token[],
     inout pos: usize,
     stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
     inout st: MetaEval
-): i64 {
+): i64 ! Alloc {
     skipTrivia(toks, inout pos)
     if pos >= stop {
         return 0
     }
     if tokIs(src, toks, pos, "-") {
         pos += 1
-        return -evalMetaUnary(prog, src, toks, inout pos, stop, inout st)
+        return -evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
     }
     if tokIs(src, toks, pos, "(") {
         pos += 1
-        const v = evalMetaAdd(prog, src, toks, inout pos, stop, inout st)
+        const v = evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
         skipTrivia(toks, inout pos)
         if pos < stop && tokIs(src, toks, pos, ")") {
             pos += 1
@@ -3404,6 +3632,28 @@ func evalMetaUnary(
             if syms[i] == sym {
                 return vals[i]
             }
+        }
+        const localAt = metaLocalDeclIdx(modSyms, sym)
+        if localAt < modSyms.len {
+            if metaVisitingContains(visiting.asSlice(), sym) {
+                st.evalErr = true
+                return 0
+            }
+            visiting.push(sym)
+            const lv = evalMetaExprSpan(
+                prog,
+                src,
+                toks,
+                modStarts[localAt],
+                modEnds[localAt],
+                modSyms,
+                modStarts,
+                modEnds,
+                inout visiting,
+                inout st
+            )
+            visiting.truncate(visiting.len() - 1)
+            return lv
         }
         st.ok = false
         return 0

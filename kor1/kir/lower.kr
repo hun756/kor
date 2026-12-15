@@ -51,6 +51,7 @@ import kir.ctx {
     isAggregateKir,
     isAggregatePtr,
     metaFind,
+    metaLoAt,
     cloEnvTyOf,
     cloLambdaOf,
     fieldDefaultLambdaOf,
@@ -2585,16 +2586,203 @@ func trackMetaConsts(inout c: LCtx, mv: ModView) ! Alloc {
         }
         j += 1
         skipTrivia(toks, inout j)
-        if j >= toks.len || toks[j].kind != TokKind.IntLit {
+        if j >= toks.len {
             i += 1
             continue
         }
-        if nameSym != 0 && metaFind(c, nameSym) == NO_SLOT {
-            const lo = tokMagnitude(c, j, mv)
+        const exprStart = j
+        let ok = true
+        const lo = evalKirMetaOr(c, mv, inout j, inout ok)
+        if ok && nameSym != 0 && metaFind(c, nameSym) == NO_SLOT {
             metaTrack(inout c, nameSym, itemByName(c, nameSym), lo, 0, ty)
         }
-        i = j + 1
+        i = if j > exprStart {
+            j
+        } else {
+            exprStart + 1
+        }
     }
+}
+
+// Sprint 49: folds meta const expressions for the KIR constant table
+// (bitwise/shift/arithmetic precedence over literals and earlier meta
+// consts), mirroring the sema.scan evaluator.
+func evalKirMetaOr(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaXor(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "|") {
+            pos += 1
+            const r = evalKirMetaXor(inout c, mv, inout pos, inout ok)
+            v = v | r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaXor(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaAnd(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "^") {
+            pos += 1
+            const r = evalKirMetaAnd(inout c, mv, inout pos, inout ok)
+            v = v ^ r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaAnd(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaShift(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "&") {
+            pos += 1
+            const r = evalKirMetaShift(inout c, mv, inout pos, inout ok)
+            v = v & r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaShift(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaAdd(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "<<") || tokIs(mv.src, mv.toks, pos, ">>") {
+            const isLeft = tokIs(mv.src, mv.toks, pos, "<<")
+            pos += 1
+            const r = evalKirMetaAdd(inout c, mv, inout pos, inout ok)
+            if r >= 64 {
+                ok = false
+                v = 0
+            } else if isLeft {
+                v = v << r
+            } else {
+                v = v >> r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaAdd(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "+") {
+            pos += 1
+            const r = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+            v = v +% r
+            continue
+        }
+        if tokIs(mv.src, mv.toks, pos, "-") {
+            pos += 1
+            const r = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+            v = v -% r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaMul(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "*") {
+            pos += 1
+            const r = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+            v = v *% r
+            continue
+        }
+        if tokIs(mv.src, mv.toks, pos, "/") || tokIs(mv.src, mv.toks, pos, "%") {
+            const isDiv = tokIs(mv.src, mv.toks, pos, "/")
+            pos += 1
+            const r = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+            if r == 0 {
+                ok = false
+                v = 0
+            } else if isDiv {
+                v = v / r
+            } else {
+                v = v % r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+func evalKirMetaUnary(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    skipTrivia(mv.toks, inout pos)
+    if pos >= mv.toks.len {
+        ok = false
+        return 0
+    }
+    if tokIs(mv.src, mv.toks, pos, "-") {
+        pos += 1
+        const v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+        return 0 -% v
+    }
+    if tokIs(mv.src, mv.toks, pos, "(") {
+        pos += 1
+        const v = evalKirMetaOr(inout c, mv, inout pos, inout ok)
+        skipTrivia(mv.toks, inout pos)
+        if pos < mv.toks.len && tokIs(mv.src, mv.toks, pos, ")") {
+            pos += 1
+        } else {
+            ok = false
+        }
+        return v
+    }
+    if mv.toks[pos].kind == TokKind.IntLit {
+        const v = tokMagnitude(c, pos, mv)
+        pos += 1
+        return v
+    }
+    if mv.toks[pos].kind == TokKind.Ident || mv.toks[pos].kind == TokKind.Keyword {
+        const sym = mv.toks[pos].sym
+        pos += 1
+        const slot = metaFind(c, sym)
+        if slot != NO_SLOT {
+            return metaLoAt(c, slot)
+        }
+        ok = false
+        return 0
+    }
+    pos += 1
+    ok = false
+    return 0
 }
 
 func itemByName(c: LCtx, nameSym: u32): u32 {
