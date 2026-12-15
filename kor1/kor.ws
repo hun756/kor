@@ -19,7 +19,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer ws {
-        modules = ["ws.manifest"]
+        modules = ["ws.manifest", "ws.pkg"]
         allow = ["std", "syntax"]
         ceilings = ["-Io", "-Fs"]
     }

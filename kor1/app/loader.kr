@@ -1,25 +1,27 @@
 @profile(.native)
 module app.loader
 
-import sys.rt { Str, ENV_VALUE_CAP, cpuCount, envCopy, envIsSet, kor_rt_trap_at, kor_rt_write_stderr, nowMs, print, println, printI32 }
-import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
+import sys.rt { Str, ENV_VALUE_CAP, blake3Digest, cpuCount, envCopy, envIsSet, kor_rt_trap_at, kor_rt_write_stderr, nowMs, print, println, printI32 }
+import sys.fs { ByteBuf, fileExists, isDir, listKrFiles, makeDirs, readFile, writeFile }
 import sys.sync { Atomic, Ordering, Thread }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
 import std.string { String }
-import std.str { StrBuf, strEq }
+import std.str { StrBuf, startsWith, strEq }
+import std.path { join, normalize }
 import hir.lower { lowerToHir }
 import hir.types { HirItemKind }
 import ws.manifest { WsManifest, parseWorkspace }
+import ws.pkg { PkgManifest, parsePackage }
 import sema.model { SemaProgram }
 import sema.ty { TY_NONE, TY_UNKNOWN, TyKind }
 import sema.scan { ingestModule, ingestModulePre, scanCallTokens }
 import sema.check { checkWorkspace }
 import sema.body { checkLockRankCalls, checkModuleBodies }
-import sema.effects { runFxGates, fxCaptureModule, FXF_TRUSTED, effNameOfBit }
+import sema.effects { runFxGates, fxCaptureModuleDecls, fxCaptureModuleBodies, fxComputeInferred, pkgCeilEffOf, pkgCeilPropOf, FXF_TRUSTED, effNameOfBit }
 import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
-import sema.diag { DiagKind, SemaDiag }
+import sema.diag { DiagKind, SemaDiag, diagCode, diagMessage }
 import query.db { FileId, QueryDb }
 import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
 import syntax.parser { parseFileInto }
@@ -59,6 +61,8 @@ import app.audit { auditExecute }
 // accepts any ceiling; matching u64::MAX keeps kor1 bytes equal to the Rust
 // reference and immune to later capability bits.
 meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
+
+meta const PKG_SEP_BYTE: u8 = 46
 
 // Sprint 35: in-memory file overlays for the LSP server. One byte
 // arena holds every key and text; lookups scan newest-first so a
@@ -272,12 +276,18 @@ export func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc 
             }
             probe.pushStr(dir)
             probe.pushStr("/kor.ws")
-            const ok = fileExists(probe.asStr())
+            let probePkg = StrBuf.new()
+            defer {
+                (move probePkg).free()
+            }
+            probePkg.pushStr(dir)
+            probePkg.pushStr("/kor.pkg")
+            const ok = fileExists(probe.asStr()) || fileExists(probePkg.asStr())
             if ok {
                 root.pushStr(dir)
                 return true
             }
-        } else if fileExists("kor.ws") {
+        } else if fileExists("kor.ws") || fileExists("kor.pkg") {
             root.pushByte(b'.')
             return true
         }
@@ -706,6 +716,8 @@ func tryLoadModule(
     wsRoot: Str,
     entryDir: Str,
     modPath: Str,
+    depRoots: u32[],
+    depNames: u32[],
     inout prog: SemaProgram,
     inout db: QueryDb,
     inout interner: Interner,
@@ -753,6 +765,51 @@ func tryLoadModule(
         )
         if r2 != -1 {
             return r2
+        }
+    }
+    for di in 0..depRoots.len {
+        const droot = interner.resolve(depRoots[di])
+        const rd = loadCandidate(
+            droot,
+            relStr,
+            ".kr",
+            inout prog,
+            inout db,
+            inout interner,
+            inout pending,
+            inout seen,
+            inout diags,
+            cache,
+            overlays
+        )
+        if rd != -1 {
+            return rd
+        }
+        if di < depNames.len {
+            const pname = interner.resolve(depNames[di])
+            if startsWith(modPath, pname) && modPath.len > pname.len && modPath[pname.len] == PKG_SEP_BYTE {
+                let rel2 = StrBuf.new()
+                defer {
+                    (move rel2).free()
+                }
+                buildRelPath(modPath[pname.len + 1..modPath.len], inout rel2)
+                const rs = loadCandidate(
+                    droot,
+                    rel2.asStr(),
+                    ".kr",
+                    inout prog,
+                    inout db,
+                    inout interner,
+                    inout pending,
+                    inout seen,
+                    inout diags,
+                    cache,
+                    overlays
+                )
+                if rs != -1 {
+                    return rs
+                }
+            }
         }
     }
     // Stdlib fallback: a bare single-file entry has no workspace root, so
@@ -1058,6 +1115,9 @@ func collectModuleJob(
     wsRoot: Str,
     entryDir: Str,
     modPath: Str,
+    depRoots: u32[],
+    depNames: u32[],
+    inout interner: Interner,
     inout jobs: List<ParseJob>,
     inout paths: List<u8>
 ): i32 ! Alloc + Fs {
@@ -1075,6 +1135,27 @@ func collectModuleJob(
         const r2 = recordCandidateJob(entryDir, relStr, ".kr", inout jobs, inout paths)
         if r2 != -1 {
             return r2
+        }
+    }
+    for di in 0..depRoots.len {
+        const droot = interner.resolve(depRoots[di])
+        const rd = recordCandidateJob(droot, relStr, ".kr", inout jobs, inout paths)
+        if rd != -1 {
+            return rd
+        }
+        if di < depNames.len {
+            const pname = interner.resolve(depNames[di])
+            if startsWith(modPath, pname) && modPath.len > pname.len && modPath[pname.len] == PKG_SEP_BYTE {
+                let rel2 = StrBuf.new()
+                defer {
+                    (move rel2).free()
+                }
+                buildRelPath(modPath[pname.len + 1..modPath.len], inout rel2)
+                const rs = recordCandidateJob(droot, rel2.asStr(), ".kr", inout jobs, inout paths)
+                if rs != -1 {
+                    return rs
+                }
+            }
         }
     }
     let anc = entryDir
@@ -1114,6 +1195,8 @@ export func loadWorkspaceIntoDb(
     root: Str,
     entryDir: Str,
     resolveImports: bool,
+    depRoots: u32[],
+    depNames: u32[],
     inout prog: SemaProgram,
     inout db: QueryDb,
     inout interner: Interner,
@@ -1152,6 +1235,8 @@ export func loadWorkspaceIntoDb(
                 root,
                 entryDir,
                 modPath,
+                depRoots,
+                depNames,
                 inout prog,
                 inout db,
                 inout interner,
@@ -1178,6 +1263,8 @@ func loadWorkspaceIntoDbParallel(
     root: Str,
     entryDir: Str,
     resolveImports: bool,
+    depRoots: u32[],
+    depNames: u32[],
     inout prog: SemaProgram,
     inout db: QueryDb,
     inout interner: Interner,
@@ -1218,6 +1305,8 @@ func loadWorkspaceIntoDbParallel(
                     root,
                     entryDir,
                     modPath,
+                    depRoots,
+                    depNames,
                     inout prog,
                     inout db,
                     inout interner,
@@ -1238,7 +1327,7 @@ func loadWorkspaceIntoDbParallel(
             let wi = qi
             while wi < waveEnd {
                 const modPath = interner.resolve(pending.asSlice()[wi])
-                const _found = collectModuleJob(root, entryDir, modPath, inout jobs, inout paths)
+                const _found = collectModuleJob(root, entryDir, modPath, depRoots, depNames, inout interner, inout jobs, inout paths)
                 wi += 1
             }
             qi = waveEnd
@@ -1396,7 +1485,24 @@ func manifestHashOf(root: Str): List<u8> ! Alloc + Fs {
     defer {
         (move data).free()
     }
-    return kriSrcHash(data.asSlice())
+    let pkgBuf = StrBuf.new()
+    defer {
+        (move pkgBuf).free()
+    }
+    pkgBuf.pushStr(root)
+    pkgBuf.pushStr("/kor.pkg")
+    const pkgData = readIfExists(pkgBuf.asStr())
+    defer {
+        (move pkgData).free()
+    }
+    let all = List<u8>.withCapacity(data.len() + pkgData.len() + 1)
+    defer {
+        (move all).free()
+    }
+    all.appendSlice(data.asSlice())
+    all.push(0)
+    all.appendSlice(pkgData.asSlice())
+    return kriSrcHash(all.asSlice())
 }
 
 func cmpStrBytes(a: Str, b: Str): i32 {
@@ -1689,6 +1795,902 @@ export func recheckOneModuleBodies(
 // Shared check pipeline behind runAndCheck and the LSP server's
 // overlay-aware recheck (Sprint 35). prog/db are caller-owned so the
 // server can keep them alive for hover/definition queries.
+// --- Sprint 53: kor.pkg package graph, ceilings and lock/verify ---
+
+export meta const PKG_MAX_DEPTH: u32 = 32
+
+meta const PKG_PATH_SLASH: u8 = 47
+meta const PKG_LINE_LF: u8 = 10
+meta const PKG_SPACE_BYTE: u8 = 32
+meta const PKG_TAB_BYTE: u8 = 9
+meta const PKG_CR_BYTE: u8 = 13
+meta const PKG_EQ_BYTE: u8 = 61
+meta const PKG_QUOTE_BYTE: u8 = 34
+meta const PKG_DIGEST_LEN: usize = 32
+meta const PKG_NIBBLE_MASK: u8 = 15
+meta const PKG_HIGH_NIBBLE_SHIFT: u32 = 4
+meta const PKG_LIST_MIN_CAP: usize = 4
+meta const PKG_WALK_CAP: usize = 8
+meta const PKG_DIAG_CAP: usize = 8
+
+export linear class PkgGraph {
+    export present: bool
+    export names: List<u32>
+    export versions: List<u32>
+    export paths: List<u32>
+    export dirs: List<u32>
+    export srcRoots: List<u32>
+    export ceilEffs: List<u64>
+    export ceilProps: List<u32>
+    export ceilFlat: List<u32>
+    export ceilStarts: List<u32>
+    export ceilCounts: List<u32>
+    export errorCount: i32
+
+    export move func free() {
+        (move this.names).free()
+        (move this.versions).free()
+        (move this.paths).free()
+        (move this.dirs).free()
+        (move this.srcRoots).free()
+        (move this.ceilEffs).free()
+        (move this.ceilProps).free()
+        (move this.ceilFlat).free()
+        (move this.ceilStarts).free()
+        (move this.ceilCounts).free()
+        consume(move this)
+    }
+}
+
+func emptyPkgGraph(): PkgGraph ! Alloc {
+    return PkgGraph {
+        present: false,
+        names: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        versions: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        paths: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        dirs: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        srcRoots: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        ceilEffs: List<u64>.withCapacity(PKG_LIST_MIN_CAP),
+        ceilProps: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        ceilFlat: List<u32>.withCapacity(PKG_WALK_CAP),
+        ceilStarts: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        ceilCounts: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        errorCount: 0
+    }
+}
+
+func pkgPathIn(dir: Str, leaf: Str, inout out: StrBuf) ! Alloc {
+    if dir.len > 0 && !strEq(dir, ".") {
+        out.pushStr(dir)
+        if !isPathSep(dir[dir.len - 1]) {
+            out.pushByte(PKG_PATH_SLASH)
+        }
+    }
+    out.pushStr(leaf)
+}
+
+func readPkgManifest(
+    dir: Str,
+    inout interner: Interner,
+    inout ok: bool
+): PkgManifest ! Alloc + Fs {
+    let path = StrBuf.new()
+    defer {
+        (move path).free()
+    }
+    pkgPathIn(dir, "kor.pkg", inout path)
+    if !fileExists(path.asStr()) {
+        ok = false
+        return parsePackage("", inout interner)
+    }
+    const data = readIfExists(path.asStr())
+    defer {
+        (move data).free()
+    }
+    ok = true
+    return parsePackage(data.asSlice(), inout interner)
+}
+
+func pkgRelDir(rootDir: Str, targetDir: Str): String ! Alloc {
+    let r = rootDir
+    if strEq(r, ".") {
+        r = ""
+    }
+    const limit = if r.len < targetDir.len {
+        r.len
+    } else {
+        targetDir.len
+    }
+    let i: usize = 0
+    let sep: usize = 0
+    while i < limit && r[i] == targetDir[i] {
+        if r[i] == PKG_PATH_SLASH {
+            sep = i + 1
+        }
+        i += 1
+    }
+    let common = sep
+    if i == r.len && r.len > 0 && i < targetDir.len && targetDir[i] == PKG_PATH_SLASH {
+        common = r.len + 1
+    }
+    if r.len == targetDir.len && i == r.len {
+        return String.fromStr(".")
+    }
+    let out = String.new()
+    let rest = r
+    if common >= r.len {
+        rest = ""
+    } else {
+        rest = r[common..r.len]
+    }
+    if rest.len > 0 {
+        let ups: u32 = 1
+        for k in 0..rest.len {
+            if rest[k] == PKG_PATH_SLASH {
+                ups += 1
+            }
+        }
+        for _u in 0..ups {
+            out.appendBytes("../")
+        }
+    }
+    if common < targetDir.len {
+        out.appendBytes(targetDir[common..targetDir.len])
+    } else if out.length() == 0 {
+        out.appendBytes(".")
+    }
+    return out
+}
+
+func pkgCycleDiag(
+    activeNames: List<u32>,
+    startIdx: usize,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    if startIdx >= activeNames.len() {
+        return
+    }
+    const firstSym = activeNames.asSlice()[startIdx]
+    let msg = String.new()
+    msg.appendBytes("cyclic package dependency: ")
+    for i in startIdx..activeNames.len() {
+        if i > startIdx {
+            msg.appendBytes(" -> ")
+        }
+        msg.appendBytes(interner.resolve(activeNames.asSlice()[i]))
+    }
+    msg.appendBytes(" -> ")
+    msg.appendBytes(interner.resolve(firstSym))
+    const msym = interner.intern(msg.asStr())
+    diags.push(SemaDiag {
+            msgSym: msym,
+            kind: .CyclicImport,
+            modSym: 0,
+            subjectSym: firstSym,
+            tokStart: 0,
+            tokLen: 0
+        })
+}
+
+func pkgHasSym(list: List<u32>, sym: u32): bool {
+    for i in 0..list.len() {
+        if list.asSlice()[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+func pkgSymIndex(list: List<u32>, sym: u32): i32 {
+    for i in 0..list.len() {
+        if list.asSlice()[i] == sym {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+func walkPkgDeps(
+    rootDir: Str,
+    parentDir: Str,
+    man: PkgManifest,
+    depth: u32,
+    inout activeDirs: List<u32>,
+    inout activeNames: List<u32>,
+    inout visited: List<u32>,
+    inout g: PkgGraph,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc + Fs {
+    if depth > PKG_MAX_DEPTH {
+        g.errorCount += 1
+        return
+    }
+    const deps = man.deps.asSlice()
+    for di in 0..deps.len() {
+        const dep = deps[di]
+        if dep.pathSym == 0 || dep.nameSym == 0 {
+            g.errorCount += 1
+            continue
+        }
+        const relPath = interner.resolve(dep.pathSym)
+        const joined = join(parentDir, relPath)
+        const norm = normalize(joined.asStr())
+        const depDir = norm.asStr()
+        const depDirSym = interner.intern(depDir)
+        const cyc = pkgSymIndex(activeDirs, depDirSym)
+        if cyc >= 0 {
+            pkgCycleDiag(activeNames, cyc.toUsize(), inout interner, inout diags)
+            g.errorCount += 1
+            continue
+        }
+        if pkgHasSym(visited, depDirSym) {
+            continue
+        }
+        let childOk = false
+        let childMan = readPkgManifest(depDir, inout interner, inout childOk)
+        if !childOk {
+            (move childMan).free()
+            g.errorCount += 1
+            let msg = String.new()
+            msg.appendBytes("package dependency path not found: ")
+            msg.appendBytes(relPath)
+            const msym = interner.intern(msg.asStr())
+            diags.push(SemaDiag {
+                    msgSym: msym,
+                    kind: .UnresolvedModule,
+                    modSym: 0,
+                    subjectSym: dep.nameSym,
+                    tokStart: 0,
+                    tokLen: 0
+                })
+            continue
+        }
+        const srcNorm = normalize(depDir)
+        const srcJoined = join(depDir, "src")
+        const srcCand = normalize(srcJoined.asStr())
+        const srcDir = if isDir(srcCand.asStr()) {
+            srcCand.asStr()
+        } else {
+            srcNorm.asStr()
+        }
+        const relDir = pkgRelDir(rootDir, depDir)
+        g.names.push(dep.nameSym)
+        g.versions.push(childMan.versionSym)
+        g.paths.push(interner.intern(relDir.asStr()))
+        g.dirs.push(depDirSym)
+        g.srcRoots.push(interner.intern(srcDir))
+        const cStart = g.ceilFlat.len()
+        let cCount: u32 = 0
+        let eff: u64 = 0
+        let prop: u32 = 0
+        for ci in 0..dep.ceilCount {
+            const at = dep.ceilStart + ci
+            if at < man.ceilSyms.len() {
+                const csym = man.ceilSyms.asSlice()[at]
+                g.ceilFlat.push(csym)
+                const cname = interner.resolve(csym)
+                eff = eff | pkgCeilEffOf(cname)
+                prop = prop | pkgCeilPropOf(cname)
+                cCount += 1
+            }
+        }
+        g.ceilEffs.push(eff)
+        g.ceilProps.push(prop)
+        g.ceilStarts.push(cStart.toU32())
+        g.ceilCounts.push(cCount)
+        visited.push(depDirSym)
+        activeDirs.push(depDirSym)
+        activeNames.push(dep.nameSym)
+        walkPkgDeps(
+            rootDir,
+            depDir,
+            childMan,
+            depth + 1,
+            inout activeDirs,
+            inout activeNames,
+            inout visited,
+            inout g,
+            inout interner,
+            inout diags
+        )
+        const tr = activeDirs.len() - 1
+        activeDirs.truncate(tr)
+        const trn = activeNames.len() - 1
+        activeNames.truncate(trn)
+        (move childMan).free()
+    }
+}
+
+export func buildPkgGraph(
+    root: Str,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+): PkgGraph ! Alloc + Fs {
+    let g = emptyPkgGraph()
+    if root.len == 0 {
+        return move g
+    }
+    const rootNorm = normalize(root)
+    const rootDir = rootNorm.asStr()
+    let rootOk = false
+    let rootMan = readPkgManifest(rootDir, inout interner, inout rootOk)
+    if !rootOk {
+        (move rootMan).free()
+        return move g
+    }
+    g.present = true
+    if rootMan.errorCount > 0 {
+        g.errorCount += rootMan.errorCount
+    }
+    let activeDirs = List<u32>.withCapacity(PKG_WALK_CAP)
+    defer {
+        (move activeDirs).free()
+    }
+    let activeNames = List<u32>.withCapacity(PKG_WALK_CAP)
+    defer {
+        (move activeNames).free()
+    }
+    let visited = List<u32>.withCapacity(PKG_WALK_CAP)
+    defer {
+        (move visited).free()
+    }
+    const rootDirSym = interner.intern(rootDir)
+    const rootNameSym = if rootMan.nameSym != 0 {
+        rootMan.nameSym
+    } else {
+        interner.intern("root")
+    }
+    activeDirs.push(rootDirSym)
+    activeNames.push(rootNameSym)
+    walkPkgDeps(
+        rootDir,
+        rootDir,
+        rootMan,
+        0,
+        inout activeDirs,
+        inout activeNames,
+        inout visited,
+        inout g,
+        inout interner,
+        inout diags
+    )
+    (move rootMan).free()
+    return move g
+}
+
+export func attachPkgCeils(inout ws: WsManifest, graph: PkgGraph) ! Alloc {
+    for i in 0..graph.names.len() {
+        ws.pkgNames.push(graph.names.asSlice()[i])
+        ws.pkgCeilEff.push(graph.ceilEffs.asSlice()[i])
+        ws.pkgCeilProp.push(graph.ceilProps.asSlice()[i])
+    }
+}
+
+func printDiagLines(inout interner: Interner, diags: List<SemaDiag>, tag: Str) ! Io {
+    for i in 0..diags.len() {
+        const d = diags.asSlice()[i]
+        print(tag)
+        print(" ")
+        print(diagCode(d.kind))
+        print(" ")
+        if d.msgSym != 0 {
+            println(interner.resolve(d.msgSym))
+        } else {
+            println(diagMessage(d.kind))
+        }
+    }
+}
+
+// --- Sprint 53: kor pkg lock / verify ---
+
+meta const PKG_HEX_ZERO: u8 = 48
+meta const PKG_HEX_LETTER_BASE: u8 = 87
+meta const PKG_HEX_NIBBLE_LIMIT: u8 = 10
+meta const PKG_EFFECT_SLOTS: u32 = 16
+
+func pkgHexNibble(nib: u8): u8 {
+    if nib < PKG_HEX_NIBBLE_LIMIT {
+        return PKG_HEX_ZERO + nib
+    }
+    return PKG_HEX_LETTER_BASE + nib
+}
+
+func pkgSourceBlake3(depDir: Str): String ! Alloc + Fs {
+    let data = List<u8>.withCapacity(256)
+    defer {
+        (move data).free()
+    }
+    const listing = listKrFiles(depDir) catch ByteBuf.withLen(0)
+    defer {
+        (move listing).free()
+    }
+    const text = listing.asSlice()
+    let start: usize = 0
+    for i in 0..text.len + 1 {
+        if i == text.len || text[i] == PKG_LINE_LF {
+            if i > start {
+                const p = text[start..i]
+                let rel = p
+                if startsWith(p, depDir) && p.len > depDir.len && p[depDir.len] == PKG_PATH_SLASH {
+                    rel = p[depDir.len + 1..p.len]
+                }
+                const buf = readFile(p) catch ByteBuf.withLen(0)
+                defer {
+                    (move buf).free()
+                }
+                data.appendSlice(rel)
+                data.push(0)
+                data.appendSlice(buf.asSlice())
+                data.push(0)
+            }
+            start = i + 1
+        }
+    }
+    let out: u8[32] = [0; 32] // PKG_DIGEST_LEN; literal dim for kor1 KIR
+    blake3Digest(data.asSlice(), out[0..PKG_DIGEST_LEN])
+    let hex = String.new()
+    for bi in 0..PKG_DIGEST_LEN {
+        const v = out[bi]
+        hex.appendByte(pkgHexNibble((v >> PKG_HIGH_NIBBLE_SHIFT) & PKG_NIBBLE_MASK))
+        hex.appendByte(pkgHexNibble(v & PKG_NIBBLE_MASK))
+    }
+    return hex
+}
+
+func pkgModMatches(modName: Str, pkgName: Str): bool {
+    if pkgName.len == 0 || !startsWith(modName, pkgName) {
+        return false
+    }
+    if modName.len == pkgName.len {
+        return true
+    }
+    return modName[pkgName.len] == PKG_SEP_BYTE
+}
+
+func pkgEffectsText(
+    prog: SemaProgram,
+    inout interner: Interner,
+    pkgNameSym: u32,
+    inferred: List<u64>
+): String ! Alloc {
+    const pname = interner.resolve(pkgNameSym)
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    let bits: u64 = 0
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.Func || it.modIdx.toUsize() >= mods.len {
+            continue
+        }
+        const mname = interner.resolve(mods[it.modIdx.toUsize()].modSym)
+        if pkgModMatches(mname, pname) && i < inferred.len() {
+            bits = bits | inferred.asSlice()[i]
+        }
+    }
+    let out = String.new()
+    out.appendBytes("[")
+    let first = true
+    let bit: u64 = 1
+    for _slot in 0..PKG_EFFECT_SLOTS {
+        if (bits & bit) != 0 {
+            if !first {
+                out.appendBytes(", ")
+            }
+            first = false
+            out.appendByte(PKG_QUOTE_BYTE)
+            out.appendBytes(effNameOfBit(bit))
+            out.appendByte(PKG_QUOTE_BYTE)
+        }
+        bit *= 2
+    }
+    out.appendBytes("]")
+    return out
+}
+
+func pkgCeilingsText(
+    graph: PkgGraph,
+    idx: usize,
+    inout interner: Interner
+): String ! Alloc {
+    let out = String.new()
+    out.appendBytes("[")
+    const st = graph.ceilStarts.asSlice()[idx].toUsize()
+    const cnt = graph.ceilCounts.asSlice()[idx].toUsize()
+    for ci in 0..cnt {
+        if ci > 0 {
+            out.appendBytes(", ")
+        }
+        out.appendByte(PKG_QUOTE_BYTE)
+        out.appendBytes(interner.resolve(graph.ceilFlat.asSlice()[st + ci]))
+        out.appendByte(PKG_QUOTE_BYTE)
+    }
+    out.appendBytes("]")
+    return out
+}
+
+func pkgSortedOrder(graph: PkgGraph, inout interner: Interner): List<u32> ! Alloc {
+    let order = List<u32>.withCapacity(graph.names.len())
+    for i in 0..graph.names.len() {
+        order.push(i.toU32())
+    }
+    let i: usize = 1
+    while i < order.len() {
+        const key = order.asSlice()[i]
+        const keyName = interner.resolve(graph.names.asSlice()[key.toUsize()])
+        let j = i
+        while j > 0 {
+            const prev = order.asSlice()[j - 1]
+            const prevName = interner.resolve(graph.names.asSlice()[prev.toUsize()])
+            if cmpStrBytes(keyName, prevName) >= 0 {
+                break
+            }
+            const _ = order.set(j, prev)
+            j -= 1
+        }
+        const _ = order.set(j, key)
+        i += 1
+    }
+    return move order
+}
+
+func pkgEntryPathFor(
+    rootDir: Str,
+    inout interner: Interner
+): String ! Alloc + Fs {
+    let ok = false
+    let man = readPkgManifest(rootDir, inout interner, inout ok)
+    let entry = "src/main.kr"
+    if ok && man.entrySym != 0 {
+        entry = interner.resolve(man.entrySym)
+    }
+    (move man).free()
+    let out = String.new()
+    if rootDir.len > 0 && !strEq(rootDir, ".") {
+        out.appendBytes(rootDir)
+        if !isPathSep(rootDir[rootDir.len - 1]) {
+            out.appendByte(PKG_PATH_SLASH)
+        }
+    }
+    out.appendBytes(entry)
+    return out
+}
+
+func runPkgLock(dir: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    const rootNorm = normalize(dir)
+    const rootDir = rootNorm.asStr()
+    let diags = List<SemaDiag>.withCapacity(PKG_DIAG_CAP)
+    defer {
+        (move diags).free()
+    }
+    let graph = buildPkgGraph(rootDir, inout interner, inout diags)
+    defer {
+        (move graph).free()
+    }
+    if !graph.present {
+        println("KOR1_PKG_MISSING")
+        return 1
+    }
+    if diags.len() > 0 {
+        printDiagLines(inout interner, diags, "KOR1_PKG_DIAG")
+        return 1
+    }
+    if graph.errorCount > 0 {
+        println("KOR1_PKG_MANIFEST_ERROR")
+        return 1
+    }
+    const entryPath = pkgEntryPathFor(rootDir, inout interner)
+    if !fileExists(entryPath.asStr()) {
+        println("KOR1_PKG_ENTRY_MISSING")
+        return 1
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    const checkDiags = checkWithOverlays(entryPath.asStr(), overlays, inout prog, inout db, inout interner)
+    defer {
+        (move checkDiags).free()
+    }
+    if checkDiags.len() > 0 {
+        printDiagLines(inout interner, checkDiags, "KOR1_PKG_DIAG")
+        return 1
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let order = pkgSortedOrder(graph, inout interner)
+    defer {
+        (move order).free()
+    }
+    let out = String.new()
+    out.appendBytes("schema = \"kor.lock.v1\"\n")
+    for oi in 0..order.len() {
+        const idx = order.asSlice()[oi].toUsize()
+        const depDir = interner.resolve(graph.dirs.asSlice()[idx])
+        const hex = pkgSourceBlake3(depDir)
+        out.appendBytes("\n[[package]]\nname = \"")
+        out.appendBytes(interner.resolve(graph.names.asSlice()[idx]))
+        out.appendBytes("\"\nversion = \"")
+        out.appendBytes(interner.resolve(graph.versions.asSlice()[idx]))
+        out.appendBytes("\"\npath = \"")
+        out.appendBytes(interner.resolve(graph.paths.asSlice()[idx]))
+        out.appendBytes("\"\nsource_blake3 = \"")
+        out.appendBytes(hex.asStr())
+        out.appendBytes("\"\nceilings = ")
+        const ceilText = pkgCeilingsText(graph, idx, inout interner)
+        out.appendBytes(ceilText.asStr())
+        out.appendBytes("\neffective_effects = ")
+        const effText = pkgEffectsText(prog, inout interner, graph.names.asSlice()[idx], inferred)
+        out.appendBytes(effText.asStr())
+        out.appendByte(b'\n')
+    }
+    let lockPath = StrBuf.new()
+    defer {
+        (move lockPath).free()
+    }
+    pkgPathIn(rootDir, "kor.lock", inout lockPath)
+    if !writeFile(lockPath.asStr(), out.asStr()) {
+        println("KOR1_PKG_LOCK_FAIL")
+        return 1
+    }
+    print("KOR1_PKG_LOCK_OK ")
+    printI32(order.len().toI32())
+    println("")
+    return 0
+}
+
+func pkgTrimEnd(s: Str): Str {
+    let end = s.len
+    while end > 0 && (s[end - 1] == PKG_CR_BYTE || s[end - 1] == PKG_SPACE_BYTE || s[end - 1] == PKG_TAB_BYTE) {
+        end -= 1
+    }
+    return s[..end]
+}
+
+func pkgLockValue(line: Str): Str {
+    let eq: usize = 0
+    let found = false
+    for i in 0..line.len {
+        if line[i] == PKG_EQ_BYTE {
+            eq = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return ""
+    }
+    let s = eq + 1
+    while s < line.len && (line[s] == PKG_SPACE_BYTE || line[s] == PKG_TAB_BYTE) {
+        s += 1
+    }
+    return line[s..line.len]
+}
+
+func pkgUnquote(v: Str): Str {
+    if v.len >= 2 && v[0] == PKG_QUOTE_BYTE && v[v.len - 1] == PKG_QUOTE_BYTE {
+        return v[1..v.len - 1]
+    }
+    return v
+}
+
+func pkgLockLineKey(line: Str, key: Str): bool {
+    if !startsWith(line, key) {
+        return false
+    }
+    let i = key.len
+    while i < line.len && (line[i] == PKG_SPACE_BYTE || line[i] == PKG_TAB_BYTE) {
+        i += 1
+    }
+    return i < line.len && line[i] == PKG_EQ_BYTE
+}
+
+func pkgLastIdx(list: List<u32>): usize {
+    if list.len() == 0 {
+        return 0
+    }
+    return list.len() - 1
+}
+
+func pkgApplyLockLine(
+    line: Str,
+    inout names: List<u32>,
+    inout hashes: List<u32>,
+    inout ceils: List<u32>,
+    inout effs: List<u32>,
+    inout interner: Interner
+) ! Alloc {
+    if startsWith(line, "[[package]]") {
+        names.push(0)
+        hashes.push(0)
+        ceils.push(0)
+        effs.push(0)
+        return
+    }
+    if pkgLockLineKey(line, "name") {
+        const _ = names.set(pkgLastIdx(names), interner.intern(pkgUnquote(pkgLockValue(line))))
+        return
+    }
+    if pkgLockLineKey(line, "source_blake3") {
+        const _ = hashes.set(pkgLastIdx(hashes), interner.intern(pkgUnquote(pkgLockValue(line))))
+        return
+    }
+    if pkgLockLineKey(line, "ceilings") {
+        const _ = ceils.set(pkgLastIdx(ceils), interner.intern(pkgLockValue(line)))
+        return
+    }
+    if pkgLockLineKey(line, "effective_effects") {
+        const _ = effs.set(pkgLastIdx(effs), interner.intern(pkgLockValue(line)))
+        return
+    }
+}
+
+func pkgParseLock(
+    text: Str,
+    inout names: List<u32>,
+    inout hashes: List<u32>,
+    inout ceils: List<u32>,
+    inout effs: List<u32>,
+    inout interner: Interner
+) ! Alloc {
+    let start: usize = 0
+    for i in 0..text.len + 1 {
+        if i == text.len || text[i] == PKG_LINE_LF {
+            if i > start {
+                const line = pkgTrimEnd(text[start..i])
+                pkgApplyLockLine(line, inout names, inout hashes, inout ceils, inout effs, inout interner)
+            }
+            start = i + 1
+        }
+    }
+}
+
+func pkgFindByName(names: List<u32>, target: u32): i32 {
+    for i in 0..names.len() {
+        if names.asSlice()[i] == target {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+func runPkgVerify(dir: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    const rootNorm = normalize(dir)
+    const rootDir = rootNorm.asStr()
+    let lockPath = StrBuf.new()
+    defer {
+        (move lockPath).free()
+    }
+    pkgPathIn(rootDir, "kor.lock", inout lockPath)
+    if !fileExists(lockPath.asStr()) {
+        println("KOR1_PKG_VERIFY_MISSING")
+        return 1
+    }
+    const lockBuf = readIfExists(lockPath.asStr())
+    defer {
+        (move lockBuf).free()
+    }
+    let lockNames = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockNames).free()
+    }
+    let lockHashes = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockHashes).free()
+    }
+    let lockCeils = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockCeils).free()
+    }
+    let lockEffs = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockEffs).free()
+    }
+    let diags = List<SemaDiag>.withCapacity(PKG_DIAG_CAP)
+    defer {
+        (move diags).free()
+    }
+    let graph = buildPkgGraph(rootDir, inout interner, inout diags)
+    defer {
+        (move graph).free()
+    }
+    if !graph.present || diags.len() > 0 || graph.errorCount > 0 {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    pkgParseLock(lockBuf.asSlice(), inout lockNames, inout lockHashes, inout lockCeils, inout lockEffs, inout interner)
+    if lockNames.len() != graph.names.len() {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    const entryPath = pkgEntryPathFor(rootDir, inout interner)
+    if !fileExists(entryPath.asStr()) {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    const checkDiags = checkWithOverlays(entryPath.asStr(), overlays, inout prog, inout db, inout interner)
+    defer {
+        (move checkDiags).free()
+    }
+    if checkDiags.len() > 0 {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    for gi in 0..graph.names.len() {
+        const nameSym = graph.names.asSlice()[gi]
+        const li = pkgFindByName(lockNames, nameSym)
+        if li < 0 {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const lix = li.toUsize()
+        const depDir = interner.resolve(graph.dirs.asSlice()[gi])
+        const freshHex = pkgSourceBlake3(depDir)
+        if !strEq(freshHex.asStr(), interner.resolve(lockHashes.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const freshCeil = pkgCeilingsText(graph, gi, inout interner)
+        if !strEq(freshCeil.asStr(), interner.resolve(lockCeils.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const freshEff = pkgEffectsText(prog, inout interner, nameSym, inferred)
+        if !strEq(freshEff.asStr(), interner.resolve(lockEffs.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+    }
+    println("KOR1_PKG_VERIFY_OK")
+    return 0
+}
+
+export func runPkgArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len < 4 {
+        println("KOR1_PKG_USAGE")
+        return 2
+    }
+    const sub = args[2]
+    const dir = args[3]
+    return switch sub {
+        "lock" => runPkgLock(dir)
+        "verify" => runPkgVerify(dir)
+        _ => {
+            println("KOR1_PKG_USAGE")
+            return 2
+        }
+    }
+}
+
 func checkPipeline(
     entryPath: Str,
     overlays: OverlaySet,
@@ -1704,11 +2706,16 @@ func checkPipeline(
     const hasWs = findWorkspaceRoot(entryPath, inout rootBuf)
     const root = rootBuf.asStr()
     const entryDir = dirOf(entryPath)
-    const ws = loadManifest(root, inout interner)
+    let ws = loadManifest(root, inout interner)
     defer {
         (move ws).free()
     }
     let diags = List<SemaDiag>.withCapacity(8)
+    let pkgGraph = buildPkgGraph(root, inout interner, inout diags)
+    defer {
+        (move pkgGraph).free()
+    }
+    attachPkgCeils(inout ws, pkgGraph)
     const entry = readIfExists(entryPath)
     defer {
         (move entry).free()
@@ -1749,6 +2756,8 @@ func checkPipeline(
         root,
         entryDir,
         resolveImports,
+        pkgGraph.srcRoots.asSlice(),
+        pkgGraph.names.asSlice(),
         inout prog,
         inout db,
         inout interner,
@@ -1769,7 +2778,23 @@ func checkPipeline(
             if slot.modIdx == 0xFFFFFFFF {
                 continue
             }
-            fxCaptureModule(
+            fxCaptureModuleDecls(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModuleBodies(
                 inout prog,
                 db.srcSlice(fid),
                 db.tokSlice(fid),
@@ -2078,7 +3103,7 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     const hasWs = findWorkspaceRoot(inPath, inout rootBuf)
     const root = rootBuf.asStr()
     const entryDir = dirOf(inPath)
-    const ws = loadManifest(root, inout interner)
+    let ws = loadManifest(root, inout interner)
     defer {
         (move ws).free()
     }
@@ -2091,6 +3116,11 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     defer {
         (move diags).free()
     }
+    let pkgGraphE = buildPkgGraph(root, inout interner, inout diags)
+    defer {
+        (move pkgGraphE).free()
+    }
+    attachPkgCeils(inout ws, pkgGraphE)
     const entry = readIfExists(inPath)
     defer {
         (move entry).free()
@@ -2130,6 +3160,8 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
         root,
         entryDir,
         true,
+        pkgGraphE.srcRoots.asSlice(),
+        pkgGraphE.names.asSlice(),
         inout prog,
         inout db,
         inout interner,
@@ -2149,7 +3181,23 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
             if slot.modIdx == 0xFFFFFFFF {
                 continue
             }
-            fxCaptureModule(
+            fxCaptureModuleDecls(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModuleBodies(
                 inout prog,
                 db.srcSlice(fid),
                 db.tokSlice(fid),
@@ -2194,6 +3242,7 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     }
     let t2 = kor1Now(timing)
     if parseFailed || diags.len() > 0 {
+        printDiagLines(inout interner, diags, "KOR1_EMIT_DIAG")
         println("KOR1_EMIT_FAIL")
         return List<u8>.new()
     }

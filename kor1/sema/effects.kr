@@ -1,7 +1,7 @@
 @profile(.native)
 module sema.effects
 
-import std.str { Str, strEq }
+import std.str { Str, startsWith, strEq }
 import std.list { List }
 import std.string { String }
 import std.interner { Interner }
@@ -1167,9 +1167,10 @@ func fxWalkBody(
                                 let calleeMod: Str = interner.resolve(prog.modules.asSlice()[calleeIt.modIdx.toUsize()].modSym)
                                 if strEq(calleeMod, "sys.rt") {
                                     // Compiler runtime ABI: effects are
-                                    // the declaration's own legacy set,
-                                    // not unsandboxed user FFI.
-                                    mutDirect |= fxAttenuate(oldMaskToNew(calleeIt.declaredEff), callStrip)
+                                    // the declaration's own legacy set plus
+                                    // any audited v2 effect set, not
+                                    // unsandboxed user FFI.
+                                    mutDirect |= fxAttenuate(oldMaskToNew(calleeIt.declaredEff) | calleeIt.fxUses, callStrip)
                                 } else if (calleeIt.fxFlags & FXF_HAS_USES) != 0 {
                                     mutDirect |= fxAttenuate(calleeIt.fxUses, callStrip)
                                 } else {
@@ -1200,7 +1201,10 @@ func fxWalkBody(
     let _ = prog.fxDirect.set(itemIdx.toUsize(), mutDirect)
 }
 
-export func fxCaptureModule(
+// Sprint 53: two-phase capture. Declarations for every module run before
+// any body walk so a caller in an earlier file (entry first) sees the
+// `@trust_effects` set of a `sys.rt` extern captured in a later file.
+export func fxCaptureModuleDecls(
     inout prog: SemaProgram,
     src: Str,
     toks: Token[],
@@ -1254,6 +1258,38 @@ export func fxCaptureModule(
     } else {
         mm.itemStart + mm.itemCount
     }
+    for ii in mm.itemStart..end {
+        let it = prog.items.asSlice()[ii]
+        if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
+            fxCaptureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+        }
+    }
+}
+
+export func fxCaptureModuleBodies(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    if modIdx.toUsize() >= prog.modules.len() || prog.fxDirect.len() == 0 {
+        return
+    }
+    prog.fxNlPos.truncate(0)
+    for bi in 0..src.len {
+        if src.bytes[bi] == 10 {
+            prog.fxNlPos.push(bi)
+        }
+    }
+    let mm = prog.modules.asSlice()[modIdx.toUsize()]
+    let end: usize = if mm.itemStart + mm.itemCount > prog.items.len() {
+        prog.items.len()
+    } else {
+        mm.itemStart + mm.itemCount
+    }
     let hasWith = false
     for ni in 0..nodes.len {
         if nodes[ni].kind == NodeKind.WithStmt {
@@ -1263,13 +1299,23 @@ export func fxCaptureModule(
     }
     for ii in mm.itemStart..end {
         let it = prog.items.asSlice()[ii]
-        if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
-            fxCaptureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
-            if it.kind == HirItemKind.Func {
-                fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
-            }
+        if it.kind == HirItemKind.Func {
+            fxWalkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
         }
     }
+}
+
+export func fxCaptureModule(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    fxCaptureModuleDecls(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+    fxCaptureModuleBodies(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
 }
 
 // --- Sprint 46: fixed-point inference + gates (E0274 / E0573) ---
@@ -1309,7 +1355,7 @@ func fxAppendEdgeLabel(
     const it = prog.items.asSlice()[itemIdx.toUsize()]
     out.appendBytes(interner.resolve(it.nameSym))
     out.appendBytes(" (")
-    if it.modIdx.toUsize() < prog.modules.len {
+    if it.modIdx.toUsize() < prog.modules.len() {
         out.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
     }
     out.appendByte(b':')
@@ -1783,6 +1829,137 @@ export func runFxGates(
                         tokLen: 0,
                     })
             }
+        }
+    }
+}
+
+// --- Sprint 53: kor.pkg dependency capability ceilings (E0572) ---
+
+meta const PKG_MODULE_SEP: u8 = 46
+meta const PKG_ASCII_SQUOTE: u8 = 39
+meta const PKG_ASCII_RBRACKET: u8 = 93
+meta const PKG_PROP_SCAN_SLOTS: u32 = 16
+
+export func pkgCeilEffOf(name: Str): u64 => switch name {
+    "-Alloc" => EFF_ALLOC_HEAP
+    "-Alloc.Heap" => EFF_ALLOC_HEAP
+    "-Alloc.Frame" => EFF_ALLOC_FRAME
+    "-Fs" => EFF_FS_READ | EFF_FS_WRITE
+    "-Fs.Read" => EFF_FS_READ
+    "-Fs.Write" => EFF_FS_WRITE
+    "-Net" => EFF_NET_CONNECT | EFF_NET_LISTEN
+    "-Net.Connect" => EFF_NET_CONNECT
+    "-Net.Listen" => EFF_NET_LISTEN
+    "-Io" => EFF_IO_CONSOLE
+    "-Io.Console" => EFF_IO_CONSOLE
+    "-Clock" => NEFF_CLOCK
+    "-Rand" => NEFF_RAND
+    "-Env" => EFF_ENV
+    "-Thread" => EFF_SPAWN
+    "-Spawn" => EFF_SPAWN
+    "-Suspend" => EFF_SUSPEND
+    "-Foreign" => EFF_FOREIGN
+    _ => 0
+}
+
+export func pkgCeilPropOf(name: Str): u32 => switch name {
+    "-Blocking" => PROP_BLOCKING
+    "-Unbounded" => PROP_UNBOUNDED
+    "-Nondeterministic" => PROP_NONDETERMINISTIC
+    "-Observability" => PROP_OBSERVABILITY
+    _ => 0
+}
+
+func modMatchesPkg(modName: Str, pkgName: Str): bool {
+    if pkgName.len == 0 || !startsWith(modName, pkgName) {
+        return false
+    }
+    if modName.len == pkgName.len {
+        return true
+    }
+    return modName[pkgName.len] == PKG_MODULE_SEP
+}
+
+export func checkPkgCeilings(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    pkgNames: u32[],
+    pkgCeilEff: u64[],
+    pkgCeilProp: u32[],
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    if pkgNames.len == 0 || prog.fxDirect.len() == 0 || prog.items.len() == 0 {
+        return
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.Func || it.modIdx.toUsize() >= mods.len {
+            continue
+        }
+        const modName = interner.resolve(mods[it.modIdx.toUsize()].modSym)
+        for pi in 0..pkgNames.len {
+            if pi >= pkgCeilEff.len || pi >= pkgCeilProp.len {
+                continue
+            }
+            const pname = interner.resolve(pkgNames[pi])
+            if !modMatchesPkg(modName, pname) {
+                continue
+            }
+            const bits: u64 = inferred.asSlice()[i]
+            const props: u32 = propMaskOf(bits)
+            const badProp: u32 = props & pkgCeilProp[pi]
+            const badEff: u64 = bits & pkgCeilEff[pi]
+            if badProp == 0 && badEff == 0 {
+                continue
+            }
+            let pbit: u32 = 0
+            let bit: u64 = 0
+            let propMode = false
+            if badProp != 0 {
+                pbit = lowestPropBit(badProp)
+                let bb: u64 = 1
+                for _bi in 0..PKG_PROP_SCAN_SLOTS {
+                    if bit == 0 && (bits & bb) != 0 && (propMaskOf(bb) & pbit) != 0 {
+                        bit = bb
+                    }
+                    bb *= 2
+                }
+                propMode = true
+            } else {
+                bit = lowestEffBit(badEff)
+            }
+            if bit == 0 {
+                bit = lowestEffBit(bits)
+            }
+            let fl = String.new()
+            fl.appendBytes("dependency package '")
+            fl.appendBytes(pname)
+            fl.appendBytes("' exceeds ceiling: '")
+            fl.appendBytes(interner.resolve(it.nameSym))
+            fl.appendBytes("' transitively uses '")
+            fl.appendBytes(effNameOfBit(bit))
+            fl.appendByte(PKG_ASCII_SQUOTE)
+            if propMode {
+                fl.appendBytes(" [property: ")
+                fl.appendBytes(propNameOfBit(pbit))
+                fl.appendByte(PKG_ASCII_RBRACKET)
+            }
+            const chain: u32 = fxBuildChain(inout prog, inout interner, i.toU32(), bit, pbit, propMode, fl)
+            diags.push(SemaDiag {
+                    msgSym: chain,
+                    kind: .CeilingViolation,
+                    modSym: mods[it.modIdx.toUsize()].modSym,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0,
+                })
+            break
         }
     }
 }
