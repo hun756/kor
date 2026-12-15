@@ -295,6 +295,10 @@ enum ExternKind {
     Memcpy,
     Memzero,
     Memeq,
+    CtxPush,
+    CtxPop,
+    CtxCur,
+    CtxDepth,
     TrapAt,
     TrapIf,
     Stub,
@@ -314,11 +318,13 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_memeq" => ExternKind::Memeq,
         "kor_rt_trap_at" => ExternKind::TrapAt,
         "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::TrapIf,
+        // Sprint 51: real fixed-depth KorContext stack in linear memory.
+        "kor_rt_ctx_push" | "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
+        "kor_rt_ctx_pop" => ExternKind::CtxPop,
+        "kor_rt_ctx_cur" => ExternKind::CtxCur,
+        "kor_rt_ctx_depth" => ExternKind::CtxDepth,
         // Implemented as zero-returning runtime shims in this backend.
-        "kor_rt_ctx_pop"
-        | "kor_rt_ctx_cur"
-        | "kor_rt_ctx_depth"
-        | "kor_rt_diag_emit"
+        "kor_rt_diag_emit"
         | "kor_rt_dbg_emit"
         | "kor_rt_diag_capture_new"
         | "kor_rt_diag_capture_free"
@@ -1179,6 +1185,10 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             ExternKind::Memcpy => runtime_base + runtime::IDX_MEMCPY as u32,
             ExternKind::Memzero => runtime_base + runtime::IDX_MEMZERO as u32,
             ExternKind::Memeq => runtime_base + runtime::IDX_MEMEQ as u32,
+            ExternKind::CtxPush => runtime_base + runtime::IDX_CTX_PUSH as u32,
+            ExternKind::CtxPop => runtime_base + runtime::IDX_CTX_POP as u32,
+            ExternKind::CtxCur => runtime_base + runtime::IDX_CTX_CUR as u32,
+            ExternKind::CtxDepth => runtime_base + runtime::IDX_CTX_DEPTH as u32,
             ExternKind::TrapAt | ExternKind::TrapIf => u32::MAX,
             ExternKind::Stub => {
                 let f = next_stub;
