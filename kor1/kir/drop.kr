@@ -16,41 +16,53 @@ import kir.ctx {
     enumVariantBase,
     enumVariantFieldCount,
     externSigOf,
+    fieldIndexByName,
+    fieldTypeAt,
     lambdaOf,
     listPut,
     loopTop,
     methodItemOf,
+    pointeeOf,
     scalarOf,
     slotAuxOf,
     slotP,
     thisOf,
+    typeTagOf,
     u8Of,
     usizeOf,
+    valE,
+    valueType,
     voidOf,
 }
 
 import kir.emit {
     allocSlotIdx,
     beginStateRegion,
+    binOp,
     boolAnd,
     callExtern,
     callRet,
     castPtr,
     cmpOp,
+    coerce,
     constBool,
     constInt,
     elemPtr,
     endRegion,
     fieldPtr,
+    fieldPtrRaw,
     gammaVoid,
     internFnSig,
+    internPtr,
     loadSlotIdx,
     memLoad,
+    memStore,
     optionIsSome,
     optionUnwrap,
     setResults2,
     slotPtrFor,
     storeSlotIdx,
+    thetaState,
     valOf,
 }
 
@@ -63,14 +75,17 @@ import kir.tymap {
     applySubst,
     ensureMonoMethod,
     ensureMonoType,
+    structTyOf,
     valueTyKir,
 }
 
 import kir.types {
     KCC_C,
     KOP_CMP_EQ,
+    KOP_CMP_SLT,
     KOP_ELEM_PTR,
     KOP_FIELD_PTR,
+    KOP_SUB_WRAP,
     KTY_U64,
     KirModule,
     NONE_INDEX,
@@ -80,11 +95,14 @@ import sema.ty {
     ARRAY_LEN_PARAM,
     TY_NONE,
     TyId,
+    namedTy,
 }
 
 import std.interner { Interner }
 
 import std.list { List }
+
+import std.str { strEq }
 
 // ------------------------------------------------------------------ owned lifecycle
 // An RAII class value is dropped exactly once, at the end of its scope or
@@ -193,6 +211,9 @@ export func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Int
     }
     if n.kind == .Option || n.kind == .Array {
         return needsDropTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Poly && n.inlineCap > 0 {
+        return true
     }
     if n.kind == .Closure {
         let cid = n.data.toUsize()
@@ -392,6 +413,199 @@ func emitDropMethod(
     c.state = valOf(inout m, node, 1)
 }
 
+func inlinePolyImplMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
+    let any = false
+    for i in 0..c.items.len {
+        const im = c.items[i]
+        if im.ownerItemIdx == ifaceItem && im.kind == HirItemKind.Func {
+            any = true
+            if methodItemOf(c, concreteItem, im.nameSym) == NO_ITEM {
+                return false
+            }
+        }
+    }
+    return any
+}
+
+export func emitInlinePolyDropFrom(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ptr: u32,
+    tagVal: u32,
+    tagTy: u32,
+    tagPtr: u32,
+    ifaceItem: u32,
+    startIdx: u32,
+    depth: u32
+) ! Alloc {
+    let cand: u32 = NO_ITEM
+    let i = startIdx.toUsize()
+    while i < c.items.len {
+        const it = c.items[i]
+        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.SealedStruct) && inlinePolyImplMatches(c, i.toU32(), ifaceItem) {
+            const cty = c.pool.intern(namedTy(.Aggregate, i.toU32()))
+            if needsDropTyId(inout m, inout c, inout interner, cty, depth + 1) {
+                cand = i.toU32()
+                break
+            }
+        }
+        i += 1
+    }
+    if cand == NO_ITEM {
+        return
+    }
+    const cond = cmpOp(
+        inout m,
+        inout c,
+        KOP_CMP_EQ,
+        tagVal,
+        constInt(inout m, inout c, tagTy, (cand + 1).toU64(), 0)
+    )
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const ctyThen = c.pool.intern(namedTy(.Aggregate, cand))
+    const cstruct = structTyOf(inout m, inout c, cand)
+    if cstruct != NO_TY {
+        const castP = castPtr(inout m, inout c, ptr, internPtr(inout m, cstruct, true))
+        if castP != NO_VAL {
+            emitDropValue(inout m, inout c, inout interner, castP, ctyThen, depth + 1, false)
+            memStore(inout m, inout c, tagPtr, constInt(inout m, inout c, tagTy, 0, 0))
+        }
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitInlinePolyDropFrom(
+        inout m,
+        inout c,
+        inout interner,
+        ptr,
+        tagVal,
+        tagTy,
+        tagPtr,
+        ifaceItem,
+        cand + 1,
+        depth
+    )
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+}
+
+// Sprint 52: drop every element of a contiguous `PolyList<T>` slot array
+// LIFO through the synthesized inline-poly destroy gamma chain, then zero
+// the count. The class __destroy hook that follows frees a heap-grown buffer
+// when the list owns it (arena-grown buffers stay arena-owned).
+export func emitPolyListDropElements(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ptr: u32,
+    itemTy: TyId,
+    depth: u32
+) ! Alloc {
+    if ptr == NO_VAL || itemTy == TY_NONE {
+        return
+    }
+    const sub = applySubst(inout c, itemTy)
+    const n = c.pool.get(sub)
+    if n.kind != .GenericApp || n.data.toUsize() >= c.items.len {
+        return
+    }
+    if !strEq(interner.resolve(c.items[n.data.toUsize()].nameSym), "PolyList") {
+        return
+    }
+    if c.pool.genericArgCount(sub) < 1 {
+        return
+    }
+    const polyArg = c.pool.genericArgAt(sub, 0)
+    const pn = c.pool.get(polyArg)
+    if pn.kind != .Poly || pn.inlineCap == 0 {
+        return
+    }
+    const ifaceItem = pn.data
+    const stTy = pointeeOf(m, valueType(m, ptr))
+    if stTy == NO_TY {
+        return
+    }
+    const ptrIdx = fieldIndexByName(m, c, stTy, interner.intern("ptr"))
+    const countIdx = fieldIndexByName(m, c, stTy, interner.intern("count"))
+    if ptrIdx == 0xFFFFFFFF || countIdx == 0xFFFFFFFF {
+        return
+    }
+    const ptrFp = fieldPtr(inout m, inout c, ptr, ptrIdx, true)
+    const countFp = fieldPtr(inout m, inout c, ptr, countIdx, true)
+    const ptrFTy = fieldTypeAt(m, stTy, ptrIdx)
+    const countFTy = fieldTypeAt(m, stTy, countIdx)
+    if ptrFp == NO_VAL || countFp == NO_VAL || ptrFTy == NO_TY || countFTy == NO_TY {
+        return
+    }
+    const dataPtr = memLoad(inout m, inout c, ptrFp, ptrFTy)
+    const countRaw = memLoad(inout m, inout c, countFp, countFTy)
+    const ut = usizeOf(c)
+    let countV = countRaw
+    if typeTagOf(m, countFTy) != ut {
+        countV = coerce(inout m, inout c, valE(countFTy, countRaw), ut)
+    }
+    const idxSlot = allocSlotIdx(inout m, inout c, 0, ut)
+    storeSlotIdx(inout m, inout c, idxSlot, countV)
+    const baseState = c.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    const idxV = loadSlotIdx(inout m, inout c, idxSlot)
+    const zeroU = constInt(inout m, inout c, ut, 0, 0)
+    const oneU = constInt(inout m, inout c, ut, 1, 0)
+    const cond = cmpOp(inout m, inout c, KOP_CMP_SLT, zeroU, idxV)
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    const idxNext = binOp(inout m, inout c, KOP_SUB_WRAP, idxV, oneU, ut)
+    storeSlotIdx(inout m, inout c, idxSlot, idxNext)
+    const ep = elemPtr(inout m, inout c, dataPtr, idxNext, true)
+    if ep != NO_VAL {
+        const tagTyE = scalarOf(c, KTY_U64)
+        const tagPtrE = fieldPtrRaw(inout m, inout c, ep, 1, true)
+        if tagPtrE != NO_VAL {
+            const tagValE = memLoad(inout m, inout c, tagPtrE, tagTyE)
+            emitInlinePolyDropFrom(
+                inout m,
+                inout c,
+                inout interner,
+                ep,
+                tagValE,
+                tagTyE,
+                tagPtrE,
+                ifaceItem,
+                0,
+                depth + 1
+            )
+        }
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+    setResults2(inout m, bodyReg, c.state, cond)
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.state = valOf(inout m, th, 0)
+    const zeroC = coerce(inout m, inout c, valE(ut, constInt(inout m, inout c, ut, 0, 0)), countFTy)
+    memStore(inout m, inout c, countFp, zeroC)
+}
+
 // LIFO recursive destruction: the user drop first (fields still live), then
 // owned fields in reverse declaration order.
 export func emitDropValue(
@@ -437,10 +651,34 @@ export func emitDropValue(
         }
         return
     }
+    if n.kind == .Poly && n.inlineCap > 0 {
+        const tagTy = scalarOf(c, KTY_U64)
+        const tagPtr = fieldPtr(inout m, inout c, ptr, 1, true)
+        if tagPtr == NO_VAL {
+            return
+        }
+        const tagVal = memLoad(inout m, inout c, tagPtr, tagTy)
+        emitInlinePolyDropFrom(
+            inout m,
+            inout c,
+            inout interner,
+            ptr,
+            tagVal,
+            tagTy,
+            tagPtr,
+            n.data,
+            0,
+            depth
+        )
+        return
+    }
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const item = n.data
         if item.toUsize() >= c.items.len {
             return
+        }
+        if n.kind == .GenericApp && strEq(interner.resolve(c.items[item.toUsize()].nameSym), "PolyList") {
+            emitPolyListDropElements(inout m, inout c, inout interner, ptr, sub, depth + 1)
         }
         let gargs = List<TyId>.new()
         defer {

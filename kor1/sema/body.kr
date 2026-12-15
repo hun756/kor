@@ -14,8 +14,11 @@ import hir.types {
     MOD_ISOLATED,
     MOD_OPEN,
     MOD_SEALED,
+    MOD_THIN,
     Visibility,
 }
+
+import sema.effects { PROP_UNBOUNDED }
 
 import sema.bctx {
     BCtx,
@@ -177,6 +180,7 @@ import sema.model {
 
 import sema.ty {
     ARRAY_LEN_PARAM,
+    POLY_INLINE_MAX_ALIGN,
     TY_BOOL,
     TY_FLOATLIT,
     TY_I32,
@@ -521,11 +525,22 @@ func walkExprNode(
         return litE(TY_UNKNOWN)
     }
     if kind == NodeKind.FmtStringExpr {
-        // Sprint 36: value-context interpolation materializes a String,
-        // so it needs the Alloc effect (E0272). Sink/print paths bypass
-        // this walk entirely and stay zero-allocation.
+        // Value-context interpolation materializes a String (Alloc.Heap).
+        // Under `forbids { Unbounded }` that is E0274; elsewhere a missing
+        // legacy Alloc effect stays E0272. Sink/print paths bypass this walk.
         if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
-            emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
+            let forbidsUnbounded = false
+            if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                const curFx = c.items[c.itemIdx.toUsize()]
+                if (curFx.fxForbidsProp & PROP_UNBOUNDED) != 0 {
+                    forbidsUnbounded = true
+                }
+            }
+            if forbidsUnbounded {
+                emitTok(inout c, .EffectPropertyForbidden, 0, node.firstTok)
+            } else {
+                emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
+            }
         }
         return walkFmtStringNode(inout prog, inout interner, inout c, exprId)
     }
@@ -1170,7 +1185,18 @@ func walkExprNode(
         if e.typeName != NO_ITEM && e.typeName.toUsize() < c.items.len && argsId != NO_NODE {
             const expected = c.items[e.typeName.toUsize()].genericCount
             const aNode0 = c.nodes[argsId.toUsize()]
-            const got = countTypeArgs(c, aNode0.firstTok + 1, aNode0.firstTok + aNode0.tokCount - 1)
+            let got = countTypeArgs(c, aNode0.firstTok + 1, aNode0.firstTok + aNode0.tokCount - 1)
+            let prevPolyList = aNode0.firstTok
+            while prevPolyList > 0 {
+                prevPolyList -= 1
+                const ptk = c.toks[prevPolyList].kind
+                if ptk != TokKind.Whitespace && ptk != TokKind.Newline && ptk != TokKind.LineComment && ptk != TokKind.DocComment && ptk != TokKind.BlockComment {
+                    break
+                }
+            }
+            if tokIs(c.src, c.toks, prevPolyList, "PolyList") {
+                got = expected.toU32()
+            }
             // Sprint 33: `Mutex<T>` may omit the trailing rank argument
             // (default rank 1000); the lock walk supplies it from the
             // application arity.
@@ -1494,6 +1520,175 @@ func naturalAlignOf(c: BCtx, ty: TyId, depth: u32): u32 {
     return 1
 }
 
+func alignUpSema(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+
+func needsVptrHeaderSema(c: BCtx, itemIdx: u32): bool {
+    let cur = itemIdx
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+        const it = c.items[cur.toUsize()]
+        if (it.classMods & MOD_THIN) != 0 || it.vtableSlotCount != 0 {
+            return true
+        }
+        cur = it.superItemIdx
+        hops += 1
+    }
+    return false
+}
+
+func naturalSizeOf(c: BCtx, ty: TyId, depth: u32): u32 {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    if n.kind == TyKind.Bool || n.kind == TyKind.I8 || n.kind == TyKind.U8 {
+        return 1
+    }
+    if n.kind == TyKind.I16 || n.kind == TyKind.U16 {
+        return 2
+    }
+    if n.kind == TyKind.I32 || n.kind == TyKind.U32 || n.kind == TyKind.F32 {
+        return 4
+    }
+    if n.kind == TyKind.I64 || n.kind == TyKind.U64 || n.kind == TyKind.F64 || n.kind == TyKind.Isize || n.kind == TyKind.Usize || n.kind == TyKind.Ptr {
+        return 8
+    }
+    if n.kind == TyKind.Slice || n.kind == TyKind.Str {
+        return 16
+    }
+    if n.kind == TyKind.Option {
+        const a = naturalAlignOf(c, n.inner, depth + 1)
+        const inner = naturalSizeOf(c, n.inner, depth + 1)
+        const payload = alignUpSema(1, a)
+        return alignUpSema(payload + inner, a)
+    }
+    if n.kind == TyKind.Array {
+        if (n.data & ARRAY_LEN_PARAM) != 0 {
+            return 0
+        }
+        return naturalSizeOf(c, n.inner, depth + 1) * n.data
+    }
+    if n.kind == TyKind.Aggregate || n.kind == TyKind.GenericApp || n.kind == TyKind.Enum || n.kind == TyKind.Poly {
+        if n.kind == TyKind.Poly {
+            if n.inlineCap == 0 {
+                return 16
+            }
+            return alignUpSema(n.inlineCap, POLY_INLINE_MAX_ALIGN) + 8
+        }
+        const owner = n.data
+        if owner.toUsize() >= c.items.len {
+            return 0
+        }
+        const oit = c.items[owner.toUsize()]
+        if oit.layoutKind == LAYOUT_PACKED {
+            const fendP = fieldSpan(c, oit)
+            let offP: u32 = 0
+            for f in oit.fieldStart..fendP {
+                offP += naturalSizeOf(c, c.fields[f].tyId, depth + 1)
+            }
+            return offP
+        }
+        let offset: u32 = 0
+        let maxAlign: u32 = 1
+        if (oit.kind == HirItemKind.Class || oit.kind == HirItemKind.LinearClass) && needsVptrHeaderSema(c, owner) {
+            offset = POLY_INLINE_MAX_ALIGN
+            maxAlign = POLY_INLINE_MAX_ALIGN
+        }
+        const fend = fieldSpan(c, oit)
+        for f in oit.fieldStart..fend {
+            const ft = c.fields[f].tyId
+            const fa = naturalAlignOf(c, ft, depth + 1)
+            const fs = naturalSizeOf(c, ft, depth + 1)
+            offset = alignUpSema(offset, fa) + fs
+            if fa > maxAlign {
+                maxAlign = fa
+            }
+        }
+        if oit.explicitAlign > maxAlign {
+            maxAlign = oit.explicitAlign
+        }
+        return alignUpSema(offset, maxAlign)
+    }
+    return 0
+}
+
+func appendDecU32ToSb(inout sb: StrBuf, value: u32) ! Alloc {
+    if value == 0 {
+        sb.pushByte(b'0')
+        return
+    }
+    let buf: u8[16] = [b'\0'; 16]
+    let n: usize = 0
+    let v = value
+    while v > 0 {
+        buf[n] = b'0' + (v % 10).toU8()
+        n += 1
+        v = v / 10
+    }
+    for i in 0..n {
+        sb.pushByte(buf[n - 1 - i])
+    }
+}
+
+func emitPolyInlineCapDiag(
+    inout interner: Interner,
+    inout c: BCtx,
+    concreteItem: u32,
+    size: u32,
+    align: u32,
+    cap: u32,
+    at: usize
+) ! Alloc {
+    let sb = StrBuf.new()
+    sb.pushStr("type '")
+    sb.pushStr(interner.resolve(c.items[concreteItem.toUsize()].nameSym))
+    if align > POLY_INLINE_MAX_ALIGN {
+        sb.pushStr("' alignment (")
+        appendDecU32ToSb(inout sb, align)
+        sb.pushStr(" B) exceeds inline alignment (")
+        appendDecU32ToSb(inout sb, POLY_INLINE_MAX_ALIGN)
+        sb.pushStr(" B)")
+    } else {
+        sb.pushStr("' (")
+        appendDecU32ToSb(inout sb, size)
+        sb.pushStr(" B) exceeds inline capacity (")
+        appendDecU32ToSb(inout sb, cap)
+        sb.pushStr(" B)")
+    }
+    const msgSym = interner.intern(sb.asStr())
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    const d = SemaDiag {
+        msgSym: msgSym,
+        kind: .PolyInlineCapacityExceeded,
+        modSym: modSym(c),
+        subjectSym: c.items[concreteItem.toUsize()].nameSym,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
 func packedFieldInfoOfNode(c: BCtx, nodeId: u32): EInfo {
     let nid = nodeId
     while nid != NO_NODE && c.nodes[nid.toUsize()].kind == NodeKind.ParenExpr {
@@ -1769,6 +1964,20 @@ func fmtWriterSupports(c: BCtx, e: EInfo): bool {
 }
 func strEqDiagFx(name: Str): bool => strEq(name, "diag")
 
+func isSinkMemberName(name: Str): bool => switch name {
+    "write" => true
+    "append" => true
+    "writeFmt" => true
+    _ => false
+}
+
+func isListCollectionName(name: Str): bool => switch name {
+    "List" => true
+    "UnmanagedList" => true
+    "PolyList" => true
+    _ => false
+}
+
 func isBuiltinCallName(name: Str): bool => switch name {
     "consume" => true
     "ptrNull" => true
@@ -1941,6 +2150,31 @@ func checkPolyCoerceAt(
     }
     const tgt = poolGet(c, targetTy)
     const ifaceItem = tgt.data
+    if tgt.inlineCap > 0 {
+        const ak0 = kindOf(c, actualTy)
+        if ak0 == .Aggregate || ak0 == .GenericApp {
+            const concrete0 = poolGet(c, actualTy).data
+            if concrete0.toUsize() < prog.items.len() {
+                if isPinnedTy(c, actualTy) {
+                    emitTok(inout c, .MoveOfPinnedClass, concrete0, at)
+                }
+                const sz = naturalSizeOf(c, actualTy, 0)
+                const al = naturalAlignOf(c, actualTy, 0)
+                if sz > tgt.inlineCap || al > POLY_INLINE_MAX_ALIGN {
+                    emitPolyInlineCapDiag(
+                        inout interner,
+                        inout c,
+                        concrete0,
+                        sz,
+                        al,
+                        tgt.inlineCap,
+                        at
+                    )
+                    return
+                }
+            }
+        }
+    }
     const inner = tgt.inner
     if inner == TY_NONE || kindOf(c, inner) != .GenericApp {
         return
@@ -2276,10 +2510,12 @@ func finishCall(
     // mapping; the raw source count no longer needs to equal paramCount here.
     if !it.isStatic && it.ownerItemIdx != NO_ITEM {
         if it.recvMode == .Inout {
-            if !rootIsMutPtr(c, callee.sym) {
+            if !rootIsMutPtr(c, callee.sym) && !callee.moved {
                 requireMutable(inout c, callee.sym, at)
             }
-            requireLive(inout c, callee.sym, at)
+            if !callee.moved {
+                requireLive(inout c, callee.sym, at)
+            }
             if callee.sym == c.thisSym && callee.member != 0 && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
                 let curIt3 = c.items[c.itemIdx.toUsize()]
                 if curIt3.hasProj && (!it.hasProj || (it.projWriteMask & ~curIt3.projWriteMask) != 0) {
@@ -2839,7 +3075,16 @@ func walkCallNode(
     // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams the
     // interpolation into the receiver (zero allocation) instead of
     // materializing a String argument.
-    const isSinkCall = (strEq(calleeName, "write") || strEq(calleeName, "append") || strEq(calleeName, "writeFmt")) && callee.owner != NO_ITEM && findMethodOf(c, callee.owner, c.writeBytesSym) != NO_ITEM
+    const sinkName = isSinkMemberName(calleeName)
+    let sinkOwnerOk = false
+    if sinkName && callee.owner != NO_ITEM {
+        if findMethodOf(c, callee.owner, c.writeBytesSym) != NO_ITEM {
+            sinkOwnerOk = true
+        } else if findMethodOf(c, callee.owner, interner.intern("writeStr")) != NO_ITEM {
+            sinkOwnerOk = true
+        }
+    }
+    const isSinkCall = sinkName && sinkOwnerOk
     let fmtWriter = blankE()
     let valSym = List<u32>.new()
     defer {
@@ -4310,7 +4555,7 @@ func collectionElemTy(c: BCtx, interner: Interner, iterTy: TyId): TyId {
         }
         const it = c.items[owner.toUsize()]
         const name = interner.resolve(it.nameSym)
-        if !strEq(name, "List") && !strEq(name, "UnmanagedList") {
+        if !isListCollectionName(name) {
             return TY_UNKNOWN
         }
         if c.pool.genericArgCount(iterTy) >= 1 {

@@ -211,7 +211,7 @@ struct FmtScan {
     ok: bool
 }
 
-func scanFmtExpr(src: Str, from: usize): FmtScan {
+func scanFmtExpr(src: Str, from: usize, braceK: u32): FmtScan {
     let j = from
     let braces: i32 = 0
     let parens: i32 = 0
@@ -310,7 +310,15 @@ func scanFmtExpr(src: Str, from: usize): FmtScan {
         }
         if c == b'}' {
             if braces == 0 && parens == 0 && brackets == 0 {
-                return FmtScan { close: j, specAt, ok: true }
+                let run: u32 = 0
+                while j + run.toUsize() < src.len && src[j + run.toUsize()] == b'}' {
+                    run += 1
+                }
+                if run >= braceK {
+                    return FmtScan { close: j, specAt, ok: true }
+                }
+                j += run.toUsize()
+                continue
             }
             if braces > 0 {
                 braces -= 1
@@ -354,15 +362,20 @@ func lexFmtString(
     inout out: List<Token>,
     inout diagCodes: List<u32>,
     inout diagStarts: List<u32>,
-    doubleBrace: bool
+    braceK: u32
 ) ! Alloc {
     const fmtStart = i
-    i += if doubleBrace { 3 } else { 2 }
+    const braceCount = braceK.toUsize()
+    i += braceCount + 1
     let litStart = i
     let kind: TokKind = .FmtStrStart
     let interpolated = false
     while i < src.len {
         const c = src[i]
+        if c == b'\\' && i + 1 < src.len {
+            i += 2
+            continue
+        }
         if c == b'"' {
             if !interpolated && kind == .FmtStrStart {
                 emitFmtSegment(
@@ -394,21 +407,29 @@ func lexFmtString(
             i += 1
             return
         }
-        if !doubleBrace && c == b'{' && i + 1 < src.len && src[i + 1] == b'{' {
+        if braceK == 1 && c == b'{' && i + 1 < src.len && src[i + 1] == b'{' {
             i += 2
             continue
         }
-        if !doubleBrace && c == b'}' && i + 1 < src.len && src[i + 1] == b'}' {
+        if braceK == 1 && c == b'}' && i + 1 < src.len && src[i + 1] == b'}' {
             i += 2
             continue
         }
-        if c == b'}' && !doubleBrace {
+        if c == b'}' && braceK == 1 {
             diagCodes.push(101);
             diagStarts.push(i.toU32())
             i += 1
             continue
         }
-        if c == b'{' && (!doubleBrace || (i + 1 < src.len && src[i + 1] == b'{')) {
+        if c == b'{' {
+            let run: usize = 0
+            while i + run < src.len && src[i + run] == b'{' {
+                run += 1
+            }
+            if run < braceCount {
+                i += run
+                continue
+            }
             emitFmtSegment(
                 inout out,
                 inout interner,
@@ -418,17 +439,21 @@ func lexFmtString(
                 } else {
                     fmtStart
                 },
-                if doubleBrace { i + 2 } else { i + 1 },
+                i + braceCount,
                 kind
             )
-            i += if doubleBrace { 2 } else { 1 }
-            const scan = scanFmtExpr(src, i)
+            i += braceCount
+            const scan = scanFmtExpr(src, i, braceK)
             if !scan.ok {
                 diagCodes.push(101);
                 diagStarts.push(i.toU32())
                 if scan.close < src.len {
-                    let errEnd = if doubleBrace && scan.close + 1 < src.len && src[scan.close + 1] == b'}' {
-                        scan.close + 2
+                    let closeRun: usize = 0
+                    while closeRun < braceCount && scan.close + closeRun < src.len && src[scan.close + closeRun] == b'}' {
+                        closeRun += 1
+                    }
+                    const errEnd = if braceCount > 1 && closeRun == braceCount {
+                        scan.close + braceCount
                     } else {
                         scan.close
                     }
@@ -494,13 +519,9 @@ func lexFmtString(
             } else {
                 scan.close
             }
-            // `$$"..."` holes close with `}}`; the SpecTok covers both
-            // braces so the token stream stays lossless (no byte gaps).
-            let specEnd = if doubleBrace && scan.close + 1 < src.len && src[scan.close + 1] == b'}' {
-                scan.close + 2
-            } else {
-                scan.close + 1
-            }
+            // A K-dollar hole closes with K braces; the SpecTok covers all
+            // K so the token stream stays lossless (no byte gaps).
+            const specEnd = scan.close + braceCount
             emitFmtSegment(
                 inout out,
                 inout interner,
@@ -595,26 +616,25 @@ export func lexLossless(
                 diagStarts.push(start.toU32())
             }
             out.push(Token { kind: .BlockComment, start, len: i - start, sym: 0 })
-        } else if c == b'$' && i + 2 < src.len && src[i + 1] == b'$' && src[i + 2] == b'"' {
-            lexFmtString(
-                src,
-                inout i,
-                inout interner,
-                inout out,
-                inout diagCodes,
-                inout diagStarts,
-                true
-            )
-        } else if c == b'$' && i + 1 < src.len && src[i + 1] == b'"' {
-            lexFmtString(
-                src,
-                inout i,
-                inout interner,
-                inout out,
-                inout diagCodes,
-                inout diagStarts,
-                false
-            )
+        } else if c == b'$' {
+            let run: usize = 0
+            while i + run < src.len && src[i + run] == b'$' {
+                run += 1
+            }
+            if i + run < src.len && src[i + run] == b'"' {
+                lexFmtString(
+                    src,
+                    inout i,
+                    inout interner,
+                    inout out,
+                    inout diagCodes,
+                    inout diagStarts,
+                    run.toU32()
+                )
+            } else {
+                i += 1
+                out.push(Token { kind: .Punct, start, len: 1, sym: 0 })
+            }
         } else if c == b'f' && i + 1 < src.len && src[i + 1] == b'"' {
             lexFmtString(
                 src,
@@ -623,7 +643,7 @@ export func lexLossless(
                 inout out,
                 inout diagCodes,
                 inout diagStarts,
-                false
+                1
             )
         } else if c == b'"' {
             i += 1

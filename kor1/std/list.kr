@@ -292,3 +292,132 @@ export class UnmanagedList<T> {
         ptrSlice<T>(this.ptr, this.count)
     }
 }
+
+// Sprint 52 (v0.07.0): contiguous inline poly storage. Slots are packed
+// `[aligned payload | tag_id]` inline poly values laid out back-to-back;
+// `pushIn` grows through an explicit Arena with zero heap allocation, while
+// `push` grows one heap buffer. `for inout node in list` aliases each slot
+// as a poly value, and `destroy` drops elements LIFO through the synthesized
+// per-interface dispatch table.
+export meta const POLY_LIST_INIT_CAP: usize = 4
+
+export class PolyList<T> {
+    private ptr: T*
+    private count: usize
+    private cap: usize
+    private owns: bool
+
+    export static func new(): PolyList<T> {
+        const p = raw {
+            ptrNull<T>()
+        }
+        return PolyList<T> { ptr: p, count: 0, cap: 0, owns: false }
+    }
+
+    export func len(): usize => this.count
+
+    export inout func clear() {
+        this.count = 0
+    }
+
+    export inout func pushIn(inout arena: Arena, move item: T): bool uses { Alloc.Frame } forbids { Blocking, Unbounded, Foreign } {
+        if this.count == this.cap {
+            const newCap: usize = if this.cap == 0 {
+                POLY_LIST_INIT_CAP
+            } else {
+                this.cap * 2
+            }
+            const opt = arena.allocRaw(newCap * sizeOf<T>(), alignOf<T>())
+            if opt == none {
+                return false
+            }
+            const rawP = opt.unwrap()
+            const newPtr = raw {
+                ptrCast<T>(rawP)
+            }
+            for i in 0..this.count {
+                const oldVal = raw {
+                    ptrRead(ptrAdd(this.ptr, i))
+                }
+                raw {
+                    ptrWrite(ptrAdd(newPtr, i), oldVal)
+                }
+            }
+            if this.owns && this.cap > 0 {
+                raw {
+                    kor_rt_free(
+                        ptrCast<u8>(this.ptr),
+                        this.cap * sizeOf<T>(),
+                        alignOf<T>()
+                    )
+                }
+            }
+            this.ptr = newPtr
+            this.cap = newCap
+            this.owns = false
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), move item)
+        }
+        this.count += 1
+        return true
+    }
+
+    export inout func push(move item: T) ! Alloc {
+        if this.count == this.cap {
+            const newCap: usize = if this.cap == 0 {
+                POLY_LIST_INIT_CAP
+            } else {
+                this.cap * 2
+            }
+            const newRaw = raw {
+                kor_rt_alloc(newCap * sizeOf<T>(), alignOf<T>())
+            }
+            const newPtr = raw {
+                ptrCast<T>(newRaw)
+            }
+            for i in 0..this.count {
+                const oldVal = raw {
+                    ptrRead(ptrAdd(this.ptr, i))
+                }
+                raw {
+                    ptrWrite(ptrAdd(newPtr, i), oldVal)
+                }
+            }
+            if this.owns && this.cap > 0 {
+                raw {
+                    kor_rt_free(
+                        ptrCast<u8>(this.ptr),
+                        this.cap * sizeOf<T>(),
+                        alignOf<T>()
+                    )
+                }
+            }
+            this.ptr = newPtr
+            this.cap = newCap
+            this.owns = true
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), move item)
+        }
+        this.count += 1
+    }
+
+    destroy {
+        if this.owns && this.cap > 0 {
+            raw {
+                kor_rt_free(
+                    ptrCast<u8>(this.ptr),
+                    this.cap * sizeOf<T>(),
+                    alignOf<T>()
+                )
+            }
+        }
+        this.ptr = raw {
+            ptrNull<T>()
+        }
+        this.count = 0
+        this.cap = 0
+        this.owns = false
+    }
+}
