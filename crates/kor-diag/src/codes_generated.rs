@@ -133,6 +133,20 @@ pub enum DiagCode {
     InvalidExternSignature,
     /// E0512 (RFC-0011): Raw pointer intrinsic requires a raw pointer type ('T*') with compatible target type.
     InvalidPointerOp,
+    /// E0274 (RFC-0002): Effect or property use violates the declared 'forbids' or 'pure' contract (with causal chain).
+    EffectPropertyForbidden,
+    /// E0275 (RFC-0002): An empty 'uses {}' effect set is forbidden; use a pure or legacy declaration instead.
+    EmptyUsesForbidden,
+    /// E0276 (RFC-0002): Unknown effect or property name, or a trust declaration that widens the maximal set.
+    InvalidEffectOrProperty,
+    /// E0277 (RFC-0002): An effect outside the provided family of the enclosing 'with' handler.
+    WithFamilyCapabilityDenied,
+    /// E0325 (RFC-0004): A value struct cannot declare a destructor; 'destroy' requires a linear class.
+    DestroyOnValueStruct,
+    /// E0365 (RFC-0003): A pointer, slice, or region-allocated value escapes the 'with' allocation scope.
+    RegionEscapeViolation,
+    /// E0573 (RFC-0013): Public module effect expansion exceeds the declared module or workspace capability ceiling.
+    PublicEffectExpansion,
 }
 
 #[rustfmt::skip]
@@ -202,6 +216,13 @@ impl DiagCode {
             Self::RawOperationRequiresRawContext => "E0510",
             Self::InvalidExternSignature => "E0511",
             Self::InvalidPointerOp => "E0512",
+            Self::EffectPropertyForbidden => "E0274",
+            Self::EmptyUsesForbidden => "E0275",
+            Self::InvalidEffectOrProperty => "E0276",
+            Self::WithFamilyCapabilityDenied => "E0277",
+            Self::DestroyOnValueStruct => "E0325",
+            Self::RegionEscapeViolation => "E0365",
+            Self::PublicEffectExpansion => "E0573",
         }
     }
 
@@ -270,6 +291,13 @@ impl DiagCode {
             Self::RawOperationRequiresRawContext => "RFC-0011",
             Self::InvalidExternSignature => "RFC-0011",
             Self::InvalidPointerOp => "RFC-0011",
+            Self::EffectPropertyForbidden => "RFC-0002",
+            Self::EmptyUsesForbidden => "RFC-0002",
+            Self::InvalidEffectOrProperty => "RFC-0002",
+            Self::WithFamilyCapabilityDenied => "RFC-0002",
+            Self::DestroyOnValueStruct => "RFC-0004",
+            Self::RegionEscapeViolation => "RFC-0003",
+            Self::PublicEffectExpansion => "RFC-0013",
         }
     }
 
@@ -338,6 +366,13 @@ impl DiagCode {
             Self::RawOperationRequiresRawContext => "Calling a 'raw' function, 'raw extern' FFI symbol, or raw pointer intrinsic requires a 'raw { ... }' block or 'raw func'.",
             Self::InvalidExternSignature => "'raw extern \"C\"' parameters and return type must be C-ABI compatible (primitives or raw pointers).",
             Self::InvalidPointerOp => "Raw pointer intrinsic requires a raw pointer type ('T*') with compatible target type.",
+            Self::EffectPropertyForbidden => "Effect or property use violates the declared 'forbids' or 'pure' contract (with causal chain).",
+            Self::EmptyUsesForbidden => "An empty 'uses {}' effect set is forbidden; use a pure or legacy declaration instead.",
+            Self::InvalidEffectOrProperty => "Unknown effect or property name, or a trust declaration that widens the maximal set.",
+            Self::WithFamilyCapabilityDenied => "An effect outside the provided family of the enclosing 'with' handler.",
+            Self::DestroyOnValueStruct => "A value struct cannot declare a destructor; 'destroy' requires a linear class.",
+            Self::RegionEscapeViolation => "A pointer, slice, or region-allocated value escapes the 'with' allocation scope.",
+            Self::PublicEffectExpansion => "Public module effect expansion exceeds the declared module or workspace capability ceiling.",
         }
     }
 
@@ -406,11 +441,18 @@ impl DiagCode {
             Self::RawOperationRequiresRawContext => Severity::Error,
             Self::InvalidExternSignature => Severity::Error,
             Self::InvalidPointerOp => Severity::Error,
+            Self::EffectPropertyForbidden => Severity::Error,
+            Self::EmptyUsesForbidden => Severity::Error,
+            Self::InvalidEffectOrProperty => Severity::Error,
+            Self::WithFamilyCapabilityDenied => Severity::Error,
+            Self::DestroyOnValueStruct => Severity::Error,
+            Self::RegionEscapeViolation => Severity::Error,
+            Self::PublicEffectExpansion => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -478,6 +520,13 @@ impl DiagCode {
             "E0510" => Some(Self::RawOperationRequiresRawContext),
             "E0511" => Some(Self::InvalidExternSignature),
             "E0512" => Some(Self::InvalidPointerOp),
+            "E0274" => Some(Self::EffectPropertyForbidden),
+            "E0275" => Some(Self::EmptyUsesForbidden),
+            "E0276" => Some(Self::InvalidEffectOrProperty),
+            "E0277" => Some(Self::WithFamilyCapabilityDenied),
+            "E0325" => Some(Self::DestroyOnValueStruct),
+            "E0365" => Some(Self::RegionEscapeViolation),
+            "E0573" => Some(Self::PublicEffectExpansion),
             _ => None,
         }
     }
