@@ -2,8 +2,7 @@
 module syntax.builder
 
 import std.list { List }
-import syntax.kind { TokKind, NF_GHOST, NO_NODE, NodeKind, SyntaxNode, Token }
-import syntax.tree { SyntaxTree }
+import syntax.kind { NF_GHOST, NO_NODE, NodeKind, SyntaxNode }
 
 export meta const EV_START: u8 = 0
 export meta const EV_FINISH: u8 = 1
@@ -89,8 +88,15 @@ export class TreeBuilder {
     // wrappers materialize outermost-first around their checkpoint subtree,
     // consumed wrapper starts are tombstoned, and parent/child/sibling links
     // are bound in O(1) per node through the open-stack frames.
-    export move func finish(toks: List<Token>): SyntaxTree ! Alloc {
-        let nodes = List<SyntaxNode>.withCapacity(this.evKind.len())
+    // Sprint 50: append the grounded node arena and parser diagnostics into
+    // caller-owned lists so parallel parse workers can return a plain struct
+    // slot without building a SyntaxTree wrapper.
+    export move func finishInto(
+        tokLen: usize,
+        inout nodes: List<SyntaxNode>,
+        inout outCodes: List<u32>,
+        inout outStarts: List<u32>
+    ): i32 ! Alloc {
         let openStk = List<u32>.new()
         let lastChild = List<u32>.new()
         let depth: usize = 0
@@ -222,8 +228,8 @@ export class TreeBuilder {
             const top2 = depth - 1
             const nodeId2 = openStk.asSlice()[top2]
             const rec2 = nodes.asSlice()[nodeId2.toUsize()]
-            const count2 = if toks.len() >= rec2.firstTok {
-                toks.len() - rec2.firstTok
+            const count2 = if tokLen >= rec2.firstTok {
+                tokLen - rec2.firstTok
             } else {
                 0
             }
@@ -253,22 +259,20 @@ export class TreeBuilder {
         }
         (move openStk).free()
         (move lastChild).free()
-        const dc = move this.diagCodes
-        const ds = move this.diagStarts
-        const ec = this.errorCount + 0 // + 0 forces materialization (plain field loads into struct literals are dropped by the gen12 kir backend)
+        for di in 0..this.diagCodes.len() {
+            outCodes.push(this.diagCodes.asSlice()[di])
+            outStarts.push(this.diagStarts.asSlice()[di])
+        }
+        const ec = this.errorCount + 0
+        (move this.diagCodes).free()
+        (move this.diagStarts).free()
         (move this.evKind).free()
         (move this.evNodeKind).free()
         (move this.evTok).free()
         (move this.evFwd).free()
         (move this.evFlags).free()
         consume(move this)
-        return SyntaxTree {
-            tokens: move toks,
-            nodes: move nodes,
-            errorCount: ec,
-            diagCodes: move dc,
-            diagStarts: move ds
-        }
+        return ec
     }
     export move func free() {
         (move this.evKind).free()

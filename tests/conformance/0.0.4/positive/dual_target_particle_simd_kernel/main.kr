@@ -1,0 +1,119 @@
+// #expect_result(42)
+@profile(.native)
+module main
+
+import sys.simd { Simd }
+
+// Sprint 50 flagship conformance lock: same single-source kernel surface as
+// examples/flagship_sim/kernel.kr (Simd<f32,4> step, fallible body step,
+// pure string switch, destroy-bearing SimWorld handle).
+
+@kabi
+export struct SimBody {
+    export x: f32
+    export y: f32
+    export vx: f32
+    export vy: f32
+    export mass: f32
+    export flags: u32
+}
+
+@kabi
+export enum SimErr: i32 {
+    InvalidDt = 1,
+    Overflow = 2
+}
+
+@kabi
+export class SimWorld {
+    steps: i64
+    destroyed: i64
+
+    export init() {
+        this.steps = 0
+        this.destroyed = 0
+    }
+
+    export inout func record(): i64 {
+        this.steps += 1
+        return this.steps
+    }
+
+    export func stepCount(): i64 => this.steps
+
+    export func destroyCount(): i64 => this.destroyed
+
+    destroy {
+        this.destroyed += 1
+    }
+}
+
+@kabi
+export func stepSimd4(b: SimBody, dt: f32): SimBody forbids { Blocking, Unbounded, Foreign } {
+    const pos = Simd<f32, 4>.splat(0.0).replace(0, b.x).replace(1, b.y).replace(2, b.vx).replace(3, b.vy)
+    const vel = Simd<f32, 4>.splat(0.0).replace(0, b.vx).replace(1, b.vy).replace(2, 0.0).replace(3, 0.0)
+    const moved = pos + vel * Simd<f32, 4>.splat(dt)
+    let out = b
+    out.x = moved.extract(0)
+    out.y = moved.extract(1)
+    return out
+}
+
+@kabi
+export func stepBody(inout b: SimBody, dt: f32): i32 ! SimErr {
+    if dt <= 0.0 || b.mass <= 0.0 {
+        throw SimErr.InvalidDt
+    }
+    const eff = dt / b.mass
+    const nx = b.x + b.vx * eff
+    const ny = b.y + b.vy * eff
+    if nx > 1000000.0 || nx < -1000000.0 || ny > 1000000.0 || ny < -1000000.0 {
+        throw SimErr.Overflow
+    }
+    b.x = nx
+    b.y = ny
+    b.flags += 1
+    return b.flags.toI32()
+}
+
+@kabi
+export pure func tagWeight(tag: str): i64 => switch tag {
+    "player" => 10,
+    "boss", "elite" => 25,
+    _ => 1
+}
+
+@kabi
+export func world_new(): SimWorld => SimWorld()
+
+@kabi
+export func world_record(inout w: SimWorld): i64 => w.record()
+
+@kabi
+export func world_steps(inout w: SimWorld): i64 => w.stepCount()
+
+@kabi
+export func world_destroyed(inout w: SimWorld): i64 => w.destroyCount()
+
+func main(): i32 ! Alloc {
+    let b = SimBody { x: 1.0, y: 2.0, vx: 3.0, vy: 4.0, mass: 2.0, flags: 0 }
+    const moved = stepSimd4(b, 0.5)
+    if moved.x != 2.5 || moved.y != 4.0 {
+        return -1
+    }
+    const flags = stepBody(b, 0.5) catch (e) => switch e {
+        .InvalidDt => -2,
+        .Overflow => -3
+    }
+    if flags != 1 || b.x != 1.75 || b.y != 3.0 {
+        return -4
+    }
+    if tagWeight("player") != 10 || tagWeight("boss") != 25 || tagWeight("elite") != 25 || tagWeight("npc") != 1 {
+        return -5
+    }
+    let w = SimWorld()
+    if world_record(w) != 1 || world_steps(w) != 1 || world_destroyed(w) != 0 {
+        return -6
+    }
+    return 42
+}

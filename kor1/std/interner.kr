@@ -11,9 +11,7 @@ export struct InternEntry {
 
 func zeroBuckets(cap: usize): List<u32> ! Alloc {
     let buckets = List<u32>.withCapacity(cap)
-    for i in 0..cap {
-        buckets.push(0)
-    }
+    buckets.fillBytes(cap, 0)
     return move buckets
 }
 
@@ -29,6 +27,15 @@ export linear class Interner {
         }
     }
     export func len(): usize => this.entries.len()
+    export func entryCount(): usize => this.entries.len()
+    export func entryAt(i: usize): Str {
+        const entries = this.entries.asSlice()
+        if i >= entries.len {
+            return ""
+        }
+        const e = entries[i]
+        return this.bytes.asSlice()[e.start..e.start + e.len]
+    }
     export func resolve(id: u32): Str {
         const idx = id.toUsize()
         const entries = this.entries.asSlice()
@@ -38,22 +45,54 @@ export linear class Interner {
         const e = entries[idx]
         return this.bytes.asSlice()[e.start..e.start + e.len]
     }
+    // Sprint 50: hash once, probe inline and compare bytes directly (no
+    // slice construction or strEq helper call on the hot lookup path).
     export inout func intern(s: Str): u32 ! Alloc {
-        const found = this.find(s)
-        if found != 0 {
-            return found - 1
+        let h: u64 = 14695981039346656037
+        let hi: usize = 0
+        while hi < s.len {
+            h = (h ^ s[hi].toU64()) *% 1099511628211
+            hi += 1
+        }
+        let probe = (h % this.buckets.len().toU64()).toUsize()
+        const b0 = this.buckets.asSlice()
+        const e0 = this.entries.asSlice()
+        const by0 = this.bytes.asSlice()
+        loop {
+            const tag = b0[probe]
+            if tag == 0 {
+                break
+            }
+            const e = e0[tag.toUsize() - 1]
+            if e.len == s.len {
+                let eq = true
+                let k: usize = 0
+                while k < e.len {
+                    if by0[e.start + k] != s[k] {
+                        eq = false
+                        break
+                    }
+                    k += 1
+                }
+                if eq {
+                    return tag - 1
+                }
+            }
+            probe = (probe + 1) % this.buckets.len().toUsize()
         }
         if (this.entries.len() + 1) * 10 >= this.buckets.len() * 7 {
             this.rehash(this.buckets.len() * 2)
         }
         const start = this.bytes.len()
-        for i in 0..s.len {
-            this.bytes.push(s[i])
-        }
+        this.bytes.appendSlice(s)
         this.entries.push(InternEntry { start, len: s.len })
         const tag = this.entries.len().toU32()
-        const slot = this.findEmptySlot(hashFnv1a(s))
-        const _ = this.buckets.set(slot, tag)
+        const b1 = this.buckets.asSlice()
+        let slot2 = (h % this.buckets.len().toU64()).toUsize()
+        while b1[slot2] != 0 {
+            slot2 = (slot2 + 1) % this.buckets.len().toUsize()
+        }
+        const _ = this.buckets.set(slot2, tag)
         return tag - 1
     }
     func find(s: Str): u32 {

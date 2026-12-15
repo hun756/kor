@@ -169,6 +169,7 @@ import kir.drop {
 }
 
 import kir.emit {
+    stringSliceView,
     addLambda,
     allocDeclSlot,
     allocKirSlot,
@@ -8973,48 +8974,202 @@ func lowerTrapBuiltin(
     return valE(voidOf(c), c.voidVal)
 }
 
-// Sprint 45: String content view for cross equality — mirrors
-// std.string.String.asStr layout (buf u8[16] @0, len u32 @16,
-// cap u32 @20; cap > SSO_CAP means buf holds a heap pointer).
-meta const STRX_SSO_CAP: u32 = 16
+meta const CG_ATOMIC: u32 = 1
+meta const CG_SIMD: u32 = 2
+meta const CG_STR: u32 = 4
+meta const CG_SINK: u32 = 8
+meta const CG_JSON: u32 = 16
+meta const CG_JSON_READ: u32 = 32
+meta const CG_TRUNC: u32 = 64
+meta const CG_UNWRAP: u32 = 128
+meta const CG_AS_SLICE: u32 = 256
+meta const CG_LEN: u32 = 512
+meta const CG_PTR: u32 = 1024
+meta const CG_BYTES: u32 = 2048
 
-func stringSliceView(inout m: KirModule, inout c: LCtx, recv: u32): u32 ! Alloc {
-    let ptrTy = internPtr(inout m, u8Of(c), false)
-    let lenPtr = fieldPtr(inout m, inout c, recv, 1, true)
-    let capPtr = fieldPtr(inout m, inout c, recv, 2, true)
-    let bufPtr = fieldPtr(inout m, inout c, recv, 0, true)
-    let lenV = memLoad(inout m, inout c, lenPtr, scalarOf(c, KTY_U32))
-    let capV = memLoad(inout m, inout c, capPtr, scalarOf(c, KTY_U32))
-    let bufAddr: u32 = if valueType(m, bufPtr) != ptrTy {
-        castPtr(inout m, inout c, bufPtr, ptrTy)
-    } else {
-        bufPtr
+// Sprint 50: one length/leading-byte dispatch replaces the ~49 strEq calls
+// that guarded the method-call intercepts for every method call.
+func callGateMask(name: Str): u32 {
+    const n = name.len
+    if n == 0 {
+        return 0
     }
-    let bufPtrTy = internPtr(inout m, ptrTy, false)
-    let bufPtr2: u32 = if valueType(m, bufAddr) != bufPtrTy {
-        castPtr(inout m, inout c, bufAddr, bufPtrTy)
-    } else {
-        bufAddr
+    let m: u32 = 0
+    switch name[0] {
+        b'a' => {
+            switch n {
+                3 => {
+                    if strEq(name, "abs") { m = m | CG_SIMD }
+                }
+                6 => {
+                    if strEq(name, "append") { m = m | CG_SINK }
+                }
+                7 => {
+                    if strEq(name, "asBytes") { m = m | CG_BYTES | CG_STR }
+                    if strEq(name, "asSlice") { m = m | CG_AS_SLICE }
+                }
+                _ => {}
+            }
+        }
+        b'b' => {
+            switch n {
+                5 => {
+                    if strEq(name, "bytes") { m = m | CG_BYTES }
+                }
+                7 => {
+                    if strEq(name, "bitmask") { m = m | CG_SIMD }
+                }
+                _ => {}
+            }
+        }
+        b'c' => {
+            switch n {
+                5 => {
+                    if name[2] == b'p' && (strEq(name, "cmpEq") || strEq(name, "cmpNe") || strEq(name, "cmpLt") || strEq(name, "cmpLe") || strEq(name, "cmpGt") || strEq(name, "cmpGe")) { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "contains") { m = m | CG_STR }
+                }
+                15 => {
+                    if strEq(name, "compareExchange") { m = m | CG_ATOMIC }
+                }
+                _ => {}
+            }
+        }
+        b'e' => {
+            switch n {
+                7 => {
+                    if strEq(name, "extract") { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "endsWith") { m = m | CG_STR }
+                }
+                17 => {
+                    if strEq(name, "eqIgnoreAsciiCase") { m = m | CG_STR }
+                }
+                _ => {}
+            }
+        }
+        b'f' => {
+            switch n {
+                3 => {
+                    if strEq(name, "fma") { m = m | CG_SIMD }
+                }
+                7 => {
+                    if strEq(name, "fetchOr") { m = m | CG_ATOMIC }
+                }
+                8 => {
+                    if name[3] == b'c' && (strEq(name, "fetchAdd") || strEq(name, "fetchSub") || strEq(name, "fetchAnd") || strEq(name, "fetchXor")) { m = m | CG_ATOMIC }
+                    if name[3] == b'd' && strEq(name, "findByte") { m = m | CG_STR }
+                    if name[3] == b'm' && strEq(name, "fromJson") { m = m | CG_JSON_READ }
+                }
+                14 => {
+                    if strEq(name, "fromJsonReader") { m = m | CG_JSON_READ }
+                }
+                _ => {}
+            }
+        }
+        b'i' => {
+            if n == 7 && strEq(name, "isEmpty") { m = m | CG_STR }
+        }
+        b'l' => {
+            switch n {
+                3 => {
+                    if strEq(name, "len") { m = m | CG_LEN }
+                }
+                4 => {
+                    if strEq(name, "load") { m = m | CG_ATOMIC | CG_SIMD }
+                }
+                5 => {
+                    if strEq(name, "lanes") { m = m | CG_SIMD }
+                }
+                13 => {
+                    if strEq(name, "loadUnaligned") { m = m | CG_SIMD }
+                }
+                _ => {}
+            }
+        }
+        b'm' => {
+            if n == 3 && (strEq(name, "min") || strEq(name, "max")) { m = m | CG_SIMD }
+        }
+        b'p' => {
+            if n == 3 && strEq(name, "ptr") { m = m | CG_PTR }
+        }
+        b'r' => {
+            switch n {
+                7 => {
+                    if strEq(name, "replace") { m = m | CG_SIMD }
+                }
+                9 => {
+                    if name[6] == b'S' || name[6] == b'M' {
+                        if strEq(name, "reduceSum") || strEq(name, "reduceMin") || strEq(name, "reduceMax") { m = m | CG_SIMD }
+                    }
+                }
+                _ => {}
+            }
+        }
+        b's' => {
+            switch n {
+                4 => {
+                    if strEq(name, "swap") { m = m | CG_ATOMIC }
+                    if strEq(name, "sqrt") { m = m | CG_SIMD }
+                }
+                5 => {
+                    if name[1] == b't' {
+                        if strEq(name, "store") { m = m | CG_ATOMIC | CG_SIMD }
+                    } else if name[1] == b'p' && strEq(name, "splat") {
+                        m = m | CG_SIMD
+                    }
+                }
+                6 => {
+                    if strEq(name, "select") { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "shuffle4") { m = m | CG_SIMD }
+                }
+                10 => {
+                    if strEq(name, "startsWith") || strEq(name, "sliceBytes") { m = m | CG_STR }
+                }
+                _ => {}
+            }
+        }
+        b't' => {
+            switch n {
+                4 => {
+                    if strEq(name, "trim") { m = m | CG_STR }
+                }
+                6 => {
+                    if strEq(name, "toJson") { m = m | CG_JSON }
+                }
+                10 => {
+                    if strEq(name, "truncToI32") { m = m | CG_TRUNC }
+                }
+                _ => {}
+            }
+        }
+        b'u' => {
+            if n == 6 && strEq(name, "unwrap") { m = m | CG_UNWRAP }
+        }
+        b'w' => {
+            switch n {
+                5 => {
+                    if strEq(name, "write") { m = m | CG_SINK }
+                }
+                8 => {
+                    if strEq(name, "writeFmt") { m = m | CG_SINK }
+                }
+                9 => {
+                    if strEq(name, "writeJson") { m = m | CG_JSON }
+                }
+                _ => {}
+            }
+        }
+        b'z' => {
+            if n == 4 && strEq(name, "zero") { m = m | CG_SIMD }
+        }
+        _ => {}
     }
-    let heapP = memLoad(inout m, inout c, bufPtr2, ptrTy)
-    let isHeap = cmpOp(inout m, inout c, KOP_CMP_SGT, capV, constInt(inout m, inout c, scalarOf(c, KTY_U32), STRX_SSO_CAP.toU64(), 0))
-    const st0 = c.state
-    const scope = bindScope(c)
-    const thenReg = beginStateRegion(inout m, inout c)
-    setResults2(inout m, thenReg, heapP, c.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.state = st0
-    const elseReg = beginStateRegion(inout m, inout c)
-    setResults2(inout m, elseReg, bufAddr, c.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.state = st0
-    const g = gammaTy(inout m, inout c, isHeap, st0, thenReg, elseReg, ptrTy)
-    c.state = valOf(inout m, g, 1)
-    let dataPtr = valOf(inout m, g, 0)
-    let lenE = coerce(inout m, inout c, valE(scalarOf(c, KTY_U32), lenV), usizeOf(c))
-    return sliceMake(inout m, inout c, dataPtr, lenE.v, u8Of(c), false)
+    return m
 }
 
 func lowerCallNode(
@@ -9040,12 +9195,14 @@ func lowerCallNode(
         if callee.sym == interner.intern("super") {
             return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv)
         }
-        const tag = castTag(interner.resolve(callee.member))
+        const gateName = interner.resolve(callee.member)
+        const gateMask = callGateMask(gateName)
+        const tag = castTag(gateName)
         if tag != NO_TY {
             const target = scalarOf(c, tag)
             return valE(target, coerce(inout m, inout c, callee, target))
         }
-        if strEq(interner.resolve(callee.member), "truncToI32") {
+        if (gateMask & CG_TRUNC) != 0 {
             return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
         }
         // Sprint 37: Option::unwrap() is a builtin with no item method;
@@ -9054,7 +9211,7 @@ func lowerCallNode(
         // itself when the walked callee type is vague (annotated or
         // call-result receivers), and a place receiver is loaded —
         // the none arm now traps with file:line:col diagnostics.
-        if strEq(interner.resolve(callee.member), "unwrap") {
+        if (gateMask & CG_UNWRAP) != 0 {
             let optTyU: u32 = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_OPTION {
                 callee.ty
             } else if callee.placeTy != NO_TY && typeTagOf(m, callee.placeTy) == KTY_OPTION {
@@ -9093,10 +9250,10 @@ func lowerCallNode(
         // found no item, and returned an empty zero slice.
         if callee.ty != NO_TY && (argListId == NO_NODE || firstChildOf(mv.nodes, argListId) == NO_NODE) {
             let recvTag = typeTagOf(m, callee.ty)
-            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "asSlice") {
+            if recvTag == KTY_SLICE && (gateMask & CG_AS_SLICE) != 0 {
                 return callee
             }
-            if recvTag == KTY_ARRAY && strEq(interner.resolve(callee.member), "asSlice") {
+            if recvTag == KTY_ARRAY && (gateMask & CG_AS_SLICE) != 0 {
                 let elemA = arrayElemOf(m, callee.ty)
                 let lenA = constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, callee.ty), 0)
                 let slTyA = internSlice(inout m, elemA, callee.placeMut)
@@ -9105,7 +9262,7 @@ func lowerCallNode(
                     sliceMake(inout m, inout c, callee.v, lenA, elemA, callee.placeMut)
                 )
             }
-            if recvTag == KTY_ARRAY && strEq(interner.resolve(callee.member), "len") {
+            if recvTag == KTY_ARRAY && (gateMask & CG_LEN) != 0 {
                 return valE(
                     usizeOf(c),
                     constInt(
@@ -9117,10 +9274,10 @@ func lowerCallNode(
                     )
                 )
             }
-            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "len") {
+            if recvTag == KTY_SLICE && (gateMask & CG_LEN) != 0 {
                 return valE(usizeOf(c), sliceLen(inout m, inout c, callee.v))
             }
-            if recvTag == KTY_SLICE && strEq(interner.resolve(callee.member), "ptr") {
+            if recvTag == KTY_SLICE && (gateMask & CG_PTR) != 0 {
                 let pty = internPtr(
                     inout m,
                     sliceElemOf(m, callee.ty),
@@ -9130,7 +9287,7 @@ func lowerCallNode(
             }
             // Sprint 36: `.bytes` / `.asBytes` on a u8 slice (incl. `str`)
             // is the slice value itself.
-            if recvTag == KTY_SLICE && sliceElemOf(m, callee.ty) == u8Of(c) && (strEq(interner.resolve(callee.member), "bytes") || strEq(interner.resolve(callee.member), "asBytes")) {
+            if recvTag == KTY_SLICE && sliceElemOf(m, callee.ty) == u8Of(c) && (gateMask & CG_BYTES) != 0 {
                 return valE(callee.ty, callee.v)
             }
         }
@@ -9141,8 +9298,7 @@ func lowerCallNode(
         // Perf: owner resolution interns a mangled-name segment, so it
         // only runs for calls whose member name is an Atomic method
         // name (the overwhelming majority of method calls skip it).
-        let gateName = interner.resolve(callee.member)
-        let atomicish = strEq(gateName, "load") || strEq(gateName, "store") || strEq(gateName, "fetchAdd") || strEq(gateName, "fetchSub") || strEq(gateName, "fetchAnd") || strEq(gateName, "fetchOr") || strEq(gateName, "fetchXor") || strEq(gateName, "swap") || strEq(gateName, "compareExchange")
+        const atomicish = (gateMask & CG_ATOMIC) != 0
         let recvTyA: u32 = callee.ty
         if recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_PTR {
             recvTyA = pointeeOf(m, recvTyA)
@@ -9159,21 +9315,21 @@ func lowerCallNode(
         // Sprint 34: SIMD method intercepts (sys.simd owner). The
         // receiver KIR type is KTY_SIMD itself, so the tag check plus
         // the member-name prefilter is the whole gate.
-        let simdish = strEq(gateName, "splat") || strEq(gateName, "zero") || strEq(gateName, "load") || strEq(gateName, "loadUnaligned") || strEq(gateName, "store") || strEq(gateName, "abs") || strEq(gateName, "sqrt") || strEq(gateName, "min") || strEq(gateName, "max") || strEq(gateName, "fma") || strEq(gateName, "cmpEq") || strEq(gateName, "cmpNe") || strEq(gateName, "cmpLt") || strEq(gateName, "cmpLe") || strEq(gateName, "cmpGt") || strEq(gateName, "cmpGe") || strEq(gateName, "select") || strEq(gateName, "bitmask") || strEq(gateName, "extract") || strEq(gateName, "replace") || strEq(gateName, "reduceSum") || strEq(gateName, "reduceMin") || strEq(gateName, "reduceMax") || strEq(gateName, "shuffle4") || strEq(gateName, "lanes")
+        const simdish = (gateMask & CG_SIMD) != 0
         if simdish && c.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
             return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
         }
         // Sprint 36: `str`/`Str` builtin method intercepts. The KIR
         // receiver type is a u8 slice for both, so the tag + element
         // check plus the member-name prefilter is the whole gate.
-        let strish = strEq(gateName, "startsWith") || strEq(gateName, "endsWith") || strEq(gateName, "contains") || strEq(gateName, "eqIgnoreAsciiCase") || strEq(gateName, "trim") || strEq(gateName, "findByte") || strEq(gateName, "sliceBytes") || strEq(gateName, "isEmpty") || strEq(gateName, "asBytes")
+        const strish = (gateMask & CG_STR) != 0
         if strish && recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_SLICE && sliceElemOf(m, recvTyA) == u8Of(c) {
             return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
         }
         // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams
         // the interpolation into the receiver (zero allocation) instead
         // of materializing a String argument first.
-        let sinkish = (strEq(gateName, "write") || strEq(gateName, "append") || strEq(gateName, "writeFmt")) && argListId != NO_NODE
+        const sinkish = (gateMask & CG_SINK) != 0 && argListId != NO_NODE
         if sinkish {
             let aIds = List<u32>.new()
             defer {
@@ -9195,7 +9351,7 @@ func lowerCallNode(
             }
         }
         // Sprint 37: @derive(Json) writeJson/toJson intercepts.
-        let jsonish = strEq(gateName, "writeJson") || strEq(gateName, "toJson")
+        const jsonish = (gateMask & CG_JSON) != 0
         if jsonish && callee.placeId != TY_NONE {
             let ownJ = deriveOwnerOf(c, callee.placeId)
             if ownJ != NO_ITEM && ownJ.toUsize() < c.items.len && (c.items[ownJ.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
@@ -9275,7 +9431,7 @@ func lowerCallNode(
             }
         }
         // Sprint 37: @derive(Json) fromJson/fromJsonReader intercepts.
-        let jsonReadish = strEq(gateName, "fromJson") || strEq(gateName, "fromJsonReader")
+        const jsonReadish = (gateMask & CG_JSON_READ) != 0
         if jsonReadish {
             let ownR0 = deriveOwnerOf(c, callee.placeId)
             let ownR = if ownR0 != NO_ITEM {

@@ -852,8 +852,8 @@ func optJobsOf(m: KirModule): u32 ! Alloc {
         return 1
     }
     let autoJobs: u32 = cpuCount()
-    if autoJobs > 8 {
-        autoJobs = 8
+    if autoJobs > 16 {
+        autoJobs = 16
     }
     if autoJobs == 0 {
         autoJobs = 1
@@ -1052,6 +1052,131 @@ func optNameHasMark(name: Str, markSym: u32, interner: Interner): bool {
         }
     }
     return false
+}
+
+export class OptDceShared {
+    export m: KirModule
+    export useFlag: List<u32>
+    export nodeDead: List<u32>
+    export nodeUseStart: List<u32>
+    export nodeUses: List<u32>
+    export regionCount: u32
+    export nodeCount: u32
+    export valueCount: u32
+    export nextRegion: Atomic<u32>
+    export nextNode: Atomic<u32>
+
+    export move func detach() {
+        consume(move this)
+    }
+}
+
+func optDceCountWorker(inout s: OptDceShared) ! Thread + Alloc {
+    const m2 = s.m
+    let flags = s.useFlag
+    const starts = s.nodeUseStart.asSlice()
+    const uses = s.nodeUses.asSlice()
+    const dead = s.nodeDead.asSlice()
+    const regions = m2.regions.asSlice()
+    const rnodes = m2.regionNodes.asSlice()
+    const rresults = m2.regionResults.asSlice()
+    const vcount = s.valueCount
+    loop {
+        const base = s.nextRegion.fetchAdd(8, Ordering.Relaxed)
+        if base >= s.regionCount {
+            break
+        }
+        const end = base + 8
+        const hi = if end > s.regionCount { s.regionCount } else { end }
+        let r = base.toUsize()
+        while r < hi.toUsize() {
+            const rr = regions[r]
+            let k: usize = 0
+            while k < rr.nodeCount.toUsize() {
+                const nd = rnodes[rr.nodeStart.toUsize() + k]
+                if dead[nd.toUsize()] == 0 {
+                    const u0 = starts[nd.toUsize()].toUsize()
+                    const u1 = starts[nd.toUsize() + 1].toUsize()
+                    let oi = u0
+                    while oi < u1 {
+                        const ov = uses[oi]
+                        if ov < vcount {
+                            const _ = flags.set(ov.toUsize(), 1)
+                        }
+                        oi += 1
+                    }
+                }
+                k += 1
+            }
+            let k2: usize = 0
+            while k2 < rr.resultCount.toUsize() {
+                const ov = rresults[rr.resultStart.toUsize() + k2]
+                if ov < vcount {
+                    const _ = flags.set(ov.toUsize(), 1)
+                }
+                k2 += 1
+            }
+            r += 1
+        }
+    }
+}
+
+func optDceMarkWorker(inout s: OptDceShared) ! Thread + Alloc {
+    const m2 = s.m
+    const flags = s.useFlag.asSlice()
+    let deadList = s.nodeDead
+    const dead = s.nodeDead.asSlice()
+    const nodes = m2.nodes.asSlice()
+    const nresults = m2.nodeResults.asSlice()
+    const vcount = s.valueCount
+    loop {
+        const base = s.nextNode.fetchAdd(64, Ordering.Relaxed)
+        if base >= s.nodeCount {
+            break
+        }
+        const end = base + 64
+        const hi = if end > s.nodeCount { s.nodeCount } else { end }
+        let nd = base.toUsize()
+        while nd < hi.toUsize() {
+            if dead[nd] == 0 {
+                const n = nodes[nd]
+                if isPureSafeOp(n.op) {
+                    let allUnused = true
+                    let k: usize = 0
+                    while k < n.resultCount.toUsize() {
+                        const rv = nresults[n.resultStart.toUsize() + k]
+                        if rv < vcount && flags[rv.toUsize()] != 0 {
+                            allUnused = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if allUnused {
+                        const _ = deadList.set(nd, 1)
+                    }
+                }
+            }
+            nd += 1
+        }
+    }
+}
+
+func optSpawnDceCount(inout s: OptDceShared, n: u32) ! Thread + Alloc {
+    if n == 0 {
+        return
+    }
+    let h = Thread.spawn(optDceCountWorker, s)
+    optSpawnDceCount(inout s, n - 1)
+    const _ = (move h).join()
+}
+
+func optSpawnDceMark(inout s: OptDceShared, n: u32) ! Thread + Alloc {
+    if n == 0 {
+        return
+    }
+    let h = Thread.spawn(optDceMarkWorker, s)
+    optSpawnDceMark(inout s, n - 1)
+    const _ = (move h).join()
 }
 
 export func optimizeKirModule(inout m: KirModule, inout interner: Interner): KirModule ! Alloc + Thread {
@@ -1267,110 +1392,120 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         }
     }
 
+    // Sprint 50: flatten every node's value operands once; DCE, reachability
+    // and orphan-value assignment all walk this table instead of re-running
+    // operandValues (switch + scratch list) three times.
+    let nodeUseStart = zerosU32(nodeCount + 1, 0)
+    defer {
+        (move nodeUseStart).free()
+    }
+    let nodeUses = List<u32>.withCapacity(nodeCount)
+    defer {
+        (move nodeUses).free()
+    }
+    {
+        let nd: usize = 0
+        while nd < nodeCount {
+            const _ = nodeUseStart.set(nd, nodeUses.len().toU32())
+            operandValues(m, nd.toU32(), inout nodeUses)
+            nd += 1
+        }
+        const _ = nodeUseStart.set(nodeCount, nodeUses.len().toU32())
+    }
     // ---- Pass 2: iterative pure DCE (1 round; Sprint 39 perf:
     // the second round measured ~200ms for negligible extra
     // elimination on compiler-scale modules) ----
     {
-        let _round: usize = 0
-        while _round < 1 {
-            let useCount = zerosU32(valueCount, 0)
-            defer {
-                (move useCount).free()
+        let useCount = zerosU32(valueCount, 0)
+        defer {
+            (move useCount).free()
+        }
+        if jobs > 1 {
+            let shared = OptDceShared {
+                m: m,
+                useFlag: useCount,
+                nodeDead: nodeDead,
+                nodeUseStart: nodeUseStart,
+                nodeUses: nodeUses,
+                regionCount: regionCount.toU32(),
+                nodeCount: nodeCount.toU32(),
+                valueCount: valueCount.toU32(),
+                nextRegion: Atomic<u32>.new(0),
+                nextNode: Atomic<u32>.new(0)
             }
-            {
-                let scratch: List<u32> = List<u32>.withCapacity(8)
-                defer {
-                    (move scratch).free()
+            optSpawnDceCount(inout shared, jobs)
+            shared.nextNode.store(0, Ordering.Relaxed)
+            optSpawnDceMark(inout shared, jobs)
+            (move shared).detach()
+        } else {
+            const regions = m.regions.asSlice()
+            const rnodes = m.regionNodes.asSlice()
+            const rresults = m.regionResults.asSlice()
+            const ustart = nodeUseStart.asSlice()
+            const uses = nodeUses.asSlice()
+            let r: usize = 0
+            while r < regionCount {
+                const rr = regions[r]
+                let k: usize = 0
+                while k < rr.nodeCount.toUsize() {
+                    const nd = rnodes[rr.nodeStart.toUsize() + k]
+                    if nodeDead.asSlice()[nd.toUsize()] == 0 {
+                        const u0 = ustart[nd.toUsize()].toUsize()
+                        const u1 = ustart[nd.toUsize() + 1].toUsize()
+                        let oi = u0
+                        while oi < u1 {
+                            const ov = uses[oi]
+                            if ov < valueCount.toU32() {
+                                const c = useCount.asSlice()[ov.toUsize()] + 1
+                                const _ = useCount.set(ov.toUsize(), c)
+                            }
+                            oi += 1
+                        }
+                    }
+                    k += 1
                 }
-                const regions = m.regions.asSlice()
-                const rnodes = m.regionNodes.asSlice()
-                const nodes = m.nodes.asSlice()
-                const rresults = m.regionResults.asSlice()
+                let k2: usize = 0
+                while k2 < rr.resultCount.toUsize() {
+                    const ov = rresults[rr.resultStart.toUsize() + k2]
+                    if ov < valueCount.toU32() {
+                        const c = useCount.asSlice()[ov.toUsize()] + 1
+                        const _ = useCount.set(ov.toUsize(), c)
+                    }
+                    k2 += 1
+                }
+                r += 1
+            }
+            const nodes = m.nodes.asSlice()
+            const nresults = m.nodeResults.asSlice()
+            let nd: usize = 0
+            while nd < nodeCount {
+                if nodeDead.asSlice()[nd] != 0 {
+                    nd += 1
+                    continue
+                }
+                const n = nodes[nd]
+                if !isPureSafeOp(n.op) {
+                    nd += 1
+                    continue
+                }
+                let allUnused = true
+                let bound13 = n.resultCount.toUsize()
                 {
-                    let r: usize = 0
-                    while r < regionCount {
-                        const rr = regions[r]
-                        let bound10 = rr.nodeCount.toUsize()
-                        {
-                            let k: usize = 0
-                            while k < bound10 {
-                                const nd = rnodes[rr.nodeStart.toUsize() + k]
-                                if nodeDead.asSlice()[nd.toUsize()] != 0 {
-                                    k += 1
-                                    continue
-                                }
-                                scratch.clear()
-                                operandValues(m, nd, inout scratch)
-                                let bound11 = scratch.len()
-                                let oi: usize = 0
-                                while oi < bound11 {
-                                    const ov = scratch.asSlice()[oi]
-                                    if ov < valueCount.toU32() {
-                                        const c = useCount.asSlice()[ov.toUsize()] + 1
-                                        const _ = useCount.set(ov.toUsize(), c)
-                                    }
-                                    oi += 1
-                                }
-                                k += 1
-                            }
+                    let k: usize = 0
+                    while k < bound13 {
+                        const rv = nresults[n.resultStart.toUsize() + k]
+                        if rv < valueCount.toU32() && useCount.asSlice()[rv.toUsize()] != 0 {
+                            allUnused = false
+                            break
                         }
-                        let bound12 = rr.resultCount.toUsize()
-                        {
-                            let k: usize = 0
-                            while k < bound12 {
-                                const ov = rresults[rr.resultStart.toUsize() + k]
-                                if ov < valueCount.toU32() {
-                                    const c = useCount.asSlice()[ov.toUsize()] + 1
-                                    const _ = useCount.set(ov.toUsize(), c)
-                                }
-                                k += 1
-                            }
-                        }
-                        r += 1
+                        k += 1
                     }
                 }
-            }
-            let changed: u32 = 0
-            {
-                const nodes = m.nodes.asSlice()
-                const nresults = m.nodeResults.asSlice()
-                {
-                    let nd: usize = 0
-                    while nd < nodeCount {
-                        if nodeDead.asSlice()[nd] != 0 {
-                            nd += 1
-                            continue
-                        }
-                        const n = nodes[nd]
-                        if !isPureSafeOp(n.op) {
-                            nd += 1
-                            continue
-                        }
-                        let allUnused = true
-                        let bound13 = n.resultCount.toUsize()
-                        {
-                            let k: usize = 0
-                            while k < bound13 {
-                                const rv = nresults[n.resultStart.toUsize() + k]
-                                if rv < valueCount.toU32() && useCount.asSlice()[rv.toUsize()] != 0 {
-                                    allUnused = false
-                                    break
-                                }
-                                k += 1
-                            }
-                        }
-                        if allUnused {
-                            const _ = nodeDead.set(nd, 1)
-                            changed += 1
-                        }
-                        nd += 1
-                    }
+                if allUnused {
+                    const _ = nodeDead.set(nd, 1)
                 }
+                nd += 1
             }
-            if changed == 0 {
-                break
-            }
-            _round += 1
         }
     }
 
@@ -1394,10 +1529,6 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         (move deltaLive).free()
     }
     {
-        let scratchB: List<u32> = List<u32>.withCapacity(8)
-        defer {
-            (move scratchB).free()
-        }
         let lamStack: List<u32> = List<u32>.withCapacity(16)
         defer {
             (move lamStack).free()
@@ -1517,12 +1648,11 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         // lets a live node reference a value defined in another
                         // region of the same lambda; that region (and its owner
                         // lambda) must stay live or the value dangles.
-                        scratchB.clear()
-                        operandValues(m, nd, inout scratchB)
-                        let bound22 = scratchB.len()
-                        let oi: usize = 0
-                        while oi < bound22 {
-                            const ov = scratchB.asSlice()[oi]
+                        const u0r = nodeUseStart.asSlice()[nd.toUsize()].toUsize()
+                        const u1r = nodeUseStart.asSlice()[nd.toUsize() + 1].toUsize()
+                        let oi: usize = u0r
+                        while oi < u1r {
+                            const ov = nodeUses.asSlice()[oi]
                             if ov >= valueCount.toU32() {
                                 oi += 1
                                 continue
@@ -1756,10 +1886,6 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         // through region results): assign anything a live region mentions
         // that is neither a live param nor a live node result.
         {
-            let scratchA: List<u32> = List<u32>.withCapacity(8)
-            defer {
-                (move scratchA).free()
-            }
             const rresultsA = m.regionResults.asSlice()
             {
                 let r: usize = 0
@@ -1778,12 +1904,11 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                                 k += 1
                                 continue
                             }
-                            scratchA.clear()
-                            operandValues(m, nd, inout scratchA)
-                            let bound32 = scratchA.len()
-                            let oi: usize = 0
-                            while oi < bound32 {
-                                const v = scratchA.asSlice()[oi]
+                            const u0m = nodeUseStart.asSlice()[nd.toUsize()].toUsize()
+                            const u1m = nodeUseStart.asSlice()[nd.toUsize() + 1].toUsize()
+                            let oi: usize = u0m
+                            while oi < u1m {
+                                const v = nodeUses.asSlice()[oi]
                                 if v < valueCount.toU32() && valMap.asSlice()[v.toUsize()] == NONE_INDEX {
                                     const _ = valMap.set(v.toUsize(), nextVal)
                                     valOrder.push(v)

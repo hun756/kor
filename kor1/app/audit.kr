@@ -7,6 +7,7 @@ import std.list { List }
 import std.interner { Interner }
 import std.json { JsonErr, JsonReader, JsonSink }
 import std.str { strEq }
+import std.path { canonWorkspacePath }
 import std.string { String }
 import hir.types { HirItemKind, Visibility }
 import sema.model { NONE_ITEM, SemaProgram }
@@ -181,6 +182,7 @@ func auditComputeAbi(inout prog: SemaProgram, inout interner: Interner): AuditAb
 func auditCollectRawBlocks(
     db: QueryDb,
     prog: SemaProgram,
+    root: Str,
     inout interner: Interner,
     inout rawMod: List<u32>,
     inout rawPath: List<u32>,
@@ -199,7 +201,9 @@ func auditCollectRawBlocks(
         const toks = db.tokSlice(fid)
         const nodes = db.nodeSlice(fid)
         const modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
-        const pathSym = interner.intern(db.pathSlice(fid))
+        const canon = canonWorkspacePath(db.pathSlice(fid), root)
+        const pathSym = interner.intern(canon.asStr())
+        (move canon).free()
         for ni in 0..nodes.len {
             if nodes[ni].kind != NodeKind.RawBlockExpr {
                 continue
@@ -347,31 +351,15 @@ func parseBaselineEntries(
         let line: u32 = 0
         while try rd.hasNextKey() {
             const k = rd.nextKey()
-            if k == "kind" {
-                kindSym = try readBaselineString(inout rd, inout interner)
-                continue
+            switch k {
+                "kind" => { kindSym = try readBaselineString(inout rd, inout interner) }
+                "module" => { modSym = try readBaselineString(inout rd, inout interner) }
+                "name" => { nameSym = try readBaselineString(inout rd, inout interner) }
+                "file" => { fileSym = try readBaselineString(inout rd, inout interner) }
+                "trusted" => { trusted = try rd.readBool() }
+                "line" => { line = (try rd.readU64()).toU32() }
+                _ => { try rd.skipValue() }
             }
-            if k == "module" {
-                modSym = try readBaselineString(inout rd, inout interner)
-                continue
-            }
-            if k == "name" {
-                nameSym = try readBaselineString(inout rd, inout interner)
-                continue
-            }
-            if k == "file" {
-                fileSym = try readBaselineString(inout rd, inout interner)
-                continue
-            }
-            if k == "trusted" {
-                trusted = try rd.readBool()
-                continue
-            }
-            if k == "line" {
-                line = (try rd.readU64()).toU32()
-                continue
-            }
-            try rd.skipValue()
         }
         const kind = interner.resolve(kindSym)
         if strEq(kind, "extern") && !trusted {
@@ -412,23 +400,13 @@ func parseBaselineExports(
         let effects: u64 = 0
         while try rd.hasNextKey() {
             const k = rd.nextKey()
-            if k == "module" {
-                modSym = try readBaselineString(inout rd, inout interner)
-                continue
+            switch k {
+                "module" => { modSym = try readBaselineString(inout rd, inout interner) }
+                "name" => { nameSym = try readBaselineString(inout rd, inout interner) }
+                "pure" => { pure = try rd.readBool() }
+                "effects" => { effects = try parseBaselineExportEffects(inout rd, inout interner) }
+                _ => { try rd.skipValue() }
             }
-            if k == "name" {
-                nameSym = try readBaselineString(inout rd, inout interner)
-                continue
-            }
-            if k == "pure" {
-                pure = try rd.readBool()
-                continue
-            }
-            if k == "effects" {
-                effects = try parseBaselineExportEffects(inout rd, inout interner)
-                continue
-            }
-            try rd.skipValue()
         }
         snap.exports.push(AuditExport {
                 moduleSym: modSym,
@@ -448,25 +426,20 @@ func parseBaselineFallible(
     try rd.beginObject()
     while try rd.hasNextKey() {
         const k = rd.nextKey()
-        if k == "abi_hash" {
-            if rd.peek() == JSON_QUOTE {
-                snap.hasAbi = true
-                snap.abiSym = try readBaselineString(inout rd, inout interner)
-            } else {
-                let _ = try rd.readNull()
-                snap.hasAbi = false
+        switch k {
+            "abi_hash" => {
+                if rd.peek() == JSON_QUOTE {
+                    snap.hasAbi = true
+                    snap.abiSym = try readBaselineString(inout rd, inout interner)
+                } else {
+                    let _ = try rd.readNull()
+                    snap.hasAbi = false
+                }
             }
-            continue
+            "entries" => { try parseBaselineEntries(inout rd, inout interner, inout snap) }
+            "exports" => { try parseBaselineExports(inout rd, inout interner, inout snap) }
+            _ => { try rd.skipValue() }
         }
-        if k == "entries" {
-            try parseBaselineEntries(inout rd, inout interner, inout snap)
-            continue
-        }
-        if k == "exports" {
-            try parseBaselineExports(inout rd, inout interner, inout snap)
-            continue
-        }
-        try rd.skipValue()
     }
     try rd.expectEof()
     return 0
@@ -611,6 +584,7 @@ func writeAbiFinding(
 export func auditExecute(
     inout prog: SemaProgram,
     db: QueryDb,
+    root: Str,
     inout interner: Interner,
     json: bool,
     denyUntrusted: bool,
@@ -643,7 +617,7 @@ export func auditExecute(
     defer {
         (move rawLine).free()
     }
-    auditCollectRawBlocks(db, prog, inout interner, inout rawMod, inout rawPath, inout rawLine)
+    auditCollectRawBlocks(db, prog, root, inout interner, inout rawMod, inout rawPath, inout rawLine)
     const rawBlockCount = rawMod.len()
     const inferred = fxComputeInferred(prog)
     defer {
