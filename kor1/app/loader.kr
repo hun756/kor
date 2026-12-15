@@ -49,6 +49,7 @@ import kir.opt {
 }
 import bind.kabi { buildKabiModel }
 import bind.thunk { genThunkSource, kabiModelHasExports }
+import app.audit { auditExecute }
 
 // Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
 // passes u64::MAX). A pure scalar workspace carries capMask 0, so verify_module
@@ -251,7 +252,7 @@ func dirOf(path: Str): Str {
     return ""
 }
 
-func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc + Fs {
+export func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc + Fs {
     let end = entryPath.len
     while end > 0 {
         end -= 1
@@ -764,7 +765,7 @@ func tryLoadModule(
     )
 }
 
-func loadManifest(root: Str, inout interner: Interner): WsManifest ! Alloc + Fs {
+export func loadManifest(root: Str, inout interner: Interner): WsManifest ! Alloc + Fs {
     if root.len == 0 {
         return parseWorkspace("", inout interner)
     }
@@ -1366,84 +1367,12 @@ export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult !
 // Reports every extern declaration in the loaded dependency tree:
 // `raw @trust_effects(...)` externs are trusted with their audited
 // effect set, every other extern defaults to Foreign (untrusted).
-func auditAppendUsize(inout s: String, v: usize) ! Alloc {
-    if v == 0 {
-        s.appendByte(b'0')
-        return
-    }
-    let rev = List<u8>.new()
-    defer {
-        (move rev).free()
-    }
-    let n = v
-    while n > 0 {
-        rev.push((48 + n % 10).toU8())
-        n /= 10
-    }
-    let i = rev.len()
-    while i > 0 {
-        i -= 1
-        s.appendByte(rev.asSlice()[i])
-    }
-}
-
-func auditAppendJsonStr(inout s: String, text: Str) ! Alloc {
-    for i in 0..text.len {
-        const b = text.bytes[i]
-        if b == b'"' || b == b'\\' {
-            s.appendByte(b'\\')
-        }
-        s.appendByte(b)
-    }
-}
-
-// Sprint 48: collect every `raw { ... }` block in the loaded files in
-// deterministic (file order, preorder) order: module sym, path sym, line.
-func auditCollectRawBlocks(
-    inout db: QueryDb,
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout rawMod: List<u32>,
-    inout rawPath: List<u32>,
-    inout rawLine: List<u32>
-) ! Alloc {
-    for fi in 0..db.fileCount() {
-        const fid = FileId { raw: fi.toU32() }
-        const slot = db.slotAt(fid)
-        if slot.modIdx == 0xFFFFFFFF {
-            continue
-        }
-        if slot.modIdx.toUsize() >= prog.modules.len() {
-            continue
-        }
-        const src = db.srcSlice(fid)
-        const toks = db.tokSlice(fid)
-        const nodes = db.nodeSlice(fid)
-        const modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
-        const pathSym = interner.intern(db.pathSlice(fid))
-        for ni in 0..nodes.len {
-            if nodes[ni].kind != NodeKind.RawBlockExpr {
-                continue
-            }
-            let byteStart: usize = 0
-            const tokIdx = nodes[ni].firstTok
-            if tokIdx < toks.len {
-                byteStart = toks[tokIdx].start
-            }
-            let line: usize = 1
-            for bi in 0..byteStart {
-                if src.bytes[bi] == 10 {
-                    line += 1
-                }
-            }
-            rawMod.push(modSym)
-            rawPath.push(pathSym)
-            rawLine.push(line.toU32())
-        }
-    }
-}
-
-export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! Alloc + Fs + Io {
+export func runAuditCommand(
+    path: Str,
+    json: bool,
+    denyUntrusted: bool,
+    diffPath: Str
+): i32 ! Alloc + Fs + Io {
     if !fileExists(path) {
         println("KOR_AUDIT_ENTRY_MISSING")
         return 1
@@ -1457,6 +1386,9 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
         (move prog).free()
     }
     let db = QueryDb.new()
+    defer {
+        (move db).free()
+    }
     let overlays = newOverlaySet()
     defer {
         (move overlays).free()
@@ -1465,161 +1397,7 @@ export func runAuditCommand(path: Str, json: bool, denyUntrusted: bool): i32 ! A
     defer {
         (move auditDiags).free()
     }
-    let totalExt: usize = 0
-    let trustedCount: usize = 0
-    let untrustedCount: usize = 0
-    for i in 0..prog.items.len() {
-        const it = prog.items.asSlice()[i]
-        if it.kind != HirItemKind.ExternFunc {
-            continue
-        }
-        totalExt += 1
-        if (it.fxFlags & FXF_TRUSTED) != 0 {
-            trustedCount += 1
-        } else {
-            untrustedCount += 1
-        }
-    }
-    let rawMod = List<u32>.new()
-    defer {
-        (move rawMod).free()
-    }
-    let rawPath = List<u32>.new()
-    defer {
-        (move rawPath).free()
-    }
-    let rawLine = List<u32>.new()
-    defer {
-        (move rawLine).free()
-    }
-    auditCollectRawBlocks(inout db, inout prog, inout interner, inout rawMod, inout rawPath, inout rawLine)
-    const rawBlockCount = rawMod.len()
-    if json {
-        let out = String.new()
-        defer {
-            (move out).free()
-        }
-        out.appendBytes("{\"schema\":\"kor.audit.v1\",\"modules\":")
-        auditAppendUsize(inout out, prog.modules.len())
-        out.appendBytes(",\"externs\":")
-        auditAppendUsize(inout out, totalExt)
-        out.appendBytes(",\"trusted\":")
-        auditAppendUsize(inout out, trustedCount)
-        out.appendBytes(",\"untrusted\":")
-        auditAppendUsize(inout out, untrustedCount)
-        out.appendBytes(",\"raw_blocks\":")
-        auditAppendUsize(inout out, rawBlockCount)
-        out.appendBytes(",\"entries\":[")
-        let firstEntry = true
-        for i in 0..prog.items.len() {
-            const it = prog.items.asSlice()[i]
-            if it.kind != HirItemKind.ExternFunc {
-                continue
-            }
-            if !firstEntry {
-                out.appendByte(b',')
-            }
-            firstEntry = false
-            const modName = if it.modIdx.toUsize() < prog.modules.len() {
-                interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
-            } else {
-                "?"
-            }
-            out.appendBytes("{\"kind\":\"extern\",\"name\":\"")
-            auditAppendJsonStr(inout out, interner.resolve(it.nameSym))
-            out.appendBytes("\",\"module\":\"")
-            auditAppendJsonStr(inout out, modName)
-            out.appendBytes("\",\"trusted\":")
-            if (it.fxFlags & FXF_TRUSTED) != 0 {
-                out.appendBytes("true")
-            } else {
-                out.appendBytes("false")
-            }
-            out.appendBytes(",\"effects\":[")
-            let bit: u64 = 1
-            let firstEff = true
-            for _b in 0..16 {
-                if (it.fxUses & bit) != 0 {
-                    if !firstEff {
-                        out.appendByte(b',')
-                    }
-                    firstEff = false
-                    out.appendByte(b'"')
-                    out.appendBytes(effNameOfBit(bit))
-                    out.appendByte(b'"')
-                }
-                bit *= 2
-            }
-            out.appendBytes("]}")
-        }
-        for ri in 0..rawBlockCount {
-            if !firstEntry {
-                out.appendByte(b',')
-            }
-            firstEntry = false
-            out.appendBytes("{\"kind\":\"raw_block\",\"module\":\"")
-            auditAppendJsonStr(inout out, interner.resolve(rawMod.asSlice()[ri]))
-            out.appendBytes("\",\"file\":\"")
-            auditAppendJsonStr(inout out, interner.resolve(rawPath.asSlice()[ri]))
-            out.appendBytes("\",\"line\":")
-            auditAppendUsize(inout out, rawLine.asSlice()[ri].toUsize())
-            out.appendByte(b'}')
-        }
-        out.appendBytes("]}")
-        println(out.asStr())
-    } else {
-        println(f"KOR_AUDIT modules={prog.modules.len().toI32()} externs={totalExt.toI32()} trusted={trustedCount.toI32()} untrusted={untrustedCount.toI32()} raw_blocks={rawBlockCount.toI32()}")
-for i in 0..prog.items.len() {
-    const it = prog.items.asSlice()[i]
-    if it.kind != HirItemKind.ExternFunc {
-        continue
-    }
-    let line = String.new()
-    defer {
-        (move line).free()
-    }
-    if (it.fxFlags & FXF_TRUSTED) != 0 {
-        line.appendBytes("  trusted   ")
-    } else {
-        line.appendBytes("  untrusted ")
-    }
-    if it.modIdx.toUsize() < prog.modules.len() {
-        line.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
-        line.appendByte(b'.')
-    }
-    line.appendBytes(interner.resolve(it.nameSym))
-    if (it.fxFlags & FXF_TRUSTED) != 0 {
-        line.appendBytes(" uses {")
-        let bit2: u64 = 1
-        for _b2 in 0..16 {
-            if (it.fxUses & bit2) != 0 {
-                line.appendByte(b' ')
-                line.appendBytes(effNameOfBit(bit2))
-            }
-            bit2 *= 2
-        }
-        line.appendBytes(" }")
-    }
-    println(line.asStr())
-}
-for ri in 0..rawBlockCount {
-    let rline = String.new()
-    defer {
-        (move rline).free()
-    }
-    rline.appendBytes("  raw_block ")
-    rline.appendBytes(interner.resolve(rawMod.asSlice()[ri]))
-    rline.appendByte(b' ')
-    rline.appendBytes(interner.resolve(rawPath.asSlice()[ri]))
-    rline.appendByte(b':')
-    auditAppendUsize(inout rline, rawLine.asSlice()[ri].toUsize())
-    println(rline.asStr())
-}
-}
-if denyUntrusted && (untrustedCount > 0 || rawBlockCount > 0) {
-    return 1
-}
-return 0
+    return auditExecute(inout prog, db, inout interner, json, denyUntrusted, diffPath)
 }
 
 // LSP entry point (Sprint 35): same pipeline as runAndCheck but the

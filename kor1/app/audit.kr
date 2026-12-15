@@ -1,0 +1,1007 @@
+@profile(.native)
+module app.audit
+
+import sys.fs { ByteBuf, fileExists, readFile }
+import sys.rt { Str, println }
+import std.list { List }
+import std.interner { Interner }
+import std.json { JsonErr, JsonReader, JsonSink }
+import std.str { strEq }
+import std.string { String }
+import hir.types { HirItemKind, Visibility }
+import sema.model { NONE_ITEM, SemaProgram }
+import sema.effects {
+    FXF_HAS_USES,
+    FXF_PURE,
+    FXF_TRUSTED,
+    effBitOfName,
+    effNameOfBit,
+    fxComputeInferred,
+    propNameOfBit
+}
+import query.db { FileId, QueryDb }
+import syntax.kind { NodeKind }
+import kir.lower { beginWorkspaceKir }
+import bind.kabi { buildKabiModel, kabiHashHex }
+
+meta const EFFECT_SLOTS: u32 = 16
+meta const PROP_SLOTS: u32 = 4
+meta const DIGIT_BASE: u64 = 10
+meta const ASCII_ZERO: u32 = 48
+meta const JSON_QUOTE: i32 = 34
+
+struct AuditExport {
+    export moduleSym: u32
+    export nameSym: u32
+    export pure: bool
+    export effectsMask: u64
+}
+
+struct AuditAbi {
+    export has: bool
+    export hash: u64
+}
+
+struct BaselineSnap {
+    export ok: bool
+    export hasAbi: bool
+    export abiSym: u32
+    export untrustedMod: List<u32>
+    export untrustedName: List<u32>
+    export rawMod: List<u32>
+    export rawFile: List<u32>
+    export rawLine: List<u32>
+    export exports: List<AuditExport>
+
+    export static func new(): BaselineSnap {
+        return BaselineSnap {
+            ok: true,
+            hasAbi: false,
+            abiSym: 0,
+            untrustedMod: List<u32>.new(),
+            untrustedName: List<u32>.new(),
+            rawMod: List<u32>.new(),
+            rawFile: List<u32>.new(),
+            rawLine: List<u32>.new(),
+            exports: List<AuditExport>.new()
+        }
+    }
+
+    export move func free() {
+        (move this.untrustedMod).free()
+        (move this.untrustedName).free()
+        (move this.rawMod).free()
+        (move this.rawFile).free()
+        (move this.rawLine).free()
+        (move this.exports).free()
+        consume(move this)
+    }
+}
+
+func auditKey(inout sink: JsonSink, key: Str) ! Alloc {
+    sink.writeStr(key)
+    sink.writeRaw(":")
+}
+
+func strLess(a: Str, b: Str): bool {
+    const n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    let i: usize = 0
+    while i < n {
+        if a.bytes[i] < b.bytes[i] {
+            return true
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return false
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+func auditExportLess(a: AuditExport, b: AuditExport, interner: Interner): bool {
+    const am = interner.resolve(a.moduleSym)
+    const bm = interner.resolve(b.moduleSym)
+    if strEq(am, bm) {
+        return strLess(interner.resolve(a.nameSym), interner.resolve(b.nameSym))
+    }
+    return strLess(am, bm)
+}
+
+func sortAuditExports(inout list: List<AuditExport>, interner: Interner) {
+    let i: usize = 1
+    while i < list.len() {
+        const cur = list.asSlice()[i]
+        let j = i
+        while j > 0 {
+            const prev = list.asSlice()[j - 1]
+            if !auditExportLess(cur, prev, interner) {
+                break
+            }
+            const _ = list.set(j, prev)
+            j -= 1
+        }
+        const _ = list.set(j, cur)
+        i += 1
+    }
+}
+
+func auditCollectExports(
+    prog: SemaProgram,
+    inferred: List<u64>,
+    interner: Interner
+): List<AuditExport> ! Alloc {
+    let out = List<AuditExport>.new()
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.Func || it.vis != Visibility.Export || it.ownerItemIdx != NONE_ITEM {
+            continue
+        }
+        if it.modIdx.toUsize() >= mods.len {
+            continue
+        }
+        const declared: u64 = if (it.fxFlags & FXF_HAS_USES) != 0 {
+            it.fxUses
+        } else {
+            0
+        }
+        const inf: u64 = if i < inferred.len() {
+            inferred.asSlice()[i]
+        } else {
+            0
+        }
+        out.push(AuditExport {
+                moduleSym: mods[it.modIdx.toUsize()].modSym,
+                nameSym: it.nameSym,
+                pure: (it.fxFlags & FXF_PURE) != 0,
+                effectsMask: declared | inf
+            })
+    }
+    sortAuditExports(inout out, interner)
+    return move out
+}
+
+func auditComputeAbi(inout prog: SemaProgram, inout interner: Interner): AuditAbi ! Alloc {
+    if prog.kabiItems.len() == 0 {
+        return AuditAbi { has: false, hash: 0 }
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let model = buildKabiModel(inout prog, inout ctx, inout interner, false)
+    const h: u64 = model.abiHash
+    (move model).free()
+    (move ctx).free()
+    return AuditAbi { has: true, hash: h }
+}
+
+func auditCollectRawBlocks(
+    db: QueryDb,
+    prog: SemaProgram,
+    inout interner: Interner,
+    inout rawMod: List<u32>,
+    inout rawPath: List<u32>,
+    inout rawLine: List<u32>
+) ! Alloc {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == 0xFFFFFFFF {
+            continue
+        }
+        if slot.modIdx.toUsize() >= prog.modules.len() {
+            continue
+        }
+        const src = db.srcSlice(fid)
+        const toks = db.tokSlice(fid)
+        const nodes = db.nodeSlice(fid)
+        const modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
+        const pathSym = interner.intern(db.pathSlice(fid))
+        for ni in 0..nodes.len {
+            if nodes[ni].kind != NodeKind.RawBlockExpr {
+                continue
+            }
+            let byteStart: usize = 0
+            const tokIdx = nodes[ni].firstTok
+            if tokIdx < toks.len {
+                byteStart = toks[tokIdx].start
+            }
+            let line: usize = 1
+            for bi in 0..byteStart {
+                if src.bytes[bi] == 10 {
+                    line += 1
+                }
+            }
+            rawMod.push(modSym)
+            rawPath.push(pathSym)
+            rawLine.push(line.toU32())
+        }
+    }
+}
+
+func auditAppendUsize(inout s: String, v: usize) ! Alloc {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let rev = List<u8>.new()
+    defer {
+        (move rev).free()
+    }
+    let n: usize = v
+    while n > 0 {
+        rev.push((ASCII_ZERO + (n % DIGIT_BASE.toUsize()).toU32()).toU8())
+        n /= DIGIT_BASE.toUsize()
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        s.appendByte(rev.asSlice()[i])
+    }
+}
+
+func auditWriteEffects(inout sink: JsonSink, mask: u64) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..EFFECT_SLOTS {
+        if (mask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+func auditWriteForbids(inout sink: JsonSink, effMask: u64, propMask: u32) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..EFFECT_SLOTS {
+        if (effMask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    let pbit: u32 = 1
+    for _p in 0..PROP_SLOTS {
+        if (propMask & pbit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(propNameOfBit(pbit))
+        }
+        pbit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+func auditWriteExports(inout sink: JsonSink, exports: List<AuditExport>, interner: Interner) ! Alloc {
+    sink.writeRaw("[")
+    for i in 0..exports.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        const ex = exports.asSlice()[i]
+        sink.writeRaw("{")
+        auditKey(inout sink, "module")
+        sink.writeStr(interner.resolve(ex.moduleSym))
+        sink.writeRaw(",")
+        auditKey(inout sink, "name")
+        sink.writeStr(interner.resolve(ex.nameSym))
+        sink.writeRaw(",")
+        auditKey(inout sink, "pure")
+        sink.writeBool(ex.pure)
+        sink.writeRaw(",")
+        auditKey(inout sink, "effects")
+        auditWriteEffects(inout sink, ex.effectsMask)
+        sink.writeRaw("}")
+    }
+    sink.writeRaw("]")
+}
+
+func auditWriteAbi(inout sink: JsonSink, abi: AuditAbi) ! Alloc {
+    if abi.has {
+        const hx = kabiHashHex(abi.hash)
+        sink.writeStr(hx.asStr())
+        (move hx).free()
+    } else {
+        sink.writeNull()
+    }
+}
+
+// ------------------------------------------------------------ baseline parse
+
+func readBaselineString(inout rd: JsonReader, inout interner: Interner): u32 ! JsonErr + Alloc {
+    let s = try rd.readString()
+    const sym = interner.intern(s.asStr())
+    (move s).free()
+    return sym
+}
+
+func parseBaselineEntries(
+    inout rd: JsonReader,
+    inout interner: Interner,
+    inout snap: BaselineSnap
+) ! JsonErr + Alloc {
+    try rd.beginArray()
+    while try rd.hasNextArrayElem() {
+        try rd.beginObject()
+        let kindSym: u32 = 0
+        let modSym: u32 = 0
+        let nameSym: u32 = 0
+        let fileSym: u32 = 0
+        let trusted: bool = true
+        let line: u32 = 0
+        while try rd.hasNextKey() {
+            const k = rd.nextKey()
+            if k == "kind" {
+                kindSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "module" {
+                modSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "name" {
+                nameSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "file" {
+                fileSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "trusted" {
+                trusted = try rd.readBool()
+                continue
+            }
+            if k == "line" {
+                line = (try rd.readU64()).toU32()
+                continue
+            }
+            try rd.skipValue()
+        }
+        const kind = interner.resolve(kindSym)
+        if strEq(kind, "extern") && !trusted {
+            snap.untrustedMod.push(modSym)
+            snap.untrustedName.push(nameSym)
+        } else if strEq(kind, "raw_block") {
+            snap.rawMod.push(modSym)
+            snap.rawFile.push(fileSym)
+            snap.rawLine.push(line)
+        }
+    }
+}
+
+func parseBaselineExportEffects(
+    inout rd: JsonReader,
+    inout interner: Interner
+): u64 ! JsonErr + Alloc {
+    let mask: u64 = 0
+    try rd.beginArray()
+    while try rd.hasNextArrayElem() {
+        const sym = try readBaselineString(inout rd, inout interner)
+        mask = mask | effBitOfName(interner.resolve(sym))
+    }
+    return mask
+}
+
+func parseBaselineExports(
+    inout rd: JsonReader,
+    inout interner: Interner,
+    inout snap: BaselineSnap
+) ! JsonErr + Alloc {
+    try rd.beginArray()
+    while try rd.hasNextArrayElem() {
+        try rd.beginObject()
+        let modSym: u32 = 0
+        let nameSym: u32 = 0
+        let pure: bool = false
+        let effects: u64 = 0
+        while try rd.hasNextKey() {
+            const k = rd.nextKey()
+            if k == "module" {
+                modSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "name" {
+                nameSym = try readBaselineString(inout rd, inout interner)
+                continue
+            }
+            if k == "pure" {
+                pure = try rd.readBool()
+                continue
+            }
+            if k == "effects" {
+                effects = try parseBaselineExportEffects(inout rd, inout interner)
+                continue
+            }
+            try rd.skipValue()
+        }
+        snap.exports.push(AuditExport {
+                moduleSym: modSym,
+                nameSym: nameSym,
+                pure: pure,
+                effectsMask: effects
+            })
+    }
+}
+
+func parseBaselineFallible(
+    src: Str,
+    inout interner: Interner,
+    inout snap: BaselineSnap
+): i32 ! JsonErr + Alloc {
+    let rd = JsonReader.fromStr(src)
+    try rd.beginObject()
+    while try rd.hasNextKey() {
+        const k = rd.nextKey()
+        if k == "abi_hash" {
+            if rd.peek() == JSON_QUOTE {
+                snap.hasAbi = true
+                snap.abiSym = try readBaselineString(inout rd, inout interner)
+            } else {
+                let _ = try rd.readNull()
+                snap.hasAbi = false
+            }
+            continue
+        }
+        if k == "entries" {
+            try parseBaselineEntries(inout rd, inout interner, inout snap)
+            continue
+        }
+        if k == "exports" {
+            try parseBaselineExports(inout rd, inout interner, inout snap)
+            continue
+        }
+        try rd.skipValue()
+    }
+    try rd.expectEof()
+    return 0
+}
+
+func parseBaseline(src: Str, inout interner: Interner): BaselineSnap ! Alloc {
+    let snap = BaselineSnap.new()
+    const rc = parseBaselineFallible(src, inout interner, inout snap) catch 1
+    if rc != 0 {
+        snap.ok = false
+    }
+    return move snap
+}
+
+// ------------------------------------------------------------ diff helpers
+
+func exportIndexInBaseline(
+    baseline: List<AuditExport>,
+    moduleSym: u32,
+    nameSym: u32
+): usize {
+    for i in 0..baseline.len() {
+        const b = baseline.asSlice()[i]
+        if b.moduleSym == moduleSym && b.nameSym == nameSym {
+            return i
+        }
+    }
+    return baseline.len()
+}
+
+func untrustedExternInBaseline(snap: BaselineSnap, modSym: u32, nameSym: u32): bool {
+    for i in 0..snap.untrustedMod.len() {
+        if snap.untrustedMod.asSlice()[i] == modSym && snap.untrustedName.asSlice()[i] == nameSym {
+            return true
+        }
+    }
+    return false
+}
+
+func rawBlockInBaseline(snap: BaselineSnap, modSym: u32, fileSym: u32, line: u32): bool {
+    for i in 0..snap.rawMod.len() {
+        if snap.rawMod.asSlice()[i] == modSym && snap.rawFile.asSlice()[i] == fileSym && snap.rawLine.asSlice()[i] == line {
+            return true
+        }
+    }
+    return false
+}
+
+func writeNewUntrustedExtern(
+    inout sink: JsonSink,
+    modName: Str,
+    fnName: Str
+) ! Alloc {
+    sink.writeRaw("{")
+    auditKey(inout sink, "kind")
+    sink.writeStr("NEW_UNTRUSTED")
+    sink.writeRaw(",")
+    auditKey(inout sink, "severity")
+    sink.writeStr("major")
+    sink.writeRaw(",")
+    auditKey(inout sink, "module")
+    sink.writeStr(modName)
+    sink.writeRaw(",")
+    auditKey(inout sink, "name")
+    sink.writeStr(fnName)
+    sink.writeRaw("}")
+}
+
+func writeNewRawBlock(
+    inout sink: JsonSink,
+    modName: Str,
+    fileName: Str,
+    line: u32
+) ! Alloc {
+    sink.writeRaw("{")
+    auditKey(inout sink, "kind")
+    sink.writeStr("NEW_UNTRUSTED")
+    sink.writeRaw(",")
+    auditKey(inout sink, "severity")
+    sink.writeStr("major")
+    sink.writeRaw(",")
+    auditKey(inout sink, "module")
+    sink.writeStr(modName)
+    sink.writeRaw(",")
+    auditKey(inout sink, "file")
+    sink.writeStr(fileName)
+    sink.writeRaw(",")
+    auditKey(inout sink, "line")
+    sink.writeU64(line.toU64())
+    sink.writeRaw("}")
+}
+
+func writeEffectFinding(
+    inout sink: JsonSink,
+    kind: Str,
+    severity: Str,
+    modName: Str,
+    fnName: Str,
+    effects: u64
+) ! Alloc {
+    sink.writeRaw("{")
+    auditKey(inout sink, "kind")
+    sink.writeStr(kind)
+    sink.writeRaw(",")
+    auditKey(inout sink, "severity")
+    sink.writeStr(severity)
+    sink.writeRaw(",")
+    auditKey(inout sink, "module")
+    sink.writeStr(modName)
+    sink.writeRaw(",")
+    auditKey(inout sink, "name")
+    sink.writeStr(fnName)
+    sink.writeRaw(",")
+    auditKey(inout sink, "effects")
+    auditWriteEffects(inout sink, effects)
+    sink.writeRaw("}")
+}
+
+func writeAbiFinding(
+    inout sink: JsonSink,
+    baselineSym: u32,
+    cur: AuditAbi,
+    interner: Interner
+) ! Alloc {
+    sink.writeRaw("{")
+    auditKey(inout sink, "kind")
+    sink.writeStr("ABI_DRIFT")
+    sink.writeRaw(",")
+    auditKey(inout sink, "severity")
+    sink.writeStr("major")
+    sink.writeRaw(",")
+    auditKey(inout sink, "baseline")
+    sink.writeStr(interner.resolve(baselineSym))
+    sink.writeRaw(",")
+    auditKey(inout sink, "current")
+    auditWriteAbi(inout sink, cur)
+    sink.writeRaw("}")
+}
+
+// ------------------------------------------------------------ main entry
+
+export func auditExecute(
+    inout prog: SemaProgram,
+    db: QueryDb,
+    inout interner: Interner,
+    json: bool,
+    denyUntrusted: bool,
+    diffPath: Str
+): i32 ! Alloc + Fs + Io {
+    let totalExt: usize = 0
+    let trustedCount: usize = 0
+    let untrustedCount: usize = 0
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.kind != HirItemKind.ExternFunc {
+            continue
+        }
+        totalExt += 1
+        if (it.fxFlags & FXF_TRUSTED) != 0 {
+            trustedCount += 1
+        } else {
+            untrustedCount += 1
+        }
+    }
+    let rawMod = List<u32>.new()
+    defer {
+        (move rawMod).free()
+    }
+    let rawPath = List<u32>.new()
+    defer {
+        (move rawPath).free()
+    }
+    let rawLine = List<u32>.new()
+    defer {
+        (move rawLine).free()
+    }
+    auditCollectRawBlocks(db, prog, inout interner, inout rawMod, inout rawPath, inout rawLine)
+    const rawBlockCount = rawMod.len()
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let exports = auditCollectExports(prog, inferred, interner)
+    defer {
+        (move exports).free()
+    }
+    const abi = auditComputeAbi(inout prog, inout interner)
+
+    if diffPath.len > 0 {
+        if !fileExists(diffPath) {
+            println("KOR_AUDIT_BASELINE_MISSING")
+            return 1
+        }
+        const baseBuf = readFile(diffPath) catch ByteBuf.withLen(0)
+        defer {
+            (move baseBuf).free()
+        }
+        const baseline = parseBaseline(baseBuf.asSlice(), inout interner)
+        defer {
+            (move baseline).free()
+        }
+        if !baseline.ok {
+            println("KOR_AUDIT_BASELINE_INVALID")
+            return 1
+        }
+        return auditDiff(
+            prog,
+            interner,
+            baseline,
+            exports,
+            abi,
+            rawMod,
+            rawPath,
+            rawLine,
+            json
+        )
+    }
+
+    if json {
+        let sink = JsonSink.new()
+        defer {
+            (move sink).free()
+        }
+        sink.writeRaw("{")
+        auditKey(inout sink, "schema")
+        sink.writeStr("kor.audit.v1")
+        sink.writeRaw(",")
+        auditKey(inout sink, "modules")
+        sink.writeU64(prog.modules.len().toU64())
+        sink.writeRaw(",")
+        auditKey(inout sink, "externs")
+        sink.writeU64(totalExt.toU64())
+        sink.writeRaw(",")
+        auditKey(inout sink, "trusted")
+        sink.writeU64(trustedCount.toU64())
+        sink.writeRaw(",")
+        auditKey(inout sink, "untrusted")
+        sink.writeU64(untrustedCount.toU64())
+        sink.writeRaw(",")
+        auditKey(inout sink, "raw_blocks")
+        sink.writeU64(rawBlockCount.toU64())
+        sink.writeRaw(",")
+        auditKey(inout sink, "entries")
+        sink.writeRaw("[")
+        let firstEntry = true
+        for i in 0..prog.items.len() {
+            const it = prog.items.asSlice()[i]
+            if it.kind != HirItemKind.ExternFunc {
+                continue
+            }
+            if !firstEntry {
+                sink.writeRaw(",")
+            }
+            firstEntry = false
+            const modName = if it.modIdx.toUsize() < prog.modules.len() {
+                interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
+            } else {
+                "?"
+            }
+            sink.writeRaw("{")
+            auditKey(inout sink, "kind")
+            sink.writeStr("extern")
+            sink.writeRaw(",")
+            auditKey(inout sink, "name")
+            sink.writeStr(interner.resolve(it.nameSym))
+            sink.writeRaw(",")
+            auditKey(inout sink, "module")
+            sink.writeStr(modName)
+            sink.writeRaw(",")
+            auditKey(inout sink, "trusted")
+            sink.writeBool((it.fxFlags & FXF_TRUSTED) != 0)
+            sink.writeRaw(",")
+            auditKey(inout sink, "effects")
+            auditWriteEffects(inout sink, it.fxUses)
+            sink.writeRaw("}")
+        }
+        for ri in 0..rawBlockCount {
+            if !firstEntry {
+                sink.writeRaw(",")
+            }
+            firstEntry = false
+            sink.writeRaw("{")
+            auditKey(inout sink, "kind")
+            sink.writeStr("raw_block")
+            sink.writeRaw(",")
+            auditKey(inout sink, "module")
+            sink.writeStr(interner.resolve(rawMod.asSlice()[ri]))
+            sink.writeRaw(",")
+            auditKey(inout sink, "file")
+            sink.writeStr(interner.resolve(rawPath.asSlice()[ri]))
+            sink.writeRaw(",")
+            auditKey(inout sink, "line")
+            sink.writeU64(rawLine.asSlice()[ri].toU64())
+            sink.writeRaw("}")
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        auditKey(inout sink, "exports")
+        auditWriteExports(inout sink, exports, interner)
+        sink.writeRaw(",")
+        auditKey(inout sink, "abi_hash")
+        auditWriteAbi(inout sink, abi)
+        sink.writeRaw("}")
+        println(sink.asStr())
+    } else {
+        let head = String.new()
+        defer {
+            (move head).free()
+        }
+        head.appendBytes("KOR_AUDIT modules=")
+        auditAppendUsize(inout head, prog.modules.len())
+        head.appendBytes(" externs=")
+        auditAppendUsize(inout head, totalExt)
+        head.appendBytes(" trusted=")
+        auditAppendUsize(inout head, trustedCount)
+        head.appendBytes(" untrusted=")
+        auditAppendUsize(inout head, untrustedCount)
+        head.appendBytes(" raw_blocks=")
+        auditAppendUsize(inout head, rawBlockCount)
+        println(head.asStr())
+        for i in 0..prog.items.len() {
+            const it = prog.items.asSlice()[i]
+            if it.kind != HirItemKind.ExternFunc {
+                continue
+            }
+            let line = String.new()
+            defer {
+                (move line).free()
+            }
+            if (it.fxFlags & FXF_TRUSTED) != 0 {
+                line.appendBytes("  trusted   ")
+            } else {
+                line.appendBytes("  untrusted ")
+            }
+            if it.modIdx.toUsize() < prog.modules.len() {
+                line.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+                line.appendByte(b'.')
+            }
+            line.appendBytes(interner.resolve(it.nameSym))
+            if (it.fxFlags & FXF_TRUSTED) != 0 {
+                line.appendBytes(" uses {")
+                let bit2: u64 = 1
+                for _b2 in 0..EFFECT_SLOTS {
+                    if (it.fxUses & bit2) != 0 {
+                        line.appendByte(b' ')
+                        line.appendBytes(effNameOfBit(bit2))
+                    }
+                    bit2 *= 2
+                }
+                line.appendBytes(" }")
+            }
+            println(line.asStr())
+        }
+        for ri in 0..rawBlockCount {
+            let rline = String.new()
+            defer {
+                (move rline).free()
+            }
+            rline.appendBytes("  raw_block ")
+            rline.appendBytes(interner.resolve(rawMod.asSlice()[ri]))
+            rline.appendByte(b' ')
+            rline.appendBytes(interner.resolve(rawPath.asSlice()[ri]))
+            rline.appendByte(b':')
+            auditAppendUsize(inout rline, rawLine.asSlice()[ri].toUsize())
+            println(rline.asStr())
+        }
+    }
+    if denyUntrusted && (untrustedCount > 0 || rawBlockCount > 0) {
+        return 1
+    }
+    return 0
+}
+
+func auditDiff(
+    prog: SemaProgram,
+    interner: Interner,
+    baseline: BaselineSnap,
+    exports: List<AuditExport>,
+    abi: AuditAbi,
+    rawMod: List<u32>,
+    rawPath: List<u32>,
+    rawLine: List<u32>,
+    json: bool
+): i32 ! Alloc + Io {
+    let fsink = JsonSink.new()
+    defer {
+        (move fsink).free()
+    }
+    let firstFinding = true
+    let breaking = false
+    let compatible = false
+    // Untrusted externs: new keys absent from the baseline are major.
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.kind != HirItemKind.ExternFunc || (it.fxFlags & FXF_TRUSTED) != 0 {
+            continue
+        }
+        if it.modIdx.toUsize() >= prog.modules.len() {
+            continue
+        }
+        const modSym = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+        if !untrustedExternInBaseline(baseline, modSym, it.nameSym) {
+            if !firstFinding {
+                fsink.writeRaw(",")
+            }
+            firstFinding = false
+            breaking = true
+            writeNewUntrustedExtern(inout fsink, interner.resolve(modSym), interner.resolve(it.nameSym))
+        }
+    }
+    // New raw blocks are major.
+    for ri in 0..rawMod.len() {
+        const m = rawMod.asSlice()[ri]
+        const f = rawPath.asSlice()[ri]
+        const ln = rawLine.asSlice()[ri]
+        if !rawBlockInBaseline(baseline, m, f, ln) {
+            if !firstFinding {
+                fsink.writeRaw(",")
+            }
+            firstFinding = false
+            breaking = true
+            writeNewRawBlock(inout fsink, interner.resolve(m), interner.resolve(f), ln)
+        }
+    }
+    // Export capability semver.
+    for i in 0..exports.len() {
+        const cur = exports.asSlice()[i]
+        const bidx = exportIndexInBaseline(baseline.exports, cur.moduleSym, cur.nameSym)
+        if bidx >= baseline.exports.len() {
+            continue
+        }
+        const base = baseline.exports.asSlice()[bidx]
+        const added = cur.effectsMask & (cur.effectsMask ^ base.effectsMask)
+        const removed = base.effectsMask & (base.effectsMask ^ cur.effectsMask)
+        if added != 0 || (base.pure && !cur.pure) {
+            if !firstFinding {
+                fsink.writeRaw(",")
+            }
+            firstFinding = false
+            breaking = true
+            writeEffectFinding(
+                inout fsink,
+                "EFFECT_EXPANSION",
+                "major",
+                interner.resolve(cur.moduleSym),
+                interner.resolve(cur.nameSym),
+                added
+            )
+        } else if removed != 0 || (!base.pure && cur.pure) {
+            if !firstFinding {
+                fsink.writeRaw(",")
+            }
+            firstFinding = false
+            compatible = true
+            writeEffectFinding(
+                inout fsink,
+                "EFFECT_REDUCTION",
+                "compatible",
+                interner.resolve(cur.moduleSym),
+                interner.resolve(cur.nameSym),
+                removed
+            )
+        }
+    }
+    // ABI hash drift: any mismatch against a non-null baseline is major.
+    if baseline.hasAbi {
+        let drifted = !abi.has
+        let curHex = String.new()
+        defer {
+            (move curHex).free()
+        }
+        if abi.has {
+            const hx = kabiHashHex(abi.hash)
+            curHex.appendBytes(hx.asStr())
+            (move hx).free()
+            if !strEq(curHex.asStr(), interner.resolve(baseline.abiSym)) {
+                drifted = true
+            }
+        }
+        if drifted {
+            if !firstFinding {
+                fsink.writeRaw(",")
+            }
+            firstFinding = false
+            breaking = true
+            writeAbiFinding(inout fsink, baseline.abiSym, abi, interner)
+        }
+    }
+    const semver: Str = if breaking {
+        "major"
+    } else if compatible {
+        "compatible"
+    } else {
+        "none"
+    }
+    if json {
+        let sink = JsonSink.new()
+        defer {
+            (move sink).free()
+        }
+        sink.writeRaw("{")
+        auditKey(inout sink, "schema")
+        sink.writeStr("kor.audit.diff.v1")
+        sink.writeRaw(",")
+        auditKey(inout sink, "breaking")
+        sink.writeBool(breaking)
+        sink.writeRaw(",")
+        auditKey(inout sink, "semver")
+        sink.writeStr(semver)
+        sink.writeRaw(",")
+        auditKey(inout sink, "findings")
+        sink.writeRaw("[")
+        sink.writeRaw(fsink.asStr())
+        sink.writeRaw("]")
+        sink.writeRaw("}")
+        println(sink.asStr())
+    } else {
+        let line = String.new()
+        defer {
+            (move line).free()
+        }
+        line.appendBytes("KOR_AUDIT_DIFF breaking=")
+        if breaking {
+            line.appendBytes("true semver=")
+        } else {
+            line.appendBytes("false semver=")
+        }
+        line.appendBytes(semver)
+        line.appendBytes(" findings=[")
+        line.appendBytes(fsink.asStr())
+        line.appendBytes("]")
+        println(line.asStr())
+    }
+    if breaking {
+        return 1
+    }
+    return 0
+}
