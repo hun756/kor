@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Sprint 52 (v0.07.0): zero-heap owning `poly<I, inline: N>` and
+//! Sprint 52 (v0.0.7): zero-heap owning `poly<I, inline: N>` and
 //! `std.list.PolyList<I>` storage plus zero-allocation `$"..."` / `$$"..."`
 //! interpolation through `std.io.FixedStringSink` on native and wasm32.
 
