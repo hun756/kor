@@ -5,11 +5,12 @@
 //! zero-returning host stubs, and the binary-mode entry wrapper.
 //!
 //! Memory map (offsets are absolute byte addresses in the single linear
-//! memory): `[0, 1024)` null guard, rodata at 1024, a descending 64 KiB
-//! shadow stack whose top is global 0 (`$sp`), and the heap starting at
-//! `align16($sp_top)` tracked by global 1 (`$heap_ptr`). Global 2 is the
-//! allocator freelist head (0 = empty). Block header layout: `[size:u32,
-//! next:u32]` immediately below the returned pointer.
+//! memory): `[0, 512)` null guard, a fixed 512-byte KorContext stack in
+//! `[512, 1024)`, rodata at 1024, a descending 64 KiB shadow stack whose
+//! top is global 0 (`$sp`), and the heap starting at `align16($sp_top)`
+//! tracked by global 1 (`$heap_ptr`). Global 2 is the allocator freelist
+//! head (0 = empty). Block header layout: `[size:u32, next:u32]`
+//! immediately below the returned pointer.
 
 use super::encode::*;
 
@@ -25,6 +26,19 @@ pub(crate) const IDX_MEMSET: usize = 3;
 pub(crate) const IDX_MEMCPY: usize = 4;
 pub(crate) const IDX_MEMZERO: usize = 5;
 pub(crate) const IDX_MEMEQ: usize = 6;
+pub(crate) const IDX_CTX_PUSH: usize = 7;
+pub(crate) const IDX_CTX_POP: usize = 8;
+pub(crate) const IDX_CTX_CUR: usize = 9;
+pub(crate) const IDX_CTX_DEPTH: usize = 10;
+
+// Sprint 51: fixed-depth KorContext handler stack mirroring the native TLS
+// stack (channel + u64 handle per entry). Layout inside `[512, 1024)`:
+// `+0` length u32, `+8` channels `[u32; 32]`, `+136` handles `[u64; 32]`.
+const CTX_BASE: u32 = 512;
+const CTX_MAX: i64 = 32;
+const CTX_LEN: u32 = CTX_BASE;
+const CTX_CH: u32 = CTX_BASE + 8;
+const CTX_HANDLE: u32 = CTX_BASE + 136;
 
 fn load32(code: &mut Vec<u8>) {
     code.push(0x28); // i32.load
@@ -36,6 +50,16 @@ fn store32(code: &mut Vec<u8>) {
     memarg(code, 2, 0);
 }
 
+fn load64(code: &mut Vec<u8>) {
+    code.push(0x29); // i64.load
+    memarg(code, 3, 0);
+}
+
+fn store64(code: &mut Vec<u8>) {
+    code.push(0x37); // i64.store
+    memarg(code, 3, 0);
+}
+
 fn wrap_i64(code: &mut Vec<u8>) {
     code.push(0xa7); // i32.wrap_i64
 }
@@ -44,7 +68,7 @@ fn extend_u32(code: &mut Vec<u8>) {
     code.push(0xad); // i64.extend_i32_u
 }
 
-/// (params, results) for the seven runtime functions, in `IDX_*` order.
+/// (params, results) for the runtime functions, in `IDX_*` order.
 pub(crate) fn runtime_signatures() -> Vec<(Vec<ValType>, Vec<ValType>)> {
     use ValType::{I32, I64};
     vec![
@@ -55,10 +79,14 @@ pub(crate) fn runtime_signatures() -> Vec<(Vec<ValType>, Vec<ValType>)> {
         (vec![I64, I64, I64], vec![]),         // memcpy(dst, src, len)
         (vec![I64, I64], vec![]),              // memzero(ptr, len)
         (vec![I64, I64, I64], vec![I32]),      // memeq(a, b, len) -> i32
+        (vec![I32, I64], vec![I32]),           // ctx_push(channel, handle) -> depth
+        (vec![I32], vec![]),                   // ctx_pop(channel)
+        (vec![I32], vec![I64]),                // ctx_cur(channel) -> handle
+        (vec![], vec![I32]),                   // ctx_depth() -> depth
     ]
 }
 
-/// Framed bodies for the seven runtime functions; `base` is the function
+/// Framed bodies for the runtime functions; `base` is the function
 /// index of `alloc` (realloc calls alloc/free by absolute index).
 pub(crate) fn runtime_bodies(base: u32) -> Vec<Vec<u8>> {
     vec![
@@ -69,6 +97,10 @@ pub(crate) fn runtime_bodies(base: u32) -> Vec<Vec<u8>> {
         memcpy_body(),
         memzero_body(),
         memeq_body(),
+        ctx_push_body(),
+        ctx_pop_body(),
+        ctx_cur_body(),
+        ctx_depth_body(),
     ]
 }
 
@@ -368,6 +400,135 @@ fn memeq_body() -> Vec<u8> {
     i32_const(&mut c, 1);
     return_(&mut c);
     function_body(&locals, &c)
+}
+
+fn ctx_push_body() -> Vec<u8> {
+    // params: 0 channel(i32), 1 handle(i64); locals: 2 len(i32)
+    use ValType::I32;
+    let locals = [I32; 1];
+    let mut c: Vec<u8> = Vec::new();
+    // len = load32(CTX_LEN)
+    i32_const(&mut c, i64::from(CTX_LEN));
+    load32(&mut c);
+    local_set(&mut c, 2);
+    // if len >= 32 -> trap
+    local_get(&mut c, 2);
+    i32_const(&mut c, CTX_MAX);
+    c.push(0x4e); // i32.ge_s
+    if_(&mut c);
+    unreachable(&mut c);
+    end(&mut c);
+    // channels[len] = channel
+    i32_const(&mut c, i64::from(CTX_CH));
+    local_get(&mut c, 2);
+    i32_const(&mut c, 2);
+    c.push(0x74); // i32.shl
+    c.push(0x6a); // i32.add
+    local_get(&mut c, 0);
+    store32(&mut c);
+    // handles[len] = handle
+    i32_const(&mut c, i64::from(CTX_HANDLE));
+    local_get(&mut c, 2);
+    i32_const(&mut c, 3);
+    c.push(0x74); // i32.shl
+    c.push(0x6a); // i32.add
+    local_get(&mut c, 1);
+    store64(&mut c);
+    // len += 1; store; return len
+    local_get(&mut c, 2);
+    i32_const(&mut c, 1);
+    c.push(0x6a); // i32.add
+    local_set(&mut c, 2);
+    i32_const(&mut c, i64::from(CTX_LEN));
+    local_get(&mut c, 2);
+    store32(&mut c);
+    local_get(&mut c, 2);
+    function_body(&locals, &c)
+}
+
+fn ctx_pop_body() -> Vec<u8> {
+    // param: 0 channel(i32); locals: 1 newlen(i32)
+    use ValType::I32;
+    let locals = [I32; 1];
+    let mut c: Vec<u8> = Vec::new();
+    // if len == 0 -> trap
+    i32_const(&mut c, i64::from(CTX_LEN));
+    load32(&mut c);
+    c.push(0x45); // i32.eqz
+    if_(&mut c);
+    unreachable(&mut c);
+    end(&mut c);
+    // newlen = len - 1
+    i32_const(&mut c, i64::from(CTX_LEN));
+    load32(&mut c);
+    i32_const(&mut c, 1);
+    c.push(0x6b); // i32.sub
+    local_set(&mut c, 1);
+    // if channels[newlen] != channel -> trap
+    i32_const(&mut c, i64::from(CTX_CH));
+    local_get(&mut c, 1);
+    i32_const(&mut c, 2);
+    c.push(0x74); // i32.shl
+    c.push(0x6a); // i32.add
+    load32(&mut c);
+    local_get(&mut c, 0);
+    c.push(0x47); // i32.ne
+    if_(&mut c);
+    unreachable(&mut c);
+    end(&mut c);
+    // store len = newlen
+    i32_const(&mut c, i64::from(CTX_LEN));
+    local_get(&mut c, 1);
+    store32(&mut c);
+    function_body(&locals, &c)
+}
+
+fn ctx_cur_body() -> Vec<u8> {
+    // param: 0 channel(i32); locals: 1 i(i32)
+    use ValType::I32;
+    let locals = [I32; 1];
+    let mut c: Vec<u8> = Vec::new();
+    i32_const(&mut c, i64::from(CTX_LEN));
+    load32(&mut c);
+    local_set(&mut c, 1);
+    block(&mut c);
+    loop_(&mut c);
+    local_get(&mut c, 1);
+    c.push(0x45); // i32.eqz
+    br_if(&mut c, 1);
+    local_get(&mut c, 1);
+    i32_const(&mut c, 1);
+    c.push(0x6b); // i32.sub
+    local_set(&mut c, 1);
+    i32_const(&mut c, i64::from(CTX_CH));
+    local_get(&mut c, 1);
+    i32_const(&mut c, 2);
+    c.push(0x74); // i32.shl
+    c.push(0x6a); // i32.add
+    load32(&mut c);
+    local_get(&mut c, 0);
+    c.push(0x46); // i32.eq
+    if_(&mut c);
+    i32_const(&mut c, i64::from(CTX_HANDLE));
+    local_get(&mut c, 1);
+    i32_const(&mut c, 3);
+    c.push(0x74); // i32.shl
+    c.push(0x6a); // i32.add
+    load64(&mut c);
+    return_(&mut c);
+    end(&mut c);
+    br(&mut c, 0);
+    end(&mut c);
+    end(&mut c);
+    i64_const(&mut c, 0);
+    function_body(&locals, &c)
+}
+
+fn ctx_depth_body() -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    i32_const(&mut c, i64::from(CTX_LEN));
+    load32(&mut c);
+    function_body(&[], &c)
 }
 
 /// Body for a host stub: push a zero constant per declared result.

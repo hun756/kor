@@ -14,6 +14,7 @@ import sema.ty {
     TY_UNKNOWN,
     TyId,
     TyKind,
+    TyNode,
     TyPool,
     namedTy,
     primitiveTyId,
@@ -73,12 +74,25 @@ export struct TypeRefSpec {
     export argCount: usize
     export isFn: bool
     export fnRetSpec: u32
+    export fnErrSpec: u32
+    export fnUsesMask: u64
+    export fnUsesSym: u32
+    export fnForbidsMask: u64
+    export fnForbidsProp: u32
     export isPoly: bool
     export isThin: bool
+    export polyForbidsMask: u64
+    export polyForbidsProp: u32
+    export polyForbidsSym: u32
     // Const generic argument segment (`10` or `rank: 10`): resolves to a
     // ConstIntArg pool node carrying constVal (Sprint 33, Mutex ranks).
     export isConstArg: bool
     export constVal: u32
+    // Sprint 51: concrete effects-kind generic argument (`{ Fs.Read }`)
+    // and the bottom error kind `never` in type-argument position.
+    export isFxArg: bool
+    export fxArgMask: u64
+    export isNeverArg: bool
 }
 
 export meta const CAP_VAL: u32 = 0
@@ -303,6 +317,11 @@ export linear class SemaProgram {
     // ingest by sema.derive.registerTestForModule and consumed by
     // the `emit --test` harness synthesis in app.loader.
     export testItems: List<u32>
+    // Sprint 51: existential `poly<I forbids { ... }>` metadata, parallel to
+    // pool.nodes TyIds.
+    export polyForbidsMask: List<u64>
+    export polyForbidsProp: List<u32>
+    export polyForbidsSym: List<u32>
     export static func new(): SemaProgram ! Alloc {
         let p = SemaProgram {
             modules: List<ModMeta>.withCapacity(8),
@@ -403,9 +422,69 @@ export linear class SemaProgram {
             fxItemLabel: List<u32>.new(),
             fxNameFirst: SymMap<u32>.new(),
             fxExternFirst: SymMap<u32>.new(),
-            fxNlPos: List<usize>.new()
+            fxNlPos: List<usize>.new(),
+            polyForbidsMask: List<u64>.withCapacity(8),
+            polyForbidsProp: List<u32>.withCapacity(8),
+            polyForbidsSym: List<u32>.withCapacity(8)
         }
         return p
+    }
+    export func polyForbidsMaskOf(id: TyId): u64 {
+        const idx = id.toUsize()
+        if idx >= this.polyForbidsMask.len() {
+            return 0
+        }
+        return this.polyForbidsMask.asSlice()[idx]
+    }
+    export func polyForbidsPropOf(id: TyId): u32 {
+        const idx = id.toUsize()
+        if idx >= this.polyForbidsProp.len() {
+            return 0
+        }
+        return this.polyForbidsProp.asSlice()[idx]
+    }
+    export inout func internPolyMeta(ifaceItem: u32, innerTy: TyId, forbMask: u64, forbProp: u32, forbSym: u32): TyId ! Alloc {
+        const nodes = this.pool.nodes.asSlice()
+        for ni in 0..nodes.len {
+            const n0 = nodes[ni]
+            if n0.kind == .Poly && n0.data == ifaceItem && n0.inner == innerTy {
+                const m0 = if ni < this.polyForbidsMask.len() {
+                    this.polyForbidsMask.asSlice()[ni]
+                } else {
+                    0
+                }
+                const p0 = if ni < this.polyForbidsProp.len() {
+                    this.polyForbidsProp.asSlice()[ni]
+                } else {
+                    0
+                }
+                const s0 = if ni < this.polyForbidsSym.len() {
+                    this.polyForbidsSym.asSlice()[ni]
+                } else {
+                    0
+                }
+                if m0 == forbMask && p0 == forbProp && s0 == forbSym {
+                    return ni.toU32()
+                }
+            }
+        }
+        this.pool.nodes.push(TyNode {
+                kind: .Poly,
+                data: ifaceItem,
+                inner: innerTy,
+                isMut: false
+            })
+        const newId = (this.pool.nodes.len() - 1).toU32()
+        const need = this.pool.nodes.len() - this.polyForbidsMask.len()
+        for _ in 0..need {
+            this.polyForbidsMask.push(0)
+            this.polyForbidsProp.push(0)
+            this.polyForbidsSym.push(0)
+        }
+        const _ = this.polyForbidsMask.set(newId.toUsize(), forbMask)
+        const _ = this.polyForbidsProp.set(newId.toUsize(), forbProp)
+        const _ = this.polyForbidsSym.set(newId.toUsize(), forbSym)
+        return newId
     }
     export move func free() {
         (move this.modules).free()
@@ -424,6 +503,9 @@ export linear class SemaProgram {
         (move this.kabiItems).free()
         (move this.kabiNameSyms).free()
         (move this.testItems).free()
+        (move this.polyForbidsMask).free()
+        (move this.polyForbidsProp).free()
+        (move this.polyForbidsSym).free()
         (move this.genericParams).free()
         (move this.genKind).free()
         (move this.genDefaultSpec).free()

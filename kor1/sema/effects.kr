@@ -17,6 +17,7 @@ import sema.model {
     findLocalTopItem,
     genDefaultMaskAt,
     genKindAt,
+    findMethodOf,
     itemWithFx,
 }
 import sema.diag { SemaDiag, DiagKind }
@@ -1490,6 +1491,166 @@ export func fxComputeInferred(prog: SemaProgram): List<u64> ! Alloc {
         }
     }
     return inferred
+}
+
+export func fxClosureBodyBits(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    cloNodeId: u32,
+    inout interner: Interner
+): u64 ! Alloc {
+    if prog.fxDirect.len() == 0 {
+        return 0
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let bits: u64 = 0
+    let stack = List<u32>.new()
+    defer {
+        (move stack).free()
+    }
+    stack.push(cloNodeId)
+    while stack.len() > 0 {
+        const top = stack.len() - 1
+        const nid = stack.asSlice()[top]
+        stack.truncate(top)
+        if nid == NO_NODE || nid.toUsize() >= nodes.len {
+            continue
+        }
+        const nd = nodes[nid.toUsize()]
+        if nid != cloNodeId && nd.kind == NodeKind.ClosureExpr {
+            continue
+        }
+        if nd.kind == NodeKind.WithStmt {
+            bits = bits | fxWithImplUses(inout interner, src, toks, nodes, nid)
+        }
+        if nd.kind == NodeKind.CallExpr {
+            const callStrip: u64 = fxWithStripAt(inout interner, src, toks, nodes, nid)
+            const calleeId = nd.firstChild
+            if calleeId != NO_NODE && calleeId.toUsize() < nodes.len {
+                const cn = nodes[calleeId.toUsize()]
+                let nameSym: u32 = 0
+                let isDiag = false
+                if cn.kind == NodeKind.FieldExpr {
+                    if fxIsDiagMember(inout interner, src, toks, nodes, calleeId) {
+                        bits = bits | fxAttenuate(EFF_DIAG, callStrip)
+                        isDiag = true
+                    }
+                    nameSym = fxLastIdentSym(toks, cn)
+                } else if cn.kind == NodeKind.IdentExpr && cn.tokCount == 1 && cn.firstTok < toks.len {
+                    nameSym = toks[cn.firstTok].sym
+                }
+                if !isDiag && nameSym != 0 {
+                    const nm = interner.resolve(nameSym)
+                    if !strEq(nm, "dbg") {
+                        const ci = fxFindItemRange(prog, nameSym, modIdx, 0, 0)
+                        if ci != FX_NO_ITEM {
+                            const cit = prog.items.asSlice()[ci.toUsize()]
+                            if cit.kind == HirItemKind.ExternFunc {
+                                const cmod = interner.resolve(prog.modules.asSlice()[cit.modIdx.toUsize()].modSym)
+                                if strEq(cmod, "sys.rt") {
+                                    bits = bits | fxAttenuate(oldMaskToNew(cit.declaredEff), callStrip)
+                                } else if (cit.fxFlags & FXF_HAS_USES) != 0 {
+                                    bits = bits | fxAttenuate(cit.fxUses, callStrip)
+                                } else {
+                                    bits = bits | fxAttenuate(EFF_UNTRUSTED_EXTERN_ALL, callStrip)
+                                }
+                            } else if ci.toUsize() < inferred.len() {
+                                bits = bits | fxAttenuate(inferred.asSlice()[ci.toUsize()] | cit.fxUses, callStrip)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = nd.firstChild
+        while ch != NO_NODE && ch.toUsize() < nodes.len {
+            stack.push(ch)
+            ch = nodes[ch.toUsize()].nextSibling
+        }
+    }
+    return bits
+}
+
+export func fxPolyImplForbidMessage(
+    inout prog: SemaProgram,
+    concreteItem: u32,
+    ifaceItem: u32,
+    forbMask: u64,
+    forbProp: u32,
+    inout interner: Interner
+): u32 ! Alloc {
+    if concreteItem.toUsize() >= prog.items.len() || ifaceItem.toUsize() >= prog.items.len() {
+        return 0
+    }
+    if forbMask == 0 && forbProp == 0 {
+        return 0
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    const items = prog.items.asSlice()
+    for i in 0..prog.items.len() {
+        const im = items[i]
+        if im.ownerItemIdx != concreteItem || im.kind != HirItemKind.Func {
+            continue
+        }
+        const cm = i.toU32()
+        const cit = items[cm.toUsize()]
+        const bits: u64 = inferred.asSlice()[cm.toUsize()] | cit.fxUses | oldMaskToNew(cit.declaredEff)
+        if bits == 0 {
+            continue
+        }
+        const propBad: u32 = propMaskOf(bits) & forbProp
+        const effBad: u64 = bits & forbMask
+        if propBad == 0 && effBad == 0 {
+            continue
+        }
+        let pbit: u32 = 0
+        let bit: u64 = 0
+        let propMode = false
+        if propBad != 0 {
+            pbit = lowestPropBit(propBad)
+            let bb: u64 = 1
+            for _bi in 0..16 {
+                if bit == 0 && (bits & bb) != 0 && (propMaskOf(bb) & pbit) != 0 {
+                    bit = bb
+                }
+                bb *= 2
+            }
+            propMode = true
+        } else {
+            bit = lowestEffBit(effBad)
+        }
+        if bit == 0 {
+            bit = lowestEffBit(bits)
+        }
+        let s = String.new()
+        s.appendBytes("poly '")
+        s.appendBytes(interner.resolve(items[ifaceItem.toUsize()].nameSym))
+        s.appendBytes("' forbids ")
+        s.appendByte(39.toU8())
+        s.appendBytes(if propMode {
+                propNameOfBit(pbit)
+            } else {
+                effNameOfBit(bit)
+            })
+        s.appendByte(39.toU8())
+        s.appendBytes(", but implementation '")
+        s.appendBytes(interner.resolve(items[concreteItem.toUsize()].nameSym))
+        s.appendBytes("' uses ")
+        s.appendByte(39.toU8())
+        s.appendBytes(effNameOfBit(bit))
+        s.appendByte(39.toU8())
+        return fxBuildChain(inout prog, inout interner, cm, bit, pbit, propMode, s)
+    }
+    return 0
 }
 
 export func runFxGates(

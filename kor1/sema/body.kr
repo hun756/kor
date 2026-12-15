@@ -144,12 +144,16 @@ import sema.effects {
     EFF_MAIN_THREAD,
     effectBit,
     fxCaptureModule,
+    fxClosureBodyBits,
+    fxComputeInferred,
+    fxPolyImplForbidMessage,
     newMaskToOld,
     oldMaskToNew,
     channelOfName,
     familyOfChannel,
     lowestEffBit,
     effNameOfBit,
+    propMaskOf,
     providedOfHandlerSym,
     CH_ALLOC,
     CH_NONE,
@@ -603,6 +607,10 @@ func walkExprNode(
         const r = walkForNode(inout prog, inout interner, inout c, exprId)
         return litE(r.ty)
     }
+    if kind == NodeKind.WithStmt {
+        const r = walkWithNode(inout prog, inout interner, inout c, exprId, true)
+        return litE(r.ty)
+    }
     if kind == NodeKind.TrapExpr {
         let child = firstChildOf(c.nodes, exprId)
         if child != NO_NODE {
@@ -1029,6 +1037,15 @@ func walkExprNode(
                 wrappedTy(.Ptr, sn.inner, 0, sn.isMut)
             )
             return pathE(base, pt, member, NO_ITEM)
+        }
+        // Sprint 51: Option::unwrap() is a KIR builtin without an item
+        // method; carry the payload type through sema so region-escape and
+        // argument checks see the real result type.
+        if member != 0 && kindOf(c, base.ty) == TyKind.Option && strEq(interner.resolve(member), "unwrap") {
+            const innerU = poolGet(c, base.ty).inner
+            if innerU != TY_NONE && innerU != TY_UNKNOWN {
+                return pathE(base, innerU, member, NO_ITEM)
+            }
         }
         let acc0 = memberAccess(inout c, base, member)
         // Sprint 36: first-class `str` members. `.len`/`.bytes` and the
@@ -1824,8 +1841,183 @@ func resolveCallee(c: BCtx, e: EInfo): u32 {
     }
     return NO_ITEM
 }
+func checkPolyForbidAt(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    targetTy: TyId,
+    actualTy: TyId,
+    at: usize
+) ! Alloc {
+    if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
+        return
+    }
+    const ak = kindOf(c, actualTy)
+    if ak != TyKind.Aggregate && ak != TyKind.GenericApp {
+        return
+    }
+    const forbProp = prog.polyForbidsPropOf(targetTy)
+    const forbMask = prog.polyForbidsMaskOf(targetTy)
+    if forbProp == 0 && forbMask == 0 {
+        return
+    }
+    if !compat(inout prog, c, targetTy, actualTy) {
+        return
+    }
+    const ifaceItem = poolGet(c, targetTy).data
+    const concreteItem = poolGet(c, actualTy).data
+    const msg = fxPolyImplForbidMessage(
+        inout prog,
+        concreteItem,
+        ifaceItem,
+        forbMask,
+        forbProp,
+        inout interner
+    )
+    if msg == 0 {
+        return
+    }
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    const d = SemaDiag {
+        msgSym: msg,
+        kind: .EffectPropertyForbidden,
+        modSym: modSym(c),
+        subjectSym: 0,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+func errKindSubset(c: BCtx, actual: TyId, target: TyId): bool {
+    if actual == TY_NONE || actual == TY_VOID {
+        return true
+    }
+    if target == TY_NONE || target == TY_VOID {
+        return false
+    }
+    if kindOf(c, target) == .TypeParam || kindOf(c, target) == .Unknown || kindOf(c, actual) == .TypeParam {
+        return true
+    }
+    return actual == target
+}
+
+func fxArgMaskOf(c: BCtx, ty: TyId): u64 {
+    if kindOf(c, ty) != .ConstIntArg {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    return (n.data & 0x7FFFFFFF).toU64()
+}
+
+// Sprint 51: covariant `Err`/`E` poly coercion. The interface's kind
+// arguments are positive (return/effect position), so a concrete
+// implementation or narrower poly whose error/effect set is a subset of the
+// target's coerces without an adapter.
+func checkPolyCoerceAt(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    targetTy: TyId,
+    actualTy: TyId,
+    at: usize
+) ! Alloc {
+    if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
+        return
+    }
+    const tgt = poolGet(c, targetTy)
+    const ifaceItem = tgt.data
+    const inner = tgt.inner
+    if inner == TY_NONE || kindOf(c, inner) != .GenericApp {
+        return
+    }
+    const cnt = prog.pool.genericArgCount(inner)
+    if cnt < 2 {
+        return
+    }
+    const tgtErr = prog.pool.genericArgAt(inner, 0)
+    const tgtFx = prog.pool.genericArgAt(inner, 1)
+    const tgtHasFx = kindOf(c, tgtFx) == .ConstIntArg
+    const tgtMask = fxArgMaskOf(c, tgtFx)
+    const ak = kindOf(c, actualTy)
+    if ak == .Poly {
+        const actInner = poolGet(c, actualTy).inner
+        if actInner == TY_NONE || kindOf(c, actInner) != .GenericApp {
+            return
+        }
+        const acnt = prog.pool.genericArgCount(actInner)
+        if acnt < 2 {
+            return
+        }
+        const actErr = prog.pool.genericArgAt(actInner, 0)
+        if !errKindSubset(c, actErr, tgtErr) {
+            emitTok(inout c, .TypeMismatch, 0, at)
+            return
+        }
+        if tgtHasFx {
+            const actFx = prog.pool.genericArgAt(actInner, 1)
+            const actMask = fxArgMaskOf(c, actFx)
+            if (actMask & ~tgtMask) != 0 {
+                emitTok(inout c, .TypeMismatch, 0, at)
+            }
+        }
+        return
+    }
+    if ak != .Aggregate && ak != .GenericApp {
+        return
+    }
+    const concrete = poolGet(c, actualTy).data
+    if concrete.toUsize() >= prog.items.len() {
+        return
+    }
+    let inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    for mi in 0..prog.items.len() {
+        const im = prog.items.asSlice()[mi]
+        if im.ownerItemIdx != ifaceItem || im.kind != HirItemKind.Func {
+            continue
+        }
+        const cmIdx = findMethodOf(c, concrete, im.nameSym)
+        if cmIdx == NO_ITEM || cmIdx.toUsize() >= prog.items.len() {
+            continue
+        }
+        const cm = prog.items.asSlice()[cmIdx.toUsize()]
+        if !errKindSubset(c, cm.errTy, tgtErr) {
+            emitTok(inout c, .TypeMismatch, cm.nameSym, at)
+            return
+        }
+        if tgtHasFx {
+            let bits: u64 = cm.fxUses | oldMaskToNew(cm.declaredEff)
+            if cmIdx.toUsize() < inferred.len() {
+                bits = bits | inferred.asSlice()[cmIdx.toUsize()]
+            }
+            if (bits & ~tgtMask) != 0 {
+                emitTok(inout c, .TypeMismatch, cm.nameSym, at)
+                return
+            }
+        }
+    }
+}
+
 func checkCallArg(
     inout prog: SemaProgram,
+    inout interner: Interner,
     inout c: BCtx,
     itemIdx: u32,
     argIdx: usize,
@@ -1874,6 +2066,8 @@ func checkCallArg(
     } else if sliceBad {
         emitTok(inout c, .ImplicitCopyOfMoveOnly, p.nameSym, at)
     }
+    checkPolyForbidAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+    checkPolyCoerceAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
     const pn = poolGet(c, p.tyId)
     if pn.kind == .TypeParam {
         const iface = boundIfaceOfItem(prog, itemIdx, pn.data)
@@ -1908,6 +2102,58 @@ func checkCallArg(
         noteConsume(inout c, slot)
     }
 }
+func substIfaceTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    ty: TyId,
+    args: TyId[]
+): TyId ! Alloc {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return ty
+    }
+    const n = poolGet(c, ty)
+    if n.kind == TyKind.TypeParam {
+        const idx = n.data.toUsize()
+        if idx < args.len {
+            if args[idx] == TY_VOID {
+                return TY_NONE
+            }
+            return args[idx]
+        }
+        return ty
+    }
+    if n.kind == .Slice || n.kind == .Ptr || n.kind == .Option || n.kind == .Array {
+        const inner = substIfaceTy(inout prog, inout c, n.inner, args)
+        if inner == n.inner {
+            return ty
+        }
+        return internTy(inout prog, inout c, wrappedTy(n.kind, inner, n.data, n.isMut))
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let subArgs = List<TyId>.withCapacity(cnt)
+        defer {
+            (move subArgs).free()
+        }
+        let changed = false
+        for ai in 0..cnt {
+            const orig = prog.pool.genericArgAt(ty, ai)
+            const sub = substIfaceTy(inout prog, inout c, orig, args)
+            if sub != orig {
+                changed = true
+            }
+            subArgs.push(sub)
+        }
+        if !changed {
+            return ty
+        }
+        const out = prog.pool.internGenericApp(n.data, subArgs.asSlice())
+        refreshPool(inout prog, inout c)
+        return out
+    }
+    return ty
+}
+
 func finishCall(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -1924,6 +2170,35 @@ func finishCall(
                 inout c,
                 namedTy(.Aggregate, callee.typeName)
                 ))
+        }
+        // Sprint 51: calling a local/parameter whose type is `fn(...): T ! Err
+        // uses E` carries the signature's result, error and effect bounds.
+        if callee.member == 0 && kindOf(c, callee.ty) == TyKind.FnType {
+            const fsig = prog.pool.fnSigOf(callee.ty)
+            if argc.toUsize() != fsig.paramCount.toUsize() {
+                emitTok(inout c, .TypeMismatch, callee.sym, at)
+            }
+            let needOld = fsig.effMask
+            if fsig.usesMask != 0 {
+                needOld = needOld | newMaskToOld(fsig.usesMask)
+            }
+            if needOld != 0 {
+                let allowOld = c.fnDeclaredEff
+                if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                    allowOld = allowOld | newMaskToOld(c.items[c.itemIdx.toUsize()].fxUses)
+                }
+                if (needOld & ~allowOld) != 0 {
+                    emitTok(inout c, .UnhandledEffect, callee.sym, at)
+                }
+            }
+            let out = blankE()
+            if fsig.retTy != TY_NONE && fsig.retTy != TY_VOID {
+                out = litE(fsig.retTy)
+            } else {
+                out = litE(TY_VOID)
+            }
+            out.fallible = fsig.errTy != TY_NONE && fsig.errTy != TY_VOID
+            return out
         }
         // Raw-only operations used outside a raw block. Raw blocks are walked
         // with rawDepth raised, so anything seen at depth zero is outside one.
@@ -1954,9 +2229,37 @@ func finishCall(
             fr.fallible = true
             return fr
         }
+        // Sprint 51: Option::unwrap() typing resolved in FieldExpr.
+        if callee.member != 0 && strEq(interner.resolve(callee.member), "unwrap") && callee.ty != TY_NONE && callee.ty != TY_UNKNOWN {
+            return litE(callee.ty)
+        }
         return blankE()
     }
     const it = c.items[itemIdx.toUsize()] // Destroy is compiler-owned: an explicit call would double-drop at scope exit.
+    let effRetTy = it.retTy
+    let effErrTy = it.errTy
+    if callee.member != 0 && callee.sym != 0 {
+        const recvSlot = findLocal(c, callee.sym)
+        if recvSlot < c.localTop {
+            const recvSemaTy = c.locals.asSlice()[recvSlot].tyId
+            if recvSemaTy != TY_NONE && kindOf(c, recvSemaTy) == .Poly {
+                const rp = poolGet(c, recvSemaTy)
+                const inner = rp.inner
+                if inner != TY_NONE && kindOf(c, inner) == .GenericApp {
+                    const cnt = prog.pool.genericArgCount(inner)
+                    let iargs = List<TyId>.withCapacity(cnt)
+                    defer {
+                        (move iargs).free()
+                    }
+                    for ai in 0..cnt {
+                        iargs.push(prog.pool.genericArgAt(inner, ai))
+                    }
+                    effRetTy = substIfaceTy(inout prog, inout c, it.retTy, iargs.asSlice())
+                    effErrTy = substIfaceTy(inout prog, inout c, it.errTy, iargs.asSlice())
+                }
+            }
+        }
+    }
     if callee.member != 0 && callee.owner != NO_ITEM && callee.owner.toUsize() < c.items.len && c.items[callee.owner.toUsize()].kind == HirItemKind.Class && strEq(
         interner.resolve(callee.member),
         "__destroy"
@@ -2068,10 +2371,10 @@ func finishCall(
             }
         }
     }
-    const ty = if it.retTy == TY_NONE {
+    const ty = if effRetTy == TY_NONE {
         TY_UNKNOWN
     } else {
-        it.retTy
+        effRetTy
     }
     let out = litE(ty) // A method returning a slice/pointer hands back a borrow rooted at its
     // receiver; keep that root so exclusivity can see the alias.
@@ -2082,7 +2385,7 @@ func finishCall(
             out.member = callee.member
         }
     }
-    out.fallible = it.errTy != TY_NONE
+    out.fallible = effErrTy != TY_NONE && effErrTy != TY_VOID
     if (it.fnFlags & FN_INIT) != 0 {
         out.isFreshInit = true
         const oty = poolGet(c, callee.ty)
@@ -2316,6 +2619,10 @@ func checkAssignment(
     ) && !literalAssignOk(c, lhs.ty, rhs.ty) {
         emitTok(inout c, .TypeMismatch, lhs.sym, at)
     }
+    if lhs.ty != TY_NONE && !isVague(c, lhs.ty) {
+        checkPolyForbidAt(inout prog, inout interner, inout c, lhs.ty, rhs.ty, at)
+        checkPolyCoerceAt(inout prog, inout interner, inout c, lhs.ty, rhs.ty, at)
+    }
     if !lhs.bare {
         // Field overwrite: replacing a still-live linear field drops its value.
         if lhs.owner != NO_ITEM && lhs.member != 0 && !rhs.moved && lhs.sym != 0 {
@@ -2419,6 +2726,52 @@ func checkFnSigCompat(
     }
     if (effMask & ~sig.effMask) != 0 {
         emitTok(inout c, .UnhandledEffect, subjectSym, at)
+    }
+}
+
+// Sprint 51: a closure value (already walked, possibly stored in a local) is
+// checked against an expected `fn(...): T ! Err uses E forbids { ... }` type at
+// the coercion point. The closure body's inferred effects must respect both the
+// negative `forbids` bound and the positive `uses` bound.
+func checkClosureAgainstFnTy(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    expTy: TyId,
+    cid: u32,
+    at: usize,
+    subjectSym: u32
+) ! Alloc {
+    if kindOf(c, expTy) != TyKind.FnType || cid.toUsize() >= prog.cloNodeId.len() {
+        return
+    }
+    let sig = prog.pool.fnSigOf(expTy)
+    if sig.forbidsMask == 0 && sig.forbidsProp == 0 && sig.usesMask == 0 && sig.effMask == 0 {
+        return
+    }
+    const cloNode = prog.cloNodeId.asSlice()[cid.toUsize()]
+    const fbits = fxClosureBodyBits(
+        inout prog,
+        c.src,
+        c.toks,
+        c.nodes,
+        c.modIdx,
+        cloNode,
+        inout interner
+    )
+    if sig.forbidsProp != 0 && (propMaskOf(fbits) & sig.forbidsProp) != 0 {
+        emitTok(inout c, .EffectPropertyForbidden, subjectSym, at)
+        return
+    }
+    if sig.forbidsMask != 0 && (fbits & sig.forbidsMask) != 0 {
+        emitTok(inout c, .EffectPropertyForbidden, subjectSym, at)
+        return
+    }
+    if sig.usesMask != 0 || sig.effMask != 0 {
+        const allowed = sig.usesMask | oldMaskToNew(sig.effMask)
+        if (fbits & ~allowed) != 0 {
+            emitTok(inout c, .UnhandledEffect, subjectSym, at)
+        }
     }
 }
 
@@ -2672,7 +3025,19 @@ func walkCallNode(
             }
             if !isFmtArg {
                 if itemIdx == NO_ITEM {
-                    checkCallArg(inout prog, inout c, itemIdx, argc, arg, at)
+                    if callee.member == 0 && kindOf(c, callee.ty) == TyKind.FnType {
+                        const fsigA = prog.pool.fnSigOf(callee.ty)
+                        if argc.toUsize() < fsigA.paramCount.toUsize() {
+                            const fpty = prog.pool.fnParamAt(callee.ty, argc)
+                            if !isVague(c, fpty) && !isVague(c, arg.ty) && !compat(inout prog, c, fpty, arg.ty) {
+                                emitTok(inout c, .TypeMismatch, arg.sym, at)
+                            }
+                        } else {
+                            emitTok(inout c, .TypeMismatch, arg.sym, at)
+                        }
+                    } else {
+                        checkCallArg(inout prog, inout interner, inout c, itemIdx, argc, arg, at)
+                    }
                 } else if mappedP >= 0 {
                     const callItemC = c.items[itemIdx.toUsize()]
                     let pidxC = callItemC.paramStart + mappedP.toUsize()
@@ -2698,6 +3063,7 @@ func walkCallNode(
                             let cloEffC = prog.cloEffMask.asSlice()[cid.toUsize()]
                             checkFnSigCompat(inout prog, inout c, ptyC, tmpTys.asSlice(), cloRetC, cloEffC, at, arg.sym)
                         }
+                        checkClosureAgainstFnTy(inout prog, inout interner, inout c, ptyC, cid, at, arg.sym)
                     } else if kindOf(c, ptyC) == TyKind.FnType && arg.sym != 0 && arg.member == 0 && arg.typeName == NO_ITEM {
                         let fitem = findAnyTopItem(c, arg.sym)
                         if fitem != NO_ITEM && c.items[fitem.toUsize()].kind == HirItemKind.Func {
@@ -2713,10 +3079,10 @@ func walkCallNode(
                             let fitEff = fit.declaredEff
                             checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitRet, fitEff, at, arg.sym)
                         } else {
-                            checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                            checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
                         }
                     } else {
-                        checkCallArg(inout prog, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                        checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
                     }
                 }
             }
@@ -2939,11 +3305,22 @@ func walkClosureNode(
     let expParamCount: usize = 0
     let expRet: TyId = TY_NONE
     let expEff: u32 = 0
+    let expForbMask: u64 = 0
+    let expForbProp: u32 = 0
+    let expUsesMask: u64 = 0
+    let expErrTy: TyId = TY_NONE
     if expected != TY_NONE && kindOf(c, expected) == TyKind.FnType {
         expParamCount = prog.pool.fnParamCount(expected)
         let esig = prog.pool.fnSigOf(expected)
         expRet = esig.retTy
         expEff = esig.effMask
+        expForbMask = esig.forbidsMask
+        expForbProp = esig.forbidsProp
+        expUsesMask = esig.usesMask
+        if esig.errTy != TY_NONE && esig.errTy != TY_VOID {
+            expErrTy = esig.errTy
+            let _ = prog.cloErrTy.set(cloId.toUsize(), expErrTy)
+        }
     }
     const outerTop = c.localTop
     const savedBarrier = c.capBarrier
@@ -2951,6 +3328,7 @@ func walkClosureNode(
     const savedIsMove = c.capIsMove
     const savedRetTy = c.fnRetTy
     const savedEff = c.fnDeclaredEff
+    const savedErr = c.fnErrTy
     const savedDepth = c.depth
     const capBase = c.capSyms.len()
     c.capBarrier = outerTop.toI32()
@@ -3002,7 +3380,10 @@ func walkClosureNode(
     let _ = prog.cloParamCount.set(cloId.toUsize(), paramCount)
     const cloEff = closureEffOf(c, nodeId)
     let _ = prog.cloEffMask.set(cloId.toUsize(), cloEff)
-    c.fnDeclaredEff = cloEff
+    // Sprint 51: a lambda checked against an expected `fn(...): T ! Err uses E`
+    // type derives its body effect allowance and error type from that type.
+    c.fnDeclaredEff = cloEff | savedEff | expEff | newMaskToOld(expUsesMask)
+    c.fnErrTy = expErrTy
     let explicitRet: TyId = TY_NONE
     const rtId = findChildKind(c.nodes, nodeId, NodeKind.ReturnType)
     if rtId != NO_NODE {
@@ -3055,6 +3436,24 @@ func walkClosureNode(
         }
     }
     if expected != TY_NONE && kindOf(c, expected) == TyKind.FnType {
+        if expForbMask != 0 || expForbProp != 0 || expUsesMask != 0 {
+            const fbits = fxClosureBodyBits(
+                inout prog,
+                c.src,
+                c.toks,
+                c.nodes,
+                c.modIdx,
+                nodeId,
+                inout interner
+            )
+            if expForbProp != 0 && (propMaskOf(fbits) & expForbProp) != 0 {
+                emitTok(inout c, .EffectPropertyForbidden, 0, node.firstTok)
+            } else if expForbMask != 0 && (fbits & expForbMask) != 0 {
+                emitTok(inout c, .EffectPropertyForbidden, 0, node.firstTok)
+            } else if expUsesMask != 0 && (fbits & (fbits ^ (fbits & expUsesMask))) != 0 {
+                emitTok(inout c, .UnhandledEffect, 0, node.firstTok)
+            }
+        }
         if paramCount != expParamCount {
             emitTok(inout c, .TypeMismatch, 0, node.firstTok)
         }
@@ -3140,6 +3539,7 @@ func walkClosureNode(
     c.capIsMove = savedIsMove
     c.fnRetTy = savedRetTy
     c.fnDeclaredEff = savedEff
+    c.fnErrTy = savedErr
     c.localTop = outerTop
     const cloTy = prog.pool.internClosure(cloId)
     refreshPool(inout prog, inout c)
@@ -3797,11 +4197,135 @@ func walkWithBindingExpr(
     return walkExprNode(inout prog, inout interner, inout c, exprId)
 }
 
+meta const REGION_ESCAPE_SCAN_LIMIT: u32 = 64
+
+// True when the CST subtree under nodeId contains an IdentExpr naming sym.
+// Used by the with-expression region escape check, including tail results.
+func nodeMentionsSym(c: BCtx, nodeId: u32, sym: u32, depth: u32): bool {
+    if sym == 0 || depth > REGION_ESCAPE_SCAN_LIMIT || nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.IdentExpr && n.firstTok < c.toks.len && c.toks[n.firstTok].sym == sym {
+        return true
+    }
+    let ch = firstChildOf(c.nodes, nodeId)
+    while ch != NO_NODE {
+        if nodeMentionsSym(c, ch, sym, depth + 1) {
+            return true
+        }
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    return false
+}
+
+// Last value-producing expression of a block, or NO_NODE when the block ends
+// in a statement that yields no value.
+func withTailExprId(c: BCtx, blockId: u32): u32 {
+    if blockId == NO_NODE || blockId.toUsize() >= c.nodes.len {
+        return NO_NODE
+    }
+    const blk = c.nodes[blockId.toUsize()]
+    if blk.kind != NodeKind.Block {
+        return blockId
+    }
+    let last: u32 = NO_NODE
+    let ch = firstChildOf(c.nodes, blockId)
+    while ch != NO_NODE {
+        last = ch
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    if last == NO_NODE {
+        return NO_NODE
+    }
+    const lk = c.nodes[last.toUsize()].kind
+    if lk == NodeKind.ExprStmt {
+        return firstChildOf(c.nodes, last)
+    }
+    if lk == NodeKind.Block {
+        return withTailExprId(c, last)
+    }
+    if lk == NodeKind.VarStmt || lk == NodeKind.ReturnStmt || lk == NodeKind.ThrowStmt || lk == NodeKind.BreakStmt || lk == NodeKind.ContinueStmt || lk == NodeKind.DeferStmt || lk == NodeKind.WhileStmt || lk == NodeKind.LoopExpr || lk == NodeKind.ForStmt || lk == NodeKind.GuardStmt || lk == NodeKind.LockStmt || lk == NodeKind.ScopeStmt || lk == NodeKind.WithStmt {
+        return NO_NODE
+    }
+    return last
+}
+
+func regionEscapableTy(c: BCtx, ty: TyId): bool {
+    if isVague(c, ty) {
+        return false
+    }
+    const k = kindOf(c, ty)
+    if k == .Ptr || k == .Slice || k == .Str || strLike(c, ty) {
+        return true
+    }
+    if k == .Option {
+        return regionEscapableTy(c, poolGet(c, ty).inner)
+    }
+    return false
+}
+
+func checkWithExprEscape(inout c: BCtx, stmtId: u32, blockId: u32, resTy: TyId) ! Alloc {
+    if !regionEscapableTy(c, resTy) {
+        return
+    }
+    const tailId = withTailExprId(c, blockId)
+    if tailId == NO_NODE {
+        return
+    }
+    for wi in 0..c.withStack.len() {
+        const sc = c.withStack.asSlice()[wi]
+        if sc.channel != CH_ALLOC {
+            continue
+        }
+        let hit = nodeMentionsSym(c, tailId, sc.bindSym, 0) || nodeMentionsSym(c, tailId, sc.handlerSym, 0)
+        if !hit {
+            for ri in sc.regionBase..c.regionSyms.len() {
+                if nodeMentionsSym(c, tailId, c.regionSyms.asSlice()[ri], 0) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            const tn = c.nodes[stmtId.toUsize()]
+            emitTok(inout c, .RegionEscapeViolation, 0, tn.firstTok)
+            return
+        }
+    }
+}
+
+func collectionElemTy(c: BCtx, interner: Interner, iterTy: TyId): TyId {
+    if isVague(c, iterTy) {
+        return TY_UNKNOWN
+    }
+    const k = kindOf(c, iterTy)
+    if k == .Slice || k == .Array {
+        return elemTy(c, iterTy)
+    }
+    if k == .GenericApp || k == .Aggregate {
+        const owner = ownerItemOf(c, iterTy)
+        if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+            return TY_UNKNOWN
+        }
+        const it = c.items[owner.toUsize()]
+        const name = interner.resolve(it.nameSym)
+        if !strEq(name, "List") && !strEq(name, "UnmanagedList") {
+            return TY_UNKNOWN
+        }
+        if c.pool.genericArgCount(iterTy) >= 1 {
+            return c.pool.genericArgAt(iterTy, 0)
+        }
+    }
+    return TY_UNKNOWN
+}
+
 func walkWithNode(
     inout prog: SemaProgram,
     inout interner: Interner,
     inout c: BCtx,
-    stmtId: u32
+    stmtId: u32,
+    exprUse: bool
 ): SRes ! Alloc {
     const kids = childList(c, stmtId)
     defer {
@@ -3861,6 +4385,9 @@ func walkWithNode(
     let res = SRes { ty: TY_NONE, diverges: false }
     if blockId != NO_NODE {
         res = walkBlockNode(inout prog, inout interner, inout c, blockId)
+        if exprUse {
+            checkWithExprEscape(inout c, stmtId, blockId, res.ty)
+        }
     }
     c.withStack.truncate(baseStack)
     c.regionSyms.truncate(baseRegion)
@@ -4220,7 +4747,7 @@ func walkStmtNode(
         return walkScopeNode(inout prog, inout interner, inout c, stmtId)
     }
     if kind == NodeKind.WithStmt {
-        return walkWithNode(inout prog, inout interner, inout c, stmtId)
+        return walkWithNode(inout prog, inout interner, inout c, stmtId, false)
     }
     if kind == NodeKind.LockStmt {
         return walkLockNode(inout prog, inout interner, inout c, stmtId)
@@ -4419,6 +4946,8 @@ func walkVarNode(
         }
         if annTy != TY_NONE && annTy != TY_UNKNOWN && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
             // Bidirectionally checked against the annotated FnType during the walk.
+            const cidV = poolGet(c, initTy).data
+            checkClosureAgainstFnTy(inout prog, inout interner, inout c, annTy, cidV, kwIdx, nameSym)
         } else if kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.FnType {
             // Identical FnType ids are compatible; differing sigs are not.
             if annTy != initTy {
@@ -4433,6 +4962,10 @@ func walkVarNode(
             initTy
         ) {
             emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
+        }
+        if annTy != TY_NONE && initTy != TY_NONE {
+            checkPolyForbidAt(inout prog, inout interner, inout c, annTy, initTy, kwIdx)
+            checkPolyCoerceAt(inout prog, inout interner, inout c, annTy, initTy, kwIdx)
         }
     }
     // Sprint 33: inferred locals initialized from a TypeInstExpr call
@@ -4527,6 +5060,10 @@ func walkReturnNode(
             emitTok(inout c, .TypeMismatch, 0, kwIdx)
         }
         const v = walkExprNode(inout prog, inout interner, inout c, exprId)
+        if c.fnRetTy != TY_NONE && kindOf(c, c.fnRetTy) == TyKind.Poly {
+            checkPolyForbidAt(inout prog, inout interner, inout c, c.fnRetTy, v.ty, kwIdx)
+            checkPolyCoerceAt(inout prog, inout interner, inout c, c.fnRetTy, v.ty, kwIdx)
+        }
         // Sprint 47: a pointer/slice/str tied to the enclosing with-alloc
         // arena cannot escape the block (E0365); copy into an outer
         // allocator instead.
@@ -4556,10 +5093,10 @@ func walkReturnNode(
             c.fnRetTy = v.ty
         }
         if kindOf(c, v.ty) == TyKind.Closure {
-            const cid9 = poolGet(c, v.ty).data
-            if cid9.toUsize() < prog.cloHasRef.len() && prog.cloHasRef.asSlice()[cid9.toUsize()] {
-                emitTok(inout c, .ScopedClosureEscape, v.sym, kwIdx)
-            }
+            // Sprint 51: a closure value carries its captured environment in
+            // the defining frame's stack storage, so returning it escapes the
+            // scope (E0315) even when captures were copied by value.
+            emitTok(inout c, .ScopedClosureEscape, v.sym, kwIdx)
         }
         if isPinnedTy(c, v.ty) {
             emitTok(inout c, .MoveOfPinnedClass, v.sym, kwIdx)
@@ -4751,6 +5288,7 @@ func walkForNode(
         if c.nodes[iterId.toUsize()].kind == NodeKind.Block {
             bodyId = iterId
         } else {
+            let iterHandled = false
             if c.nodes[iterId.toUsize()].kind == NodeKind.CallExpr {
                 const calleeId = firstChildOf(c.nodes, iterId)
                 if calleeId != NO_NODE {
@@ -4758,10 +5296,24 @@ func walkForNode(
                     let calleeItem = resolveCallee(c, calleeE)
                     if calleeItem != NO_ITEM && calleeItem.toUsize() < c.items.len && (c.items[calleeItem.toUsize()].fnFlags & FN_ITER) != 0 {
                         bindTy = c.items[calleeItem.toUsize()].retTy
+                        iterHandled = true
                     }
                 }
             }
-            const _ = walkExprNode(inout prog, inout interner, inout c, iterId)
+            const iterE = walkExprNode(inout prog, inout interner, inout c, iterId)
+            if !iterHandled && c.nodes[iterId.toUsize()].kind != NodeKind.RangeExpr {
+                const colTy = collectionElemTy(c, interner, iterE.ty)
+                if colTy != TY_UNKNOWN && colTy != TY_NONE {
+                    bindTy = colTy
+                    if forInout {
+                        if iterE.sym == 0 || findLocal(c, iterE.sym) >= c.localTop {
+                            emitTok(inout c, .ExclusivityViolation, 0, node.firstTok)
+                        } else {
+                            requireMutable(inout c, iterE.sym, node.firstTok)
+                        }
+                    }
+                }
+            }
             bodyId = nextSiblingOf(c.nodes, iterId)
             if bodyId != NO_NODE {
                 elseId = nextSiblingOf(c.nodes, bodyId)
@@ -5781,6 +6333,52 @@ export func checkModuleBodies(
     }
     if nodes.len == 0 || toks.len == 0 {
         return
+    }
+    // Sprint 51: poly object safety (E0289): no generic method params beyond
+    // the interface kind parameters, and no bare `Self` in method signatures.
+    const selfSym = interner.intern("Self")
+    const modSymV = mm.modSym
+    for ii in mm.itemStart..itemEnd {
+        const iface = items[ii]
+        if iface.kind != HirItemKind.Interface {
+            continue
+        }
+        let reported = false
+        for mi in 0..items.len {
+            if reported {
+                break
+            }
+            const mit = items[mi]
+            if mit.ownerItemIdx != ii.toU32() || mit.kind != HirItemKind.Func {
+                continue
+            }
+            let bad = mit.genericCount > 0
+            if !bad && mit.cstNodeId != NO_NODE && mit.cstNodeId.toUsize() < nodes.len {
+                const mn = nodes[mit.cstNodeId.toUsize()]
+                const mstop = mn.firstTok + mn.tokCount
+                for ti in mn.firstTok..mstop {
+                    if ti < toks.len && toks[ti].sym == selfSym {
+                        bad = true
+                        break
+                    }
+                }
+            }
+            if bad {
+                diags.push(SemaDiag {
+                        msgSym: 0,
+                        kind: .ObjectSafetyViolation,
+                        modSym: modSymV,
+                        subjectSym: mit.nameSym,
+                        tokStart: if mit.tokStart < src.len {
+                            mit.tokStart
+                        } else {
+                            0
+                        },
+                        tokLen: 0
+                    })
+                reported = true
+            }
+        }
     }
     let propItemIdxs = List<u32>.new()
     for pi in 0..items.len {
