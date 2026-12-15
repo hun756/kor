@@ -1636,8 +1636,10 @@ fn checks_workspaces_with_kor1_sema() {
     // app layer in Sprint 42 (app.main imports bind.run); 61 since
     // bind.thunk joined in Sprint 43 (app.loader imports it for
     // `emit --lib`); 62 since std.list imports std.arena for the
-    // Sprint 47 UnmanagedList<T>; app.main itself is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"64"), "{stdout}");
+    // Sprint 47 UnmanagedList<T>; 65 since app.audit/app.context import
+    // std.path for canonical POSIX paths in Sprint 50; app.main itself
+    // is one of the loaded set.)
+    assert_eq!(tokens.get(1), Some(&"65"), "{stdout}");
     assert!(
         tokens
             .get(2)
