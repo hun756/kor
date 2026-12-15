@@ -299,19 +299,9 @@ enum ExternKind {
     Stub,
 }
 
-const UNSUPPORTED_PREFIXES: &[&str] = &[
-    "kor_rt_fs_",
-    "kor_rt_file_",
-    "kor_rt_thread_",
-    "kor_rt_sleep_ms",
-    "kor_rt_stdin_",
-    "kor_rt_mkdir",
-    "kor_rt_list_kr_files",
-    "kor_rt_is_dir",
-    "kor_rt_remove",
-    "kor_rt_rename",
-];
-
+// Sprint 49: strict runtime allowlist. Every accepted host symbol is
+// spelled out here; any other `kor_rt_*` (or unknown extern) is rejected
+// with `unsupported native host symbol` instead of silently returning 0.
 fn classify_extern(name: &str) -> WResult<ExternKind> {
     Ok(match name {
         "kor_rt_alloc" | "kor_kabi_alloc" | "kor_wasm_alloc" => ExternKind::Alloc,
@@ -322,16 +312,17 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_memzero" => ExternKind::Memzero,
         "kor_rt_memeq" => ExternKind::Memeq,
         "kor_rt_trap_at" | "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::Trap,
-        _ => {
-            if UNSUPPORTED_PREFIXES.iter().any(|p| name.starts_with(p)) {
-                return Err(unsupported_symbol(name));
-            }
-            if name.starts_with("kor_rt_") {
-                ExternKind::Stub
-            } else {
-                return Err(unsupported_symbol(name));
-            }
-        }
+        // Implemented as zero-returning runtime shims in this backend.
+        "kor_rt_ctx_pop"
+        | "kor_rt_ctx_cur"
+        | "kor_rt_ctx_depth"
+        | "kor_rt_diag_emit"
+        | "kor_rt_dbg_emit"
+        | "kor_rt_diag_capture_new"
+        | "kor_rt_diag_capture_free"
+        | "kor_rt_diag_capture_count"
+        | "kor_rt_diag_capture_slot" => ExternKind::Stub,
+        _ => return Err(unsupported_symbol(name)),
     })
 }
 
