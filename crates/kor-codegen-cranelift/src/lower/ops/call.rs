@@ -1,6 +1,6 @@
 //! Direct and extern calls, traps, and aborts.
 
-use cranelift_codegen::ir::{InstBuilder, TrapCode};
+use cranelift_codegen::ir::{InstBuilder, TrapCode, Value};
 use kor_kir::{KirLambdaId, KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
@@ -39,6 +39,39 @@ impl FunctionLowerer<'_, '_, '_> {
         }
     }
 
+    fn callee_returns_via_sret(&self, callee: KirLambdaId) -> Result<bool, CodegenError> {
+        let lambda = self
+            .omega
+            .lambdas
+            .get(callee)
+            .ok_or_else(|| CodegenError::UnsupportedOp("unknown callee lambda".into()))?;
+        super::super::signature::sig_returns_via_sret(self.omega, lambda.sig, self.pointer_type)
+    }
+
+    fn unpack_call_results(
+        &mut self,
+        results: &[KirValId],
+        components: Vec<Value>,
+    ) -> Result<Vec<LoweredVal>, CodegenError> {
+        let mut values = Vec::with_capacity(results.len());
+        let mut next = 0usize;
+        for result in results {
+            let expected = self.abi_component_types(*result)?;
+            let end = next + expected.len();
+            let slice = components
+                .get(next..end)
+                .ok_or_else(|| CodegenError::UnsupportedOp("call result arity mismatch".into()))?;
+            values.push(self.abi_unpack(*result, slice)?);
+            next = end;
+        }
+        if next != components.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "call result arity mismatch".into(),
+            ));
+        }
+        Ok(values)
+    }
+
     fn lower_call(
         &mut self,
         callee: KirLambdaId,
@@ -46,29 +79,31 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let func_ref = self.func_ref(callee)?;
+        let sret = self.callee_returns_via_sret(callee)?;
         let mut call_args = Vec::new();
         for arg in args {
             let lowered = self.value(*arg)?;
             call_args.extend(self.abi_flatten(*arg, lowered)?);
         }
-        let call = self.builder.ins().call(func_ref, &call_args);
-        let call_results = self.builder.inst_results(call).to_vec();
-        let mut values = Vec::with_capacity(results.len());
-        let mut next = 0usize;
-        for result in results {
-            let components = self.abi_component_types(*result)?;
-            let end = next + components.len();
-            let slice = call_results
-                .get(next..end)
-                .ok_or_else(|| CodegenError::UnsupportedOp("call result arity mismatch".into()))?;
-            values.push(self.abi_unpack(*result, slice)?);
-            next = end;
-        }
-        if next != call_results.len() {
-            return Err(CodegenError::UnsupportedOp(
-                "call result arity mismatch".into(),
-            ));
-        }
+        let components = if sret {
+            let types = self.result_component_types(results)?;
+            let slot = self.alloc_sret_slot(&types);
+            let mut sret_args = Vec::with_capacity(call_args.len() + 1);
+            sret_args.push(slot);
+            sret_args.extend(call_args);
+            let call = self.builder.ins().call(func_ref, &sret_args);
+            let call_results = self.builder.inst_results(call).to_vec();
+            if !call_results.is_empty() {
+                return Err(CodegenError::UnsupportedOp(
+                    "sret call returned register values".into(),
+                ));
+            }
+            self.load_sret_values(slot, &types)?
+        } else {
+            let call = self.builder.ins().call(func_ref, &call_args);
+            self.builder.inst_results(call).to_vec()
+        };
+        let values = self.unpack_call_results(results, components)?;
         Ok(NodeOutcome {
             values,
             terminated: false,
@@ -93,11 +128,13 @@ impl FunctionLowerer<'_, '_, '_> {
         args: &[KirValId],
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
+        let sret =
+            super::super::signature::sig_returns_via_sret(self.omega, sig, self.pointer_type)?;
         let sig_ref = match self.sig_refs.get(&sig) {
             Some(sig_ref) => *sig_ref,
             None => {
                 let call_conv = self.builder.func.signature.call_conv;
-                let signature = super::super::signature::build_signature_of(
+                let signature = super::super::signature::build_indirect_signature_of(
                     self.omega,
                     sig,
                     call_conv,
@@ -114,27 +151,31 @@ impl FunctionLowerer<'_, '_, '_> {
             let lowered = self.value(*arg)?;
             call_args.extend(self.abi_flatten(*arg, lowered)?);
         }
-        let call = self
-            .builder
-            .ins()
-            .call_indirect(sig_ref, target, &call_args);
-        let call_results = self.builder.inst_results(call).to_vec();
-        let mut values = Vec::with_capacity(results.len());
-        let mut next = 0usize;
-        for result in results {
-            let components = self.abi_component_types(*result)?;
-            let end = next + components.len();
-            let slice = call_results.get(next..end).ok_or_else(|| {
-                CodegenError::UnsupportedOp("indirect call result arity mismatch".into())
-            })?;
-            values.push(self.abi_unpack(*result, slice)?);
-            next = end;
-        }
-        if next != call_results.len() {
-            return Err(CodegenError::UnsupportedOp(
-                "indirect call result arity mismatch".into(),
-            ));
-        }
+        let components = if sret {
+            let types = self.result_component_types(results)?;
+            let slot = self.alloc_sret_slot(&types);
+            let mut sret_args = Vec::with_capacity(call_args.len() + 1);
+            sret_args.push(slot);
+            sret_args.extend(call_args);
+            let call = self
+                .builder
+                .ins()
+                .call_indirect(sig_ref, target, &sret_args);
+            let call_results = self.builder.inst_results(call).to_vec();
+            if !call_results.is_empty() {
+                return Err(CodegenError::UnsupportedOp(
+                    "sret indirect call returned register values".into(),
+                ));
+            }
+            self.load_sret_values(slot, &types)?
+        } else {
+            let call = self
+                .builder
+                .ins()
+                .call_indirect(sig_ref, target, &call_args);
+            self.builder.inst_results(call).to_vec()
+        };
+        let values = self.unpack_call_results(results, components)?;
         Ok(NodeOutcome {
             values,
             terminated: false,
@@ -148,13 +189,37 @@ impl FunctionLowerer<'_, '_, '_> {
         results: &[KirValId],
     ) -> Result<NodeOutcome, CodegenError> {
         let func_ref = self.func_ref(callee)?;
+        let callee_sret = self.callee_returns_via_sret(callee)?;
         let mut call_args = Vec::new();
         for arg in args {
             let lowered = self.value(*arg)?;
             call_args.extend(self.abi_flatten(*arg, lowered)?);
         }
         let callee_is_tail = self.tail_lambdas.contains(&callee.into_usize());
-        if self.builder.func.signature.call_conv == cranelift_codegen::isa::CallConv::Tail
+        if callee_sret {
+            if let Some(sret_ptr) = self.sret_ptr {
+                let mut sret_args = Vec::with_capacity(call_args.len() + 1);
+                sret_args.push(sret_ptr);
+                sret_args.extend(call_args);
+                self.builder.ins().call(func_ref, &sret_args);
+                self.builder.ins().return_(&[]);
+            } else {
+                let types = self.result_component_types(results)?;
+                let slot = self.alloc_sret_slot(&types);
+                let mut sret_args = Vec::with_capacity(call_args.len() + 1);
+                sret_args.push(slot);
+                sret_args.extend(call_args);
+                self.builder.ins().call(func_ref, &sret_args);
+                let loaded = self.load_sret_values(slot, &types)?;
+                self.builder.ins().return_(&loaded);
+            }
+        } else if let Some(sret_ptr) = self.sret_ptr {
+            let call = self.builder.ins().call(func_ref, &call_args);
+            let call_results = self.builder.inst_results(call).to_vec();
+            let types = self.result_component_types(results)?;
+            self.store_sret_values(sret_ptr, &types, &call_results)?;
+            self.builder.ins().return_(&[]);
+        } else if self.builder.func.signature.call_conv == cranelift_codegen::isa::CallConv::Tail
             && callee_is_tail
         {
             self.builder.ins().return_call(func_ref, &call_args);
