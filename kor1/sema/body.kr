@@ -409,10 +409,8 @@ func walkFmtStringNode(
     inout c: BCtx,
     fmtId: u32
 ): EInfo ! Alloc {
-    const children = childList(c, fmtId)
-    defer {
-        (move children).free()
-    }
+    // Sprint 56 perf: child cursor instead of childList alloc/free.
+    let childCursor: u32 = firstChildOf(c.nodes, fmtId)
     let specs = List<usize>.new()
     defer {
         (move specs).free()
@@ -429,8 +427,9 @@ func walkFmtStringNode(
     for i in 0..specs.len() {
         const specIdx = specs.asSlice()[i]
         let e = blankE()
-        if i < children.len() {
-            e = walkExprNode(inout prog, inout interner, inout c, children.asSlice()[i])
+        if childCursor != NO_NODE {
+            e = walkExprNode(inout prog, inout interner, inout c, childCursor)
+            childCursor = nextSiblingOf(c.nodes, childCursor)
         } else {
             emitTok(inout c, .MissingExpression, 0, specIdx)
         }
@@ -493,497 +492,6 @@ func walkExprNode(
             emitTok(inout c, .UseBeforeInitComplete, c.thisSym, node.firstTok)
         }
         return resolveName(inout c, node.firstTok)
-    }
-    if kind == NodeKind.DotVariantExpr {
-        const nt = firstSigTok(c, node.firstTok, node.firstTok + node.tokCount)
-        if nt < c.toks.len {
-            const vt = firstSigTok(c, nt + 1, node.firstTok + node.tokCount)
-            if vt < c.toks.len {
-                c.lastDotSym = c.toks[vt].sym
-            }
-        }
-        return blankE()
-    }
-    if kind == NodeKind.ParenExpr {
-        const innerId = firstChildOf(c.nodes, exprId)
-        if innerId == NO_NODE {
-            return blankE()
-        }
-        let inner = walkExprNode(inout prog, inout interner, inout c, innerId)
-        inner.bare = false
-        return inner
-    }
-    if kind == NodeKind.ClosureExpr {
-        return walkClosureNode(inout prog, inout interner, inout c, exprId)
-    }
-    if kind == NodeKind.ArrayLitExpr {
-        const elems = childList(c, exprId)
-        defer {
-            (move elems).free()
-        }
-        for i in 0..elems.len() {
-            const _ = walkExprNode(inout prog, inout interner, inout c, elems.asSlice()[i])
-        }
-        return litE(TY_UNKNOWN)
-    }
-    if kind == NodeKind.FmtStringExpr {
-        // Value-context interpolation materializes a String (Alloc.Heap).
-        // Under `forbids { Unbounded }` that is E0274; elsewhere a missing
-        // legacy Alloc effect stays E0272. Sink/print paths bypass this walk.
-        if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
-            let forbidsUnbounded = false
-            if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-                const curFx = c.items[c.itemIdx.toUsize()]
-                if (curFx.fxForbidsProp & PROP_UNBOUNDED) != 0 {
-                    forbidsUnbounded = true
-                }
-            }
-            if forbidsUnbounded {
-                emitTok(inout c, .EffectPropertyForbidden, 0, node.firstTok)
-            } else {
-                emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
-            }
-        }
-        return walkFmtStringNode(inout prog, inout interner, inout c, exprId)
-    }
-    // Sprint 37: first-class field lenses (0-byte at runtime).
-    if kind == NodeKind.LensExpr {
-        let chainTy = walkLensChainNode(inout prog, inout interner, inout c, exprId)
-        if chainTy == TY_NONE {
-            return blankE()
-        }
-        return litE(chainTy)
-    }
-    if kind == NodeKind.LensAccessExpr {
-        const lkids = childList(c, exprId)
-        defer {
-            (move lkids).free()
-        }
-        if lkids.len() < 2 {
-            return blankE()
-        }
-        let lbase = walkExprNode(inout prog, inout interner, inout c, lkids.asSlice()[0])
-        let lensNodeId = lkids.asSlice()[1]
-        let lensTy0 = c.nodes[lensNodeId.toUsize()]
-        let lensTy: TyId = TY_NONE
-        if lensTy0.kind == NodeKind.LensExpr {
-            lensTy = walkLensChainNode(inout prog, inout interner, inout c, lensNodeId)
-        } else {
-            let le = walkExprNode(inout prog, inout interner, inout c, lensNodeId)
-            if kindOf(c, le.ty) == .FieldLens {
-                lensTy = le.ty
-            } else {
-                emitTok(inout c, .TypeMismatch, le.sym, lensTy0.firstTok)
-            }
-        }
-        if lensTy == TY_NONE {
-            return blankE()
-        }
-        let leafTy = poolGet(c, lensTy).inner
-        let lastOwner: u32 = NO_ITEM
-        if prog.pool.lensChainLen(lensTy) > 0 {
-            let rootItem = prog.pool.lensStepItem(lensTy, 0)
-            let rootTy = prog.pool.intern(namedTy(.Aggregate, rootItem))
-            let baseSub = lbase.ty
-            let bn = poolGet(c, baseSub)
-            let rootOk = baseSub == rootTy || ((bn.kind == .GenericApp || bn.kind == .Aggregate) && bn.data == rootItem)
-            if !rootOk {
-                emitTok(inout c, .TypeMismatch, lbase.sym, lensTy0.firstTok)
-            }
-            lastOwner = prog.pool.lensStepItem(lensTy, prog.pool.lensChainLen(lensTy) - 1)
-        }
-        return pathE(lbase, leafTy, 0, lastOwner)
-    }
-    if kind == NodeKind.Block {
-        const r = walkBlockNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.RawBlockExpr {
-        c.rawDepth += 1
-        const r = walkBlockNode(inout prog, inout interner, inout c, exprId)
-        c.rawDepth -= 1
-        return litE(r.ty)
-    }
-    if kind == NodeKind.IfExpr {
-        const r = walkIfNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.SwitchExpr {
-        const r = walkSwitchNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.WhileStmt {
-        const r = walkWhileNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.LoopExpr {
-        const r = walkLoopExprNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.ForStmt {
-        const r = walkForNode(inout prog, inout interner, inout c, exprId)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.WithStmt {
-        const r = walkWithNode(inout prog, inout interner, inout c, exprId, true)
-        return litE(r.ty)
-    }
-    if kind == NodeKind.TrapExpr {
-        let child = firstChildOf(c.nodes, exprId)
-        if child != NO_NODE {
-            const _ = walkExprNode(inout prog, inout interner, inout c, child)
-        }
-        return litE(TY_UNKNOWN)
-    }
-    if kind == NodeKind.OptFieldExpr || kind == NodeKind.OptCallExpr || kind == NodeKind.OptIndexExpr {
-        return walkOptChainNode(inout prog, inout interner, inout c, exprId)
-    }
-    if kind == NodeKind.UnaryExpr {
-        const opIdx = node.firstTok
-        const op = tokText(c.src, c.toks[opIdx])
-        const operandId = firstChildOf(c.nodes, exprId)
-        if operandId == NO_NODE {
-            return blankE()
-        }
-        if strEq(op, "move") || strEq(op, "inout") {
-            const savedMove = c.inMove
-            c.inMove = strEq(op, "move")
-            let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
-            c.inMove = savedMove
-            if strEq(op, "move") && isPinnedTy(c, rhs.ty) && !c.moveRecvComplete {
-                emitTok(inout c, .MoveOfPinnedClass, rhs.sym, opIdx)
-            }
-            if strEq(op, "move") {
-                if rhs.bare {
-                    const slot = findLocal(c, rhs.sym)
-                    noteConsume(inout c, slot)
-                }
-                rhs.moved = true
-                rhs.bare = false
-                return rhs
-            }
-            if isPackedUnalignedField(c, operandId) {
-                emitTok(inout c, .UnalignedPackedBorrow, rhs.member, opIdx)
-            }
-            if rhs.bare {
-                requireMutable(inout c, rhs.sym, opIdx)
-            }
-            requireLive(inout c, rhs.sym, opIdx)
-            rhs.bare = false
-            return rhs
-        }
-        const rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
-        if strEq(op, "!") {
-            if !condOk(c, rhs.ty) {
-                emitTok(inout c, .TypeMismatch, rhs.sym, opIdx)
-            }
-            return boolE()
-        }
-        if !isVague(c, rhs.ty) && !isNumLike(c, rhs.ty) && !isSimdTy(c, rhs.ty) {
-            emitTok(inout c, .TypeMismatch, rhs.sym, opIdx)
-        }
-        return tempOf(rhs, rhs.ty)
-    }
-    if kind == NodeKind.TryExpr {
-        const opIdx = node.firstTok
-        const operandId = firstChildOf(c.nodes, exprId)
-        if operandId == NO_NODE {
-            return blankE()
-        }
-        let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
-        if !rhs.fallible && kindOf(c, rhs.ty) != .Option {
-            emitTok(inout c, .RedundantTry, rhs.sym, opIdx)
-        }
-        rhs.fallible = false
-        if kindOf(c, rhs.ty) == .Option {
-            return tempOf(rhs, elemTy(c, rhs.ty))
-        }
-        return rhs
-    }
-    if kind == NodeKind.BinaryExpr || kind == NodeKind.RangeExpr {
-        const kids = childList(c, exprId)
-        defer {
-            (move kids).free()
-        }
-        if kids.len() < 2 {
-            return blankE()
-        }
-        const lhsId = kids.asSlice()[0]
-        const rhsId = kids.asSlice()[1]
-        const opIdx = opTokBetween(c, lhsId, rhsId)
-        const op = tokText(c.src, c.toks[opIdx])
-        const savedAssignField = c.initAssignField
-        if isAssignOp(op) {
-            c.initAssignField = thisAssignFieldOf(c, lhsId)
-        }
-        let lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
-        c.initAssignField = savedAssignField
-        if isAssignOp(op) && lhs.sym != 0 {
-            upgradeCapture(inout c, lhs.sym)
-        }
-        const lhsDot = c.lastDotSym
-        c.lastDotSym = 0
-        if isCmpOp(op) && kindOf(c, lhs.ty) == TyKind.Enum && c.nodes[rhsId.toUsize()].kind == NodeKind.DotVariantExpr {
-            const vt = firstSigTok(c, c.nodes[rhsId.toUsize()].firstTok + 1, nodeEnd(c.nodes[rhsId.toUsize()]))
-            if vt < c.toks.len {
-                const vsym = c.toks[vt].sym
-                const ei = poolGet(c, lhs.ty).data
-                if enumVariantIndexOf(c, ei, vsym) == 0xFFFFFFFF {
-                    emitTok(inout c, .TypeMismatch, vsym, opIdx)
-                }
-            }
-        }
-        if (strEq(op, "<<") || strEq(op, ">>")) && !isVague(c, lhs.ty) {
-            const width = intBitWidth(c, lhs.ty)
-            if width > 0 {
-                const rk = c.nodes[rhsId.toUsize()].kind
-                let neg = false
-                let litTok: usize = 0
-                let hasLit = false
-                if rk == NodeKind.LiteralExpr {
-                    litTok = c.nodes[rhsId.toUsize()].firstTok
-                    hasLit = c.toks[litTok].kind == TokKind.IntLit
-                } else if rk == NodeKind.UnaryExpr && tokIs(c.src, c.toks, c.nodes[rhsId.toUsize()].firstTok, "-") {
-                    neg = true
-                    const innerId = firstChildOf(c.nodes, rhsId)
-                    if innerId != NO_NODE && c.nodes[innerId.toUsize()].kind == NodeKind.LiteralExpr {
-                        litTok = c.nodes[innerId.toUsize()].firstTok
-                        hasLit = c.toks[litTok].kind == TokKind.IntLit
-                    }
-                }
-                if hasLit {
-                    const sv = intLitValue(c, litTok)
-                    if neg || sv >= width.toU64() {
-                        emitTok(inout c, .UncheckedShift, lhs.sym, opIdx)
-                    }
-                }
-            }
-        }
-        let rhs = walkExprNode(inout prog, inout interner, inout c, rhsId)
-        if lhsDot != 0 && isCmpOp(op) && kindOf(c, rhs.ty) == TyKind.Enum {
-            const ei = poolGet(c, rhs.ty).data
-            if enumVariantIndexOf(c, ei, lhsDot) == 0xFFFFFFFF {
-                emitTok(inout c, .TypeMismatch, lhsDot, opIdx)
-            }
-        }
-        lhs = applyBinary(inout prog, inout interner, inout c, lhs, op, opIdx, rhs)
-        return lhs
-    }
-    if kind == NodeKind.CatchExpr {
-        const kids = childList(c, exprId)
-        defer {
-            (move kids).free()
-        }
-        if kids.len() < 2 {
-            return blankE()
-        }
-        const lhsId = kids.asSlice()[0]
-        const rhsId = kids.asSlice()[1]
-        const opIdx = opTokBetween(c, lhsId, rhsId)
-        const lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
-        // Binding form `catch (err) => ...`: the parenthesised identifier
-        // between the `catch` token and the fallback becomes a local typed
-        // with this function's declared error type for the fallback walk.
-        let bindSym: u32 = 0
-        let bindTok: usize = 0
-        {
-            let bi = node.firstTok
-            let bstop = node.firstTok + node.tokCount
-            while bi < bstop && bi < c.toks.len {
-                if tokIs(c.src, c.toks, bi, "catch") {
-                    let pi = bi + 1
-                    skipTrivia(c.toks, inout pi)
-                    if pi < bstop && pi < c.toks.len && tokIs(c.src, c.toks, pi, "(") {
-                        let ni = pi + 1
-                        skipTrivia(c.toks, inout ni)
-                        if ni < bstop && ni < c.toks.len && c.toks[ni].kind == TokKind.Ident {
-                            let qi = ni + 1
-                            skipTrivia(c.toks, inout qi)
-                            if qi < bstop && qi < c.toks.len && tokIs(c.src, c.toks, qi, ")") {
-                                let ai = qi + 1
-                                skipTrivia(c.toks, inout ai)
-                                if ai < bstop && ai < c.toks.len && tokIs(c.src, c.toks, ai, "=>") {
-                                    bindSym = c.toks[ni].sym
-                                    bindTok = ni
-                                }
-                            }
-                        }
-                    }
-                    break
-                }
-                bi += 1
-            }
-        }
-        let savedTop = c.localTop
-        if bindSym != 0 {
-            let bty: TyId = if c.fnErrTy == TY_NONE {
-                TY_UNKNOWN
-            } else {
-                c.fnErrTy
-            }
-            bindLocal(inout c, bindSym, bty, false, .Global, c.toks[bindTok].start)
-        }
-        const rhs = walkExprNode(inout prog, inout interner, inout c, rhsId)
-        c.localTop = savedTop
-        return applyBinary(inout prog, inout interner, inout c, lhs, "catch", opIdx, rhs)
-    }
-    if kind == NodeKind.CallExpr {
-        const calleeId = firstChildOf(c.nodes, exprId)
-        if calleeId == NO_NODE {
-            return blankE()
-        }
-        // `(move buf).complete()` on a pinned linear class consumes the
-        // value in place: suppress the E0322 pinned-move rejection while
-        // the callee (including its receiver) is walked.
-        let completeRecv: bool = false
-        if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-            const recvId0 = firstChildOf(c.nodes, calleeId)
-            if recvId0 != NO_NODE && fieldNameSymOf(c, calleeId, recvId0) == interner.intern("complete") {
-                completeRecv = true
-            }
-        }
-        let savedCompleteRecv = c.moveRecvComplete
-        if completeRecv {
-            c.moveRecvComplete = true
-        }
-        const callee = walkExprNode(inout prog, inout interner, inout c, calleeId)
-        c.moveRecvComplete = savedCompleteRecv
-        const argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
-        const at = if argListId != NO_NODE {
-            c.nodes[argListId.toUsize()].firstTok
-        } else {
-            node.firstTok
-        }
-        let calleeItem = resolveCallee(c, callee)
-        // Sprint 31 S1.1: inside `init`, a virtual/override call on `this`
-        // is always E0324 (the dynamic type is not yet constructed), even
-        // once every field is assigned; and passing `this` to a thin/poly/
-        // pointer parameter of an open/sealed class escapes the half-built
-        // object indirectly. Non-virtual and super calls stay legal.
-        if c.inInit && calleeItem != NO_ITEM && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-            let recvId9 = firstChildOf(c.nodes, calleeId)
-            if recvId9 != NO_NODE && (c.nodes[recvId9.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[recvId9.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[recvId9.toUsize()].firstTok].sym == c.thisSym)) {
-                let cflags = c.items[calleeItem.toUsize()].fnFlags
-                if (cflags & (FN_VIRTUAL | FN_OVERRIDE)) != 0 && allInitFieldsReady(c) {
-                    emitTok(inout c, .UseBeforeInitComplete, callee.member, node.firstTok)
-                }
-            }
-            if argListId != NO_NODE && c.initOwnerItem != NO_ITEM && c.initOwnerItem.toUsize() < c.items.len {
-                let ownerMods9 = c.items[c.initOwnerItem.toUsize()].classMods
-                if (ownerMods9 & (MOD_OPEN | MOD_SEALED)) != 0 {
-                    let callIt9 = c.items[calleeItem.toUsize()]
-                    let args9 = childList(c, argListId)
-                    defer {
-                        (move args9).free()
-                    }
-                    for ai9 in 0..args9.len() {
-                        if ai9 >= callIt9.paramCount {
-                            break
-                        }
-                        if argNameSymOf(c.src, c.toks, c.nodes, args9.asSlice()[ai9]) != 0 {
-                            continue
-                        }
-                        let aNode9 = c.nodes[args9.asSlice()[ai9].toUsize()]
-                        let argIsThis9 = aNode9.kind == NodeKind.ThisExpr || (aNode9.kind == NodeKind.IdentExpr && c.toks[aNode9.firstTok].sym == c.thisSym)
-                        if argIsThis9 {
-                            let pTy9 = c.params[callIt9.paramStart + ai9].tyId
-                            let pKind9 = poolGet(c, pTy9).kind
-                            if pKind9 == .Poly || pKind9 == .Ptr {
-                                emitTok(inout c, .UseBeforeInitComplete, c.thisSym, aNode9.firstTok)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if calleeItem != NO_ITEM && c.items[calleeItem.toUsize()].recvMode == .Inout && !c.items[calleeItem.toUsize()].isStatic && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-            let recvId = firstChildOf(c.nodes, calleeId)
-            if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
-                emitTok(inout c, .UnalignedPackedBorrow, callee.member, node.firstTok)
-            }
-            if recvId != NO_NODE && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-                let curIt4 = c.items[c.itemIdx.toUsize()]
-                if curIt4.hasProj && curIt4.ownerItemIdx != NO_ITEM {
-                    let rbase = firstChildOf(c.nodes, recvId)
-                    if rbase != NO_NODE && (c.nodes[rbase.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[rbase.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[rbase.toUsize()].firstTok].sym == c.thisSym)) {
-                        let rmember = fieldNameSymOf(c, recvId, rbase)
-                        let rbit = projFieldBit(c, curIt4.ownerItemIdx, rmember)
-                        if rbit != 0 && (curIt4.projWriteMask & rbit) == 0 {
-                            emitTok(inout c, .OverlappingViewAccess, rmember, node.firstTok)
-                        }
-                    }
-                }
-            }
-        }
-        // Sprint 41 (RFC-0007 S2.3.3): E0604 rule D — an export method of
-        // an isolated class runs under the actor lock, so calling
-        // another (or the same) export method on the same `this` would
-        // re-enter the non-reentrant mutex. Private helpers do not lock
-        // and stay legal callees.
-        if calleeItem != NO_ITEM && calleeItem.toUsize() < c.items.len && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-            let cur41 = c.items[c.itemIdx.toUsize()]
-            let cal41 = c.items[calleeItem.toUsize()]
-            if cur41.vis == .Export && cur41.ownerItemIdx != NO_ITEM && cur41.ownerItemIdx.toUsize() < c.items.len && (c.items[cur41.ownerItemIdx.toUsize()].classMods & MOD_ISOLATED) != 0 && cal41.vis == .Export && cal41.ownerItemIdx == cur41.ownerItemIdx && !cal41.isStatic && (cal41.fnFlags & (FN_INIT | FN_DESTROY)) == 0 {
-                let recv41: bool = c.nodes[calleeId.toUsize()].kind != NodeKind.FieldExpr
-                if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-                    let fr41 = firstChildOf(c.nodes, calleeId)
-                    if fr41 != NO_NODE {
-                        let fk41 = c.nodes[fr41.toUsize()].kind
-                        recv41 = fk41 == NodeKind.ThisExpr || (fk41 == NodeKind.IdentExpr && c.toks[c.nodes[fr41.toUsize()].firstTok].sym == c.thisSym)
-                    }
-                }
-                if recv41 {
-                    emitTok(inout c, .IsolatedStateEscape, callee.member, node.firstTok)
-                }
-            }
-        }
-        return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
-    }
-    if kind == NodeKind.QualCallExpr {
-        let qsym: u32 = 0
-        if node.firstTok < c.toks.len {
-            qsym = c.toks[node.firstTok].sym
-        }
-        let member: u32 = 0
-        let ti = node.firstTok
-        while ti < nodeEnd(node) && ti < c.toks.len {
-            if tokIs(c.src, c.toks, ti, "::") {
-                let ni = firstSigTok(c, ti + 1, nodeEnd(node))
-                if ni < c.toks.len {
-                    member = c.toks[ni].sym
-                }
-                break
-            }
-            ti += 1
-        }
-        let argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
-        let owner: u32 = NO_ITEM
-        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-            owner = c.items[c.itemIdx.toUsize()].ownerItemIdx
-        }
-        let mixin: u32 = NO_ITEM
-        if owner != NO_ITEM && qsym != 0 {
-            mixin = findNamed(c, qsym, true)
-        }
-        let synth: u32 = NO_ITEM
-        if mixin != NO_ITEM && member != 0 {
-            for i in 0..c.mixinImplOwner.len {
-                if c.mixinImplOwner[i] == owner && i < c.mixinImplMixin.len && c.mixinImplMixin[i] == mixin && i < c.mixinImplMethodSym.len && c.mixinImplMethodSym[i] == member && i < c.mixinImplItem.len {
-                    synth = c.mixinImplItem[i]
-                }
-            }
-        }
-        if synth == NO_ITEM {
-            emitTok(inout c, .UnresolvedImport, qsym, node.firstTok)
-            return blankE()
-        }
-        let base = blankE()
-        base.sym = c.thisSym
-        base.bare = true
-        base.placeRoot = true
-        let callMember = c.items[synth.toUsize()].nameSym
-        let calleeInfo = pathE(base, TY_UNKNOWN, callMember, owner)
-        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok)
     }
     if kind == NodeKind.FieldExpr {
         const baseId = firstChildOf(c.nodes, exprId)
@@ -1169,16 +677,369 @@ func walkExprNode(
         }
         return acc
     }
-    if kind == NodeKind.PostfixDerefExpr {
-        const baseId = firstChildOf(c.nodes, exprId)
-        if baseId == NO_NODE {
+    if kind == NodeKind.CallExpr {
+        const calleeId = firstChildOf(c.nodes, exprId)
+        if calleeId == NO_NODE {
             return blankE()
         }
-        let base = walkExprNode(inout prog, inout interner, inout c, baseId)
-        if c.nodes[baseId.toUsize()].kind == NodeKind.FieldExpr {
-            return base
+        // `(move buf).complete()` on a pinned linear class consumes the
+        // value in place: suppress the E0322 pinned-move rejection while
+        // the callee (including its receiver) is walked.
+        let completeRecv: bool = false
+        if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            const recvId0 = firstChildOf(c.nodes, calleeId)
+            if recvId0 != NO_NODE && fieldNameSymOf(c, calleeId, recvId0) == interner.intern("complete") {
+                completeRecv = true
+            }
         }
-        return memberAccess(inout c, base, 0)
+        let savedCompleteRecv = c.moveRecvComplete
+        if completeRecv {
+            c.moveRecvComplete = true
+        }
+        const callee = walkExprNode(inout prog, inout interner, inout c, calleeId)
+        c.moveRecvComplete = savedCompleteRecv
+        const argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
+        const at = if argListId != NO_NODE {
+            c.nodes[argListId.toUsize()].firstTok
+        } else {
+            node.firstTok
+        }
+        let calleeItem = resolveCallee(c, callee)
+        // Sprint 31 S1.1: inside `init`, a virtual/override call on `this`
+        // is always E0324 (the dynamic type is not yet constructed), even
+        // once every field is assigned; and passing `this` to a thin/poly/
+        // pointer parameter of an open/sealed class escapes the half-built
+        // object indirectly. Non-virtual and super calls stay legal.
+        if c.inInit && calleeItem != NO_ITEM && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            let recvId9 = firstChildOf(c.nodes, calleeId)
+            if recvId9 != NO_NODE && (c.nodes[recvId9.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[recvId9.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[recvId9.toUsize()].firstTok].sym == c.thisSym)) {
+                let cflags = c.items[calleeItem.toUsize()].fnFlags
+                if (cflags & (FN_VIRTUAL | FN_OVERRIDE)) != 0 && allInitFieldsReady(c) {
+                    emitTok(inout c, .UseBeforeInitComplete, callee.member, node.firstTok)
+                }
+            }
+            if argListId != NO_NODE && c.initOwnerItem != NO_ITEM && c.initOwnerItem.toUsize() < c.items.len {
+                let ownerMods9 = c.items[c.initOwnerItem.toUsize()].classMods
+                if (ownerMods9 & (MOD_OPEN | MOD_SEALED)) != 0 {
+                    let callIt9 = c.items[calleeItem.toUsize()]
+                    // Sprint 56 perf: sibling walk instead of childList.
+                    let argChild9: u32 = firstChildOf(c.nodes, argListId)
+                    let ai9: usize = 0
+                    while argChild9 != NO_NODE {
+                        if ai9 >= callIt9.paramCount {
+                            break
+                        }
+                        const argCur9 = argChild9
+                        argChild9 = nextSiblingOf(c.nodes, argChild9)
+                        let ai9c = ai9
+                        ai9 += 1
+                        if argNameSymOf(c.src, c.toks, c.nodes, argCur9) != 0 {
+                            continue
+                        }
+                        let aNode9 = c.nodes[argCur9.toUsize()]
+                        let argIsThis9 = aNode9.kind == NodeKind.ThisExpr || (aNode9.kind == NodeKind.IdentExpr && c.toks[aNode9.firstTok].sym == c.thisSym)
+                        if argIsThis9 {
+                            let pTy9 = c.params[callIt9.paramStart + ai9c].tyId
+                            let pKind9 = poolGet(c, pTy9).kind
+                            if pKind9 == .Poly || pKind9 == .Ptr {
+                                emitTok(inout c, .UseBeforeInitComplete, c.thisSym, aNode9.firstTok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if calleeItem != NO_ITEM && c.items[calleeItem.toUsize()].recvMode == .Inout && !c.items[calleeItem.toUsize()].isStatic && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            let recvId = firstChildOf(c.nodes, calleeId)
+            if recvId != NO_NODE && isPackedUnalignedField(c, recvId) {
+                emitTok(inout c, .UnalignedPackedBorrow, callee.member, node.firstTok)
+            }
+            if recvId != NO_NODE && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                let curIt4 = c.items[c.itemIdx.toUsize()]
+                if curIt4.hasProj && curIt4.ownerItemIdx != NO_ITEM {
+                    let rbase = firstChildOf(c.nodes, recvId)
+                    if rbase != NO_NODE && (c.nodes[rbase.toUsize()].kind == NodeKind.ThisExpr || (c.nodes[rbase.toUsize()].kind == NodeKind.IdentExpr && c.toks[c.nodes[rbase.toUsize()].firstTok].sym == c.thisSym)) {
+                        let rmember = fieldNameSymOf(c, recvId, rbase)
+                        let rbit = projFieldBit(c, curIt4.ownerItemIdx, rmember)
+                        if rbit != 0 && (curIt4.projWriteMask & rbit) == 0 {
+                            emitTok(inout c, .OverlappingViewAccess, rmember, node.firstTok)
+                        }
+                    }
+                }
+            }
+        }
+        // Sprint 41 (RFC-0007 S2.3.3): E0604 rule D — an export method of
+        // an isolated class runs under the actor lock, so calling
+        // another (or the same) export method on the same `this` would
+        // re-enter the non-reentrant mutex. Private helpers do not lock
+        // and stay legal callees.
+        if calleeItem != NO_ITEM && calleeItem.toUsize() < c.items.len && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+            let cur41 = c.items[c.itemIdx.toUsize()]
+            let cal41 = c.items[calleeItem.toUsize()]
+            if cur41.vis == .Export && cur41.ownerItemIdx != NO_ITEM && cur41.ownerItemIdx.toUsize() < c.items.len && (c.items[cur41.ownerItemIdx.toUsize()].classMods & MOD_ISOLATED) != 0 && cal41.vis == .Export && cal41.ownerItemIdx == cur41.ownerItemIdx && !cal41.isStatic && (cal41.fnFlags & (FN_INIT | FN_DESTROY)) == 0 {
+                let recv41: bool = c.nodes[calleeId.toUsize()].kind != NodeKind.FieldExpr
+                if c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+                    let fr41 = firstChildOf(c.nodes, calleeId)
+                    if fr41 != NO_NODE {
+                        let fk41 = c.nodes[fr41.toUsize()].kind
+                        recv41 = fk41 == NodeKind.ThisExpr || (fk41 == NodeKind.IdentExpr && c.toks[c.nodes[fr41.toUsize()].firstTok].sym == c.thisSym)
+                    }
+                }
+                if recv41 {
+                    emitTok(inout c, .IsolatedStateEscape, callee.member, node.firstTok)
+                }
+            }
+        }
+        return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at)
+    }
+    if kind == NodeKind.BinaryExpr || kind == NodeKind.RangeExpr {
+        // Sprint 56 perf: first/next sibling instead of childList alloc/free
+        // (this is the per-operator hot path of body walking).
+        const lhsId = firstChildOf(c.nodes, exprId)
+        if lhsId == NO_NODE {
+            return blankE()
+        }
+        const rhsId = nextSiblingOf(c.nodes, lhsId)
+        if rhsId == NO_NODE {
+            return blankE()
+        }
+        const opIdx = opTokBetween(c, lhsId, rhsId)
+        const op = tokText(c.src, c.toks[opIdx])
+        const savedAssignField = c.initAssignField
+        if isAssignOp(op) {
+            c.initAssignField = thisAssignFieldOf(c, lhsId)
+        }
+        let lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
+        c.initAssignField = savedAssignField
+        if isAssignOp(op) && lhs.sym != 0 {
+            upgradeCapture(inout c, lhs.sym)
+        }
+        const lhsDot = c.lastDotSym
+        c.lastDotSym = 0
+        if isCmpOp(op) && kindOf(c, lhs.ty) == TyKind.Enum && c.nodes[rhsId.toUsize()].kind == NodeKind.DotVariantExpr {
+            const vt = firstSigTok(c, c.nodes[rhsId.toUsize()].firstTok + 1, nodeEnd(c.nodes[rhsId.toUsize()]))
+            if vt < c.toks.len {
+                const vsym = c.toks[vt].sym
+                const ei = poolGet(c, lhs.ty).data
+                if enumVariantIndexOf(c, ei, vsym) == 0xFFFFFFFF {
+                    emitTok(inout c, .TypeMismatch, vsym, opIdx)
+                }
+            }
+        }
+        if (strEq(op, "<<") || strEq(op, ">>")) && !isVague(c, lhs.ty) {
+            const width = intBitWidth(c, lhs.ty)
+            if width > 0 {
+                const rk = c.nodes[rhsId.toUsize()].kind
+                let neg = false
+                let litTok: usize = 0
+                let hasLit = false
+                if rk == NodeKind.LiteralExpr {
+                    litTok = c.nodes[rhsId.toUsize()].firstTok
+                    hasLit = c.toks[litTok].kind == TokKind.IntLit
+                } else if rk == NodeKind.UnaryExpr && tokIs(c.src, c.toks, c.nodes[rhsId.toUsize()].firstTok, "-") {
+                    neg = true
+                    const innerId = firstChildOf(c.nodes, rhsId)
+                    if innerId != NO_NODE && c.nodes[innerId.toUsize()].kind == NodeKind.LiteralExpr {
+                        litTok = c.nodes[innerId.toUsize()].firstTok
+                        hasLit = c.toks[litTok].kind == TokKind.IntLit
+                    }
+                }
+                if hasLit {
+                    const sv = intLitValue(c, litTok)
+                    if neg || sv >= width.toU64() {
+                        emitTok(inout c, .UncheckedShift, lhs.sym, opIdx)
+                    }
+                }
+            }
+        }
+        let rhs = walkExprNode(inout prog, inout interner, inout c, rhsId)
+        if lhsDot != 0 && isCmpOp(op) && kindOf(c, rhs.ty) == TyKind.Enum {
+            const ei = poolGet(c, rhs.ty).data
+            if enumVariantIndexOf(c, ei, lhsDot) == 0xFFFFFFFF {
+                emitTok(inout c, .TypeMismatch, lhsDot, opIdx)
+            }
+        }
+        lhs = applyBinary(inout prog, inout interner, inout c, lhs, op, opIdx, rhs)
+        return lhs
+    }
+    if kind == NodeKind.UnaryExpr {
+        const opIdx = node.firstTok
+        const op = tokText(c.src, c.toks[opIdx])
+        const operandId = firstChildOf(c.nodes, exprId)
+        if operandId == NO_NODE {
+            return blankE()
+        }
+        if strEq(op, "move") || strEq(op, "inout") {
+            const savedMove = c.inMove
+            c.inMove = strEq(op, "move")
+            let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
+            c.inMove = savedMove
+            if strEq(op, "move") && isPinnedTy(c, rhs.ty) && !c.moveRecvComplete {
+                emitTok(inout c, .MoveOfPinnedClass, rhs.sym, opIdx)
+            }
+            if strEq(op, "move") {
+                if rhs.bare {
+                    const slot = findLocal(c, rhs.sym)
+                    noteConsume(inout c, slot)
+                }
+                rhs.moved = true
+                rhs.bare = false
+                return rhs
+            }
+            if isPackedUnalignedField(c, operandId) {
+                emitTok(inout c, .UnalignedPackedBorrow, rhs.member, opIdx)
+            }
+            if rhs.bare {
+                requireMutable(inout c, rhs.sym, opIdx)
+            }
+            requireLive(inout c, rhs.sym, opIdx)
+            rhs.bare = false
+            return rhs
+        }
+        const rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
+        if strEq(op, "!") {
+            if !condOk(c, rhs.ty) {
+                emitTok(inout c, .TypeMismatch, rhs.sym, opIdx)
+            }
+            return boolE()
+        }
+        if !isVague(c, rhs.ty) && !isNumLike(c, rhs.ty) && !isSimdTy(c, rhs.ty) {
+            emitTok(inout c, .TypeMismatch, rhs.sym, opIdx)
+        }
+        return tempOf(rhs, rhs.ty)
+    }
+    if kind == NodeKind.IndexOrSliceExpr {
+        // Sprint 56 perf: kid0/kid1/kid2 sibling chain instead of childList.
+        const kid0 = firstChildOf(c.nodes, exprId)
+        if kid0 == NO_NODE {
+            return blankE()
+        }
+        let base = walkExprNode(inout prog, inout interner, inout c, kid0)
+        const bracket = firstSigTok(c, nodeEnd(c.nodes[kid0.toUsize()]), nodeEnd(node))
+        let isSlice = false
+        let badBound = false
+        let idxStart: usize = bracket
+        let idxEnd: usize = bracket
+        const kid1 = nextSiblingOf(c.nodes, kid0)
+        if kid1 != NO_NODE {
+            const b1 = kid1
+            idxStart = c.nodes[b1.toUsize()].firstTok
+            idxEnd = nodeEnd(c.nodes[b1.toUsize()])
+            const rangeTok = firstSigTok(c, bracket + 1, c.nodes[b1.toUsize()].firstTok)
+            let openStart = false
+            if rangeTok < c.nodes[b1.toUsize()].firstTok && isRangeOp(tokText(c.src, c.toks[rangeTok])) {
+                isSlice = true
+                openStart = true
+            }
+            let boundE = walkExprNode(inout prog, inout interner, inout c, b1)
+            const kid2 = nextSiblingOf(c.nodes, b1)
+            if openStart && kid2 == NO_NODE {
+                if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
+                    badBound = true
+                }
+            }
+            if kid2 != NO_NODE {
+                const b2 = kid2
+                const opIdx2 = opTokBetween(c, b1, b2)
+                if isRangeOp(tokText(c.src, c.toks[opIdx2])) {
+                    isSlice = true
+                    if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
+                        badBound = true
+                    }
+                    const bound2 = walkExprNode(inout prog, inout interner, inout c, b2)
+                    if !isVague(c, bound2.ty) && !isIntKindOf(c, bound2.ty) && bound2.ty != TY_INTLIT {
+                        badBound = true
+                    }
+                }
+            } else if !openStart {
+                const tailTok = firstSigTok(c, idxEnd, nodeEnd(node))
+                if tailTok < nodeEnd(node) && isRangeOp(tokText(c.src, c.toks[tailTok])) {
+                    isSlice = true
+                    if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
+                        badBound = true
+                    }
+                }
+            }
+        }
+        if base.ty == TY_STR {
+            // Sprint 36 (RFC-0001 S2.7.1): no direct indexing/slicing of
+            // a `str` value; go through `.bytes` instead. String
+            // literals are exempt: slicing literal text is the corpus
+            // idiom (subslices/ergonomics fixtures).
+            const baseNode0 = c.nodes[kid0.toUsize()]
+            let baseIsLiteral = false
+            if baseNode0.kind == NodeKind.LiteralExpr && baseNode0.firstTok < c.toks.len {
+                baseIsLiteral = c.toks[baseNode0.firstTok].kind == TokKind.StringLit
+            }
+            if !baseIsLiteral {
+                emitTok(inout c, .DirectUtf8IndexingForbidden, base.sym, bracket)
+            }
+        } else if isSlice {
+            if !isVague(c, base.ty) && !isSliceable(c, base.ty) {
+                emitTok(inout c, .TypeMismatch, base.sym, bracket)
+            }
+            if badBound {
+                emitTok(inout c, .TypeMismatch, base.sym, bracket)
+            }
+        } else if !isVague(c, base.ty) {
+            if !isIndexable(c, base.ty) {
+                emitTok(inout c, .NotIndexable, base.sym, bracket)
+            } else if isArrayTy(c, base.ty) {
+                const arr = poolGet(c, base.ty)
+                if (arr.data & ARRAY_LEN_PARAM) == 0 {
+                    const iv = constIndexValue(c, idxStart, idxEnd)
+                    if iv != 0xFFFFFFFFFFFFFFFF && iv >= arr.data.toU64() {
+                        emitTok(inout c, .ArrayIndexOob, base.sym, bracket)
+                    }
+                }
+            }
+        }
+        return indexResult(inout prog, inout c, base, isSlice)
+    }
+    if kind == NodeKind.DotVariantExpr {
+        const nt = firstSigTok(c, node.firstTok, node.firstTok + node.tokCount)
+        if nt < c.toks.len {
+            const vt = firstSigTok(c, nt + 1, node.firstTok + node.tokCount)
+            if vt < c.toks.len {
+                c.lastDotSym = c.toks[vt].sym
+            }
+        }
+        return blankE()
+    }
+    if kind == NodeKind.ParenExpr {
+        const innerId = firstChildOf(c.nodes, exprId)
+        if innerId == NO_NODE {
+            return blankE()
+        }
+        let inner = walkExprNode(inout prog, inout interner, inout c, innerId)
+        inner.bare = false
+        return inner
+    }
+    if kind == NodeKind.Block {
+        const r = walkBlockNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.IfExpr {
+        const r = walkIfNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.SwitchExpr {
+        const r = walkSwitchNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.ForStmt {
+        const r = walkForNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.WhileStmt {
+        const r = walkWhileNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.RawBlockExpr {
+        c.rawDepth += 1
+        const r = walkBlockNode(inout prog, inout interner, inout c, exprId)
+        c.rawDepth -= 1
+        return litE(r.ty)
     }
     if kind == NodeKind.TypeInstExpr {
         const baseId = firstChildOf(c.nodes, exprId)
@@ -1253,94 +1114,6 @@ func walkExprNode(
         }
         return e
     }
-    if kind == NodeKind.IndexOrSliceExpr {
-        const kids = childList(c, exprId)
-        defer {
-            (move kids).free()
-        }
-        if kids.len() == 0 {
-            return blankE()
-        }
-        let base = walkExprNode(inout prog, inout interner, inout c, kids.asSlice()[0])
-        const bracket = firstSigTok(c, nodeEnd(c.nodes[kids.asSlice()[0].toUsize()]), nodeEnd(node))
-        let isSlice = false
-        let badBound = false
-        let idxStart: usize = bracket
-        let idxEnd: usize = bracket
-        if kids.len() >= 2 {
-            const b1 = kids.asSlice()[1]
-            idxStart = c.nodes[b1.toUsize()].firstTok
-            idxEnd = nodeEnd(c.nodes[b1.toUsize()])
-            const rangeTok = firstSigTok(c, bracket + 1, c.nodes[b1.toUsize()].firstTok)
-            let openStart = false
-            if rangeTok < c.nodes[b1.toUsize()].firstTok && isRangeOp(tokText(c.src, c.toks[rangeTok])) {
-                isSlice = true
-                openStart = true
-            }
-            let boundE = walkExprNode(inout prog, inout interner, inout c, b1)
-            if openStart && kids.len() < 3 {
-                if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
-                    badBound = true
-                }
-            }
-            if kids.len() >= 3 {
-                const b2 = kids.asSlice()[2]
-                const opIdx2 = opTokBetween(c, b1, b2)
-                if isRangeOp(tokText(c.src, c.toks[opIdx2])) {
-                    isSlice = true
-                    if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
-                        badBound = true
-                    }
-                    const bound2 = walkExprNode(inout prog, inout interner, inout c, b2)
-                    if !isVague(c, bound2.ty) && !isIntKindOf(c, bound2.ty) && bound2.ty != TY_INTLIT {
-                        badBound = true
-                    }
-                }
-            } else if !openStart {
-                const tailTok = firstSigTok(c, idxEnd, nodeEnd(node))
-                if tailTok < nodeEnd(node) && isRangeOp(tokText(c.src, c.toks[tailTok])) {
-                    isSlice = true
-                    if !isVague(c, boundE.ty) && !isIntKindOf(c, boundE.ty) && boundE.ty != TY_INTLIT {
-                        badBound = true
-                    }
-                }
-            }
-        }
-        if base.ty == TY_STR {
-            // Sprint 36 (RFC-0001 S2.7.1): no direct indexing/slicing of
-            // a `str` value; go through `.bytes` instead. String
-            // literals are exempt: slicing literal text is the corpus
-            // idiom (subslices/ergonomics fixtures).
-            const baseNode0 = c.nodes[kids.asSlice()[0].toUsize()]
-            let baseIsLiteral = false
-            if baseNode0.kind == NodeKind.LiteralExpr && baseNode0.firstTok < c.toks.len {
-                baseIsLiteral = c.toks[baseNode0.firstTok].kind == TokKind.StringLit
-            }
-            if !baseIsLiteral {
-                emitTok(inout c, .DirectUtf8IndexingForbidden, base.sym, bracket)
-            }
-        } else if isSlice {
-            if !isVague(c, base.ty) && !isSliceable(c, base.ty) {
-                emitTok(inout c, .TypeMismatch, base.sym, bracket)
-            }
-            if badBound {
-                emitTok(inout c, .TypeMismatch, base.sym, bracket)
-            }
-        } else if !isVague(c, base.ty) {
-            if !isIndexable(c, base.ty) {
-                emitTok(inout c, .NotIndexable, base.sym, bracket)
-            } else if isArrayTy(c, base.ty) {
-                const arr = poolGet(c, base.ty)
-                if (arr.data & ARRAY_LEN_PARAM) == 0 {
-                    const iv = constIndexValue(c, idxStart, idxEnd)
-                    if iv != 0xFFFFFFFFFFFFFFFF && iv >= arr.data.toU64() {
-                        emitTok(inout c, .ArrayIndexOob, base.sym, bracket)
-                    }
-                }
-            }
-        }
-        return indexResult(inout prog, inout c, base, isSlice)
-    }
     if kind == NodeKind.StructLitExpr {
         const baseId = firstChildOf(c.nodes, exprId)
         if baseId == NO_NODE {
@@ -1348,7 +1121,238 @@ func walkExprNode(
         }
         let base = walkExprNode(inout prog, inout interner, inout c, baseId)
         return walkStructLitNode(inout prog, inout interner, inout c, base, exprId)
+    } if kind == NodeKind.ArrayLitExpr {
+        // Sprint 56 perf: sibling walk instead of childList alloc/free.
+        let elemId: u32 = firstChildOf(c.nodes, exprId)
+        while elemId != NO_NODE {
+            const curElem = elemId
+            elemId = nextSiblingOf(c.nodes, elemId)
+            const _ = walkExprNode(inout prog, inout interner, inout c, curElem)
+        }
+        return litE(TY_UNKNOWN)
     }
+    if kind == NodeKind.ClosureExpr {
+        return walkClosureNode(inout prog, inout interner, inout c, exprId)
+    }
+    if kind == NodeKind.FmtStringExpr {
+        // Value-context interpolation materializes a String (Alloc.Heap).
+        // Under `forbids { Unbounded }` that is E0274; elsewhere a missing
+        // legacy Alloc effect stays E0272. Sink/print paths bypass this walk.
+        if (EFF_ALLOC & ~c.fnDeclaredEff) != 0 {
+            let forbidsUnbounded = false
+            if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                const curFx = c.items[c.itemIdx.toUsize()]
+                if (curFx.fxForbidsProp & PROP_UNBOUNDED) != 0 {
+                    forbidsUnbounded = true
+                }
+            }
+            if forbidsUnbounded {
+                emitTok(inout c, .EffectPropertyForbidden, 0, node.firstTok)
+            } else {
+                emitTok(inout c, .InterpStringAllocForbidden, 0, node.firstTok)
+            }
+        }
+        return walkFmtStringNode(inout prog, inout interner, inout c, exprId)
+    }
+    // Sprint 37: first-class field lenses (0-byte at runtime).
+    if kind == NodeKind.LensExpr {
+        let chainTy = walkLensChainNode(inout prog, inout interner, inout c, exprId)
+        if chainTy == TY_NONE {
+            return blankE()
+        }
+        return litE(chainTy)
+    }
+    if kind == NodeKind.LensAccessExpr {
+        // Sprint 56 perf: first/next sibling instead of childList alloc/free.
+        const baseKidId = firstChildOf(c.nodes, exprId)
+        if baseKidId == NO_NODE {
+            return blankE()
+        }
+        const lensNodeId = nextSiblingOf(c.nodes, baseKidId)
+        if lensNodeId == NO_NODE {
+            return blankE()
+        }
+        let lbase = walkExprNode(inout prog, inout interner, inout c, baseKidId)
+        let lensTy0 = c.nodes[lensNodeId.toUsize()]
+        let lensTy: TyId = TY_NONE
+        if lensTy0.kind == NodeKind.LensExpr {
+            lensTy = walkLensChainNode(inout prog, inout interner, inout c, lensNodeId)
+        } else {
+            let le = walkExprNode(inout prog, inout interner, inout c, lensNodeId)
+            if kindOf(c, le.ty) == .FieldLens {
+                lensTy = le.ty
+            } else {
+                emitTok(inout c, .TypeMismatch, le.sym, lensTy0.firstTok)
+            }
+        }
+        if lensTy == TY_NONE {
+            return blankE()
+        }
+        let leafTy = poolGet(c, lensTy).inner
+        let lastOwner: u32 = NO_ITEM
+        if prog.pool.lensChainLen(lensTy) > 0 {
+            let rootItem = prog.pool.lensStepItem(lensTy, 0)
+            let rootTy = prog.pool.intern(namedTy(.Aggregate, rootItem))
+            let baseSub = lbase.ty
+            let bn = poolGet(c, baseSub)
+            let rootOk = baseSub == rootTy || ((bn.kind == .GenericApp || bn.kind == .Aggregate) && bn.data == rootItem)
+            if !rootOk {
+                emitTok(inout c, .TypeMismatch, lbase.sym, lensTy0.firstTok)
+            }
+            lastOwner = prog.pool.lensStepItem(lensTy, prog.pool.lensChainLen(lensTy) - 1)
+        }
+        return pathE(lbase, leafTy, 0, lastOwner)
+    }
+    if kind == NodeKind.WithStmt {
+        const r = walkWithNode(inout prog, inout interner, inout c, exprId, true)
+        return litE(r.ty)
+    }
+    if kind == NodeKind.TrapExpr {
+        let child = firstChildOf(c.nodes, exprId)
+        if child != NO_NODE {
+            const _ = walkExprNode(inout prog, inout interner, inout c, child)
+        }
+        return litE(TY_UNKNOWN)
+    }
+    if kind == NodeKind.OptFieldExpr || kind == NodeKind.OptCallExpr || kind == NodeKind.OptIndexExpr {
+        return walkOptChainNode(inout prog, inout interner, inout c, exprId)
+    }
+    if kind == NodeKind.TryExpr {
+        const opIdx = node.firstTok
+        const operandId = firstChildOf(c.nodes, exprId)
+        if operandId == NO_NODE {
+            return blankE()
+        }
+        let rhs = walkExprNode(inout prog, inout interner, inout c, operandId)
+        if !rhs.fallible && kindOf(c, rhs.ty) != .Option {
+            emitTok(inout c, .RedundantTry, rhs.sym, opIdx)
+        }
+        rhs.fallible = false
+        if kindOf(c, rhs.ty) == .Option {
+            return tempOf(rhs, elemTy(c, rhs.ty))
+        }
+        return rhs
+    }
+    if kind == NodeKind.CatchExpr {
+        // Sprint 56 perf: first/next sibling instead of childList alloc/free.
+        const lhsId = firstChildOf(c.nodes, exprId)
+        if lhsId == NO_NODE {
+            return blankE()
+        }
+        const rhsId = nextSiblingOf(c.nodes, lhsId)
+        if rhsId == NO_NODE {
+            return blankE()
+        }
+        const opIdx = opTokBetween(c, lhsId, rhsId)
+        const lhs = walkExprNode(inout prog, inout interner, inout c, lhsId)
+        // Binding form `catch (err) => ...`: the parenthesised identifier
+        // between the `catch` token and the fallback becomes a local typed
+        // with this function's declared error type for the fallback walk.
+        let bindSym: u32 = 0
+        let bindTok: usize = 0
+        {
+            let bi = node.firstTok
+            let bstop = node.firstTok + node.tokCount
+            while bi < bstop && bi < c.toks.len {
+                if tokIs(c.src, c.toks, bi, "catch") {
+                    let pi = bi + 1
+                    skipTrivia(c.toks, inout pi)
+                    if pi < bstop && pi < c.toks.len && tokIs(c.src, c.toks, pi, "(") {
+                        let ni = pi + 1
+                        skipTrivia(c.toks, inout ni)
+                        if ni < bstop && ni < c.toks.len && c.toks[ni].kind == TokKind.Ident {
+                            let qi = ni + 1
+                            skipTrivia(c.toks, inout qi)
+                            if qi < bstop && qi < c.toks.len && tokIs(c.src, c.toks, qi, ")") {
+                                let ai = qi + 1
+                                skipTrivia(c.toks, inout ai)
+                                if ai < bstop && ai < c.toks.len && tokIs(c.src, c.toks, ai, "=>") {
+                                    bindSym = c.toks[ni].sym
+                                    bindTok = ni
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+                bi += 1
+            }
+        }
+        let savedTop = c.localTop
+        if bindSym != 0 {
+            let bty: TyId = if c.fnErrTy == TY_NONE {
+                TY_UNKNOWN
+            } else {
+                c.fnErrTy
+            }
+            bindLocal(inout c, bindSym, bty, false, .Global, c.toks[bindTok].start)
+        }
+        const rhs = walkExprNode(inout prog, inout interner, inout c, rhsId)
+        c.localTop = savedTop
+        return applyBinary(inout prog, inout interner, inout c, lhs, "catch", opIdx, rhs)
+    }
+    if kind == NodeKind.QualCallExpr {
+        let qsym: u32 = 0
+        if node.firstTok < c.toks.len {
+            qsym = c.toks[node.firstTok].sym
+        }
+        let member: u32 = 0
+        let ti = node.firstTok
+        while ti < nodeEnd(node) && ti < c.toks.len {
+            if tokIs(c.src, c.toks, ti, "::") {
+                let ni = firstSigTok(c, ti + 1, nodeEnd(node))
+                if ni < c.toks.len {
+                    member = c.toks[ni].sym
+                }
+                break
+            }
+            ti += 1
+        }
+        let argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
+        let owner: u32 = NO_ITEM
+        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+            owner = c.items[c.itemIdx.toUsize()].ownerItemIdx
+        }
+        let mixin: u32 = NO_ITEM
+        if owner != NO_ITEM && qsym != 0 {
+            mixin = findNamed(c, qsym, true)
+        }
+        let synth: u32 = NO_ITEM
+        if mixin != NO_ITEM && member != 0 {
+            for i in 0..c.mixinImplOwner.len {
+                if c.mixinImplOwner[i] == owner && i < c.mixinImplMixin.len && c.mixinImplMixin[i] == mixin && i < c.mixinImplMethodSym.len && c.mixinImplMethodSym[i] == member && i < c.mixinImplItem.len {
+                    synth = c.mixinImplItem[i]
+                }
+            }
+        }
+        if synth == NO_ITEM {
+            emitTok(inout c, .UnresolvedImport, qsym, node.firstTok)
+            return blankE()
+        }
+        let base = blankE()
+        base.sym = c.thisSym
+        base.bare = true
+        base.placeRoot = true
+        let callMember = c.items[synth.toUsize()].nameSym
+        let calleeInfo = pathE(base, TY_UNKNOWN, callMember, owner)
+        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok)
+    }
+    if kind == NodeKind.PostfixDerefExpr {
+        const baseId = firstChildOf(c.nodes, exprId)
+        if baseId == NO_NODE {
+            return blankE()
+        }
+        let base = walkExprNode(inout prog, inout interner, inout c, baseId)
+        if c.nodes[baseId.toUsize()].kind == NodeKind.FieldExpr {
+            return base
+        }
+        return memberAccess(inout c, base, 0)
+    }
+    if kind == NodeKind.LoopExpr {
+        const r = walkLoopExprNode(inout prog, inout interner, inout c, exprId)
+        return litE(r.ty)
+    }
+
     return blankE()
 }
 
