@@ -405,7 +405,7 @@ fn kor_new_binary_project_checks_tests_and_runs() {
 
     let main_kr = parent.join("helloapp/src/main.kr");
     assert!(main_kr.is_file(), "src/main.kr was not scaffolded");
-    assert!(parent.join("helloapp/kor.ws").is_file(), "kor.ws missing");
+    assert!(parent.join("helloapp/kor.pkg").is_file(), "kor.pkg missing");
     assert!(
         parent.join("helloapp/README.md").is_file(),
         "README.md missing"
