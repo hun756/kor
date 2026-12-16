@@ -808,12 +808,22 @@ func appArgAt(c: BCtx, ty: TyId, i: usize): TyId {
 // Whether a value of this type owns a `linear` resource: a linear class, a
 // struct/class with a linear field, an Option/array of one, or a generic
 // application whose base or substituted arguments are linear.
-export func isLinearTy(c: BCtx, ty: TyId): bool ! Alloc => isLinearTySub(
-    c,
-    ty,
-    emptyTyArgs(),
-    0
-)
+export func isLinearTy(inout c: BCtx, ty: TyId): bool ! Alloc {
+    if ty < 0x20000000 && poolGet(c, ty).kind != .Closure {
+        const key = (ty << 3) | 0
+        if const hit = c.tyMemo.get(key) {
+            return hit == 1
+        }
+        const r = isLinearTySub(c, ty, emptyTyArgs(), 0)
+        const _ins = c.tyMemo.insert(key, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return isLinearTySub(c, ty, emptyTyArgs(), 0)
+}
 
 func emptyTyArgs(): TyId[] ! Alloc => List<TyId>.new().asSlice()
 
@@ -978,12 +988,42 @@ func needsDropItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! All
     return false
 }
 
-func isOwnedTy(c: BCtx, ty: TyId): bool ! Alloc => needsDropTySub(c, ty, 0)
+func isOwnedTy(inout c: BCtx, ty: TyId): bool ! Alloc {
+    if ty < 0x20000000 && poolGet(c, ty).kind != .Closure {
+        const key = (ty << 3) | 1
+        if const hit = c.tyMemo.get(key) {
+            return hit == 1
+        }
+        const r = needsDropTySub(c, ty, 0)
+        const _ins = c.tyMemo.insert(key, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return needsDropTySub(c, ty, 0)
+}
 
 // Address-stable (pinned) transitivity, mirroring needsDropTySubst: a type
 // is pinned when its item carries MOD_PINNED or any field is pinned.
 // Ptr/Slice do not propagate pinning.
-export func isPinnedTy(c: BCtx, ty: TyId): bool ! Alloc => isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+export func isPinnedTy(inout c: BCtx, ty: TyId): bool ! Alloc {
+    if ty < 0x20000000 && poolGet(c, ty).kind != .Closure {
+        const key = (ty << 3) | 2
+        if const hit = c.tyMemo.get(key) {
+            return hit == 1
+        }
+        const r = isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+        const _ins = c.tyMemo.insert(key, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+}
 
 func isPinnedTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
     if ty == TY_NONE || depth > 16 {
@@ -1639,7 +1679,7 @@ export func selectorOrigOf(c: BCtx, start: usize, count: usize, localSym: u32): 
 }
 
 // A bare name resolves inside the module first, then through import selectors.
-export func findNamed(c: BCtx, nameSym: u32, wantType: bool): u32 {
+export func findNamed(inout c: BCtx, nameSym: u32, wantType: bool): u32 ! Alloc {
     if nameSym == 0 {
         return NO_ITEM
     }
@@ -1647,41 +1687,72 @@ export func findNamed(c: BCtx, nameSym: u32, wantType: bool): u32 {
     if midx >= c.mods.len {
         return NO_ITEM
     }
-    const mm = c.mods[midx]
-    const local = findItemIn(c, c.modIdx, nameSym, wantType)
-    if local != NO_ITEM {
-        return local
-    }
-    const iend = if mm.importStart + mm.importCount > c.imports.len {
-        c.imports.len
-    } else {
-        mm.importStart + mm.importCount
-    }
-    for i in mm.importStart..iend {
-        const imp = c.imports[i]
-        if imp.targetModIdx < 0 {
-            continue
-        }
-        if !selectorsContain(c, imp.selStart, imp.selCount, nameSym) {
-            continue
-        }
-        const orig = selectorOrigOf(c, imp.selStart, imp.selCount, nameSym)
-        const lookup = if orig != 0 {
-            orig
+    const cacheOk = nameSym < 0x80000000
+    const cacheKey = (nameSym << 1) | (if wantType {
+            1
         } else {
-            nameSym
-        }
-        const hit = findItemIn(
-            c,
-            imp.targetModIdx.toU32(),
-            lookup,
-            wantType
-        )
-        if hit != NO_ITEM {
+            0
+        })
+    if cacheOk {
+        if const hit = c.findCache.get(cacheKey) {
             return hit
         }
     }
-    return NO_ITEM
+    let res: u32 = NO_ITEM
+    const mm = c.mods[midx]
+    const local = findItemIn(c, c.modIdx, nameSym, wantType)
+    if local != NO_ITEM {
+        res = local
+    } else {
+        const iend = if mm.importStart + mm.importCount > c.imports.len {
+            c.imports.len
+        } else {
+            mm.importStart + mm.importCount
+        }
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.imports[i]
+            if imp.targetModIdx >= 0 {
+                let orig: u32 = 0
+                let matched = false
+                const send = if imp.selStart + imp.selCount > c.selectors.len {
+                    c.selectors.len
+                } else {
+                    imp.selStart + imp.selCount
+                }
+                let si = imp.selStart
+                while si < send {
+                    if !matched && (c.selectors[si] == nameSym || (nameSym != 0 && si < c.selectorAliases.len && c.selectorAliases[si] == nameSym)) {
+                        matched = true
+                        orig = c.selectors[si]
+                    }
+                    si += 1
+                }
+                if matched {
+                    const lookup = if orig != 0 {
+                        orig
+                    } else {
+                        nameSym
+                    }
+                    const hit = findItemIn(
+                        c,
+                        imp.targetModIdx.toU32(),
+                        lookup,
+                        wantType
+                    )
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if cacheOk {
+        const _fc = c.findCache.insert(cacheKey, res)
+    }
+    return res
 }
 
 export func findAnyTopItem(c: BCtx, nameSym: u32): u32 {
@@ -1837,10 +1908,13 @@ func declareLocal(
     }
     const at = c.localTop
     c.localTop += 1
+    if sym != 0 {
+        const _li = c.localIdx.insert(sym, (at + 1).toU32())
+    }
     return at
 }
 
-export func captureModeForTy(c: BCtx, tyId: TyId, isMoveClo: bool): u32 ! Alloc {
+export func captureModeForTy(inout c: BCtx, tyId: TyId, isMoveClo: bool): u32 ! Alloc {
     if isMoveClo {
         return CAP_MOVE
     }
@@ -2581,7 +2655,7 @@ export func enumVariantPayloadTy(c: BCtx, enumItem: u32, variant: u32, field: u3
 
 // A value whose bits cannot simply be duplicated: linear resources, and class
 // values (reference-owning, move-only). Plain structs of copyable fields are not.
-export func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
+export func isMoveOnlyTy(inout c: BCtx, ty: TyId): bool ! Alloc {
     if isLinearTy(c, ty) {
         return true
     }
@@ -2597,7 +2671,7 @@ export func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
                 const it = c.items[idx]
                 const end = fieldSpan(c, it)
                 for f in it.fieldStart..end {
-                    if c.fields[f].nameSym == 0 && isMoveOnlyTy(c, c.fields[f].tyId) {
+                    if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
                         return true
                     }
                 }
@@ -2610,7 +2684,7 @@ export func isMoveOnlyTy(c: BCtx, ty: TyId): bool ! Alloc {
             const it = c.items[idx]
             const end = fieldSpan(c, it)
             for f in it.fieldStart..end {
-                if c.fields[f].nameSym == 0 && isMoveOnlyTy(c, c.fields[f].tyId) {
+                if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
                     return true
                 }
             }
@@ -2684,13 +2758,14 @@ export func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
         const selfTy = aggregateOf(inout prog, inout c, it.ownerItemIdx)
         const selfSym = c.thisSym // `this` is only required to be consumed when the receiver itself is
         // moved; an `in`/`inout` self is borrowed and must not trip E0303.
+        const selfOwned = isOwnedTy(c, selfTy)
         const _ = declareLocal(
             inout c,
             selfSym,
             selfTy,
             it.recvMode != .In,
             it.recvMode == .Move,
-            isOwnedTy(c, selfTy) && it.recvMode == .Move,
+            selfOwned && it.recvMode == .Move,
             .Global,
             0
         )
