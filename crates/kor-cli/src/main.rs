@@ -278,21 +278,25 @@ fn find_pkg_root(path: &str) -> Option<PathBuf> {
 /// Builds a native executable for a `kor.pkg` project by delegating the
 /// emit + link step to the Stage-1 worker (`kor1 build <entry> -o <out>`),
 /// which resolves dependency package sources and enforces E0572 ceilings.
-fn run_build_pkg(entry: &str, output: &str) -> ExitCode {
+fn run_build_pkg(entry: &str, output: &str, release: bool) -> ExitCode {
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
             "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let mut command = std::process::Command::new(&worker);
+    command
         .arg("build")
         .arg(entry)
         .arg("-o")
         .arg(output)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1")
-        .status();
+        .env("KOR1_NO_CACHE", "1");
+    if release {
+        command.env("KOR_RELEASE", "1");
+    }
+    let status = command.status();
     match status {
         Ok(status) => {
             let code = status
@@ -419,7 +423,7 @@ fn run_audit(arguments: &[String]) -> ExitCode {
 /// decodes + links the library. Mirrors the thin `kor bind`
 /// forwarder's worker discovery (`$KOR1_BIN`, else the newest
 /// Stage-1 build under `target/kor1-cache`).
-fn run_build_library(path: &str, output: &str, shared: bool) -> ExitCode {
+fn run_build_library(path: &str, output: &str, shared: bool, release: bool) -> ExitCode {
     let mode = if shared { "shared" } else { "static" };
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
@@ -429,15 +433,19 @@ fn run_build_library(path: &str, output: &str, shared: bool) -> ExitCode {
     };
     let started = std::time::Instant::now();
     let temp_kbc = std::env::temp_dir().join(format!("kor-lib-{}.kbc", std::process::id()));
-    let status = std::process::Command::new(&worker)
+    let mut emit_cmd = std::process::Command::new(&worker);
+    emit_cmd
         .arg("emit")
         .arg("--lib")
         .arg(path)
         .arg("-o")
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1")
-        .status();
+        .env("KOR1_NO_CACHE", "1");
+    if release {
+        emit_cmd.env("KOR_RELEASE", "1");
+    }
+    let status = emit_cmd.status();
     let status = match status {
         Ok(status) if status.success() => status,
         Ok(status) => {
@@ -1032,7 +1040,7 @@ fn wasm_output_path(arguments: &[String]) -> Option<String> {
 /// Mirrors `run_build_library`: the kor1 worker emits KBC (synthesizing
 /// `__kabi_export__` thunks in library mode), then the wasm backend
 /// lowers the decoded Omega graph to a `.wasm` module.
-fn run_build_wasm32(path: &str, output: &str, library: bool) -> ExitCode {
+fn run_build_wasm32(path: &str, output: &str, library: bool, release: bool) -> ExitCode {
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
             "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
@@ -1050,6 +1058,9 @@ fn run_build_wasm32(path: &str, output: &str, library: bool) -> ExitCode {
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1");
+    if release {
+        emit.env("KOR_RELEASE", "1");
+    }
     let status = match emit.status() {
         Ok(status) if status.success() => status,
         Ok(status) => {
@@ -1116,6 +1127,14 @@ fn run_ir_build_wasm32(path: &str, output: &str, library: bool) -> ExitCode {
 }
 
 fn run_build(arguments: &[String]) -> ExitCode {
+    // Sprint 55: `--release` puts the whole build in release mode: the kor1
+    // worker erases dbg(...) calls to zero KIR nodes during emit
+    // (KOR_RELEASE=1 on the worker commands below), and the Cranelift
+    // backend compiles at opt_level=speed.
+    let release = arguments.iter().any(|a| a == "--release");
+    if release {
+        kor_codegen_cranelift::set_release_mode(true);
+    }
     if let Some(target) = wasm32_arguments(arguments) {
         let arguments = match target {
             Ok(filtered) => filtered,
@@ -1138,7 +1157,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
             return ExitCode::from(2);
         };
         let library = arguments.iter().any(|a| a == "--shared" || a == "--lib");
-        return run_build_wasm32(&path, &output, library);
+        return run_build_wasm32(&path, &output, library, release);
     }
     let Some(path) = source_path(arguments) else {
         eprintln!("usage: kor build <file.kr> [--emit-obj <path> | -o <exe>] [--shared|--static]");
@@ -1166,7 +1185,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
             eprintln!("usage: kor build <file.kr> -o <lib> [--shared|--static]");
             return ExitCode::from(2);
         };
-        return run_build_library(&path, output, lib_shared);
+        return run_build_library(&path, output, lib_shared, release);
     }
     let object_output = arguments
         .iter()
@@ -1193,7 +1212,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
         && let Some(output) = executable_output
         && find_pkg_root(&path).is_some()
     {
-        return run_build_pkg(&path, output);
+        return run_build_pkg(&path, output, release);
     }
     let mut frontend = match frontend(&path, false) {
         Ok(frontend) => frontend,
