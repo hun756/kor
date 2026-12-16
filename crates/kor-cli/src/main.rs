@@ -17,7 +17,7 @@ use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 use kor_kir_capi::{capi_link_args, register_capi_jit_symbols};
 
 const USAGE: &str =
-    "usage: kor <check|ir|run|build|fmt|context|audit|lsp|daemon|bind|test|new> ...";
+    "usage: kor <check|ir|run|build|fmt|context|audit|lsp|daemon|bind|test|new|pkg> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
+        "pkg" => run_pkg(&arguments[1..]),
         "test" => run_test(&arguments[1..]),
         "new" => run_new(&arguments[1..]),
         "__kor_test_child" => run_test_child(&arguments[1..]),
@@ -210,6 +211,100 @@ fn run_bind(arguments: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("kor: cannot run kor1 bind ({}): {error}", worker.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Sprint 53: thin `kor pkg lock|verify` forwarder to the kor1 worker
+/// (`kor1 pkg lock|verify <dir>`).
+fn run_pkg(arguments: &[String]) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("pkg")
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1")
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 pkg ({}): {error}", worker.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Sprint 53: find the nearest ancestor directory holding `kor.pkg`.
+fn find_pkg_root(path: &str) -> Option<PathBuf> {
+    let parent = Path::new(path).parent()?;
+    let base = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    };
+    let mut dir = if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir().ok()?.join(base)
+    };
+    loop {
+        if dir.join("kor.pkg").is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Builds a native executable for a `kor.pkg` project by delegating the
+/// emit + link step to the Stage-1 worker (`kor1 build <entry> -o <out>`),
+/// which resolves dependency package sources and enforces E0572 ceilings.
+fn run_build_pkg(entry: &str, output: &str) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("build")
+        .arg(entry)
+        .arg("-o")
+        .arg(output)
+        .stdin(std::process::Stdio::null())
+        .env("KOR1_NO_CACHE", "1")
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 build ({}): {error}", worker.display());
             ExitCode::from(1)
         }
     }
@@ -1055,6 +1150,14 @@ fn run_build(arguments: &[String]) -> ExitCode {
             object_output.as_ref().map(|s| s.as_str()),
             executable_output.as_ref().map(|s| s.as_str()),
         );
+    }
+    let stage0 = arguments.iter().any(|a| a == "--stage0");
+    if !stage0
+        && object_output.is_none()
+        && let Some(output) = executable_output
+        && find_pkg_root(&path).is_some()
+    {
+        return run_build_pkg(&path, output);
     }
     let mut frontend = match frontend(&path, false) {
         Ok(frontend) => frontend,

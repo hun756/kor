@@ -147,6 +147,10 @@ pub enum DiagCode {
     RegionEscapeViolation,
     /// E0573 (RFC-0013): Public module effect expansion exceeds the declared module or workspace capability ceiling.
     PublicEffectExpansion,
+    /// E0289 (RFC-0001): Interface cannot be used behind 'poly<I>' because a method violates object safety.
+    InterfaceNotObjectSafe,
+    /// E0290 (RFC-0001): Concrete type exceeds the inline capacity or alignment of 'poly<I, inline: N>'.
+    PolyInlineCapacityExceeded,
 }
 
 #[rustfmt::skip]
@@ -223,6 +227,8 @@ impl DiagCode {
             Self::DestroyOnValueStruct => "E0325",
             Self::RegionEscapeViolation => "E0365",
             Self::PublicEffectExpansion => "E0573",
+            Self::InterfaceNotObjectSafe => "E0289",
+            Self::PolyInlineCapacityExceeded => "E0290",
         }
     }
 
@@ -298,6 +304,8 @@ impl DiagCode {
             Self::DestroyOnValueStruct => "RFC-0004",
             Self::RegionEscapeViolation => "RFC-0003",
             Self::PublicEffectExpansion => "RFC-0013",
+            Self::InterfaceNotObjectSafe => "RFC-0001",
+            Self::PolyInlineCapacityExceeded => "RFC-0001",
         }
     }
 
@@ -373,6 +381,8 @@ impl DiagCode {
             Self::DestroyOnValueStruct => "A value struct cannot declare a destructor; 'destroy' requires a linear class.",
             Self::RegionEscapeViolation => "A pointer, slice, or region-allocated value escapes the 'with' allocation scope.",
             Self::PublicEffectExpansion => "Public module effect expansion exceeds the declared module or workspace capability ceiling.",
+            Self::InterfaceNotObjectSafe => "Interface cannot be used behind 'poly<I>' because a method violates object safety.",
+            Self::PolyInlineCapacityExceeded => "Concrete type exceeds the inline capacity or alignment of 'poly<I, inline: N>'.",
         }
     }
 
@@ -448,11 +458,13 @@ impl DiagCode {
             Self::DestroyOnValueStruct => Severity::Error,
             Self::RegionEscapeViolation => Severity::Error,
             Self::PublicEffectExpansion => Severity::Error,
+            Self::InterfaceNotObjectSafe => Severity::Error,
+            Self::PolyInlineCapacityExceeded => Severity::Error,
         }
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -527,6 +539,8 @@ impl DiagCode {
             "E0325" => Some(Self::DestroyOnValueStruct),
             "E0365" => Some(Self::RegionEscapeViolation),
             "E0573" => Some(Self::PublicEffectExpansion),
+            "E0289" => Some(Self::InterfaceNotObjectSafe),
+            "E0290" => Some(Self::PolyInlineCapacityExceeded),
             _ => None,
         }
     }

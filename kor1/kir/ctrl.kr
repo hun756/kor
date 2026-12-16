@@ -152,6 +152,7 @@ import kir.ctx {
 
 import kir.drop {
     emitConditionalDrop,
+    emitPolyListDropElements,
     emitOwnedDropsAboveLoop,
     emitOwnedDropsFrom,
     emitOwnedFlagInitFalse,
@@ -9730,6 +9731,20 @@ func lowerCallNode(
                 argListId,
                 want, mv)
         }
+        if owner != NO_ITEM && owner.toUsize() < c.items.len && strEq(interner.resolve(c.items[owner.toUsize()].nameSym), "PolyList") && strEq(interner.resolve(callee.member), "clear") {
+            const recvP = if callee.ptr != NO_VAL {
+                callee.ptr
+            } else {
+                callee.v
+            }
+            const stPL = pointeeOf(m, valueType(m, recvP))
+            const monoPL = c.mono.findTypeByKir(stPL)
+            if recvP != NO_VAL && monoPL != NONE_MONO {
+                const itemTyPL = c.mono.types.asSlice()[monoPL.toUsize()].concreteTyId
+                emitPolyListDropElements(inout m, inout c, inout interner, recvP, itemTyPL, 0)
+            }
+            return valE(voidOf(c), c.voidVal)
+        }
         if owner != NO_ITEM && owner.toUsize() < c.items.len && c.items[owner.toUsize()].kind == HirItemKind.Interface {
             return finishPolyCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, owner, mv)
         }
@@ -10323,6 +10338,73 @@ export func ensureSpecializedHof(
 // field 0 is the object pointer cast to the interface struct pointer,
 // field 1 is the concrete class's poly vtable delta address. Non-poly
 // destinations delegate to storePlace.
+func storePolyInline(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    dst: EVal,
+    src: EVal,
+    inlineCap: u32,
+    ifaceItem: u32
+) ! Alloc {
+    let srcPtr = if src.ptr != NO_VAL {
+        src.ptr
+    } else {
+        src.v
+    }
+    if dst.ptr == NO_VAL || srcPtr == NO_VAL {
+        return
+    }
+    const dstStruct = pointeeOf(m, valueType(m, dst.ptr))
+    if dstStruct == NO_TY {
+        return
+    }
+    if src.placeId != TY_NONE && src.placeId.toUsize() < c.pool.nodes.len() {
+        const sn = c.pool.get(src.placeId)
+        if sn.kind == .Poly && sn.inlineCap > 0 {
+            const srcStruct = pointeeOf(m, valueType(m, srcPtr))
+            if srcStruct == NO_TY {
+                return
+            }
+            const castSrc = castPtr(inout m, inout c, dst.ptr, internPtr(inout m, srcStruct, true))
+            if castSrc != NO_VAL {
+                copyAggregate(inout m, inout c, castSrc, srcPtr, srcStruct)
+            }
+            return
+        }
+    }
+    let concrete: u32 = NO_ITEM
+    if src.placeId != TY_NONE && src.placeId.toUsize() < c.pool.nodes.len() {
+        const sn2 = c.pool.get(src.placeId)
+        if sn2.kind == .Aggregate || sn2.kind == .GenericApp {
+            concrete = sn2.data
+        }
+    }
+    if concrete == NO_ITEM {
+        concrete = structOwner(m, c, pointeeOf(m, valueType(m, srcPtr)))
+    }
+    if concrete == NO_ITEM || concrete.toUsize() >= c.items.len {
+        return
+    }
+    const concreteStruct = structTyOf(inout m, inout c, concrete)
+    if concreteStruct == NO_TY {
+        return
+    }
+    const dstCast = castPtr(inout m, inout c, dst.ptr, internPtr(inout m, concreteStruct, true))
+    if dstCast != NO_VAL {
+        copyAggregate(inout m, inout c, dstCast, srcPtr, concreteStruct)
+    }
+    const tagPtr = fieldPtrRaw(inout m, inout c, dst.ptr, 1, true)
+    if tagPtr != NO_VAL {
+        memStore(
+            inout m,
+            inout c,
+            tagPtr,
+            constInt(inout m, inout c, scalarOf(c, KTY_U64), (concrete + 1).toU64(), 0)
+        )
+    }
+}
+
 func storePolyFat(inout m: KirModule, inout c: LCtx, inout interner: Interner, dst: EVal, src: EVal) ! Alloc {
     if dst.placeId == TY_NONE {
         storePlace(inout m, inout c, dst, src)
@@ -10331,6 +10413,10 @@ func storePolyFat(inout m: KirModule, inout c: LCtx, inout interner: Interner, d
     let dn = c.pool.get(dst.placeId)
     if dn.kind != .Poly {
         storePlace(inout m, inout c, dst, src)
+        return
+    }
+    if dn.inlineCap > 0 {
+        storePolyInline(inout m, inout c, inout interner, dst, src, dn.inlineCap, dn.data)
         return
     }
     let srcPtr = if src.ptr != NO_VAL {
@@ -10489,6 +10575,286 @@ func buildIfaceDeclSig(inout m: KirModule, inout c: LCtx, item: u32, thisTy: u32
     return internFnSig(inout m, ps, rs)
 }
 
+func inlinePolyCandMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
+    let any = false
+    for i in 0..c.items.len {
+        const im = c.items[i]
+        if im.ownerItemIdx == ifaceItem && im.kind == HirItemKind.Func {
+            any = true
+            if methodItemOf(c, concreteItem, im.nameSym) == NO_ITEM {
+                return false
+            }
+        }
+    }
+    return any
+}
+
+func emitInlinePolyDispatchFrom(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    recvPtr: u32,
+    tagVal: u32,
+    tagTy: u32,
+    item: u32,
+    owner: u32,
+    polyTy: TyId,
+    retTy: u32,
+    sretSlot: u32,
+    resultSlot: u32,
+    argVals: List<u32>,
+    startIdx: u32,
+    mv: ModView
+) ! Alloc {
+    let cand: u32 = NO_ITEM
+    let cm: u32 = NO_ITEM
+    let i = startIdx.toUsize()
+    const methName = c.items[item.toUsize()].nameSym
+    while i < c.items.len {
+        const it = c.items[i]
+        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.Struct || it.kind == HirItemKind.SealedStruct) && inlinePolyCandMatches(c, i.toU32(), owner) {
+            const mItem = methodItemOf(c, i.toU32(), methName)
+            if mItem != NO_ITEM && lambdaOf(c, mItem) != NO_VAL {
+                cand = i.toU32()
+                cm = mItem
+                break
+            }
+        }
+        i += 1
+    }
+    if cand == NO_ITEM {
+        return
+    }
+    const cond = cmpOp(
+        inout m,
+        inout c,
+        KOP_CMP_EQ,
+        tagVal,
+        constInt(inout m, inout c, tagTy, (cand + 1).toU64(), 0)
+    )
+    const st0 = c.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let thisTy = thisOf(c, cm)
+    if thisTy == NO_TY {
+        const cs = structTyOf(inout m, inout c, cand)
+        if cs != NO_TY {
+            thisTy = internPtr(inout m, cs, true)
+        }
+    }
+    let recvCast = recvPtr
+    if thisTy != NO_TY {
+        const casted = castPtr(inout m, inout c, recvPtr, thisTy)
+        if casted != NO_VAL {
+            recvCast = casted
+        }
+    }
+    let callVals = List<u32>.new()
+    defer {
+        (move callVals).free()
+    }
+    if sretSlot != NO_VAL {
+        callVals.push(sretSlot)
+    }
+    callVals.push(recvCast)
+    for ai in 0..argVals.len() {
+        callVals.push(argVals.asSlice()[ai])
+    }
+    callVals.push(c.state)
+    const lam = lambdaOf(c, cm)
+    let callRetTy = sigResult(inout m, lambdaSigOf(inout m, lam), 0)
+    if sretSlot != NO_VAL {
+        callRetTy = voidOf(c)
+    }
+    const node = callRet(inout m, inout c, lam, callVals, callRetTy)
+    c.state = valOf(inout m, node, 1)
+    if resultSlot != NO_VAL {
+        memStore(inout m, inout c, resultSlot, valOf(inout m, node, 0))
+    }
+    setResults2(inout m, thenReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitInlinePolyDispatchFrom(
+        inout m,
+        inout c,
+        inout interner,
+        recvPtr,
+        tagVal,
+        tagTy,
+        item,
+        owner,
+        polyTy,
+        retTy,
+        sretSlot,
+        resultSlot,
+        argVals,
+        cand + 1,
+        mv
+    )
+    setResults2(inout m, elseReg, c.voidVal, c.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.state = st0
+    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.state = valOf(inout m, g, 1)
+}
+
+func finishInlinePolyCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32,
+    owner: u32,
+    polyTy: TyId,
+    mv: ModView
+): EVal ! Alloc {
+    let argVals = List<u32>.new()
+    defer {
+        (move argVals).free()
+    }
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    let argCount: usize = 0
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        monoMIdx,
+        argListId,
+        inout argVals,
+        inout argTys,
+        inout argCount,
+        mv
+    )
+    if argCount != paramCountOf(c, item) {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    const recvPtr = if callee.ptr != NO_VAL {
+        callee.ptr
+    } else {
+        callee.v
+    }
+    if recvPtr == NO_VAL {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    const tagTy = scalarOf(c, KTY_U64)
+    const tagPtr = fieldPtrRaw(inout m, inout c, recvPtr, 1, true)
+    if tagPtr == NO_VAL {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    const tagVal = memLoad(inout m, inout c, tagPtr, tagTy)
+    const it = c.items[item.toUsize()]
+    const retSema = polySubstTy(inout c, it.retTy, polyTy)
+    const errSema = polySubstTy(inout c, it.errTy, polyTy)
+    let errKir = NO_TY
+    if polySlotCanonErr(c, item) {
+        errKir = u8Of(c)
+    } else if errSema != TY_NONE && errSema != TY_VOID {
+        errKir = valueTyKir(inout m, inout c, errSema, 0)
+    }
+    const shape = returnShape(c, retSema)
+    let sretStruct = NO_TY
+    let retTy = NO_TY
+    if shape == RS_SRET {
+        const inner = valueTyKir(inout m, inout c, retSema, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        const innerTy = declInner(inout c, retSema)
+        const inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+        retTy = boolOf(c)
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, retSema, 0)
+        if retTy == NO_TY {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+    } else {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if errKir != NO_TY {
+        retTy = internResult(inout m, retTy, errKir)
+    }
+    const sretSlot = if sretStruct != NO_TY {
+        stackSlot(inout m, inout c, sretStruct)
+    } else {
+        NO_VAL
+    }
+    let resultSlot = NO_VAL
+    if sretStruct == NO_TY && retTy != voidOf(c) {
+        const rslot = allocSlotIdx(inout m, inout c, 0, retTy)
+        if rslot != NO_SLOT {
+            resultSlot = slotPtrFor(inout m, inout c, rslot)
+            if resultSlot != NO_VAL {
+                memStore(inout m, inout c, resultSlot, zeroOf(inout m, inout c, retTy))
+            }
+        }
+    }
+    emitInlinePolyDispatchFrom(
+        inout m,
+        inout c,
+        inout interner,
+        recvPtr,
+        tagVal,
+        tagTy,
+        item,
+        owner,
+        polyTy,
+        retTy,
+        sretSlot,
+        resultSlot,
+        argVals,
+        0,
+        mv
+    )
+    if sretSlot != NO_VAL {
+        if typeTagOf(m, retTy) == KTY_RESULT {
+            return placeE(retTy, sretSlot, sretSlot, sretStruct, true)
+        }
+        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+    }
+    if polySlotCanonErr(c, item) {
+        if errSema == TY_NONE || errSema == TY_VOID {
+            const okTyF = resultOkTy(m, retTy)
+            if okTyF == voidOf(c) {
+                return valE(voidOf(c), c.voidVal)
+            }
+            const okValF = resultUnwrapOk(
+                inout m,
+                inout c,
+                memLoad(inout m, inout c, resultSlot, retTy)
+            )
+            let outU = valE(okTyF, okValF)
+            outU.placeId = retSema
+            return outU
+        }
+    }
+    if retTy == voidOf(c) {
+        return valE(voidOf(c), c.voidVal)
+    }
+    if resultSlot == NO_VAL {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    let out = valE(retTy, memLoad(inout m, inout c, resultSlot, retTy))
+    out.placeId = retSema
+    return out
+}
+
 func finishPolyCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -10499,6 +10865,24 @@ func finishPolyCallNode(
     argListId: u32,
     want: u32,
     owner: u32, mv: ModView): EVal ! Alloc {
+    if callee.placeId != TY_NONE && callee.placeId.toUsize() < c.pool.nodes.len() {
+        const pinl = c.pool.get(callee.placeId)
+        if pinl.kind == .Poly && pinl.inlineCap > 0 {
+            return finishInlinePolyCallNode(
+                inout m,
+                inout c,
+                inout interner,
+                item,
+                monoMIdx,
+                callee,
+                argListId,
+                want,
+                owner,
+                callee.placeId,
+                mv
+            )
+        }
+    }
     let wantLambda = lambdaOf(c, item)
     let sretStruct = sretOf(c, item)
     let itemThisTy = thisOf(c, item)
@@ -12575,6 +12959,13 @@ func lowerForIterNode(
     return valE(want, valOf(inout m, gE2, 0))
 }
 
+func isListOwnerName(name: Str): bool => switch name {
+    "List" => true
+    "UnmanagedList" => true
+    "PolyList" => true
+    _ => false
+}
+
 func lowerForNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -12647,7 +13038,7 @@ func lowerForNode(
             const ownC = structOwner(m, c, stTyC)
             if ownC != NO_ITEM && ownC.toUsize() < c.items.len {
                 const nmC = interner.resolve(c.items[ownC.toUsize()].nameSym)
-                if strEq(nmC, "List") || strEq(nmC, "UnmanagedList") {
+                if isListOwnerName(nmC) {
                     collectionOk = true
                 }
             }
@@ -12888,6 +13279,7 @@ func lowerForCollectionNode(
     let basePtr: u32 = NO_VAL
     let lenVal: u32 = NO_VAL
     let elemIsMut = false
+    let polyListElemC: TyId = TY_NONE
     if tagC == KTY_SLICE {
         elem = sliceElemOf(m, coll.ty)
         basePtr = slicePtr(inout m, inout c, coll.v)
@@ -12908,6 +13300,16 @@ func lowerForCollectionNode(
             coll.ptr
         } else {
             coll.v
+        }
+        const ownC0 = structOwner(m, c, stTyC)
+        if ownC0 != NO_ITEM && ownC0.toUsize() < c.items.len && strEq(interner.resolve(c.items[ownC0.toUsize()].nameSym), "PolyList") {
+            const monoC0 = c.mono.findTypeByKir(stTyC)
+            if monoC0 != NONE_MONO {
+                const meC0 = c.mono.types.asSlice()[monoC0.toUsize()]
+                if meC0.argCount >= 1 {
+                    polyListElemC = c.mono.monoArgs.asSlice()[meC0.argStart]
+                }
+            }
         }
         const ptrIdx = fieldIndexByName(m, c, stTyC, interner.intern("ptr"))
         const countIdx = fieldIndexByName(m, c, stTyC, interner.intern("count"))
@@ -12948,6 +13350,9 @@ func lowerForCollectionNode(
     let bindSlot: u32 = NO_SLOT
     if !forInout && nameSym != 0 {
         bindSlot = allocKirSlot(inout m, inout c, nameSym, elem)
+        if bindSlot != NO_SLOT && polyListElemC != TY_NONE {
+            setSlotDecl(inout c, bindSlot, polyListElemC)
+        }
     }
     storeSlotIdx(inout m, inout c, idxSlot, constInt(inout m, inout c, ut, 0, 0))
     storeSlotIdx(inout m, inout c, ptrSlot, basePtr)
@@ -12978,7 +13383,10 @@ func lowerForCollectionNode(
         if isAggregateKir(m, elem) || typeTagOf(m, elem) == KTY_ARRAY {
             kindSlot = SK_AGGREGATE
         }
-        const elemSema = semaTyOfKir(inout m, inout c, elem)
+        let elemSema = semaTyOfKir(inout m, inout c, elem)
+        if polyListElemC != TY_NONE {
+            elemSema = polyListElemC
+        }
         const aliasSlot = bindAliasSlot(
             inout c,
             nameSym,
@@ -14301,15 +14709,22 @@ func lowerFmtStringNode(
     let pos = node.firstTok
     const stop = node.firstTok + node.tokCount
     let holeId = firstChildOf(mv.nodes, nodeId)
-    // Sprint 36: `$$"..."` strings use a 3-char prefix and 2-char hole
-    // braces; strip counts follow the prefix of the opening segment.
-    let isDoubleFmt = false
+    // K-dollar interpolation: K leading `$` bytes mean a K+1 byte prefix
+    // and K-brace hole delimiters; literal text keeps braces for K >= 2.
+    let braceK: u32 = 1
     if node.firstTok < mv.toks.len {
-        let ft0 = mv.toks[node.firstTok]
-        if ft0.kind == TokKind.FmtStrStart && ft0.start + 1 < mv.src.len && mv.src[ft0.start] == b'$' && mv.src[ft0.start + 1] == b'$' {
-            isDoubleFmt = true
+        const ft0 = mv.toks[node.firstTok]
+        if ft0.kind == TokKind.FmtStrStart && ft0.start < mv.src.len && mv.src[ft0.start] == b'$' {
+            let run: u32 = 0
+            while ft0.start + run.toUsize() < mv.src.len && mv.src[ft0.start + run.toUsize()] == b'$' {
+                run += 1
+            }
+            if run >= 1 {
+                braceK = run
+            }
         }
     }
+    const braceCount = braceK.toUsize()
     while pos < stop && pos < mv.toks.len {
         const tk = mv.toks[pos].kind
         if tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid || tk == TokKind.FmtStrEnd {
@@ -14317,15 +14732,15 @@ func lowerFmtStringNode(
             let from = t.start
             let to = t.start + t.len
             if tk == TokKind.FmtStrStart {
-                from += if isDoubleFmt { 3 } else { 2 }
+                from += braceCount + 1
             }
             if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from {
-                if isDoubleFmt {
-                    if to - from >= 2 && mv.src[to - 1] == b'{' && mv.src[to - 2] == b'{' {
-                        to -= 2
-                    }
-                } else if mv.src[to - 1] == b'{' {
-                    to -= 1
+                let opens = 0
+                while opens < braceCount && to - from > opens && mv.src[to - 1 - opens] == b'{' {
+                    opens += 1
+                }
+                if opens == braceCount {
+                    to -= braceCount
                 }
             }
             if tk == TokKind.FmtStrEnd && to > from && mv.src[to - 1] == b'"' {
@@ -14339,7 +14754,8 @@ func lowerFmtStringNode(
                 wTy,
                 pos,
                 from,
-                to, mv)
+                to,
+                braceK, mv)
             pos += 1
             if tk == TokKind.FmtStrEnd {
                 return

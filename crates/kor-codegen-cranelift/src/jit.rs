@@ -205,6 +205,8 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_cpu_count as *const () as *const u8,
     );
     builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
+    builder.symbol("kor_rt_cwd", kor_rt_cwd as *const () as *const u8);
+    builder.symbol("kor_rt_str_dup", kor_rt_str_dup as *const () as *const u8);
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -1034,6 +1036,57 @@ unsafe extern "C" fn kor_rt_env_get(
         }
         Err(_) => -1,
     }
+}
+
+// Sprint 53: std.env shims (JIT copy; the AOT RUNTIME_SHIM further
+// down carries the same pair). `kor_rt_cwd` is a size query when
+// `out_ptr` is null, otherwise copies the current directory into the
+// caller's buffer; negative results are error codes.
+unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
+    let Ok(cwd) = std::env::current_dir() else {
+        return -1;
+    };
+    let text = cwd.to_string_lossy();
+    let raw = text.as_bytes();
+    let need = i64::try_from(raw.len()).unwrap_or(-2);
+    if out_ptr.is_null() {
+        return need;
+    }
+    if out_cap < raw.len() {
+        return -3;
+    }
+    if !raw.is_empty() {
+        // SAFETY: the caller passes a writable buffer of at least
+        // `raw.len()` bytes (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, raw.len()) };
+    }
+    need
+}
+
+// Allocates `max(len + 1, 32)` bytes (matching String's heap layout and
+// `kor_rt_free(ptr, cap, 8)`), copies `src_len` bytes and NUL-terminates.
+// Returns null on allocation failure or null source.
+unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
+    if src_ptr.is_null() && src_len > 0 {
+        return std::ptr::null_mut();
+    }
+    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
+    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: layout has non-zero size and valid alignment.
+    let out = unsafe { std::alloc::alloc(layout) };
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if src_len > 0 {
+        // SAFETY: src_ptr readable for src_len bytes; out has cap >= src_len+1
+        // bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
+    }
+    // SAFETY: out has cap > src_len bytes.
+    unsafe { *out.add(src_len) = 0 };
+    out
 }
 
 unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
@@ -2176,6 +2229,48 @@ pub unsafe extern "C" fn kor_rt_env_get(
         }
         Err(_) => -1,
     }
+}
+
+// Sprint 53: std.env shims (AOT copy; the JIT runtime above carries
+// identical bodies).
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
+    let Ok(cwd) = std::env::current_dir() else {
+        return -1;
+    };
+    let text = cwd.to_string_lossy();
+    let raw = text.as_bytes();
+    let need = i64::try_from(raw.len()).unwrap_or(-2);
+    if out_ptr.is_null() {
+        return need;
+    }
+    if out_cap < raw.len() {
+        return -3;
+    }
+    if !raw.is_empty() {
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, raw.len()) };
+    }
+    need
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
+    if src_ptr.is_null() && src_len > 0 {
+        return std::ptr::null_mut();
+    }
+    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
+    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
+        return std::ptr::null_mut();
+    };
+    let out = unsafe { std::alloc::alloc(layout) };
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if src_len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
+    }
+    unsafe { *out.add(src_len) = 0 };
+    out
 }
 
 #[no_mangle]

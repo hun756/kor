@@ -1485,8 +1485,10 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // the std layer manifest; 61 since the three bind modules joined
     // the app layer in Sprint 42; 65 since std.path/std.fs/std.time/
     // std.arena joined the std layer in Sprint 45; 66 since std.context
-    // (TLS KorContext helpers + DiagCapture) joined in Sprint 47.
-    assert_eq!(ws_tokens.get(2), Some(&"68"), "{ws_stdout}");
+    // (TLS KorContext helpers + DiagCapture) joined in Sprint 47; 69
+    // since ws.pkg (kor.pkg manifest parser) joined the ws layer in
+    // Sprint 53.
+    assert_eq!(ws_tokens.get(2), Some(&"69"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1638,8 +1640,9 @@ fn checks_workspaces_with_kor1_sema() {
     // `emit --lib`); 62 since std.list imports std.arena for the
     // Sprint 47 UnmanagedList<T>; 65 since app.audit/app.context import
     // std.path for canonical POSIX paths in Sprint 50; app.main itself
-    // is one of the loaded set.)
-    assert_eq!(tokens.get(1), Some(&"65"), "{stdout}");
+    // is one of the loaded set; 66 since app.loader imports ws.pkg for
+    // kor.pkg manifests in Sprint 53.)
+    assert_eq!(tokens.get(1), Some(&"66"), "{stdout}");
     assert!(
         tokens
             .get(2)

@@ -1,0 +1,352 @@
+@profile(.native)
+module ws.pkg
+
+import std.str { Str }
+import std.list { List }
+import std.interner { Interner }
+
+// Sprint 53: `kor.pkg` manifest parser (TOML subset).
+//   [package] name/version/edition/entry
+//   [dependencies] name = { path = "../x", ceilings = ["-Blocking", ...] }
+
+export struct PkgDepSpec {
+    export nameSym: u32
+    export pathSym: u32
+    export ceilStart: usize
+    export ceilCount: usize
+}
+
+export linear class PkgManifest {
+    export nameSym: u32
+    export versionSym: u32
+    export editionSym: u32
+    export entrySym: u32
+    export deps: List<PkgDepSpec>
+    export ceilSyms: List<u32>
+    export errorCount: i32
+
+    export move func free() {
+        (move this.deps).free()
+        (move this.ceilSyms).free()
+        consume(move this)
+    }
+}
+
+export meta const PKG_SECTION_NONE: u32 = 0
+export meta const PKG_SECTION_PACKAGE: u32 = 1
+export meta const PKG_SECTION_DEPS: u32 = 2
+
+meta const PKG_SPACE: u8 = 32
+meta const PKG_TAB: u8 = 9
+meta const PKG_CR: u8 = 13
+meta const PKG_LF: u8 = 10
+meta const PKG_HASH: u8 = 35
+meta const PKG_LBRACKET: u8 = 91
+meta const PKG_RBRACKET: u8 = 93
+meta const PKG_LBRACE: u8 = 123
+meta const PKG_RBRACE: u8 = 125
+meta const PKG_QUOTE: u8 = 34
+meta const PKG_COMMA: u8 = 44
+meta const PKG_EQ: u8 = 61
+
+func isPkgSpace(b: u8): bool => b == PKG_SPACE || b == PKG_TAB || b == PKG_CR || b == PKG_LF
+
+func skipInlineSpace(src: Str, inout pos: usize) {
+    while pos < src.len && (src[pos] == PKG_SPACE || src[pos] == PKG_TAB || src[pos] == PKG_CR) {
+        pos += 1
+    }
+}
+
+func skipPkgWs(src: Str, inout pos: usize) {
+    loop {
+        while pos < src.len && isPkgSpace(src[pos]) {
+            pos += 1
+        }
+        if pos < src.len && src[pos] == PKG_HASH {
+            while pos < src.len && src[pos] != PKG_LF {
+                pos += 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+func skipToLineEnd(src: Str, inout pos: usize) {
+    while pos < src.len && src[pos] != PKG_LF {
+        pos += 1
+    }
+}
+
+func parsePkgKey(src: Str, inout pos: usize, inout interner: Interner): u32 ! Alloc {
+    const start = pos
+    while pos < src.len {
+        const b = src[pos]
+        if isPkgSpace(b) || b == PKG_EQ || b == PKG_RBRACKET || b == PKG_COMMA || b == PKG_RBRACE || b == PKG_HASH {
+            break
+        }
+        pos += 1
+    }
+    if pos == start {
+        return 0
+    }
+    return interner.intern(src[start..pos])
+}
+
+func parsePkgQuoted(src: Str, inout pos: usize, inout interner: Interner): u32 ! Alloc {
+    skipInlineSpace(src, inout pos)
+    if pos >= src.len || src[pos] != PKG_QUOTE {
+        return 0
+    }
+    pos += 1
+    const start = pos
+    while pos < src.len && src[pos] != PKG_QUOTE && src[pos] != PKG_LF {
+        pos += 1
+    }
+    if pos >= src.len || src[pos] != PKG_QUOTE {
+        return 0
+    }
+    const end = pos
+    pos += 1
+    return interner.intern(src[start..end])
+}
+
+func skipPkgValue(src: Str, inout pos: usize) {
+    let depth: i32 = 0
+    let inQuote = false
+    while pos < src.len {
+        const b = src[pos]
+        if inQuote {
+            if b == PKG_QUOTE {
+                inQuote = false
+            }
+            pos += 1
+            continue
+        }
+        if b == PKG_QUOTE {
+            inQuote = true
+            pos += 1
+            continue
+        }
+        if b == PKG_LBRACKET || b == PKG_LBRACE {
+            depth += 1
+            pos += 1
+            continue
+        }
+        if b == PKG_RBRACKET || b == PKG_RBRACE {
+            if depth == 0 {
+                return
+            }
+            depth -= 1
+            pos += 1
+            continue
+        }
+        if depth == 0 && (b == PKG_COMMA || b == PKG_LF) {
+            return
+        }
+        pos += 1
+    }
+}
+
+func parseCeilings(
+    src: Str,
+    inout pos: usize,
+    inout m: PkgManifest,
+    inout interner: Interner
+) ! Alloc {
+    skipInlineSpace(src, inout pos)
+    if pos >= src.len || src[pos] != PKG_LBRACKET {
+        skipPkgValue(src, inout pos)
+        return
+    }
+    pos += 1
+    loop {
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len {
+            m.errorCount += 1
+            return
+        }
+        if src[pos] == PKG_RBRACKET {
+            pos += 1
+            return
+        }
+        if src[pos] == PKG_COMMA {
+            pos += 1
+            continue
+        }
+        if src[pos] == PKG_QUOTE {
+            const sym = parsePkgQuoted(src, inout pos, inout interner)
+            if sym == 0 {
+                m.errorCount += 1
+            } else {
+                m.ceilSyms.push(sym)
+            }
+            continue
+        }
+        m.errorCount += 1
+        skipPkgValue(src, inout pos)
+        return
+    }
+}
+
+func parseDepTable(
+    nameSym: u32,
+    src: Str,
+    inout pos: usize,
+    inout m: PkgManifest,
+    inout interner: Interner
+) ! Alloc {
+    if pos >= src.len || src[pos] != PKG_LBRACE {
+        m.errorCount += 1
+        skipToLineEnd(src, inout pos)
+        return
+    }
+    pos += 1
+    let pathSym: u32 = 0
+    const ceilStart = m.ceilSyms.len()
+    let ceilCount: usize = 0
+    loop {
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len {
+            m.errorCount += 1
+            return
+        }
+        if src[pos] == PKG_RBRACE {
+            pos += 1
+            break
+        }
+        if src[pos] == PKG_COMMA {
+            pos += 1
+            continue
+        }
+        const fk = parsePkgKey(src, inout pos, inout interner)
+        if fk == 0 {
+            m.errorCount += 1
+            skipPkgValue(src, inout pos)
+            return
+        }
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len || src[pos] != PKG_EQ {
+            m.errorCount += 1
+            return
+        }
+        pos += 1
+        skipInlineSpace(src, inout pos)
+        const fname = interner.resolve(fk)
+        switch fname {
+            "path" => {
+                pathSym = parsePkgQuoted(src, inout pos, inout interner)
+                if pathSym == 0 {
+                    m.errorCount += 1
+                }
+            }
+            "ceilings" => {
+                const before = m.ceilSyms.len()
+                parseCeilings(src, inout pos, inout m, inout interner)
+                ceilCount += m.ceilSyms.len() - before
+            }
+            _ => {
+                skipPkgValue(src, inout pos)
+            }
+        }
+    }
+    if pathSym == 0 {
+        m.errorCount += 1
+    }
+    m.deps.push(PkgDepSpec {
+            nameSym: nameSym,
+            pathSym: pathSym,
+            ceilStart: ceilStart,
+            ceilCount: ceilCount
+        })
+}
+
+export func parsePackage(src: Str, inout interner: Interner): PkgManifest ! Alloc {
+    let m = PkgManifest {
+        nameSym: 0,
+        versionSym: 0,
+        editionSym: 0,
+        entrySym: 0,
+        deps: List<PkgDepSpec>.withCapacity(4),
+        ceilSyms: List<u32>.withCapacity(8),
+        errorCount: 0
+    }
+    let section: u32 = PKG_SECTION_NONE
+    let pos: usize = 0
+    loop {
+        skipPkgWs(src, inout pos)
+        if pos >= src.len {
+            break
+        }
+        if src[pos] == PKG_LBRACKET {
+            pos += 1
+            if pos < src.len && src[pos] == PKG_LBRACKET {
+                pos += 1
+            }
+            const hstart = pos
+            while pos < src.len && src[pos] != PKG_RBRACKET && src[pos] != PKG_LF {
+                pos += 1
+            }
+            let hend = pos
+            while hend > hstart && (src[hend - 1] == PKG_SPACE || src[hend - 1] == PKG_TAB || src[hend - 1] == PKG_CR) {
+                hend -= 1
+            }
+            const secSym = interner.intern(src[hstart..hend])
+            section = switch interner.resolve(secSym) {
+                "package" => PKG_SECTION_PACKAGE
+                "dependencies" => PKG_SECTION_DEPS
+                _ => PKG_SECTION_NONE
+            }
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        const key = parsePkgKey(src, inout pos, inout interner)
+        if key == 0 {
+            m.errorCount += 1
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len || src[pos] != PKG_EQ {
+            m.errorCount += 1
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        pos += 1
+        skipInlineSpace(src, inout pos)
+        if section == PKG_SECTION_PACKAGE {
+            const val = parsePkgQuoted(src, inout pos, inout interner)
+            if val == 0 {
+                m.errorCount += 1
+                skipToLineEnd(src, inout pos)
+            } else {
+                const name = interner.resolve(key)
+                switch name {
+                    "name" => {
+                        m.nameSym = val
+                    }
+                    "version" => {
+                        m.versionSym = val
+                    }
+                    "edition" => {
+                        m.editionSym = val
+                    }
+                    "entry" => {
+                        m.entrySym = val
+                    }
+                    _ => {}
+                }
+            }
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        if section == PKG_SECTION_DEPS {
+            parseDepTable(key, src, inout pos, inout m, inout interner)
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        skipPkgValue(src, inout pos)
+        skipToLineEnd(src, inout pos)
+    }
+    return move m
+}
