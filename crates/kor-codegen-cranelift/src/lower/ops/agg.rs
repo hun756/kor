@@ -55,12 +55,21 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::OptionSome { val, opt_ty } => {
                 let _ = opt_ty;
                 let _ = self.single_result(results)?;
-                let payload = self.eval_operand(*val)?;
                 let is_some = self.builder.ins().iconst(types::I8, 1);
-                Ok(single_lowered(LoweredVal::Option {
-                    is_some,
-                    val: payload,
-                }))
+                match self.value(*val)? {
+                    LoweredVal::Slice { ptr, len } => Ok(single_lowered(LoweredVal::OptionSlice {
+                        is_some,
+                        ptr,
+                        len,
+                    })),
+                    LoweredVal::Scalar(payload) => Ok(single_lowered(LoweredVal::Option {
+                        is_some,
+                        val: payload,
+                    })),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "OptionSome payload is not a runtime value".into(),
+                    )),
+                }
             }
             KirOp::OptionNone { opt_ty } => {
                 let _ = self.single_result(results)?;
@@ -70,20 +79,30 @@ impl FunctionLowerer<'_, '_, '_> {
                     ));
                 };
                 let inner = *inner;
+                let is_some = self.builder.ins().iconst(types::I8, 0);
+                if self.is_slice_like(inner) {
+                    let ptr = self.builder.ins().iconst(self.pointer_type, 0);
+                    let len = self.builder.ins().iconst(self.pointer_type, 0);
+                    return Ok(single_lowered(LoweredVal::OptionSlice {
+                        is_some,
+                        ptr,
+                        len,
+                    }));
+                }
                 let inner_ty = self.omega.types.get(inner).cloned().ok_or_else(|| {
                     CodegenError::UnsupportedOp("Option payload type is missing".into())
                 })?;
                 let clif = self.clif_type_id(inner)?.ok_or_else(|| {
                     CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
                 })?;
-                let is_some = self.builder.ins().iconst(types::I8, 0);
                 let val = self.zero_value(&inner_ty, clif)?;
                 Ok(single_lowered(LoweredVal::Option { is_some, val }))
             }
             KirOp::OptionIsSome(value) => {
                 let _ = self.single_result(results)?;
                 match self.value(*value)? {
-                    LoweredVal::Option { is_some, .. } => Ok(single_scalar(is_some)),
+                    LoweredVal::Option { is_some, .. }
+                    | LoweredVal::OptionSlice { is_some, .. } => Ok(single_scalar(is_some)),
                     _ => Err(CodegenError::UnsupportedOp(
                         "OptionIsSome operand is not an option".into(),
                     )),
@@ -92,6 +111,9 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::OptionUnwrap(value) => {
                 let _ = self.single_result(results)?;
                 match self.value(*value)? {
+                    LoweredVal::OptionSlice { ptr, len, .. } => {
+                        Ok(single_lowered(LoweredVal::Slice { ptr, len }))
+                    }
                     LoweredVal::Option { val, .. } => Ok(single_scalar(val)),
                     _ => Err(CodegenError::UnsupportedOp(
                         "OptionUnwrap operand is not an option".into(),
