@@ -6,6 +6,7 @@
 //! Machine-code execution is isolated in `jit.rs`; object emission is pure.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use cranelift_codegen::isa::OwnedTargetIsa;
@@ -23,6 +24,20 @@ pub use link::{
     link_library, takes_slice_args,
 };
 pub use object::ObjectTimings;
+
+/// Sprint 55: release mode for `kor build --release`. Set through
+/// [`set_release_mode`] by the CLI (the process env var `KOR_RELEASE`
+/// is honoured as well for library callers).
+static RELEASE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_release_mode(on: bool) {
+    RELEASE_MODE.store(on, Ordering::Relaxed);
+}
+
+fn release_mode_on() -> bool {
+    RELEASE_MODE.load(Ordering::Relaxed)
+        || std::env::var_os("KOR_RELEASE").is_some_and(|value| value != "0")
+}
 
 /// Host symbols contributed from outside this crate, addressed by name.
 ///
@@ -161,6 +176,13 @@ fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, 
     if preserve_frame_pointers {
         flags
             .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+    }
+    // Sprint 55: `kor build --release` compiles at the speed optimization
+    // level; debug builds keep the default level.
+    if release_mode_on() {
+        flags
+            .set("opt_level", "speed")
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     }
     let builder = cranelift_native::builder()
