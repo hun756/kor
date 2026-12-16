@@ -1401,7 +1401,8 @@ func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
     if ln < c.localTop {
         const v = c.locals.asSlice()[ln]
         if c.capCloId != 0xFFFFFFFF && c.capBarrier >= 0 && ln.toI32() < c.capBarrier {
-            recordCapture(inout c, sym, v.tyId, captureModeForTy(c, v.tyId, c.capIsMove), ln.toU32())
+            const capModeV = captureModeForTy(c, v.tyId, c.capIsMove)
+            recordCapture(inout c, sym, v.tyId, capModeV, ln.toU32())
         }
         if v.state == .Dangling {
             emitTok(inout c, .SliceEscape, sym, idx)
@@ -2573,10 +2574,7 @@ func finishCall(
             }
         }
     }
-    if callee.member != 0 && callee.owner != NO_ITEM && callee.owner.toUsize() < c.items.len && c.items[callee.owner.toUsize()].kind == HirItemKind.Class && strEq(
-        interner.resolve(callee.member),
-        "__destroy"
-    ) {
+    if callee.member != 0 && callee.owner != NO_ITEM && callee.owner.toUsize() < c.items.len && c.items[callee.owner.toUsize()].kind == HirItemKind.Class && callee.member == c.destroySym {
         emitTok(inout c, .AsymmetricLinearBranch, callee.member, at)
     }
     if it.vis == Visibility.Private && it.modIdx != c.modIdx {
@@ -2627,7 +2625,13 @@ func finishCall(
         allowEff = allowEff | newMaskToOld(curFx.fxUses)
         callerFxDecl = (curFx.fxFlags & FXF_HAS_USES) != 0 || (curFx.fxFlags & FXF_PURE) != 0 || curFx.fxForbids != 0 || curFx.fxForbidsProp != 0
     }
-    let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "dbg")) || (callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag"))
+    if c.dbgSym == 0xFFFFFFFF {
+        c.dbgSym = interner.intern("dbg")
+    }
+    if c.diagNameSym == 0xFFFFFFFF {
+        c.diagNameSym = interner.intern("diag")
+    }
+    let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && callee.sym == c.dbgSym) || (callee.member != 0 && callee.sym != 0 && callee.sym == c.diagNameSym)
     if !callerFxDecl && !isFxBuiltin && (need & ~allowEff) != 0 {
         emitTok(inout c, .UnhandledEffect, it.nameSym, at)
     }
@@ -3090,6 +3094,19 @@ func checkClosureAgainstFnTy(
     }
 }
 
+struct CallValArg {
+    sym: u32
+    member: u32
+    bare: u8
+    ty: TyId
+}
+
+struct CallInoutArg {
+    sym: u32
+    member: u32
+    idxCode: u32
+}
+
 func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -3140,17 +3157,12 @@ func walkCallNode(
     // forbids { Observability } rejection lives in fxWalkBody (sema.effects),
     // keeping this hot call walk free of extra branches.
     let orderingMissing = syncChecksAtCall(inout prog, inout interner, inout c, callee, itemIdx, argListId, at)
-    let inoutRoots = List<u32>.new()
+    // Sprint 56 perf: one struct list instead of four parallel lists for
+    // value arguments, and one for inout arguments (each List.new heap-alloc
+    // on first push; calls dominate body-check time).
+    let inoutArgs = List<CallInoutArg>.new()
     defer {
-        (move inoutRoots).free()
-    }
-    let inoutMembers = List<u32>.new()
-    defer {
-        (move inoutMembers).free()
-    }
-    let inoutIdxCode = List<u32>.new()
-    defer {
-        (move inoutIdxCode).free()
+        (move inoutArgs).free()
     }
     const nameSymCg = if callee.member != 0 {
         callee.member
@@ -3173,38 +3185,29 @@ func walkCallNode(
     }
     const isSinkCall = sinkName && sinkOwnerOk
     let fmtWriter = blankE()
-    let valSym = List<u32>.new()
+    let valArgs = List<CallValArg>.new()
     defer {
-        (move valSym).free()
-    }
-    let valMember = List<u32>.new()
-    defer {
-        (move valMember).free()
-    }
-    let valBare = List<u32>.new()
-    defer {
-        (move valBare).free()
-    }
-    let valTy = List<TyId>.new()
-    defer {
-        (move valTy).free()
+        (move valArgs).free()
     }
     if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].recvMode == .Inout && callee.sym != 0 {
         upgradeCapture(inout c, callee.sym)
-        inoutRoots.push(callee.sym)
-        inoutMembers.push(if callee.member != 0 && !c.items[itemIdx.toUsize()].isStatic {
-                0
-            } else {
-                callee.member
+        inoutArgs.push(CallInoutArg {
+                sym: callee.sym,
+                member: if callee.member != 0 && !c.items[itemIdx.toUsize()].isStatic {
+                    0
+                } else {
+                    callee.member
+                },
+                idxCode: NO_IDX_CODE
             })
-        inoutIdxCode.push(NO_IDX_CODE)
     }
     let argc: usize = 0
     if argListId != NO_NODE {
-        const args = childList(c, argListId)
-        defer {
-            (move args).free()
-        }
+        // Sprint 56 perf: positional-only calls (the overwhelming majority)
+        // need neither a parameter-map nor a duplicate-filled list; scan once
+        // for a named argument and only build the maps when one exists. The
+        // emitted diagnostic order is unchanged (named calls take the old
+        // mapping pass before walking arguments).
         let mapParam = List<i32>.new()
         defer {
             (move mapParam).free()
@@ -3213,79 +3216,107 @@ func walkCallNode(
         defer {
             (move filledParams).free()
         }
-        let seenNamed = false
-        let posCounter: usize = 0
-        for ai0 in 0..args.len() {
-            let aId0 = args.asSlice()[ai0]
-            if itemIdx == NO_ITEM {
-                mapParam.push(-1)
-                continue
-            }
-            let callItem0 = c.items[itemIdx.toUsize()]
-            let nm = argNameSymOf(c.src, c.toks, c.nodes, aId0)
-            if nm != 0 {
-                seenNamed = true
-                let foundP: i32 = -1
-                for pj in 0..callItem0.paramCount {
-                    if c.params[callItem0.paramStart + pj].nameSym == nm {
-                        foundP = pj.toI32()
-                    }
+        let hasNamed = false
+        if itemIdx != NO_ITEM {
+            let scanChild: u32 = firstChildOf(c.nodes, argListId)
+            while scanChild != NO_NODE {
+                if argNameSymOf(c.src, c.toks, c.nodes, scanChild) != 0 {
+                    hasNamed = true
+                    break
                 }
-                if foundP < 0 {
-                    emitTok(inout c, .UnresolvedImport, nm, c.nodes[aId0.toUsize()].firstTok)
-                    mapParam.push(-1)
-                } else {
-                    let dupP = false
-                    for fi in 0..filledParams.len() {
-                        if filledParams.asSlice()[fi] == foundP.toU32() {
-                            dupP = true
-                        }
-                    }
-                    if dupP {
-                        emitTok(inout c, .TypeMismatch, nm, c.nodes[aId0.toUsize()].firstTok)
-                        mapParam.push(-1)
-                    } else {
-                        filledParams.push(foundP.toU32())
-                        mapParam.push(foundP)
-                    }
-                }
-            } else {
-                if seenNamed {
-                    emitTok(
-                        inout c,
-                        .TypeMismatch,
-                        if callee.member != 0 {
-                            callee.member
-                        } else {
-                            callee.sym
-                        },
-                        c.nodes[aId0.toUsize()].firstTok
-                    )
-                }
-                if posCounter < callItem0.paramCount {
-                    let dupP2 = false
-                    for fi in 0..filledParams.len() {
-                        if filledParams.asSlice()[fi] == posCounter.toU32() {
-                            dupP2 = true
-                        }
-                    }
-                    if dupP2 {
-                        mapParam.push(-1)
-                    } else {
-                        filledParams.push(posCounter.toU32())
-                        mapParam.push(posCounter.toI32())
-                    }
-                } else {
-                    mapParam.push(-1)
-                }
-                posCounter += 1
+                scanChild = nextSiblingOf(c.nodes, scanChild)
             }
         }
-        for ai in 0..args.len() {
-            const argId = argValueOf(c.nodes, args.asSlice()[ai])
+        if hasNamed {
+            let seenNamed = false
+            let posCounter: usize = 0
+            let argChild0: u32 = firstChildOf(c.nodes, argListId)
+            while argChild0 != NO_NODE {
+                let aId0 = argChild0
+                argChild0 = nextSiblingOf(c.nodes, argChild0)
+                let callItem0 = c.items[itemIdx.toUsize()]
+                let nm = argNameSymOf(c.src, c.toks, c.nodes, aId0)
+                if nm != 0 {
+                    seenNamed = true
+                    let foundP: i32 = -1
+                    for pj in 0..callItem0.paramCount {
+                        if c.params[callItem0.paramStart + pj].nameSym == nm {
+                            foundP = pj.toI32()
+                        }
+                    }
+                    if foundP < 0 {
+                        emitTok(inout c, .UnresolvedImport, nm, c.nodes[aId0.toUsize()].firstTok)
+                        mapParam.push(-1)
+                    } else {
+                        let dupP = false
+                        for fi in 0..filledParams.len() {
+                            if filledParams.asSlice()[fi] == foundP.toU32() {
+                                dupP = true
+                            }
+                        }
+                        if dupP {
+                            emitTok(inout c, .TypeMismatch, nm, c.nodes[aId0.toUsize()].firstTok)
+                            mapParam.push(-1)
+                        } else {
+                            filledParams.push(foundP.toU32())
+                            mapParam.push(foundP)
+                        }
+                    }
+                } else {
+                    if seenNamed {
+                        emitTok(
+                            inout c,
+                            .TypeMismatch,
+                            if callee.member != 0 {
+                                callee.member
+                            } else {
+                                callee.sym
+                            },
+                            c.nodes[aId0.toUsize()].firstTok
+                        )
+                    }
+                    if posCounter < callItem0.paramCount {
+                        let dupP2 = false
+                        for fi in 0..filledParams.len() {
+                            if filledParams.asSlice()[fi] == posCounter.toU32() {
+                                dupP2 = true
+                            }
+                        }
+                        if dupP2 {
+                            mapParam.push(-1)
+                        } else {
+                            filledParams.push(posCounter.toU32())
+                            mapParam.push(posCounter.toI32())
+                        }
+                    } else {
+                        mapParam.push(-1)
+                    }
+                    posCounter += 1
+                }
+            }
+        }
+        let ai: usize = 0
+        let argChild: u32 = firstChildOf(c.nodes, argListId)
+        while argChild != NO_NODE {
+            const argListChild = argChild
+            argChild = nextSiblingOf(c.nodes, argChild)
+            const argId = argValueOf(c.nodes, argListChild)
             const argNode = c.nodes[argId.toUsize()]
             const argStart = argNode.firstTok
             const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0) || (isSinkCall && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
+            let mappedP: i32 = -1
+            if itemIdx != NO_ITEM {
+                if hasNamed {
+                    if ai < mapParam.len() {
+                        mappedP = mapParam.asSlice()[ai]
+                    }
+                } else {
+                    const callItemM = c.items[itemIdx.toUsize()]
+                    if ai < callItemM.paramCount {
+                        mappedP = ai.toI32()
+                    }
+                }
+            }
             let arg = blankE()
             if isFmtArg {
                 const _ = walkFmtStringNode(inout prog, inout interner, inout c, argId)
@@ -3296,15 +3327,10 @@ func walkCallNode(
                     emitTok(inout c, .TypeMismatch, callee.sym, at)
                 }
             } else {
-                let mappedP0: i32 = if ai < mapParam.len() {
-                    mapParam.asSlice()[ai]
-                } else {
-                    -1
-                }
                 const savedExp = c.expectedFnTy
-                if argNode.kind == NodeKind.ClosureExpr && mappedP0 >= 0 && itemIdx != NO_ITEM {
+                if argNode.kind == NodeKind.ClosureExpr && mappedP >= 0 && itemIdx != NO_ITEM {
                     const callItem0 = c.items[itemIdx.toUsize()]
-                    let pidx0 = callItem0.paramStart + mappedP0.toUsize()
+                    let pidx0 = callItem0.paramStart + mappedP.toUsize()
                     if pidx0 < paramSpan(c, callItem0) {
                         let pty0 = c.params[pidx0].tyId
                         if kindOf(c, pty0) == TyKind.FnType {
@@ -3317,8 +3343,8 @@ func walkCallNode(
                 // Sprint 37: record meta lens bindings from call sites
                 // so kir lowering resolves chains in callee bodies
                 // regardless of body-lowering order.
-                if mappedP0 >= 0 && itemIdx != NO_ITEM {
-                    let pidx1 = c.items[itemIdx.toUsize()].paramStart + mappedP0.toUsize()
+                if mappedP >= 0 && itemIdx != NO_ITEM {
+                    let pidx1 = c.items[itemIdx.toUsize()].paramStart + mappedP.toUsize()
                     if pidx1 < c.params.len() {
                         let pty1 = c.params[pidx1].tyId
                         if kindOf(c, pty1) == .FieldLens {
@@ -3349,11 +3375,6 @@ func walkCallNode(
                 arg.ty
             ) == .Ptr && !poolGet(c, arg.ty).isMut {
                 emitTok(inout c, .InvalidPointerOp, arg.sym, at)
-            }
-            let mappedP: i32 = if ai < mapParam.len() {
-                mapParam.asSlice()[ai]
-            } else {
-                -1
             }
             if !isFmtArg {
                 if itemIdx == NO_ITEM {
@@ -3468,29 +3489,38 @@ func walkCallNode(
                         }
                     }
                 }
-                inoutRoots.push(arg.sym)
-                inoutMembers.push(arg.member)
-                inoutIdxCode.push(idxCode)
-            } else {
-                valSym.push(arg.sym)
-                valMember.push(arg.member)
-                valBare.push(if arg.bare {
-                        1
-                    } else {
-                        0
+                inoutArgs.push(CallInoutArg {
+                        sym: arg.sym,
+                        member: arg.member,
+                        idxCode: idxCode
                     })
-                valTy.push(arg.ty)
+            } else {
+                valArgs.push(CallValArg {
+                        sym: arg.sym,
+                        member: arg.member,
+                        bare: if arg.bare {
+                            1
+                        } else {
+                            0
+                        },
+                        ty: arg.ty
+                    })
             }
             argc += 1
+            ai += 1
         }
         if itemIdx != NO_ITEM {
             let callItem9 = c.items[itemIdx.toUsize()]
             for pj in 0..callItem9.paramCount {
                 let filled9 = false
-                for fi in 0..filledParams.len() {
-                    if filledParams.asSlice()[fi] == pj.toU32() {
-                        filled9 = true
+                if hasNamed {
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == pj.toU32() {
+                            filled9 = true
+                        }
                     }
+                } else if pj < argc {
+                    filled9 = true
                 }
                 if !filled9 && !c.params[callItem9.paramStart + pj].hasDefault {
                     // Sprint 33: a missing trailing Ordering argument is
@@ -3504,15 +3534,17 @@ func walkCallNode(
         }
     }
     let exclusivityBad = false
-    for i in 0..inoutRoots.len() {
+    for i in 0..inoutArgs.len() {
         for j in 0..i {
-            const ri = inoutRoots.asSlice()[i]
-            const rj = inoutRoots.asSlice()[j]
+            const iaI = inoutArgs.asSlice()[i]
+            const iaJ = inoutArgs.asSlice()[j]
+            const ri = iaI.sym
+            const rj = iaJ.sym
             if ri != 0 && ri == rj {
-                const mi = inoutMembers.asSlice()[i]
-                const mj = inoutMembers.asSlice()[j]
-                const ii = inoutIdxCode.asSlice()[i]
-                const ij = inoutIdxCode.asSlice()[j]
+                const mi = iaI.member
+                const mj = iaJ.member
+                const ii = iaI.idxCode
+                const ij = iaJ.idxCode
                 if (mi == 0 && ii == NO_IDX_CODE) || (mj == 0 && ij == NO_IDX_CODE) {
                     exclusivityBad = true
                 } else if ii == DYN_IDX_CODE || ij == DYN_IDX_CODE {
@@ -3539,19 +3571,21 @@ func walkCallNode(
             at
         )
     }
-    for v in 0..valSym.len() {
-        for r in 0..inoutRoots.len() {
-            const root = inoutRoots.asSlice()[r]
+    for v in 0..valArgs.len() {
+        const va = valArgs.asSlice()[v]
+        for r in 0..inoutArgs.len() {
+            const ia = inoutArgs.asSlice()[r]
+            const root = ia.sym
             if root == 0 {
                 continue
             }
-            const trivial = isTrivialScalarCopy(c, valTy.asSlice()[v])
+            const trivial = isTrivialScalarCopy(c, va.ty)
             let bad = false
-            if valSym.asSlice()[v] == root {
-                const vmem = valMember.asSlice()[v]
-                if valBare.asSlice()[v] == 1 && vmem == 0 {
+            if va.sym == root {
+                const vmem = va.member
+                if va.bare == 1 && vmem == 0 {
                     bad = true
-                } else if !trivial && ! (inoutMembers.asSlice()[r] != 0 && vmem != 0 && inoutMembers.asSlice()[r] != vmem) {
+                } else if !trivial && ! (ia.member != 0 && vmem != 0 && ia.member != vmem) {
                     bad = true
                 }
             }
@@ -3821,8 +3855,11 @@ func walkClosureNode(
         if cm == CAP_REF_IN || cm == CAP_REF_INOUT {
             hasRef = true
         }
-        if cm == CAP_MOVE && isLinearTy(c, c.capTys.asSlice()[ci]) {
-            cloLin = true
+        if cm == CAP_MOVE {
+            const capTyL = c.capTys.asSlice()[ci]
+            if isLinearTy(c, capTyL) {
+                cloLin = true
+            }
         }
         prog.cloCapSym.push(c.capSyms.asSlice()[ci])
         prog.cloCapTy.push(c.capTys.asSlice()[ci])
@@ -3929,12 +3966,11 @@ func walkStructLitNode(
             subSet.push(false)
         }
     }
-    const inits = childList(c, litId)
-    defer {
-        (move inits).free()
-    }
-    for ii in 0..inits.len() {
-        const initId = inits.asSlice()[ii]
+    // Sprint 56 perf: sibling walk instead of childList alloc/free.
+    let initCursor: u32 = firstChildOf(c.nodes, litId)
+    while initCursor != NO_NODE {
+        const initId = initCursor
+        initCursor = nextSiblingOf(c.nodes, initCursor)
         if c.nodes[initId.toUsize()].kind != NodeKind.StructFieldInit {
             continue
         }
