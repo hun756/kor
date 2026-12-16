@@ -1,0 +1,1467 @@
+@profile(.native)
+module app.doc
+
+import sys.fs { ByteBuf, fileExists, isDir, readFile, writeFile }
+import sys.rt { Str, print, println }
+import std.interner { Interner }
+import std.json { JsonSink }
+import std.list { List }
+import std.path { canonWorkspacePath }
+import std.str { StrBuf, startsWith, strEq }
+import std.string { String }
+import hir.types { HirItemKind, Visibility }
+import sema.diag { SemaDiag }
+import sema.effects {
+    FXF_HAS_USES,
+    FXF_PURE,
+    effNameOfBit,
+    fxComputeInferred,
+    propNameOfBit
+}
+import sema.model { NONE_ITEM, SemaItem, SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TY_VOID, TyId, TyKind }
+import query.db { FileId, QueryDb }
+import ws.manifest { WsManifest }
+import ws.pkg { PkgDepSpec, PkgManifest, parsePackage }
+import kir.ctx { NO_TY, fieldCountOf }
+import kir.layout { fieldOffsets, layoutOf }
+import kir.lower { KirEmitCtx, beginWorkspaceKir }
+import kir.tymap { structTyOf }
+import bind.kabi { buildKabiModel, kabiHashHex }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.doc { docCommentAbove, moduleDeclByte }
+import app.loader {
+    checkWithOverlays,
+    findWorkspaceRoot,
+    loadManifest,
+    newOverlaySet
+}
+
+meta const DOC_EFFECT_SLOTS: u32 = 16
+meta const DOC_PROP_SLOTS: u32 = 4
+meta const DOC_DIGIT_BASE: u64 = 10
+meta const DOC_ASCII_ZERO: u32 = 48
+meta const DOC_NO_TOK: u32 = 0xFFFFFFFF
+meta const DOC_NO_FILE: i32 = -1
+meta const DOC_JSON_QUOTE: u8 = 34
+
+// ------------------------------------------------------------------ type names
+
+func docAppendUsize(inout s: String, v: usize) ! Alloc {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let rev = List<u8>.new()
+    defer {
+        (move rev).free()
+    }
+    let n: usize = v
+    while n > 0 {
+        rev.push((DOC_ASCII_ZERO + (n % DOC_DIGIT_BASE.toUsize()).toU32()).toU8())
+        n /= DOC_DIGIT_BASE.toUsize()
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        s.appendByte(rev.asSlice()[i])
+    }
+}
+
+export func docTyName(prog: SemaProgram, interner: Interner, tyId: TyId): String ! Alloc {
+    let out = String.new()
+    if tyId == TY_NONE || tyId == TY_UNKNOWN {
+        out.appendBytes("unknown")
+        return move out
+    }
+    const node = prog.pool.get(tyId)
+    switch node.kind {
+        .Void => out.appendBytes("void")
+        .Bool => out.appendBytes("bool")
+        .I8 => out.appendBytes("i8")
+        .I16 => out.appendBytes("i16")
+        .I32 => out.appendBytes("i32")
+        .I64 => out.appendBytes("i64")
+        .Isize => out.appendBytes("isize")
+        .U8 => out.appendBytes("u8")
+        .U16 => out.appendBytes("u16")
+        .U32 => out.appendBytes("u32")
+        .U64 => out.appendBytes("u64")
+        .Usize => out.appendBytes("usize")
+        .F32 => out.appendBytes("f32")
+        .F64 => out.appendBytes("f64")
+        .Str => out.appendBytes("str")
+        .Aggregate,.Enum => {
+            if node.data.toUsize() < prog.items.len() {
+                out.appendBytes(interner.resolve(prog.items.asSlice()[node.data.toUsize()].nameSym))
+            } else {
+                out.appendBytes("unknown")
+            }
+        }
+        .TypeParam => {
+            if node.data != 0 {
+                out.appendBytes(interner.resolve(node.data))
+            } else {
+                out.appendBytes("unknown")
+            }
+        }
+        .Array => {
+            const inner = docTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'[')
+            docAppendUsize(inout out, node.data.toUsize())
+            out.appendByte(b']')
+        }
+        .Slice => {
+            const inner = docTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendBytes("[]")
+        }
+        .Ptr => {
+            const inner = docTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'*')
+        }
+        .Option => {
+            const inner = docTyName(prog, interner, node.inner)
+            out.appendBytes(inner.asStr())
+            (move inner).free()
+            out.appendByte(b'?')
+        }
+        .GenericApp => {
+            if node.data.toUsize() < prog.items.len() {
+                out.appendBytes(interner.resolve(prog.items.asSlice()[node.data.toUsize()].nameSym))
+            } else {
+                out.appendBytes("unknown")
+            }
+            out.appendByte(b'<')
+            const count = prog.pool.genericArgCount(tyId)
+            for gi in 0..count {
+                if gi > 0 {
+                    out.appendBytes(", ")
+                }
+                const argName = docTyName(prog, interner, prog.pool.genericArgAt(tyId, gi))
+                out.appendBytes(argName.asStr())
+                (move argName).free()
+            }
+            out.appendByte(b'>')
+        }
+        .Poly,.FnType,.Closure => out.appendBytes("fn")
+        _ => out.appendBytes("unknown")
+    }
+    return move out
+}
+
+export func docIsTypeKind(kind: HirItemKind): bool => switch kind {
+    .Struct,
+    .Class,
+    .LinearClass,
+    .ViewStruct,
+    .SealedStruct,
+    .Enum,
+    .Interface => true
+    _ => false
+}
+
+export func docTypeKindName(kind: HirItemKind): Str => switch kind {
+    .Struct,.ViewStruct,.SealedStruct => "struct"
+    .Class => "class"
+    .LinearClass => "linear_class"
+    .Enum => "enum"
+    .Interface => "interface"
+    _ => "type"
+}
+
+export func docIsKabi(prog: SemaProgram, itemIdx: u32): bool {
+    for i in 0..prog.kabiItems.len() {
+        if prog.kabiItems.asSlice()[i] == itemIdx {
+            return true
+        }
+    }
+    return false
+}
+
+export func docModuleHasKabi(prog: SemaProgram, modIdx: u32): bool {
+    for i in 0..prog.kabiItems.len() {
+        const itemIdx = prog.kabiItems.asSlice()[i]
+        if itemIdx.toUsize() < prog.items.len() && prog.items.asSlice()[itemIdx.toUsize()].modIdx == modIdx {
+            return true
+        }
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ effects & signatures
+
+export func docWriteEffects(inout sink: JsonSink, mask: u64) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..DOC_EFFECT_SLOTS {
+        if (mask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+export func docWriteForbids(inout sink: JsonSink, effMask: u64, propMask: u32) ! Alloc {
+    sink.writeRaw("[")
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..DOC_EFFECT_SLOTS {
+        if (effMask & bit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    let pbit: u32 = 1
+    for _p in 0..DOC_PROP_SLOTS {
+        if (propMask & pbit) != 0 {
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            sink.writeStr(propNameOfBit(pbit))
+        }
+        pbit *= 2
+    }
+    sink.writeRaw("]")
+}
+
+func docEffectsText(mask: u64, inout out: String) ! Alloc {
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..DOC_EFFECT_SLOTS {
+        if (mask & bit) != 0 {
+            if !first {
+                out.appendBytes(", ")
+            }
+            first = false
+            out.appendBytes(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    if first {
+        out.appendBytes("none")
+    }
+}
+
+func docForbidsText(effMask: u64, propMask: u32, inout out: String) ! Alloc {
+    let first = true
+    let bit: u64 = 1
+    for _i in 0..DOC_EFFECT_SLOTS {
+        if (effMask & bit) != 0 {
+            if !first {
+                out.appendBytes(", ")
+            }
+            first = false
+            out.appendBytes(effNameOfBit(bit))
+        }
+        bit *= 2
+    }
+    let pbit: u32 = 1
+    for _p in 0..DOC_PROP_SLOTS {
+        if (propMask & pbit) != 0 {
+            if !first {
+                out.appendBytes(", ")
+            }
+            first = false
+            out.appendBytes(propNameOfBit(pbit))
+        }
+        pbit *= 2
+    }
+    if first {
+        out.appendBytes("none")
+    }
+}
+
+export func docSignature(prog: SemaProgram, interner: Interner, itemIdx: u32): String ! Alloc {
+    let out = String.new()
+    const items = prog.items.asSlice()
+    if itemIdx.toUsize() >= items.len {
+        return move out
+    }
+    const it = items[itemIdx.toUsize()]
+    out.appendBytes(interner.resolve(it.nameSym))
+    if it.kind != .Func && it.kind != .ExternFunc {
+        return move out
+    }
+    out.appendByte(b'(')
+    const params = prog.params.asSlice()
+    const pend = if it.paramStart + it.paramCount > params.len {
+        params.len
+    } else {
+        it.paramStart + it.paramCount
+    }
+    for pi in it.paramStart..pend {
+        if pi > it.paramStart {
+            out.appendBytes(", ")
+        }
+        const p = params[pi]
+        switch p.mode {
+            .Inout => out.appendBytes("inout ")
+            .Move => out.appendBytes("move ")
+            _ => {}
+        }
+        out.appendBytes(interner.resolve(p.nameSym))
+        out.appendBytes(": ")
+        const pty = docTyName(prog, interner, p.tyId)
+        out.appendBytes(pty.asStr())
+        (move pty).free()
+    }
+    out.appendBytes("): ")
+    const rty = docTyName(prog, interner, it.retTy)
+    out.appendBytes(rty.asStr())
+    (move rty).free()
+    if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN && it.errTy != TY_VOID {
+        out.appendBytes(" ! ")
+        const ety = docTyName(prog, interner, it.errTy)
+        out.appendBytes(ety.asStr())
+        (move ety).free()
+    }
+    return move out
+}
+
+// ------------------------------------------------------------------ file / module helpers
+
+export func docModFid(db: QueryDb, modIdx: u32): i32 {
+    for fi in 0..db.fileCount() {
+        const slot = db.slotAt(FileId { raw: fi.toU32() })
+        if slot.modIdx == modIdx {
+            return fi.toI32()
+        }
+    }
+    return DOC_NO_FILE
+}
+
+export func docModuleFile(db: QueryDb, modIdx: u32, root: Str): String ! Alloc {
+    const fid = docModFid(db, modIdx)
+    if fid < 0 {
+        return String.new()
+    }
+    return canonWorkspacePath(db.pathSlice(FileId { raw: fid.toU32() }), root)
+}
+
+export func docItemDoc(
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    itemIdx: u32
+): String ! Alloc {
+    const items = prog.items.asSlice()
+    if itemIdx.toUsize() >= items.len {
+        return String.new()
+    }
+    const it = items[itemIdx.toUsize()]
+    const fid = docModFid(db, it.modIdx)
+    if fid < 0 {
+        return String.new()
+    }
+    const fileId = FileId { raw: fid.toU32() }
+    const nodes = db.nodeSlice(fileId)
+    if it.cstNodeId.toUsize() >= nodes.len {
+        return String.new()
+    }
+    const toks = db.tokSlice(fileId)
+    const node = nodes[it.cstNodeId.toUsize()]
+    if node.firstTok.toUsize() >= toks.len {
+        return String.new()
+    }
+    return docCommentAbove(db.srcSlice(fileId), toks[node.firstTok.toUsize()].start)
+}
+
+export func docModuleDoc(db: QueryDb, modIdx: u32): String ! Alloc {
+    const fid = docModFid(db, modIdx)
+    if fid < 0 {
+        return String.new()
+    }
+    const fileId = FileId { raw: fid.toU32() }
+    const src = db.srcSlice(fileId)
+    if src.len == 0 {
+        return String.new()
+    }
+    const lineByte = moduleDeclByte(src)
+    return docCommentAbove(src, lineByte)
+}
+
+func docImportSyms(prog: SemaProgram, modIdx: u32, interner: Interner): List<u32> ! Alloc {
+    let syms = List<u32>.new()
+    for i in 0..prog.imports.len() {
+        const imp = prog.imports.asSlice()[i]
+        if imp.fromModIdx != modIdx {
+            continue
+        }
+        let seen = false
+        for j in 0..syms.len() {
+            if syms.asSlice()[j] == imp.targetModSym {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            syms.push(imp.targetModSym)
+        }
+    }
+    docSortSymsByName(inout syms, interner)
+    return move syms
+}
+
+// ------------------------------------------------------------------ deterministic ordering
+
+func docStrLess(a: Str, b: Str): bool {
+    const n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    let i: usize = 0
+    while i < n {
+        if a.bytes[i] < b.bytes[i] {
+            return true
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return false
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+export func docSortModules(inout idxs: List<u32>, prog: SemaProgram, interner: Interner) {
+    let i: usize = 1
+    while i < idxs.len() {
+        const cur = idxs.asSlice()[i]
+        const curName = interner.resolve(prog.modules.asSlice()[cur.toUsize()].modSym)
+        let j = i
+        while j > 0 {
+            const prev = idxs.asSlice()[j - 1]
+            const prevName = interner.resolve(prog.modules.asSlice()[prev.toUsize()].modSym)
+            if !docStrLess(curName, prevName) {
+                break
+            }
+            const _ = idxs.set(j, prev)
+            j -= 1
+        }
+        const _ = idxs.set(j, cur)
+        i += 1
+    }
+}
+
+export func docSortItems(inout idxs: List<u32>, prog: SemaProgram, interner: Interner) {
+    const items = prog.items.asSlice()
+    let i: usize = 1
+    while i < idxs.len() {
+        const cur = idxs.asSlice()[i]
+        const curName = interner.resolve(items[cur.toUsize()].nameSym)
+        let j = i
+        while j > 0 {
+            const prev = idxs.asSlice()[j - 1]
+            const prevName = interner.resolve(items[prev.toUsize()].nameSym)
+            if !docStrLess(curName, prevName) {
+                break
+            }
+            const _ = idxs.set(j, prev)
+            j -= 1
+        }
+        const _ = idxs.set(j, cur)
+        i += 1
+    }
+}
+
+export func docSortSymsByName(inout syms: List<u32>, interner: Interner) {
+    let i: usize = 1
+    while i < syms.len() {
+        const cur = syms.asSlice()[i]
+        const curName = interner.resolve(cur)
+        let j = i
+        while j > 0 {
+            const prev = syms.asSlice()[j - 1]
+            const prevName = interner.resolve(prev)
+            if !docStrLess(curName, prevName) {
+                break
+            }
+            const _ = syms.set(j, prev)
+            j -= 1
+        }
+        const _ = syms.set(j, cur)
+        i += 1
+    }
+}
+
+// ------------------------------------------------------------------ layout fact cards
+
+func docNthFieldTok(nodes: SyntaxNode[], ownerNode: u32, target: usize): u32 {
+    if ownerNode.toUsize() >= nodes.len {
+        return DOC_NO_TOK
+    }
+    let count: usize = 0
+    let child = firstChildOf(nodes, ownerNode)
+    while child != NO_NODE && child.toUsize() < nodes.len {
+        const cn = nodes[child.toUsize()]
+        if cn.kind == NodeKind.FieldDecl || cn.kind == NodeKind.EnumVariant {
+            if count == target {
+                return cn.firstTok.toU32()
+            }
+            count += 1
+        }
+        child = nextSiblingOf(nodes, child)
+    }
+    return DOC_NO_TOK
+}
+
+func docFieldDoc(
+    db: QueryDb,
+    fid: i32,
+    ownerNode: u32,
+    rel: usize
+): String ! Alloc {
+    if fid < 0 {
+        return String.new()
+    }
+    const fileId = FileId { raw: fid.toU32() }
+    const toks = db.tokSlice(fileId)
+    const nodes = db.nodeSlice(fileId)
+    const tokIdx = docNthFieldTok(nodes, ownerNode, rel)
+    if tokIdx == DOC_NO_TOK || tokIdx.toUsize() >= toks.len {
+        return String.new()
+    }
+    return docCommentAbove(db.srcSlice(fileId), toks[tokIdx.toUsize()].start)
+}
+
+export func docWriteTypeLayoutJson(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let isEnumOrIface = false
+    if it.kind == .Enum || it.kind == .Interface {
+        isEnumOrIface = true
+    }
+    let size: u32 = 1
+    let align: u32 = 1
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let kirCount: usize = 0
+    if !isEnumOrIface {
+        const kirTy = structTyOf(inout ctx.m, inout ctx.c, itemIdx)
+        if kirTy != NO_TY {
+            const lay = layoutOf(ctx.m, kirTy)
+            size = lay.size
+            align = lay.align
+            const _c = fieldOffsets(ctx.m, kirTy, inout offs)
+            kirCount = fieldCountOf(ctx.m, kirTy).toUsize()
+        }
+    }
+    const fid = docModFid(db, it.modIdx)
+    sink.writeRaw("{")
+    docKey(inout sink, "size")
+    sink.writeU64(size.toU64())
+    sink.writeRaw(",")
+    docKey(inout sink, "align")
+    sink.writeU64(align.toU64())
+    sink.writeRaw(",")
+    docKey(inout sink, "fields")
+    sink.writeRaw("[")
+    if !isEnumOrIface {
+        const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        const hdr: usize = if kirCount > it.fieldCount {
+            kirCount - it.fieldCount
+        } else {
+            0
+        }
+        let first = true
+        for f in it.fieldStart..fend {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym == 0 {
+                continue
+            }
+            if !first {
+                sink.writeRaw(",")
+            }
+            first = false
+            const rel = f - it.fieldStart
+            const kirIdx = rel + hdr
+            const off: u32 = if kirIdx < offs.len() {
+                offs.asSlice()[kirIdx]
+            } else {
+                0
+            }
+            sink.writeRaw("{")
+            docKey(inout sink, "name")
+            sink.writeStr(interner.resolve(fld.nameSym))
+            sink.writeRaw(",")
+            docKey(inout sink, "type")
+            const tn = docTyName(prog, interner, fld.tyId)
+            sink.writeStr(tn.asStr())
+            (move tn).free()
+            sink.writeRaw(",")
+            docKey(inout sink, "offset")
+            sink.writeU64(off.toU64())
+            sink.writeRaw(",")
+            docKey(inout sink, "doc")
+            const fdoc = docFieldDoc(db, fid, it.cstNodeId, rel)
+            sink.writeStr(fdoc.asStr())
+            (move fdoc).free()
+            sink.writeRaw("}")
+        }
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+}
+
+// ------------------------------------------------------------------ JSON helpers
+
+func docKey(inout sink: JsonSink, key: Str) ! Alloc {
+    sink.writeStr(key)
+    sink.writeRaw(":")
+}
+
+func docWriteStrArray(inout sink: JsonSink, syms: List<u32>, interner: Interner) ! Alloc {
+    sink.writeRaw("[")
+    for i in 0..syms.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        sink.writeStr(interner.resolve(syms.asSlice()[i]))
+    }
+    sink.writeRaw("]")
+}
+
+func docWriteLayers(inout sink: JsonSink, manifest: WsManifest, interner: Interner) ! Alloc {
+    sink.writeRaw("[")
+    const layers = manifest.layers.asSlice()
+    const mods = manifest.modules.asSlice()
+    const allows = manifest.allows.asSlice()
+    const ceils = manifest.ceilings.asSlice()
+    for i in 0..layers.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        const l = layers[i]
+        sink.writeRaw("{")
+        docKey(inout sink, "name")
+        sink.writeStr(interner.resolve(l.nameSym))
+        sink.writeRaw(",")
+        docKey(inout sink, "modules")
+        sink.writeRaw("[")
+        for j in 0..l.modCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(mods[l.modStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        docKey(inout sink, "allow")
+        sink.writeRaw("[")
+        for j in 0..l.allowCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(allows[l.allowStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        docKey(inout sink, "ceilings")
+        sink.writeRaw("[")
+        for j in 0..l.ceilCount {
+            if j > 0 {
+                sink.writeRaw(",")
+            }
+            sink.writeStr(interner.resolve(ceils[l.ceilStart + j]))
+        }
+        sink.writeRaw("]")
+        sink.writeRaw("}")
+    }
+    sink.writeRaw("]")
+}
+
+func docWritePackage(
+    inout sink: JsonSink,
+    pkg: PkgManifest,
+    present: bool,
+    interner: Interner
+) ! Alloc {
+    if !present {
+        sink.writeNull()
+        return
+    }
+    sink.writeRaw("{")
+    docKey(inout sink, "name")
+    sink.writeStr(interner.resolve(pkg.nameSym))
+    sink.writeRaw(",")
+    docKey(inout sink, "version")
+    sink.writeStr(interner.resolve(pkg.versionSym))
+    sink.writeRaw(",")
+    docKey(inout sink, "entry")
+    sink.writeStr(interner.resolve(pkg.entrySym))
+    sink.writeRaw(",")
+    docKey(inout sink, "dependencies")
+    sink.writeRaw("[")
+    const deps = pkg.deps.asSlice()
+    const ceils = pkg.ceilSyms.asSlice()
+    for i in 0..deps.len() {
+        if i > 0 {
+            sink.writeRaw(",")
+        }
+        const dep = deps[i]
+        sink.writeRaw("{")
+        docKey(inout sink, "name")
+        sink.writeStr(interner.resolve(dep.nameSym))
+        sink.writeRaw(",")
+        docKey(inout sink, "path")
+        sink.writeStr(interner.resolve(dep.pathSym))
+        sink.writeRaw(",")
+        docKey(inout sink, "ceilings")
+        sink.writeRaw("[")
+        for ci in 0..dep.ceilCount {
+            if ci > 0 {
+                sink.writeRaw(",")
+            }
+            const at = dep.ceilStart + ci
+            if at < ceils.len {
+                sink.writeStr(interner.resolve(ceils[at]))
+            }
+        }
+        sink.writeRaw("]")
+        sink.writeRaw("}")
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+}
+
+func docWriteTypeJson(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    sink.writeRaw("{")
+    docKey(inout sink, "name")
+    sink.writeStr(interner.resolve(it.nameSym))
+    sink.writeRaw(",")
+    docKey(inout sink, "kind")
+    sink.writeStr(docTypeKindName(it.kind))
+    sink.writeRaw(",")
+    docKey(inout sink, "kabi")
+    sink.writeBool(docIsKabi(prog, itemIdx))
+    sink.writeRaw(",")
+    docKey(inout sink, "doc")
+    const tdoc = docItemDoc(prog, db, interner, itemIdx)
+    sink.writeStr(tdoc.asStr())
+    (move tdoc).free()
+    sink.writeRaw(",")
+    docKey(inout sink, "layout")
+    docWriteTypeLayoutJson(inout sink, inout ctx, prog, db, interner, itemIdx)
+    sink.writeRaw("}")
+}
+
+func docWriteFunctionJson(
+    inout sink: JsonSink,
+    prog: SemaProgram,
+    db: QueryDb,
+    inferred: List<u64>,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const declared: u64 = if (it.fxFlags & FXF_HAS_USES) != 0 {
+        it.fxUses
+    } else {
+        0
+    }
+    const inf: u64 = if itemIdx.toUsize() < inferred.len() {
+        inferred.asSlice()[itemIdx.toUsize()]
+    } else {
+        0
+    }
+    sink.writeRaw("{")
+    docKey(inout sink, "name")
+    sink.writeStr(interner.resolve(it.nameSym))
+    sink.writeRaw(",")
+    docKey(inout sink, "signature")
+    const sig = docSignature(prog, interner, itemIdx)
+    sink.writeStr(sig.asStr())
+    (move sig).free()
+    sink.writeRaw(",")
+    docKey(inout sink, "kabi")
+    sink.writeBool(docIsKabi(prog, itemIdx))
+    sink.writeRaw(",")
+    docKey(inout sink, "doc")
+    const fdoc = docItemDoc(prog, db, interner, itemIdx)
+    sink.writeStr(fdoc.asStr())
+    (move fdoc).free()
+    sink.writeRaw(",")
+    docKey(inout sink, "pure")
+    sink.writeBool((it.fxFlags & FXF_PURE) != 0)
+    sink.writeRaw(",")
+    docKey(inout sink, "uses")
+    docWriteEffects(inout sink, declared)
+    sink.writeRaw(",")
+    docKey(inout sink, "forbids")
+    docWriteForbids(inout sink, it.fxForbids, it.fxForbidsProp)
+    sink.writeRaw(",")
+    docKey(inout sink, "inferred_effects")
+    docWriteEffects(inout sink, inf)
+    sink.writeRaw(",")
+    docKey(inout sink, "error")
+    if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN && it.errTy != TY_VOID {
+        const en = docTyName(prog, interner, it.errTy)
+        sink.writeStr(en.asStr())
+        (move en).free()
+    } else {
+        sink.writeNull()
+    }
+    sink.writeRaw("}")
+}
+
+struct DocAbi {
+    export has: bool
+    export hash: u64
+}
+
+// ------------------------------------------------------------------ JSON document
+
+func docWriteJson(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    root: Str,
+    hasWs: bool,
+    manifest: WsManifest,
+    pkg: PkgManifest,
+    pkgPresent: bool,
+    modIdxs: List<u32>,
+    inferred: List<u64>,
+    abi: DocAbi
+) ! Alloc {
+    sink.writeRaw("{")
+    docKey(inout sink, "schema")
+    sink.writeStr("kor.doc.v1")
+    sink.writeRaw(",")
+    docKey(inout sink, "workspace")
+    sink.writeRaw("{")
+    docKey(inout sink, "layers")
+    if hasWs {
+        docWriteLayers(inout sink, manifest, interner)
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw(",")
+    docKey(inout sink, "package")
+    docWritePackage(inout sink, pkg, pkgPresent, interner)
+    sink.writeRaw("}")
+    sink.writeRaw(",")
+    docKey(inout sink, "modules")
+    sink.writeRaw("[")
+    for mi in 0..modIdxs.len() {
+        if mi > 0 {
+            sink.writeRaw(",")
+        }
+        const modIdx = modIdxs.asSlice()[mi]
+        const mm = prog.modules.asSlice()[modIdx.toUsize()]
+        sink.writeRaw("{")
+        docKey(inout sink, "name")
+        sink.writeStr(interner.resolve(mm.modSym))
+        sink.writeRaw(",")
+        docKey(inout sink, "file")
+        const mfile = docModuleFile(db, modIdx, root)
+        sink.writeStr(mfile.asStr())
+        (move mfile).free()
+        sink.writeRaw(",")
+        docKey(inout sink, "doc")
+        const mdoc = docModuleDoc(db, modIdx)
+        sink.writeStr(mdoc.asStr())
+        (move mdoc).free()
+        sink.writeRaw(",")
+        docKey(inout sink, "imports")
+        const imps = docImportSyms(prog, modIdx, interner)
+        docWriteStrArray(inout sink, imps, interner)
+        (move imps).free()
+        sink.writeRaw(",")
+        docKey(inout sink, "abi_hash")
+        if abi.has && docModuleHasKabi(prog, modIdx) {
+            const hx = kabiHashHex(abi.hash)
+            sink.writeStr(hx.asStr())
+            (move hx).free()
+        } else {
+            sink.writeNull()
+        }
+        sink.writeRaw(",")
+        docKey(inout sink, "types")
+        let types = List<u32>.new()
+        defer {
+            (move types).free()
+        }
+        let funcs = List<u32>.new()
+        defer {
+            (move funcs).free()
+        }
+        const items = prog.items.asSlice()
+        for i in 0..items.len() {
+            const it = items[i]
+            if it.modIdx != modIdx || it.vis != Visibility.Export || it.ownerItemIdx != NONE_ITEM {
+                continue
+            }
+            if docIsTypeKind(it.kind) {
+                types.push(i.toU32())
+            } else if it.kind == .Func {
+                funcs.push(i.toU32())
+            }
+        }
+        docSortItems(inout types, prog, interner)
+        docSortItems(inout funcs, prog, interner)
+        sink.writeRaw("[")
+        for i in 0..types.len() {
+            if i > 0 {
+                sink.writeRaw(",")
+            }
+            docWriteTypeJson(
+                inout sink,
+                inout ctx,
+                prog,
+                db,
+                interner,
+                types.asSlice()[i]
+            )
+        }
+        sink.writeRaw("]")
+        sink.writeRaw(",")
+        docKey(inout sink, "functions")
+        sink.writeRaw("[")
+        for i in 0..funcs.len() {
+            if i > 0 {
+                sink.writeRaw(",")
+            }
+            docWriteFunctionJson(
+                inout sink,
+                prog,
+                db,
+                inferred,
+                interner,
+                funcs.asSlice()[i]
+            )
+        }
+        sink.writeRaw("]")
+        sink.writeRaw("}")
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+}
+
+// ------------------------------------------------------------------ Markdown document
+
+func docMdWriteLayout(
+    inout out: String,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let isEnumOrIface = false
+    if it.kind == .Enum || it.kind == .Interface {
+        isEnumOrIface = true
+    }
+    let size: u32 = 1
+    let align: u32 = 1
+    let offs = List<u32>.new()
+    defer {
+        (move offs).free()
+    }
+    let kirCount: usize = 0
+    if !isEnumOrIface {
+        const kirTy = structTyOf(inout ctx.m, inout ctx.c, itemIdx)
+        if kirTy != NO_TY {
+            const lay = layoutOf(ctx.m, kirTy)
+            size = lay.size
+            align = lay.align
+            const _c = fieldOffsets(ctx.m, kirTy, inout offs)
+            kirCount = fieldCountOf(ctx.m, kirTy).toUsize()
+        }
+    }
+    out.appendBytes("Layout: size ")
+    docAppendUsize(inout out, size.toUsize())
+    out.appendBytes(", align ")
+    docAppendUsize(inout out, align.toUsize())
+    out.appendBytes("\n\n")
+    if isEnumOrIface {
+        return
+    }
+    const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    const hdr: usize = if kirCount > it.fieldCount {
+        kirCount - it.fieldCount
+    } else {
+        0
+    }
+    const fid = docModFid(db, it.modIdx)
+    let hasRows = false
+    for f in it.fieldStart..fend {
+        const fld = prog.fields.asSlice()[f]
+        if fld.nameSym == 0 {
+            continue
+        }
+        if !hasRows {
+            out.appendBytes("| Field | Type | Offset | Doc |\n| --- | --- | --- | --- |\n")
+            hasRows = true
+        }
+        const rel = f - it.fieldStart
+        const kirIdx = rel + hdr
+        const off: u32 = if kirIdx < offs.len() {
+            offs.asSlice()[kirIdx]
+        } else {
+            0
+        }
+        out.appendBytes("| ")
+        out.appendBytes(interner.resolve(fld.nameSym))
+        out.appendBytes(" | ")
+        const tn = docTyName(prog, interner, fld.tyId)
+        out.appendBytes(tn.asStr())
+        (move tn).free()
+        out.appendBytes(" | ")
+        docAppendUsize(inout out, off.toUsize())
+        out.appendBytes(" | ")
+        const fdoc = docFieldDoc(db, fid, it.cstNodeId, rel)
+        out.appendBytes(fdoc.asStr())
+        (move fdoc).free()
+        out.appendBytes(" |\n")
+    }
+    if hasRows {
+        out.appendBytes("\n")
+    }
+}
+
+func docWriteMd(
+    inout out: String,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    root: Str,
+    modIdxs: List<u32>,
+    inferred: List<u64>,
+    abi: DocAbi
+) ! Alloc {
+    out.appendBytes("# KOR API Documentation\n\n")
+    const items = prog.items.asSlice()
+    for mi in 0..modIdxs.len() {
+        const modIdx = modIdxs.asSlice()[mi]
+        const mm = prog.modules.asSlice()[modIdx.toUsize()]
+        out.appendBytes("## Module `")
+        out.appendBytes(interner.resolve(mm.modSym))
+        out.appendBytes("`\n\n")
+        const mdoc = docModuleDoc(db, modIdx)
+        if mdoc.length() > 0 {
+            out.appendBytes(mdoc.asStr())
+            out.appendBytes("\n\n")
+        }
+        (move mdoc).free()
+        const mfile = docModuleFile(db, modIdx, root)
+        out.appendBytes("- File: `")
+        out.appendBytes(mfile.asStr())
+        out.appendBytes("`\n")
+        (move mfile).free()
+        out.appendBytes("- Imports:")
+        const imps = docImportSyms(prog, modIdx, interner)
+        if imps.len() == 0 {
+            out.appendBytes(" none\n")
+        } else {
+            out.appendBytes(" ")
+            for i in 0..imps.len() {
+                if i > 0 {
+                    out.appendBytes(", ")
+                }
+                out.appendBytes("`")
+                out.appendBytes(interner.resolve(imps.asSlice()[i]))
+                out.appendBytes("`")
+            }
+            out.appendBytes("\n")
+        }
+        (move imps).free()
+        if abi.has && docModuleHasKabi(prog, modIdx) {
+            const hx = kabiHashHex(abi.hash)
+            out.appendBytes("- ABI hash: `")
+            out.appendBytes(hx.asStr())
+            out.appendBytes("`\n")
+            (move hx).free()
+        }
+        out.appendBytes("\n")
+        let types = List<u32>.new()
+        defer {
+            (move types).free()
+        }
+        let funcs = List<u32>.new()
+        defer {
+            (move funcs).free()
+        }
+        for i in 0..items.len() {
+            const it = items[i]
+            if it.modIdx != modIdx || it.vis != Visibility.Export || it.ownerItemIdx != NONE_ITEM {
+                continue
+            }
+            if docIsTypeKind(it.kind) {
+                types.push(i.toU32())
+            } else if it.kind == .Func {
+                funcs.push(i.toU32())
+            }
+        }
+        docSortItems(inout types, prog, interner)
+        docSortItems(inout funcs, prog, interner)
+        for ti in 0..types.len() {
+            const itemIdx = types.asSlice()[ti]
+            const it = items[itemIdx.toUsize()]
+            out.appendBytes("### `")
+            out.appendBytes(docTypeKindName(it.kind))
+            out.appendBytes(" ")
+            out.appendBytes(interner.resolve(it.nameSym))
+            out.appendBytes("`")
+            if docIsKabi(prog, itemIdx) {
+                out.appendBytes(" `@kabi`")
+            }
+            out.appendBytes("\n\n")
+            const tdoc = docItemDoc(prog, db, interner, itemIdx)
+            if tdoc.length() > 0 {
+                out.appendBytes(tdoc.asStr())
+                out.appendBytes("\n\n")
+            }
+            (move tdoc).free()
+            docMdWriteLayout(inout out, inout ctx, prog, db, interner, itemIdx)
+        }
+        for fi in 0..funcs.len() {
+            const itemIdx = funcs.asSlice()[fi]
+            const it = items[itemIdx.toUsize()]
+            out.appendBytes("### `func ")
+            const sig = docSignature(prog, interner, itemIdx)
+            out.appendBytes(sig.asStr())
+            (move sig).free()
+            out.appendBytes("`")
+            if docIsKabi(prog, itemIdx) {
+                out.appendBytes(" `@kabi`")
+            }
+            out.appendBytes("\n\n")
+            const fdoc = docItemDoc(prog, db, interner, itemIdx)
+            if fdoc.length() > 0 {
+                out.appendBytes(fdoc.asStr())
+                out.appendBytes("\n\n")
+            }
+            (move fdoc).free()
+            const declared: u64 = if (it.fxFlags & FXF_HAS_USES) != 0 {
+                it.fxUses
+            } else {
+                0
+            }
+            const inf: u64 = if itemIdx.toUsize() < inferred.len() {
+                inferred.asSlice()[itemIdx.toUsize()]
+            } else {
+                0
+            }
+            out.appendBytes("- pure: ")
+            out.appendBytes(if (it.fxFlags & FXF_PURE) != 0 {
+                    "yes"
+                } else {
+                    "no"
+                })
+            out.appendBytes("\n- uses: ")
+            docEffectsText(declared, inout out)
+            out.appendBytes("\n- forbids: ")
+            docForbidsText(it.fxForbids, it.fxForbidsProp, inout out)
+            out.appendBytes("\n- inferred effects: ")
+            docEffectsText(inf, inout out)
+            out.appendBytes("\n- error: ")
+            if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN && it.errTy != TY_VOID {
+                const en = docTyName(prog, interner, it.errTy)
+                out.appendBytes(en.asStr())
+                (move en).free()
+            } else {
+                out.appendBytes("none")
+            }
+            out.appendBytes("\n\n")
+        }
+    }
+}
+
+// ------------------------------------------------------------------ entry point
+
+func docJoinPath(dir: Str, leaf: Str, inout out: StrBuf) ! Alloc {
+    out.pushStr(dir)
+    if dir.len > 0 && dir.bytes[dir.len - 1] != b'/' && dir.bytes[dir.len - 1] != b'\\' {
+        out.pushByte(b'/')
+    }
+    out.pushStr(leaf)
+}
+
+func docLoadPkg(root: Str, inout interner: Interner, inout present: bool): PkgManifest ! Alloc + Fs {
+    present = false
+    let pkgPath = StrBuf.new()
+    defer {
+        (move pkgPath).free()
+    }
+    docJoinPath(root, "kor.pkg", inout pkgPath)
+    if !fileExists(pkgPath.asStr()) {
+        return parsePackage("", inout interner)
+    }
+    const pkgBuf = readFile(pkgPath.asStr()) catch ByteBuf.withLen(0)
+    defer {
+        (move pkgBuf).free()
+    }
+    if pkgBuf.len() == 0 {
+        return parsePackage("", inout interner)
+    }
+    present = true
+    return parsePackage(pkgBuf.asSlice(), inout interner)
+}
+
+func docResolveDir(dir: Str, inout interner: Interner): String ! Alloc + Fs {
+    let pkgPath = StrBuf.new()
+    defer {
+        (move pkgPath).free()
+    }
+    docJoinPath(dir, "kor.pkg", inout pkgPath)
+    if fileExists(pkgPath.asStr()) {
+        const buf = readFile(pkgPath.asStr()) catch ByteBuf.withLen(0)
+        defer {
+            (move buf).free()
+        }
+        const man = parsePackage(buf.asSlice(), inout interner)
+        defer {
+            (move man).free()
+        }
+        const entrySym = man.entrySym
+        if entrySym != 0 {
+            const entryTxt = interner.resolve(entrySym)
+            if entryTxt.len > 0 {
+                let jbuf = StrBuf.new()
+                defer {
+                    (move jbuf).free()
+                }
+                docJoinPath(dir, entryTxt, inout jbuf)
+                return String.fromStr(jbuf.asStr())
+            }
+        }
+    }
+    const candidates = ["main.kr", "src/main.kr", "kor1/main.kr"]
+    for ci in 0..candidates.len {
+        let probe = StrBuf.new()
+        docJoinPath(dir, candidates[ci], inout probe)
+        const ok = fileExists(probe.asStr())
+        if ok {
+            let chosen = String.new()
+            chosen.appendBytes(probe.asStr())
+            (move probe).free()
+            return move chosen
+        }
+        (move probe).free()
+    }
+    return String.new()
+}
+
+export func runDocCommand(pathArg: Str, asJson: bool, outPath: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let entryBuf = String.new()
+    defer {
+        (move entryBuf).free()
+    }
+    if isDir(pathArg) {
+        const resolved = docResolveDir(pathArg, inout interner)
+        defer {
+            (move resolved).free()
+        }
+        if resolved.length() == 0 {
+            println("KOR1_DOC_ENTRY_MISSING")
+            return 1
+        }
+        entryBuf.appendBytes(resolved.asStr())
+    } else {
+        entryBuf.appendBytes(pathArg)
+    }
+    const entry = entryBuf.asStr()
+    if !fileExists(entry) {
+        println("KOR1_DOC_ENTRY_MISSING")
+        return 1
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    const diags = checkWithOverlays(entry, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() > 0 {
+        println("KOR1_DOC_FAIL")
+        return 1
+    }
+    let rootBuf = StrBuf.new()
+    defer {
+        (move rootBuf).free()
+    }
+    const hasWs = findWorkspaceRoot(entry, inout rootBuf)
+    const root = rootBuf.asStr()
+    const manifest = loadManifest(root, inout interner)
+    defer {
+        (move manifest).free()
+    }
+    let pkgPresent = false
+    const pkg = docLoadPkg(root, inout interner, inout pkgPresent)
+    defer {
+        (move pkg).free()
+    }
+    let modIdxs = List<u32>.new()
+    defer {
+        (move modIdxs).free()
+    }
+    for i in 0..prog.modules.len() {
+        modIdxs.push(i.toU32())
+    }
+    docSortModules(inout modIdxs, prog, interner)
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let abi = DocAbi { has: false, hash: 0 }
+    if prog.kabiItems.len() > 0 {
+        let model = buildKabiModel(inout prog, inout ctx, inout interner, false)
+        abi = DocAbi { has: true, hash: model.abiHash }
+        (move model).free()
+    }
+    let sink = JsonSink.new()
+    defer {
+        (move sink).free()
+    }
+    let md = String.new()
+    defer {
+        (move md).free()
+    }
+    let okWrite = true
+    if asJson {
+        docWriteJson(
+            inout sink,
+            inout ctx,
+            prog,
+            db,
+            interner,
+            root,
+            hasWs,
+            manifest,
+            pkg,
+            pkgPresent,
+            modIdxs,
+            inferred,
+            abi
+        )
+        if outPath.len > 0 {
+            okWrite = writeFile(outPath, sink.asStr())
+        } else {
+            println(sink.asStr())
+        }
+    } else {
+        docWriteMd(
+            inout md,
+            inout ctx,
+            prog,
+            db,
+            interner,
+            root,
+            modIdxs,
+            inferred,
+            abi
+        )
+        if outPath.len > 0 {
+            okWrite = writeFile(outPath, md.asStr())
+        } else {
+            print(md.asStr())
+        }
+    }
+    if !okWrite {
+        (move ctx).free()
+        println("KOR1_DOC_WRITE_FAIL")
+        return 1
+    }
+    (move ctx).free()
+    return 0
+}
+
+export func runDocArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    let asJson = false
+    let outPath: Str = ""
+    let pathArg: Str = ""
+    let i: usize = 2
+    while i < args.len {
+        const a = args[i]
+        switch a {
+            "--json" => {
+                asJson = true
+                i += 1
+            }
+            "--md" => {
+                asJson = false
+                i += 1
+            }
+            "-o", "--out" => {
+                if i + 1 >= args.len {
+                    println("KOR1_DOC_USAGE")
+                    return 2
+                }
+                outPath = args[i + 1]
+                i += 2
+            }
+            _ => {
+                if pathArg.len == 0 && a.len > 0 && a.bytes[0] != b'-' {
+                    pathArg = a
+                    i += 1
+                } else {
+                    println("KOR1_DOC_USAGE")
+                    return 2
+                }
+            }
+        }
+    }
+    if pathArg.len == 0 {
+        println("KOR1_DOC_USAGE")
+        return 2
+    }
+    return runDocCommand(pathArg, asJson, outPath)
+}
