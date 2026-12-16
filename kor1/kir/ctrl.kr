@@ -5324,6 +5324,11 @@ func ownerItemOfStructTy(
     if rec.tag != KTY_STRUCT {
         return NO_ITEM
     }
+    // Sprint 56 perf: hash/mono lookup first. Name parsing below was running
+    // a full item-list scan (plus a substring intern) on every field access.
+    if const mapped = c.meta.aggByKirTy.get(structTy) {
+        return mapped
+    }
     const fullName = interner.resolve(rec.nameSym)
     let segStart: usize = 0
     let segEnd = fullName.len
@@ -9224,7 +9229,13 @@ func lowerCallNode(
     argListId: u32,
     want: u32, mv: ModView): EVal ! Alloc {
     // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
-    if callee.member == 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "atomicFence") {
+    if c.meta.atomicFenceSym == 0xFFFFFFFF {
+        c.meta.atomicFenceSym = interner.intern("atomicFence")
+    }
+    if c.meta.consumeSym == 0xFFFFFFFF {
+        c.meta.consumeSym = interner.intern("consume")
+    }
+    if callee.member == 0 && callee.sym == c.meta.atomicFenceSym {
         const syncMod = syncModIdxOf(c, inout interner)
         if syncMod != NO_ITEM && findModuleFunc(c, syncMod, callee.sym) != NO_ITEM && argListId != NO_NODE {
             const argId0 = firstChildOf(mv.nodes, argListId)
@@ -9236,12 +9247,27 @@ func lowerCallNode(
         }
     }
     if callee.member != 0 {
-        if callee.sym == interner.intern("super") {
+        if c.meta.superSym == 0xFFFFFFFF {
+            c.meta.superSym = interner.intern("super")
+            c.meta.spawnSym = interner.intern("spawn")
+            c.meta.diagSym = interner.intern("diag")
+            c.meta.polyListSym = interner.intern("PolyList")
+            c.meta.clearSym = interner.intern("clear")
+        }
+        if callee.sym == c.meta.superSym {
             return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv)
         }
-        const gateName = interner.resolve(callee.member)
-        const gateMask = callGateMask(gateName)
-        const tag = castTag(gateName)
+        let gateMask: u32 = 0
+        let tag: u32 = NO_TY
+        if const gateHit = c.meta.gateCache.get(callee.member) {
+            gateMask = gateHit.toU32()
+            tag = (gateHit >> 32).toU32()
+        } else {
+            const gateName = interner.resolve(callee.member)
+            gateMask = callGateMask(gateName)
+            tag = castTag(gateName)
+            const _gateIns = c.meta.gateCache.insert(callee.member, gateMask.toU64() | (tag.toU64() << 32))
+        }
         if tag != NO_TY {
             const target = scalarOf(c, tag)
             return valE(target, coerce(inout m, inout c, callee, target))
@@ -9400,7 +9426,7 @@ func lowerCallNode(
             let ownJ = deriveOwnerOf(c, callee.placeId)
             if ownJ != NO_ITEM && ownJ.toUsize() < c.items.len && (c.items[ownJ.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
                 let recvP = if callee.ptr != NO_VAL { callee.ptr } else { callee.v }
-                if strEq(gateName, "writeJson") && argListId != NO_NODE {
+                if strEq(interner.resolve(callee.member), "writeJson") && argListId != NO_NODE {
                     let aIds3 = List<u32>.new()
                     defer {
                         (move aIds3).free()
@@ -9419,7 +9445,7 @@ func lowerCallNode(
                         return valE(voidOf(c), c.voidVal)
                     }
                 }
-                if strEq(gateName, "toJson") {
+                if strEq(interner.resolve(callee.member), "toJson") {
                     let jsItem: u32 = NO_ITEM
                     let jsSym = interner.intern("JsonSink")
                     for ji in 0..c.items.len {
@@ -9514,7 +9540,7 @@ func lowerCallNode(
                     }
                     ensureErrSlots(inout m, inout c)
                     let readerPtrR: u32 = NO_VAL
-                    if strEq(gateName, "fromJson") && argListId != NO_NODE {
+                    if strEq(interner.resolve(callee.member), "fromJson") && argListId != NO_NODE {
                         let aIds4 = List<u32>.new()
                         defer {
                             (move aIds4).free()
@@ -9590,7 +9616,7 @@ func lowerCallNode(
                 }
             }
         }
-        if callee.sym != 0 && strEq(interner.resolve(callee.member), "spawn") {
+        if callee.sym != 0 && callee.member == c.meta.spawnSym {
             const tItem = findTypeItem(c, callee.sym)
             if tItem != NO_ITEM && tItem.toUsize() < c.items.len {
                 const tIt = c.items[tItem.toUsize()]
@@ -9683,12 +9709,12 @@ func lowerCallNode(
         // the entry ident becomes a FuncAddr, the thread is spawned
         // raw, and the handle is registered on the scope through its
         // __pushHandle method so joinAll/cancel can reach it.
-        if callee.member != 0 && strEq(interner.resolve(callee.member), "spawn") && owner != NO_ITEM && owner.toUsize() < c.items.len && c.items[owner.toUsize()].nameSym == interner.intern("TaskScope") && c.items[owner.toUsize()].modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[c.items[owner.toUsize()].modIdx.toUsize()].modSym), "sys.sync") {
+        if callee.member != 0 && callee.member == c.meta.spawnSym && owner != NO_ITEM && owner.toUsize() < c.items.len && c.items[owner.toUsize()].nameSym == interner.intern("TaskScope") && c.items[owner.toUsize()].modIdx.toUsize() < c.mods.len && strEq(interner.resolve(c.mods[c.items[owner.toUsize()].modIdx.toUsize()].modSym), "sys.sync") {
             return lowerScopeSpawnNode(inout m, inout c, inout interner, callee, owner, argListId, mv)
         }
         // Sprint 47: `diag.warn` / `diag.warnOnce` on the `diag` pseudo-module
         // (no method item exists, so intercept before the NO_ITEM fallback).
-        if callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag") {
+        if callee.sym != 0 && callee.sym == c.meta.diagSym {
             const memName = interner.resolve(callee.member)
             if strEq(memName, "warn") || strEq(memName, "warnOnce") {
                 emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv)
@@ -9702,18 +9728,15 @@ func lowerCallNode(
         let monoMIdx = NONE_MONO
         if ownerMono != NONE_MONO {
             const me = c.mono.types.asSlice()[ownerMono.toUsize()]
-            let margs = List<TyId>.withCapacity(me.argCount)
-            defer (move margs).free()
             const flat = c.mono.monoArgs.asSlice()
-            for ai in 0..me.argCount {
-                margs.push(flat[me.argStart + ai])
-            }
+            const ast = me.argStart.toUsize()
+            const aen = ast + me.argCount.toUsize()
             monoMIdx = ensureMonoMethod(
                 inout m,
                 inout c,
                 mitem,
                 ownerMono,
-                margs.asSlice(),
+                flat[ast..aen],
                 inout interner
             )
         }
@@ -9727,7 +9750,7 @@ func lowerCallNode(
                 argListId,
                 want, mv)
         }
-        if owner != NO_ITEM && owner.toUsize() < c.items.len && strEq(interner.resolve(c.items[owner.toUsize()].nameSym), "PolyList") && strEq(interner.resolve(callee.member), "clear") {
+        if owner != NO_ITEM && owner.toUsize() < c.items.len && c.items[owner.toUsize()].nameSym == c.meta.polyListSym && callee.member == c.meta.clearSym {
             const recvP = if callee.ptr != NO_VAL {
                 callee.ptr
             } else {
@@ -9848,7 +9871,7 @@ func lowerCallNode(
     }
     let item = NO_ITEM
     if callee.sym != 0 {
-        if strEq(interner.resolve(callee.sym), "consume") {
+        if callee.sym == c.meta.consumeSym {
             if argListId != NO_NODE {
                 let argId = firstChildOf(mv.nodes, argListId)
                 while argId != NO_NODE {
