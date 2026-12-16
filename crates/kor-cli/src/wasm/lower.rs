@@ -210,9 +210,9 @@ fn runtime_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
             Ok(out)
         }
         Some(KirType::Option(inner)) => {
-            let info = scalar_info(omega, *inner)
-                .ok_or_else(|| unsupported_op("Option payload is not a runtime type"))?;
-            Ok(vec![ValType::I32, info.wt])
+            let mut out = vec![ValType::I32];
+            out.extend(option_payload_components(omega, *inner)?);
+            Ok(out)
         }
         Some(KirType::Slice { .. }) => Ok(vec![ValType::I64, ValType::I64]),
         Some(KirType::Linear(inner)) => runtime_components(omega, *inner),
@@ -224,6 +224,20 @@ fn runtime_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
                 Some(info) => Ok(vec![info.wt]),
                 None => Err(unsupported_op("type is not a runtime type")),
             }
+        }
+    }
+}
+
+/// Component types of an Option payload: slices expand into pointer and
+/// length, linear wrappers recurse, and scalars stay one component.
+fn option_payload_components(omega: &Omega, inner: KirTypeId) -> WResult<Vec<ValType>> {
+    match omega.types.get(inner) {
+        Some(KirType::Slice { .. }) => Ok(vec![ValType::I64, ValType::I64]),
+        Some(KirType::Linear(nested)) => option_payload_components(omega, *nested),
+        _ => {
+            let info = scalar_info(omega, inner)
+                .ok_or_else(|| unsupported_op("Option payload is not a runtime type"))?;
+            Ok(vec![info.wt])
         }
     }
 }
@@ -241,9 +255,7 @@ fn abi_components(omega: &Omega, ty: KirTypeId) -> WResult<Vec<ValType>> {
         }
         Some(KirType::Option(inner)) => {
             let mut out = vec![ValType::I32];
-            if let Some(info) = scalar_info(omega, *inner) {
-                out.push(info.wt);
-            }
+            out.extend(option_payload_components(omega, *inner)?);
             Ok(out)
         }
         Some(KirType::Slice { .. }) => Ok(vec![ValType::I64, ValType::I64]),

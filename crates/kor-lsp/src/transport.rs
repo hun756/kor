@@ -53,3 +53,11 @@ pub fn write_message<W: Write>(writer: &mut W, message: &Value) -> io::Result<()
 pub fn run_server<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<()> {
     crate::server::run_server(reader, writer)
 }
+
+pub fn run_server_with_worker<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    worker: Option<std::path::PathBuf>,
+) -> io::Result<()> {
+    crate::server::run_server_with_worker(reader, writer, worker)
+}

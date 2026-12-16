@@ -1,7 +1,9 @@
 //! Component layout and ABI packing for scalar and Result values.
 
-use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
-use kor_kir::{KirType, KirValId};
+use cranelift_codegen::ir::{
+    InstBuilder, MemFlags, StackSlotData, StackSlotKind, Type, Value, types,
+};
+use kor_kir::{KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
 
@@ -29,13 +31,36 @@ impl FunctionLowerer<'_, '_, '_> {
                 Ok(components)
             }
             Some(KirType::Option(inner)) => {
-                let inner_ty = self.clif_type_id(*inner)?.ok_or_else(|| {
-                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
-                })?;
-                Ok(vec![types::I8, inner_ty])
+                let mut components = vec![types::I8];
+                components.extend(self.option_payload_types(*inner)?);
+                Ok(components)
             }
             Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
+        }
+    }
+
+    /// Runtime/ABI component types of an Option payload. A slice payload
+    /// expands into its pointer and length registers; every other payload
+    /// stays a single machine-typed component.
+    fn option_payload_types(&self, inner: KirTypeId) -> Result<Vec<Type>, CodegenError> {
+        match self.omega.types.get(inner) {
+            Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
+            Some(KirType::Linear(nested)) => self.option_payload_types(*nested),
+            _ => {
+                let inner_ty = self.clif_type_id(inner)?.ok_or_else(|| {
+                    CodegenError::UnsupportedOp("Option payload is not a runtime type".into())
+                })?;
+                Ok(vec![inner_ty])
+            }
+        }
+    }
+
+    pub(super) fn is_slice_like(&self, ty: KirTypeId) -> bool {
+        match self.omega.types.get(ty) {
+            Some(KirType::Slice { .. }) => true,
+            Some(KirType::Linear(nested)) => self.is_slice_like(*nested),
+            _ => false,
         }
     }
 
@@ -44,6 +69,10 @@ impl FunctionLowerer<'_, '_, '_> {
             .omega
             .value_type(value)
             .ok_or_else(|| CodegenError::UnsupportedOp("value has no KIR type".into()))?;
+        self.abi_type_component_types(ty)
+    }
+
+    fn abi_type_component_types(&self, ty: KirTypeId) -> Result<Vec<Type>, CodegenError> {
         match self.omega.types.get(ty) {
             Some(KirType::Result { ok, err }) => {
                 let err_ty = self.clif_type_id(*err)?.ok_or_else(|| {
@@ -62,14 +91,79 @@ impl FunctionLowerer<'_, '_, '_> {
             }
             Some(KirType::Option(inner)) => {
                 let mut components = vec![types::I8];
-                if let Some(inner_ty) = self.clif_type_id(*inner)? {
-                    components.push(inner_ty);
-                }
+                components.extend(self.option_payload_types(*inner)?);
                 Ok(components)
             }
             Some(KirType::Slice { .. }) => Ok(vec![self.pointer_type, self.pointer_type]),
             _ => Ok(self.clif_type_id(ty)?.into_iter().collect()),
         }
+    }
+
+    pub(super) fn result_component_types(
+        &self,
+        results: &[KirValId],
+    ) -> Result<Vec<Type>, CodegenError> {
+        let mut out = Vec::new();
+        for result in results {
+            out.extend(self.abi_component_types(*result)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn alloc_sret_slot(&mut self, types: &[Type]) -> Value {
+        let (size, _, align) = sret_layout(types);
+        let slot = self
+            .builder
+            .func
+            .create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                size.max(1).div_ceil(16) * 16,
+                u8::try_from(align.max(1).trailing_zeros()).unwrap_or(0),
+            ));
+        self.builder.ins().stack_addr(self.pointer_type, slot, 0)
+    }
+
+    pub(super) fn store_sret_values(
+        &mut self,
+        pointer: Value,
+        types: &[Type],
+        values: &[Value],
+    ) -> Result<(), CodegenError> {
+        if types.len() != values.len() {
+            return Err(CodegenError::UnsupportedOp(
+                "sret component count does not match result components".into(),
+            ));
+        }
+        let (_, offsets, _) = sret_layout(types);
+        for ((_ty, value), offset) in types.iter().zip(values).zip(offsets) {
+            let offset = i32::try_from(offset).map_err(|_| {
+                CodegenError::UnsupportedOp("sret buffer offset overflows i32".into())
+            })?;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), *value, pointer, offset);
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_sret_values(
+        &mut self,
+        pointer: Value,
+        types: &[Type],
+    ) -> Result<Vec<Value>, CodegenError> {
+        let (_, offsets, _) = sret_layout(types);
+        let mut values = Vec::with_capacity(types.len());
+        for (ty, offset) in types.iter().zip(offsets) {
+            let offset = i32::try_from(offset).map_err(|_| {
+                CodegenError::UnsupportedOp("sret buffer offset overflows i32".into())
+            })?;
+            values.push(
+                self.builder
+                    .ins()
+                    .load(*ty, MemFlags::trusted(), pointer, offset),
+            );
+        }
+        Ok(values)
     }
 
     pub(super) fn abi_flatten(
@@ -103,6 +197,7 @@ impl FunctionLowerer<'_, '_, '_> {
                 Ok(values)
             }
             LoweredVal::Option { is_some, val } => Ok(vec![is_some, val]),
+            LoweredVal::OptionSlice { is_some, ptr, len } => Ok(vec![is_some, ptr, len]),
             LoweredVal::Slice { ptr, len } => Ok(vec![ptr, len]),
             other => Ok(self.flatten(other)),
         }
@@ -137,16 +232,24 @@ impl FunctionLowerer<'_, '_, '_> {
                 })
             }
             Some(KirType::Option(inner)) => {
-                if components.len() != 2 {
+                let expected = 1 + self.option_payload_types(inner)?.len();
+                if components.len() != expected {
                     return Err(CodegenError::UnsupportedOp(
                         "option ABI component arity mismatch".into(),
                     ));
                 }
-                let _ = inner;
-                Ok(LoweredVal::Option {
-                    is_some: components[0],
-                    val: components[1],
-                })
+                if self.is_slice_like(inner) {
+                    Ok(LoweredVal::OptionSlice {
+                        is_some: components[0],
+                        ptr: components[1],
+                        len: components[2],
+                    })
+                } else {
+                    Ok(LoweredVal::Option {
+                        is_some: components[0],
+                        val: components[1],
+                    })
+                }
             }
             Some(KirType::Slice { .. }) => {
                 if components.len() != 2 {
@@ -214,16 +317,25 @@ impl FunctionLowerer<'_, '_, '_> {
                     err_val: components[expected - 1],
                 })
             }
-            Some(KirType::Option(_)) => {
-                if components.len() != 2 {
+            Some(KirType::Option(inner)) => {
+                let expected = 1 + self.option_payload_types(*inner)?.len();
+                if components.len() != expected {
                     return Err(CodegenError::UnsupportedOp(
                         "option component arity mismatch".into(),
                     ));
                 }
-                Ok(LoweredVal::Option {
-                    is_some: components[0],
-                    val: components[1],
-                })
+                if self.is_slice_like(*inner) {
+                    Ok(LoweredVal::OptionSlice {
+                        is_some: components[0],
+                        ptr: components[1],
+                        len: components[2],
+                    })
+                } else {
+                    Ok(LoweredVal::Option {
+                        is_some: components[0],
+                        val: components[1],
+                    })
+                }
             }
             Some(KirType::Slice { .. }) => {
                 if components.len() != 2 {
@@ -251,6 +363,7 @@ impl FunctionLowerer<'_, '_, '_> {
             LoweredVal::Scalar(value) => vec![value],
             LoweredVal::Void => Vec::new(),
             LoweredVal::Option { is_some, val } => vec![is_some, val],
+            LoweredVal::OptionSlice { is_some, ptr, len } => vec![is_some, ptr, len],
             LoweredVal::Slice { ptr, len } => vec![ptr, len],
             LoweredVal::Result {
                 is_ok,
@@ -273,4 +386,20 @@ impl FunctionLowerer<'_, '_, '_> {
             .flat_map(|value| self.flatten(*value))
             .collect()
     }
+}
+
+pub(super) fn sret_layout(types: &[Type]) -> (u32, Vec<u32>, u32) {
+    let mut offset = 0u32;
+    let mut align = 1u32;
+    let mut offsets = Vec::with_capacity(types.len());
+    for ty in types {
+        let bytes = ty.bytes().max(1);
+        let ty_align = bytes.next_power_of_two();
+        align = align.max(ty_align);
+        offset = offset.div_ceil(ty_align) * ty_align;
+        offsets.push(offset);
+        offset = offset.saturating_add(bytes);
+    }
+    let size = offset.div_ceil(align) * align;
+    (size, offsets, align)
 }

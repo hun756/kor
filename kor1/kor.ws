@@ -9,7 +9,7 @@ workspace "kor1" {
         ceilings = ["-Io"]
     }
     layer syntax {
-        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast_gen", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser"]
+        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast_gen", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser", "syntax.doc"]
         allow = ["std"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -44,7 +44,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer app {
-        modules = ["app.loader", "app.main", "app.audit", "app.context", "bind.kabi", "bind.emit", "bind.run"]
+        modules = ["app.loader", "app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {

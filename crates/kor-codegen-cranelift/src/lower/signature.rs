@@ -11,23 +11,8 @@ pub(super) fn build_signature(
     call_conv: cranelift_codegen::isa::CallConv,
     pointer_type: Type,
 ) -> Result<Signature, CodegenError> {
-    let signature_type = omega
-        .types
-        .get(lambda.sig)
-        .ok_or_else(|| CodegenError::UnsupportedOp("lambda signature type is missing".into()))?;
-    let KirType::FnSig { params, results } = signature_type else {
-        return Err(CodegenError::UnsupportedOp(
-            "lambda signature is not a FnSig".into(),
-        ));
-    };
-    let mut signature = Signature::new(call_conv);
-    for param in params {
-        push_signature_types(omega, *param, pointer_type, &mut signature.params)?;
-    }
-    for result in results {
-        push_signature_types(omega, *result, pointer_type, &mut signature.returns)?;
-    }
-    Ok(signature)
+    let sret = sig_returns_via_sret(omega, lambda.sig, pointer_type)?;
+    build_signature_parts(omega, lambda.sig, call_conv, pointer_type, sret)
 }
 
 pub(super) fn build_signature_of(
@@ -35,6 +20,77 @@ pub(super) fn build_signature_of(
     sig: KirTypeId,
     call_conv: cranelift_codegen::isa::CallConv,
     pointer_type: Type,
+) -> Result<Signature, CodegenError> {
+    build_signature_parts(omega, sig, call_conv, pointer_type, false)
+}
+
+pub(super) fn build_indirect_signature_of(
+    omega: &Omega,
+    sig: KirTypeId,
+    call_conv: cranelift_codegen::isa::CallConv,
+    pointer_type: Type,
+) -> Result<Signature, CodegenError> {
+    let sret = sig_returns_via_sret(omega, sig, pointer_type)?;
+    build_signature_parts(omega, sig, call_conv, pointer_type, sret)
+}
+
+/// An ABI result whose flattened component count exceeds Cranelift's
+/// register multi-return limit travels through a hidden first pointer
+/// parameter instead of return registers. `Option<slice>` (flag + ptr + len)
+/// is the canonical case.
+pub(super) fn sig_returns_via_sret(
+    omega: &Omega,
+    sig: KirTypeId,
+    pointer_type: Type,
+) -> Result<bool, CodegenError> {
+    let Some(KirType::FnSig { results, .. }) = omega.types.get(sig) else {
+        return Err(CodegenError::UnsupportedOp(
+            "lambda signature is not a FnSig".into(),
+        ));
+    };
+    let mut count = 0usize;
+    for result in results {
+        count += result_abi_count(omega, *result, pointer_type)?;
+    }
+    Ok(count > 2)
+}
+
+fn result_abi_count(
+    omega: &Omega,
+    ty: KirTypeId,
+    pointer_type: Type,
+) -> Result<usize, CodegenError> {
+    match omega.types.get(ty) {
+        Some(KirType::Result { ok, .. }) => {
+            Ok(1 + usize::from(clif_type(omega, *ok, pointer_type)?.is_some()))
+        }
+        Some(KirType::Option(inner)) => {
+            Ok(1 + option_payload_abi_count(omega, *inner, pointer_type)?)
+        }
+        Some(KirType::Slice { .. }) => Ok(2),
+        Some(KirType::Linear(inner)) => result_abi_count(omega, *inner, pointer_type),
+        _ => Ok(usize::from(clif_type(omega, ty, pointer_type)?.is_some())),
+    }
+}
+
+fn option_payload_abi_count(
+    omega: &Omega,
+    ty: KirTypeId,
+    pointer_type: Type,
+) -> Result<usize, CodegenError> {
+    match omega.types.get(ty) {
+        Some(KirType::Slice { .. }) => Ok(2),
+        Some(KirType::Linear(inner)) => option_payload_abi_count(omega, *inner, pointer_type),
+        _ => Ok(usize::from(clif_type(omega, ty, pointer_type)?.is_some())),
+    }
+}
+
+fn build_signature_parts(
+    omega: &Omega,
+    sig: KirTypeId,
+    call_conv: cranelift_codegen::isa::CallConv,
+    pointer_type: Type,
+    sret: bool,
 ) -> Result<Signature, CodegenError> {
     let signature_type = omega
         .types
@@ -44,11 +100,16 @@ pub(super) fn build_signature_of(
         return Err(CodegenError::UnsupportedOp("expected a FnSig type".into()));
     };
     let mut signature = Signature::new(call_conv);
+    if sret {
+        signature.params.push(AbiParam::new(pointer_type));
+    }
     for param in params {
         push_signature_types(omega, *param, pointer_type, &mut signature.params)?;
     }
-    for result in results {
-        push_signature_types(omega, *result, pointer_type, &mut signature.returns)?;
+    if !sret {
+        for result in results {
+            push_signature_types(omega, *result, pointer_type, &mut signature.returns)?;
+        }
     }
     Ok(signature)
 }
@@ -69,8 +130,19 @@ fn push_signature_types(
         }
         Some(KirType::Option(inner)) => {
             out.push(AbiParam::new(types::I8));
-            if let Some(inner_ty) = clif_type(omega, *inner, pointer_type)? {
-                out.push(AbiParam::new(inner_ty));
+            match omega.types.get(*inner) {
+                Some(KirType::Slice { .. }) => {
+                    out.push(AbiParam::new(pointer_type));
+                    out.push(AbiParam::new(pointer_type));
+                }
+                Some(KirType::Linear(nested)) => {
+                    push_option_payload_types(omega, *nested, pointer_type, out)?;
+                }
+                _ => {
+                    if let Some(inner_ty) = clif_type(omega, *inner, pointer_type)? {
+                        out.push(AbiParam::new(inner_ty));
+                    }
+                }
             }
         }
         Some(KirType::Slice { .. }) => {
@@ -84,6 +156,30 @@ fn push_signature_types(
         }
     }
     Ok(())
+}
+
+fn push_option_payload_types(
+    omega: &Omega,
+    ty: KirTypeId,
+    pointer_type: Type,
+    out: &mut Vec<AbiParam>,
+) -> Result<(), CodegenError> {
+    match omega.types.get(ty) {
+        Some(KirType::Slice { .. }) => {
+            out.push(AbiParam::new(pointer_type));
+            out.push(AbiParam::new(pointer_type));
+            Ok(())
+        }
+        Some(KirType::Linear(nested)) => {
+            push_option_payload_types(omega, *nested, pointer_type, out)
+        }
+        _ => {
+            if let Some(inner_ty) = clif_type(omega, ty, pointer_type)? {
+                out.push(AbiParam::new(inner_ty));
+            }
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn clif_type(

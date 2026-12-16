@@ -321,6 +321,7 @@ fn lower_one(
             clif_types: &catalog.clif_types,
             cur_lambda: lambda_id.into_usize(),
             trap_ref: None,
+            sret_ptr: None,
         };
         lowerer.lower_lambda(lambda)?;
         builder.seal_all_blocks();
@@ -865,6 +866,7 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     clif_types: &'omega HashMap<KirTypeId, Type>,
     cur_lambda: usize,
     trap_ref: Option<FuncRef>,
+    sret_ptr: Option<Value>,
 }
 
 fn import_func_ref(
@@ -892,6 +894,11 @@ enum LoweredVal {
     Option {
         is_some: Value,
         val: Value,
+    },
+    OptionSlice {
+        is_some: Value,
+        ptr: Value,
+        len: Value,
     },
     Slice {
         ptr: Value,
@@ -1097,6 +1104,17 @@ impl FunctionLowerer<'_, '_, '_> {
         let function_params = self.builder.block_params(entry).to_vec();
 
         let mut next_param = 0usize;
+        let sret_ptr =
+            if signature::sig_returns_via_sret(self.omega, lambda.sig, self.pointer_type)? {
+                let pointer = function_params.first().copied().ok_or_else(|| {
+                    CodegenError::UnsupportedOp("sret lambda missing its hidden pointer".into())
+                })?;
+                next_param = 1;
+                Some(pointer)
+            } else {
+                None
+            };
+        self.sret_ptr = sret_ptr;
         let mut root_params = Vec::with_capacity(root.params.len());
         for param in &root.params {
             let components = self.abi_component_types(*param)?;
@@ -1115,11 +1133,21 @@ impl FunctionLowerer<'_, '_, '_> {
 
         let outcome = self.lower_region(lambda.root_region, entry, &root_params)?;
         if !outcome.terminated {
-            let mut returns = Vec::new();
-            for (result, value) in root.results.iter().zip(&outcome.values) {
-                returns.extend(self.abi_flatten(*result, *value)?);
+            if let Some(sret) = sret_ptr {
+                let types = self.result_component_types(&root.results)?;
+                let mut values = Vec::with_capacity(types.len());
+                for (result, value) in root.results.iter().zip(&outcome.values) {
+                    values.extend(self.abi_flatten(*result, *value)?);
+                }
+                self.store_sret_values(sret, &types, &values)?;
+                self.builder.ins().return_(&[]);
+            } else {
+                let mut returns = Vec::new();
+                for (result, value) in root.results.iter().zip(&outcome.values) {
+                    returns.extend(self.abi_flatten(*result, *value)?);
+                }
+                self.builder.ins().return_(&returns);
             }
-            self.builder.ins().return_(&returns);
         }
         Ok(())
     }
@@ -1226,6 +1254,9 @@ impl FunctionLowerer<'_, '_, '_> {
             )),
             LoweredVal::Option { .. } => Err(CodegenError::UnsupportedOp(
                 "option value used as a scalar operand".into(),
+            )),
+            LoweredVal::OptionSlice { .. } => Err(CodegenError::UnsupportedOp(
+                "option slice value used as a scalar operand".into(),
             )),
             LoweredVal::Slice { .. } => Err(CodegenError::UnsupportedOp(
                 "slice value used as a scalar operand".into(),
