@@ -604,11 +604,8 @@ export func auditExecute(
             trustedCount += 1
         } else {
             untrustedCount += 1
-            if it.modIdx.toUsize() < prog.modules.len() {
-                let modName = interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
-                if !auditIsPlatformModule(modName) {
-                    userUntrusted += 1
-                }
+            if it.modIdx.toUsize() < prog.modules.len() && !auditIsBuiltinModule(db, it.modIdx) {
+                userUntrusted += 1
             }
         }
     }
@@ -628,7 +625,8 @@ export func auditExecute(
     const rawBlockCount = rawMod.len()
     let userRaw: usize = 0
     for ri in 0..rawBlockCount {
-        if !auditIsPlatformModule(interner.resolve(rawMod.asSlice()[ri])) {
+        const rawModIdx = auditModIdxOfSym(prog, rawMod.asSlice()[ri])
+        if rawModIdx == NONE_ITEM || !auditIsBuiltinModule(db, rawModIdx) {
             userRaw += 1
         }
     }
@@ -827,11 +825,43 @@ export func auditExecute(
     return 0
 }
 
-// Sprint 55: the shipped platform layers (sys.* runtime shims and the
-// std.* standard library) are the trusted computing base. --deny-untrusted
-// guards user code and user dependency packages, so platform externs and
-// platform raw blocks do not trip it; JSON counts/entries are unchanged.
-func auditIsPlatformModule(name: Str): bool => startsWith(name, "sys.") || startsWith(name, "std.")
+// Sprint 55/56: platform (TCB) membership is origin-based, never name-based.
+// The shipped sys.* runtime and std.* library files under kor1/sys and
+// kor1/std are the trusted computing base; a user module that merely
+// declares a std.*/sys.* name does not inherit that trust (and is rejected
+// with E0572 by the loader's reserved-namespace lock).
+func auditPathHasSegment(path: Str, needle: Str): bool {
+    if needle.len == 0 || needle.len > path.len {
+        return false
+    }
+    for i in 0..path.len - needle.len + 1 {
+        if startsWith(path.bytes[i..i + needle.len], needle) {
+            return true
+        }
+    }
+    return false
+}
+
+func auditIsBuiltinPath(path: Str): bool => startsWith(path, "kor1/std/") || startsWith(path, "kor1/sys/") || auditPathHasSegment(path, "/kor1/std/") || auditPathHasSegment(path, "/kor1/sys/") || auditPathHasSegment(path, "\\kor1\\std\\") || auditPathHasSegment(path, "\\kor1\\sys\\")
+
+func auditIsBuiltinModule(db: QueryDb, modIdx: u32): bool {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        if db.slotAt(fid).modIdx == modIdx {
+            return auditIsBuiltinPath(db.pathSlice(fid))
+        }
+    }
+    return false
+}
+
+func auditModIdxOfSym(prog: SemaProgram, sym: u32): u32 {
+    for mi in 0..prog.modules.len() {
+        if prog.modules.asSlice()[mi].modSym == sym {
+            return mi.toU32()
+        }
+    }
+    return NONE_ITEM
+}
 
 func auditDiff(
     prog: SemaProgram,
