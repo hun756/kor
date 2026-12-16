@@ -2658,6 +2658,29 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
 
     // ---- Build the compacted module ----
     let out = KirModule.new()
+    // Sprint 56: pre-size every output list to its input upper bound so the
+    // compaction copy loop never reallocates (geometrically-once growth was
+    // still copying ~1.5M elements' worth of dead-headed buffers).
+    out.types.reserve(m.types.len())
+    out.typeNext.reserve(m.typeNext.len())
+    out.variants.reserve(m.variants.len())
+    out.typeAux.reserve(m.typeAux.len())
+    out.values.reserve(valOrder.len())
+    out.nodes.reserve(nodeCount)
+    out.nodeOperands.reserve(m.nodeOperands.len())
+    out.nodeResults.reserve(m.nodeResults.len())
+    out.regions.reserve(regionCount)
+    out.regionParams.reserve(m.regionParams.len())
+    out.regionNodes.reserve(m.regionNodes.len())
+    out.regionResults.reserve(m.regionResults.len())
+    out.subRegions.reserve(m.subRegions.len())
+    out.lambdas.reserve(m.lambdaCount())
+    out.externs.reserve(m.externCount())
+    out.deltas.reserve(m.deltaCount())
+    out.deltaBytes.reserve(m.deltaBytes.len())
+    out.deltaRelocOff.reserve(m.deltaRelocOff.len())
+    out.deltaRelocLam.reserve(m.deltaRelocLam.len())
+    out.recGroups.reserve(m.recGroups.len())
     out.nameSym = m.nameSym
     out.abiVersion = m.abiVersion
     out.edition = m.edition
@@ -2667,6 +2690,8 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     {
         const types = m.types.asSlice()
         const aux = m.typeAux.asSlice()
+        const variantsAll = m.variants.asSlice()
+        const typeNextAll = m.typeNext.asSlice()
         let i: usize = 0
         while i < types.len {
             if typeLive.asSlice()[i] != 0 {
@@ -2708,7 +2733,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                     nr.listCStart = out.variants.len().toU32()
                     let va: usize = 0
                     while va < rec.listCCount.toUsize() {
-                        const vrec = m.variants.asSlice()[(rec.listCStart + va.toU32()).toUsize()]
+                        const vrec = variantsAll[(rec.listCStart + va.toU32()).toUsize()]
                         let nvr = vrec
                         nvr.fieldsStart = out.typeAux.len().toU32()
                         let kf: usize = 0
@@ -2727,7 +2752,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                     }
                 }
                 out.types.push(nr)
-                out.typeNext.push(remapTypeId(inout typeMap, m.typeNext.asSlice()[i], typeCountU))
+                out.typeNext.push(remapTypeId(inout typeMap, typeNextAll[i], typeCountU))
             }
             i += 1
         }
@@ -2736,17 +2761,20 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     // recorded in valMap (params, then node results, then referenced
     // orphans), so producers remap through nodeMap directly.
     {
-        let bound38 = valOrder.len()
+        const valOrderS = valOrder.asSlice()
+        const mvalues = m.values.asSlice()
+        const nodeMapV = nodeMap.asSlice()
+        let bound38 = valOrderS.len
         let oi: usize = 0
         while oi < bound38 {
-            const v = valOrder.asSlice()[oi]
-            const prod = m.values.asSlice()[v.toUsize()].producer
+            const v = valOrderS[oi]
+            const prod = mvalues[v.toUsize()].producer
             let newProd: u32 = NONE_INDEX
             if prod != NONE_INDEX && prod < nodeCount.toU32() {
-                newProd = nodeMap.asSlice()[prod.toUsize()]
+                newProd = nodeMapV[prod.toUsize()]
             }
             out.values.push(KirValueRec {
-                    ty: remapTypeId(inout typeMap, m.values.asSlice()[v.toUsize()].ty, typeCountU),
+                    ty: remapTypeId(inout typeMap, mvalues[v.toUsize()].ty, typeCountU),
                     producer: newProd
                 })
             oi += 1
@@ -2843,296 +2871,422 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
             }
         }
     }
-    // Nodes + regions in live-region order.
-    {
-        const regions = m.regions.asSlice()
-        const rparams = m.regionParams.asSlice()
-        const rnodes = m.regionNodes.asSlice()
-        const rresults = m.regionResults.asSlice()
+    if jobs > 1 {
+        const regionsP = m.regions.asSlice()
+        const rparamsP = m.regionParams.asSlice()
+        const rnodesP = m.regionNodes.asSlice()
+        const mnodesP = m.nodes.asSlice()
+        const regLiveP = regLive.asSlice()
+        const nodeDeadP = nodeDead.asSlice()
+        let regParamOut = zerosU32(regionCount, 0)
+        defer {
+            (move regParamOut).free()
+        }
+        let regNodeOut = zerosU32(regionCount, 0)
+        defer {
+            (move regNodeOut).free()
+        }
+        let regSubOut = zerosU32(regionCount, 0)
+        defer {
+            (move regSubOut).free()
+        }
+        let regResOut = zerosU32(regionCount, 0)
+        defer {
+            (move regResOut).free()
+        }
+        let regOpOut = zerosU32(regionCount, 0)
+        defer {
+            (move regOpOut).free()
+        }
+        let regNResOut = zerosU32(regionCount, 0)
+        defer {
+            (move regNResOut).free()
+        }
+        let liveRegionCount: u32 = 0
+        let totParam: u32 = 0
+        let totNode: u32 = 0
+        let totSub: u32 = 0
+        let totRes: u32 = 0
+        let totOp: u32 = 0
+        let totNRes: u32 = 0
+        let rp: usize = 0
+        while rp < regionCount {
+            if regLiveP[rp] != 0 {
+                const _s1 = regParamOut.set(rp, totParam)
+                const _s2 = regNodeOut.set(rp, totNode)
+                const _s3 = regSubOut.set(rp, totSub)
+                const _s4 = regResOut.set(rp, totRes)
+                const _s5 = regOpOut.set(rp, totOp)
+                const _s6 = regNResOut.set(rp, totNRes)
+                const rrP = regionsP[rp]
+                totParam += rrP.paramCount
+                totRes += rrP.resultCount
+                liveRegionCount += 1
+                let lnP: u32 = 0
+                let subP: u32 = 0
+                let opP: u32 = 0
+                let nrP: u32 = 0
+                let kpP: usize = 0
+                while kpP < rrP.nodeCount.toUsize() {
+                    const ndP = rnodesP[rrP.nodeStart.toUsize() + kpP]
+                    if nodeDeadP[ndP.toUsize()] == 0 {
+                        const nP = mnodesP[ndP.toUsize()]
+                        lnP += 1
+                        opP += nP.list1Count + nP.list2Count
+                        nrP += nP.resultCount
+                        if nP.op == KOP_GAMMA {
+                            subP += nP.list2Count
+                        }
+                        if nP.op == KOP_THETA {
+                            subP += 1
+                        }
+                    }
+                    kpP += 1
+                }
+                totNode += lnP
+                totSub += subP
+                totOp += opP
+                totNRes += nrP
+            }
+            rp += 1
+        }
+        out.nodes.fillBytes(totNode.toUsize(), 0)
+        out.regionNodes.fillBytes(totNode.toUsize(), 0)
+        out.nodeOperands.fillBytes(totOp.toUsize(), 0)
+        out.nodeResults.fillBytes(totNRes.toUsize(), 0)
+        out.regionParams.fillBytes(totParam.toUsize(), 0)
+        out.regionResults.fillBytes(totRes.toUsize(), 0)
+        out.subRegions.fillBytes(totSub.toUsize(), 0)
+        out.regions.fillBytes(liveRegionCount.toUsize(), 0)
+        let sharedP = OptPackShared {
+            m: m,
+            out: out,
+            regLive: regLive,
+            regParamOut: regParamOut,
+            regNodeOut: regNodeOut,
+            regSubOut: regSubOut,
+            regResOut: regResOut,
+            regOpOut: regOpOut,
+            regNResOut: regNResOut,
+            nodeDead: nodeDead,
+            nodeMap: nodeMap,
+            valMap: valMap,
+            regMap: regMap,
+            lamMap: lamMap,
+            extMap: extMap,
+            deltaMap: deltaMap,
+            typeMap: typeMap,
+            typeCountU: typeCountU,
+            nextRegion: Atomic<u32>.new(0),
+            regionCount: regionCount.toU32()
+        }
+        optSpawnPack(inout sharedP, jobs)
+        (move sharedP).detach()
+        let _ = rparamsP.len()
+    } else {
+        // Nodes + regions in live-region order.
         {
-            let r: usize = 0
-            while r < regionCount {
-                if regLive.asSlice()[r] == 0 {
-                    r += 1
-                    continue
-                }
-                const rr = regions[r]
-                const paramStart = out.regionParams.len().toU32()
-                let bound44 = rr.paramCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound44 {
-                        const v = rparams[rr.paramStart.toUsize() + k]
-                        out.regionParams.push(valMap.asSlice()[v.toUsize()])
-                        k += 1
+            const regions = m.regions.asSlice()
+            const rparams = m.regionParams.asSlice()
+            const rnodes = m.regionNodes.asSlice()
+            const rresults = m.regionResults.asSlice()
+            // Sprint 56: hoisted slice views (maps and m are read-only during the
+            // copy phase) to keep per-node accessor calls out of the hot loop.
+            const mnodes = m.nodes.asSlice()
+            const mnops = m.nodeOperands.asSlice()
+            const mnres = m.nodeResults.asSlice()
+            const valMapS = valMap.asSlice()
+            const nodeMapS = nodeMap.asSlice()
+            const regMapS = regMap.asSlice()
+            const lamMapS = lamMap.asSlice()
+            const extMapS = extMap.asSlice()
+            const deltaMapS = deltaMap.asSlice()
+            const nodeDeadS = nodeDead.asSlice()
+            {
+                let r: usize = 0
+                while r < regionCount {
+                    if regLive.asSlice()[r] == 0 {
+                        r += 1
+                        continue
                     }
-                }
-                const nodeStart = out.regionNodes.len().toU32()
-                let liveNodeCount: u32 = 0
-                const subStart = out.subRegions.len().toU32()
-                let subCount: u32 = 0
-                let bound45 = rr.nodeCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound45 {
-                        const nd = rnodes[rr.nodeStart.toUsize() + k]
-                        if nodeDead.asSlice()[nd.toUsize()] != 0 {
+                    const rr = regions[r]
+                    const paramStart = out.regionParams.len().toU32()
+                    let bound44 = rr.paramCount.toUsize()
+                    {
+                        let k: usize = 0
+                        while k < bound44 {
+                            const v = rparams[rr.paramStart.toUsize() + k]
+                            out.regionParams.push(valMapS[v.toUsize()])
                             k += 1
-                            continue
                         }
-                        const n = m.nodes.asSlice()[nd.toUsize()]
-                        out.regionNodes.push(nodeMap.asSlice()[nd.toUsize()])
-                        liveNodeCount += 1
-                        if n.op == KOP_GAMMA {
-                            let bound46 = n.list2Count.toUsize()
-                            {
-                                let gi: usize = 0
-                                while gi < bound46 {
-                                    const br = m.nodeOperands.asSlice()[n.list2Start.toUsize() + gi]
-                                    out.subRegions.push(regMap.asSlice()[br.toUsize()])
-                                    subCount += 1
-                                    gi += 1
-                                }
-                            }
-                        }
-                        if n.op == KOP_THETA {
-                            out.subRegions.push(regMap.asSlice()[n.v1.toUsize()])
-                            subCount += 1
-                        }
-                        let rec = n
-                        // Remap id-typed fields per op role.
-                        switch n.op {
-                            18 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                            }
-                            19 => {
-                                rec.v1 = regMap.asSlice()[n.v1.toUsize()]
-                            }
-                            20,
-                            80,
-                            78 => {
-                                rec.v1 = lamMap.asSlice()[n.v1.toUsize()]
-                            }
-                            62 => {
-                                rec.v1 = extMap.asSlice()[n.v1.toUsize()]
-                            }
-                            63 => {
-                                rec.v1 = deltaMap.asSlice()[n.v1.toUsize()]
-                            }
-                            30 => {
-                                if n.v1 != NONE_INDEX {
-                                    rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                }
-                            }
-                            _ => {}
-                        }
-                        switch n.op {
-                            3,
-                            4,
-                            5,
-                            6,
-                            7,
-                            8,
-                            9,
-                            10,
-                            11,
-                            12,
-                            13,
-                            14,
-                            15,
-                            16,
-                            17,
-                            22,
-                            76,
-                            28,
-                            29,
-                            39,
-                            40,
-                            41,
-                            42,
-                            43,
-                            44,
-                            48,
-                            49,
-                            50,
-                            51,
-                            53,
-                            54,
-                            55,
-                            56,
-                            57,
-                            58,
-                            68,
-                            69,
-                            70,
-                            72,
-                            73 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                            }
-                            23,
-                            75,
-                            77,
-                            82,
-                            83,
-                            88,
-                            91,
-                            93 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                                rec.v3 = valMap.asSlice()[n.v3.toUsize()]
-                            }
-                            45,
-                            81,
-                            90,
-                            92,
-                            95,
-                            96 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                            }
-                            86 => {
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                            }
-                            87 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                            }
-                            79 => {
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                            }
-                            74,
-                            84 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                                rec.v2 = valMap.asSlice()[n.v2.toUsize()]
-                                rec.v3 = valMap.asSlice()[n.v3.toUsize()]
-                                rec.v4 = valMap.asSlice()[n.v4.toUsize()]
-                            }
-                            24,
-                            25,
-                            27,
-                            31,
-                            32,
-                            33,
-                            34,
-                            35,
-                            37,
-                            38,
-                            46,
-                            47,
-                            52,
-                            59,
-                            60,
-                            61,
-                            65,
-                            66,
-                            67,
-                            71,
-                            85,
-                            89,
-                            94,
-                            97,
-                            98 => {
-                                rec.v1 = valMap.asSlice()[n.v1.toUsize()]
-                            }
-                            _ => {}
-                        }
-                        // Type-carrying fields (Sprint 32B dead-type remap):
-                        // ConstInt/ConstFloat/StackSlot/OptionNone/PtrNull carry
-                        // the type in v1; SliceMake/OptionSome/PtrCast/IntCast/
-                        // ResultOk/ResultErr in v2 (SliceMake v3); CallIndirect
-                        // sig in v1.
-                        switch n.op {
-                            0,
-                            2,
-                            21,
-                            36,
-                            64,
-                            79,
-                            86 => {
-                                rec.v1 = remapTypeId(inout typeMap, rec.v1, typeCountU)
-                            }
-                            35,
-                            66,
-                            67,
-                            30,
-                            31 => {
-                                rec.v2 = remapTypeId(inout typeMap, rec.v2, typeCountU)
-                            }
-                            45,
-                            87 => {
-                                rec.v3 = remapTypeId(inout typeMap, rec.v3, typeCountU)
-                            }
-                            _ => {}
-                        }
-                        // Operand lists (list1 = values except Gamma list2 = regions).
-                        rec.list1Start = out.nodeOperands.len().toU32()
-                        let bound47 = n.list1Count.toUsize()
-                        {
-                            let k: usize = 0
-                            while k < bound47 {
-                                const ov = m.nodeOperands.asSlice()[n.list1Start.toUsize() + k]
-                                out.nodeOperands.push(valMap.asSlice()[ov.toUsize()])
+                    }
+                    const nodeStart = out.regionNodes.len().toU32()
+                    let liveNodeCount: u32 = 0
+                    const subStart = out.subRegions.len().toU32()
+                    let subCount: u32 = 0
+                    let bound45 = rr.nodeCount.toUsize()
+                    {
+                        let k: usize = 0
+                        while k < bound45 {
+                            const nd = rnodes[rr.nodeStart.toUsize() + k]
+                            if nodeDeadS[nd.toUsize()] != 0 {
                                 k += 1
+                                continue
                             }
-                        }
-                        rec.list2Start = out.nodeOperands.len().toU32()
-                        if n.op == KOP_GAMMA {
-                            let bound48 = n.list2Count.toUsize()
+                            const n = mnodes[nd.toUsize()]
+                            out.regionNodes.push(nodeMapS[nd.toUsize()])
+                            liveNodeCount += 1
+                            if n.op == KOP_GAMMA {
+                                let bound46 = n.list2Count.toUsize()
+                                {
+                                    let gi: usize = 0
+                                    while gi < bound46 {
+                                        const br = mnops[n.list2Start.toUsize() + gi]
+                                        out.subRegions.push(regMapS[br.toUsize()])
+                                        subCount += 1
+                                        gi += 1
+                                    }
+                                }
+                            }
+                            if n.op == KOP_THETA {
+                                out.subRegions.push(regMapS[n.v1.toUsize()])
+                                subCount += 1
+                            }
+                            let rec = n
+                            // Remap id-typed fields per op role.
+                            switch n.op {
+                                18 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                }
+                                19 => {
+                                    rec.v1 = regMapS[n.v1.toUsize()]
+                                }
+                                20,
+                                80,
+                                78 => {
+                                    rec.v1 = lamMapS[n.v1.toUsize()]
+                                }
+                                62 => {
+                                    rec.v1 = extMapS[n.v1.toUsize()]
+                                }
+                                63 => {
+                                    rec.v1 = deltaMapS[n.v1.toUsize()]
+                                }
+                                30 => {
+                                    if n.v1 != NONE_INDEX {
+                                        rec.v1 = valMapS[n.v1.toUsize()]
+                                    }
+                                }
+                                _ => {}
+                            }
+                            switch n.op {
+                                3,
+                                4,
+                                5,
+                                6,
+                                7,
+                                8,
+                                9,
+                                10,
+                                11,
+                                12,
+                                13,
+                                14,
+                                15,
+                                16,
+                                17,
+                                22,
+                                76,
+                                28,
+                                29,
+                                39,
+                                40,
+                                41,
+                                42,
+                                43,
+                                44,
+                                48,
+                                49,
+                                50,
+                                51,
+                                53,
+                                54,
+                                55,
+                                56,
+                                57,
+                                58,
+                                68,
+                                69,
+                                70,
+                                72,
+                                73 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                }
+                                23,
+                                75,
+                                77,
+                                82,
+                                83,
+                                88,
+                                91,
+                                93 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                    rec.v3 = valMapS[n.v3.toUsize()]
+                                }
+                                45,
+                                81,
+                                90,
+                                92,
+                                95,
+                                96 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                }
+                                86 => {
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                }
+                                87 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                }
+                                79 => {
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                }
+                                74,
+                                84 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                    rec.v2 = valMapS[n.v2.toUsize()]
+                                    rec.v3 = valMapS[n.v3.toUsize()]
+                                    rec.v4 = valMapS[n.v4.toUsize()]
+                                }
+                                24,
+                                25,
+                                27,
+                                31,
+                                32,
+                                33,
+                                34,
+                                35,
+                                37,
+                                38,
+                                46,
+                                47,
+                                52,
+                                59,
+                                60,
+                                61,
+                                65,
+                                66,
+                                67,
+                                71,
+                                85,
+                                89,
+                                94,
+                                97,
+                                98 => {
+                                    rec.v1 = valMapS[n.v1.toUsize()]
+                                }
+                                _ => {}
+                            }
+                            // Type-carrying fields (Sprint 32B dead-type remap):
+                            // ConstInt/ConstFloat/StackSlot/OptionNone/PtrNull carry
+                            // the type in v1; SliceMake/OptionSome/PtrCast/IntCast/
+                            // ResultOk/ResultErr in v2 (SliceMake v3); CallIndirect
+                            // sig in v1.
+                            switch n.op {
+                                0,
+                                2,
+                                21,
+                                36,
+                                64,
+                                79,
+                                86 => {
+                                    rec.v1 = remapTypeId(inout typeMap, rec.v1, typeCountU)
+                                }
+                                35,
+                                66,
+                                67,
+                                30,
+                                31 => {
+                                    rec.v2 = remapTypeId(inout typeMap, rec.v2, typeCountU)
+                                }
+                                45,
+                                87 => {
+                                    rec.v3 = remapTypeId(inout typeMap, rec.v3, typeCountU)
+                                }
+                                _ => {}
+                            }
+                            // Operand lists (list1 = values except Gamma list2 = regions).
+                            rec.list1Start = out.nodeOperands.len().toU32()
+                            let bound47 = n.list1Count.toUsize()
                             {
                                 let k: usize = 0
-                                while k < bound48 {
-                                    const ov = m.nodeOperands.asSlice()[n.list2Start.toUsize() + k]
-                                    out.nodeOperands.push(regMap.asSlice()[ov.toUsize()])
+                                while k < bound47 {
+                                    const ov = mnops[n.list1Start.toUsize() + k]
+                                    out.nodeOperands.push(valMapS[ov.toUsize()])
                                     k += 1
                                 }
                             }
-                        } else {
-                            let bound49 = n.list2Count.toUsize()
+                            rec.list2Start = out.nodeOperands.len().toU32()
+                            if n.op == KOP_GAMMA {
+                                let bound48 = n.list2Count.toUsize()
+                                {
+                                    let k: usize = 0
+                                    while k < bound48 {
+                                        const ov = mnops[n.list2Start.toUsize() + k]
+                                        out.nodeOperands.push(regMapS[ov.toUsize()])
+                                        k += 1
+                                    }
+                                }
+                            } else {
+                                let bound49 = n.list2Count.toUsize()
+                                {
+                                    let k: usize = 0
+                                    while k < bound49 {
+                                        const ov = mnops[n.list2Start.toUsize() + k]
+                                        out.nodeOperands.push(valMapS[ov.toUsize()])
+                                        k += 1
+                                    }
+                                }
+                            }
+                            rec.resultStart = out.nodeResults.len().toU32()
+                            let bound50 = n.resultCount.toUsize()
                             {
                                 let k: usize = 0
-                                while k < bound49 {
-                                    const ov = m.nodeOperands.asSlice()[n.list2Start.toUsize() + k]
-                                    out.nodeOperands.push(valMap.asSlice()[ov.toUsize()])
+                                while k < bound50 {
+                                    const rv = mnres[n.resultStart.toUsize() + k]
+                                    out.nodeResults.push(valMapS[rv.toUsize()])
                                     k += 1
                                 }
                             }
+                            out.nodes.push(rec)
+                            k += 1
                         }
-                        rec.resultStart = out.nodeResults.len().toU32()
-                        let bound50 = n.resultCount.toUsize()
-                        {
-                            let k: usize = 0
-                            while k < bound50 {
-                                const rv = m.nodeResults.asSlice()[n.resultStart.toUsize() + k]
-                                out.nodeResults.push(valMap.asSlice()[rv.toUsize()])
-                                k += 1
-                            }
+                    }
+                    const resultStart = out.regionResults.len().toU32()
+                    let bound51 = rr.resultCount.toUsize()
+                    {
+                        let k: usize = 0
+                        while k < bound51 {
+                            const v = rresults[rr.resultStart.toUsize() + k]
+                            out.regionResults.push(valMapS[v.toUsize()])
+                            k += 1
                         }
-                        out.nodes.push(rec)
-                        k += 1
                     }
+                    out.regions.push(KirRegionRec {
+                            paramStart: paramStart,
+                            paramCount: rr.paramCount,
+                            nodeStart: nodeStart,
+                            nodeCount: liveNodeCount,
+                            resultStart: resultStart,
+                            resultCount: rr.resultCount,
+                            subRegionStart: subStart,
+                            subRegionCount: subCount
+                        })
+                    r += 1
                 }
-                const resultStart = out.regionResults.len().toU32()
-                let bound51 = rr.resultCount.toUsize()
-                {
-                    let k: usize = 0
-                    while k < bound51 {
-                        const v = rresults[rr.resultStart.toUsize() + k]
-                        out.regionResults.push(valMap.asSlice()[v.toUsize()])
-                        k += 1
-                    }
-                }
-                out.regions.push(KirRegionRec {
-                        paramStart: paramStart,
-                        paramCount: rr.paramCount,
-                        nodeStart: nodeStart,
-                        nodeCount: liveNodeCount,
-                        resultStart: resultStart,
-                        resultCount: rr.resultCount,
-                        subRegionStart: subStart,
-                        subRegionCount: subCount
-                    })
-                r += 1
             }
         }
     }
