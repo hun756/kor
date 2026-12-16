@@ -5,6 +5,7 @@ module kir.mono
 
 import std.str { Str }
 import std.list { List }
+import std.map { IntMap, SymMap, hashU64 }
 import std.interner { Interner }
 import sema.ty {
     TyId,
@@ -33,6 +34,16 @@ import sema.ty {
 import sema.model { ModMeta, SemaItem }
 
 export meta const NONE_MONO: u32 = 0xFFFFFFFF
+
+export meta const MONO_HASH_SEED: u64 = 0x243F6A8885A308D3
+
+export func monoContentKey(head: u32, args: TyId[]): u64 {
+    let h = hashU64(MONO_HASH_SEED ^ head.toU64())
+    for j in 0..args.len {
+        h = hashU64(h ^ args[j].toU64())
+    }
+    return h
+}
 
 export struct MonoTypeEntry {
     export baseItemIdx: u32
@@ -68,6 +79,12 @@ export class MonoTable {
     export lensBindSym: List<u32>
     export lensBindTy: List<u32>
     export curMonoIdx: u32
+    // Sprint 56 perf: content-hash indexes replace O(all mono entries)
+    // linear scans on every generic call/type conversion.
+    export typeIndex: IntMap<u32>
+    export methodIndex: IntMap<u32>
+    export kirTypeIndex: SymMap<u32>
+    export unloweredCount: u32
     export static func new(): MonoTable ! Alloc {
         return MonoTable {
             types: List<MonoTypeEntry>.withCapacity(32),
@@ -76,10 +93,14 @@ export class MonoTable {
             lensBindKey: List<u32>.new(),
             lensBindSym: List<u32>.new(),
             lensBindTy: List<u32>.new(),
-            curMonoIdx: 0xFFFFFFFF
+            curMonoIdx: 0xFFFFFFFF,
+            typeIndex: IntMap<u32>.new(),
+            methodIndex: IntMap<u32>.new(),
+            kirTypeIndex: SymMap<u32>.new(),
+            unloweredCount: 0
         }
     }
-    export func findType(baseItemIdx: u32, args: TyId[]): u32 {
+    func linearFindType(baseItemIdx: u32, args: TyId[]): u32 {
         const entries = this.types.asSlice()
         const flat = this.monoArgs.asSlice()
         for i in 0..entries.len {
@@ -99,7 +120,37 @@ export class MonoTable {
         }
         return NONE_MONO
     }
+    export func findType(baseItemIdx: u32, args: TyId[]): u32 {
+        const key = monoContentKey(baseItemIdx, args)
+        if const hit = this.typeIndex.get(key) {
+            const entries = this.types.asSlice()
+            if hit.toUsize() < entries.len {
+                const e = entries[hit.toUsize()]
+                if e.baseItemIdx == baseItemIdx && e.argCount == args.len {
+                    let same = true
+                    const flat = this.monoArgs.asSlice()
+                    for j in 0..args.len {
+                        if flat[e.argStart + j] != args[j] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return hit
+                    }
+                }
+            }
+            return this.linearFindType(baseItemIdx, args)
+        }
+        return NONE_MONO
+    }
     export func findTypeByKir(kirStructTy: u32): u32 {
+        if const hit = this.kirTypeIndex.get(kirStructTy) {
+            const entries = this.types.asSlice()
+            if hit.toUsize() < entries.len && entries[hit.toUsize()].kirStructTy == kirStructTy {
+                return hit
+            }
+        }
         const entries = this.types.asSlice()
         for i in 0..entries.len {
             if entries[i].kirStructTy == kirStructTy {
@@ -110,26 +161,74 @@ export class MonoTable {
     }
     export func findTypeFromPool(baseItemIdx: u32, pool: TyPool, appTyId: TyId): u32 {
         const count = pool.genericArgCount(appTyId)
-        const entries = this.types.asSlice()
-        const flat = this.monoArgs.asSlice()
-        for i in 0..entries.len {
-            const e = entries[i]
-            if e.baseItemIdx == baseItemIdx && e.argCount == count {
-                let same = true
-                for j in 0..count {
-                    if flat[e.argStart + j] != pool.genericArgAt(appTyId, j) {
-                        same = false
-                        break
+        let key = hashU64(MONO_HASH_SEED ^ baseItemIdx.toU64())
+        for j in 0..count {
+            key = hashU64(key ^ pool.genericArgAt(appTyId, j).toU64())
+        }
+        if const hit = this.typeIndex.get(key) {
+            const entries = this.types.asSlice()
+            if hit.toUsize() < entries.len {
+                const e = entries[hit.toUsize()]
+                if e.baseItemIdx == baseItemIdx && e.argCount.toUsize() == count {
+                    let same = true
+                    const flat = this.monoArgs.asSlice()
+                    for j in 0..count {
+                        if flat[e.argStart + j] != pool.genericArgAt(appTyId, j) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return hit
                     }
                 }
-                if same {
-                    return i.toU32()
+            }
+            const entriesF = this.types.asSlice()
+            const flatF = this.monoArgs.asSlice()
+            for i in 0..entriesF.len {
+                const e2 = entriesF[i]
+                if e2.baseItemIdx == baseItemIdx && e2.argCount.toUsize() == count {
+                    let same2 = true
+                    for j in 0..count {
+                        if flatF[e2.argStart + j] != pool.genericArgAt(appTyId, j) {
+                            same2 = false
+                            break
+                        }
+                    }
+                    if same2 {
+                        return i.toU32()
+                    }
                 }
             }
+            return NONE_MONO
         }
         return NONE_MONO
     }
     export func findMethod(methodItemIdx: u32, args: TyId[]): u32 {
+        const key = monoContentKey(methodItemIdx, args)
+        if const hit = this.methodIndex.get(key) {
+            const entries = this.methods.asSlice()
+            if hit.toUsize() < entries.len {
+                const e = entries[hit.toUsize()]
+                if e.methodItemIdx == methodItemIdx && e.argCount == args.len {
+                    let same = true
+                    const flat = this.monoArgs.asSlice()
+                    for j in 0..args.len {
+                        if flat[e.argStart + j] != args[j] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return hit
+                    }
+                }
+            }
+            return this.linearFindMethod(methodItemIdx, args)
+        }
+        return NONE_MONO
+    }
+    func linearFindMethod(methodItemIdx: u32, args: TyId[]): u32 {
         const entries = this.methods.asSlice()
         const flat = this.monoArgs.asSlice()
         for i in 0..entries.len {
@@ -150,13 +249,7 @@ export class MonoTable {
         return NONE_MONO
     }
     export func hasUnloweredMethods(): bool {
-        const entries = this.methods.asSlice()
-        for i in 0..entries.len {
-            if !entries[i].lowered {
-                return true
-            }
-        }
-        return false
+        return this.unloweredCount > 0
     }
 }
 
