@@ -1,0 +1,741 @@
+@profile(.native)
+module app.lsp_snapshot
+
+import sys.fs { fileExists }
+import sys.rt { Str, println }
+import std.interner { Interner }
+import std.json { JsonSink }
+import std.list { List }
+import std.str { StrBuf, findByte, startsWith, strEq }
+import std.string { String }
+import hir.types { HirItemKind, Visibility }
+import sema.diag { SemaDiag, diagCode, diagMessage, lineColOf }
+import sema.effects {
+    FXF_HAS_USES,
+    FXF_PARAM_USES,
+    FXF_PURE,
+    effNameOfBit,
+    fxComputeInferred,
+    oldMaskToNew,
+    propMaskOf,
+    propNameOfBit
+}
+import sema.model { NONE_ITEM, SemaItem, SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TY_VOID }
+import query.db { FileId, QueryDb }
+import kir.lower { KirEmitCtx, beginWorkspaceKir }
+import syntax.kind { NO_NODE, NodeKind, SyntaxNode, Token }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import app.loader {
+    checkWithOverlays,
+    findWorkspaceRoot,
+    newOverlaySet
+}
+import app.doc {
+    docIsKabi,
+    docIsTypeKind,
+    docItemDoc,
+    docModFid,
+    docModuleFile,
+    docSignature,
+    docSortItems,
+    docSortModules,
+    docTyName,
+    docTypeKindName,
+    docWriteEffects,
+    docWriteForbids,
+    docWriteTypeLayoutJson
+}
+
+meta const SNAP_NO_TOK: u32 = 0xFFFFFFFF
+meta const SNAP_EFFECT_SLOTS: u32 = 16
+meta const SNAP_PROP_SLOTS: u32 = 4
+meta const SNAP_QUOTE: u8 = 39
+meta const SNAP_RBRACKET: u8 = 93
+meta const SNAP_USES_PREFIX_LEN: usize = 6
+meta const SNAP_PROP_PREFIX_LEN: usize = 11
+
+func snapKey(inout sink: JsonSink, key: Str) ! Alloc {
+    sink.writeStr(key)
+    sink.writeRaw(":")
+}
+
+// ------------------------------------------------------------------ token positions
+
+func snapNameTok(
+    toks: Token[],
+    nodes: SyntaxNode[],
+    nodeId: u32,
+    nameSym: u32
+): u32 {
+    if nodeId.toUsize() >= nodes.len {
+        return SNAP_NO_TOK
+    }
+    const n = nodes[nodeId.toUsize()]
+    const end = if n.firstTok + n.tokCount > toks.len {
+        toks.len
+    } else {
+        n.firstTok + n.tokCount
+    }
+    for ti in n.firstTok..end {
+        const tk = toks[ti]
+        if tk.kind == .Ident && tk.sym == nameSym {
+            return ti.toU32()
+        }
+    }
+    for ti in n.firstTok..end {
+        if toks[ti].kind == .Ident {
+            return ti.toU32()
+        }
+    }
+    return SNAP_NO_TOK
+}
+
+func snapBodyTok(nodes: SyntaxNode[], nodeId: u32): u32 {
+    if nodeId.toUsize() >= nodes.len {
+        return SNAP_NO_TOK
+    }
+    let child = firstChildOf(nodes, nodeId)
+    while child != NO_NODE && child.toUsize() < nodes.len {
+        const cn = nodes[child.toUsize()]
+        if cn.kind == NodeKind.Block || cn.kind == NodeKind.ArrowBody {
+            return cn.firstTok.toU32()
+        }
+        child = nextSiblingOf(nodes, child)
+    }
+    return SNAP_NO_TOK
+}
+
+// ------------------------------------------------------------------ definitions
+
+func snapWriteSymbol(
+    inout sink: JsonSink,
+    inout ctx: KirEmitCtx,
+    prog: SemaProgram,
+    db: QueryDb,
+    inferred: List<u64>,
+    interner: Interner,
+    root: Str,
+    itemIdx: u32
+) ! Alloc {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let file = docModuleFile(db, it.modIdx, root)
+    let line: u32 = 1
+    let col: u32 = 1
+    let endLine: u32 = 1
+    let endCol: u32 = 1
+    let nameLine: u32 = 1
+    let nameCol: u32 = 1
+    let nameEndLine: u32 = 1
+    let nameEndCol: u32 = 1
+    let inlayLine: u32 = 1
+    let inlayCol: u32 = 1
+    const fid = docModFid(db, it.modIdx)
+    if fid >= 0 {
+        const fileId = FileId { raw: fid.toU32() }
+        const src = db.srcSlice(fileId)
+        const toks = db.tokSlice(fileId)
+        const nodes = db.nodeSlice(fileId)
+        let declByte: usize = it.tokStart
+        if it.cstNodeId.toUsize() < nodes.len {
+            const declTok = nodes[it.cstNodeId.toUsize()].firstTok
+            if declTok < toks.len {
+                declByte = toks[declTok].start
+            }
+        }
+        let nameByte = declByte
+        let nameLen: usize = 0
+        const nameTok = snapNameTok(toks, nodes, it.cstNodeId, it.nameSym)
+        if nameTok != SNAP_NO_TOK && nameTok.toUsize() < toks.len {
+            nameByte = toks[nameTok.toUsize()].start
+            nameLen = toks[nameTok.toUsize()].len
+        }
+        let endByte = nameByte + nameLen
+        let inlayByte = nameByte + nameLen
+        if it.kind == .Func {
+            const bodyTok = snapBodyTok(nodes, it.cstNodeId)
+            if bodyTok != SNAP_NO_TOK && bodyTok.toUsize() < toks.len {
+                const bodyByte = toks[bodyTok.toUsize()].start
+                endByte = bodyByte
+                inlayByte = bodyByte
+            }
+        }
+        const lcStart = lineColOf(src, declByte)
+        const lcEnd = lineColOf(src, endByte)
+        const lcName = lineColOf(src, nameByte)
+        const lcNameEnd = lineColOf(src, nameByte + nameLen)
+        const lcInlay = lineColOf(src, inlayByte)
+        line = lcStart.line
+        col = lcStart.col
+        endLine = lcEnd.line
+        endCol = lcEnd.col
+        nameLine = lcName.line
+        nameCol = lcName.col
+        nameEndLine = lcNameEnd.line
+        nameEndCol = lcNameEnd.col
+        inlayLine = lcInlay.line
+        inlayCol = lcInlay.col
+    }
+    sink.writeRaw("{")
+    snapKey(inout sink, "file")
+    sink.writeStr(file.asStr())
+    sink.writeRaw(",")
+    snapKey(inout sink, "line")
+    sink.writeU64(line.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "col")
+    sink.writeU64(col.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "end_line")
+    sink.writeU64(endLine.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "end_col")
+    sink.writeU64(endCol.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "name_line")
+    sink.writeU64(nameLine.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "name_col")
+    sink.writeU64(nameCol.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "name_end_line")
+    sink.writeU64(nameEndLine.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "name_end_col")
+    sink.writeU64(nameEndCol.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "inlay_line")
+    sink.writeU64(inlayLine.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "inlay_col")
+    sink.writeU64(inlayCol.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "name")
+    sink.writeStr(interner.resolve(it.nameSym))
+    sink.writeRaw(",")
+    snapKey(inout sink, "kind")
+    sink.writeStr(if it.kind == .Func {
+            "function"
+        } else {
+            docTypeKindName(it.kind)
+        })
+    sink.writeRaw(",")
+    snapKey(inout sink, "visibility")
+    sink.writeStr(if it.vis == Visibility.Export {
+            "export"
+        } else {
+            "private"
+        })
+    sink.writeRaw(",")
+    snapKey(inout sink, "module")
+    sink.writeStr(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+    sink.writeRaw(",")
+    snapKey(inout sink, "doc")
+    const idoc = docItemDoc(prog, db, interner, itemIdx)
+    sink.writeStr(idoc.asStr())
+    (move idoc).free()
+    sink.writeRaw(",")
+    snapKey(inout sink, "signature")
+    const sig = docSignature(prog, interner, itemIdx)
+    sink.writeStr(sig.asStr())
+    (move sig).free()
+    sink.writeRaw(",")
+    snapKey(inout sink, "kabi")
+    sink.writeBool(docIsKabi(prog, itemIdx))
+    sink.writeRaw(",")
+    snapKey(inout sink, "layout")
+    if docIsTypeKind(it.kind) {
+        docWriteTypeLayoutJson(inout sink, inout ctx, prog, db, interner, itemIdx)
+    } else {
+        sink.writeNull()
+    }
+    sink.writeRaw(",")
+    snapKey(inout sink, "pure")
+    if it.kind == .Func {
+        sink.writeBool((it.fxFlags & FXF_PURE) != 0)
+    } else {
+        sink.writeBool(false)
+    }
+    sink.writeRaw(",")
+    snapKey(inout sink, "uses")
+    if it.kind == .Func && (it.fxFlags & FXF_HAS_USES) != 0 {
+        docWriteEffects(inout sink, it.fxUses)
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw(",")
+    snapKey(inout sink, "forbids")
+    if it.kind == .Func {
+        docWriteForbids(inout sink, it.fxForbids, it.fxForbidsProp)
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw(",")
+    snapKey(inout sink, "inferred_effects")
+    if it.kind == .Func && itemIdx.toUsize() < inferred.len() {
+        docWriteEffects(inout sink, inferred.asSlice()[itemIdx.toUsize()])
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw(",")
+    snapKey(inout sink, "error")
+    if it.kind == .Func && it.errTy != TY_NONE && it.errTy != TY_UNKNOWN && it.errTy != TY_VOID {
+        const en = docTyName(prog, interner, it.errTy)
+        sink.writeStr(en.asStr())
+        (move en).free()
+    } else {
+        sink.writeNull()
+    }
+    sink.writeRaw("}")
+    (move file).free()
+}
+
+// ------------------------------------------------------------------ causal chain reconstruction
+
+func snapModIndexOfSym(prog: SemaProgram, modSym: u32): u32 {
+    for i in 0..prog.modules.len() {
+        if prog.modules.asSlice()[i].modSym == modSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func snapDiagItem(prog: SemaProgram, modSym: u32, subjectSym: u32): u32 {
+    const modIdx = snapModIndexOfSym(prog, modSym)
+    if modIdx == NONE_ITEM {
+        return NONE_ITEM
+    }
+    const items = prog.items.asSlice()
+    for i in 0..items.len() {
+        const it = items[i]
+        if it.kind == .Func && it.modIdx == modIdx && it.nameSym == subjectSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+func snapLastAfter(msg: Str, marker: Str): i32 {
+    if marker.len == 0 || marker.len > msg.len {
+        return -1
+    }
+    let found: i32 = -1
+    const last = msg.len - marker.len
+    for i in 0..last + 1 {
+        if startsWith(msg.bytes[i..i + marker.len], marker) {
+            found = i.toI32()
+        }
+    }
+    return found
+}
+
+func snapEffectBitFromMsg(msg: Str): u64 {
+    const at = snapLastAfter(msg, "uses '")
+    if at < 0 {
+        return 0
+    }
+    const start = at.toUsize() + SNAP_USES_PREFIX_LEN
+    if start >= msg.len {
+        return 0
+    }
+    const rel = findByte(msg.bytes[start..], SNAP_QUOTE)
+    if rel < 0 {
+        return 0
+    }
+    const candidate = msg.bytes[start..start + rel.toUsize()]
+    let bit: u64 = 1
+    for _i in 0..SNAP_EFFECT_SLOTS {
+        if strEq(candidate, effNameOfBit(bit)) {
+            return bit
+        }
+        bit *= 2
+    }
+    return 0
+}
+
+func snapPropBitFromMsg(msg: Str): u32 {
+    const at = snapLastAfter(msg, "[property: ")
+    if at < 0 {
+        return 0
+    }
+    const start = at.toUsize() + SNAP_PROP_PREFIX_LEN
+    if start >= msg.len {
+        return 0
+    }
+    const rel = findByte(msg.bytes[start..], SNAP_RBRACKET)
+    if rel < 0 {
+        return 0
+    }
+    const candidate = msg.bytes[start..start + rel.toUsize()]
+    let bit: u32 = 1
+    for _p in 0..SNAP_PROP_SLOTS {
+        if strEq(candidate, propNameOfBit(bit)) {
+            return bit
+        }
+        bit *= 2
+    }
+    return 0
+}
+
+func snapLeafBits(prog: SemaProgram, idx: u32): u64 {
+    if idx.toUsize() >= prog.items.len() || idx.toUsize() >= prog.fxDirect.len() {
+        return 0
+    }
+    const it = prog.items.asSlice()[idx.toUsize()]
+    let bits: u64 = prog.fxDirect.asSlice()[idx.toUsize()] | oldMaskToNew(it.declaredEff)
+    if (it.fxFlags & FXF_PARAM_USES) != 0 {
+        bits = bits | it.fxUses
+    }
+    return bits
+}
+
+func snapIsLeaf(prog: SemaProgram, idx: u32, bit: u64, propBit: u32, propMode: bool): bool {
+    const bits = snapLeafBits(prog, idx)
+    if propMode {
+        return (propMaskOf(bits) & propBit) != 0
+    }
+    return (bits & bit) != 0
+}
+
+func snapBuildPath(
+    prog: SemaProgram,
+    fromIdx: u32,
+    bit: u64,
+    propBit: u32,
+    propMode: bool,
+    inout path: List<u32>
+) ! Alloc {
+    const n = prog.items.len()
+    let parent = List<u32>.new()
+    defer {
+        (move parent).free()
+    }
+    let queue = List<u32>.new()
+    defer {
+        (move queue).free()
+    }
+    for _i in 0..n {
+        parent.push(NONE_ITEM)
+    }
+    queue.push(fromIdx)
+    const _p0 = parent.set(fromIdx.toUsize(), fromIdx)
+    let leaf: u32 = NONE_ITEM
+    let qi: usize = 0
+    while qi < queue.len() && leaf == NONE_ITEM {
+        const cur = queue.asSlice()[qi]
+        qi += 1
+        if cur != fromIdx && snapIsLeaf(prog, cur, bit, propBit, propMode) {
+            leaf = cur
+            break
+        }
+        for ei in 0..prog.fxEdgeFrom.len() {
+            if prog.fxEdgeFrom.asSlice()[ei] == cur {
+                const nx = prog.fxEdgeTo.asSlice()[ei]
+                if nx.toUsize() < n && parent.asSlice()[nx.toUsize()] == NONE_ITEM {
+                    const _pn = parent.set(nx.toUsize(), cur)
+                    queue.push(nx)
+                }
+            }
+        }
+    }
+    if leaf == NONE_ITEM {
+        path.push(fromIdx)
+        return
+    }
+    let rev = List<u32>.new()
+    defer {
+        (move rev).free()
+    }
+    let cur2 = leaf
+    while true {
+        rev.push(cur2)
+        if cur2 == fromIdx {
+            break
+        }
+        cur2 = parent.asSlice()[cur2.toUsize()]
+        if cur2 == NONE_ITEM {
+            break
+        }
+    }
+    const plen = rev.len()
+    for i in 0..plen {
+        path.push(rev.asSlice()[plen - 1 - i])
+    }
+}
+
+func snapEdgeTok(prog: SemaProgram, fromIdx: u32, toIdx: u32): usize {
+    for ei in 0..prog.fxEdgeFrom.len() {
+        if prog.fxEdgeFrom.asSlice()[ei] == fromIdx && prog.fxEdgeTo.asSlice()[ei] == toIdx {
+            return prog.fxEdgeTok.asSlice()[ei]
+        }
+    }
+    return 0
+}
+
+func snapWriteRelated(
+    inout sink: JsonSink,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    root: Str,
+    fromIdx: u32,
+    bit: u64,
+    propBit: u32,
+    propMode: bool
+) ! Alloc {
+    let path = List<u32>.new()
+    defer {
+        (move path).free()
+    }
+    if fromIdx == NONE_ITEM {
+        sink.writeRaw("[]")
+        return
+    }
+    snapBuildPath(prog, fromIdx, bit, propBit, propMode, inout path)
+    sink.writeRaw("[")
+    const items = prog.items.asSlice()
+    for si in 0..path.len() {
+        if si > 0 {
+            sink.writeRaw(",")
+        }
+        const nodeIdx = path.asSlice()[si]
+        const it = items[nodeIdx.toUsize()]
+        let file = docModuleFile(db, it.modIdx, root)
+        let line: u32 = 1
+        let col: u32 = 1
+        let byteOff: usize = it.tokStart
+        let msg = String.new()
+        if si + 1 < path.len() {
+            const nxt = path.asSlice()[si + 1]
+            byteOff = snapEdgeTok(prog, nodeIdx, nxt)
+            msg.appendBytes(interner.resolve(it.nameSym))
+            msg.appendBytes(" calls ")
+            msg.appendBytes(interner.resolve(items[nxt.toUsize()].nameSym))
+        } else {
+            msg.appendBytes(interner.resolve(it.nameSym))
+            msg.appendBytes(" uses ")
+            msg.appendBytes(effNameOfBit(bit))
+            if propMode {
+                msg.appendBytes(" [property: ")
+                msg.appendBytes(propNameOfBit(propBit))
+                msg.appendByte(SNAP_RBRACKET)
+            }
+        }
+        const fid = docModFid(db, it.modIdx)
+        if fid >= 0 {
+            const src = db.srcSlice(FileId { raw: fid.toU32() })
+            const lc = lineColOf(src, byteOff)
+            line = lc.line
+            col = lc.col
+        }
+        sink.writeRaw("{")
+        snapKey(inout sink, "file")
+        sink.writeStr(file.asStr())
+        sink.writeRaw(",")
+        snapKey(inout sink, "line")
+        sink.writeU64(line.toU64())
+        sink.writeRaw(",")
+        snapKey(inout sink, "col")
+        sink.writeU64(col.toU64())
+        sink.writeRaw(",")
+        snapKey(inout sink, "message")
+        sink.writeStr(msg.asStr())
+        sink.writeRaw("}")
+        (move msg).free()
+        (move file).free()
+    }
+    sink.writeRaw("]")
+}
+
+func snapDiagFile(
+    prog: SemaProgram,
+    db: QueryDb,
+    root: Str,
+    d: SemaDiag
+): String ! Alloc {
+    const modIdx = snapModIndexOfSym(prog, d.modSym)
+    if modIdx != NONE_ITEM {
+        const fid = docModFid(db, modIdx)
+        if fid >= 0 {
+            return docModuleFile(db, modIdx, root)
+        }
+    }
+    return String.new()
+}
+
+func snapWriteDiagnostic(
+    inout sink: JsonSink,
+    prog: SemaProgram,
+    db: QueryDb,
+    interner: Interner,
+    root: Str,
+    d: SemaDiag
+) ! Alloc {
+    const code = diagCode(d.kind)
+    let msg: Str = diagMessage(d.kind)
+    if d.msgSym != 0 {
+        msg = interner.resolve(d.msgSym)
+    }
+    const file = snapDiagFile(prog, db, root, d)
+    let line: u32 = 1
+    let col: u32 = 1
+    const modIdx = snapModIndexOfSym(prog, d.modSym)
+    if modIdx != NONE_ITEM {
+        const fid = docModFid(db, modIdx)
+        if fid >= 0 {
+            const src = db.srcSlice(FileId { raw: fid.toU32() })
+            const lc = lineColOf(src, d.tokStart)
+            line = lc.line
+            col = lc.col
+        }
+    }
+    sink.writeRaw("{")
+    snapKey(inout sink, "code")
+    sink.writeStr(code)
+    sink.writeRaw(",")
+    snapKey(inout sink, "message")
+    sink.writeStr(msg)
+    sink.writeRaw(",")
+    snapKey(inout sink, "file")
+    sink.writeStr(file.asStr())
+    sink.writeRaw(",")
+    snapKey(inout sink, "line")
+    sink.writeU64(line.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "col")
+    sink.writeU64(col.toU64())
+    sink.writeRaw(",")
+    snapKey(inout sink, "related")
+    if snapLastAfter(msg, "= causal chain:") >= 0 {
+        const bit = snapEffectBitFromMsg(msg)
+        const propBit = snapPropBitFromMsg(msg)
+        const propMode = propBit != 0
+        const itemIdx = snapDiagItem(prog, d.modSym, d.subjectSym)
+        snapWriteRelated(inout sink, prog, db, interner, root, itemIdx, bit, propBit, propMode)
+    } else {
+        sink.writeRaw("[]")
+    }
+    sink.writeRaw("}")
+    (move file).free()
+}
+
+// ------------------------------------------------------------------ entry point
+
+export func runLspSnapshot(entry: Str): i32 ! Alloc + Fs + Io {
+    if !fileExists(entry) {
+        println("KOR1_LSP_SNAPSHOT_ENTRY_MISSING")
+        return 1
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    const diags = checkWithOverlays(entry, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    let rootBuf = StrBuf.new()
+    defer {
+        (move rootBuf).free()
+    }
+    const _hasWs = findWorkspaceRoot(entry, inout rootBuf)
+    const root = rootBuf.asStr()
+    let modIdxs = List<u32>.new()
+    defer {
+        (move modIdxs).free()
+    }
+    for i in 0..prog.modules.len() {
+        modIdxs.push(i.toU32())
+    }
+    docSortModules(inout modIdxs, prog, interner)
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let sink = JsonSink.new()
+    defer {
+        (move sink).free()
+    }
+    sink.writeRaw("{")
+    snapKey(inout sink, "schema")
+    sink.writeStr("kor.lsp.v1")
+    sink.writeRaw(",")
+    snapKey(inout sink, "symbols")
+    sink.writeRaw("[")
+    let firstSym = true
+    for mi in 0..modIdxs.len() {
+        const modIdx = modIdxs.asSlice()[mi]
+        let items = List<u32>.new()
+        defer {
+            (move items).free()
+        }
+        const all = prog.items.asSlice()
+        for ii in 0..all.len() {
+            const it = all[ii]
+            if it.modIdx != modIdx || it.ownerItemIdx != NONE_ITEM {
+                continue
+            }
+            if it.kind == .Func || docIsTypeKind(it.kind) {
+                items.push(ii.toU32())
+            }
+        }
+        docSortItems(inout items, prog, interner)
+        for si in 0..items.len() {
+            if !firstSym {
+                sink.writeRaw(",")
+            }
+            firstSym = false
+            snapWriteSymbol(
+                inout sink,
+                inout ctx,
+                prog,
+                db,
+                inferred,
+                interner,
+                root,
+                items.asSlice()[si]
+            )
+        }
+    }
+    sink.writeRaw("]")
+    sink.writeRaw(",")
+    snapKey(inout sink, "diagnostics")
+    sink.writeRaw("[")
+    for di in 0..diags.len() {
+        if di > 0 {
+            sink.writeRaw(",")
+        }
+        snapWriteDiagnostic(
+            inout sink,
+            prog,
+            db,
+            interner,
+            root,
+            diags.asSlice()[di]
+        )
+    }
+    sink.writeRaw("]")
+    sink.writeRaw("}")
+    println(sink.asStr())
+    (move ctx).free()
+    return 0
+}
+
+export func runLspSnapshotArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len < 3 {
+        println("KOR1_LSP_SNAPSHOT_USAGE")
+        return 2
+    }
+    return runLspSnapshot(args[2])
+}
