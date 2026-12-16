@@ -34,10 +34,11 @@ fn main() -> ExitCode {
         println!("  ir run <file.kbc> [-- <args...>]");
         println!("  ir build <file.kbc> [-o <exe>] [--shared|--static]");
         println!("  ir build <file.kbc> -o <file.wasm> --target wasm32 [--shared|--lib]");
-        println!("  new <name> [--lib]");
+        println!("  new <name> [--bin|--lib]");
         println!("  run <file.kr>");
+        println!("  test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]");
         println!("  build <file.kr> --emit-obj <path>");
-        println!("  build <file.kr> -o <exe>");
+        println!("  build <file.kr> -o <exe> [--release]");
         println!("  build <file.kr> -o <lib> [--shared|--static]");
         println!("  build <file.kr> -o <file.wasm> --target wasm32 [--shared|--lib]");
         println!("  fmt <path...> [--check|-w|--write]");
@@ -533,11 +534,62 @@ fn run_test_child(arguments: &[String]) -> ExitCode {
 /// and run through the zero-link JIT child (default) or a linked
 /// AOT binary. Filter/seed travel as KOR_TEST_FILTER /
 /// KOR_TEST_SEED environment variables read by the harness/tests.
+/// Sprint 55: `--seed` defaults to a fixed deterministic seed (never
+/// random) and `--json` emits the frozen `kor.test.v1` machine schema.
+const DEFAULT_TEST_SEED: u64 = 0x00C0_FFEE_2026;
+
+struct TestOutcome {
+    module: String,
+    name: String,
+    passed: bool,
+}
+
+fn parse_test_outcomes(stdout_text: &str) -> Vec<TestOutcome> {
+    let mut outcomes = Vec::new();
+    for line in stdout_text.lines() {
+        let Some(rest) = line.trim().strip_prefix("KOR_TEST_RESULT ") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 3 {
+            outcomes.push(TestOutcome {
+                module: parts[0].to_string(),
+                name: parts[1].to_string(),
+                passed: parts[2] == "pass",
+            });
+        }
+    }
+    outcomes
+}
+
+fn print_test_json(seed: u64, passed: u64, failed: u64, outcomes: &[TestOutcome]) {
+    let mut sorted: Vec<&TestOutcome> = outcomes.iter().collect();
+    sorted.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+    let tests = sorted
+        .iter()
+        .map(|outcome| {
+            serde_json::json!({
+                "module": outcome.module,
+                "name": outcome.name,
+                "status": if outcome.passed { "pass" } else { "fail" }
+            })
+        })
+        .collect::<Vec<_>>();
+    let document = serde_json::json!({
+        "schema": "kor.test.v1",
+        "seed": seed,
+        "passed": passed,
+        "failed": failed,
+        "tests": tests
+    });
+    println!("{document}");
+}
 fn run_test(arguments: &[String]) -> ExitCode {
     let mut target: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut seed: Option<u64> = None;
     let mut aot = false;
+    let mut json = false;
     let mut i = 0;
     while i < arguments.len() {
         let a = &arguments[i];
@@ -561,18 +613,24 @@ fn run_test(arguments: &[String]) -> ExitCode {
         } else if a == "--aot" {
             aot = true;
             i += 1;
+        } else if a == "--json" {
+            json = true;
+            i += 1;
         } else if !a.starts_with('-') && target.is_none() {
             target = Some(a.clone());
             i += 1;
         } else {
             eprintln!(
-                "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--aot]"
+                "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]"
             );
             return ExitCode::from(2);
         }
     }
+    let effective_seed = seed.unwrap_or(DEFAULT_TEST_SEED);
     let Some(target) = target else {
-        eprintln!("usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--aot]");
+        eprintln!(
+            "usage: kor test <file.kr | dir> [--filter <pat>] [--seed <u64|0x...>] [--json] [--aot]"
+        );
         return ExitCode::from(2);
     };
     let target_path = Path::new(&target);
@@ -587,7 +645,11 @@ fn run_test(arguments: &[String]) -> ExitCode {
                 .unwrap_or(false)
         });
         if files.is_empty() {
-            println!("test result: ok. 0 passed; 0 failed; 0 filtered");
+            if json {
+                print_test_json(effective_seed, 0, 0, &[]);
+            } else {
+                println!("test result: ok. 0 passed; 0 failed; 0 filtered");
+            }
             return ExitCode::SUCCESS;
         }
     } else {
@@ -598,20 +660,30 @@ fn run_test(arguments: &[String]) -> ExitCode {
     let mut total_failed: u64 = 0;
     let mut total_filtered: u64 = 0;
     let mut any_failed = false;
+    let mut all_outcomes: Vec<TestOutcome> = Vec::new();
     for file in &files {
-        let (passed, failed, filtered, ok) =
-            match run_one_test_file(file, filter.as_deref(), seed, aot, multi) {
-                Ok(counts) => counts,
-                Err(code) => return code,
-            };
+        let (passed, failed, filtered, ok, outcomes) = match run_one_test_file(
+            file,
+            filter.as_deref(),
+            effective_seed,
+            aot,
+            multi && !json,
+            json,
+        ) {
+            Ok(counts) => counts,
+            Err(code) => return code,
+        };
         total_passed += passed;
         total_failed += failed;
         total_filtered += filtered;
+        all_outcomes.extend(outcomes);
         if !ok {
             any_failed = true;
         }
     }
-    if multi {
+    if json {
+        print_test_json(effective_seed, total_passed, total_failed, &all_outcomes);
+    } else if multi {
         let verdict = if any_failed { "FAILED" } else { "ok" };
         println!(
             "test result: {verdict}. {total_passed} passed; {total_failed} failed; {total_filtered} filtered"
@@ -624,15 +696,17 @@ fn run_test(arguments: &[String]) -> ExitCode {
     }
 }
 
-/// Emits + runs one test file; returns (passed, failed, filtered, ok).
-/// `verbose_header` prints a per-file heading in directory mode.
+/// Emits + runs one test file; returns (passed, failed, filtered, ok, outcomes).
+/// `verbose_header` prints a per-file heading in directory mode; `quiet`
+/// suppresses the human-readable child output (JSON mode).
 fn run_one_test_file(
     file: &Path,
     filter: Option<&str>,
-    seed: Option<u64>,
+    seed: u64,
     aot: bool,
     verbose_header: bool,
-) -> Result<(u64, u64, u64, bool), ExitCode> {
+    quiet: bool,
+) -> Result<(u64, u64, u64, bool, Vec<TestOutcome>), ExitCode> {
     let Some(worker) = daemon::find_worker() else {
         eprintln!(
             "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
@@ -688,20 +762,25 @@ fn run_one_test_file(
     };
     let _ = std::fs::remove_file(&temp_kbc);
     let output = output?;
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    if !quiet {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
     let stderr_text = String::from_utf8_lossy(&output.stderr);
     if !stderr_text.is_empty() {
         eprint!("{stderr_text}");
     }
     let stdout_text = String::from_utf8_lossy(&output.stdout).to_string();
+    let outcomes = parse_test_outcomes(&stdout_text);
     let (passed, failed, filtered, has_summary) = parse_test_summary(&stdout_text);
     let ok = output.status.success() && has_summary && failed == 0;
     if !has_summary {
         // The harness died mid-run (trap/assert exit): report failure.
-        println!("test result: FAILED. (test process exited without a summary)");
-        return Ok((passed, failed + 1, filtered, false));
+        if !quiet {
+            println!("test result: FAILED. (test process exited without a summary)");
+        }
+        return Ok((passed, failed + 1, filtered, false, outcomes));
     }
-    Ok((passed, failed, filtered, ok))
+    Ok((passed, failed, filtered, ok, outcomes))
 }
 
 fn parse_test_summary(stdout_text: &str) -> (u64, u64, u64, bool) {
@@ -729,7 +808,7 @@ fn parse_test_summary(stdout_text: &str) -> (u64, u64, u64, bool) {
 fn test_env_command(
     mut command: std::process::Command,
     filter: Option<&str>,
-    seed: Option<u64>,
+    seed: u64,
 ) -> std::process::Command {
     match filter {
         Some(value) => {
@@ -739,21 +818,14 @@ fn test_env_command(
             command.env_remove("KOR_TEST_FILTER");
         }
     }
-    match seed {
-        Some(value) => {
-            command.env("KOR_TEST_SEED", value.to_string());
-        }
-        None => {
-            command.env_remove("KOR_TEST_SEED");
-        }
-    }
+    command.env("KOR_TEST_SEED", seed.to_string());
     command
 }
 
 fn run_test_jit_child(
     kbc: &Path,
     filter: Option<&str>,
-    seed: Option<u64>,
+    seed: u64,
 ) -> Result<std::process::Output, ExitCode> {
     let exe = std::env::current_exe().map_err(|_| ExitCode::from(1))?;
     let mut command = std::process::Command::new(exe);
@@ -769,7 +841,7 @@ fn run_test_jit_child(
 fn run_test_aot(
     kbc: &Path,
     filter: Option<&str>,
-    seed: Option<u64>,
+    seed: u64,
 ) -> Result<std::process::Output, ExitCode> {
     let (mut omega, _decode_ms, _cap_mask) = load_decoded_kbc(&kbc.to_string_lossy())?;
     // The harness entry becomes the process entry; a user `main`
