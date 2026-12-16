@@ -1101,17 +1101,23 @@ impl<'a> Ctx<'a> {
             }
             KirOp::OptionSome { val, .. } => {
                 let result = single(results)?;
+                let payload_count = self.comps(result)?.len() - 1;
                 i32_const(&mut self.code, 1);
                 self.set_comp(result, 0)?;
-                self.get_comp(*val, 0)?;
-                self.set_comp(result, 1)?;
+                for i in 0..payload_count {
+                    self.get_comp(*val, i)?;
+                    self.set_comp(result, i + 1)?;
+                }
                 Ok(false)
             }
             KirOp::OptionNone { .. } => {
                 let result = single(results)?;
+                let n = self.comps(result)?.len();
                 i32_const(&mut self.code, 0);
                 self.set_comp(result, 0)?;
-                self.set_zero_comp(result, 1)?;
+                for i in 1..n {
+                    self.set_zero_comp(result, i)?;
+                }
                 Ok(false)
             }
             KirOp::OptionIsSome(value) => {
@@ -1122,8 +1128,11 @@ impl<'a> Ctx<'a> {
             }
             KirOp::OptionUnwrap(value) => {
                 let result = single(results)?;
-                self.get_comp(*value, 1)?;
-                self.set_comp(result, 0)?;
+                let payload_count = self.comps(result)?.len();
+                for i in 0..payload_count {
+                    self.get_comp(*value, i + 1)?;
+                    self.set_comp(result, i)?;
+                }
                 Ok(false)
             }
             KirOp::Consume(_) => Ok(false),
