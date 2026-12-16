@@ -550,6 +550,28 @@ export class LCtxMeta {
     export genKind: List<u8>
     export genDefaultTy: List<u32>
     export genDefaultMask: List<u64>
+    // Sprint 56 perf: identifier/name resolution memo in one map (tagged by
+    // the top two key bits: metaIdx=0, funcFind=0x40000000,
+    // typeFind=0x80000000). The func/type half is cleared and meta entries
+    // rebuilt when the module changes; metaFind was a linear scan over every
+    // meta const and findFuncItem/findTypeItem rescanned import selectors.
+    export nameMemo: SymMap<u32>
+    export cacheMod: u32
+    // Sprint 56 perf: mono method wave cursors and param KIR-type memo.
+    export monoCursor: List<u32>
+    export paramKirMemo: IntMap<u32>
+    // Sprint 56 perf: method-name gate cache and cached builtin symbols.
+    export gateCache: SymMap<u64>
+    export superSym: u32
+    export atomicFenceSym: u32
+    export spawnSym: u32
+    export diagSym: u32
+    export polyListSym: u32
+    export clearSym: u32
+    export consumeSym: u32
+    export dbgSym: u32
+    export destroyNameSym: u32
+    export fnParamMemo: SymMap<u8>
 }
 
 export class LCtx {
@@ -786,6 +808,21 @@ export func newCtx(modIdx: u32, itemCount: usize, tokLen: usize): LCtx ! Alloc {
             genKind: List<u8>.new(),
             genDefaultTy: List<u32>.new(),
             genDefaultMask: List<u64>.new(),
+            nameMemo: SymMap<u32>.new(),
+            cacheMod: 0xFFFFFFFF,
+            monoCursor: List<u32>.new(),
+            paramKirMemo: IntMap<u32>.new(),
+            gateCache: SymMap<u64>.new(),
+            superSym: 0xFFFFFFFF,
+            atomicFenceSym: 0xFFFFFFFF,
+            spawnSym: 0xFFFFFFFF,
+            diagSym: 0xFFFFFFFF,
+            polyListSym: 0xFFFFFFFF,
+            clearSym: 0xFFFFFFFF,
+            consumeSym: 0xFFFFFFFF,
+            dbgSym: 0xFFFFFFFF,
+            destroyNameSym: 0xFFFFFFFF,
+            fnParamMemo: SymMap<u8>.new(),
         },
         methodBuckets: List<u32>.new().asSlice(),
         methodNext: List<u32>.new().asSlice(),
@@ -1866,7 +1903,7 @@ export func selectorLocalName(c: LCtx, at: usize): u32 {
     return 0
 }
 
-export func findFuncItem(c: LCtx, nameSym: u32): u32 ! Alloc {
+export func findFuncItem(inout c: LCtx, nameSym: u32): u32 ! Alloc {
     if nameSym == 0 {
         return NO_ITEM
     }
@@ -1874,45 +1911,65 @@ export func findFuncItem(c: LCtx, nameSym: u32): u32 ! Alloc {
     if midx >= c.mods.len {
         return NO_ITEM
     }
+    if c.meta.cacheMod != c.modIdx {
+        c.meta.nameMemo.clear()
+        const syms = c.meta.metaSyms.asSlice()
+        let mi: usize = 0
+        while mi < syms.len {
+            const _rm = c.meta.nameMemo.insert(syms[mi], mi.toU32())
+            mi += 1
+        }
+        c.meta.cacheMod = c.modIdx
+    }
+    const cacheKey = 0x40000000 | nameSym
+    if const cached = c.meta.nameMemo.get(cacheKey) {
+        return cached
+    }
+    let res: u32 = NO_ITEM
     const mm = c.mods[midx]
     const local = findFuncIn(c, c.modIdx, nameSym)
     if local != NO_ITEM {
-        return local
-    }
-    const iend = if mm.importStart + mm.importCount > c.imports.len {
-        c.imports.len
+        res = local
     } else {
-        mm.importStart + mm.importCount
-    }
-    for i in mm.importStart..iend {
-        const imp = c.imports[i]
-        if imp.targetModIdx < 0 {
-            continue
+        const iend = if mm.importStart + mm.importCount > c.imports.len {
+            c.imports.len
+        } else {
+            mm.importStart + mm.importCount
         }
-        let selected = imp.selCount == 0
-        let lookup = nameSym
-        if !selected {
-            const send = if imp.selStart + imp.selCount > c.selectors.len {
-                c.selectors.len
-            } else {
-                imp.selStart + imp.selCount
-            }
-            for s in imp.selStart..send {
-                if selectorLocalName(c, s) == nameSym {
-                    selected = true
-                    lookup = c.selectors[s]
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.imports[i]
+            if imp.targetModIdx >= 0 {
+                let selected = imp.selCount == 0
+                let lookup = nameSym
+                if !selected {
+                    const send = if imp.selStart + imp.selCount > c.selectors.len {
+                        c.selectors.len
+                    } else {
+                        imp.selStart + imp.selCount
+                    }
+                    let s = imp.selStart
+                    while s < send {
+                        if selectorLocalName(c, s) == nameSym {
+                            selected = true
+                            lookup = c.selectors[s]
+                        }
+                        s += 1
+                    }
+                }
+                if selected {
+                    const hit = findFuncIn(c, imp.targetModIdx.toU32(), lookup)
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
                 }
             }
-        }
-        if !selected {
-            continue
-        }
-        const hit = findFuncIn(c, imp.targetModIdx.toU32(), lookup)
-        if hit != NO_ITEM {
-            return hit
+            i += 1
         }
     }
-    return NO_ITEM
+    const _fci = c.meta.nameMemo.insert(cacheKey, res)
+    return res
 }
 
 func findFuncIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
@@ -2446,17 +2503,24 @@ export func metaTrack(
     hi: u64,
     ty: u32
 ) ! Alloc {
+    const at = c.meta.metaSyms.len().toU32()
     c.meta.metaSyms.push(nameSym)
     c.meta.metaItems.push(itemIdx)
     c.meta.metaLo.push(lo)
     c.meta.metaHi.push(hi)
     c.meta.metaTys.push(ty)
+    const _mt = c.meta.nameMemo.insert(nameSym, at)
     c.meta.metaCount = c.meta.metaCount + 1
 }
 
 export func metaFind(c: LCtx, nameSym: u32): u32 {
     if nameSym == 0 {
         return NO_SLOT
+    }
+    if nameSym < 0x40000000 {
+        if const at = c.meta.nameMemo.get(nameSym) {
+            return at
+        }
     }
     const syms = c.meta.metaSyms.asSlice()
     for i in 0..syms.len {
@@ -2674,7 +2738,7 @@ func findTypeIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
     return NO_ITEM
 }
 
-export func findTypeItem(c: LCtx, nameSym: u32): u32 ! Alloc {
+export func findTypeItem(inout c: LCtx, nameSym: u32): u32 ! Alloc {
     if nameSym == 0 {
         return NO_ITEM
     }
@@ -2682,45 +2746,65 @@ export func findTypeItem(c: LCtx, nameSym: u32): u32 ! Alloc {
     if midx >= c.mods.len {
         return NO_ITEM
     }
+    if c.meta.cacheMod != c.modIdx {
+        c.meta.nameMemo.clear()
+        const syms = c.meta.metaSyms.asSlice()
+        let mi: usize = 0
+        while mi < syms.len {
+            const _rm = c.meta.nameMemo.insert(syms[mi], mi.toU32())
+            mi += 1
+        }
+        c.meta.cacheMod = c.modIdx
+    }
+    const cacheKey = 0x80000000 | nameSym
+    if const cached = c.meta.nameMemo.get(cacheKey) {
+        return cached
+    }
+    let res: u32 = NO_ITEM
     const mm = c.mods[midx]
     const local = findTypeIn(c, c.modIdx, nameSym)
     if local != NO_ITEM {
-        return local
-    }
-    const iend = if mm.importStart + mm.importCount > c.imports.len {
-        c.imports.len
+        res = local
     } else {
-        mm.importStart + mm.importCount
-    }
-    for i in mm.importStart..iend {
-        const imp = c.imports[i]
-        if imp.targetModIdx < 0 {
-            continue
+        const iend = if mm.importStart + mm.importCount > c.imports.len {
+            c.imports.len
+        } else {
+            mm.importStart + mm.importCount
         }
-        let selected = imp.selCount == 0
-        let lookup = nameSym
-        if !selected {
-            const send = if imp.selStart + imp.selCount > c.selectors.len {
-                c.selectors.len
-            } else {
-                imp.selStart + imp.selCount
-            }
-            for s in imp.selStart..send {
-                if selectorLocalName(c, s) == nameSym {
-                    selected = true
-                    lookup = c.selectors[s]
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.imports[i]
+            if imp.targetModIdx >= 0 {
+                let selected = imp.selCount == 0
+                let lookup = nameSym
+                if !selected {
+                    const send = if imp.selStart + imp.selCount > c.selectors.len {
+                        c.selectors.len
+                    } else {
+                        imp.selStart + imp.selCount
+                    }
+                    let s = imp.selStart
+                    while s < send {
+                        if selectorLocalName(c, s) == nameSym {
+                            selected = true
+                            lookup = c.selectors[s]
+                        }
+                        s += 1
+                    }
+                }
+                if selected {
+                    const hit = findTypeIn(c, imp.targetModIdx.toU32(), lookup)
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
                 }
             }
-        }
-        if !selected {
-            continue
-        }
-        const hit = findTypeIn(c, imp.targetModIdx.toU32(), lookup)
-        if hit != NO_ITEM {
-            return hit
+            i += 1
         }
     }
-    return NO_ITEM
+    const _tci = c.meta.nameMemo.insert(cacheKey, res)
+    return res
 }
 
 export func enumVariantTag(c: LCtx, enumItem: u32, nameSym: u32): u64 {
