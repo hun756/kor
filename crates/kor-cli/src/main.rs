@@ -82,7 +82,7 @@ fn run_new(arguments: &[String]) -> ExitCode {
     let lib = arguments.iter().any(|a| a == "--lib");
     let name = arguments.iter().find(|a| !a.starts_with('-'));
     let Some(name) = name else {
-        eprintln!("usage: kor new <name> [--lib]");
+        eprintln!("usage: kor new <name> [--bin|--lib]");
         return ExitCode::from(2);
     };
     if name.is_empty()
@@ -111,26 +111,28 @@ fn run_new(arguments: &[String]) -> ExitCode {
         }
     }
     let module_name = new_module_ident(name);
-    let ws = "workspace \"__NAME__\" {\n    layer app {\n        modules = [\"__MODULE__\"]\n        allow = [\"sys\", \"std\"]\n    }\n}\n"
-        .replace("__NAME__", name)
-        .replace("__MODULE__", &module_name);
+    // Sprint 55 (v0.1.0): modern kor.pkg templates. The scaffolded project
+    // passes check/test/run/doc/audit/build with zero manual edits.
     let (src_rel, src_body) = if lib {
         (
             "src/lib.kr",
-            "@profile(.native)\nmodule __MODULE__\n\n@kabi\nexport func answer(): i64 => 42\n\n@kabi\nexport func add(a: i64, b: i64): i64 => a + b\n",
+            "@profile(.native)\nmodule __MODULE__\n\n/// A point with two coordinates.\n@kabi\nexport struct Point {\n    export x: i64\n    export y: i64\n}\n\n@kabi\nexport func answer(): i64 => 42\n\n@kabi\nexport func add(a: i64, b: i64): i64 forbids { Blocking, Unbounded, Foreign } => a + b\n\n/// Sum the coordinates of a point.\n@kabi\nexport func sum_point(p: Point): i64 forbids { Blocking, Unbounded, Foreign } => p.x + p.y\n",
         )
     } else {
         (
             "src/main.kr",
-            "@profile(.native)\nmodule main\n\nimport sys.rt { println }\n\n@test\nfunc test_smoke() {\n    assert(20 + 22 == 42)\n}\n\nfunc main(): i32 ! Alloc + Io {\n    println(\"hello from __NAME__\")\n    return 0\n}\n",
+            "@profile(.native)\nmodule main\n\nimport std.io { println }\n\n/// Add two integers.\nexport pure func add(a: i32, b: i32): i32 forbids { Blocking, Unbounded, Foreign } {\n    return a + b\n}\n\n@test\nfunc test_add() {\n    assert(add(20, 22) == 42)\n}\n\nfunc main(): i32 ! Alloc + Io {\n    println($\"hello from __NAME__\")\n    return add(20, 22)\n}\n",
         )
     };
+    let pkg = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"{src_rel}\"\n"
+    );
     let readme = format!(
-        "# {name}\n\nA Kor project created with `kor new`.\n\n- `kor check {src_rel}` - type-check\n- `kor run {src_rel}` - run the binary (library projects: `kor bind {src_rel} --c bindings.h`)\n- `kor test {src_rel}` - run tests\n",
+        "# {name}\n\nA Kor project created with `kor new`.\n\n- `kor check {src_rel}` - type-check\n- `kor run {src_rel}` - run the binary (library projects: `kor bind {src_rel} --c bindings.h`)\n- `kor test {src_rel}` - run tests (`--json` for the kor.test.v1 schema)\n- `kor doc {src_rel} --md` - render API documentation\n- `kor build {src_rel} -o app --release` - optimized release build\n",
         src_rel = src_rel
     );
     let files: [(&str, String); 3] = [
-        ("kor.ws", ws),
+        ("kor.pkg", pkg),
         (
             src_rel,
             src_body
