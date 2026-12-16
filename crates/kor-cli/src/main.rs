@@ -17,7 +17,7 @@ use kor_kir::{KbcError, Omega, decode_kbc, emit_kbc, emit_text, verify_module};
 use kor_kir_capi::{capi_link_args, register_capi_jit_symbols};
 
 const USAGE: &str =
-    "usage: kor <check|ir|run|build|fmt|context|audit|lsp|daemon|bind|test|new|pkg> ...";
+    "usage: kor <check|ir|run|build|fmt|context|audit|doc|lsp|daemon|bind|test|new|pkg> ...";
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         println!("  fmt <path...> [--check|-w|--write]");
         println!("  audit <file.kr> [--json] [--deny-untrusted] [--diff <baseline.json>]");
         println!("  context <file.kr> [--for-agent] [--module <name>]");
+        println!("  doc <file.kr | dir> [--json | --md] [-o <path>]");
         println!("  lsp");
         println!("  daemon <start [--foreground]|status|stop>");
         println!(
@@ -59,6 +60,7 @@ fn main() -> ExitCode {
         "fmt" => run_fmt(&arguments[1..]),
         "audit" => run_audit(&arguments[1..]),
         "context" => run_context(&arguments[1..]),
+        "doc" => run_doc(&arguments[1..]),
         "lsp" => run_lsp(),
         "daemon" => daemon::run_daemon(&arguments[1..]),
         "bind" => run_bind(&arguments[1..]),
@@ -305,6 +307,39 @@ fn run_build_pkg(entry: &str, output: &str) -> ExitCode {
         }
         Err(error) => {
             eprintln!("kor: cannot run kor1 build ({}): {error}", worker.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Sprint 54: thin `kor doc` forwarder to the kor1 compiler's `doc`
+/// subcommand (`kor1 doc <entry.kr | dir> [--json | --md] [-o <path>]`).
+fn run_doc(arguments: &[String]) -> ExitCode {
+    let Some(worker) = daemon::find_worker() else {
+        eprintln!(
+            "kor: kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
+        );
+        return ExitCode::from(1);
+    };
+    let status = std::process::Command::new(&worker)
+        .arg("doc")
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) => {
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1);
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code)
+            }
+        }
+        Err(error) => {
+            eprintln!("kor: cannot run kor1 doc ({}): {error}", worker.display());
             ExitCode::from(1)
         }
     }
@@ -852,7 +887,8 @@ fn run_fmt(arguments: &[String]) -> ExitCode {
 }
 
 fn run_lsp() -> ExitCode {
-    match kor_lsp::run_stdio() {
+    let worker = crate::daemon::find_worker();
+    match kor_lsp::run_stdio_with_worker(worker) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("kor lsp: {error}");
