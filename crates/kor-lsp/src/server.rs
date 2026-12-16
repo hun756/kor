@@ -1,18 +1,31 @@
 //! JSON-RPC request dispatch for the KOR language server.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::features;
-use crate::position::LspPosition;
+use crate::position::{LspPosition, byte_offset_to_lsp_pos, range_to_json};
+use crate::snapshot::{
+    Snapshot, SnapshotDiagnostic, SnapshotSymbol, normalize_path, paths_match, snapshot_byte_offset,
+};
 use crate::state::WorkspaceEngine;
 use crate::transport::{read_message, write_message};
 use crate::uri::{file_uri_to_path, path_to_file_uri};
 
-pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
+pub fn run_server<R: BufRead, W: Write>(reader: R, writer: W) -> io::Result<()> {
+    run_server_with_worker(reader, writer, None)
+}
+
+pub fn run_server_with_worker<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    worker: Option<PathBuf>,
+) -> io::Result<()> {
     let mut engine = WorkspaceEngine::new();
+    let mut snapshot: Option<Snapshot> = None;
     let mut shutdown = false;
     while let Some(message) = read_message(&mut reader)? {
         let id = message.get("id").cloned();
@@ -30,6 +43,7 @@ pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Res
                         "hoverProvider": true,
                         "definitionProvider": true,
                         "documentSymbolProvider": true,
+                        "inlayHintProvider": true,
                         "completionProvider": { "triggerCharacters": ["."] },
                         "documentFormattingProvider": true
                     },
@@ -52,8 +66,9 @@ pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Res
                 let Some((path, text)) = open_params(&params) else {
                     continue;
                 };
-                engine.open_document(path, text);
-                publish(&mut engine, &mut writer)?;
+                engine.open_document(path.clone(), text);
+                snapshot = refresh_snapshot(worker.as_deref(), &path);
+                publish(&mut engine, &mut writer, snapshot.as_ref(), Some(&path))?;
             }
             "textDocument/didChange" => {
                 let Some(path) = uri_param(&params) else {
@@ -69,10 +84,15 @@ pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Res
                     continue;
                 };
                 engine.change_document(&path, text.to_string());
-                publish(&mut engine, &mut writer)?;
+                snapshot = refresh_snapshot(worker.as_deref(), &path);
+                publish(&mut engine, &mut writer, snapshot.as_ref(), Some(&path))?;
             }
             "textDocument/didSave" => {
-                publish(&mut engine, &mut writer)?;
+                let path = uri_param(&params);
+                if let Some(path) = &path {
+                    snapshot = refresh_snapshot(worker.as_deref(), path);
+                }
+                publish(&mut engine, &mut writer, snapshot.as_ref(), path.as_deref())?;
             }
             "textDocument/didClose" => {
                 if let Some(path) = uri_param(&params) {
@@ -88,9 +108,23 @@ pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Res
                 }
             }
             "textDocument/hover" => {
-                let result = document_position(&params)
-                    .and_then(|(path, position)| features::hover(&mut engine, &path, position))
-                    .unwrap_or(Value::Null);
+                let result = if let Some((path, position)) = document_position(&params) {
+                    let source = source_for_path(&engine, &path);
+                    snapshot_hover(snapshot.as_ref(), &path, source.as_deref(), position)
+                        .or_else(|| features::hover(&mut engine, &path, position))
+                        .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                respond(&mut writer, id, result)?;
+            }
+            "textDocument/inlayHint" => {
+                let result = document_uri(&params)
+                    .map(|path| {
+                        let source = source_for_path(&engine, &path);
+                        snapshot_inlay_hints(snapshot.as_ref(), &path, source.as_deref())
+                    })
+                    .unwrap_or_else(|| json!([]));
                 respond(&mut writer, id, result)?;
             }
             "textDocument/definition" => {
@@ -127,6 +161,17 @@ pub fn run_server<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Res
     Ok(())
 }
 
+fn refresh_snapshot(worker: Option<&Path>, path: &Path) -> Option<Snapshot> {
+    Snapshot::load(worker?, path)
+}
+
+fn source_for_path(engine: &WorkspaceEngine, path: &Path) -> Option<String> {
+    engine
+        .source_for(path)
+        .map(str::to_string)
+        .or_else(|| std::fs::read_to_string(path).ok())
+}
+
 fn respond<W: Write>(writer: &mut W, id: Option<Value>, result: Value) -> io::Result<()> {
     let Some(id) = id else {
         return Ok(());
@@ -148,7 +193,15 @@ fn respond_error<W: Write>(writer: &mut W, id: Value, code: i64, message: &str) 
     )
 }
 
-fn publish<W: Write>(engine: &mut WorkspaceEngine, writer: &mut W) -> io::Result<()> {
+fn publish<W: Write>(
+    engine: &mut WorkspaceEngine,
+    writer: &mut W,
+    snapshot: Option<&Snapshot>,
+    opened: Option<&Path>,
+) -> io::Result<()> {
+    if let Some(snapshot) = snapshot {
+        return publish_snapshot(engine, writer, snapshot, opened);
+    }
     for (path, diagnostics) in engine.diagnostics() {
         let uri = path_to_file_uri(&path);
         let items = diagnostics
@@ -183,6 +236,222 @@ fn publish<W: Write>(engine: &mut WorkspaceEngine, writer: &mut W) -> io::Result
         )?;
     }
     Ok(())
+}
+
+fn publish_snapshot<W: Write>(
+    engine: &WorkspaceEngine,
+    writer: &mut W,
+    snapshot: &Snapshot,
+    opened: Option<&Path>,
+) -> io::Result<()> {
+    let mut grouped: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
+    for (path, diagnostic) in snapshot.diagnostics() {
+        let item = snapshot_diagnostic_json(engine, snapshot, diagnostic);
+        grouped.entry(path).or_default().push(item);
+    }
+    if let Some(opened) = opened {
+        let present = grouped.keys().any(|existing| paths_match(existing, opened));
+        if !present {
+            grouped.insert(normalize_path(opened), Vec::new());
+        }
+    }
+    for (path, diagnostics) in grouped {
+        write_message(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": { "uri": path_to_file_uri(&path), "diagnostics": diagnostics }
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn snapshot_diagnostic_json(
+    engine: &WorkspaceEngine,
+    snapshot: &Snapshot,
+    diagnostic: &SnapshotDiagnostic,
+) -> Value {
+    let path = snapshot.resolve_file(&diagnostic.file);
+    let source = source_for_path(engine, &path);
+    let range = snapshot_diag_range(source.as_deref(), diagnostic.line, diagnostic.col);
+    let mut object = Map::new();
+    object.insert("range".to_string(), range);
+    object.insert("severity".to_string(), json!(1));
+    object.insert("code".to_string(), json!(diagnostic.code));
+    object.insert("source".to_string(), json!("kor"));
+    object.insert("message".to_string(), json!(diagnostic.message));
+    if !diagnostic.related.is_empty() {
+        let related_items = diagnostic
+            .related
+            .iter()
+            .map(|related| {
+                let related_path = snapshot.resolve_file(&related.file);
+                let related_source = source_for_path(engine, &related_path);
+                let range =
+                    snapshot_diag_range(related_source.as_deref(), related.line, related.col);
+                json!({
+                    "location": {
+                        "uri": path_to_file_uri(&related_path),
+                        "range": range
+                    },
+                    "message": related.message
+                })
+            })
+            .collect::<Vec<_>>();
+        object.insert(
+            "relatedInformation".to_string(),
+            Value::Array(related_items),
+        );
+    }
+    Value::Object(object)
+}
+
+fn snapshot_diag_range(source: Option<&str>, line1: u32, byte_col1: u32) -> Value {
+    if let Some(source) = source
+        && let Some(offset) = snapshot_byte_offset(source, line1, byte_col1)
+    {
+        let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = if let Some(character) = source
+            .get(offset_usize..)
+            .and_then(|rest| rest.chars().next())
+        {
+            offset.saturating_add(u32::try_from(character.len_utf8()).unwrap_or(1))
+        } else {
+            offset
+        };
+        let limit = u32::try_from(source.len()).unwrap_or(u32::MAX);
+        return range_to_json(source, offset, end.min(limit));
+    }
+    let line = line1.saturating_sub(1);
+    let character = byte_col1.saturating_sub(1);
+    json!({
+        "start": { "line": line, "character": character },
+        "end": { "line": line, "character": character.saturating_add(1) }
+    })
+}
+
+fn snapshot_lsp_position(source: Option<&str>, line1: u32, byte_col1: u32) -> LspPosition {
+    if let Some(source) = source
+        && let Some(offset) = snapshot_byte_offset(source, line1, byte_col1)
+    {
+        return byte_offset_to_lsp_pos(source, offset);
+    }
+    LspPosition::new(line1.saturating_sub(1), byte_col1.saturating_sub(1))
+}
+
+fn fallback_symbol_range(symbol: &SnapshotSymbol) -> Value {
+    json!({
+        "start": {
+            "line": symbol.name_line.saturating_sub(1),
+            "character": symbol.name_col.saturating_sub(1)
+        },
+        "end": {
+            "line": symbol.name_end_line.saturating_sub(1),
+            "character": symbol.name_end_col.saturating_sub(1)
+        }
+    })
+}
+
+fn snapshot_hover(
+    snapshot: Option<&Snapshot>,
+    path: &Path,
+    source: Option<&str>,
+    position: LspPosition,
+) -> Option<Value> {
+    let snapshot = snapshot?;
+    let symbol = snapshot.symbol_at(path, source, position)?;
+    let value = format_symbol_hover(symbol);
+    let range = if let Some(source) = source {
+        if let (Some(start), Some(end)) = (
+            snapshot_byte_offset(source, symbol.name_line, symbol.name_col),
+            snapshot_byte_offset(source, symbol.name_end_line, symbol.name_end_col),
+        ) {
+            range_to_json(source, start, end)
+        } else {
+            fallback_symbol_range(symbol)
+        }
+    } else {
+        fallback_symbol_range(symbol)
+    };
+    Some(json!({
+        "contents": { "kind": "markdown", "value": value },
+        "range": range
+    }))
+}
+
+fn join_effects(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn format_symbol_hover(symbol: &SnapshotSymbol) -> String {
+    let mut text = String::new();
+    if symbol.kind == "function" {
+        text.push_str(&format!("```kor\nfunc {}\n```", symbol.signature));
+    } else {
+        text.push_str(&format!("```kor\n{} {}\n```", symbol.kind, symbol.name));
+    }
+    if !symbol.doc.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&symbol.doc);
+    }
+    if let Some(layout) = &symbol.layout {
+        text.push_str(&format!(
+            "\n\nLayout: size {}, align {}",
+            layout.size, layout.align
+        ));
+        if !layout.fields.is_empty() {
+            text.push_str("\n| Field | Type | Offset |\n| --- | --- | --- |");
+            for field in &layout.fields {
+                text.push_str(&format!(
+                    "\n| {} | {} | {} |",
+                    field.name, field.ty, field.offset
+                ));
+            }
+        }
+    }
+    if symbol.kind == "function" {
+        text.push_str(&format!("\n\npure: {}", symbol.pure));
+        text.push_str(&format!("\nuses: {}", join_effects(&symbol.uses)));
+        text.push_str(&format!("\nforbids: {}", join_effects(&symbol.forbids)));
+        text.push_str(&format!(
+            "\ninferred effects: {}",
+            join_effects(&symbol.inferred_effects)
+        ));
+        match &symbol.error {
+            Some(error) => text.push_str(&format!("\nerror: {error}")),
+            None => text.push_str("\nerror: none"),
+        }
+    }
+    text
+}
+
+fn snapshot_inlay_hints(snapshot: Option<&Snapshot>, path: &Path, source: Option<&str>) -> Value {
+    let Some(snapshot) = snapshot else {
+        return json!([]);
+    };
+    let mut hints = Vec::new();
+    for symbol in snapshot.symbols_for_file(path) {
+        if symbol.kind != "function" || symbol.visibility != "private" {
+            continue;
+        }
+        if !symbol.uses.is_empty() || symbol.inferred_effects.is_empty() {
+            continue;
+        }
+        let position = snapshot_lsp_position(source, symbol.inlay_line, symbol.inlay_col);
+        let label = format!("[uses {}]", symbol.inferred_effects.join(", "));
+        hints.push(json!({
+            "position": position.to_json(),
+            "label": label,
+            "paddingLeft": true
+        }));
+    }
+    Value::Array(hints)
 }
 
 fn document_position(params: &Value) -> Option<(PathBuf, LspPosition)> {
