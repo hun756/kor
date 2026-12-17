@@ -19,6 +19,7 @@ import kir.ctx_types {
     itemKindOf,
     lambdaOf,
     lambdaSigOf,
+    pointeeOf,
     structOwner,
     typeTagOf
 }
@@ -133,6 +134,185 @@ export func finishItemCallNode(
         sretStruct = mm.kirSretTy
         itemThisTy = mm.kirThisTy
     }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    let argCount: usize = 0
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    let tempVals = List<u32>.new()
+    defer {
+        (move tempVals).free()
+    }
+    // Sprint 59: collect arguments first so generic *methods*
+    // (`make<R>`, `with<R>`) can infer their own type arguments
+    // from the lowered argument types before the HOF spec scan
+    // below resolves parameter types through the mono entry.
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        monoMIdx,
+        argListId,
+        inout tempVals,
+        inout argTys,
+        inout argCount, mv, hook)
+    let monoMIdxEff: u32 = monoMIdx
+    if item.toUsize() < c.module.items.len {
+        const genItemM = c.module.items[item.toUsize()]
+        if genItemM.ownerItemIdx != NO_ITEM && genItemM.genericCount > 0 {
+            const ownerIdxM = genItemM.ownerItemIdx.toUsize()
+            if ownerIdxM < c.module.items.len {
+                const ownerCntM = c.module.items[ownerIdxM].genericCount
+                const methodCntM = genItemM.genericCount
+                const totalCntM = ownerCntM + methodCntM
+                let substM = List<TyId>.withCapacity(totalCntM)
+                defer {
+                    (move substM).free()
+                }
+                let setM = List<bool>.withCapacity(totalCntM)
+                defer {
+                    (move setM).free()
+                }
+                for iM in 0..totalCntM {
+                    substM.push(TY_NONE)
+                    setM.push(false)
+                }
+                let ownerMonoEff: u32 = NONE_MONO
+                if monoMIdxEff != NONE_MONO {
+                    const meM = c.types.mono.methods.asSlice()[monoMIdxEff.toUsize()]
+                    ownerMonoEff = meM.ownerMonoIdx
+                    const flatM = c.types.mono.monoArgs.asSlice()
+                    for iM2 in 0..meM.argCount {
+                        if iM2 < ownerCntM && meM.argStart + iM2 < flatM.len() {
+                            let _ = substM.set(iM2, flatM.asSlice()[meM.argStart + iM2])
+                            let _ = setM.set(iM2, true)
+                        }
+                    }
+                } else {
+                    let recvKirM = callee.ty
+                    if recvKirM != NO_TY && typeTagOf(m, recvKirM) == KTY_PTR {
+                        recvKirM = pointeeOf(m, recvKirM)
+                    }
+                    if recvKirM != NO_TY {
+                        let omM: u32 = NONE_MONO
+                        for tiM in 0..c.types.mono.types.len() {
+                            if c.types.mono.types.asSlice()[tiM].kirStructTy == recvKirM {
+                                omM = tiM.toU32()
+                                break
+                            }
+                        }
+                        if omM != NONE_MONO {
+                            ownerMonoEff = omM
+                            const oeM = c.types.mono.types.asSlice()[omM.toUsize()]
+                            const flatM2 = c.types.mono.monoArgs.asSlice()
+                            for iM2 in 0..oeM.argCount {
+                                if iM2 < ownerCntM && oeM.argStart + iM2 < flatM2.len() {
+                                    let _ = substM.set(iM2, flatM2.asSlice()[oeM.argStart + iM2])
+                                    let _ = setM.set(iM2, true)
+                                }
+                            }
+                        }
+                    }
+                }
+                let pendM = if genItemM.paramStart + genItemM.paramCount > c.module.sparams.len {
+                    c.module.sparams.len
+                } else {
+                    genItemM.paramStart + genItemM.paramCount
+                }
+                for pjM in genItemM.paramStart..pendM {
+                    let aIdxM = pjM - genItemM.paramStart
+                    if aIdxM < argTys.len() {
+                        let patM = c.module.sparams[pjM].tyId
+                        let inferredFnM = false
+                        if c.types.pool.get(patM).kind == TyKind.FnType && argListId != NO_NODE {
+                            // Fn-typed parameters: argTys holds the declared
+                            // hint type, which cannot infer method type
+                            // arguments appearing only in return/parameter
+                            // positions. Derive the actual fn type from the
+                            // closure or free-function argument node.
+                            let argNodeM = firstChildOf(mv.nodes, argListId)
+                            let walkM: usize = 0
+                            while walkM < aIdxM && argNodeM != NO_NODE {
+                                argNodeM = nextSiblingOf(mv.nodes, argNodeM)
+                                walkM += 1
+                            }
+                            if argNodeM != NO_NODE && argNameSymOf(mv.src, mv.toks, mv.nodes, argNodeM) == 0 {
+                                let valNodeM = argValueOf(mv.nodes, argNodeM)
+                                if valNodeM.toUsize() < mv.nodes.len && mv.nodes[valNodeM.toUsize()].kind == NodeKind.ClosureExpr {
+                                    let cidM = cloIdOfNode(c, valNodeM)
+                                    if cidM != 0xFFFFFFFF && cidM.toUsize() < c.poly.cloRetTy.len {
+                                        let psigM = c.types.pool.fnSigOf(patM)
+                                        inferPatternSubst(inout c, psigM.retTy, c.poly.cloRetTy[cidM.toUsize()], inout substM, inout setM)
+                                        let cStartM = c.poly.cloParamStart[cidM.toUsize()]
+                                        let cCountM = c.poly.cloParamCount[cidM.toUsize()]
+                                        let pcM = if psigM.paramCount.toUsize() < cCountM {
+                                            psigM.paramCount.toUsize()
+                                        } else {
+                                            cCountM
+                                        }
+                                        for piM in 0..pcM {
+                                            inferPatternSubst(inout c, c.types.pool.fnParamAt(patM, piM), c.poly.cloParamTy[cStartM + piM], inout substM, inout setM)
+                                        }
+                                        inferredFnM = true
+                                    }
+                                } else if valNodeM.toUsize() < mv.nodes.len && mv.nodes[valNodeM.toUsize()].kind == NodeKind.IdentExpr {
+                                    let symM = mv.toks[mv.nodes[valNodeM.toUsize()].firstTok].sym
+                                    let fitemM = findFuncItem(c, symM)
+                                    if fitemM != NO_ITEM && fitemM.toUsize() < c.module.items.len {
+                                        let psigM = c.types.pool.fnSigOf(patM)
+                                        const fitM = c.module.items[fitemM.toUsize()]
+                                        inferPatternSubst(inout c, psigM.retTy, fitM.retTy, inout substM, inout setM)
+                                        let pcM = if psigM.paramCount.toUsize() < fitM.paramCount {
+                                            psigM.paramCount.toUsize()
+                                        } else {
+                                            fitM.paramCount
+                                        }
+                                        for piM in 0..pcM {
+                                            inferPatternSubst(inout c, c.types.pool.fnParamAt(patM, piM), c.module.sparams[fitM.paramStart + piM].tyId, inout substM, inout setM)
+                                        }
+                                        inferredFnM = true
+                                    }
+                                }
+                            }
+                        }
+                        if !inferredFnM {
+                            inferPatternSubst(inout c, patM, argTys.asSlice()[aIdxM], inout substM, inout setM)
+                        }
+                    }
+                }
+                for miM in 0..methodCntM {
+                    if !setM.asSlice()[ownerCntM + miM] {
+                        let dvM = genDefaultArgOf(c, item, miM)
+                        if dvM != GEN_DEFAULT_MISSING && dvM != TY_NONE {
+                            let _ = substM.set(ownerCntM + miM, dvM)
+                            let _ = setM.set(ownerCntM + miM, true)
+                        }
+                    }
+                }
+                let completeM = true
+                for iM3 in 0..totalCntM {
+                    if !setM.asSlice()[iM3] {
+                        completeM = false
+                    }
+                }
+                if completeM && ownerMonoEff != NONE_MONO {
+                    const newMonoM = ensureMonoMethod(inout m, inout c, item, ownerMonoEff, substM.asSlice(), inout interner)
+                    if newMonoM != NONE_MONO {
+                        const mmM = c.types.mono.methods.asSlice()[newMonoM.toUsize()]
+                        monoMIdxEff = newMonoM
+                        wantLambda = mmM.kirFuncIdx
+                        sretStruct = mmM.kirSretTy
+                        itemThisTy = mmM.kirThisTy
+                    }
+                }
+            }
+        }
+    }
     const sretSlot = if tailMode && sretStruct != NO_TY && c.flow.sretVal != NO_VAL {
         // Tail call: write the callee's aggregate result straight into the
         // caller's sret slot — zero copies, the frame is reused.
@@ -141,10 +321,6 @@ export func finishItemCallNode(
         stackSlot(inout m, inout c, sretStruct)
     } else {
         NO_VAL
-    }
-    let vals = List<u32>.new()
-    defer {
-        (move vals).free()
     }
     if sretSlot != NO_VAL {
         vals.push(sretSlot)
@@ -159,10 +335,8 @@ export func finishItemCallNode(
         }
         vals.push(recv)
     }
-    let argCount: usize = 0
-    let argTys = List<u32>.new()
-    defer {
-        (move argTys).free()
+    for tvI in 0..tempVals.len() {
+        vals.push(tempVals.asSlice()[tvI])
     }
     let specLam: u32 = NO_VAL
     let bindParamsL = List<u32>.new()
@@ -233,7 +407,7 @@ export func finishItemCallNode(
                     curA = nextSiblingOf(mv.nodes, curA)
                 }
                 for pj in 0..pTotal {
-                    let ptyS = paramSemaTyForCall(inout c, item, monoMIdx, pj)
+                    let ptyS = paramSemaTyForCall(inout c, item, monoMIdxEff, pj)
                     if ptyS == TY_NONE || c.types.pool.get(ptyS).kind != TyKind.FnType {
                         continue
                     }
@@ -299,8 +473,8 @@ export func finishItemCallNode(
             savedGen.push(c.types.activeGenSyms.asSlice()[si1])
         }
         c.types.activeSubst.clear()
-        if monoMIdx != NONE_MONO && monoMIdx.toUsize() < c.types.mono.methods.len() {
-            const meS = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+        if monoMIdxEff != NONE_MONO && monoMIdxEff.toUsize() < c.types.mono.methods.len() {
+            const meS = c.types.mono.methods.asSlice()[monoMIdxEff.toUsize()]
             const flatS = c.types.mono.monoArgs.asSlice()
             for sai in 0..meS.argCount {
                 c.types.activeSubst.push(flatS[meS.argStart + sai])
@@ -324,7 +498,7 @@ export func finishItemCallNode(
                 }
             }
         }
-        specLam = ensureSpecializedHof(inout m, inout c, inout interner, item, monoMIdx, bindParamsL, bindKindsL, bindTargetsL)
+        specLam = ensureSpecializedHof(inout m, inout c, inout interner, item, monoMIdxEff, bindParamsL, bindKindsL, bindTargetsL)
         c.types.activeSubst.clear()
         for si2 in 0..savedSubst.len() {
             c.types.activeSubst.push(savedSubst.asSlice()[si2])
@@ -334,16 +508,7 @@ export func finishItemCallNode(
             c.types.activeGenSyms.push(savedGen.asSlice()[si3])
         }
     }
-    collectArgsCountedNode(
-        inout m,
-        inout c,
-        inout interner,
-        item,
-        monoMIdx,
-        argListId,
-        inout vals,
-        inout argTys,
-        inout argCount, mv, hook)
+    // Arguments were collected above (Sprint 59 method-generic inference).
     if wantLambda == NO_VAL && c.types.activeSubst.len() == 0 && item.toUsize() < c.module.items.len {
         const genItem = c.module.items[item.toUsize()]
         if genItem.genericCount > 0 && genItem.ownerItemIdx == NO_ITEM {
