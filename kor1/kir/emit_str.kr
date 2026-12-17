@@ -1,0 +1,783 @@
+@profile(.native)
+module kir.emit_str
+
+import kir.ctx {
+    EVal,
+    FRAG_HOIST,
+    LCtx,
+    LIT_NONE,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    SK_AGGREGATE,
+    SK_ARRAY,
+    SK_OPTION,
+    SK_OPT_AGG,
+    SK_SLICE,
+    SK_SSA,
+    bindRestore,
+    bindScope,
+    boolOf,
+    elemTy
+}
+import kir.ctx_types { isAggregateKir, pointeeOf, typeTagOf }
+import kir.ctx_lookup {
+    placeEId,
+    ptrIsMut,
+    sliceElemOf,
+    sliceIsMut,
+    slotAuxOf,
+    slotAuxTypeOf,
+    slotDeclOf,
+    slotKindOf,
+    slotP,
+    usizeOf,
+    valEId,
+    valueType,
+    voidOf
+}
+import kir.ctx_meta { withSym }
+import kir.types {
+    KOP_BIT_AND,
+    KOP_BIT_OR,
+    KOP_SIMD_SPLAT,
+    KOP_SIMD_LOAD,
+    KOP_SIMD_STORE,
+    KOP_SIMD_UNARY,
+    KOP_SIMD_BINARY,
+    KOP_SIMD_FMA,
+    KOP_SIMD_CMP,
+    KOP_SIMD_SELECT,
+    KOP_SIMD_EXTRACT,
+    KOP_SIMD_REPLACE,
+    KOP_SIMD_SHUFFLE,
+    KOP_SIMD_BITMASK,
+    KOP_SIMD_REDUCE,
+    KOP_SHR_EXACT,
+    KOP_SUB_WRAP,
+    KOP_SLICE_BOUNDS_CHECK,
+    KOP_STACK_SLOT,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KirModule
+}
+import kir.emit {
+    placeIsPackedField,
+    gammaTy,
+    memStoreUnaligned,
+    resultTy,
+    memLoad,
+    sliceMake,
+    constInt,
+    gammaVoid,
+    optionIsSome,
+    operandOf,
+    copyAggregate,
+    setResults2,
+    endRegion,
+    slicePtr,
+    optionSome,
+    sliceLen,
+    optionNone,
+    optionUnwrap,
+    castPtr,
+    beginStateRegion,
+    internOption,
+    coerce,
+    memStore,
+    slotPtrFor,
+    curRegion,
+    emit1,
+    valOf,
+    emitN,
+    internPtr,
+    binOp,
+    shiftOp,
+    emitTheta
+}
+
+
+export func signExtendBits(
+    inout m: KirModule,
+    inout c: LCtx,
+    v: u32,
+    ty: u32,
+    width: u32,
+    bits: u32
+): u32 ! Alloc {
+    if width == 0 || width >= bits {
+        return v
+    }
+    let mask: u64 = if width >= 64 {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        (1.toU64() << width.toU64()) - 1
+    }
+    let signPos = width - 1
+    let sign = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, signPos.toU64(), 0), ty),
+        constInt(inout m, inout c, ty, 1, 0),
+        ty
+    )
+    let neg = binOp(
+        inout m,
+        inout c,
+        KOP_SUB_WRAP,
+        constInt(inout m, inout c, ty, 0, 0),
+        sign,
+        ty
+    )
+    let ext = binOp(
+        inout m,
+        inout c,
+        KOP_BIT_AND,
+        neg,
+        constInt(inout m, inout c, ty, ~mask, 0),
+        ty
+    )
+    return binOp(inout m, inout c, KOP_BIT_OR, v, ext, ty)
+}
+
+export func simdBinary(inout m: KirModule, inout c: LCtx, lhs: u32, rhs: u32, op: u32, ty: u32): u32 ! Alloc {
+    if lhs == NO_VAL || rhs == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_BINARY,
+        lhs,
+        rhs,
+        NO_VAL,
+        NO_VAL,
+        op,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdBitmask(inout m: KirModule, inout c: LCtx, vec: u32, resultTy: u32): u32 ! Alloc {
+    if vec == NO_VAL || resultTy == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_BITMASK,
+        vec,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        resultTy,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdCmp(inout m: KirModule, inout c: LCtx, lhs: u32, rhs: u32, op: u32, maskTy: u32): u32 ! Alloc {
+    if lhs == NO_VAL || rhs == NO_VAL || maskTy == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_CMP,
+        lhs,
+        rhs,
+        NO_VAL,
+        NO_VAL,
+        op,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        maskTy,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdExtract(inout m: KirModule, inout c: LCtx, vec: u32, lane: u32, elemTy: u32): u32 ! Alloc {
+    if vec == NO_VAL || elemTy == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_EXTRACT,
+        vec,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        lane,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        elemTy,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdFma(inout m: KirModule, inout c: LCtx, a: u32, b: u32, cc: u32, ty: u32): u32 ! Alloc {
+    if a == NO_VAL || b == NO_VAL || cc == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_FMA,
+        a,
+        b,
+        cc,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdLoad(inout m: KirModule, inout c: LCtx, ptr: u32, simdTy: u32, aligned: bool): u32 ! Alloc {
+    if ptr == NO_VAL || simdTy == NO_TY {
+        return NO_VAL
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_LOAD,
+        st,
+        ptr,
+        simdTy,
+        NO_VAL,
+        0,
+        0,
+        0,
+        aligned,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        simdTy,
+        c.types.kState
+    )
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func simdReduce(inout m: KirModule, inout c: LCtx, vec: u32, op: u32, elemTy: u32): u32 ! Alloc {
+    if vec == NO_VAL || elemTy == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_REDUCE,
+        vec,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        op,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        elemTy,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdReplace(inout m: KirModule, inout c: LCtx, vec: u32, val: u32, lane: u32, ty: u32): u32 ! Alloc {
+    if vec == NO_VAL || val == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_REPLACE,
+        vec,
+        val,
+        NO_VAL,
+        NO_VAL,
+        lane,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdSelect(inout m: KirModule, inout c: LCtx, mask: u32, onTrue: u32, onFalse: u32, ty: u32): u32 ! Alloc {
+    if mask == NO_VAL || onTrue == NO_VAL || onFalse == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_SELECT,
+        mask,
+        onTrue,
+        onFalse,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdShuffle(inout m: KirModule, inout c: LCtx, lhs: u32, rhs: u32, maskLo: u64, maskHi: u64, ty: u32): u32 ! Alloc {
+    if lhs == NO_VAL || rhs == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_SHUFFLE,
+        lhs,
+        rhs,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        maskLo,
+        maskHi,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+// Sprint 34 SIMD emit helpers (tags 86..98). Operand layout mirrors
+// the Rust variants; load/store thread the memory state like atomics.
+export func simdSplat(inout m: KirModule, inout c: LCtx, simdTy: u32, val: u32): u32 ! Alloc {
+    if simdTy == NO_TY || val == NO_VAL {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_SPLAT,
+        simdTy,
+        val,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        simdTy,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+export func simdStore(inout m: KirModule, inout c: LCtx, ptr: u32, vec: u32, aligned: bool) ! Alloc {
+    if ptr == NO_VAL || vec == NO_VAL {
+        return
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_STORE,
+        st,
+        ptr,
+        vec,
+        NO_VAL,
+        0,
+        0,
+        0,
+        aligned,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.types.kState,
+        NO_TY
+    )
+    c.flow.state = valOf(inout m, n, 0)
+}
+
+export func simdUnary(inout m: KirModule, inout c: LCtx, vec: u32, op: u32, ty: u32): u32 ! Alloc {
+    if vec == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SIMD_UNARY,
+        vec,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        op,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        NO_TY
+    )
+    return valOf(inout m, n, 0)
+}
+
+// SliceBoundsCheck threads the memory token: Usize start/end/len in, exactly one
+// State(Mem) out, and `inclusive` is an immediate the verifier never reads but the
+// wire round-trips (verify/ops_mem.rs:344-368).
+export func sliceBoundsCheck(
+    inout m: KirModule,
+    inout c: LCtx,
+    start: u32,
+    end: u32,
+    len: u32,
+    inclusive: bool
+) ! Alloc {
+    const ut = usizeOf(c)
+    const sv = operandOf(inout m, inout c, start, ut)
+    const ev = operandOf(inout m, inout c, end, ut)
+    const lv = operandOf(inout m, inout c, len, ut)
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_SLICE_BOUNDS_CHECK,
+        sv,
+        ev,
+        lv,
+        st,
+        0,
+        0,
+        0,
+        inclusive,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.types.kState,
+        NO_TY
+    )
+    c.flow.state = valOf(inout m, n, 0)
+}
+
+// The EVal a local read produces. A scalar is a MemLoad; an aggregate's value is
+// its own address (types.rs:211-222); a slice recomposes from its two components
+// and an option from its flag and payload (memory.rs:162-209). `placeId` carries
+// the declared sema type so a projection or a leading-dot enum can resolve it.
+export func slotEVal(inout m: KirModule, inout c: LCtx, i: u32, sym: u32): EVal ! Alloc {
+    const kind = slotKindOf(c, i)
+    const ty = elemTy(c, i)
+    const p = slotP(c, i)
+    const decl = slotDeclOf(c, i)
+    if kind == SK_SSA {
+        const aux = slotAuxOf(c, i)
+        if aux != NO_VAL && slotAuxTypeOf(c, i) == c.flow.gammaSeq && c.slots.slotPtrTy.asSlice()[i.toUsize()] == curRegion(c) {
+            return withSym(valEId(ty, aux, decl), sym)
+        }
+        if aux != NO_VAL {
+            const sp = slotPtrFor(inout m, inout c, i)
+            return withSym(placeEId(ty, memLoad(inout m, inout c, sp, ty), sp, ty, true, decl), sym)
+        }
+    }
+    if kind == SK_AGGREGATE || kind == SK_ARRAY {
+        const isMut = ptrIsMut(m, valueType(m, p))
+        return withSym(placeEId(ty, p, p, ty, isMut, decl), sym)
+    }
+    if kind == SK_SLICE {
+        const slTy = slotAuxTypeOf(c, i)
+        const ptr = memLoad(inout m, inout c, p, ty)
+        const len = memLoad(inout m, inout c, slotAuxOf(c, i), usizeOf(c))
+        const v = sliceMake(
+            inout m,
+            inout c,
+            ptr,
+            len,
+            sliceElemOf(m, slTy),
+            sliceIsMut(m, slTy)
+        )
+        return withSym(valEId(slTy, v, decl), sym)
+    }
+    if kind == SK_OPTION || kind == SK_OPT_AGG {
+        const inner = slotAuxTypeOf(c, i)
+        const flag = memLoad(inout m, inout c, p, boolOf(c))
+        const optTy = internOption(inout m, inner)
+        const st0 = c.flow.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const payload = memLoad(inout m, inout c, slotAuxOf(c, i), inner)
+        const someV = optionSome(inout m, inout c, payload, inner)
+        setResults2(inout m, thenReg, someV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        const noneV = optionNone(inout m, inout c, inner)
+        setResults2(inout m, elseReg, noneV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const g = gammaTy(inout m, inout c, flag, st0, thenReg, elseReg, optTy)
+        c.flow.state = valOf(inout m, g, 1)
+        return withSym(valEId(optTy, valOf(inout m, g, 0), decl), sym)
+    }
+    return withSym(
+        placeEId(ty, memLoad(inout m, inout c, p, ty), p, ty, true, decl),
+        sym
+    )
+}
+
+// Writes an expression into a declared local, decomposing a slice or an option
+// into its components on the way in (memory.rs:162-183).
+export func slotStoreE(inout m: KirModule, inout c: LCtx, i: u32, e: EVal) ! Alloc {
+    const kind = slotKindOf(c, i)
+    const p = slotPtrFor(inout m, inout c, i)
+    if kind == SK_SSA {
+        if e.v == NO_VAL {
+            return
+        }
+        const sp = slotPtrFor(inout m, inout c, i)
+        memStore(
+            inout m,
+            inout c,
+            sp,
+            coerce(inout m, inout c, e, elemTy(c, i))
+        )
+        return
+    }
+    if kind == SK_AGGREGATE || kind == SK_ARRAY {
+        if e.v == NO_VAL {
+            return
+        }
+        let srcPtr = e.v
+        const dstPtrTy = valueType(m, p)
+        if valueType(m, srcPtr) != dstPtrTy {
+            let casted2 = castPtr(inout m, inout c, srcPtr, dstPtrTy)
+            if casted2 != NO_VAL {
+                srcPtr = casted2
+            }
+        }
+        copyAggregate(inout m, inout c, p, srcPtr, elemTy(c, i))
+        return
+    }
+    if kind == SK_SLICE {
+        const slTy = slotAuxTypeOf(c, i)
+        const src = operandOf(inout m, inout c, e.v, slTy)
+        // The slot's pointer component has the declared slice's
+        // mutability, but the initializer slice may be mutable
+        // (arr[0..] into a `T[]` local): cast the pointer so the
+        // MemStore value type matches the slot element type.
+        let pv = slicePtr(inout m, inout c, src)
+        let wantPtrTy = pointeeOf(m, valueType(m, p))
+        if wantPtrTy != NO_TY && valueType(m, pv) != wantPtrTy {
+            let casted = castPtr(inout m, inout c, pv, wantPtrTy)
+            if casted != NO_VAL {
+                pv = casted
+            }
+        }
+        memStore(inout m, inout c, p, pv)
+        memStore(
+            inout m,
+            inout c,
+            slotAuxOf(c, i),
+            sliceLen(inout m, inout c, src)
+        )
+        return
+    }
+    if kind == SK_OPTION || kind == SK_OPT_AGG {
+        const inner = slotAuxTypeOf(c, i)
+        const optTy = internOption(inout m, inner) // An initializer may already be an option (call result) or a bare
+        // payload / null literal; only the first shape is stored as-is.
+        let src = e.v
+        if e.v == NO_VAL && e.lit == LIT_NONE {
+            src = optionNone(inout m, inout c, inner)
+        } else if e.ty == NO_TY || typeTagOf(m, e.ty) != KTY_OPTION {
+            src = optionSome(
+                inout m,
+                inout c,
+                coerce(inout m, inout c, e, inner),
+                inner
+            )
+        } else {
+            src = operandOf(inout m, inout c, src, optTy)
+        }
+        const on = optionIsSome(inout m, inout c, src)
+        memStore(inout m, inout c, p, on)
+        const st0 = c.flow.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        memStore(
+            inout m,
+            inout c,
+            slotAuxOf(c, i),
+            optionUnwrap(inout m, inout c, src)
+        )
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.flow.state = valOf(inout m, g, 1)
+        return
+    }
+    memStore(
+        inout m,
+        inout c,
+        p,
+        coerce(inout m, inout c, e, elemTy(c, i))
+    )
+}
+
+export func stackSlot(inout m: KirModule, inout c: LCtx, ty: u32): u32 ! Alloc {
+    if ty == NO_TY || ty == voidOf(c) {
+        return NO_VAL
+    }
+    const saved = c.flow.hoist
+    c.flow.hoist = FRAG_HOIST
+    const ptrTy = internPtr(inout m, ty, true)
+    const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
+    c.flow.hoist = saved
+    return valOf(inout m, n, 0)
+}
+
+export func storePlace(inout m: KirModule, inout c: LCtx, dst: EVal, src: EVal) ! Alloc {
+    if dst.ptr == NO_VAL || dst.placeTy == NO_TY {
+        return
+    }
+    if isAggregateKir(m, dst.placeTy) || typeTagOf(m, dst.placeTy) == KTY_ARRAY {
+        if src.v == NO_VAL {
+            return
+        }
+        copyAggregate(inout m, inout c, dst.ptr, src.v, dst.placeTy)
+        return
+    }
+    if placeIsPackedField(m, c, dst) {
+        memStoreUnaligned(
+            inout m,
+            inout c,
+            dst.ptr,
+            coerce(inout m, inout c, src, dst.placeTy)
+        )
+        return
+    }
+    memStore(
+        inout m,
+        inout c,
+        dst.ptr,
+        coerce(inout m, inout c, src, dst.placeTy)
+    )
+}
+
+export func storeSlotIdx(inout m: KirModule, inout c: LCtx, i: u32, v: u32) ! Alloc {
+    const ty = elemTy(c, i)
+    const p = slotPtrFor(inout m, inout c, i)
+    if ty == NO_TY {
+        return
+    }
+    memStore(inout m, inout c, p, v)
+}
+
+export func thetaState(
+    inout m: KirModule,
+    inout c: LCtx,
+    init0: u32,
+    body: u32,
+    contIdx: u32
+): u32 ! Alloc {
+    return emitTheta(inout m, inout c, init0, body, contIdx, c.types.kState, NO_TY)
+}
