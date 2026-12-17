@@ -717,6 +717,7 @@ export class List<T> {
 
     destroy {
         if this.cap > 0 && this.count <= this.cap {
+            dropRange<T>(this.ptr, this.count)
             this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap)) catch (e) => trapAllocErr(e)
             this.ptr = List<T>.sentinel()
             this.count = 0
@@ -726,6 +727,7 @@ export class List<T> {
 
     export move func free() {
         if this.cap > 0 {
+            dropRange<T>(this.ptr, this.count)
             this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap)) catch (e) => trapAllocErr(e)
             this.ptr = List<T>.sentinel()
             this.count = 0
@@ -743,11 +745,28 @@ export class UnmanagedList<T> {
     private ptr: T*
     private count: usize
     private cap: usize
+    private alloc: ArenaAlloc
 
     static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
 
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
+
     export static func new(): UnmanagedList<T> {
         return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0 }
+    }
+
+    export static func tryWithCapacityIn(cap: usize, inout alloc: ArenaAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
+        if cap == 0 {
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: alloc }
+        }
+        const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
+        const rawPtr = try alloc.allocate(layout)
+        const p = raw { ptrCast<T>(rawPtr) }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: alloc }
+    }
+
+    export static func withCapacityIn(cap: usize, inout alloc: ArenaAlloc): UnmanagedList<T> uses { Alloc.Frame } {
+        return UnmanagedList<T>.tryWithCapacityIn(cap, inout alloc) catch (e) => trapAllocErr(e)
     }
 
     @inline(.always)
@@ -755,6 +774,39 @@ export class UnmanagedList<T> {
 
     @inline(.always)
     export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.count) }
+
+    @inline(.always)
+    export func bufPtr(): T* => this.ptr
+
+    // Push through the stored arena allocator (set by
+    // `withCapacityIn` or the first `pushIn`).
+    export inout func tryGrowArena(newCap: usize) ! AllocErr uses { Alloc.Frame } {
+        const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
+        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = newCap
+    }
+
+    export inout func push(val: T) uses { Alloc.Frame } {
+        if this.count == this.cap {
+            const newCap: usize = if this.cap == 0 {
+                UNMANAGED_INIT_CAP
+            } else {
+                this.cap * 2
+            }
+            this.tryGrowArena(newCap) catch (e) => trapAllocErr(e)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), val)
+        }
+        this.count += 1
+    }
 
     export inout func clear() {
         dropRange<T>(this.ptr, this.count)
@@ -769,6 +821,7 @@ export class UnmanagedList<T> {
     }
 
     export inout func pushIn(inout arena: Arena, val: T): bool uses { Alloc.Frame } forbids { Unbounded } {
+        this.alloc = ArenaAlloc { arena: arena }
         if this.count == this.cap {
             const newCap: usize = if this.cap == 0 {
                 UNMANAGED_INIT_CAP
