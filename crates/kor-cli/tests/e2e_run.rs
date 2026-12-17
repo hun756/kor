@@ -1492,7 +1492,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 159 after the Sprint 57 monolith split (v0.1.2): the kir/ctrl,
     // sema/body, parser, opt, emit, loader, LSP, ctx and main modules were
     // split into focused files, all listed in kor.ws.
-    assert_eq!(ws_tokens.get(2), Some(&"159"), "{ws_stdout}");
+    // 161 after Sprint 58 (v0.1.3): std.alloc and std.list_sort joined
+    // the std layer for the checked allocator policy and introsort.
+    assert_eq!(ws_tokens.get(2), Some(&"161"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1647,8 +1649,9 @@ fn checks_workspaces_with_kor1_sema() {
     // is one of the loaded set; 66 since app.loader imports ws.pkg for
     // kor.pkg manifests in Sprint 53; 69 since syntax.doc and
     // app.doc/app.lsp_snapshot joined for v0.0.9 kor doc + LSP v2;
-    // 156 after the Sprint 57 v0.1.2 monolith split into focused modules.)
-    assert_eq!(tokens.get(1), Some(&"156"), "{stdout}");
+    // 156 after the Sprint 57 v0.1.2 monolith split into focused modules;
+    // 158 after Sprint 58 (v0.1.3): std.alloc and std.list_sort joined.)
+    assert_eq!(tokens.get(1), Some(&"158"), "{stdout}");
     assert!(
         tokens
             .get(2)
