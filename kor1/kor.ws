@@ -24,7 +24,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body", "sema.derive", "sema.scan_extra", "sema.scan_attrs", "sema.scan_types", "sema.scan_meta", "sema.scan_decl", "sema.scan_spec"]
+        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body", "sema.derive", "sema.scan_extra", "sema.scan_attrs", "sema.scan_types", "sema.scan_meta", "sema.scan_decl", "sema.scan_spec", "sema.check_top"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
