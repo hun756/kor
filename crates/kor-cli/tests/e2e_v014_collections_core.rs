@@ -406,7 +406,10 @@ fn list_private_encapsulation_zero_legacy_and_no_raw_drain_guard() {
         list_body.push_str(line);
         list_body.push('\n');
     }
-    assert!(in_list && !list_body.is_empty(), "List class body not found");
+    assert!(
+        in_list && !list_body.is_empty(),
+        "List class body not found"
+    );
     let list_body = list_body.as_str();
     assert!(
         list_body.contains("private ptr: T*"),
