@@ -40,6 +40,14 @@ export meta const KBC_CAP_MANIFEST_LEN: usize = 8
 
 export meta const KBC_PROOF_CERTS_LEN: usize = 24
 
+meta const KBC_BODY_CAP_PER_NODE: usize = 20
+
+meta const KBC_BODY_CAP_MIN: usize = 65536
+
+meta const KBC_OP_FIELDS_MAX: usize = 21
+
+meta const KBC_LIST_MAX_BYTES: usize = 10
+
 export meta const KBC_ALIGN: usize = 8
 
 meta const B3_CHUNK_START: u32 = 1
@@ -117,20 +125,37 @@ export linear class ByteBufWriter {
         if this.len == this.cap {
             this.ensureCap(this.len + 1)
         }
+        const at = this.len
         raw {
-            ptrWrite(ptrAdd(this.ptr, this.len), (v & 0xFF).toU8())
+            ptrWrite(ptrAdd(this.ptr, at), (v & 0xFF).toU8())
         }
-        this.len += 1
+        this.len = at + 1
     }
     export inout func writeU16Le(v: u32) ! Alloc {
-        this.writeU8(v)
-        this.writeU8(v >> 8)
+        const at = this.len
+        if at + 2 > this.cap {
+            this.ensureCap(at + 2)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, at), (v & 0xFF).toU8())
+            ptrWrite(ptrAdd(this.ptr, at + 1), ((v >> 8) & 0xFF).toU8())
+        }
+        this.len = at + 2
     }
     export inout func writeU32Le(v: u32) ! Alloc {
-        this.writeU8(v)
-        this.writeU8(v >> 8)
-        this.writeU8(v >> 16)
-        this.writeU8(v >> 24)
+        // Sprint 56: one capacity check + direct byte stores (was four
+        // writeU8 calls, each re-checking capacity).
+        const at = this.len
+        if at + 4 > this.cap {
+            this.ensureCap(at + 4)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, at), (v & 0xFF).toU8())
+            ptrWrite(ptrAdd(this.ptr, at + 1), ((v >> 8) & 0xFF).toU8())
+            ptrWrite(ptrAdd(this.ptr, at + 2), ((v >> 16) & 0xFF).toU8())
+            ptrWrite(ptrAdd(this.ptr, at + 3), (v >> 24).toU8())
+        }
+        this.len = at + 4
     }
     export inout func writeU64Le(v: u64) ! Alloc {
         const lo = (v & 0xFFFFFFFF).toU32()
@@ -229,6 +254,96 @@ export linear class ByteBufWriter {
             }
         }
     }
+    // Sprint 56 perf: encode op byte + up to four uleb32 operands in one
+    // capacity check and one direct-store scan (no per-field writer calls).
+    export inout func writeOpFieldsV3(op: u32, a: u32, b: u32, c: u32, d: u32, count: u32) ! Alloc {
+        const at0 = this.len
+        if at0 + KBC_OP_FIELDS_MAX > this.cap {
+            this.ensureCap(at0 + KBC_OP_FIELDS_MAX)
+        }
+        let at = at0
+        raw {
+            ptrWrite(ptrAdd(this.ptr, at), op.toU8())
+        }
+        at += 1
+        if count >= 1 {
+            let x = a
+            loop {
+                const byte = x & 0x7F
+                x = x >> 7
+                if x != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+        }
+        if count >= 2 {
+            let x = b
+            loop {
+                const byte = x & 0x7F
+                x = x >> 7
+                if x != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+        }
+        if count >= 3 {
+            let x = c
+            loop {
+                const byte = x & 0x7F
+                x = x >> 7
+                if x != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+        }
+        if count >= 4 {
+            let x = d
+            loop {
+                const byte = x & 0x7F
+                x = x >> 7
+                if x != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+        }
+        this.len = at
+    }
     export inout func writeOptIdV3(v: u32) ! Alloc {
         if v == 0xFFFFFFFF {
             this.writeUleb32(0)
@@ -236,27 +351,148 @@ export linear class ByteBufWriter {
             this.writeUleb32(v + 1)
         }
     }
+    // Sprint 56 perf: caller-proven consecutive id list [first .. first+count).
+    export inout func writeConsecListV3(count: u32, first: u32) ! Alloc {
+        const at0 = this.len
+        if at0 + KBC_LIST_MAX_BYTES > this.cap {
+            this.ensureCap(at0 + KBC_LIST_MAX_BYTES)
+        }
+        let at = at0
+        if count == 0 {
+            raw {
+                ptrWrite(ptrAdd(this.ptr, at), 0.toU8())
+            }
+            this.len = at + 1
+            return
+        }
+        let x0 = (count << 1) | 1
+        loop {
+            const byte = x0 & 0x7F
+            x0 = x0 >> 7
+            if x0 != 0 {
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                }
+                at += 1
+            } else {
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                }
+                at += 1
+                break
+            }
+        }
+        let x1 = first
+        loop {
+            const byte = x1 & 0x7F
+            x1 = x1 >> 7
+            if x1 != 0 {
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                }
+                at += 1
+            } else {
+                raw {
+                    ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                }
+                at += 1
+                break
+            }
+        }
+        this.len = at
+    }
     export inout func writeIdListV3(src: List<u32>, start: u32, count: u32) ! Alloc {
         const sl = src.asSlice()
         const base = start.toUsize()
+        const cnt = count.toUsize()
         let consec = true
         let i: usize = 1
-        while i < count.toUsize() {
+        while i < cnt {
             if sl[base + i].toU64() != sl[base + i - 1].toU64() + 1 {
                 consec = false
                 break
             }
             i += 1
         }
+        let need = cnt * 5 + KBC_LIST_MAX_BYTES
+        if this.len + need > this.cap {
+            this.ensureCap(this.len + need)
+        }
+        let at = this.len
         if count > 0 && consec {
-            this.writeUleb32((count << 1) | 1)
-            this.writeUleb32(sl[base])
+            let xa = (count << 1) | 1
+            loop {
+                const byte = xa & 0x7F
+                xa = xa >> 7
+                if xa != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+            let xb = sl[base]
+            loop {
+                const byte = xb & 0x7F
+                xb = xb >> 7
+                if xb != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
         } else {
-            this.writeUleb32(count << 1)
-            for k in 0..count.toUsize() {
-                this.writeUleb32(sl[base + k])
+            let xc = count << 1
+            loop {
+                const byte = xc & 0x7F
+                xc = xc >> 7
+                if xc != 0 {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                    }
+                    at += 1
+                } else {
+                    raw {
+                        ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                    }
+                    at += 1
+                    break
+                }
+            }
+            for k in 0..cnt {
+                let xv = sl[base + k]
+                loop {
+                    const byte = xv & 0x7F
+                    xv = xv >> 7
+                    if xv != 0 {
+                        raw {
+                            ptrWrite(ptrAdd(this.ptr, at), (byte | 0x80).toU8())
+                        }
+                        at += 1
+                    } else {
+                        raw {
+                            ptrWrite(ptrAdd(this.ptr, at), byte.toU8())
+                        }
+                        at += 1
+                        break
+                    }
+                }
             }
         }
+        this.len = at
     }
     export inout func writeConstIntV3(lo: u64, hi: u64) ! Alloc {
         const neg: bool = hi == 0xFFFFFFFFFFFFFFFF
@@ -1199,29 +1435,142 @@ func writeTypeV3(
 }
 
 func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
-    w.writeU8(n.op)
-    switch n.op {
+    // Sprint 56 perf: hot ops take a shallow if cascade into the combined
+    // writer instead of walking the full pattern-switch arm chain per node.
+    const op = n.op
+    if op >= 3 && op <= 17 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 22 || op == 76 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 23 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.v3, 0, 3)
+        return
+    }
+    if op == 18 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        w.writeIdListV3(m.nodeOperands, n.list2Start, n.list2Count)
+        return
+    }
+    if op == 0 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeConstIntV3(n.lo, n.hi)
+        return
+    }
+    if op == 20 || op == 62 || op == 80 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        return
+    }
+    if op == 21 || op == 24 || op == 25 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 46 || op == 47 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 27 {
+        w.writeOpFieldsV3(op, n.v1, n.imm1, n.imm2, 0, 3)
+        return
+    }
+    if op == 45 || op == 75 || op == 77 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.v3, 0, 3)
+        return
+    }
+    if op == 1 {
+        w.writeOpFieldsV3(op, if n.flag {
+                1
+            } else {
+                0
+            }, 0, 0, 0, 1)
+        return
+    }
+    if op == 28 || op == 29 || op == 31 || op == 35 || op == 44 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 39 && op <= 42 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 48 && op <= 51 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 52 || op == 59 || op == 60 || op == 71 || op == 78 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 53 && op <= 58 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 61 {
+        w.writeOpFieldsV3(op, n.v1, n.imm1, n.imm2, n.imm3, 4)
+        return
+    }
+    if op >= 63 && op <= 65 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 66 && op <= 70 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 72 || op == 73 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 32 && op <= 34 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 36 && op <= 38 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 26 {
+        w.writeOpFieldsV3(op, n.imm1, 0, 0, 0, 1)
+        return
+    }
+    if op == 43 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.imm1, 0, 3)
+        return
+    }
+    switch op {
         0 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeConstIntV3(n.lo, n.hi)
         }
         1 => {
-            w.writeU8(if n.flag {
+            w.writeOpFieldsV3(n.op, if n.flag {
                     1
                 } else {
                     0
-                })
+                }, 0, 0, 0, 1)
         }
         2 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeU64Le(n.lo)
         }
         18 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
             w.writeIdListV3(m.nodeOperands, n.list2Start, n.list2Count)
         }
         19 => {
+            w.writeU8(n.op)
             w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.imm1)
@@ -1229,46 +1578,39 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
         20,
         62,
         80 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
         }
         79 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.v2)
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, 0, 0, 2)
             w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
         }
         26 => {
-            w.writeUleb32(n.imm1)
+            w.writeOpFieldsV3(n.op, n.imm1, 0, 0, 0, 1)
         }
         27 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.imm1)
-            w.writeUleb32(n.imm2)
+            w.writeOpFieldsV3(n.op, n.v1, n.imm1, n.imm2, 0, 3)
         }
         43 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.v2)
-            w.writeUleb32(n.imm1)
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, n.imm1, 0, 3)
         }
         23,
         45,
         75,
         77 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.v2)
-            w.writeUleb32(n.v3)
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, n.v3, 0, 3)
         }
         30 => {
+            w.writeU8(n.op)
             w.writeOptIdV3(n.v1)
             w.writeUleb32(n.v2)
         }
         61 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.imm1)
-            w.writeUleb32(n.imm2)
-            w.writeUleb32(n.imm3)
+            w.writeOpFieldsV3(n.op, n.v1, n.imm1, n.imm2, n.imm3, 4)
         }
         74 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
@@ -1298,7 +1640,7 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
         65,
         71,
         78 => {
-            w.writeUleb32(n.v1)
+            w.writeOpFieldsV3(n.op, n.v1, 0, 0, 0, 1)
         }
         3,
         4,
@@ -1343,21 +1685,23 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
         70,
         72,
         73 => {
-            w.writeUleb32(n.v1)
-            w.writeUleb32(n.v2)
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, 0, 0, 2)
         }
         81 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeU8(n.imm1)
         }
         82 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
             w.writeU8(n.imm1)
         }
         83 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
@@ -1365,6 +1709,7 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
             w.writeU8(n.imm2)
         }
         84 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
@@ -1372,14 +1717,17 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
             w.writeU8(n.imm1)
         }
         85 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeU8(n.imm1)
         }
         86 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
         }
         87 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
@@ -1390,6 +1738,7 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
                 })
         }
         88 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
@@ -1400,48 +1749,58 @@ func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
                 })
         }
         89 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeU8(n.imm1)
         }
         90 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeU8(n.imm1)
         }
         91 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
         }
         92 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeU8(n.imm1)
         }
         93 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb32(n.v3)
         }
         94 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeU8(n.imm1)
         }
         95 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeU8(n.imm1)
         }
         96 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeUleb32(n.v2)
             w.writeUleb64(n.lo)
             w.writeUleb64(n.hi)
         }
         97 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
         }
         98 => {
+            w.writeU8(n.op)
             w.writeUleb32(n.v1)
             w.writeU8(n.imm1)
         }
@@ -1471,14 +1830,29 @@ func encodeOmegaV3(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! A
     for i in 0..m.nodeCount() {
         const node = nodes[i]
         writeOpV3(inout w, node, m)
-        w.writeIdListV3(m.nodeResults, node.resultStart, node.resultCount)
+        if node.resultCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstRes = m.nodeResults.asSlice()[node.resultStart.toUsize()]
+            w.writeConsecListV3(node.resultCount, firstRes)
+        }
     }
     w.writeUleb32(m.regionCount().toU32())
     const regions = m.regions.asSlice()
     for i in 0..m.regionCount() {
         const r = regions[i]
-        w.writeIdListV3(m.regionParams, r.paramStart, r.paramCount)
-        w.writeIdListV3(m.regionNodes, r.nodeStart, r.nodeCount)
+        if r.paramCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstParam = m.regionParams.asSlice()[r.paramStart.toUsize()]
+            w.writeConsecListV3(r.paramCount, firstParam)
+        }
+        if r.nodeCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstNode = m.regionNodes.asSlice()[r.nodeStart.toUsize()]
+            w.writeConsecListV3(r.nodeCount, firstNode)
+        }
         w.writeIdListV3(m.regionResults, r.resultStart, r.resultCount)
     }
     w.writeUleb32(m.lambdaCount().toU32())
@@ -1728,7 +2102,7 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
         (move cap).free()
     }
     cap.writeU64Le(allowedCapMask)
-    let body = ByteBufWriter.withCapacity(256)
+    let body = ByteBufWriter.withCapacity(m.nodeCount() * KBC_BODY_CAP_PER_NODE + KBC_BODY_CAP_MIN)
     defer {
         (move body).free()
     }
@@ -1742,7 +2116,7 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     proof.writeU32Le(m.nodeCount().toU32())
     proof.writeU32Le(m.regionCount().toU32())
     proof.writeU64Le(m.capMask)
-    let rodata = ByteBufWriter.new()
+    let rodata = ByteBufWriter.withCapacity(m.deltaBytes.len() + KBC_BODY_CAP_MIN)
     defer {
         (move rodata).free()
     }
@@ -1750,7 +2124,7 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     if hasDeltas {
         encodeDeltasV3(inout rodata, m, interner)
     }
-    let ext = ByteBufWriter.new()
+    let ext = ByteBufWriter.withCapacity(m.deltaRelocOff.len() * 4 + KBC_BODY_CAP_MIN)
     defer {
         (move ext).free()
     }

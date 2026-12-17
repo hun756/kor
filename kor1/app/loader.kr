@@ -12,7 +12,7 @@ import std.str { StrBuf, startsWith, strEq }
 import std.path { join, normalize }
 import hir.lower { lowerToHir }
 import hir.types { HirItemKind }
-import ws.manifest { WsManifest, parseWorkspace }
+import ws.manifest { WsManifest, parseWorkspace, globMatch }
 import ws.pkg { PkgManifest, parsePackage }
 import sema.model { SemaProgram }
 import sema.ty { TY_NONE, TY_UNKNOWN, TyKind }
@@ -50,7 +50,8 @@ import kir.encode {
     encodeKbc3
 }
 import kir.opt {
-    optimizeKirModule
+    optimizeKirModule,
+    releaseOptimizeKirModule
 }
 import bind.kabi { buildKabiModel }
 import bind.thunk { genThunkSource, kabiModelHasExports }
@@ -2691,6 +2692,204 @@ export func runPkgArgs(args: Str[]): i32 ! Alloc + Fs + Io {
     }
 }
 
+// Sprint 56 Faz 0: origin-based platform detection. A module is a built-in
+// platform module iff its source file lives under the shipped kor1/std or
+// kor1/sys roots — never by module-name prefix alone (a user module named
+// std.* must not inherit platform trust).
+func pathHasSegment(path: Str, needle: Str): bool {
+    if needle.len == 0 || needle.len > path.len {
+        return false
+    }
+    for i in 0..path.len - needle.len + 1 {
+        if startsWith(path.bytes[i..i + needle.len], needle) {
+            return true
+        }
+    }
+    return false
+}
+
+func normalizePlatformPath(path: Str): String ! Alloc {
+    let norm = String.new()
+    for i in 0..path.len {
+        const b = path.bytes[i]
+        if b == b'\\' {
+            norm.appendByte(b'/')
+        } else {
+            norm.appendByte(b)
+        }
+    }
+    return norm
+}
+
+func isBuiltinPlatformPath(path: Str): bool ! Alloc {
+    // Normalize separators: absolute Windows entries build db paths as
+    // `<backslash-root>/<slash-rel>` so mixed forms must match too.
+    let norm = normalizePlatformPath(path)
+    defer {
+        (move norm).free()
+    }
+    const p = norm.asStr()
+    if startsWith(p, "kor1/std/") || startsWith(p, "kor1/sys/") {
+        return true
+    }
+    return pathHasSegment(p, "/kor1/std/") || pathHasSegment(p, "/kor1/sys/")
+}
+
+func isVendoredPlatformSource(
+    path: Str,
+    modName: Str,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    interner: Interner
+): bool ! Alloc + Fs {
+    let norm = normalizePlatformPath(path)
+    defer {
+        (move norm).free()
+    }
+    const np = norm.asStr()
+    if root.len > 0 {
+        let pkgManifest = String.new()
+        defer {
+            (move pkgManifest).free()
+        }
+        pkgManifest.appendBytes(root)
+        pkgManifest.appendBytes("/kor.pkg")
+        if fileExists(pkgManifest.asStr()) {
+            return false
+        }
+        let wsManifest = String.new()
+        defer {
+            (move wsManifest).free()
+        }
+        wsManifest.appendBytes(root)
+        wsManifest.appendBytes("/kor.ws")
+        if fileExists(wsManifest.asStr()) {
+            // Legacy kor.ws workspaces may vendor their platform layers, but
+            // only modules explicitly declared under a sys/std layer.
+            for li in 0..ws.layers.len() {
+                const layer = ws.layers.asSlice()[li]
+                const lname = interner.resolve(layer.nameSym)
+                if !strEq(lname, "sys") && !strEq(lname, "std") {
+                    continue
+                }
+                for mi in 0..layer.modCount {
+                    const patSym = ws.modules.asSlice()[layer.modStart + mi]
+                    if globMatch(interner.resolve(patSym), modName) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+    // Manifest-less legacy corpus fixtures keep their self-contained sys/std
+    // copies beside the entry file at the canonical module path.
+    let rel = String.new()
+    defer {
+        (move rel).free()
+    }
+    for i in 0..modName.len {
+        const b = modName.bytes[i]
+        if b == b'.' {
+            rel.appendByte(b'/')
+        } else {
+            rel.appendByte(b)
+        }
+    }
+    rel.appendBytes(".kr")
+    let expected = normalizePlatformPath(entryDir)
+    defer {
+        (move expected).free()
+    }
+    expected.appendByte(b'/')
+    expected.appendBytes(rel.asStr())
+    return strEq(np, expected.asStr())
+}
+
+func isBuiltinPlatformModule(
+    db: QueryDb,
+    modIdx: u32,
+    modName: Str,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    interner: Interner
+): bool ! Alloc + Fs {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        if db.slotAt(fid).modIdx == modIdx {
+            const path = db.pathSlice(fid)
+            if isBuiltinPlatformPath(path) {
+                return true
+            }
+            return isVendoredPlatformSource(path, modName, root, entryDir, inout ws, interner)
+        }
+    }
+    return false
+}
+
+// Reserved platform namespaces: user code and third-party kor.pkg
+// dependencies may not declare module std.* / sys.* outside the built-in
+// stdlib roots. Violations are E0572 (SupplyChainCapabilityBreach).
+func checkReservedNamespaces(
+    prog: SemaProgram,
+    db: QueryDb,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc + Fs {
+    const mods = prog.modules.asSlice()
+    for mi in 0..mods.len() {
+        const mm = mods[mi]
+        let name: Str = interner.resolve(mm.modSym)
+        let prefix: Str = ""
+        if strEq(name, "std") || startsWith(name, "std.") {
+            prefix = "std"
+        } else if strEq(name, "sys") || startsWith(name, "sys.") {
+            prefix = "sys"
+        }
+        if prefix.len == 0 {
+            continue
+        }
+        if isBuiltinPlatformModule(db, mi.toU32(), name, root, entryDir, inout ws, interner) {
+            continue
+        }
+        let tokStart: usize = 0
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            if db.slotAt(fid).modIdx != mi.toU32() {
+                continue
+            }
+            const nodes0 = db.nodeSlice(fid)
+            const toks0 = db.tokSlice(fid)
+            for ni in 0..nodes0.len {
+                if nodes0[ni].kind == NodeKind.ModuleDecl && nodes0[ni].firstTok < toks0.len {
+                    tokStart = toks0[nodes0[ni].firstTok].start
+                    break
+                }
+            }
+            break
+        }
+        let msg = String.new()
+        msg.appendBytes("reserved platform namespace '")
+        msg.appendBytes(prefix)
+        msg.appendBytes(".*' cannot be declared outside built-in stdlib")
+        let msym = interner.intern(msg.asStr())
+        (move msg).free()
+        diags.push(SemaDiag {
+                msgSym: msym,
+                kind: .CeilingViolation,
+                modSym: mm.modSym,
+                subjectSym: mm.modSym,
+                tokStart: tokStart,
+                tokLen: 0
+            })
+    }
+}
+
 func checkPipeline(
     entryPath: Str,
     overlays: OverlaySet,
@@ -2768,6 +2967,8 @@ func checkPipeline(
     let ct1 = kor1Now(chkTiming)
     parseFailedOut = parseFailed
     if !parseFailed {
+        // Sprint 56 Faz 0: reserved std.*/sys.* namespace lock (E0572).
+        checkReservedNamespaces(prog, db, root, entryDir, inout ws, inout interner, inout diags)
         // Sprint 46: capture v2 declarations before checkWorkspace so
         // legacy transitive-effect propagation already sees fxFlags
         // (fxLegacyGain exclusion); body-pass capture stays as the
@@ -2932,6 +3133,18 @@ export func runAuditCommand(
     let auditDiags = checkWithOverlays(path, overlays, inout prog, inout db, inout interner)
     defer {
         (move auditDiags).free()
+    }
+    // Sprint 56 Faz 0: reserved-namespace spoofs (E0572) fail the audit
+    // outright instead of being silently counted as platform modules.
+    let hasCeilingBreach = false
+    for ai in 0..auditDiags.len() {
+        if strEq(diagCode(auditDiags.asSlice()[ai].kind), "E0572") {
+            hasCeilingBreach = true
+        }
+    }
+    if hasCeilingBreach {
+        printDiagLines(inout interner, auditDiags, "KOR1_AUDIT_DIAG")
+        return 1
     }
     return auditExecute(inout prog, db, auditRoot.asStr(), inout interner, json, denyUntrusted, diffPath)
 }
@@ -3174,6 +3387,9 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     let wsms: i64 = 0
     let bodyMs: i64 = 0
     if !parseFailed {
+        // Sprint 56 Faz 0: reserved std.*/sys.* namespace lock (E0572) must
+        // gate emit/build/run too, not just check/audit.
+        checkReservedNamespaces(prog, db, root, entryDir, inout ws, inout interner, inout diags)
         let tFx0 = kor1Now(timing)
         for fi in 0..db.fileCount() {
             const fid = FileId { raw: fi.toU32() }
@@ -3322,7 +3538,13 @@ export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<
     // now-Moved ctx. Fold kirMod + bytes cleanup into a single defer after ctx.
     let kirMod: KirModule = finishWorkspaceKir(move ctx)
     let t3 = kor1Now(timing)
-    const optKir: KirModule = optimizeKirModule(inout kirMod, inout interner)
+    let finalOpt: KirModule = optimizeKirModule(inout kirMod, inout interner)
+    if envIsSet("KOR_RELEASE") {
+        releaseOptimizeKirModule(inout finalOpt, inout interner)
+        const relOut: KirModule = optimizeKirModule(inout finalOpt, inout interner)
+        finalOpt = relOut
+    }
+    const optKir: KirModule = finalOpt
     let t4 = kor1Now(timing)
     const bytes = encodeKbc3(optKir, interner, KBC_ALLOW_ALL_CAPS)
     if timing {
