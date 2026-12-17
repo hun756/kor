@@ -4,7 +4,6 @@ module app.loader
 import sys.rt {
     Str,
     ENV_VALUE_CAP,
-    blake3Digest,
     cpuCount,
     envCopy,
     envIsSet,
@@ -18,7 +17,6 @@ import sys.fs {
     ByteBuf,
     fileExists,
     isDir,
-    listKrFiles,
     makeDirs,
     readFile,
     writeFile
@@ -31,7 +29,6 @@ import std.string { String }
 import std.str { StrBuf, startsWith, strEq }
 import std.path { join, normalize }
 import hir.lower { lowerToHir }
-import hir.types { HirItemKind }
 import ws.manifest { WsManifest, parseWorkspace, globMatch }
 import ws.pkg { PkgManifest, parsePackage }
 import sema.model { SemaProgram }
@@ -43,10 +40,8 @@ import sema.effects {
     runFxGates,
     fxCaptureModuleDecls,
     fxCaptureModuleBodies,
-    fxComputeInferred,
     pkgCeilEffOf,
-    pkgCeilPropOf,
-    effNameOfBit
+    pkgCeilPropOf
 }
 import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
 import sema.diag {
@@ -87,7 +82,6 @@ import kir.opt { optimizeKirModule }
 import kir.opt_release { releaseOptimizeKirModule }
 import bind.kabi { buildKabiModel }
 import bind.thunk { genThunkSource, kabiModelHasExports }
-import app.audit { auditExecute }
 
 // Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
 // passes u64::MAX). A pure scalar workspace carries capMask 0, so verify_module
@@ -95,7 +89,7 @@ import app.audit { auditExecute }
 // reference and immune to later capability bits.
 meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
 
-meta const PKG_SEP_BYTE: u8 = 46
+export meta const PKG_SEP_BYTE: u8 = 46
 
 // Sprint 35: in-memory file overlays for the LSP server. One byte
 // arena holds every key and text; lookups scan newest-first so a
@@ -260,7 +254,7 @@ export linear class CheckResult {
     }
 }
 
-func isPathSep(c: u8): bool => c == b'/' || c == b'\\'
+export func isPathSep(c: u8): bool => c == b'/' || c == b'\\'
 
 export func readIfExists(path: Str): ByteBuf ! Alloc + Fs {
     if !fileExists(path) {
@@ -281,7 +275,7 @@ func isWorkspaceEntry(entryPath: Str, hasWs: bool): bool {
     return strEq(entryPath[entryPath.len - 7..entryPath.len], "main.kr")
 }
 
-func dirOf(path: Str): Str {
+export func dirOf(path: Str): Str {
     let cut = path.len
     while cut > 0 {
         cut -= 1
@@ -333,69 +327,6 @@ export func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc 
         }
     }
     return false
-}
-
-// Sprint 40 Faz 0.2: workspace entry resolution for LSP/daemon opens.
-// Walks up from the file's directory (bounded by `rootBound`; empty
-// means unbounded) looking for a kor.ws manifest or a main.kr; the
-// first hit becomes the entry (main.kr preferred inside a manifest
-// root). Falls back to the file itself so a lone file is always
-// checked as its own entry — never silently skipped. Without this, a
-// sub-directory file (e.g. kor1/fmt/format.kr) locks the LSP entry to
-// the file itself and `isWorkspaceEntry` checks it as a lone module
-// with unresolved imports: body checks pass vacuously and no
-// diagnostics ever publish.
-export func resolveEntryPath(path: Str, rootBound: Str): List<u8> ! Alloc + Fs {
-    // Returns the entry path bytes by move (an `inout` out-list loses
-    // its pushes on the early returns below in this compiler).
-    let out = List<u8>.new()
-    let dir = dirOf(path)
-    loop {
-        if dir.len > 0 {
-            let probeWs = StrBuf.new()
-            defer {
-                (move probeWs).free()
-            }
-            probeWs.pushStr(dir)
-            probeWs.pushStr("/kor.ws")
-            let probeMain = StrBuf.new()
-            defer {
-                (move probeMain).free()
-            }
-            probeMain.pushStr(dir)
-            probeMain.pushStr("/main.kr")
-            if fileExists(probeWs.asStr()) {
-                if fileExists(probeMain.asStr()) {
-                    for i in 0..probeMain.len() {
-                        out.push(probeMain.asStr()[i])
-                    }
-                } else {
-                    for i in 0..path.len {
-                        out.push(path[i])
-                    }
-                }
-                return move out
-            }
-            if fileExists(probeMain.asStr()) {
-                for i in 0..probeMain.len() {
-                    out.push(probeMain.asStr()[i])
-                }
-                return move out
-            }
-        }
-        if rootBound.len > 0 && strEq(dir, rootBound) {
-            break
-        }
-        const parent = dirOf(dir)
-        if parent.len == 0 || strEq(parent, dir) {
-            break
-        }
-        dir = parent
-    }
-    for i in 0..path.len {
-        out.push(path[i])
-    }
-    return move out
 }
 
 func buildRelPath(modPath: Str, inout rel: StrBuf) ! Alloc {
@@ -628,7 +559,7 @@ func writeTimingLine(text: Str) ! Io {
 // 32C: when the KRI2 cache holds this path with a byte-identical
 // srcHash, the file replays from cache (`loadCachedFileInto`, token
 // syms re-interned in order) instead of re-lexing/re-parsing.
-func ingestCandidateDb(
+export func ingestCandidateDb(
     inout prog: SemaProgram,
     inout db: QueryDb,
     src: Str,
@@ -1474,7 +1405,7 @@ func loadWorkspaceIntoDbParallel(
     return parseFailed
 }
 
-func emptyKriCache(): KriCache {
+export func emptyKriCache(): KriCache {
     return KriCache {
         ok: false,
         manifestHash: List<u8>.new(),
@@ -1538,7 +1469,7 @@ func manifestHashOf(root: Str): List<u8> ! Alloc + Fs {
     return kriSrcHash(all.asSlice())
 }
 
-func cmpStrBytes(a: Str, b: Str): i32 {
+export func cmpStrBytes(a: Str, b: Str): i32 {
     let n = if a.len < b.len {
         a.len
     } else {
@@ -1736,7 +1667,7 @@ func writeKriCache(
 // signature is unchanged, files whose srcHash still matches a bodyClean
 // cache record skip body checking entirely (diagnostics identical by
 // construction: the file bytes are unchanged since the clean check).
-func checkDbBodies(
+export func checkDbBodies(
     inout prog: SemaProgram,
     db: QueryDb,
     inout interner: Interner,
@@ -1786,45 +1717,6 @@ func checkDbBodies(
     return checked
 }
 
-// Sprint 39 (Faz 1.2): single-module body recheck for the LSP
-// early-cutoff path. The caller has already established via
-// QueryDb.updateFileAndCutoff that the module's item-tree hash is
-// unchanged (body-only edit), so signatures in the snapshot prog
-// stay valid; only this module's bodies are rewalked.
-export func recheckOneModuleBodies(
-    inout prog: SemaProgram,
-    db: QueryDb,
-    inout interner: Interner,
-    fid: FileId
-): List<SemaDiag> ! Alloc {
-    let diags = List<SemaDiag>.new()
-    const slot = db.slotAt(fid)
-    if slot.modIdx == 0xFFFFFFFF {
-        return diags
-    }
-    let modSym = prog.modules.asSlice()[slot.modIdx.toUsize()].modSym
-    registerDerivesForModule(
-        inout prog,
-        db.srcSlice(fid),
-        db.tokSlice(fid),
-        db.nodeSlice(fid),
-        slot.modIdx,
-        modSym,
-        inout interner,
-        inout diags
-    )
-    checkModuleBodies(
-        db.srcSlice(fid),
-        db.tokSlice(fid),
-        db.nodeSlice(fid),
-        inout prog,
-        slot.modIdx,
-        inout interner,
-        inout diags
-    )
-    return diags
-}
-
 // Shared check pipeline behind runAndCheck and the LSP server's
 // overlay-aware recheck (Sprint 35). prog/db are caller-owned so the
 // server can keep them alive for hover/definition queries.
@@ -1832,16 +1724,16 @@ export func recheckOneModuleBodies(
 
 export meta const PKG_MAX_DEPTH: u32 = 32
 
-meta const PKG_PATH_SLASH: u8 = 47
-meta const PKG_LINE_LF: u8 = 10
-meta const PKG_SPACE_BYTE: u8 = 32
-meta const PKG_TAB_BYTE: u8 = 9
-meta const PKG_CR_BYTE: u8 = 13
-meta const PKG_EQ_BYTE: u8 = 61
-meta const PKG_QUOTE_BYTE: u8 = 34
-meta const PKG_DIGEST_LEN: usize = 32
-meta const PKG_NIBBLE_MASK: u8 = 15
-meta const PKG_HIGH_NIBBLE_SHIFT: u32 = 4
+export meta const PKG_PATH_SLASH: u8 = 47
+export meta const PKG_LINE_LF: u8 = 10
+export meta const PKG_SPACE_BYTE: u8 = 32
+export meta const PKG_TAB_BYTE: u8 = 9
+export meta const PKG_CR_BYTE: u8 = 13
+export meta const PKG_EQ_BYTE: u8 = 61
+export meta const PKG_QUOTE_BYTE: u8 = 34
+export meta const PKG_DIGEST_LEN: usize = 32
+export meta const PKG_NIBBLE_MASK: u8 = 15
+export meta const PKG_HIGH_NIBBLE_SHIFT: u32 = 4
 export meta const PKG_LIST_MIN_CAP: usize = 4
 meta const PKG_WALK_CAP: usize = 8
 export meta const PKG_DIAG_CAP: usize = 8
@@ -1902,7 +1794,7 @@ export func pkgPathIn(dir: Str, leaf: Str, inout out: StrBuf) ! Alloc {
     out.pushStr(leaf)
 }
 
-func readPkgManifest(
+export func readPkgManifest(
     dir: Str,
     inout interner: Interner,
     inout ok: bool
@@ -2201,7 +2093,7 @@ export func attachPkgCeils(inout ws: WsManifest, graph: PkgGraph) ! Alloc {
     }
 }
 
-func printDiagLines(inout interner: Interner, diags: List<SemaDiag>, tag: Str) ! Io {
+export func printDiagLines(inout interner: Interner, diags: List<SemaDiag>, tag: Str) ! Io {
     for i in 0..diags.len() {
         const d = diags.asSlice()[i]
         print(tag)
@@ -2218,308 +2110,19 @@ func printDiagLines(inout interner: Interner, diags: List<SemaDiag>, tag: Str) !
 
 // --- Sprint 53: kor pkg lock / verify ---
 
-meta const PKG_HEX_ZERO: u8 = 48
-meta const PKG_HEX_LETTER_BASE: u8 = 87
-meta const PKG_HEX_NIBBLE_LIMIT: u8 = 10
-meta const PKG_EFFECT_SLOTS: u32 = 16
+export meta const PKG_HEX_ZERO: u8 = 48
+export meta const PKG_HEX_LETTER_BASE: u8 = 87
+export meta const PKG_HEX_NIBBLE_LIMIT: u8 = 10
+export meta const PKG_EFFECT_SLOTS: u32 = 16
 
-func pkgHexNibble(nib: u8): u8 {
-    if nib < PKG_HEX_NIBBLE_LIMIT {
-        return PKG_HEX_ZERO + nib
-    }
-    return PKG_HEX_LETTER_BASE + nib
-}
-
-export func pkgSourceBlake3(depDir: Str): String ! Alloc + Fs {
-    let data = List<u8>.withCapacity(256)
-    defer {
-        (move data).free()
-    }
-    const listing = listKrFiles(depDir) catch ByteBuf.withLen(0)
-    defer {
-        (move listing).free()
-    }
-    const text = listing.asSlice()
-    let start: usize = 0
-    for i in 0..text.len + 1 {
-        if i == text.len || text[i] == PKG_LINE_LF {
-            if i > start {
-                const p = text[start..i]
-                let rel = p
-                if startsWith(p, depDir) && p.len > depDir.len && p[depDir.len] == PKG_PATH_SLASH {
-                    rel = p[depDir.len + 1..p.len]
-                }
-                const buf = readFile(p) catch ByteBuf.withLen(0)
-                defer {
-                    (move buf).free()
-                }
-                data.appendSlice(rel)
-                data.push(0)
-                data.appendSlice(buf.asSlice())
-                data.push(0)
-            }
-            start = i + 1
-        }
-    }
-    let out: u8[32] = [0; 32] // PKG_DIGEST_LEN; literal dim for kor1 KIR
-    blake3Digest(data.asSlice(), out[0..PKG_DIGEST_LEN])
-    let hex = String.new()
-    for bi in 0..PKG_DIGEST_LEN {
-        const v = out[bi]
-        hex.appendByte(pkgHexNibble((v >> PKG_HIGH_NIBBLE_SHIFT) & PKG_NIBBLE_MASK))
-        hex.appendByte(pkgHexNibble(v & PKG_NIBBLE_MASK))
-    }
-    return hex
-}
-
-func pkgModMatches(modName: Str, pkgName: Str): bool {
-    if pkgName.len == 0 || !startsWith(modName, pkgName) {
-        return false
-    }
-    if modName.len == pkgName.len {
-        return true
-    }
-    return modName[pkgName.len] == PKG_SEP_BYTE
-}
-
-export func pkgEffectsText(
-    prog: SemaProgram,
-    inout interner: Interner,
-    pkgNameSym: u32,
-    inferred: List<u64>
-): String ! Alloc {
-    const pname = interner.resolve(pkgNameSym)
-    const items = prog.items.asSlice()
-    const mods = prog.modules.asSlice()
-    let bits: u64 = 0
-    for i in 0..items.len {
-        const it = items[i]
-        if it.kind != HirItemKind.Func || it.modIdx.toUsize() >= mods.len {
-            continue
-        }
-        const mname = interner.resolve(mods[it.modIdx.toUsize()].modSym)
-        if pkgModMatches(mname, pname) && i < inferred.len() {
-            bits = bits | inferred.asSlice()[i]
-        }
-    }
-    let out = String.new()
-    out.appendBytes("[")
-    let first = true
-    let bit: u64 = 1
-    for _slot in 0..PKG_EFFECT_SLOTS {
-        if (bits & bit) != 0 {
-            if !first {
-                out.appendBytes(", ")
-            }
-            first = false
-            out.appendByte(PKG_QUOTE_BYTE)
-            out.appendBytes(effNameOfBit(bit))
-            out.appendByte(PKG_QUOTE_BYTE)
-        }
-        bit *= 2
-    }
-    out.appendBytes("]")
-    return out
-}
-
-export func pkgCeilingsText(
-    graph: PkgGraph,
-    idx: usize,
-    inout interner: Interner
-): String ! Alloc {
-    let out = String.new()
-    out.appendBytes("[")
-    const st = graph.ceilStarts.asSlice()[idx].toUsize()
-    const cnt = graph.ceilCounts.asSlice()[idx].toUsize()
-    for ci in 0..cnt {
-        if ci > 0 {
-            out.appendBytes(", ")
-        }
-        out.appendByte(PKG_QUOTE_BYTE)
-        out.appendBytes(interner.resolve(graph.ceilFlat.asSlice()[st + ci]))
-        out.appendByte(PKG_QUOTE_BYTE)
-    }
-    out.appendBytes("]")
-    return out
-}
-
-func pkgSortedOrder(graph: PkgGraph, inout interner: Interner): List<u32> ! Alloc {
-    let order = List<u32>.withCapacity(graph.names.len())
-    for i in 0..graph.names.len() {
-        order.push(i.toU32())
-    }
-    let i: usize = 1
-    while i < order.len() {
-        const key = order.asSlice()[i]
-        const keyName = interner.resolve(graph.names.asSlice()[key.toUsize()])
-        let j = i
-        while j > 0 {
-            const prev = order.asSlice()[j - 1]
-            const prevName = interner.resolve(graph.names.asSlice()[prev.toUsize()])
-            if cmpStrBytes(keyName, prevName) >= 0 {
-                break
-            }
-            const _ = order.set(j, prev)
-            j -= 1
-        }
-        const _ = order.set(j, key)
-        i += 1
-    }
-    return move order
-}
-
-export func pkgEntryPathFor(
-    rootDir: Str,
-    inout interner: Interner
-): String ! Alloc + Fs {
-    let ok = false
-    let man = readPkgManifest(rootDir, inout interner, inout ok)
-    let entry = "src/main.kr"
-    if ok && man.entrySym != 0 {
-        entry = interner.resolve(man.entrySym)
-    }
-    (move man).free()
-    let out = String.new()
-    if rootDir.len > 0 && !strEq(rootDir, ".") {
-        out.appendBytes(rootDir)
-        if !isPathSep(rootDir[rootDir.len - 1]) {
-            out.appendByte(PKG_PATH_SLASH)
-        }
-    }
-    out.appendBytes(entry)
-    return out
-}
-
-export func runPkgLock(dir: Str): i32 ! Alloc + Fs + Io {
-    let interner = Interner.new()
-    defer {
-        (move interner).free()
-    }
-    const rootNorm = normalize(dir)
-    const rootDir = rootNorm.asStr()
-    let diags = List<SemaDiag>.withCapacity(PKG_DIAG_CAP)
-    defer {
-        (move diags).free()
-    }
-    let graph = buildPkgGraph(rootDir, inout interner, inout diags)
-    defer {
-        (move graph).free()
-    }
-    if !graph.present {
-        println("KOR1_PKG_MISSING")
-        return 1
-    }
-    if diags.len() > 0 {
-        printDiagLines(inout interner, diags, "KOR1_PKG_DIAG")
-        return 1
-    }
-    if graph.errorCount > 0 {
-        println("KOR1_PKG_MANIFEST_ERROR")
-        return 1
-    }
-    const entryPath = pkgEntryPathFor(rootDir, inout interner)
-    if !fileExists(entryPath.asStr()) {
-        println("KOR1_PKG_ENTRY_MISSING")
-        return 1
-    }
-    let prog = SemaProgram.new()
-    defer {
-        (move prog).free()
-    }
-    let db = QueryDb.new()
-    let overlays = newOverlaySet()
-    defer {
-        (move overlays).free()
-    }
-    const checkDiags = checkWithOverlays(entryPath.asStr(), overlays, inout prog, inout db, inout interner)
-    defer {
-        (move checkDiags).free()
-    }
-    if checkDiags.len() > 0 {
-        printDiagLines(inout interner, checkDiags, "KOR1_PKG_DIAG")
-        return 1
-    }
-    const inferred = fxComputeInferred(prog)
-    defer {
-        (move inferred).free()
-    }
-    let order = pkgSortedOrder(graph, inout interner)
-    defer {
-        (move order).free()
-    }
-    let out = String.new()
-    out.appendBytes("schema = \"kor.lock.v1\"\n")
-    for oi in 0..order.len() {
-        const idx = order.asSlice()[oi].toUsize()
-        const depDir = interner.resolve(graph.dirs.asSlice()[idx])
-        const hex = pkgSourceBlake3(depDir)
-        out.appendBytes("\n[[package]]\nname = \"")
-        out.appendBytes(interner.resolve(graph.names.asSlice()[idx]))
-        out.appendBytes("\"\nversion = \"")
-        out.appendBytes(interner.resolve(graph.versions.asSlice()[idx]))
-        out.appendBytes("\"\npath = \"")
-        out.appendBytes(interner.resolve(graph.paths.asSlice()[idx]))
-        out.appendBytes("\"\nsource_blake3 = \"")
-        out.appendBytes(hex.asStr())
-        out.appendBytes("\"\nceilings = ")
-        const ceilText = pkgCeilingsText(graph, idx, inout interner)
-        out.appendBytes(ceilText.asStr())
-        out.appendBytes("\neffective_effects = ")
-        const effText = pkgEffectsText(prog, inout interner, graph.names.asSlice()[idx], inferred)
-        out.appendBytes(effText.asStr())
-        out.appendByte(b'\n')
-    }
-    let lockPath = StrBuf.new()
-    defer {
-        (move lockPath).free()
-    }
-    pkgPathIn(rootDir, "kor.lock", inout lockPath)
-    if !writeFile(lockPath.asStr(), out.asStr()) {
-        println("KOR1_PKG_LOCK_FAIL")
-        return 1
-    }
-    print("KOR1_PKG_LOCK_OK ")
-    printI32(order.len().toI32())
-    println("")
-    return 0
-}
-
-func pkgTrimEnd(s: Str): Str {
-    let end = s.len
-    while end > 0 && (s[end - 1] == PKG_CR_BYTE || s[end - 1] == PKG_SPACE_BYTE || s[end - 1] == PKG_TAB_BYTE) {
-        end -= 1
-    }
-    return s[..end]
-}
-
-func pkgLockValue(line: Str): Str {
-    let eq: usize = 0
-    let found = false
-    for i in 0..line.len {
-        if line[i] == PKG_EQ_BYTE {
-            eq = i
-            found = true
-            break
-        }
-    }
-    if !found {
-        return ""
-    }
-    let s = eq + 1
-    while s < line.len && (line[s] == PKG_SPACE_BYTE || line[s] == PKG_TAB_BYTE) {
-        s += 1
-    }
-    return line[s..line.len]
-}
-
-func pkgUnquote(v: Str): Str {
+export func pkgUnquote(v: Str): Str {
     if v.len >= 2 && v[0] == PKG_QUOTE_BYTE && v[v.len - 1] == PKG_QUOTE_BYTE {
         return v[1..v.len - 1]
     }
     return v
 }
 
-func pkgLockLineKey(line: Str, key: Str): bool {
+export func pkgLockLineKey(line: Str, key: Str): bool {
     if !startsWith(line, key) {
         return false
     }
@@ -2528,75 +2131,6 @@ func pkgLockLineKey(line: Str, key: Str): bool {
         i += 1
     }
     return i < line.len && line[i] == PKG_EQ_BYTE
-}
-
-func pkgLastIdx(list: List<u32>): usize {
-    if list.len() == 0 {
-        return 0
-    }
-    return list.len() - 1
-}
-
-func pkgApplyLockLine(
-    line: Str,
-    inout names: List<u32>,
-    inout hashes: List<u32>,
-    inout ceils: List<u32>,
-    inout effs: List<u32>,
-    inout interner: Interner
-) ! Alloc {
-    if startsWith(line, "[[package]]") {
-        names.push(0)
-        hashes.push(0)
-        ceils.push(0)
-        effs.push(0)
-        return
-    }
-    if pkgLockLineKey(line, "name") {
-        const _ = names.set(pkgLastIdx(names), interner.intern(pkgUnquote(pkgLockValue(line))))
-        return
-    }
-    if pkgLockLineKey(line, "source_blake3") {
-        const _ = hashes.set(pkgLastIdx(hashes), interner.intern(pkgUnquote(pkgLockValue(line))))
-        return
-    }
-    if pkgLockLineKey(line, "ceilings") {
-        const _ = ceils.set(pkgLastIdx(ceils), interner.intern(pkgLockValue(line)))
-        return
-    }
-    if pkgLockLineKey(line, "effective_effects") {
-        const _ = effs.set(pkgLastIdx(effs), interner.intern(pkgLockValue(line)))
-        return
-    }
-}
-
-export func pkgParseLock(
-    text: Str,
-    inout names: List<u32>,
-    inout hashes: List<u32>,
-    inout ceils: List<u32>,
-    inout effs: List<u32>,
-    inout interner: Interner
-) ! Alloc {
-    let start: usize = 0
-    for i in 0..text.len + 1 {
-        if i == text.len || text[i] == PKG_LINE_LF {
-            if i > start {
-                const line = pkgTrimEnd(text[start..i])
-                pkgApplyLockLine(line, inout names, inout hashes, inout ceils, inout effs, inout interner)
-            }
-            start = i + 1
-        }
-    }
-}
-
-export func pkgFindByName(names: List<u32>, target: u32): i32 {
-    for i in 0..names.len() {
-        if names.asSlice()[i] == target {
-            return i.toI32()
-        }
-    }
-    return -1
 }
 
 // Sprint 56 Faz 0: origin-based platform detection. A module is a built-in
@@ -2797,7 +2331,7 @@ func checkReservedNamespaces(
     }
 }
 
-func checkPipeline(
+export func checkPipeline(
     entryPath: Str,
     overlays: OverlaySet,
     inout prog: SemaProgram,
@@ -2970,92 +2504,6 @@ func checkPipeline(
     return move diags
 }
 
-export func runAndCheck(entryPath: Str, inout interner: Interner): CheckResult ! Alloc + Fs + Io {
-    if !fileExists(entryPath) {
-        return CheckResult {
-            diags: List<SemaDiag>.new(),
-            moduleCount: 0,
-            itemCount: 0,
-            importCount: 0,
-            parseFailed: false,
-            entryMissing: true
-        }
-    }
-    let prog = SemaProgram.new()
-    defer {
-        (move prog).free()
-    }
-    let db = QueryDb.new()
-    let overlays = newOverlaySet()
-    defer {
-        (move overlays).free()
-    }
-    let parseFailed = false
-    const diags = checkPipeline(entryPath, overlays, inout prog, inout db, inout interner, inout parseFailed)
-    return CheckResult {
-        diags: move diags,
-        moduleCount: prog.modules.len().toI32(),
-        itemCount: prog.items.len().toI32(),
-        importCount: prog.imports.len().toI32(),
-        parseFailed: parseFailed,
-        entryMissing: false
-    }
-}
-
-// Sprint 47: `kor audit [--json] [--deny-untrusted] <entry.kr>`.
-// Reports every extern declaration in the loaded dependency tree:
-// `raw @trust_effects(...)` externs are trusted with their audited
-// effect set, every other extern defaults to Foreign (untrusted).
-export func runAuditCommand(
-    path: Str,
-    json: bool,
-    denyUntrusted: bool,
-    diffPath: Str
-): i32 ! Alloc + Fs + Io {
-    if !fileExists(path) {
-        println("KOR_AUDIT_ENTRY_MISSING")
-        return 1
-    }
-    let interner = Interner.new()
-    defer {
-        (move interner).free()
-    }
-    let prog = SemaProgram.new()
-    defer {
-        (move prog).free()
-    }
-    let db = QueryDb.new()
-    defer {
-        (move db).free()
-    }
-    let overlays = newOverlaySet()
-    defer {
-        (move overlays).free()
-    }
-    let auditRoot = StrBuf.new()
-    defer {
-        (move auditRoot).free()
-    }
-    const _hasAuditWs = findWorkspaceRoot(path, inout auditRoot)
-    let auditDiags = checkWithOverlays(path, overlays, inout prog, inout db, inout interner)
-    defer {
-        (move auditDiags).free()
-    }
-    // Sprint 56 Faz 0: reserved-namespace spoofs (E0572) fail the audit
-    // outright instead of being silently counted as platform modules.
-    let hasCeilingBreach = false
-    for ai in 0..auditDiags.len() {
-        if strEq(diagCode(auditDiags.asSlice()[ai].kind), "E0572") {
-            hasCeilingBreach = true
-        }
-    }
-    if hasCeilingBreach {
-        printDiagLines(inout interner, auditDiags, "KOR1_AUDIT_DIAG")
-        return 1
-    }
-    return auditExecute(inout prog, db, auditRoot.asStr(), inout interner, json, denyUntrusted, diffPath)
-}
-
 // LSP entry point (Sprint 35): same pipeline as runAndCheck but the
 // caller owns prog/db and supplies in-memory file overlays. Returns
 // the diagnostics; prog/db stay valid for hover/definition queries
@@ -3069,59 +2517,6 @@ export func checkWithOverlays(
 ): List<SemaDiag> ! Alloc + Fs + Io {
     let parseFailedIgnored = false
     return checkPipeline(entryPath, overlays, inout prog, inout db, inout interner, inout parseFailedIgnored)
-}
-
-// Single-module body proof for in-memory sources: no file system access, so a
-// caller can assert on the diagnostics a snippet produces.
-export func runBodyCheckSingle(src: Str, inout interner: Interner): List<SemaDiag> ! Alloc {
-    let prog = SemaProgram.new()
-    defer {
-        (move prog).free()
-    }
-    let pending = List<u32>.withCapacity(4)
-    defer {
-        (move pending).free()
-    }
-    let seen = SymMap<u32>.new()
-    defer {
-        (move seen).free()
-    }
-    let db = QueryDb.new()
-    let diags = List<SemaDiag>.withCapacity(4)
-    const code = ingestCandidateDb(
-        inout prog,
-        inout db,
-        src,
-        "<memory>",
-        inout interner,
-        inout pending,
-        inout seen,
-        inout diags,
-        emptyKriCache()
-    )
-    if code == 0 {
-        const ws = parseWorkspace("", inout interner)
-        defer {
-            (move ws).free()
-        }
-        const semaDiags = checkWorkspace(
-            inout prog,
-            ws,
-            false,
-            true,
-            inout interner
-        )
-        defer {
-            (move semaDiags).free()
-        }
-        for i in 0..semaDiags.len() {
-            diags.push(semaDiags.asSlice()[i])
-        }
-        if diags.len() == 0 {
-            const _checkedSingle = checkDbBodies(inout prog, db, inout interner, inout diags, emptyKriCache(), false)
-        }
-    }
-    return move diags
 }
 
 // Full-workspace KBC3 emit: BFS-load the entry module plus every transitively
