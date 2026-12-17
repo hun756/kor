@@ -20,9 +20,7 @@ import hir.types {
 import sema.effects {
     PROP_UNBOUNDED,
     EFF_ALLOC,
-    EFF_FIBER,
     EFF_IO,
-    EFF_MAIN_THREAD,
     fxClosureBodyBits,
     newMaskToOld,
     oldMaskToNew,
@@ -72,10 +70,8 @@ import sema.bctx_types {
     bindLocalRaw,
     blankE,
     boolE,
-    captureModeForTy,
     boundIfaceOf,
     castTy,
-    checkFmtSpecForTy,
     checkScopeExit,
     compat,
     condOk,
@@ -132,9 +128,7 @@ import sema.bctx_preds {
     syncOwnerIs
 }
 import sema.bctx_walk {
-    recordCapture,
     upgradeCapture,
-    parseFmtSpec,
     patBindContainsText,
     projectionAllows,
     recordViewDeps,
@@ -231,7 +225,21 @@ import sema.effect_audit {
     checkWithExprEscape,
     closureEffOf
 }
-
+import sema.body_expr {
+    spanHeadHasMutex,
+    thisAssignFieldOf,
+    syncChecksAtCall,
+    recordLensBindSema,
+    resolveName,
+    propAccessorKw,
+    walkFmtStringNode,
+    resolveCallee,
+    recordDirectMinLock,
+    propBodyBlock,
+    structItemOfTy,
+    strEqDiagFx,
+    simdChainedElemFloat
+}
 
 func opTokBetween(c: BCtx, lhsId: u32, rhsId: u32): usize {
     const lhsEnd = nodeEnd(c.nodes[lhsId.toUsize()])
@@ -346,24 +354,6 @@ func walkLensChainNode(
     return chainTy
 }
 
-// Sprint 37: record a meta lens binding (callee item, parameter
-// symbol) -> concrete chain TyId on the program, first binding wins.
-func recordLensBindSema(
-    inout prog: SemaProgram,
-    itemIdx: u32,
-    paramSym: u32,
-    chainTy: TyId
-) ! Alloc {
-    for i in 0..prog.pool.lensBinds.item.len() {
-        if prog.pool.lensBinds.item.asSlice()[i] == itemIdx && prog.pool.lensBinds.param.asSlice()[i] == paramSym {
-            return
-        }
-    }
-    prog.pool.lensBinds.item.push(itemIdx)
-    prog.pool.lensBinds.param.push(paramSym)
-    prog.pool.lensBinds.ty.push(chainTy)
-}
-
 func lookupLensBindSema(prog: SemaProgram, itemIdx: u32, paramSym: u32): TyId {
     for i in 0..prog.pool.lensBinds.item.len() {
         if prog.pool.lensBinds.item.asSlice()[i] == itemIdx && prog.pool.lensBinds.param.asSlice()[i] == paramSym {
@@ -371,53 +361,6 @@ func lookupLensBindSema(prog: SemaProgram, itemIdx: u32, paramSym: u32): TyId {
         }
     }
     return TY_NONE
-}
-
-func walkFmtStringNode(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout c: BCtx,
-    fmtId: u32,
-    inout hook: poly<ExprWalkHook>): EInfo ! Alloc {
-    // Sprint 56 perf: child cursor instead of childList alloc/free.
-    let childCursor: u32 = firstChildOf(c.nodes, fmtId)
-    let specs = List<usize>.new()
-    defer {
-        (move specs).free()
-    }
-    const fnode = c.nodes[fmtId.toUsize()]
-    let ti = fnode.firstTok
-    const tend = fnode.firstTok + fnode.tokCount
-    while ti < tend && ti < c.toks.len {
-        if c.toks[ti].kind == TokKind.FmtSpecTok {
-            specs.push(ti)
-        }
-        ti += 1
-    }
-    for i in 0..specs.len() {
-        const specIdx = specs.asSlice()[i]
-        let e = blankE()
-        if childCursor != NO_NODE {
-            e = hook.walk(inout prog, inout interner, inout c, childCursor, inout hook)
-            childCursor = nextSiblingOf(c.nodes, childCursor)
-        } else {
-            emitTok(inout c, .MissingExpression, 0, specIdx)
-        }
-        const spec = parseFmtSpec(c, specIdx)
-        checkFmtSpecForTy(inout c, inout interner, e.ty, spec, specIdx)
-    }
-    // Sprint 36: materialized interpolations are owning `String` values
-    // when std.string is in the program, plain `str` otherwise. Sink and
-    // print paths ignore this result (they stream instead).
-    let si: usize = 0
-    while si < c.items.len {
-        let sit = c.items.asSlice()[si]
-        if sit.ownerItemIdx == NO_ITEM && sit.nameSym == c.stringSym && sit.kind == HirItemKind.Class {
-            return litE(internTy(inout prog, inout c, namedTy(.Aggregate, si.toU32())))
-        }
-        si += 1
-    }
-    return litE(TY_STR)
 }
 
 func walkExprNode(
@@ -1325,103 +1268,6 @@ func walkExprNode(
 
     return blankE()
 }
-
-// Field index when `lhsId` is exactly `this.<field>`, else NO_ITEM.
-func thisAssignFieldOf(c: BCtx, lhsId: u32): u32 {
-    const ln = c.nodes[lhsId.toUsize()]
-    if ln.kind != NodeKind.FieldExpr {
-        return NO_ITEM
-    }
-    const baseId = firstChildOf(c.nodes, lhsId)
-    if baseId == NO_NODE {
-        return NO_ITEM
-    }
-    const bk = c.nodes[baseId.toUsize()].kind
-    if bk != NodeKind.IdentExpr && bk != NodeKind.ThisExpr {
-        return NO_ITEM
-    }
-    if c.toks[c.nodes[baseId.toUsize()].firstTok].sym != c.thisSym {
-        return NO_ITEM
-    }
-    const member = fieldNameSymOf(c, lhsId, baseId)
-    if member == 0 {
-        return NO_ITEM
-    }
-    return thisFieldIndexOf(c, c.initOwnerItem, member)
-}
-
-func resolveName(inout c: BCtx, idx: usize): EInfo ! Alloc {
-    const t = c.toks[idx]
-    const sym = t.sym
-    const ln = findLocal(c, sym)
-    if ln < c.localTop {
-        const v = c.locals.asSlice()[ln]
-        if c.capCloId != 0xFFFFFFFF && c.capBarrier >= 0 && ln.toI32() < c.capBarrier {
-            const capModeV = captureModeForTy(c, v.tyId, c.capIsMove)
-            recordCapture(inout c, sym, v.tyId, capModeV, ln.toU32())
-        }
-        if v.state == .Dangling {
-            emitTok(inout c, .SliceEscape, sym, idx)
-        }
-        if v.state == .Moved {
-            emitTok(
-                inout c,
-                if c.inMove {
-                    .UseAfterMove
-                } else {
-                    .ImplicitCopyOfMoveOnly
-                },
-                sym,
-                idx
-            )
-        } else if v.state == .DeferredConsume && c.inMove {
-            // Reading a deferred value is fine; moving it a second time is not.
-            emitTok(inout c, .UseAfterMove, sym, idx)
-        }
-        return EInfo {
-            ty: v.tyId,
-            sym: sym,
-            member: 0,
-            owner: NO_ITEM,
-            typeName: NO_ITEM,
-            bare: true,
-            placeRoot: true,
-            fallible: false,
-            prov: v.prov,
-            moved: false,
-            isFreshInit: false
-        }
-    }
-    const asType = findNamed(c, sym, true)
-    if asType != NO_ITEM {
-        return EInfo {
-            ty: TY_UNKNOWN,
-            sym: 0,
-            member: 0,
-            owner: NO_ITEM,
-            typeName: asType,
-            bare: false,
-            placeRoot: false,
-            fallible: false,
-            prov: .Global,
-            moved: false,
-            isFreshInit: false
-        }
-    }
-    return EInfo {
-        ty: TY_UNKNOWN,
-        sym: sym,
-        member: 0,
-        owner: NO_ITEM,
-        typeName: NO_ITEM,
-        bare: true,
-        placeRoot: false,
-        fallible: false,
-        prov: .Global,
-        moved: false,
-        isFreshInit: false
-    }
-}
 func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
     return EInfo {
         ty: ty,
@@ -1554,74 +1400,6 @@ func isPackedUnalignedInfo(c: BCtx, e: EInfo): bool {
     return false
 }
 
-// Sprint 35: element floatness of a chained Simd temporary receiver
-// (`Simd<f32, 4>.splat(1).abs().sqrt()`), resolved from the static
-// call's type-argument tokens because finishCall returns the declared
-// (unsubstituted) retTy. Returns 1 = float elem, 0 = non-float elem,
-// -1 = cannot tell (not a Simd static chain).
-func simdChainedElemFloat(c: BCtx, baseId: u32): i32 {
-    let cur = baseId
-    let step = 0
-    while step < 16 {
-        step += 1
-        if cur == NO_NODE || cur.toUsize() >= c.nodes.len {
-            return -1
-        }
-        const n = c.nodes[cur.toUsize()]
-        if n.kind == NodeKind.TypeInstExpr {
-            let stop = n.firstTok + n.tokCount
-            let headOk = false
-            let elemName: Str = ""
-            let i = n.firstTok
-            while i < stop && i < c.toks.len {
-                const tk = c.toks[i]
-                if !headOk && (tk.kind == TokKind.Ident || tk.kind == TokKind.Keyword) {
-                    headOk = strEq(tokText(c.src, tk), "Simd")
-                }
-                if tokIs(c.src, c.toks, i, "<") {
-                    let j = i + 1
-                    while j < stop && j < c.toks.len && strEq(elemName, "") {
-                        const tk2 = c.toks[j]
-                        if tk2.kind == TokKind.Ident || tk2.kind == TokKind.Keyword {
-                            elemName = tokText(c.src, tk2)
-                        }
-                        j += 1
-                    }
-                    i = stop
-                } else {
-                    i += 1
-                }
-            }
-            if !headOk {
-                return -1
-            }
-            if strEq(elemName, "f32") || strEq(elemName, "f64") {
-                return 1
-            }
-            if strEq(elemName, "i8") || strEq(elemName, "u8") || strEq(elemName, "i16") || strEq(elemName, "u16") || strEq(elemName, "i32") || strEq(elemName, "u32") || strEq(elemName, "i64") || strEq(elemName, "u64") || strEq(elemName, "isize") || strEq(elemName, "usize") {
-                return 0
-            }
-            return -1
-        }
-        if n.kind != NodeKind.CallExpr {
-            return -1
-        }
-        const calleeId = firstChildOf(c.nodes, cur)
-        if calleeId == NO_NODE {
-            return -1
-        }
-        const calleeNode = c.nodes[calleeId.toUsize()]
-        if calleeNode.kind == NodeKind.FieldExpr {
-            cur = firstChildOf(c.nodes, calleeId)
-        } else if calleeNode.kind == NodeKind.TypeInstExpr {
-            cur = calleeId
-        } else {
-            return -1
-        }
-    }
-    return -1
-}
-
 func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
     if kindOf(c, base.ty) == .TypeParam {
         const tp = poolGet(c, base.ty).data
@@ -1741,7 +1519,6 @@ func fmtWriterSupports(c: BCtx, e: EInfo): bool {
     }
     return false
 }
-func strEqDiagFx(name: Str): bool => strEq(name, "diag")
 
 func isSinkMemberName(name: Str): bool => switch name {
     "write" => true
@@ -1767,16 +1544,6 @@ func importAliasExists(c: BCtx, sym: u32): bool {
         }
     }
     return false
-}
-
-func resolveCallee(inout c: BCtx, e: EInfo): u32 ! Alloc {
-    if e.member != 0 && e.owner != NO_ITEM {
-        return findMethodOf(c, e.owner, e.member)
-    }
-    if e.bare && e.member == 0 && e.typeName == NO_ITEM {
-        return findNamed(c, e.sym, false)
-    }
-    return NO_ITEM
 }
 
 func finishCall(
@@ -3274,19 +3041,6 @@ func walkBecomeNode(
     return divRes()
 }
 
-func recordDirectMinLock(inout prog: SemaProgram, itemIdx: u32, rank: u32) ! Alloc {
-    if itemIdx == NO_ITEM {
-        return
-    }
-    while prog.lockDirectMin.len() <= itemIdx.toUsize() {
-        prog.lockDirectMin.push(0)
-    }
-    const cur = prog.lockDirectMin.asSlice()[itemIdx.toUsize()]
-    if cur == 0 || rank < cur {
-        const _ = prog.lockDirectMin.set(itemIdx.toUsize(), rank)
-    }
-}
-
 // The optional `name =` prefix of a lock binding: the binding name is
 // the Ident token followed by a single `=` before the binding
 // expression's first token. Returns 0 when unnamed.
@@ -3655,111 +3409,6 @@ func walkLockNode(
     return res
 }
 
-// Sprint 33 call-site sync checks, run for every call during body
-// walks: E0602 (suspend under lock), lock call-site recording for the
-// transitive E0601 fixpoint, E0618 (atomic ordering argument required),
-// E0610 (spawn of a ! MainThread worker). `at` is the callsite token.
-func syncChecksAtCall(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout c: BCtx,
-    callee: EInfo,
-    itemIdx: u32,
-    argListId: u32,
-    at: usize
-): bool ! Alloc {
-    if itemIdx != NO_ITEM && c.itemIdx != NO_ITEM {
-        prog.lockEdgeCaller.push(c.itemIdx)
-        prog.lockEdgeCallee.push(itemIdx)
-    }
-    if c.heldRank > 0 && itemIdx != NO_ITEM {
-        const calleeItem = c.items[itemIdx.toUsize()]
-        if (calleeItem.transEff & EFF_FIBER) != 0 {
-            emitTok(inout c, .SuspendUnderSyncLock, callee.sym, at)
-        }
-        prog.lockCallCaller.push(c.itemIdx)
-        prog.lockCallCallee.push(itemIdx)
-        prog.lockCallHeld.push(c.heldRank)
-        prog.lockCallTok.push(if at < c.toks.len {
-                c.toks[at].start.toU32()
-            } else {
-                0
-            })
-    }
-    // Sibling walk instead of childList: this runs on every call in
-    // the program, and a List alloc/free per call site measurably
-    // slowed cold emits of the kor1 tree.
-    let rawArgc: usize = 0
-    let firstArgId: u32 = NO_NODE
-    if argListId != NO_NODE {
-        let cur: u32 = firstChildOf(c.nodes, argListId)
-        while cur != NO_NODE {
-            if rawArgc == 0 {
-                firstArgId = cur
-            }
-            rawArgc += 1
-            cur = nextSiblingOf(c.nodes, cur)
-        }
-    }
-    let mname: Str = if callee.member != 0 {
-        interner.resolve(callee.member)
-    } else {
-        ""
-    }
-    // E0618: Atomic<T> methods and atomicFence require an Ordering arg.
-    // Returns true when E0618 fired so walkCallNode can suppress the
-    // generic missing-parameter E0201 for the trailing Ordering param.
-    // The owner is resolved through the callee item first: receiver
-    // types of imported generic apps are often TY_UNKNOWN at walk time.
-    let orderingMissing = false
-    let ownerItem0 = if callee.typeName != NO_ITEM {
-        callee.typeName
-    } else {
-        ownerItemOf(c, callee.ty)
-    }
-    let ownerItem = if ownerItem0 != NO_ITEM {
-        ownerItem0
-    } else if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
-        c.items[itemIdx.toUsize()].ownerItemIdx
-    } else {
-        NO_ITEM
-    }
-    if syncOwnerIs(c, ownerItem, c.atomicSym, c.atomicModSym) && callee.member != 0 {
-        let need: usize = if strEq(mname, "load") {
-            1
-        } else if strEq(mname, "store") || strEq(mname, "fetchAdd") || strEq(mname, "fetchSub") || strEq(mname, "fetchAnd") || strEq(mname, "fetchOr") || strEq(mname, "fetchXor") || strEq(mname, "swap") {
-            2
-        } else if strEq(mname, "compareExchange") {
-            3
-        } else {
-            0
-        }
-        if need > 0 && rawArgc < need {
-            emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
-            orderingMissing = true
-        }
-    }
-    if callee.member != 0 && strEq(mname, "atomicFence") && rawArgc < 1 {
-        emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
-        orderingMissing = true
-    }
-    // E0610: Thread.spawn must not take a ! MainThread worker. The
-    // receiver type is the `Thread` type item in sys.sync.
-    if callee.member != 0 && strEq(mname, "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.atomicModSym) {
-        if firstArgId != NO_NODE {
-            const argNode = c.nodes[argValueOf(c.nodes, firstArgId).toUsize()]
-            if argNode.kind == NodeKind.IdentExpr && argNode.firstTok < c.toks.len {
-                const wSym = c.toks[argNode.firstTok].sym
-                const wItem = findAnyTopItem(c, wSym)
-                if wItem != NO_ITEM && (c.items[wItem.toUsize()].transEff & EFF_MAIN_THREAD) != 0 {
-                    emitTok(inout c, .MainThreadAffinityBreach, wSym, at)
-                }
-            }
-        }
-    }
-    return orderingMissing
-}
-
 // Transitive minLockRank fixpoint + E0601 for calls made under a held
 // lock (RFC-0007 S2.3.1): minLockRank[f] = min(direct[f], min over
 // callees g of minLockRank[g]); a callsite under held rank H violates
@@ -3985,28 +3634,6 @@ func walkStmtNode(
     }
     const e = hook.walk(inout prog, inout interner, inout c, stmtId, inout hook)
     return SRes { ty: e.ty, diverges: false }
-}
-
-// Sprint 33 perf gate: recording a TypeRefSpec per annotated local
-// (pushTypeSpec re-walks the span) measurably slowed cold emits of
-// the kor1 tree. Only Mutex-headed types can ever be lock bindings,
-// so only those pay for a spec; alias-annotated mutexes resolve
-// through the concrete application type fast path instead.
-func spanHeadHasMutex(c: BCtx, fromTok: usize, toTok: usize): bool {
-    const i = firstSigTok(c, fromTok, toTok)
-    if i >= toTok || i >= c.toks.len {
-        return false
-    }
-    const t = tokText(c.src, c.toks[i])
-    if t.len < 5 {
-        return false
-    }
-    for j in 0..(t.len - 4) {
-        if t[j] == b'M' && t[j + 1] == b'u' && t[j + 2] == b't' && t[j + 3] == b'e' && t[j + 4] == b'x' {
-            return true
-        }
-    }
-    return false
 }
 
 func walkVarNode(
@@ -4637,14 +4264,6 @@ func walkIfNode(
     return SRes { ty: ty, diverges: thenDiv && elseDiv }
 }
 
-func structItemOfTy(c: BCtx, ty: TyId): u32 {
-    const n = poolGet(c, ty)
-    if n.kind == TyKind.Aggregate || n.kind == TyKind.GenericApp || n.kind == TyKind.Enum {
-        return n.data
-    }
-    return NO_ITEM
-}
-
 func walkStructPatSub(
     inout c: BCtx,
     inout interner: Interner,
@@ -5266,31 +4885,6 @@ func walkSwitchNode(
         }
     }
     return SRes { ty: ty, diverges: diverges }
-}
-
-func propAccessorKw(c: BCtx, propNodeId: u32, kw: Str): usize {
-    let n = c.nodes[propNodeId.toUsize()]
-    let stop = n.firstTok + n.tokCount
-    let i = n.firstTok
-    while i < stop && i < c.toks.len {
-        if tokIs(c.src, c.toks, i, kw) {
-            return i
-        }
-        i += 1
-    }
-    return stop
-}
-
-func propBodyBlock(c: BCtx, propNodeId: u32, kwTok: usize): u32 {
-    let child = firstChildOf(c.nodes, propNodeId)
-    while child != NO_NODE {
-        let cn = c.nodes[child.toUsize()]
-        if cn.kind == NodeKind.Block && cn.firstTok > kwTok {
-            return child
-        }
-        child = nextSiblingOf(c.nodes, child)
-    }
-    return NO_NODE
 }
 
 func checkFunctionBody(
