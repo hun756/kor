@@ -1,0 +1,898 @@
+@profile(.native)
+module kir.ctrl_14
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    badE,
+    bindFind,
+    bindRestore,
+    bindScope,
+    boolOf
+}
+import kir.ctx_types {
+    fieldCountOf,
+    fieldDefaultLambdaOf,
+    fieldIndexByName,
+    findTypeItem,
+    isAggregateKir,
+    pointeeOf,
+    structOwner,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    semaFieldTypeAt,
+    u32Of,
+    methodItemOf,
+    needsVptrHeader,
+    placeE,
+    thisOf,
+    usizeOf,
+    valE,
+    voidOf
+}
+import kir.ctx_meta { withMember }
+import kir.drop {
+    emitOwnedFlagInitFalse,
+    ownedDisarmSym,
+    ownedStateJoinSnap,
+    ownedStateRestorePrefix,
+    ownedStateSnapshot
+}
+import kir.emit { constBool, internPtr, valOf }
+import kir.emit_ops { coerce, elemPtr, memStore }
+import kir.emit_flow {
+    fieldPtr,
+    headerPtr,
+    gammaTy,
+    loadSlotIdx,
+    memStoreUnaligned,
+    rodataAddr
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    setResults2,
+    sliceLen,
+    slicePtr,
+    zeroOf
+}
+import kir.emit_mem { binOp, boolNot, cmpOp }
+import kir.emit_str {
+    simdBinary,
+    simdBitmask,
+    simdCmp,
+    simdExtract,
+    simdFma,
+    simdLoad,
+    simdReduce,
+    simdReplace,
+    simdSelect,
+    simdShuffle,
+    simdSplat,
+    simdStore,
+    simdUnary,
+    sliceBoundsCheck,
+    slotEVal,
+    stackSlot,
+    storeSlotIdx
+}
+import kir.mono { NONE_MONO }
+import kir.pat {
+    Arm,
+    Pat,
+    bindVariantPayloads,
+    patternCond
+}
+import kir.tymap { simdAppKir, isSimdAppTy }
+import kir.tymap_types { ensureMonoType }
+import kir.tymap_generics {
+    enumItemOfTy,
+    ensureVTable,
+    kirStructHasHeader,
+    itemTyKir,
+    fillGenericDefaults
+}
+import kir.tymap_mono { parseTypeArgsFromToks, semaFieldTyOf }
+import kir.types { KOP_ADD_WRAP, KTY_ARRAY, KirModule }
+import sema.ty { TyId }
+import std.interner { Interner }
+import std.list { List }
+import std.str { strEq }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import hir.types { ISO_LOCK_SYM, LAYOUT_BITFIELD, LAYOUT_PACKED }
+import kir.ctrl_01 {
+    armBodyNode,
+    bindAtSymbols,
+    callFieldDefaultGetterImpl,
+    simdValueOf
+}
+import kir.ctrl_06 { emitMutexNewVal }
+import kir.ctrl_07 { finishItemCallNode, kirAggregateSourceImpl, lastSigTokOf }
+import kir.ctrl_09 { lowerBitfieldStructLitNode }
+import kir.ctrl_12 { lowerInitCall }
+import kir.ctrl_13 {
+    packBytes8,
+    simdArgIds,
+    simdIntLitArgOf,
+    simdKirTyOf,
+    simdMaskTyOf,
+    simdRecvTyOf,
+    simdStaticTyOf,
+    zeroInitPlace
+}
+import kir.lower_hook { LowerHook }
+
+
+export func lowerSimdMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    simdArgIds(mv, argListId, inout argIds)
+    let isStatic = callee.sym != 0 && c.module.simdItem != NO_ITEM && findTypeItem(c, callee.sym) == c.module.simdItem
+    if isStatic {
+        // The declared Simd<T, W> application pins elem/lanes;
+        // literal args lowered with NO_TY would otherwise default
+        // to f64/i32 shapes. Sources, best first: the callee's sema
+        // application type, the caller's wanted type, then the type
+        // argument tokens cached in callee.lo/hi by lowerCalleeNode.
+        let staticTy0 = if isSimdAppTy(c, callee.placeId) {
+            simdAppKir(inout m, inout c, callee.placeId)
+        } else {
+            simdKirTyOf(m, want)
+        }
+        let staticTy = if staticTy0 != NO_TY {
+            staticTy0
+        } else {
+            simdStaticTyOf(inout m, inout c, callee, mv)
+        }
+        if strEq(mname, "splat") {
+            if argIds.len() < 1 {
+                return badE()
+            }
+            if staticTy == NO_TY || staticTy.toUsize() >= m.types.len() {
+                return badE()
+            }
+            let elemKir = m.types.asSlice()[staticTy.toUsize()].a
+            let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemKir, true, mv, inout hook)
+            if av.v == NO_VAL {
+                return badE()
+            }
+            let v = simdSplat(inout m, inout c, staticTy, coerce(inout m, inout c, av, elemKir))
+            return valE(staticTy, v)
+        }
+        if strEq(mname, "zero") {
+            let simdTy = staticTy
+            if simdTy == NO_TY || simdTy.toUsize() >= m.types.len() {
+                return badE()
+            }
+            let elemKir = m.types.asSlice()[simdTy.toUsize()].a
+            let v = simdSplat(inout m, inout c, simdTy, zeroOf(inout m, inout c, elemKir))
+            return valE(simdTy, v)
+        }
+        if strEq(mname, "load") {
+            if argIds.len() < 2 {
+                return badE()
+            }
+            let src = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
+            let offE = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv, inout hook)
+            let offV = coerce(inout m, inout c, offE, usizeOf(c))
+            let simdTy = staticTy
+            if simdTy == NO_TY || src.v == NO_VAL {
+                return badE()
+            }
+            let lanes = m.types.asSlice()[simdTy.toUsize()].b
+            let baseLen = sliceLen(inout m, inout c, src.v)
+            let endIdx = binOp(inout m, inout c, KOP_ADD_WRAP, offV, constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0), usizeOf(c))
+            // End-exclusive range check: off+lanes == len is legal, so
+            // BoundsCheck (strict idx < len) would wrongly trap at the end.
+            sliceBoundsCheck(inout m, inout c, offV, endIdx, baseLen, false)
+            let basePtr = slicePtr(inout m, inout c, src.v)
+            let ep = elemPtr(inout m, inout c, basePtr, offV, false)
+            let v = simdLoad(inout m, inout c, ep, simdTy, false)
+            return valE(simdTy, v)
+        }
+        if strEq(mname, "loadUnaligned") {
+            if argIds.len() < 1 {
+                return badE()
+            }
+            let pv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
+            let simdTy = staticTy
+            if simdTy == NO_TY || pv.v == NO_VAL {
+                return badE()
+            }
+            let v = simdLoad(inout m, inout c, pv.v, simdTy, false)
+            return valE(simdTy, v)
+        }
+        return badE()
+    }
+    let recvTy = simdRecvTyOf(inout m, inout c, callee)
+    if recvTy == NO_TY {
+        return badE()
+    }
+    let recvRec = m.types.asSlice()[recvTy.toUsize()]
+    let elemKir = recvRec.a
+    let lanes = recvRec.b
+    let recv = simdValueOf(inout m, inout c, callee, recvTy)
+    if recv == NO_VAL {
+        return badE()
+    }
+    if strEq(mname, "store") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let dst = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
+        let offE = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv, inout hook)
+        if dst.v == NO_VAL {
+            return badE()
+        }
+        let offV = coerce(inout m, inout c, offE, usizeOf(c))
+        let baseLen = sliceLen(inout m, inout c, dst.v)
+        let endIdx = binOp(inout m, inout c, KOP_ADD_WRAP, offV, constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0), usizeOf(c))
+        sliceBoundsCheck(inout m, inout c, offV, endIdx, baseLen, false)
+        let basePtr = slicePtr(inout m, inout c, dst.v)
+        let ep = elemPtr(inout m, inout c, basePtr, offV, true)
+        simdStore(inout m, inout c, ep, recv, false)
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    if strEq(mname, "abs") {
+        return valE(recvTy, simdUnary(inout m, inout c, recv, 1, recvTy))
+    }
+    if strEq(mname, "sqrt") {
+        return valE(recvTy, simdUnary(inout m, inout c, recv, 2, recvTy))
+    }
+    if strEq(mname, "min") || strEq(mname, "max") {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let code: u32 = if strEq(mname, "min") {
+            4
+        } else {
+            5
+        }
+        return valE(recvTy, simdBinary(inout m, inout c, recv, other, code, recvTy))
+    }
+    if strEq(mname, "fma") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let bv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let cv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv, inout hook)
+        let b2 = simdValueOf(inout m, inout c, bv, recvTy)
+        let c2 = simdValueOf(inout m, inout c, cv, recvTy)
+        return valE(recvTy, simdFma(inout m, inout c, recv, b2, c2, recvTy))
+    }
+    let cmpOp: u32 = if strEq(mname, "cmpEq") {
+        0
+    } else if strEq(mname, "cmpNe") {
+        1
+    } else if strEq(mname, "cmpLt") {
+        2
+    } else if strEq(mname, "cmpLe") {
+        3
+    } else if strEq(mname, "cmpGt") {
+        4
+    } else if strEq(mname, "cmpGe") {
+        5
+    } else {
+        0xFFFFFFFF
+    }
+    if cmpOp != 0xFFFFFFFF {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let maskTy = simdMaskTyOf(inout m, inout c, recvTy)
+        return valE(maskTy, simdCmp(inout m, inout c, recv, other, cmpOp, maskTy))
+    }
+    if strEq(mname, "select") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let tv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let fv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv, inout hook)
+        let resTy0 = simdKirTyOf(m, tv.ty)
+        let resTy = if resTy0 != NO_TY {
+            resTy0
+        } else {
+            recvTy
+        }
+        let t2 = simdValueOf(inout m, inout c, tv, resTy)
+        let f2 = simdValueOf(inout m, inout c, fv, resTy)
+        return valE(resTy, simdSelect(inout m, inout c, recv, t2, f2, resTy))
+    }
+    if strEq(mname, "bitmask") {
+        return valE(u32Of(c), simdBitmask(inout m, inout c, recv, u32Of(c)))
+    }
+    if strEq(mname, "extract") {
+        if argIds.len() < 1 {
+            return badE()
+        }
+        let lane = simdIntLitArgOf(mv, argIds.asSlice()[0])
+        return valE(elemKir, simdExtract(inout m, inout c, recv, lane, elemKir))
+    }
+    if strEq(mname, "replace") {
+        if argIds.len() < 2 {
+            return badE()
+        }
+        let lane = simdIntLitArgOf(mv, argIds.asSlice()[0])
+        let vv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], elemKir, true, mv, inout hook)
+        let val2 = coerce(inout m, inout c, vv, elemKir)
+        return valE(recvTy, simdReplace(inout m, inout c, recv, val2, lane, recvTy))
+    }
+    let redOp: u32 = if strEq(mname, "reduceSum") {
+        0
+    } else if strEq(mname, "reduceMin") {
+        1
+    } else if strEq(mname, "reduceMax") {
+        2
+    } else {
+        0xFFFFFFFF
+    }
+    if redOp != 0xFFFFFFFF {
+        return valE(elemKir, simdReduce(inout m, inout c, recv, redOp, elemKir))
+    }
+    if strEq(mname, "shuffle4") {
+        if argIds.len() < 5 || lanes != 4 {
+            return badE()
+        }
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let other = simdValueOf(inout m, inout c, ov, recvTy)
+        let i0 = simdIntLitArgOf(mv, argIds.asSlice()[1])
+        let i1 = simdIntLitArgOf(mv, argIds.asSlice()[2])
+        let i2 = simdIntLitArgOf(mv, argIds.asSlice()[3])
+        let i3 = simdIntLitArgOf(mv, argIds.asSlice()[4])
+        let idxs = List<u32>.new()
+        defer {
+            (move idxs).free()
+        }
+        idxs.push(i0)
+        idxs.push(i1)
+        idxs.push(i2)
+        idxs.push(i3)
+        let loB = List<u8>.new()
+        defer {
+            (move loB).free()
+        }
+        let hiB = List<u8>.new()
+        defer {
+            (move hiB).free()
+        }
+        for lane in 0..4 {
+            let src = idxs.asSlice()[lane]
+            let base: u32 = if src >= 4 {
+                16
+            } else {
+                0
+            }
+            let within = base + (src % 4) * 4
+            for b in 0..4 {
+                let byteIdx = (within + b.toU32()).toU8()
+                if lane < 2 {
+                    loB.push(byteIdx)
+                } else {
+                    hiB.push(byteIdx)
+                }
+            }
+        }
+        let lo64 = packBytes8(loB.asSlice())
+        let hi64 = packBytes8(hiB.asSlice())
+        return valE(recvTy, simdShuffle(inout m, inout c, recv, other, lo64, hi64, recvTy))
+    }
+    if strEq(mname, "lanes") {
+        return valE(usizeOf(c), constInt(inout m, inout c, usizeOf(c), lanes.toU64(), 0))
+    }
+    return badE()
+}
+
+export func lowerStructLitNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    if node.firstTok >= mv.toks.len {
+        return badE()
+    }
+    const sym = mv.toks[node.firstTok].sym
+    const ti = findTypeItem(c, sym)
+    if ti == NO_ITEM {
+        return badE()
+    }
+    let structTy = NO_TY
+    let gStart: usize = 0
+    let gEnd: usize = 0
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        const ck = mv.nodes[child.toUsize()].kind
+        if ck == NodeKind.TypeArgList {
+            const tal = mv.nodes[child.toUsize()]
+            gStart = tal.firstTok + 1
+            gEnd = lastSigTokOf(mv, child)
+        } else if ck == NodeKind.TypeInstExpr {
+            const talId = nextSiblingOf(mv.nodes, firstChildOf(mv.nodes, child))
+            if talId != NO_NODE && mv.nodes[talId.toUsize()].kind == NodeKind.TypeArgList {
+                const tal = mv.nodes[talId.toUsize()]
+                gStart = tal.firstTok + 1
+                gEnd = lastSigTokOf(mv, talId)
+            }
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    if c.module.items[ti.toUsize()].genericCount > 0 {
+        if gEnd > gStart {
+            let gargs = List<TyId>.withCapacity(4)
+            defer (move gargs).free()
+            parseTypeArgsFromToks(
+                inout m,
+                inout c,
+                gStart,
+                gEnd,
+                inout interner,
+                inout gargs, mv)
+            const _defOkLit = fillGenericDefaults(inout c, ti, inout gargs)
+            const monoIdx = ensureMonoType(
+                inout m,
+                inout c,
+                ti,
+                gargs.asSlice(),
+                inout interner
+            )
+            if monoIdx != NONE_MONO {
+                structTy = c.types.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+            }
+        } else if c.types.activeSubst.len() > 0 {
+            const active = c.types.activeSubst.asSlice()
+            const monoIdx = ensureMonoType(
+                inout m,
+                inout c,
+                ti,
+                active,
+                inout interner
+            )
+            if monoIdx != NONE_MONO {
+                structTy = c.types.mono.types.asSlice()[monoIdx.toUsize()].kirStructTy
+            }
+        }
+    } else {
+        structTy = itemTyKir(inout m, inout c, ti)
+    }
+    if structTy == NO_TY {
+        return badE()
+    }
+    const slotPtr = stackSlot(inout m, inout c, structTy)
+    let litOwner = structOwner(m, c, structTy)
+    if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len && c.module.items[litOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
+        return lowerBitfieldStructLitNode(inout m, inout c, inout interner, nodeId, slotPtr, structTy, litOwner, mv, hook)
+    }
+    let semaFieldCount: usize = if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len {
+        c.module.items[litOwner.toUsize()].fieldCount
+    } else {
+        fieldCountOf(m, structTy).toUsize()
+    }
+    let assigned = List<u8>.withCapacity(semaFieldCount)
+    defer {
+        (move assigned).free()
+    }
+    for ai in 0..semaFieldCount {
+        assigned.push(0)
+    }
+    let initId = firstChildOf(mv.nodes, nodeId)
+    while initId != NO_NODE {
+        if mv.nodes[initId.toUsize()].kind == NodeKind.StructFieldInit {
+            const initNode = mv.nodes[initId.toUsize()]
+            const fsym = if initNode.firstTok < mv.toks.len {
+                mv.toks[initNode.firstTok].sym
+            } else {
+                0
+            }
+            const fIdx = fieldIndexByName(m, c, structTy, fsym)
+            const fTy = if fIdx != 0xFFFFFFFF {
+                semaFieldTypeAt(m, c, structTy, fIdx)
+            } else {
+                NO_TY
+            }
+            let fval = badE()
+            const valId = firstChildOf(mv.nodes, initId)
+            if valId != NO_NODE {
+                const savedHint = c.flow.declHint
+                if fIdx != 0xFFFFFFFF {
+                    const fsema = semaFieldTyOf(m, inout c, structTy, fIdx)
+                    if enumItemOfTy(c, fsema) != NO_ITEM {
+                        c.flow.declHint = fsema
+                    }
+                }
+                fval = hook.expr(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    valId,
+                    fTy,
+                    true, mv, inout hook)
+                c.flow.declHint = savedHint
+            } else {
+                const bslot = bindFind(c, fsym)
+                if bslot != NO_SLOT {
+                    fval = slotEVal(inout m, inout c, bslot, fsym)
+                }
+            }
+            if fIdx != 0xFFFFFFFF && fTy != NO_TY {
+                if fIdx.toUsize() < assigned.len() {
+                    let _ = assigned.set(fIdx.toUsize(), 1)
+                }
+                const fp = fieldPtr(inout m, inout c, slotPtr, fIdx, true)
+                if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                    if fval.v != NO_VAL {
+                        let srcV = kirAggregateSourceImpl(inout m, inout c, inout interner, fval.v, fval.ty, fTy)
+                        if srcV != NO_VAL {
+                            copyAggregate(inout m, inout c, fp, srcV, fTy)
+                        }
+                    }
+                    ownedDisarmSym(inout m, inout c, fval.sym)
+                } else if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len && c.module.items[litOwner.toUsize()].layoutKind == LAYOUT_PACKED {
+                    memStoreUnaligned(
+                        inout m,
+                        inout c,
+                        fp,
+                        coerce(inout m, inout c, fval, fTy)
+                    )
+                } else {
+                    memStore(
+                        inout m,
+                        inout c,
+                        fp,
+                        coerce(inout m, inout c, fval, fTy)
+                    )
+                }
+            }
+        }
+        initId = nextSiblingOf(mv.nodes, initId)
+    }
+    if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len {
+        let oc = c.module.items[litOwner.toUsize()]
+        for f in 0..oc.fieldCount {
+            if assigned.asSlice()[f] != 0 {
+                continue
+            }
+            let fTy2 = semaFieldTypeAt(m, c, structTy, f.toU32())
+            if fTy2 == NO_TY {
+                continue
+            }
+            let fp = fieldPtr(inout m, inout c, slotPtr, f.toU32(), true)
+            let sfield = c.module.sfields[oc.fieldStart + f]
+            if sfield.hasDefault && sfield.defaultExprNode != NO_NODE && sfield.defaultExprNode.toUsize() < mv.nodes.len {
+                c.init.emplaceDst = fp
+                let crossLam = fieldDefaultLambdaOf(c, (oc.fieldStart + f).toU32())
+                let dv: EVal = if sfield.defaultExprModIdx != c.module.modIdx && crossLam != NO_VAL {
+                    callFieldDefaultGetterImpl(inout m, inout c, inout interner, crossLam, sfield.tyId)
+                } else {
+                    hook.expr(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        sfield.defaultExprNode,
+                        fTy2,
+                        true, mv, inout hook)
+                }
+                if c.init.emplaceDst != NO_VAL {
+                    c.init.emplaceDst = NO_VAL
+                    if dv.v != NO_VAL {
+                        if isAggregateKir(m, fTy2) || typeTagOf(m, fTy2) == KTY_ARRAY {
+                            copyAggregate(inout m, inout c, fp, dv.v, fTy2)
+                        } else {
+                            memStore(inout m, inout c, fp, coerce(inout m, inout c, dv, fTy2))
+                        }
+                    }
+                }
+            } else if sfield.nameSym == ISO_LOCK_SYM {
+                // Sprint 41: struct-literal construction of an isolated
+                // class creates its hidden actor mutex (init lowering
+                // does the same on the FN_INIT path).
+                let hvLit = emitMutexNewVal(inout m, inout c, inout interner)
+                if hvLit != NO_VAL {
+                    memStore(inout m, inout c, fp, hvLit)
+                }
+            } else {
+                zeroInitPlace(inout m, inout c, fp, fTy2)
+            }
+        }
+    }
+    return placeE(structTy, slotPtr, slotPtr, structTy, true)
+}
+
+export func lowerSuperCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    member: u32,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    if c.slots.curItem == NO_ITEM || c.slots.curItem.toUsize() >= c.module.items.len {
+        return badE()
+    }
+    let curOwner = c.module.items[c.slots.curItem.toUsize()].ownerItemIdx
+    if curOwner == NO_ITEM || curOwner.toUsize() >= c.module.items.len {
+        return badE()
+    }
+    let supItem = c.module.items[curOwner.toUsize()].superItemIdx
+    if supItem == NO_ITEM || supItem.toUsize() >= c.module.items.len {
+        return badE()
+    }
+    if member == interner.intern("init") {
+        let baseInit = methodItemOf(c, supItem, interner.intern("__init"))
+        if baseInit == NO_ITEM {
+            return badE()
+        }
+        let baseThisTy = thisOf(c, baseInit)
+        if c.init.initThisPtr != NO_VAL && baseThisTy != NO_TY {
+            c.init.emplaceDst = castPtr(inout m, inout c, c.init.initThisPtr, baseThisTy)
+        } else if c.init.initThisPtr != NO_VAL {
+            c.init.emplaceDst = c.init.initThisPtr
+        }
+        let initRes = lowerInitCall(inout m, inout c, inout interner, baseInit, NONE_MONO, argListId, want, mv, hook)
+        if needsVptrHeader(c, curOwner) && kirStructHasHeader(inout m, inout c, curOwner) && c.init.initThisPtr != NO_VAL {
+            let vtD2 = ensureVTable(inout m, inout c, inout interner, curOwner)
+            let vtAddr2 = rodataAddr(inout m, inout c, vtD2)
+            let hp2 = headerPtr(inout m, inout c, c.init.initThisPtr)
+            if vtAddr2 != NO_VAL && hp2 != NO_VAL {
+                memStore(inout m, inout c, hp2, vtAddr2)
+            }
+        }
+        if c.init.initSuperDoneSlot != NO_SLOT {
+            let sdv = constBool(inout m, inout c, true)
+            if c.defers.errFlag != NO_SLOT {
+                sdv = boolNot(inout m, inout c, loadSlotIdx(inout m, inout c, c.defers.errFlag))
+            }
+            storeSlotIdx(inout m, inout c, c.init.initSuperDoneSlot, sdv)
+        }
+        return initRes
+    }
+    let mit = methodItemOf(c, supItem, member)
+    if mit == NO_ITEM {
+        return badE()
+    }
+    let thisSym = interner.intern("this")
+    let slot = bindFind(c, thisSym)
+    if slot == NO_SLOT {
+        return badE()
+    }
+    let thisE0 = slotEVal(inout m, inout c, slot, thisSym)
+    let mitThisTy = thisOf(c, mit)
+    let thisE = thisE0
+    if mitThisTy != NO_TY && thisE.ptr != NO_VAL {
+        thisE.ptr = castPtr(inout m, inout c, thisE.ptr, mitThisTy)
+        thisE.ty = mitThisTy
+        thisE.placeTy = pointeeOf(m, mitThisTy)
+    }
+    let callee2 = withMember(thisE, member)
+    return finishItemCallNode(inout m, inout c, inout interner, mit, NONE_MONO, callee2, argListId, want, mv, false, hook)
+}
+
+// Right-nested Gamma chain: arm i runs when one of its patterns matches,
+// otherwise control falls through the not-taken branch to arm i+1.
+export func switchChain(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    scrut: EVal,
+    arms: List<Arm>,
+    pats: List<Pat>,
+    binds: List<u32>,
+    idx: usize,
+    resTy: u32,
+    exprPos: bool,
+    outTy: u32,
+    swMode: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const asl = arms.asSlice()
+    // Sprint 43 Faz 0.3: aggregate switch results join on the
+    // pointer type (arms yield place pointers; joining on the
+    // struct type failed verification — Ptr vs Struct gamma).
+    let aggRes: bool = exprPos && isAggregateKir(m, resTy)
+    let joinTy: u32 = outTy
+    if aggRes {
+        joinTy = internPtr(inout m, resTy, true)
+    }
+    if idx >= asl.len {
+        if !exprPos {
+            return badE()
+        }
+        if aggRes {
+            let zeroP: u32 = zeroOf(inout m, inout c, joinTy)
+            return placeE(resTy, zeroP, zeroP, resTy, true)
+        }
+        return valE(resTy, zeroOf(inout m, inout c, resTy))
+    }
+    const arm = asl[idx]
+    const cond = patternCond(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        pats,
+        arm.patStart,
+        arm.patCount, mv)
+    const st0 = c.flow.state
+    const scope = bindScope(c)
+    const ownedBeforeArm = c.owned.ownedCount
+    const snap0 = ownedStateSnapshot(inout c)
+    const mayRet0 = c.flow.mayReturn
+    const mayBrk0 = c.flow.mayBreak
+    const mayCont0 = c.flow.mayContinue
+    const thenReg = beginStateRegion(inout m, inout c)
+    bindVariantPayloads(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        pats,
+        binds,
+        arm.patStart,
+        arm.patCount,
+        swMode, mv
+    )
+    bindAtSymbols(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        pats,
+        arm,
+        swMode
+    )
+    let armVal = badE()
+    if arm.guardNode != NO_NODE {
+        const guardE = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            arm.guardNode,
+            boolOf(c),
+            true, mv, inout hook)
+        const guardVal = coerce(inout m, inout c, guardE, boolOf(c))
+        const gSt0 = c.flow.state
+        const gScope = bindScope(c)
+        const gOwned = c.owned.ownedCount
+        const gSnap0 = ownedStateSnapshot(inout c)
+        const gMayR = c.flow.mayReturn
+        const gMayB = c.flow.mayBreak
+        const gMayC = c.flow.mayContinue
+        const gThen = beginStateRegion(inout m, inout c)
+        const gv = if arm.bodyNode != NO_NODE {
+            armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv, hook)
+        } else {
+            badE()
+        }
+        const gThenV = if exprPos {
+            coerce(inout m, inout c, gv, joinTy)
+        } else {
+            c.types.voidVal
+        }
+        const gThenMayR = c.flow.mayReturn
+        const gThenMayB = c.flow.mayBreak
+        const gThenMayC = c.flow.mayContinue
+        const gSnapThen = ownedStateSnapshot(inout c)
+        setResults2(inout m, gThen, gThenV, c.flow.state)
+        bindRestore(inout c, gScope)
+        endRegion(inout c)
+        c.flow.state = gSt0
+        const gElse = beginStateRegion(inout m, inout c)
+        emitOwnedFlagInitFalse(inout m, inout c, gOwned)
+        ownedStateRestorePrefix(inout c, gSnap0)
+        c.flow.mayReturn = gMayR
+        c.flow.mayBreak = gMayB
+        c.flow.mayContinue = gMayC
+        const rest2 = switchChain(
+            inout m,
+            inout c,
+            inout interner,
+            scrut,
+            arms,
+            pats,
+            binds,
+            idx + 1,
+            resTy,
+            exprPos,
+            outTy,
+            swMode, mv, hook)
+        const gElseV = if exprPos {
+            coerce(inout m, inout c, rest2, joinTy)
+        } else {
+            c.types.voidVal
+        }
+        setResults2(inout m, gElse, gElseV, c.flow.state)
+        bindRestore(inout c, gScope)
+        endRegion(inout c)
+        c.flow.state = gSt0
+        c.flow.mayReturn = c.flow.mayReturn || gThenMayR
+        c.flow.mayBreak = c.flow.mayBreak || gThenMayB
+        c.flow.mayContinue = c.flow.mayContinue || gThenMayC
+        ownedStateJoinSnap(inout c, gSnapThen)
+        const gg = gammaTy(inout m, inout c, guardVal, gSt0, gThen, gElse, joinTy)
+        c.flow.state = valOf(inout m, gg, 1)
+        armVal = if aggRes {
+            placeE(resTy, valOf(inout m, gg, 0), valOf(inout m, gg, 0), resTy, true)
+        } else if exprPos {
+            valE(resTy, valOf(inout m, gg, 0))
+        } else {
+            badE()
+        }
+    } else if arm.bodyNode != NO_NODE {
+        armVal = armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv, hook)
+    }
+    const thenV = if exprPos {
+        coerce(inout m, inout c, armVal, joinTy)
+    } else {
+        c.types.voidVal
+    }
+    const thenMayRet = c.flow.mayReturn
+    const thenMayBrk = c.flow.mayBreak
+    const thenMayCont = c.flow.mayContinue
+    const snapThen = ownedStateSnapshot(inout c)
+    setResults2(inout m, thenReg, thenV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeArm)
+    ownedStateRestorePrefix(inout c, snap0)
+    c.flow.mayReturn = mayRet0
+    c.flow.mayBreak = mayBrk0
+    c.flow.mayContinue = mayCont0
+    const rest = switchChain(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        arms,
+        pats,
+        binds,
+        idx + 1,
+        resTy,
+        exprPos,
+        outTy,
+        swMode, mv, hook)
+    const elseV = if exprPos {
+        coerce(inout m, inout c, rest, joinTy)
+    } else {
+        c.types.voidVal
+    }
+    setResults2(inout m, elseReg, elseV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    c.flow.mayReturn = c.flow.mayReturn || thenMayRet
+    c.flow.mayBreak = c.flow.mayBreak || thenMayBrk
+    c.flow.mayContinue = c.flow.mayContinue || thenMayCont
+    ownedStateJoinSnap(inout c, snapThen)
+    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, joinTy)
+    c.flow.state = valOf(inout m, n, 1)
+    if !exprPos {
+        return badE()
+    }
+    if aggRes {
+        return placeE(resTy, valOf(inout m, n, 0), valOf(inout m, n, 0), resTy, true)
+    }
+    return valE(resTy, valOf(inout m, n, 0))
+}
