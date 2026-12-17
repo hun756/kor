@@ -152,6 +152,7 @@ import kir.ctx {
 
 import kir.drop {
     emitConditionalDrop,
+    emitDropValue,
     emitPolyListDropElements,
     emitOwnedDropsAboveLoop,
     emitOwnedDropsFrom,
@@ -333,6 +334,7 @@ import kir.tymap {
     paramValueTyOf,
     plainStructTyOf,
     parseTypeArgsFromToks,
+    fillGenericDefaults,
     returnShape,
     semaFieldTyOf,
     semaTyFromToks,
@@ -633,15 +635,8 @@ func resolveFreeMonoCall(
             inout gargs, mv)
         // Sprint 47: pad omitted trailing generic args with their kind
         // defaults (`Err: error = never, E: effects = {}`).
-        if item.toUsize() < c.items.len {
-            const gc = c.items[item.toUsize()].genericCount
-            while gargs.len() < gc {
-                const dv = genDefaultArgOf(c, item, gargs.len())
-                if dv == GEN_DEFAULT_MISSING {
-                    return NONE_MONO
-                }
-                gargs.push(dv)
-            }
+        if !fillGenericDefaults(inout c, item, inout gargs) {
+            return NONE_MONO
         }
         return ensureMonoFreeFunc(
             inout m,
@@ -3219,7 +3214,7 @@ export func lowerExprNode(
         if talId != NO_NODE && cur.lit == LIT_NONE {
             const tal = mv.nodes[talId.toUsize()]
             cur.lo = (tal.firstTok + 1).toU64()
-            cur.hi = lastSigTokOf(mv, talId).toU64()
+            cur.hi = (lastSigTokOf(mv, talId) + 1).toU64()
         }
         return cur
     }
@@ -4633,7 +4628,7 @@ func lowerCalleeNode(
         if talId != NO_NODE && v.lit == LIT_NONE {
             const tal = mv.nodes[talId.toUsize()]
             v.lo = (tal.firstTok + 1).toU64()
-            v.hi = lastSigTokOf(mv, talId).toU64()
+            v.hi = (lastSigTokOf(mv, talId) + 1).toU64()
         }
         return v
     }
@@ -4904,6 +4899,7 @@ func initCallInfo(
             lastSigTokOf(mv, talId),
             inout interner,
             inout gargs, mv)
+        const _defOkInit = fillGenericDefaults(inout c, owner, inout gargs)
         const ownerMono = ensureMonoType(
             inout m,
             inout c,
@@ -9810,6 +9806,7 @@ func lowerCallNode(
                         callee.hi.toUsize(),
                         inout interner,
                         inout gargs2, mv)
+                    const _defOkCtor = fillGenericDefaults(inout c, ti, inout gargs2)
                     const ownerMono2 = ensureMonoType(
                         inout m,
                         inout c,
@@ -11483,7 +11480,18 @@ func finishItemCallNode(
                 if !set.asSlice()[i] {
                     const dv = genDefaultArgOf(c, item, i)
                     if dv != GEN_DEFAULT_MISSING {
-                        let _ = subst.set(i, dv)
+                        let dsub = dv
+                        if dsub != TY_NONE && subst.len() > 0 {
+                            let prior = List<TyId>.withCapacity(i)
+                            defer {
+                                (move prior).free()
+                            }
+                            for pi in 0..i {
+                                prior.push(subst.asSlice()[pi])
+                            }
+                            dsub = substTy(dsub, prior.asSlice(), inout c.pool)
+                        }
+                        let _ = subst.set(i, dsub)
                     } else {
                         complete = false
                     }
@@ -12148,15 +12156,31 @@ func lowerIntrinsicCallNode(
     argListId: u32,
     want: u32, mv: ModView): EVal ! Alloc {
     const name = interner.resolve(callee.sym)
-    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a') {
+    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd') {
         return badE()
     }
     let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
         name,
         "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf")
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace")
     if !isIntrin {
         return badE()
+    }
+    if strEq(name, "dropInPlace") && callee.hi > callee.lo {
+        // Sprint 57: dropInPlace on a statically POD/plain type is a
+        // zero-node no-op: do not even materialise the raw pointer argument.
+        const gtFromP = callee.lo.toUsize()
+        const gtStopP = callee.hi.toUsize()
+        const podSema = semaTyFromToks(
+            inout m,
+            inout c,
+            gtFromP,
+            gtStopP,
+            inout interner,
+            mv)
+        if podSema != TY_NONE && podSema != TY_UNKNOWN && !needsDropTyId(inout m, inout c, inout interner, podSema, 0) {
+            return valE(voidOf(c), c.voidVal)
+        }
     }
     let genTy = NO_TY
     if callee.lit == LIT_NONE && callee.hi > callee.lo {
@@ -12202,6 +12226,89 @@ func lowerIntrinsicCallNode(
             internPtr(inout m, pt, isMut),
             nullPtr(inout m, inout c, pt, isMut)
         )
+    }
+    if strEq(name, "needsDrop") {
+        const gtFrom = callee.lo.toUsize()
+        const gtStop = callee.hi.toUsize()
+        const styN = if gtStop > gtFrom {
+            semaTyFromToks(inout m, inout c, gtFrom, gtStop, inout interner, mv)
+        } else {
+            TY_NONE
+        }
+        let nd = false
+        if styN != TY_NONE && styN != TY_UNKNOWN {
+            nd = needsDropTyId(inout m, inout c, inout interner, styN, 0)
+        }
+        return valE(boolOf(c), constBool(inout m, inout c, nd))
+    }
+    if strEq(name, "ptrFromAddr") {
+        const addrRaw = if sl.len >= 1 {
+            sl[0].v
+        } else {
+            constInt(inout m, inout c, usizeOf(c), 0, 0)
+        }
+        const addrV = coerce(inout m, inout c, valE(usizeOf(c), addrRaw), usizeOf(c))
+        const dstPt = if genTy != NO_TY {
+            genTy
+        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            pointeeOf(m, want)
+        } else {
+            u8Of(c)
+        }
+        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            ptrIsMut(m, want)
+        } else {
+            true
+        }
+        const nullU8 = nullPtr(inout m, inout c, u8Of(c), true)
+        const baseV = elemPtr(inout m, inout c, nullU8, addrV, true)
+        const dstPtrTy = internPtr(inout m, dstPt, isMut)
+        const casted = castPtr(inout m, inout c, baseV, dstPtrTy)
+        return valE(dstPtrTy, casted)
+    }
+    if strEq(name, "ptrAddrOf") && sl.len >= 1 {
+        const dstPt = if genTy != NO_TY {
+            genTy
+        } else if sl[0].ty != NO_TY {
+            if typeTagOf(m, sl[0].ty) == KTY_PTR && sl[0].placeTy != NO_TY {
+                sl[0].placeTy
+            } else {
+                sl[0].ty
+            }
+        } else {
+            u8Of(c)
+        }
+        let pAddr = sl[0].ptr
+        if pAddr == NO_VAL && sl[0].sym != 0 {
+            const aslot = bindFind(c, sl[0].sym)
+            if aslot != NO_SLOT {
+                pAddr = slotPtrFor(inout m, inout c, aslot)
+            }
+        }
+        if pAddr == NO_VAL {
+            return badE()
+        }
+        const dstPtrTy = internPtr(inout m, dstPt, true)
+        const castedP = castPtr(inout m, inout c, pAddr, dstPtrTy)
+        return valE(dstPtrTy, castedP)
+    }
+    if strEq(name, "dropInPlace") && sl.len >= 1 {
+        const gtFrom = callee.lo.toUsize()
+        const gtStop = callee.hi.toUsize()
+        let dropSema = if gtStop > gtFrom {
+            semaTyFromToks(inout m, inout c, gtFrom, gtStop, inout interner, mv)
+        } else {
+            TY_NONE
+        }
+        if dropSema == TY_NONE || dropSema == TY_UNKNOWN {
+            if sl[0].ty != NO_TY && typeTagOf(m, sl[0].ty) == KTY_PTR {
+                dropSema = semaTyOfKir(inout m, inout c, pointeeOf(m, sl[0].ty))
+            }
+        }
+        if dropSema != TY_NONE && dropSema != TY_UNKNOWN && needsDropTyId(inout m, inout c, inout interner, dropSema, 0) {
+            emitDropValue(inout m, inout c, inout interner, sl[0].v, dropSema, 0, false)
+        }
+        return valE(voidOf(c), c.voidVal)
     }
     if strEq(name, "ptrIsNull") && sl.len >= 1 {
         return valE(boolOf(c), emitPtrIsNull(inout m, inout c, sl[0].v))
@@ -14431,6 +14538,7 @@ func lowerStructLitNode(
                 gEnd,
                 inout interner,
                 inout gargs, mv)
+            const _defOkLit = fillGenericDefaults(inout c, ti, inout gargs)
             const monoIdx = ensureMonoType(
                 inout m,
                 inout c,

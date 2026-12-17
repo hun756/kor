@@ -6,6 +6,9 @@ import hir.types {
     BF_MSB,
     FN_PROP_GET,
     FN_PROP_YIELD,
+    FN_HINT_ALWAYS,
+    FN_HINT_NEVER,
+    FN_HINT_COLD,
     HirItemKind,
     HirModule,
     LAYOUT_BITFIELD,
@@ -1885,11 +1888,21 @@ func collectGenerics(
                     } else if tokIs(src, toks, kt, "effects") {
                         k = GENK_EFFECTS
                     }
-                } else if bd == 0 && hasColon && !hasEq && tokIs(src, toks, j, "=") {
+                } else if bd == 0 && (hasColon || k == GENK_TYPE) && !hasEq && tokIs(src, toks, j, "=") {
                     hasEq = true
                     let dt = j + 1
                     skipTrivia(toks, inout dt)
-                    if k == GENK_ERROR {
+                    if k == GENK_TYPE {
+                        if dt < segEnd {
+                            let de = segEnd
+                            while de > dt && isTrivia(toks[de - 1].kind) {
+                                de -= 1
+                            }
+                            if de > dt {
+                                dspec = pushTypeSpec(src, toks, dt, de, inout prog)
+                            }
+                        }
+                    } else if k == GENK_ERROR {
                         if tokIs(src, toks, dt, "never") {
                             dspec = GEN_NEVER_SPEC
                         } else if dt < segEnd {
@@ -1951,6 +1964,41 @@ func collectGenerics(
         i = segEnd
         if i < close && tokIs(src, toks, i, ",") {
             i += 1
+        }
+    }
+}
+
+// Sprint 57: rejected `<A = i32, B>` default-before-required order (E0201).
+func validateGenericDefaultOrder(
+    inout prog: SemaProgram,
+    span: ArenaSpan,
+    modSym: u32,
+    nameSym: u32,
+    tokStart: usize
+) ! Alloc {
+    let seenDefault = false
+    for k in 0..span.count {
+        const flat = span.start + k
+        if flat >= prog.genKind.len() || flat >= prog.genDefaultSpec.len() {
+            break
+        }
+        const gk = prog.genKind.asSlice()[flat]
+        let hasDef = prog.genDefaultSpec.asSlice()[flat] != GEN_NO_DEFAULT
+        if gk == GENK_EFFECTS {
+            hasDef = true
+        }
+        if hasDef {
+            seenDefault = true
+        } else if seenDefault {
+            prog.deferred.push(SemaDiag {
+                    msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym,
+                    subjectSym: nameSym,
+                    tokStart,
+                    tokLen: 0
+                })
+            return
         }
     }
 }
@@ -2468,6 +2516,7 @@ func scanProps(
                         cstNodeId: child,
                         classMods: 0,
                         fnFlags: FN_PROP_GET,
+                        fnHints: 0,
                         layoutKind: 0,
                         cacheAligned: false,
                         explicitAlign: 0,
@@ -2517,6 +2566,7 @@ func scanProps(
                         cstNodeId: child,
                         classMods: 0,
                         fnFlags: FN_PROP_YIELD,
+                        fnHints: 0,
                         layoutKind: 0,
                         cacheAligned: false,
                         explicitAlign: 0,
@@ -3086,6 +3136,82 @@ func consumeTypeHead(src: Str, toks: Token[], inout i: usize, stop: usize): u32 
     }
     i = j
     return last
+}
+
+// Sprint 57: `@cold`, `@inline(.always)` and `@inline(.never)` wrappers
+// directly preceding a function declaration.
+func scanFuncHints(src: Str, toks: Token[], declStart: usize): u8 {
+    let hints: u8 = 0
+    let end = declStart
+    while end > 0 {
+        const i = prevSig(toks, end)
+        if i >= toks.len {
+            break
+        }
+        let argsEnd = i
+        let open: usize = toks.len
+        let nameIdx: usize = toks.len
+        if tokIs(src, toks, i, ")") {
+            let depth: i32 = 1
+            let k: usize = i
+            while k > 0 {
+                const p0 = prevSig(toks, k)
+                if p0 >= toks.len {
+                    break
+                }
+                if tokIs(src, toks, p0, ")") {
+                    depth += 1
+                } else if tokIs(src, toks, p0, "(") {
+                    depth -= 1
+                    if depth == 0 {
+                        open = p0
+                        break
+                    }
+                }
+                k = p0
+            }
+            if open >= toks.len {
+                break
+            }
+            nameIdx = prevSig(toks, open)
+        } else if toks[i].kind == .Ident || toks[i].kind == .Keyword {
+            nameIdx = i
+            open = i
+        } else {
+            break
+        }
+        if nameIdx >= toks.len {
+            break
+        }
+        const atIdx = prevSig(toks, nameIdx)
+        if atIdx >= toks.len || !tokIs(src, toks, atIdx, "@") {
+            break
+        }
+        const aname = tokText(src, toks[nameIdx])
+        if strEq(aname, "cold") {
+            hints = hints | FN_HINT_COLD
+        } else if strEq(aname, "inline") && open < argsEnd {
+            let t = open + 1
+            while t < argsEnd {
+                if tokIs(src, toks, t, ".") {
+                    const v = nextSig(toks, t + 1)
+                    if v < argsEnd && isTypeTok(toks[v]) {
+                        const word = tokText(src, toks[v])
+                        if strEq(word, "always") {
+                            hints = hints | FN_HINT_ALWAYS
+                        } else if strEq(word, "never") {
+                            hints = hints | FN_HINT_NEVER
+                        }
+                        t = v + 1
+                        continue
+                    }
+                }
+                t += 1
+            }
+        }
+        end = atIdx
+    }
+    return hints
 }
 
 func scanLayoutAttrs(
@@ -3910,6 +4036,11 @@ export func ingestModulePre(
         let bfBackingSpec: u32 = it.bfBackingSpec
         let bfBackingTy: TyId = TY_NONE
         let hasBody = false
+        let fnHints: u8 = if it.kind == .Func || it.kind == .ExternFunc {
+            scanFuncHints(src, toks, it.sigStartTok)
+        } else {
+            0
+        }
         if it.kind == .Func && it.bodyStartTok < toks.len {
             let bt = nextSig(toks, it.bodyStartTok)
             if bt < toks.len && tokIs(src, toks, bt, "{") {
@@ -4182,6 +4313,7 @@ export func ingestModulePre(
                 cstNodeId: it.cstNodeId,
                 classMods: it.classMods,
                 fnFlags: it.fnFlags,
+                fnHints,
                 layoutKind,
                 cacheAligned,
                 explicitAlign,
@@ -4199,6 +4331,9 @@ export func ingestModulePre(
                 vtableSlotCount: 0,
                 vtableSlotIdx: 0xFFFFFFFF
             })
+        if genSpan.count > 0 {
+            validateGenericDefaultOrder(inout prog, genSpan, hir.moduleSym, it.nameSym, tokStart)
+        }
         if isContainerKind(it.kind) {
             scanProps(src, toks, nodes, it.cstNodeId, prog.items.len().toU32() - 1, modIdx, inout prog)
         }
