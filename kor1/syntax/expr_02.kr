@@ -1,0 +1,865 @@
+@profile(.native)
+module syntax.expr_02
+
+import std.str { Str, strEq }
+import syntax.kind { NodeKind, Token, TokKind }
+import syntax.builder { TreeBuilder }
+import syntax.parser_core {
+    hasNewlineBetween,
+    skipInline,
+    skipTrivia,
+    tokIs,
+    tokText
+}
+import syntax.expr_01 {
+    parseReturnStmt,
+    parseSwitchPattern,
+    parseThrowStmt,
+    parseYieldStmt
+}
+import syntax.expr_00 { parseVarStmtImpl }
+import syntax.parse_hook { ParseHook }
+
+
+export func parseIfExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const start = pos
+    const id = b.startNode(NodeKind.IfExpr, start)
+    if pos < toks.len && tokIs(src, toks, pos, "if") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    skipTrivia(toks, inout pos)
+    let bindOpen = false
+    if pos < toks.len && tokIs(src, toks, pos, "const") {
+        const _cb = b.startNode(NodeKind.IfConstBinding, pos)
+        bindOpen = true
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "=") {
+            pos += 1
+        }
+    }
+    skipTrivia(toks, inout pos)
+    hook.expr(src, toks, inout pos, inout b, 1, false, inout hook)
+    if bindOpen {
+        b.finishNode(pos)
+    }
+    skipTrivia(toks, inout pos)
+    parseBlockImpl(
+        src,
+        toks,
+        inout pos,
+        inout b, NodeKind.Block
+    , hook)
+    let alt = pos
+    skipTrivia(toks, inout alt)
+    if alt < toks.len && tokIs(src, toks, alt, "else") {
+        const _eb = b.startNode(NodeKind.ElseBranch, alt)
+        pos = alt + 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "if") {
+            parseIfExpr(src, toks, inout pos, inout b, hook)
+        } else {
+            parseBlockImpl(
+                src,
+                toks,
+                inout pos,
+                inout b, NodeKind.Block
+            , hook)
+        }
+        b.finishNode(pos)
+    }
+    b.finishNode(pos)
+}
+
+// `lock (a = m1, b = m2) { ... }` (Sprint 33): contextual — only taken
+// when `lock` is immediately followed by `(`. Bindings are
+// `[Ident "="] Expr`; the optional name stays in the token stream for
+// lossless reconstruction and is recovered by sema/kir from the tokens
+// preceding each binding expression.
+export func parseLockStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const _ls = b.startNode(NodeKind.LockStmt, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "(") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            break
+        }
+        if tokIs(src, toks, pos, ")") {
+            pos += 1
+            break
+        }
+        if tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        // Optional binding name: Ident followed by a single `=`.
+        if toks[pos].kind == .Ident {
+            let afterName = pos + 1
+            skipTrivia(toks, inout afterName)
+            if afterName < toks.len && tokIs(src, toks, afterName, "=") {
+                pos = afterName + 1
+                skipTrivia(toks, inout pos)
+            }
+        }
+        hook.expr(
+            src,
+            toks,
+            inout pos,
+            inout b, 1,
+            true
+        , inout hook)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            continue
+        }
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            continue
+        }
+        break
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return
+}
+
+// while carries a condition expression; loop is the same shape with no condition.
+export func parseWhileStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    hasCond: bool,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const kind: NodeKind = if hasCond {
+        .WhileStmt
+    } else {
+        .LoopExpr
+    }
+    const id = b.startNode(kind, start)
+    if pos < toks.len && toks[pos].kind == TokKind.Label {
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ":") {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+    }
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if hasCond {
+        hook.expr(
+            src,
+            toks,
+            inout pos,
+            inout b, 1,
+            false
+        , inout hook)
+        skipTrivia(toks, inout pos)
+    }
+    parseBlockImpl(
+        src,
+        toks,
+        inout pos,
+        inout b, NodeKind.Block
+    , hook)
+    if hasCond {
+        let alt = pos
+        skipTrivia(toks, inout alt)
+        if alt < toks.len && tokIs(src, toks, alt, "else") {
+            pos = alt + 1
+            skipTrivia(toks, inout pos)
+            parseBlockImpl(
+                src,
+                toks,
+                inout pos,
+                inout b, NodeKind.Block
+            , hook)
+        }
+    }
+    b.finishNode(pos)
+}
+
+// Sprint 47 (RFC-0003 §with): `with h = expr, h2 = expr2 { ... }`
+// capability handler block. Each binding is one `WithBinding` node
+// whose span covers `name = expr`; the block is the last child.
+// Initialisers are parsed with struct literals disabled so the
+// opening brace of the body cannot be mistaken for one.
+export func parseWithStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const _ws = b.startNode(NodeKind.WithStmt, start)
+    pos += 1
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        if tokIs(src, toks, pos, "{") {
+            break
+        }
+        if tokIs(src, toks, pos, ",") {
+            pos += 1
+            continue
+        }
+        const bindStart = pos
+        const _wb = b.startNode(NodeKind.WithBinding, bindStart)
+        if toks[pos].kind == TokKind.Ident {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "=") {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        skipTrivia(toks, inout pos)
+        hook.expr(src, toks, inout pos, inout b, 1, false, inout hook)
+        b.finishNode(pos)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            continue
+        }
+        break
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return
+}
+
+export func parseSwitchExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const start = pos
+    const id = b.startNode(NodeKind.SwitchExpr, start)
+    if pos < toks.len && (tokIs(src, toks, pos, "inout") || tokIs(src, toks, pos, "move")) {
+        pos += 1
+        skipTrivia(toks, inout pos)
+    }
+    if pos < toks.len && tokIs(src, toks, pos, "switch") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "move") {
+        pos += 1
+        skipTrivia(toks, inout pos)
+    }
+    hook.expr(src, toks, inout pos, inout b, 1, false, inout hook)
+    skipTrivia(toks, inout pos)
+    if pos >= toks.len || !tokIs(src, toks, pos, "{") {
+        b.errorCount += 1
+        b.finishNode(pos)
+        return
+    }
+    pos += 1
+    while pos < toks.len {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        if tokIs(src, toks, pos, "}") {
+            pos += 1
+            break
+        }
+        const armStart = pos
+        const aId = b.startNode(NodeKind.SwitchArm, armStart) // pattern list up to `=>`
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "case") {
+            pos += 1
+        }
+        let scanning = true
+        while scanning {
+            skipTrivia(toks, inout pos)
+            if pos >= toks.len {
+                b.errorCount += 1
+                scanning = false
+            } else if tokIs(src, toks, pos, "=>") {
+                scanning = false
+            } else if tokIs(src, toks, pos, "when") {
+                pos += 1
+                skipTrivia(toks, inout pos)
+                hook.expr(src, toks, inout pos, inout b, 1, false, inout hook)
+                scanning = false
+            } else if tokIs(src, toks, pos, "}") {
+                b.errorCount += 1
+                scanning = false
+            } else if tokIs(src, toks, pos, ",") || tokIs(src, toks, pos, "|") {
+                pos += 1
+            } else {
+                parseSwitchPattern(
+                    src,
+                    toks,
+                    inout pos,
+                    inout b
+                )
+            }
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "=>") {
+            pos += 1
+            skipTrivia(toks, inout pos)
+            if pos < toks.len && tokIs(src, toks, pos, "{") {
+                parseBlockImpl(
+                    src,
+                    toks,
+                    inout pos,
+                    inout b, NodeKind.Block
+                , hook)
+            } else if pos < toks.len && (tokIs(src, toks, pos, "return") || tokIs(
+                src,
+                toks,
+                pos,
+                "throw"
+                ) || tokIs(src, toks, pos, "break") || tokIs(src, toks, pos, "continue")) {
+                parseStmt(src, toks, inout pos, inout b, hook)
+            } else {
+                hook.expr(
+                    src,
+                    toks,
+                    inout pos,
+                    inout b, 1,
+                    true
+                , inout hook)
+            }
+        }
+        b.finishNode(pos)
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ",") {
+            pos += 1
+        }
+        if pos == armStart {
+            b.errorCount += 1
+            pos += 1
+        }
+    }
+    b.finishNode(pos)
+}
+
+export func parseForStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const id = b.startNode(NodeKind.ForStmt, start)
+    if pos < toks.len && toks[pos].kind == TokKind.Label {
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, ":") {
+            pos += 1
+        }
+        skipTrivia(toks, inout pos)
+    }
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "inout") {
+        pos += 1
+        skipTrivia(toks, inout pos)
+    }
+    if pos < toks.len && toks[pos].kind == .Ident {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "in") {
+        pos += 1
+    } else {
+        b.errorCount += 1
+    }
+    skipTrivia(toks, inout pos)
+    hook.expr(src, toks, inout pos, inout b, 1, false, inout hook)
+    skipTrivia(toks, inout pos)
+    parseBlockImpl(
+        src,
+        toks,
+        inout pos,
+        inout b, NodeKind.Block
+    , hook)
+    let alt = pos
+    skipTrivia(toks, inout alt)
+    if alt < toks.len && tokIs(src, toks, alt, "else") {
+        pos = alt + 1
+        skipTrivia(toks, inout pos)
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    }
+    b.finishNode(pos)
+    return
+}
+
+// Sprint 41 (RFC-0007 S2.1.2): `scope [(name)] { ... }` structured
+// concurrency block. The optional name stays in the token stream for
+// lossless reconstruction and is recovered by sema/kir (first Ident
+// between the parentheses); kir binds it to a fresh TaskScope and
+// guarantees joinAll on every exit (cancel + joinAll on throw).
+export func parseScopeStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const _ss = b.startNode(NodeKind.ScopeStmt, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "(") {
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+            skipTrivia(toks, inout pos)
+        }
+        if pos < toks.len && tokIs(src, toks, pos, ")") {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return
+}
+
+export func parseGuardStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const _gs = b.startNode(NodeKind.GuardStmt, start)
+    pos += 1
+    skipTrivia(toks, inout pos)
+    let bindOpen = false
+    if pos < toks.len && tokIs(src, toks, pos, "const") {
+        const _cb = b.startNode(NodeKind.IfConstBinding, pos)
+        bindOpen = true
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == .Ident {
+            pos += 1
+        } else {
+            b.errorCount += 1
+        }
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && tokIs(src, toks, pos, "=") {
+            pos += 1
+        }
+    }
+    skipTrivia(toks, inout pos)
+    hook.expr(
+        src,
+        toks,
+        inout pos,
+        inout b, 1,
+        false
+    , inout hook)
+    if bindOpen {
+        b.finishNode(pos)
+    }
+    let alt = pos
+    skipTrivia(toks, inout alt)
+    if alt < toks.len && tokIs(src, toks, alt, "else") {
+        pos = alt + 1
+        skipTrivia(toks, inout pos)
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    } else {
+        b.errorCount += 1
+    }
+    b.finishNode(pos)
+    return
+}
+
+export func parseDeferStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    start: usize,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const _ds = b.startNode(NodeKind.DeferStmt, start)
+    pos += 1
+    if tokIs(src, toks, start, "errdefer") {
+        let bp = pos
+        skipTrivia(toks, inout bp)
+        if bp < toks.len && tokIs(src, toks, bp, "(") {
+            let q = bp + 1
+            skipTrivia(toks, inout q)
+            if q < toks.len && toks[q].kind == .Ident {
+                let q2 = q + 1
+                skipTrivia(toks, inout q2)
+                if q2 < toks.len && tokIs(src, toks, q2, ")") {
+                    pos = q2 + 1
+                }
+            }
+        }
+    }
+    skipTrivia(toks, inout pos)
+    if pos < toks.len && tokIs(src, toks, pos, "{") {
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+    } else {
+        hook.expr(
+            src,
+            toks,
+            inout pos,
+            inout b, 1,
+            true
+        , inout hook)
+    }
+    b.finishNode(pos)
+    return
+}
+
+export func parseStmt(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    inout hook: poly<ParseHook>) ! Alloc {
+    skipTrivia(toks, inout pos)
+    const start = pos
+    if pos >= toks.len {
+        const _sp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(start)
+        return
+    }
+    if tokIs(src, toks, pos, "{") {
+        parseBlockImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, NodeKind.Block
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "let") || tokIs(src, toks, pos, "const") {
+        parseVarStmtImpl(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "return") {
+        parseReturnStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "throw") {
+        parseThrowStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "become") {
+        const _bs = b.startNode(NodeKind.BecomeStmt, start)
+        pos += 1
+        skipTrivia(toks, inout pos)
+        if pos < toks.len && !tokIs(src, toks, pos, ";") && !tokIs(src, toks, pos, "}") {
+            hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+        } else {
+            b.errorCount += 1
+        }
+        b.finishNode(pos)
+        return
+    }
+    if tokIs(src, toks, pos, "break") {
+        pos += 1
+        const _sp = b.startNode(NodeKind.BreakStmt, start)
+        const kwEnd = pos
+        skipInline(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == TokKind.Label {
+            pos += 1
+            skipInline(toks, inout pos)
+        }
+        if pos < toks.len && !hasNewlineBetween(toks, kwEnd, pos) && toks[pos].kind != TokKind.Newline && !tokIs(
+            src,
+            toks,
+            pos,
+            ";"
+        ) && !tokIs(src, toks, pos, "}") {
+            let takeVal = true
+            if toks[pos].kind == TokKind.Keyword {
+                const kw = tokText(src, toks[pos])
+                if strEq(kw, "return") || strEq(kw, "let") || strEq(kw, "const") || strEq(kw, "guard") || strEq(kw, "defer") || strEq(kw, "errdefer") || strEq(kw, "okdefer") || strEq(kw, "break") || strEq(kw, "continue") {
+                    takeVal = false
+                }
+            }
+            if takeVal {
+                hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+            }
+        }
+        b.finishNode(pos)
+        return
+    }
+    if tokIs(src, toks, pos, "continue") {
+        pos += 1
+        const _sp = b.startNode(NodeKind.ContinueStmt, start)
+        skipInline(toks, inout pos)
+        if pos < toks.len && toks[pos].kind == TokKind.Label {
+            pos += 1
+        }
+        b.finishNode(pos)
+        return
+    }
+    if toks[pos].kind == TokKind.Label {
+        let afterL = pos + 1
+        skipTrivia(toks, inout afterL)
+        if afterL < toks.len && tokIs(src, toks, afterL, ":") {
+            let kwTok = afterL + 1
+            skipTrivia(toks, inout kwTok)
+            if kwTok < toks.len && tokIs(src, toks, kwTok, "while") {
+                parseWhileStmt(src, toks, inout pos, inout b, start, true, hook)
+                return
+            }
+            if kwTok < toks.len && tokIs(src, toks, kwTok, "loop") {
+                parseWhileStmt(src, toks, inout pos, inout b, start, false, hook)
+                return
+            }
+            if kwTok < toks.len && tokIs(src, toks, kwTok, "for") {
+                parseForStmt(src, toks, inout pos, inout b, start, hook)
+                return
+            }
+        }
+    }
+    if tokIs(src, toks, pos, "lock") {
+        let afterLock = pos + 1
+        skipTrivia(toks, inout afterLock)
+        if afterLock < toks.len && tokIs(src, toks, afterLock, "(") {
+            parseLockStmt(
+                src,
+                toks,
+                inout pos,
+                inout b, start
+            , hook)
+            return
+        }
+    }
+    if tokIs(src, toks, pos, "scope") {
+        let afterScope = pos + 1
+        skipTrivia(toks, inout afterScope)
+        if afterScope < toks.len && (tokIs(src, toks, afterScope, "(") || tokIs(src, toks, afterScope, "{")) {
+            parseScopeStmt(
+                src,
+                toks,
+                inout pos,
+                inout b, start
+            , hook)
+            return
+        }
+    }
+    if tokIs(src, toks, pos, "with") {
+        let afterWith = pos + 1
+        skipTrivia(toks, inout afterWith)
+        if afterWith < toks.len && toks[afterWith].kind == TokKind.Ident {
+            parseWithStmt(
+                src,
+                toks,
+                inout pos,
+                inout b, start
+            , hook)
+            return
+        }
+    }
+    if tokIs(src, toks, pos, "guard") {
+        parseGuardStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "defer") || tokIs(src, toks, pos, "errdefer") || tokIs(
+        src,
+        toks,
+        pos,
+        "okdefer"
+    ) {
+        parseDeferStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "while") {
+        parseWhileStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start,
+            true
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "loop") {
+        parseWhileStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start,
+            false
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "for") {
+        parseForStmt(
+            src,
+            toks,
+            inout pos,
+            inout b, start
+        , hook)
+        return
+    }
+    if tokIs(src, toks, pos, "yield") {
+        let afterY = pos + 1
+        skipTrivia(toks, inout afterY)
+        if afterY >= toks.len || !tokIs(src, toks, afterY, "=") {
+            parseYieldStmt(src, toks, inout pos, inout b, start, hook)
+            return
+        }
+    }
+    if tokIs(src, toks, pos, "if") {
+        parseIfExpr(src, toks, inout pos, inout b, hook)
+        return
+    }
+    if tokIs(src, toks, pos, "switch") {
+        parseSwitchExpr(src, toks, inout pos, inout b, hook)
+        return
+    }
+    const _es = b.startNode(NodeKind.ExprStmt, start)
+    hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
+    b.finishNode(pos)
+}
+export func parseBlockImpl(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder,
+    kind: NodeKind,
+    inout hook: poly<ParseHook>) ! Alloc {
+    const start = pos
+    if pos >= toks.len || !tokIs(src, toks, pos, "{") {
+        b.errorCount += 1
+        const _sp = b.startNode(NodeKind.ErrorNode, start)
+        b.finishNode(start)
+        return
+    }
+    const id = b.startNode(kind, start)
+    pos += 1
+    while pos < toks.len {
+        skipTrivia(toks, inout pos)
+        if pos >= toks.len {
+            b.errorCount += 1
+            break
+        }
+        if tokIs(src, toks, pos, "}") {
+            pos += 1
+            break
+        }
+        const before = pos
+        parseStmt(src, toks, inout pos, inout b, hook)
+        if pos < toks.len && tokIs(src, toks, pos, ";") {
+            pos += 1
+        }
+        if pos == before {
+            b.errorCount += 1
+            pos += 1
+        }
+    }
+    b.finishNode(pos)
+}
