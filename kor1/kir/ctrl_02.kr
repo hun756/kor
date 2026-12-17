@@ -1,0 +1,522 @@
+@profile(.native)
+module kir.ctrl_02
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    bindRestore,
+    bindScope,
+    RS_OPTION_SRET,
+    RS_SRET
+}
+import kir.ctx_types { lambdaSigOf, pointeeOf, typeTagOf }
+import kir.ctx_lookup {
+    paramDefaultLambdaOf,
+    placeE,
+    sigResult,
+    valE
+}
+import kir.emit { constBool, internPtr, valOf }
+import kir.emit_flow {
+    gammaTy,
+    resultIsOk,
+    resultUnwrapErr,
+    resultUnwrapOk
+}
+import kir.emit_inst {
+    beginStateRegion,
+    endRegion,
+    internOption,
+    optionNone,
+    optionSome,
+    setResults2,
+    zeroOf
+}
+import kir.emit_mem { boolNot, callRet }
+import kir.emit_str { stackSlot, storeSlotIdx }
+import kir.mono { NONE_MONO, substTy }
+import kir.tymap { applySubst, valueTyKir }
+import kir.tymap_types { declInner, returnShape }
+import kir.tymap_generics { paramValueTyOf }
+import kir.types { KTY_RESULT, KirModule }
+import sema.ty { TY_NONE, TyId }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.kind { TokKind }
+import syntax.parser_core { skipTrivia, tokIs }
+import kir.ctrl_00 {
+    CG_AS_SLICE,
+    CG_ATOMIC,
+    CG_BYTES,
+    CG_JSON,
+    CG_JSON_READ,
+    CG_LEN,
+    CG_PTR,
+    CG_SIMD,
+    CG_SINK,
+    CG_STR,
+    CG_TRUNC,
+    CG_UNWRAP
+}
+import kir.lower_hook { LowerHook }
+
+
+// Sprint 50: one length/leading-byte dispatch replaces the ~49 strEq calls
+// that guarded the method-call intercepts for every method call.
+export func callGateMask(name: Str): u32 {
+    const n = name.len
+    if n == 0 {
+        return 0
+    }
+    let m: u32 = 0
+    switch name[0] {
+        b'a' => {
+            switch n {
+                3 => {
+                    if strEq(name, "abs") { m = m | CG_SIMD }
+                }
+                6 => {
+                    if strEq(name, "append") { m = m | CG_SINK }
+                }
+                7 => {
+                    if strEq(name, "asBytes") { m = m | CG_BYTES | CG_STR }
+                    if strEq(name, "asSlice") { m = m | CG_AS_SLICE }
+                }
+                _ => {}
+            }
+        }
+        b'b' => {
+            switch n {
+                5 => {
+                    if strEq(name, "bytes") { m = m | CG_BYTES }
+                }
+                7 => {
+                    if strEq(name, "bitmask") { m = m | CG_SIMD }
+                }
+                _ => {}
+            }
+        }
+        b'c' => {
+            switch n {
+                5 => {
+                    if name[2] == b'p' && (strEq(name, "cmpEq") || strEq(name, "cmpNe") || strEq(name, "cmpLt") || strEq(name, "cmpLe") || strEq(name, "cmpGt") || strEq(name, "cmpGe")) { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "contains") { m = m | CG_STR }
+                }
+                15 => {
+                    if strEq(name, "compareExchange") { m = m | CG_ATOMIC }
+                }
+                _ => {}
+            }
+        }
+        b'e' => {
+            switch n {
+                7 => {
+                    if strEq(name, "extract") { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "endsWith") { m = m | CG_STR }
+                }
+                17 => {
+                    if strEq(name, "eqIgnoreAsciiCase") { m = m | CG_STR }
+                }
+                _ => {}
+            }
+        }
+        b'f' => {
+            switch n {
+                3 => {
+                    if strEq(name, "fma") { m = m | CG_SIMD }
+                }
+                7 => {
+                    if strEq(name, "fetchOr") { m = m | CG_ATOMIC }
+                }
+                8 => {
+                    if name[3] == b'c' && (strEq(name, "fetchAdd") || strEq(name, "fetchSub") || strEq(name, "fetchAnd") || strEq(name, "fetchXor")) { m = m | CG_ATOMIC }
+                    if name[3] == b'd' && strEq(name, "findByte") { m = m | CG_STR }
+                    if name[3] == b'm' && strEq(name, "fromJson") { m = m | CG_JSON_READ }
+                }
+                14 => {
+                    if strEq(name, "fromJsonReader") { m = m | CG_JSON_READ }
+                }
+                _ => {}
+            }
+        }
+        b'i' => {
+            if n == 7 && strEq(name, "isEmpty") { m = m | CG_STR }
+        }
+        b'l' => {
+            switch n {
+                3 => {
+                    if strEq(name, "len") { m = m | CG_LEN }
+                }
+                4 => {
+                    if strEq(name, "load") { m = m | CG_ATOMIC | CG_SIMD }
+                }
+                5 => {
+                    if strEq(name, "lanes") { m = m | CG_SIMD }
+                }
+                13 => {
+                    if strEq(name, "loadUnaligned") { m = m | CG_SIMD }
+                }
+                _ => {}
+            }
+        }
+        b'm' => {
+            if n == 3 && (strEq(name, "min") || strEq(name, "max")) { m = m | CG_SIMD }
+        }
+        b'p' => {
+            if n == 3 && strEq(name, "ptr") { m = m | CG_PTR }
+        }
+        b'r' => {
+            switch n {
+                7 => {
+                    if strEq(name, "replace") { m = m | CG_SIMD }
+                }
+                9 => {
+                    if name[6] == b'S' || name[6] == b'M' {
+                        if strEq(name, "reduceSum") || strEq(name, "reduceMin") || strEq(name, "reduceMax") { m = m | CG_SIMD }
+                    }
+                }
+                _ => {}
+            }
+        }
+        b's' => {
+            switch n {
+                4 => {
+                    if strEq(name, "swap") { m = m | CG_ATOMIC }
+                    if strEq(name, "sqrt") { m = m | CG_SIMD }
+                }
+                5 => {
+                    if name[1] == b't' {
+                        if strEq(name, "store") { m = m | CG_ATOMIC | CG_SIMD }
+                    } else if name[1] == b'p' && strEq(name, "splat") {
+                        m = m | CG_SIMD
+                    }
+                }
+                6 => {
+                    if strEq(name, "select") { m = m | CG_SIMD }
+                }
+                8 => {
+                    if strEq(name, "shuffle4") { m = m | CG_SIMD }
+                }
+                10 => {
+                    if strEq(name, "startsWith") || strEq(name, "sliceBytes") { m = m | CG_STR }
+                }
+                _ => {}
+            }
+        }
+        b't' => {
+            switch n {
+                4 => {
+                    if strEq(name, "trim") { m = m | CG_STR }
+                }
+                6 => {
+                    if strEq(name, "toJson") { m = m | CG_JSON }
+                }
+                10 => {
+                    if strEq(name, "truncToI32") { m = m | CG_TRUNC }
+                }
+                _ => {}
+            }
+        }
+        b'u' => {
+            if n == 6 && strEq(name, "unwrap") { m = m | CG_UNWRAP }
+        }
+        b'w' => {
+            switch n {
+                5 => {
+                    if strEq(name, "write") { m = m | CG_SINK }
+                }
+                8 => {
+                    if strEq(name, "writeFmt") { m = m | CG_SINK }
+                }
+                9 => {
+                    if strEq(name, "writeJson") { m = m | CG_JSON }
+                }
+                _ => {}
+            }
+        }
+        b'z' => {
+            if n == 4 && strEq(name, "zero") { m = m | CG_SIMD }
+        }
+        _ => {}
+    }
+    return m
+}
+
+export func catchBindSymOf(mv: ModView, nodeId: u32): u32 {
+    const n = mv.nodes[nodeId.toUsize()]
+    let i = n.firstTok
+    let stop = n.firstTok + n.tokCount
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "catch") {
+            // Binding form requires `(` as the first significant token after
+            // `catch`, followed by `ident ) =>`.
+            let pi = i + 1
+            skipTrivia(mv.toks, inout pi)
+            if pi >= stop || pi >= mv.toks.len || !tokIs(mv.src, mv.toks, pi, "(") {
+                return 0
+            }
+            let ni = pi + 1
+            skipTrivia(mv.toks, inout ni)
+            if ni >= stop || ni >= mv.toks.len || mv.toks[ni].kind != TokKind.Ident {
+                return 0
+            }
+            let qi = ni + 1
+            skipTrivia(mv.toks, inout qi)
+            if qi >= stop || qi >= mv.toks.len || !tokIs(mv.src, mv.toks, qi, ")") {
+                return 0
+            }
+            let ai = qi + 1
+            skipTrivia(mv.toks, inout ai)
+            if ai < stop && ai < mv.toks.len && tokIs(mv.src, mv.toks, ai, "=>") {
+                return mv.toks[ni].sym
+            }
+            return 0
+        }
+        i += 1
+    }
+    return 0
+}
+
+// The value-carrying half of `return`, also used for `=>` bodies so an
+// expression-bodied function exits through exactly the same ABI path
+// (option-sret split, early-return flag, defers) as an explicit return.
+
+// ------------------------------------------------------------------ if
+// One Gamma per `if`. The statement form yields only the state thread; the value
+// form also yields the merged value, so both shapes share this implementation and
+// an `else if` chain is simply a nested Gamma in the not-taken branch.
+
+// ------------------------------------------------------------------ loops
+export func clearFlags(inout m: KirModule, inout c: LCtx, brk: u32, cont: u32) ! Alloc {
+    const off = constBool(inout m, inout c, false)
+    storeSlotIdx(inout m, inout c, brk, off)
+    storeSlotIdx(inout m, inout c, cont, off)
+}
+
+export func cloIdOfNode(c: LCtx, nodeId: u32): u32 {
+    for i in 0..c.poly.cloNodeId.len {
+        if c.poly.cloNodeId[i] == nodeId && i < c.poly.cloModIdx.len && c.poly.cloModIdx[i] == c.module.modIdx {
+            return i.toU32()
+        }
+    }
+    return 0xFFFFFFFF
+}
+
+// Sprint 37: field-lens support. Chains are re-derived from the
+// lens expression's tokens (root type item + per-step field indices)
+// and interned in the shared TyPool, so they match the sema chains by
+// content. Meta parameters carry their chain through the MonoTable
+// binding recorded at each call site.
+export func lensBindKeyOf(c: LCtx, declItem: u32, monoMIdx: u32): u32 {
+    if monoMIdx != NONE_MONO {
+        return 0x80000000 | monoMIdx
+    }
+    return declItem
+}
+
+export func paramSemaTyForCall(inout c: LCtx, item: u32, monoMIdx: u32, argIdx: usize): TyId ! Alloc {
+    if item == NO_ITEM || item.toUsize() >= c.module.items.len {
+        return TY_NONE
+    }
+    const it = c.module.items[item.toUsize()]
+    if argIdx >= it.paramCount || it.paramStart + argIdx >= c.module.sparams.len {
+        return TY_NONE
+    }
+    const tid = c.module.sparams[it.paramStart + argIdx].tyId
+    if monoMIdx == NONE_MONO {
+        return applySubst(inout c, tid)
+    }
+    const mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+    const flat = c.types.mono.monoArgs.asSlice()
+    const st = mm.argStart.toUsize()
+    const en = st + mm.argCount.toUsize()
+    if en > flat.len {
+        return tid
+    }
+    return substTy(tid, flat[st..en], inout c.types.pool)
+}
+
+export func lensCurKey(c: LCtx): u32 {
+    if c.types.mono.curMonoIdx != NONE_MONO {
+        return 0x80000000 | c.types.mono.curMonoIdx
+    }
+    return c.slots.curItem
+}
+
+export func lookupLensBinding(c: LCtx, key: u32, sym: u32): u32 {
+    let keys = c.types.mono.lensBindKey.asSlice()
+    let syms = c.types.mono.lensBindSym.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == key && syms[i] == sym {
+            return c.types.mono.lensBindTy.asSlice()[i]
+        }
+    }
+    return TY_NONE
+}
+
+export func recordLensBinding(inout c: LCtx, key: u32, sym: u32, chainTy: u32) ! Alloc {
+    let keys = c.types.mono.lensBindKey.asSlice()
+    let syms = c.types.mono.lensBindSym.asSlice()
+    for i in 0..keys.len {
+        if keys[i] == key && syms[i] == sym {
+            let _ = c.types.mono.lensBindTy.set(i, chainTy)
+            return
+        }
+    }
+    c.types.mono.lensBindKey.push(key)
+    c.types.mono.lensBindSym.push(sym)
+    c.types.mono.lensBindTy.push(chainTy)
+}
+
+export func paramValueTyForCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    item: u32,
+    monoMIdx: u32,
+    argIdx: usize
+): u32 ! Alloc {
+    if monoMIdx == NONE_MONO {
+        return paramValueTyOf(inout m, inout c, item, argIdx)
+    }
+    const it = c.module.items[item.toUsize()]
+    if argIdx >= it.paramCount || it.paramStart + argIdx >= c.module.sparams.len {
+        return NO_TY
+    }
+    const mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+    const tid = c.module.sparams[it.paramStart + argIdx].tyId
+    const memoKey = (monoMIdx.toU64() << 32) | tid.toU64()
+    if const hit = c.caches.paramKirMemo.get(memoKey) {
+        return hit
+    }
+    // Sprint 56 perf: view the mono args slice as activeSubst without
+    // allocating/copying a saved list; valueTyKir only reads activeSubst.
+    const savedPtr = c.types.activeSubst.ptr
+    const savedCount = c.types.activeSubst.count
+    const savedCap = c.types.activeSubst.cap
+    const map = c.types.mono.monoArgs
+    if mm.argCount > 0 {
+        c.types.activeSubst.ptr = raw {
+            ptrAdd(map.ptr, mm.argStart)
+        }
+    }
+    c.types.activeSubst.count = mm.argCount
+    c.types.activeSubst.cap = mm.argCount
+    const res = valueTyKir(inout m, inout c, tid, 0)
+    c.types.activeSubst.ptr = savedPtr
+    c.types.activeSubst.count = savedCount
+    c.types.activeSubst.cap = savedCap
+    if res != NO_TY {
+        const _pm = c.caches.paramKirMemo.insert(memoKey, res)
+    }
+    return res
+}
+
+export func noteDefaultCallErr(
+    inout m: KirModule,
+    inout c: LCtx,
+    retTy: u32,
+    resVal: u32
+): u32 ! Alloc {
+    if retTy == NO_TY || typeTagOf(m, retTy) != KTY_RESULT {
+        return resVal
+    }
+    if c.defers.errFlag != NO_SLOT {
+        let isOk = resultIsOk(inout m, inout c, resVal)
+        storeSlotIdx(inout m, inout c, c.defers.errFlag, boolNot(inout m, inout c, isOk))
+        if c.defers.errVal != NO_SLOT {
+            storeSlotIdx(inout m, inout c, c.defers.errVal, resultUnwrapErr(inout m, inout c, resVal))
+        }
+    }
+    return resultUnwrapOk(inout m, inout c, resVal)
+}
+
+export func defaultValueForParam(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    paramIdx: usize,
+    hintTy: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let it = c.module.items[item.toUsize()]
+    let prm = c.module.sparams[it.paramStart + paramIdx]
+    if monoMIdx != NONE_MONO || prm.defaultExprModIdx == c.module.modIdx {
+        return hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            prm.defaultExprNode,
+            hintTy,
+            true, mv, inout hook)
+    }
+    let lam = paramDefaultLambdaOf(c, (it.paramStart + paramIdx).toU32())
+    if lam == NO_VAL {
+        return valE(hintTy, zeroOf(inout m, inout c, hintTy))
+    }
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let shape = returnShape(c, prm.tyId)
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        let sretStruct = if shape == RS_SRET {
+            pointeeOf(m, valueTyKir(inout m, inout c, prm.tyId, 0))
+        } else {
+            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, prm.tyId), 0))
+        }
+        if sretStruct == NO_TY {
+            return valE(hintTy, zeroOf(inout m, inout c, hintTy))
+        }
+        let sretSlot = stackSlot(inout m, inout c, sretStruct)
+        let gvals = List<u32>.new()
+        defer {
+            (move gvals).free()
+        }
+        gvals.push(sretSlot)
+        gvals.push(c.flow.state)
+        let n = callRet(inout m, inout c, lam, gvals, retTy)
+        c.flow.state = valOf(inout m, n, 1)
+        let resVal = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, n, 0))
+        if shape == RS_SRET {
+            return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+        }
+        let ptrTy = internPtr(inout m, sretStruct, true)
+        let optTy = internOption(inout m, ptrTy)
+        let st0 = c.flow.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+        setResults2(inout m, thenReg, someV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        let noneV = optionNone(inout m, inout c, ptrTy)
+        setResults2(inout m, elseReg, noneV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let g = gammaTy(inout m, inout c, resVal, st0, thenReg, elseReg, optTy)
+        c.flow.state = valOf(inout m, g, 1)
+        return valE(optTy, valOf(inout m, g, 0))
+    }
+    let gvals2 = List<u32>.new()
+    defer {
+        (move gvals2).free()
+    }
+    gvals2.push(c.flow.state)
+    let n2 = callRet(inout m, inout c, lam, gvals2, retTy)
+    c.flow.state = valOf(inout m, n2, 1)
+    let resVal2 = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, n2, 0))
+    return valE(retTy, resVal2)
+}
