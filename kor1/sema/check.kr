@@ -4,8 +4,6 @@ module sema.check
 import hir.types {
     BF_MSB,
     FN_INIT,
-    FN_OVERRIDE,
-    FN_VIRTUAL,
     HirItemKind,
     ISO_LOCK_SYM,
     LAYOUT_BITFIELD,
@@ -18,19 +16,9 @@ import hir.types {
     Visibility
 }
 import sema.diag { DiagKind, SemaDiag }
-import sema.effects {
-    EFF_ALLOC,
-    ceilingBit,
-    FXF_HAS_USES,
-    FXF_PURE
-}
+import sema.effects { EFF_ALLOC, ceilingBit }
 import sema.model {
-    CallSite,
-    GENK_EFFECTS,
     buildProgramIndices,
-    genDefaultMaskAt,
-    genKindAt,
-    hashPairU32,
     ModMeta,
     NONE_ITEM,
     ParamMode,
@@ -39,18 +27,13 @@ import sema.model {
     SemaProgram,
     TypeRefSpec,
     fieldWithBits,
-    findLocalTopItem,
     findMethodOf,
     findTypeItem,
-    importedTargetHasType,
     isContainerKind,
     itemWithLayout,
     itemWithOwnerBody,
     itemWithProj,
-    itemWithTransEff,
     modSymOfItem,
-    selectorOrigOf,
-    selectorsContain,
     specAt
 }
 import sema.ty {
@@ -71,15 +54,13 @@ import sema.ty {
     isFloatKind,
     isIntKind,
     primitiveTyId,
-    tyCompatible,
-    wrappedTy
+    tyCompatible
 }
 import std.interner { Interner }
 import std.list { List }
 import std.map { SymMap }
 import std.str { Str, StrBuf, strEq }
 import ws.manifest { WsManifest, globMatch }
-
 
 export func mapLayersAndCeilings(
     inout prog: SemaProgram,
@@ -616,7 +597,7 @@ func hasDirectMethod(prog: SemaProgram, ownerIdx: u32, nameSym: u32, limit: usiz
     return false
 }
 
-func hasMethodNow(prog: SemaProgram, ownerIdx: u32, nameSym: u32): bool {
+export func hasMethodNow(prog: SemaProgram, ownerIdx: u32, nameSym: u32): bool {
     return hasDirectMethod(prog, ownerIdx, nameSym, prog.items.len())
 }
 
@@ -673,412 +654,13 @@ func conformPairExists(prog: SemaProgram, owner: u32, ifaceSym: u32): bool {
     return false
 }
 
-func pkgOfName(name: Str): Str {
+export func pkgOfName(name: Str): Str {
     for i in 0..name.len {
         if name[i] == b'.' {
             return name[..i]
         }
     }
     return name
-}
-
-func overrideSigMatches(prog: SemaProgram, childIdx: u32, parentIdx: u32): bool {
-    let items = prog.items.asSlice()
-    let cit = items[childIdx.toUsize()]
-    let pit = items[parentIdx.toUsize()]
-    if cit.paramCount != pit.paramCount {
-        return false
-    }
-    if cit.errTy != pit.errTy {
-        return false
-    }
-    if (cit.declaredEff & ~pit.declaredEff) != 0 {
-        return false
-    }
-    if cit.retTy != pit.retTy && !tyCompatible(prog.pool, pit.retTy, cit.retTy) {
-        return false
-    }
-    let params = prog.params.asSlice()
-    for k in 0..cit.paramCount {
-        let ct = params[cit.paramStart + k].tyId
-        let pt = params[pit.paramStart + k].tyId
-        if ct != pt && !tyCompatible(prog.pool, pt, ct) {
-            return false
-        }
-    }
-    return true
-}
-
-// Single-inheritance resolution (RFC-0004): `class D: Base` records Base as
-// the superclass (Interface targets stay plain conformance), validates the
-// open/sealed/final policy, flattens inherited fields to a prefix of the
-// derived field span, assigns virtual slots root-to-leaf and copies
-// non-overridden ancestor methods onto the derived class.
-export func expandInheritanceAndVTables(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout diags: List<SemaDiag>
-) ! Alloc {
-    let origCount = prog.items.len()
-    if prog.conformOwner.len() == 0 {
-        return
-    }
-    let co = prog.conformOwner.asSlice()
-    let ci = prog.conformIface.asSlice()
-    for oi in 0..origCount {
-        let oit = prog.items.asSlice()[oi]
-        if oit.kind != HirItemKind.Class && oit.kind != HirItemKind.LinearClass {
-            continue
-        }
-        let cand: u32 = NO_ITEM
-        let candCount: u32 = 0
-        for pi in 0..co.len {
-            if co[pi] != oi.toU32() || pi >= ci.len {
-                continue
-            }
-            let tgt = findTypeItem(prog, oit.modIdx, ci[pi])
-            if tgt == NO_ITEM {
-                continue
-            }
-            let tit = prog.items.asSlice()[tgt.toUsize()]
-            if tit.kind == HirItemKind.Class || tit.kind == HirItemKind.LinearClass {
-                candCount += 1
-                cand = tgt
-            }
-        }
-        if candCount == 0 {
-            continue
-        }
-        let tit2 = prog.items.asSlice()[cand.toUsize()]
-        let bad = candCount > 1 || (tit2.classMods & MOD_FINAL) != 0 || (tit2.classMods & (MOD_OPEN | MOD_SEALED)) == 0 || tit2.kind == HirItemKind.LinearClass
-        let sealedBad = false
-        if (tit2.classMods & MOD_SEALED) != 0 {
-            let sPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[oit.modIdx.toUsize()].modSym))
-            let tPkg = pkgOfName(interner.resolve(prog.modules.asSlice()[tit2.modIdx.toUsize()].modSym))
-            if !strEq(sPkg, tPkg) {
-                sealedBad = true
-            }
-        }
-        if bad || sealedBad {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .InheritFromFinalClass,
-                    modSym: modSymOfItem(prog, oit),
-                    subjectSym: oit.nameSym,
-                    tokStart: oit.tokStart
-                    tokLen: 0,
-                })
-            continue
-        }
-        if (tit2.classMods & MOD_PINNED) != 0 && (oit.classMods & MOD_PINNED) == 0 {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .PinnedFieldInUnpinned,
-                    modSym: modSymOfItem(prog, oit),
-                    subjectSym: oit.nameSym,
-                    tokStart: oit.tokStart
-                    tokLen: 0,
-                })
-            continue
-        }
-        let cur = prog.items.asSlice()[oi]
-        cur.superItemIdx = cand
-        let _ = prog.items.set(oi, cur)
-        prog.subParentItem.push(cand)
-        prog.subChildItem.push(oi.toU32())
-    }
-    let anySuper = false
-    for oi in 0..origCount {
-        let sup0 = prog.items.asSlice()[oi].superItemIdx
-        if sup0 == NO_ITEM {
-            continue
-        }
-        anySuper = true
-        let cur = sup0
-        let steps: usize = 0
-        let cyclic = false
-        while cur != NO_ITEM {
-            if steps > origCount {
-                break
-            }
-            if cur == oi.toU32() {
-                cyclic = true
-                break
-            }
-            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
-            steps += 1
-        }
-        if cyclic {
-            let oit2 = prog.items.asSlice()[oi]
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .CyclicDefinition,
-                    modSym: modSymOfItem(prog, oit2),
-                    subjectSym: oit2.nameSym,
-                    tokStart: oit2.tokStart
-                    tokLen: 0,
-                })
-            let cur2 = prog.items.asSlice()[oi]
-            cur2.superItemIdx = NO_ITEM
-            let _ = prog.items.set(oi, cur2)
-        }
-    }
-    if !anySuper {
-        return
-    }
-    let order = List<u32>.new()
-    defer {
-        (move order).free()
-    }
-    let placed = List<u8>.withCapacity(origCount)
-    defer {
-        (move placed).free()
-    }
-    for i in 0..origCount {
-        placed.push(0)
-    }
-    for oi in 0..origCount {
-        let chain = List<u32>.new()
-        let cur = oi.toU32()
-        let hops: usize = 0
-        while cur != NO_ITEM {
-            if placed.asSlice()[cur.toUsize()] != 0 {
-                break
-            }
-            if hops > origCount {
-                break
-            }
-            chain.push(cur)
-            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
-            hops += 1
-        }
-        let ci2 = chain.len()
-        while ci2 > 0 {
-            ci2 -= 1
-            let n = chain.asSlice()[ci2]
-            if placed.asSlice()[n.toUsize()] == 0 {
-                let _ = placed.set(n.toUsize(), 1)
-                order.push(n)
-            }
-        }
-        (move chain).free()
-    }
-    let oldStarts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldStarts).free()
-    }
-    let oldCounts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldCounts).free()
-    }
-    let oldOwnStarts = List<u32>.withCapacity(origCount)
-    defer {
-        (move oldOwnStarts).free()
-    }
-    for i in 0..origCount {
-        let it2 = prog.items.asSlice()[i]
-        oldStarts.push(it2.fieldStart.toU32())
-        oldCounts.push(it2.fieldCount.toU32())
-        oldOwnStarts.push(it2.ownFieldStart)
-    }
-    let appendStart = List<u32>.withCapacity(origCount)
-    defer {
-        (move appendStart).free()
-    }
-    for oi in 0..origCount {
-        appendStart.push(prog.fields.len().toU32())
-        let oit3 = prog.items.asSlice()[oi]
-        if oit3.kind != HirItemKind.Class && oit3.kind != HirItemKind.LinearClass {
-            continue
-        }
-        if oit3.superItemIdx == NO_ITEM {
-            continue
-        }
-        let chain2 = List<u32>.new()
-        let cur = oit3.superItemIdx
-        let hops: usize = 0
-        while cur != NO_ITEM {
-            if hops > origCount {
-                break
-            }
-            chain2.push(cur)
-            cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
-            hops += 1
-        }
-        let ai = chain2.len()
-        while ai > 0 {
-            ai -= 1
-            let anc = chain2.asSlice()[ai]
-            let ast = oldStarts.asSlice()[anc.toUsize()].toUsize()
-            let aen = ast + oldCounts.asSlice()[anc.toUsize()].toUsize()
-            for f in ast..aen {
-                if f < prog.fields.len() {
-                    let fv = prog.fields.asSlice()[f]
-                    prog.fields.push(fv)
-                }
-            }
-        }
-        (move chain2).free()
-    }
-    let totalFields = prog.fields.len()
-    let srcOf = List<u32>.withCapacity(totalFields)
-    defer {
-        (move srcOf).free()
-    }
-    for i in 0..totalFields {
-        srcOf.push(i.toU32())
-    }
-    let newCursor: usize = 0
-    for oi in 0..origCount {
-        let ost = oldStarts.asSlice()[oi].toUsize()
-        let ocnt = oldCounts.asSlice()[oi].toUsize()
-        let appStart = appendStart.asSlice()[oi].toUsize()
-        let appEnd = if oi + 1 < origCount {
-            appendStart.asSlice()[oi + 1].toUsize()
-        } else {
-            totalFields
-        }
-        let appCount = appEnd - appStart
-        for k in 0..appCount {
-            let _ = srcOf.set(newCursor + k, (appStart + k).toU32())
-        }
-        for k in 0..ocnt {
-            let _ = srcOf.set(newCursor + appCount + k, (ost + k).toU32())
-        }
-        let cur = prog.items.asSlice()[oi]
-        cur.fieldStart = newCursor
-        cur.fieldCount = ocnt + appCount
-        if cur.superItemIdx != NO_ITEM {
-            cur.ownFieldStart = (newCursor + appCount).toU32()
-            cur.ownFieldCount = ocnt.toU32()
-        }
-        let _ = prog.items.set(oi, cur)
-        newCursor += ocnt + appCount
-    }
-    let visited = List<u8>.withCapacity(totalFields)
-    defer {
-        (move visited).free()
-    }
-    for i in 0..totalFields {
-        visited.push(0)
-    }
-    for i in 0..totalFields {
-        if visited.asSlice()[i] != 0 {
-            continue
-        }
-        let temp = prog.fields.asSlice()[i]
-        let curPos: usize = i
-        loop {
-            let s = srcOf.asSlice()[curPos].toUsize()
-            let _ = visited.set(curPos, 1)
-            if s == i {
-                let _ = prog.fields.set(curPos, temp)
-                break
-            }
-            let nextVal = prog.fields.asSlice()[s]
-            let _ = prog.fields.set(curPos, nextVal)
-            curPos = s
-        }
-    }
-    let initSym = interner.intern("__init")
-    let destroySym = interner.intern("__destroy")
-    for oi in 0..order.len() {
-        let clsIdx = order.asSlice()[oi]
-        let oit4 = prog.items.asSlice()[clsIdx.toUsize()]
-        if oit4.kind != HirItemKind.Class && oit4.kind != HirItemKind.LinearClass {
-            continue
-        }
-        let parent = oit4.superItemIdx
-        let nextSlot: u32 = if parent != NO_ITEM {
-            prog.items.asSlice()[parent.toUsize()].vtableSlotCount
-        } else {
-            0
-        }
-        for mi in 0..origCount {
-            let mit = prog.items.asSlice()[mi]
-            if mit.ownerItemIdx != clsIdx || mit.kind != HirItemKind.Func {
-                continue
-            }
-            let isVirt = (mit.fnFlags & FN_VIRTUAL) != 0
-            let isOver = (mit.fnFlags & FN_OVERRIDE) != 0
-            if !isVirt && !isOver {
-                continue
-            }
-            if isOver {
-                let anc = parent
-                let slot: u32 = NO_ITEM
-                let ancMeth: u32 = NO_ITEM
-                let hops: usize = 0
-                while anc != NO_ITEM {
-                    if slot != NO_ITEM {
-                        break
-                    }
-                    if hops > origCount {
-                        break
-                    }
-                    for ai in 0..origCount {
-                        let ait = prog.items.asSlice()[ai]
-                        if ait.ownerItemIdx == anc && ait.kind == HirItemKind.Func && ait.nameSym == mit.nameSym && ait.vtableSlotIdx != NO_ITEM {
-                            slot = ait.vtableSlotIdx
-                            ancMeth = ai.toU32()
-                            break
-                        }
-                    }
-                    if slot == NO_ITEM {
-                        anc = prog.items.asSlice()[anc.toUsize()].superItemIdx
-                    }
-                    hops += 1
-                }
-                if slot == NO_ITEM || ancMeth == NO_ITEM {
-                    diags.push(SemaDiag { msgSym: 0,
-                            kind: .TypeMismatch,
-                            modSym: modSymOfItem(prog, mit),
-                            subjectSym: mit.nameSym,
-                            tokStart: mit.tokStart
-                            tokLen: 0,
-                        })
-                    continue
-                }
-                if !overrideSigMatches(prog, mi.toU32(), ancMeth) {
-                    diags.push(SemaDiag { msgSym: 0,
-                            kind: .TypeMismatch,
-                            modSym: modSymOfItem(prog, mit),
-                            subjectSym: mit.nameSym,
-                            tokStart: mit.tokStart
-                            tokLen: 0,
-                        })
-                    continue
-                }
-                let m2 = prog.items.asSlice()[mi]
-                m2.vtableSlotIdx = slot
-                let _ = prog.items.set(mi, m2)
-            } else {
-                let m2 = prog.items.asSlice()[mi]
-                m2.vtableSlotIdx = nextSlot
-                let _ = prog.items.set(mi, m2)
-                nextSlot += 1
-            }
-        }
-        let cls2 = prog.items.asSlice()[clsIdx.toUsize()]
-        cls2.vtableSlotCount = nextSlot
-        let _ = prog.items.set(clsIdx.toUsize(), cls2)
-        if parent != NO_ITEM {
-            let anc2 = parent
-            let hops2: usize = 0
-            while anc2 != NO_ITEM {
-                if hops2 > origCount {
-                    break
-                }
-                let ait2 = prog.items.asSlice()[anc2.toUsize()]
-                for ai in 0..origCount {
-                    let ait3 = prog.items.asSlice()[ai]
-                    if ait3.ownerItemIdx == anc2 && ait3.kind == HirItemKind.Func && ait3.nameSym != initSym && ait3.nameSym != destroySym && !hasMethodNow(prog, clsIdx, ait3.nameSym) {
-                        prog.items.push(itemWithOwnerBody(ait3, clsIdx, oit4.modIdx, ait2.modIdx))
-                    }
-                }
-                anc2 = prog.items.asSlice()[anc2.toUsize()].superItemIdx
-                hops2 += 1
-            }
-        }
-    }
-    buildProgramIndices(inout prog)
 }
 
 export func expandMixinsAndExtends(
@@ -2252,205 +1834,6 @@ export func checkImportCycles(prog: SemaProgram, inout diags: List<SemaDiag>) ! 
     }
 }
 
-// Sprint 46: v2-declared callees (pure / uses / forbids present)
-// contribute nothing to the legacy transitive mask — their effects
-// are governed by the v2 gates instead.
-func fxLegacyGain(prog: SemaProgram, idx: u32): u32 {
-    if idx == NONE_ITEM || idx.toUsize() >= prog.items.len() {
-        return 0
-    }
-    let it = prog.items.asSlice()[idx.toUsize()]
-    if (it.fxFlags & FXF_HAS_USES) != 0 || (it.fxFlags & FXF_PURE) != 0 || it.fxForbids != 0 || it.fxForbidsProp != 0 {
-        return 0
-    }
-    return it.transEff
-}
-
-func resolveCallGain(prog: SemaProgram, callerMod: u32, cs: CallSite, byNameBuckets: u32[], byNameNext: u32[], byNameMask: u32): u32 {
-    let gain: u32 = 0
-    const mm = prog.modules.asSlice()[callerMod.toUsize()]
-    const imps = prog.imports.asSlice()
-    const items = prog.items.asSlice()
-    const mods = prog.modules.asSlice()
-    if cs.qualifierSym == 0 {
-        const local = findLocalTopItem(prog, callerMod, cs.calleeSym)
-        if local != NONE_ITEM {
-            gain = gain | fxLegacyGain(prog, local)
-        }
-        for i in 0..mm.importCount {
-            const imp = imps[mm.importStart + i]
-            if imp.selCount > 0 && imp.targetModIdx >= 0 && selectorsContain(
-                prog,
-                imp,
-                cs.calleeSym
-            ) {
-                const orig = selectorOrigOf(prog, imp, cs.calleeSym)
-                const hit = findLocalTopItem(
-                    prog,
-                    imp.targetModIdx.toU32(),
-                    if orig != 0 {
-                        orig
-                    } else {
-                        cs.calleeSym
-                    }
-                )
-                if hit != NONE_ITEM {
-                    gain = gain | fxLegacyGain(prog, hit)
-                }
-            }
-        }
-        return gain
-    }
-    // 1. Module alias call: alias.fn(...)
-    for i in 0..mm.importCount {
-        const imp = imps[mm.importStart + i]
-        if imp.aliasSym == cs.qualifierSym && imp.targetModIdx >= 0 {
-            const hit = findLocalTopItem(
-                prog,
-                imp.targetModIdx.toU32(),
-                cs.calleeSym
-            )
-            if hit != NONE_ITEM && items[hit.toUsize()].vis == .Export {
-                gain = gain | fxLegacyGain(prog, hit)
-            }
-        }
-    }
-    // 2. Type-qualified static/method call: Type.method(...)
-    const localType = findLocalTopItem(prog, callerMod, cs.qualifierSym)
-    if localType != NONE_ITEM && isContainerKind(items[localType.toUsize()].kind) {
-        const m = findMethodOf(prog, localType, cs.calleeSym)
-        if m != NONE_ITEM {
-            gain = gain | fxLegacyGain(prog, m)
-        }
-    }
-    for i in 0..mm.importCount {
-        const imp = imps[mm.importStart + i]
-        if imp.targetModIdx < 0 {
-            continue
-        }
-        const t = findLocalTopItem(
-            prog,
-            imp.targetModIdx.toU32(),
-            cs.qualifierSym
-        )
-        if t != NONE_ITEM && isContainerKind(items[t.toUsize()].kind) {
-            const m = findMethodOf(prog, t, cs.calleeSym)
-            if m != NONE_ITEM {
-                gain = gain | fxLegacyGain(prog, m)
-            }
-        }
-    }
-    // 3. Receiver variable method call: obj.method(...) — propagates full transitive effects.
-    // Only the calleeSym bucket walks here; buckets are built in increasing
-    // itemIdx order, matching the old full scan.
-    let cur = byNameBuckets[(hashPairU32(0, cs.calleeSym) & byNameMask).toUsize()]
-    while cur != NONE_ITEM {
-        const it = items[cur.toUsize()]
-        // Sprint 32A root cause: bucket mates hash-collide under
-        // hashPairU32; without re-checking nameSym, an unrelated Alloc
-        // method (List.push, Interner.intern, ...) pollutes this callee's
-        // transitive effects whenever interner ids reshuffle (query.db
-        // slotAt E0270 lottery).
-        if it.kind == .Func && it.nameSym == cs.calleeSym {
-            const owner = items[it.ownerItemIdx.toUsize()]
-            if isContainerKind(owner.kind) {
-                if owner.modIdx == callerMod || importedTargetHasType(
-                    prog,
-                    callerMod,
-                    owner.modIdx,
-                    owner.nameSym
-                ) {
-                    gain = gain | fxLegacyGain(prog, cur)
-                }
-            }
-        }
-        cur = byNameNext[cur.toUsize()]
-    }
-    return gain
-}
-export func propagateAndCheckCeilings(
-    inout prog: SemaProgram,
-    layerCeil: u32[],
-    hasWs: bool,
-    inout diags: List<SemaDiag>
-) ! Alloc {
-    // Method-by-name buckets for resolveCallGain step 3: owner items'
-    // Func-kind methods grouped by nameSym, built in reverse so each chain
-    // walks in increasing itemIdx order (first-wins identical to a full scan).
-    let byNameBuckets = List<u32>.new()
-    let byNameNext = List<u32>.new()
-    defer {
-        (move byNameBuckets).free()
-        (move byNameNext).free()
-    }
-    let byNameMask: u32 = 0
-    const items0 = prog.items.asSlice()
-    let mCount: usize = 0
-    for i in 0..items0.len {
-        if items0[i].ownerItemIdx != NONE_ITEM && items0[i].kind == .Func {
-            mCount += 1
-        }
-    }
-    let cap: usize = 16
-    while cap < mCount * 2 + 1 {
-        cap = cap * 2
-    }
-    for i in 0..cap {
-        byNameBuckets.push(NONE_ITEM)
-    }
-    for i in 0..items0.len {
-        byNameNext.push(NONE_ITEM)
-    }
-    byNameMask = (cap - 1).toU32()
-    let ri = items0.len
-    while ri > 0 {
-        ri -= 1
-        const it = items0[ri]
-        if it.ownerItemIdx != NONE_ITEM && it.kind == .Func {
-            const b = (hashPairU32(0, it.nameSym) & byNameMask).toUsize()
-            const prev = byNameBuckets.asSlice()[b]
-            const _ = byNameNext.set(ri, prev)
-            const _ = byNameBuckets.set(b, ri.toU32())
-        }
-    }
-    let changed = true
-    while changed {
-        changed = false
-        for ci in 0..prog.calls.len() {
-            const cs = prog.calls.asSlice()[ci]
-            const callerIdx = cs.callerItemIdx.toUsize()
-            const caller = prog.items.asSlice()[callerIdx]
-            const gain = resolveCallGain(prog, caller.modIdx, cs, byNameBuckets.asSlice(), byNameNext.asSlice(), byNameMask)
-            const nextEff = caller.transEff | gain
-            if nextEff != caller.transEff {
-                const _ = prog.items.set(
-                    callerIdx,
-                    itemWithTransEff(caller, nextEff)
-                )
-                changed = true
-            }
-        }
-    }
-    if !hasWs {
-        return
-    }
-    const items = prog.items.asSlice()
-    const mods = prog.modules.asSlice()
-    for i in 0..items.len {
-        const it = items[i]
-        const mm = mods[it.modIdx.toUsize()]
-        if mm.layerIdx >= 0 && (it.transEff & layerCeil[mm.layerIdx.toUsize()]) != 0 {
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .CeilingViolation,
-                    modSym: mm.modSym,
-                    subjectSym: it.nameSym,
-                    tokStart: it.tokStart
-                    tokLen: 0,
-                })
-        }
-    }
-}
-
 // Sprint 34: SIMD spec validation (G0205). A Simd<T, W> spec is
 // checked against the 128-bit pairing table; `auto` width is legal
 // only as a register value (never inside a struct/class field, a
@@ -2610,36 +1993,6 @@ export func checkSimdSpecs(inout prog: SemaProgram, inout interner: Interner, in
                 })
         }
     }
-}
-
-export func resolveFxSymMask(
-    prog: SemaProgram,
-    sym: u32,
-    ownerGenericStart: usize,
-    ownerGenericCount: usize,
-    itemGenericStart: usize,
-    itemGenericCount: usize
-): u64 {
-    if sym == 0 {
-        return 0
-    }
-    for ai in 0..prog.fxAliasName.len() {
-        if prog.fxAliasName.asSlice()[ai] == sym {
-            return prog.fxAliasMask.asSlice()[ai]
-        }
-    }
-    const gp = prog.genericParams.asSlice()
-    for gi in itemGenericStart..itemGenericStart + itemGenericCount {
-        if gi < gp.len && gp[gi] == sym && genKindAt(prog, gi) == GENK_EFFECTS {
-            return genDefaultMaskAt(prog, gi)
-        }
-    }
-    for gi in ownerGenericStart..ownerGenericStart + ownerGenericCount {
-        if gi < gp.len && gp[gi] == sym && genKindAt(prog, gi) == GENK_EFFECTS {
-            return genDefaultMaskAt(prog, gi)
-        }
-    }
-    return 0
 }
 
 // Orthogonal ClassMod validity matrix (RFC-0004 S2.1, Sprint 31; extracted
@@ -2923,78 +2276,4 @@ export func checkTestItems(prog: SemaProgram, inout diags: List<SemaDiag>) ! All
                 })
         }
     }
-}
-
-// Sprint 57: substitute earlier generic parameters into a default type
-// (`struct Pair<T, U = T>` -> Pair<i32> fills U with i32).
-export func substGenDefaultTy(
-    inout prog: SemaProgram,
-    ty: TyId,
-    args: TyId[],
-    depth: u32
-): TyId ! Alloc {
-    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR || depth >= 8 {
-        return ty
-    }
-    const n = prog.pool.get(ty)
-    if n.kind == .TypeParam {
-        const idx = n.data.toUsize()
-        if idx < args.len {
-            return args[idx]
-        }
-        return ty
-    }
-    if n.kind == .Ptr || n.kind == .Slice || n.kind == .Array || n.kind == .Option {
-        const inner = substGenDefaultTy(inout prog, n.inner, args, depth + 1)
-        if inner == n.inner {
-            return ty
-        }
-        return prog.pool.intern(wrappedTy(n.kind, inner, n.data, n.isMut))
-    }
-    if n.kind == .Poly {
-        const inner = substGenDefaultTy(inout prog, n.inner, args, depth + 1)
-        if inner == n.inner {
-            return ty
-        }
-        return prog.pool.intern(TyNode {
-                kind: .Poly,
-                data: n.data,
-                inner: inner,
-                isMut: false,
-                inlineCap: n.inlineCap
-            })
-    }
-    if n.kind == .GenericApp {
-        const cnt = prog.pool.genericArgCount(ty)
-        let sub = List<TyId>.withCapacity(cnt)
-        defer {
-            (move sub).free()
-        }
-        let changed = false
-        for i in 0..cnt {
-            const orig = prog.pool.genericArgAt(ty, i)
-            const out = substGenDefaultTy(inout prog, orig, args, depth + 1)
-            if out != orig {
-                changed = true
-            }
-            sub.push(out)
-        }
-        if !changed {
-            return ty
-        }
-        return prog.pool.internGenericApp(n.data, sub.asSlice())
-    }
-    return ty
-}
-
-// Sprint 47: resolve `<Err: error = SomeEnum>` / `= never` defaults and
-// Sprint 57 type defaults to TyIds parallel to genericParams (genDefaultTy).
-export func genOwnerModOf(prog: SemaProgram, gi: usize): u32 {
-    for i in 0..prog.items.len() {
-        const it = prog.items.asSlice()[i]
-        if gi >= it.genericStart && gi < it.genericStart + it.genericCount {
-            return it.modIdx
-        }
-    }
-    return 0
 }
