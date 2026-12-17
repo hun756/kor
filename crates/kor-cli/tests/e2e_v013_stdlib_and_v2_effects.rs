@@ -142,11 +142,7 @@ fn emit_to(src: &Path, kbc: &Path, cwd: &Path) -> Vec<u8> {
     let src_s = src.to_string_lossy().into_owned();
     let kbc_s = kbc.to_string_lossy().into_owned();
     let (code, stdout, stderr) = run_worker(&["emit", &src_s, "-o", &kbc_s], cwd);
-    assert_eq!(
-        code, 0,
-        "emit {} failed: {stdout} {stderr}",
-        src.display()
-    );
+    assert_eq!(code, 0, "emit {} failed: {stdout} {stderr}", src.display());
     std::fs::read(kbc).expect("read emitted kbc")
 }
 
@@ -256,13 +252,13 @@ fn std_list_raii_drain_and_introsort_run_bit_exact_native_and_wasm32() {
     let raii = fixture("std_list_raii_drop_drain_and_retain");
     let bytes_a = emit_to(&raii, &dir.join("raii_a.kbc"), &root);
     let bytes_b = emit_to(&raii, &dir.join("raii_b.kbc"), &root);
-    assert_eq!(bytes_a, bytes_b, "RAII fixture KBC3 emit is not deterministic");
+    assert_eq!(
+        bytes_a, bytes_b,
+        "RAII fixture KBC3 emit is not deterministic"
+    );
     let _omega = run_native_fixture("std_list_raii_drop_drain_and_retain", &dir);
     run_wasm_fixture("std_list_raii_drop_drain_and_retain", &dir);
-    let _omega = run_native_fixture(
-        "std_list_introsort_bsearch_and_zero_copy_spare",
-        &dir,
-    );
+    let _omega = run_native_fixture("std_list_introsort_bsearch_and_zero_copy_spare", &dir);
     run_wasm_fixture("std_list_introsort_bsearch_and_zero_copy_spare", &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -277,10 +273,7 @@ fn std_list_arena_allocator_and_24b_zst_layout_native_and_wasm32() {
     // returns a distinct code instead of 42 on either target.
     let _omega = run_native_fixture("std_list_zst_24b_sentinel_and_arena_alloc", &dir);
     run_wasm_fixture("std_list_zst_24b_sentinel_and_arena_alloc", &dir);
-    let _omega = run_native_fixture(
-        "std_poly_list_clear_drops_inline_elements",
-        &dir,
-    );
+    let _omega = run_native_fixture("std_poly_list_clear_drops_inline_elements", &dir);
     run_wasm_fixture("std_poly_list_clear_drops_inline_elements", &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
