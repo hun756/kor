@@ -1,0 +1,702 @@
+@profile(.native)
+module kir.opt_release
+
+import hir.types { FN_HINT_ALWAYS, FN_HINT_NEVER, FN_HINT_COLD }
+import std.list { List }
+import sys.rt { envIsSet }
+import std.interner { Interner }
+import kir.types {
+    KirModule,
+    KirNodeRec,
+    KirRegionRec,
+    KirValueRec,
+    KCC_KOR,
+    NONE_INDEX,
+    KOP_CALL,
+    KOP_CALL_INDIRECT,
+    KOP_CONST_BOOL,
+    KOP_EXTERN_CALL,
+    KOP_GAMMA,
+    KOP_TAIL_CALL,
+    KOP_THETA
+}
+import kir.opt {
+    zerosU32,
+    resolveAlias,
+    resolveNodeOperands,
+    REL_GAMMA_BRANCH_COUNT,
+    relBceEliminate
+}
+
+
+export meta const INLINE_MAX_NODES: u32 = 24
+
+export meta const INLINE_ALWAYS_MAX_NODES: u32 = 128
+
+export meta const REL_COND_UNKNOWN: u32 = 0
+
+export meta const REL_COND_FALSE: u32 = 1
+
+export meta const REL_COND_TRUE: u32 = 2
+
+export func releaseOptimizeKirModule(inout m: KirModule, inout interner: Interner) ! Alloc {
+    const valueSeed = m.valueCount()
+    let alias = zerosU32(valueSeed, NONE_INDEX)
+    defer {
+        (move alias).free()
+    }
+    if !envIsSet("REL_SKIP_FOLD") {
+        relFoldConstGammas(inout m, inout alias)
+    }
+    if !envIsSet("REL_SKIP_BCE") {
+        relBceEliminate(inout m, inout alias, interner)
+    }
+    if !envIsSet("REL_SKIP_INLINE") {
+        releaseInlineLeaves(inout m, inout alias)
+    }
+}
+
+export func relZeroRegion(inout m: KirModule, r: u32) ! Alloc {
+    if r >= m.regionCount().toU32() {
+        return
+    }
+    const _ = m.regions.set(
+        r.toUsize(),
+        KirRegionRec {
+            paramStart: 0,
+            paramCount: 0,
+            nodeStart: 0,
+            nodeCount: 0,
+            resultStart: 0,
+            resultCount: 0,
+            subRegionStart: 0,
+            subRegionCount: 0
+        }
+    )
+}
+
+export func relCondConst(m: KirModule, condVal: u32): u32 {
+    if condVal == NONE_INDEX || condVal >= m.valueCount().toU32() {
+        return REL_COND_UNKNOWN
+    }
+    const p = m.values.asSlice()[condVal.toUsize()].producer
+    if p == NONE_INDEX || p >= m.nodeCount().toU32() {
+        return REL_COND_UNKNOWN
+    }
+    const n = m.nodes.asSlice()[p.toUsize()]
+    if n.op != KOP_CONST_BOOL {
+        return REL_COND_UNKNOWN
+    }
+    if n.flag {
+        return REL_COND_TRUE
+    }
+    return REL_COND_FALSE
+}
+
+export func relCanFoldGamma(
+    m: KirModule,
+    n: KirNodeRec,
+    sel: u32,
+    other: u32,
+    processed: List<u32>,
+    regionCount: u32
+): bool {
+    if sel >= regionCount || other >= regionCount || sel == other {
+        return false
+    }
+    if processed.asSlice()[sel.toUsize()] != 0 || processed.asSlice()[other.toUsize()] != 0 {
+        return false
+    }
+    const sr = m.regions.asSlice()[sel.toUsize()]
+    const orr = m.regions.asSlice()[other.toUsize()]
+    if sr.paramCount != n.list1Count || sr.resultCount != n.resultCount {
+        return false
+    }
+    if orr.paramCount != n.list1Count || orr.resultCount != n.resultCount {
+        return false
+    }
+    return true
+}
+
+export func relFoldNode(
+    inout m: KirModule,
+    inout alias: List<u32>,
+    inout processed: List<u32>,
+    inout newFlat: List<u32>,
+    inout work: List<u32>,
+    nd: u32,
+    regionCount: u32
+) ! Alloc {
+    const n = m.nodes.asSlice()[nd.toUsize()]
+    if n.op == KOP_GAMMA && n.list2Count == REL_GAMMA_BRANCH_COUNT {
+        const condRes = resolveAlias(inout alias, n.v1)
+        const condK = relCondConst(m, condRes)
+        if condK != REL_COND_UNKNOWN {
+            const b0 = m.nodeOperands.asSlice()[n.list2Start.toUsize()]
+            const b1 = m.nodeOperands.asSlice()[n.list2Start.toUsize() + 1]
+            let sel: u32 = b0
+            let other: u32 = b1
+            if condK == REL_COND_FALSE {
+                sel = b1
+                other = b0
+            }
+            if relCanFoldGamma(m, n, sel, other, processed, regionCount) {
+                const _p1 = processed.set(sel.toUsize(), 1)
+                const _p2 = processed.set(other.toUsize(), 1)
+                const sr = m.regions.asSlice()[sel.toUsize()]
+                for i in 0..sr.paramCount.toUsize() {
+                    const pv = m.regionParams.asSlice()[sr.paramStart.toUsize() + i]
+                    const iv = m.nodeOperands.asSlice()[n.list1Start.toUsize() + i]
+                    const _al = alias.set(pv.toUsize(), resolveAlias(inout alias, iv))
+                }
+                relFoldNodes(
+                    inout m,
+                    inout alias,
+                    inout processed,
+                    inout newFlat,
+                    inout work,
+                    sel,
+                    regionCount
+                )
+                for j in 0..n.resultCount.toUsize() {
+                    const gv = m.nodeResults.asSlice()[n.resultStart.toUsize() + j]
+                    const rv = m.regionResults.asSlice()[sr.resultStart.toUsize() + j]
+                    const _al2 = alias.set(gv.toUsize(), resolveAlias(inout alias, rv))
+                }
+                relZeroRegion(inout m, sel)
+                relZeroRegion(inout m, other)
+                return
+            }
+        }
+    }
+    newFlat.push(nd)
+    if n.op == KOP_GAMMA {
+        for gi in 0..n.list2Count.toUsize() {
+            const br = m.nodeOperands.asSlice()[n.list2Start.toUsize() + gi]
+            if br < regionCount {
+                work.push(br)
+            }
+        }
+    }
+    if n.op == KOP_THETA {
+        if n.v1 < regionCount {
+            work.push(n.v1)
+        }
+    }
+}
+
+export func relFoldNodes(
+    inout m: KirModule,
+    inout alias: List<u32>,
+    inout processed: List<u32>,
+    inout newFlat: List<u32>,
+    inout work: List<u32>,
+    regionId: u32,
+    regionCount: u32
+) ! Alloc {
+    const rr = m.regions.asSlice()[regionId.toUsize()]
+    for k in 0..rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        relFoldNode(
+            inout m,
+            inout alias,
+            inout processed,
+            inout newFlat,
+            inout work,
+            nd,
+            regionCount
+        )
+    }
+}
+
+export func relFoldConstGammas(inout m: KirModule, inout alias: List<u32>) ! Alloc {
+    const regionCount = m.regionCount().toU32()
+    let processed = zerosU32(regionCount.toUsize(), 0)
+    defer {
+        (move processed).free()
+    }
+    let newFlat = List<u32>.withCapacity(m.regionNodes.len())
+    defer {
+        (move newFlat).free()
+    }
+    let work = List<u32>.withCapacity(m.lambdaCount() + regionCount.toUsize())
+    defer {
+        (move work).free()
+    }
+    for li in 0..m.lambdaCount() {
+        const root = m.lambdas.asSlice()[li].rootRegion
+        if root < regionCount {
+            work.push(root)
+        }
+    }
+    let wi: usize = 0
+    while wi < work.len() {
+        const r = work.asSlice()[wi]
+        wi += 1
+        if r >= regionCount {
+            continue
+        }
+        if processed.asSlice()[r.toUsize()] != 0 {
+            continue
+        }
+        const _pr = processed.set(r.toUsize(), 1)
+        const start = newFlat.len().toU32()
+        relFoldNodes(
+            inout m,
+            inout alias,
+            inout processed,
+            inout newFlat,
+            inout work,
+            r,
+            regionCount
+        )
+        const count = newFlat.len().toU32() - start
+        const curRec = m.regions.asSlice()[r.toUsize()]
+        const _set = m.regions.set(
+            r.toUsize(),
+            KirRegionRec {
+                paramStart: curRec.paramStart,
+                paramCount: curRec.paramCount,
+                nodeStart: start,
+                nodeCount: count,
+                resultStart: curRec.resultStart,
+                resultCount: curRec.resultCount,
+                subRegionStart: curRec.subRegionStart,
+                subRegionCount: curRec.subRegionCount
+            }
+        )
+    }
+    for r in 0..regionCount.toUsize() {
+        if processed.asSlice()[r] == 0 {
+            relZeroRegion(inout m, r.toU32())
+        }
+    }
+    m.regionNodes.clear()
+    m.regionNodes.appendSlice(newFlat.asSlice())
+    for i in 0..newFlat.len() {
+        const nd = newFlat.asSlice()[i]
+        resolveNodeOperands(inout m, nd, inout alias)
+    }
+    for r in 0..regionCount.toUsize() {
+        if processed.asSlice()[r] != 0 {
+            const rr = m.regions.asSlice()[r]
+            for k in 0..rr.resultCount.toUsize() {
+                const at = rr.resultStart.toUsize() + k
+                const cur = m.regionResults.asSlice()[at]
+                const _rs = m.regionResults.set(at, resolveAlias(inout alias, cur))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- inline pass
+
+export func relLambdaInlineOk(m: KirModule, li: usize): bool {
+    if li >= m.lambdaCount() {
+        return false
+    }
+    const lam = m.lambdas.asSlice()[li]
+    if lam.callingConv != KCC_KOR {
+        return false
+    }
+    if (lam.fnHints & (FN_HINT_NEVER | FN_HINT_COLD)) != 0 {
+        return false
+    }
+    const maxInlineNodes = if (lam.fnHints & FN_HINT_ALWAYS) != 0 {
+        INLINE_ALWAYS_MAX_NODES
+    } else {
+        INLINE_MAX_NODES
+    }
+    const root = lam.rootRegion
+    if root >= m.regionCount().toU32() {
+        return false
+    }
+    const rr = m.regions.asSlice()[root.toUsize()]
+    if rr.nodeCount > maxInlineNodes {
+        return false
+    }
+    for k in 0..rr.nodeCount.toUsize() {
+        const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+        const n = m.nodes.asSlice()[nd.toUsize()]
+        if n.op == KOP_CALL || n.op == KOP_TAIL_CALL || n.op == KOP_CALL_INDIRECT {
+            return false
+        }
+        if n.op == KOP_EXTERN_CALL {
+            return false
+        }
+        if n.op == KOP_GAMMA || n.op == KOP_THETA {
+            return false
+        }
+        // Operand-typed pointer/wrapper results depend on the call-site
+        // argument mutability (mut -> imm subtyping at call boundaries), so
+        // keep such callees out of the inline whitelist.
+        switch n.op {
+            27,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            43,
+            45,
+            46,
+            47,
+            60,
+            61,
+            66,
+            74,
+            75 => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    return true
+}
+
+export func relInlineMapValue(inlMap: List<u32>, v: u32): u32 {
+    if v == NONE_INDEX || v >= inlMap.len().toU32() {
+        return v
+    }
+    const mapped = inlMap.asSlice()[v.toUsize()]
+    if mapped == NONE_INDEX {
+        return v
+    }
+    return mapped
+}
+
+export func relInlineNodeFields(inlMap: List<u32>, n0: KirNodeRec): KirNodeRec {
+    let n = n0
+    switch n.op {
+        18 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+        }
+        19 => {}
+        20,
+        62,
+        80 => {}
+        79 => {
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        27,
+        30,
+        31,
+        35,
+        61,
+        66,
+        67 => {
+            if n.v1 != NONE_INDEX {
+                n.v1 = relInlineMapValue(inlMap, n.v1)
+            }
+        }
+        43 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        23,
+        75,
+        77,
+        82,
+        83,
+        88,
+        91,
+        93 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+            n.v3 = relInlineMapValue(inlMap, n.v3)
+        }
+        45,
+        81,
+        90,
+        92,
+        95,
+        96 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        86 => {
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        87 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        74,
+        84 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+            n.v3 = relInlineMapValue(inlMap, n.v3)
+            n.v4 = relInlineMapValue(inlMap, n.v4)
+        }
+        24,
+        25,
+        32,
+        33,
+        34,
+        37,
+        38,
+        46,
+        47,
+        52,
+        59,
+        60,
+        65,
+        71,
+        85,
+        89,
+        94,
+        97,
+        98 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+        }
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        22,
+        76,
+        28,
+        29,
+        39,
+        40,
+        41,
+        42,
+        44,
+        48,
+        49,
+        50,
+        51,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        68,
+        69,
+        70,
+        72,
+        73 => {
+            n.v1 = relInlineMapValue(inlMap, n.v1)
+            n.v2 = relInlineMapValue(inlMap, n.v2)
+        }
+        _ => {}
+    }
+    return n
+}
+
+export func relTryInlineCall(
+    inout m: KirModule,
+    inout alias: List<u32>,
+    inout newFlat: List<u32>,
+    inout inlMap: List<u32>,
+    n: KirNodeRec
+): bool ! Alloc {
+    if n.v1 >= m.lambdaCount().toU32() {
+        return false
+    }
+    const lam = m.lambdas.asSlice()[n.v1.toUsize()]
+    if lam.callingConv != KCC_KOR {
+        return false
+    }
+    const root = lam.rootRegion
+    if root >= m.regionCount().toU32() {
+        return false
+    }
+    const cr = m.regions.asSlice()[root.toUsize()]
+    if cr.paramCount != n.list1Count || cr.resultCount != n.resultCount {
+        return false
+    }
+    for i in 0..cr.paramCount.toUsize() {
+        const pv = m.regionParams.asSlice()[cr.paramStart.toUsize() + i]
+        if pv >= inlMap.len().toU32() {
+            return false
+        }
+        const argOld = m.nodeOperands.asSlice()[n.list1Start.toUsize() + i]
+        const argRes = resolveAlias(inout alias, argOld)
+        const _pm = inlMap.set(pv.toUsize(), argRes)
+    }
+    for ck in 0..cr.nodeCount.toUsize() {
+        const cnd = m.regionNodes.asSlice()[cr.nodeStart.toUsize() + ck]
+        const cn = m.nodes.asSlice()[cnd.toUsize()]
+        const newNd = m.nodes.len().toU32()
+        let rec = relInlineNodeFields(inlMap, cn)
+        const l1c = cn.list1Count.toUsize()
+        const l1s = cn.list1Start.toUsize()
+        rec.list1Start = m.nodeOperands.len().toU32()
+        for oi in 0..l1c {
+            const ov = m.nodeOperands.asSlice()[l1s + oi]
+            m.nodeOperands.push(relInlineMapValue(inlMap, ov))
+        }
+        const l2c = cn.list2Count.toUsize()
+        const l2s = cn.list2Start.toUsize()
+        rec.list2Start = m.nodeOperands.len().toU32()
+        for oi in 0..l2c {
+            const ov = m.nodeOperands.asSlice()[l2s + oi]
+            m.nodeOperands.push(relInlineMapValue(inlMap, ov))
+        }
+        rec.resultStart = m.nodeResults.len().toU32()
+        const rc = cn.resultCount.toUsize()
+        const rs = cn.resultStart.toUsize()
+        for ri in 0..rc {
+            const oldRv = m.nodeResults.asSlice()[rs + ri]
+            const oldTy = m.values.asSlice()[oldRv.toUsize()].ty
+            const newVal = m.values.len().toU32()
+            m.values.push(KirValueRec {
+                    ty: oldTy,
+                    producer: newNd
+                })
+            alias.push(NONE_INDEX)
+            m.nodeResults.push(newVal)
+            if oldRv < inlMap.len().toU32() {
+                const _rm = inlMap.set(oldRv.toUsize(), newVal)
+            }
+        }
+        m.nodes.push(rec)
+        newFlat.push(newNd)
+    }
+    for ri in 0..n.resultCount.toUsize() {
+        const callOut = m.nodeResults.asSlice()[n.resultStart.toUsize() + ri]
+        const calleeRes = m.regionResults.asSlice()[cr.resultStart.toUsize() + ri]
+        const mapped = relInlineMapValue(inlMap, calleeRes)
+        const root0 = resolveAlias(inout alias, mapped)
+        if callOut < alias.len().toU32() {
+            const _as = alias.set(callOut.toUsize(), root0)
+        }
+    }
+    return true
+}
+
+export func releaseInlineLeaves(inout m: KirModule, inout alias: List<u32>) ! Alloc {
+    const lambdaCount = m.lambdaCount()
+    const regionCount = m.regionCount().toU32()
+    let inlineOk = zerosU32(lambdaCount, 0)
+    defer {
+        (move inlineOk).free()
+    }
+    for li in 0..lambdaCount {
+        if relLambdaInlineOk(m, li) {
+            const _ok = inlineOk.set(li, 1)
+        }
+    }
+    let processed = zerosU32(regionCount.toUsize(), 0)
+    defer {
+        (move processed).free()
+    }
+    let regStart = zerosU32(regionCount.toUsize(), 0)
+    defer {
+        (move regStart).free()
+    }
+    let regCount = zerosU32(regionCount.toUsize(), 0)
+    defer {
+        (move regCount).free()
+    }
+    let inlMap = zerosU32(m.valueCount(), NONE_INDEX)
+    defer {
+        (move inlMap).free()
+    }
+    let newFlat = List<u32>.withCapacity(m.regionNodes.len())
+    defer {
+        (move newFlat).free()
+    }
+    let work = List<u32>.withCapacity(lambdaCount + regionCount.toUsize())
+    defer {
+        (move work).free()
+    }
+    for li in 0..lambdaCount {
+        const root = m.lambdas.asSlice()[li].rootRegion
+        if root < regionCount {
+            work.push(root)
+        }
+    }
+    let wi: usize = 0
+    while wi < work.len() {
+        const r = work.asSlice()[wi]
+        wi += 1
+        if r >= regionCount {
+            continue
+        }
+        if processed.asSlice()[r.toUsize()] != 0 {
+            continue
+        }
+        const _pr = processed.set(r.toUsize(), 1)
+        const rr = m.regions.asSlice()[r.toUsize()]
+        const start = newFlat.len().toU32()
+        for k in 0..rr.nodeCount.toUsize() {
+            const nd = m.regionNodes.asSlice()[rr.nodeStart.toUsize() + k]
+            const n = m.nodes.asSlice()[nd.toUsize()]
+            let inlined = false
+            if n.op == KOP_CALL && n.v1 < lambdaCount.toU32() && inlineOk.asSlice()[n.v1.toUsize()] != 0 {
+                inlined = relTryInlineCall(inout m, inout alias, inout newFlat, inout inlMap, n)
+            }
+            if !inlined {
+                newFlat.push(nd)
+                if n.op == KOP_GAMMA {
+                    for gi in 0..n.list2Count.toUsize() {
+                        const br = m.nodeOperands.asSlice()[n.list2Start.toUsize() + gi]
+                        if br < regionCount {
+                            work.push(br)
+                        }
+                    }
+                }
+                if n.op == KOP_THETA {
+                    if n.v1 < regionCount {
+                        work.push(n.v1)
+                    }
+                }
+            }
+        }
+        const count = newFlat.len().toU32() - start
+        const _rs = regStart.set(r.toUsize(), start)
+        const _rc = regCount.set(r.toUsize(), count)
+    }
+    for r in 0..regionCount.toUsize() {
+        if processed.asSlice()[r] != 0 {
+            const curRec = m.regions.asSlice()[r]
+            const _set = m.regions.set(
+                r,
+                KirRegionRec {
+                    paramStart: curRec.paramStart,
+                    paramCount: curRec.paramCount,
+                    nodeStart: regStart.asSlice()[r],
+                    nodeCount: regCount.asSlice()[r],
+                    resultStart: curRec.resultStart,
+                    resultCount: curRec.resultCount,
+                    subRegionStart: curRec.subRegionStart,
+                    subRegionCount: curRec.subRegionCount
+                }
+            )
+        }
+    }
+    m.regionNodes.clear()
+    m.regionNodes.appendSlice(newFlat.asSlice())
+    for i in 0..newFlat.len() {
+        const nd = newFlat.asSlice()[i]
+        resolveNodeOperands(inout m, nd, inout alias)
+    }
+    for r in 0..regionCount.toUsize() {
+        if processed.asSlice()[r] != 0 {
+            const rr = m.regions.asSlice()[r]
+            for k in 0..rr.resultCount.toUsize() {
+                const at = rr.resultStart.toUsize() + k
+                const cur = m.regionResults.asSlice()[at]
+                const _rs = m.regionResults.set(at, resolveAlias(inout alias, cur))
+            }
+        }
+    }
+}
