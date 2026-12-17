@@ -34,7 +34,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {
-        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower", "kir.opt", "kir.ctx_lookup"]
+        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower", "kir.opt", "kir.ctx_lookup", "kir.ctx_types"]
         allow = ["std", "syntax", "hir", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }

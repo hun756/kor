@@ -1,0 +1,802 @@
+@profile(.native)
+module kir.ctx_types
+
+import hir.types { HirItemKind }
+import kir.layout { typeAlignOf, typeSizeOf }
+import kir.mono { NONE_MONO }
+import kir.types {
+    KTY_F32,
+    KTY_F64,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_I8,
+    KTY_ISIZE,
+    KTY_PTR,
+    KTY_STRUCT,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_U8,
+    KTY_USIZE,
+    KirModule
+}
+import sema.model { hashPairU32 }
+import sema.ty { TY_NONE, TyKind }
+import std.str { Str }
+import kir.ctx {
+    EVal,
+    GEN_DEFAULT_MISSING,
+    LCtx,
+    LIT_INT,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL,
+    F64_MANT_BIT,
+    U64_MAX,
+    auxAt,
+    enumVariantTag,
+    scalarOf,
+    stackPut
+}
+
+
+export func f64FromDecimal(digitsIn: u64, exp10In: i32): u64 ! Alloc {
+    if digitsIn == 0 {
+        return 0
+    }
+    let digits = digitsIn
+    let den: u64 = 1
+    let e2: i32 = 0
+    let exp = exp10In
+    if exp >= 0 {
+        while exp > 0 && digits <= U64_MAX / 5 {
+            digits = digits * 5
+            e2 += 1
+            exp -= 1
+        }
+        // Any leftover exponent is folded into the binary exponent.
+        e2 += exp
+    } else {
+        while exp < 0 && den <= U64_MAX / 5 {
+            den = den * 5
+            e2 -= 1
+            exp += 1
+        }
+        e2 += exp
+    }
+    while digits < den && digits <= U64_MAX / 2 {
+        digits = digits * 2
+        e2 -= 1
+    }
+    while digits / 2 >= den {
+        den = den * 2
+        e2 += 1
+    }
+    let rem = digits - den
+    let frac: u64 = 0
+    let bit: u32 = 0
+    while bit < 52 {
+        rem = rem * 2
+        frac = frac * 2
+        if rem >= den {
+            frac += 1
+            rem -= den
+        }
+        bit += 1
+    }
+    rem = rem * 2
+    if rem >= den {
+        frac += 1
+    }
+    if frac >= F64_MANT_BIT {
+        frac = 0
+        e2 += 1
+    }
+    if e2 > 1023 {
+        return 0x7FF0000000000000
+    }
+    if e2 < -1022 {
+        if e2 < -1074 {
+            return 0
+        }
+        const sig = frac + F64_MANT_BIT
+        const sh = (-1022 - e2).toU64()
+        return sig >> sh
+    }
+    const biased = (e2 + 1023).toU64()
+    return (biased << 52) + frac
+}
+
+// (the compiler has no f64->u64 bitcast). The value is digits * 10^exp10; the
+// power of ten is split into 5^exp (exact in the numerator or denominator) and
+// a binary exponent, then the significand is long-divided out 52 bits at a time
+// with round-to-nearest. Exact for the ordinary literals; values whose mantissa
+// or exponent exceeds the u64 domain saturate instead of wrapping.
+export func f64Bits(text: Str): u64 ! Alloc {
+    let digits: u64 = 0
+    let exp10: i32 = 0
+    let expVal: i32 = 0
+    let expSign: i32 = 1
+    let seenDot = false
+    let inExp = false
+    for i in 0..text.len {
+        const b = text[i]
+        if b == b'.' {
+            seenDot = true
+            continue
+        }
+        if b == b'e' || b == b'E' {
+            inExp = true
+            continue
+        }
+        if inExp {
+            if b == b'-' {
+                expSign = -1
+                continue
+            }
+            if b == b'+' {
+                continue
+            }
+            if b >= b'0' && b <= b'9' {
+                expVal = expVal * 10 + (b - b'0').toI32()
+            }
+            continue
+        }
+        if b >= b'0' && b <= b'9' {
+            if digits <= 999999999999999999 {
+                digits = digits * 10 + (b - b'0').toU64()
+                if seenDot {
+                    exp10 -= 1
+                }
+            } else if !seenDot {
+                exp10 += 1
+            }
+        }
+    }
+    exp10 += expSign * expVal
+    return f64FromDecimal(digits, exp10)
+}
+
+// IEEE-754 binary32 bits (low 32) -> binary64 bits.
+export func f64BitsFromF32(bits32: u64): u64 {
+    let sign: u64 = (bits32 >> 31) & 1
+    let exp = (bits32 >> 23) & 0xFF
+    let frac = bits32 & 0x7FFFFF
+    if exp == 0xFF {
+        return (sign << 63) | 0x7FF0000000000000 | (frac << 29)
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign << 63
+        }
+        let m = frac
+        let hiddenBit: u64 = 0x800000
+        let e: i32 = -126
+        while (m & hiddenBit) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        return (sign << 63) | ((e + 1023).toU64() << 52) | ((m & 0x7FFFFF) << 29)
+    }
+    return (sign << 63) | ((exp.toI32() + 896).toU64() << 52) | (frac << 29)
+}
+
+export func f64Of(c: LCtx): u32 => scalarOf(c, KTY_F64)
+
+// ------------------------------------------------------------------ struct introspection
+export func fieldCountOf(m: KirModule, ty: u32): u32 {
+    const types = m.types.asSlice()
+    if ty.toUsize() >= types.len {
+        return 0
+    }
+    const rec = types[ty.toUsize()]
+    if rec.tag != KTY_STRUCT {
+        return 0
+    }
+    return rec.listACount
+}
+
+// ------------------------------------------------------------------ struct introspection
+// Reverse of the aggByItem memo: the declaring item behind an interned struct.
+export func structOwner(m: KirModule, c: LCtx, structTy: u32): u32 {
+    if const owner = c.itemInfo.aggByKirTy.get(structTy) {
+        return owner
+    }
+    const monoIdx = c.types.mono.findTypeByKir(structTy)
+    if monoIdx != NONE_MONO {
+        return c.types.mono.types.asSlice()[monoIdx.toUsize()].baseItemIdx
+    }
+    return NO_ITEM
+}
+
+// The declared sema type of a struct field, needed to pick between a scalar store
+// and an aggregate copy (monoty_is_place_value, aggregate.rs:325-330).
+export func fieldDeclId(m: KirModule, c: LCtx, structTy: u32, index: u32): u32 {
+    const owner = structOwner(m, c, structTy)
+    const oidx = owner.toUsize()
+    if owner == NO_ITEM || oidx >= c.module.items.len {
+        return TY_NONE
+    }
+    const it = c.module.items[oidx]
+    const at = it.fieldStart + index.toUsize()
+    if at >= c.module.sfields.len {
+        return TY_NONE
+    }
+    return c.module.sfields[at].tyId
+}
+
+export func fieldDefaultLambdaOf(c: LCtx, fieldIdx: u32): u32 {
+    let idx = fieldIdx.toUsize()
+    if idx >= c.itemInfo.fieldDefaultLambda.len() {
+        return NO_VAL
+    }
+    return c.itemInfo.fieldDefaultLambda.asSlice()[idx]
+}
+// The declared field index of `nameSym` inside an interned struct, mirroring
+// aggregate.rs:385-391 (declaration order, not written order). NO_TY when absent.
+export func fieldIndexByName(m: KirModule, c: LCtx, structTy: u32, nameSym: u32): u32 {
+    const owner = structOwner(m, c, structTy)
+    if owner == NO_ITEM {
+        return NO_TY
+    }
+    const oidx = owner.toUsize()
+    if oidx >= c.module.items.len {
+        return NO_TY
+    }
+    const it = c.module.items[oidx]
+    const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+        c.module.sfields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    let index: u32 = 0
+    for f in it.fieldStart..fend {
+        if c.module.sfields[f].nameSym == nameSym {
+            return index
+        }
+        index += 1
+    }
+    return NO_TY
+}
+
+export func fieldNameSymAt(m: KirModule, c: LCtx, structTy: u32, index: u32): u32 {
+    const owner = structOwner(m, c, structTy)
+    const oidx = owner.toUsize()
+    if owner == NO_ITEM || oidx >= c.module.items.len {
+        return 0
+    }
+    const it = c.module.items[oidx]
+    const at = it.fieldStart + index.toUsize()
+    if at >= c.module.sfields.len {
+        return 0
+    }
+    return c.module.sfields[at].nameSym
+}
+
+// The declared field type at `index`, read from the struct record's listA span.
+export func fieldTypeAt(m: KirModule, ty: u32, index: u32): u32 {
+    const types = m.types.asSlice()
+    if ty.toUsize() >= types.len {
+        return NO_TY
+    }
+    const rec = types[ty.toUsize()]
+    if rec.tag != KTY_STRUCT || index >= rec.listACount {
+        return NO_TY
+    }
+    return auxAt(m, rec.listAStart, index)
+}
+
+export func findEnumItemWithVariant(c: LCtx, nameSym: u32): u32 ! Alloc {
+    if nameSym == 0 {
+        return NO_ITEM
+    }
+    const midx = c.module.modIdx.toUsize()
+    if midx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.module.mods[midx]
+    const mend = if mm.itemStart + mm.itemCount > c.module.items.len {
+        c.module.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    for i in mm.itemStart..mend {
+        const it = c.module.items[i]
+        if (it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct) && enumVariantTag(c, i.toU32(), nameSym) != 0xFFFFFFFF {
+            return i.toU32()
+        }
+    }
+    for i in 0..c.module.items.len {
+        const it = c.module.items[i]
+        if (it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct) && enumVariantTag(c, i.toU32(), nameSym) != 0xFFFFFFFF {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+export func findFuncIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    if c.module.topBuckets.len > 0 {
+        let cur = c.module.topBuckets[(hashPairU32(modIdx, nameSym) & c.module.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.module.items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym && (it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc) {
+                return cur
+            }
+            cur = c.module.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const idx = modIdx.toUsize()
+    if idx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.module.mods[idx]
+    const end = if mm.itemStart + mm.itemCount > c.module.items.len {
+        c.module.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    for i in mm.itemStart..end {
+        const it = c.module.items[i]
+        if it.ownerItemIdx != NO_ITEM {
+            continue
+        }
+        if it.nameSym != nameSym {
+            continue
+        }
+        if it.kind != HirItemKind.Func && it.kind != HirItemKind.ExternFunc {
+            continue
+        }
+        return i.toU32()
+    }
+    return NO_ITEM
+}
+
+// ------------------------------------------------------------------ name lookup
+// Top-level function items of the module, then the same name through the
+// module's own import selectors. Mirrors sema.body's bare-name resolution.
+// The name a selector introduces locally: its alias when present, else the
+// original symbol. Target-module lookups still use c.module.selectors[at].
+export func selectorLocalName(c: LCtx, at: usize): u32 {
+    const alias = if at < c.module.selectorAliases.len {
+        c.module.selectorAliases[at]
+    } else {
+        0
+    }
+    if alias != 0 {
+        return alias
+    }
+    if at < c.module.selectors.len {
+        return c.module.selectors[at]
+    }
+    return 0
+}
+
+export func findFuncItem(inout c: LCtx, nameSym: u32): u32 ! Alloc {
+    if nameSym == 0 {
+        return NO_ITEM
+    }
+    const midx = c.module.modIdx.toUsize()
+    if midx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    if c.caches.cacheMod != c.module.modIdx {
+        c.caches.nameMemo.clear()
+        const syms = c.module.metaSyms.asSlice()
+        let mi: usize = 0
+        while mi < syms.len {
+            const _rm = c.caches.nameMemo.insert(syms[mi], mi.toU32())
+            mi += 1
+        }
+        c.caches.cacheMod = c.module.modIdx
+    }
+    const cacheKey = 0x40000000 | nameSym
+    if const cached = c.caches.nameMemo.get(cacheKey) {
+        return cached
+    }
+    let res: u32 = NO_ITEM
+    const mm = c.module.mods[midx]
+    const local = findFuncIn(c, c.module.modIdx, nameSym)
+    if local != NO_ITEM {
+        res = local
+    } else {
+        const iend = if mm.importStart + mm.importCount > c.module.imports.len {
+            c.module.imports.len
+        } else {
+            mm.importStart + mm.importCount
+        }
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.module.imports[i]
+            if imp.targetModIdx >= 0 {
+                let selected = imp.selCount == 0
+                let lookup = nameSym
+                if !selected {
+                    const send = if imp.selStart + imp.selCount > c.module.selectors.len {
+                        c.module.selectors.len
+                    } else {
+                        imp.selStart + imp.selCount
+                    }
+                    let s = imp.selStart
+                    while s < send {
+                        if selectorLocalName(c, s) == nameSym {
+                            selected = true
+                            lookup = c.module.selectors[s]
+                        }
+                        s += 1
+                    }
+                }
+                if selected {
+                    const hit = findFuncIn(c, imp.targetModIdx.toU32(), lookup)
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    const _fci = c.caches.nameMemo.insert(cacheKey, res)
+    return res
+}
+
+export func findModuleFunc(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    const idx = modIdx.toUsize()
+    if idx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    return findFuncIn(c, modIdx, nameSym)
+}
+
+export func isTypeKind(k: HirItemKind): bool => k == HirItemKind.Struct || k == HirItemKind.Class || k == HirItemKind.LinearClass || k == HirItemKind.ViewStruct || k == HirItemKind.Enum || k == HirItemKind.SealedStruct || k == HirItemKind.Unit || k == HirItemKind.TypeAlias || k == HirItemKind.Mixin || k == HirItemKind.Interface
+
+export func findTypeIn(c: LCtx, modIdx: u32, nameSym: u32): u32 {
+    if c.module.topBuckets.len > 0 {
+        let cur = c.module.topBuckets[(hashPairU32(modIdx, nameSym) & c.module.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.module.items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym && isTypeKind(it.kind) {
+                return cur
+            }
+            cur = c.module.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const idx = modIdx.toUsize()
+    if idx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.module.mods[idx]
+    const end = if mm.itemStart + mm.itemCount > c.module.items.len {
+        c.module.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    for i in mm.itemStart..end {
+        const it = c.module.items[i]
+        if it.ownerItemIdx != NO_ITEM {
+            continue
+        }
+        if it.nameSym == nameSym && isTypeKind(it.kind) {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+export func findTypeItem(inout c: LCtx, nameSym: u32): u32 ! Alloc {
+    if nameSym == 0 {
+        return NO_ITEM
+    }
+    const midx = c.module.modIdx.toUsize()
+    if midx >= c.module.mods.len {
+        return NO_ITEM
+    }
+    if c.caches.cacheMod != c.module.modIdx {
+        c.caches.nameMemo.clear()
+        const syms = c.module.metaSyms.asSlice()
+        let mi: usize = 0
+        while mi < syms.len {
+            const _rm = c.caches.nameMemo.insert(syms[mi], mi.toU32())
+            mi += 1
+        }
+        c.caches.cacheMod = c.module.modIdx
+    }
+    const cacheKey = 0x80000000 | nameSym
+    if const cached = c.caches.nameMemo.get(cacheKey) {
+        return cached
+    }
+    let res: u32 = NO_ITEM
+    const mm = c.module.mods[midx]
+    const local = findTypeIn(c, c.module.modIdx, nameSym)
+    if local != NO_ITEM {
+        res = local
+    } else {
+        const iend = if mm.importStart + mm.importCount > c.module.imports.len {
+            c.module.imports.len
+        } else {
+            mm.importStart + mm.importCount
+        }
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.module.imports[i]
+            if imp.targetModIdx >= 0 {
+                let selected = imp.selCount == 0
+                let lookup = nameSym
+                if !selected {
+                    const send = if imp.selStart + imp.selCount > c.module.selectors.len {
+                        c.module.selectors.len
+                    } else {
+                        imp.selStart + imp.selCount
+                    }
+                    let s = imp.selStart
+                    while s < send {
+                        if selectorLocalName(c, s) == nameSym {
+                            selected = true
+                            lookup = c.module.selectors[s]
+                        }
+                        s += 1
+                    }
+                }
+                if selected {
+                    const hit = findTypeIn(c, imp.targetModIdx.toU32(), lookup)
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    const _tci = c.caches.nameMemo.insert(cacheKey, res)
+    return res
+}
+
+// Sprint 47: default mono argument for generic parameter `paramIdx` of
+// `itemIdx`: TY_NONE for `effects` kind params and `= never` error
+// params, the resolved enum TyId for `= SomeEnum`, else MISSING.
+export func genDefaultArgOf(c: LCtx, itemIdx: u32, paramIdx: usize): u32 {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return GEN_DEFAULT_MISSING
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    const flat = it.genericStart + paramIdx
+    if flat < c.types.genKind.len() {
+        if c.types.genKind.asSlice()[flat] == 2 {
+            return TY_NONE
+        }
+    }
+    if flat < c.types.genDefaultTy.len() {
+        const t = c.types.genDefaultTy.asSlice()[flat]
+        if t != 0 {
+            return t
+        }
+    }
+    return GEN_DEFAULT_MISSING
+}
+
+export func i32Of(c: LCtx): u32 => scalarOf(c, KTY_I32)
+
+export func i64Of(c: LCtx): u32 => scalarOf(c, KTY_I64)
+
+export func intLitE(ty: u32, v: u32, lo: u64, hi: u64): EVal ! Alloc => EVal {
+    v: v,
+    ty: ty,
+    sym: 0,
+    member: 0,
+    lit: LIT_INT,
+    lo: lo,
+    hi: hi,
+    ptr: NO_VAL,
+    placeTy: NO_TY,
+    placeMut: false,
+    placeId: TY_NONE,
+    dotSym: 0,
+    bfOwner: NO_ITEM,
+    bfIndex: 0
+}
+
+export func typeTagOf(m: KirModule, ty: u32): u32 {
+    const types = m.types.asSlice()
+    if ty.toUsize() >= types.len {
+        return NO_TY
+    }
+    return types[ty.toUsize()].tag
+}
+
+// True when the Kir type is an inline aggregate, i.e. one that can only ever live
+// behind a pointer at an ABI boundary. Arrays are deliberately excluded: Stage-0
+// keeps T[N] as a place value, not an aggregate_like (lower/types.rs:161-184).
+export func isAggregateKir(m: KirModule, ty: u32): bool => typeTagOf(m, ty) == KTY_STRUCT
+
+// The pointee and mutability of a Kir Ptr type. NO_TY / false when `ty` is not a
+// pointer, so a caller can branch on the pointee alone.
+export func pointeeOf(m: KirModule, ty: u32): u32 {
+    const types = m.types.asSlice()
+    if ty.toUsize() >= types.len {
+        return NO_TY
+    }
+    const rec = types[ty.toUsize()]
+    if rec.tag != KTY_PTR {
+        return NO_TY
+    }
+    return rec.a
+}
+
+// True when the type is a Ptr whose pointee is an inline aggregate — the shape a
+// `this` receiver or an aggregate parameter always arrives in.
+export func isAggregatePtr(m: KirModule, ty: u32): bool => isAggregateKir(
+    m,
+    pointeeOf(m, ty)
+) // A `let x: <name>` annotation resolves straight from the identifier token: every
+
+export func isFloatTy(inout m: KirModule, ty: u32): bool ! Alloc {
+    const tag = typeTagOf(inout m, ty)
+    return tag == KTY_F32 || tag == KTY_F64
+}
+
+export func isIntTag(tag: u32): bool ! Alloc => tag == KTY_I8 || tag == KTY_I16 || tag == KTY_I32 || tag == KTY_I64 || tag == KTY_ISIZE || tag == KTY_U8 || tag == KTY_U16 || tag == KTY_U32 || tag == KTY_U64 || tag == KTY_USIZE
+
+export func typeTag(inout m: KirModule, ty: u32): u32 ! Alloc {
+    const types = m.types.asSlice()
+    if ty.toUsize() >= types.len {
+        return NO_TY
+    }
+    return types[ty.toUsize()].tag
+}
+
+export func isIntTy(inout m: KirModule, ty: u32): bool ! Alloc => isIntTag(typeTag(
+    inout m,
+    ty
+    )) // ------------------------------------------------------------------ values and nodes
+
+// The declaration shape behind a pooled sema type.
+export func isUnitItem(c: LCtx, itemIdx: u32): bool {
+    if itemIdx == NO_ITEM {
+        return false
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.module.items.len {
+        return false
+    }
+    return c.module.items[idx].kind == HirItemKind.Unit
+}
+
+export func itemIsStatic(c: LCtx, itemIdx: u32): bool {
+    if itemIdx == NO_ITEM {
+        return false
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.module.items.len {
+        return false
+    }
+    return c.module.items[idx].isStatic
+}
+
+export func itemKindOf(c: LCtx, itemIdx: u32): u32 {
+    if itemIdx == NO_ITEM {
+        return 0xFFFFFFFF
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= c.module.items.len {
+        return 0xFFFFFFFF
+    }
+    return switch c.module.items[idx].kind {
+        HirItemKind.Struct => 1
+        HirItemKind.Class => 1
+        HirItemKind.LinearClass => 1
+        HirItemKind.ViewStruct => 1
+        HirItemKind.Enum => 2
+        HirItemKind.SealedStruct => 2
+        HirItemKind.TypeAlias => 3
+        HirItemKind.ExternFunc => 4
+        _ => 0
+    }
+}
+
+export func kindToTag(k: TyKind): u32 ! Alloc => switch k {
+    .Void => 0
+    .Bool => 1
+    .I8 => 2
+    .I16 => 3
+    .I32 => 4
+    .I64 => 5
+    .Isize => 10
+    .U8 => 6
+    .U16 => 7
+    .U32 => 8
+    .U64 => 9
+    .Usize => 11
+    .F32 => 12
+    .F64 => 13
+    _ => NO_TY
+}
+
+export func kirTypeAlignOf(m: KirModule, ty: u32): u64 => typeAlignOf(m, ty).toU64()
+
+export func kirTypeSizeOf(m: KirModule, ty: u32): u64 => typeSizeOf(m, ty).toU64()
+
+export func lambdaOf(c: LCtx, itemIdx: u32): u32 ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.itemInfo.itemLambda.len() {
+        return NO_VAL
+    }
+    return c.itemInfo.itemLambda.asSlice()[idx]
+}
+
+export func lambdaSigOf(inout m: KirModule, lambda: u32): u32 {
+    const idx = lambda.toUsize()
+    if idx >= m.lambdas.len() {
+        return NO_TY
+    }
+    return m.lambdas.asSlice()[idx].sig
+}
+
+export func loopBrkAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.loops.ltop {
+        return NO_SLOT
+    }
+    return c.loops.loopBrk.asSlice()[absIdx.toUsize()]
+}
+
+export func loopContAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.loops.ltop {
+        return NO_SLOT
+    }
+    return c.loops.loopCont.asSlice()[absIdx.toUsize()]
+}
+
+// Depth from the innermost loop (0 = innermost) of the loop named `sym`,
+// or 0xFFFFFFFF when no enclosing loop carries that label.
+export func loopLabelDepth(c: LCtx, sym: u32): u32 ! Alloc {
+    let i: u32 = c.loops.ltop
+    while i > 0 {
+        i -= 1
+        if c.loops.loopLbl.asSlice()[i.toUsize()] == sym {
+            return c.loops.ltop - 1 - i
+        }
+    }
+    return 0xFFFFFFFF
+}
+
+export func loopPop(inout c: LCtx) ! Alloc {
+    if c.loops.ltop > 0 {
+        c.loops.ltop -= 1
+    }
+}
+
+export func loopPush(inout c: LCtx, brk: u32, cont: u32) ! Alloc {
+    stackPut(inout c.loops.loopBrk, c.loops.ltop, brk)
+    stackPut(inout c.loops.loopCont, c.loops.ltop, cont)
+    c.loops.ltop += 1
+}
+
+export func loopPushEx(inout c: LCtx, brk: u32, cont: u32, lbl: u32, val: u32, valTy: u32) ! Alloc {
+    stackPut(inout c.loops.loopBrk, c.loops.ltop, brk)
+    stackPut(inout c.loops.loopCont, c.loops.ltop, cont)
+    stackPut(inout c.loops.loopLbl, c.loops.ltop, lbl)
+    stackPut(inout c.loops.loopVal, c.loops.ltop, val)
+    stackPut(inout c.loops.loopValTy, c.loops.ltop, valTy)
+    c.loops.ltop += 1
+}
+
+export func loopTop(c: LCtx): u32 ! Alloc => c.loops.ltop
+
+export func loopValAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.loops.ltop {
+        return NO_SLOT
+    }
+    return c.loops.loopVal.asSlice()[absIdx.toUsize()]
+}
+
+export func loopValTyAt(c: LCtx, absIdx: u32): u32 ! Alloc {
+    if absIdx >= c.loops.ltop {
+        return NO_TY
+    }
+    return c.loops.loopValTy.asSlice()[absIdx.toUsize()]
+}
