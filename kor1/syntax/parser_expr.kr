@@ -10,7 +10,6 @@ import syntax.parser_core {
     prevLooksLikeType,
     prevSig,
     skipInline,
-    skipParenTokens,
     skipTrivia,
     tokIs,
     tokText,
@@ -19,6 +18,12 @@ import syntax.parser_core {
 import syntax.parser_types { parseEffectList }
 import syntax.parse_hook { ParseHook }
 import syntax.expr_00 { parseTypeRefImpl, parseVarStmtImpl, isClosureStart }
+import syntax.expr_01 {
+    parseYieldStmt,
+    parseSwitchPattern,
+    parseReturnStmt,
+    parseThrowStmt
+}
 
 export func parseBlockImpl(
     src: Str,
@@ -56,238 +61,6 @@ export func parseBlockImpl(
             pos += 1
         }
     }
-    b.finishNode(pos)
-}
-
-// Field list of a struct pattern; pos is at the opening `{`. The enclosing
-// StructPattern node is already open; `..` rest markers emit no field node.
-func parseStructPatFields(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-) ! Alloc {
-    pos += 1
-    while pos < toks.len {
-        skipTrivia(toks, inout pos)
-        if pos >= toks.len {
-            b.errorCount += 1
-            break
-        }
-        if tokIs(src, toks, pos, "}") {
-            pos += 1
-            break
-        }
-        if tokIs(src, toks, pos, "..") {
-            pos += 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, ",") {
-                pos += 1
-            }
-            continue
-        }
-        const fStart = pos
-        const _sf = b.startNode(NodeKind.StructPatField, fStart)
-        if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
-            pos += 1
-        } else {
-            b.errorCount += 1
-            pos += 1
-        }
-        let colon = pos
-        skipTrivia(toks, inout colon)
-        if colon < toks.len && tokIs(src, toks, colon, ":") {
-            pos = colon + 1
-            skipTrivia(toks, inout pos)
-            parseSwitchPattern(src, toks, inout pos, inout b)
-        }
-        b.finishNode(pos)
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && tokIs(src, toks, pos, ",") {
-            pos += 1
-        }
-    }
-}
-
-// One pattern in a switch arm: `_`, ints/bytes with optional range, strings,
-// booleans, `.Variant(...)` or `Enum.Variant(...)`.
-func parseSwitchPattern(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-) ! Alloc {
-    skipTrivia(toks, inout pos)
-    if pos >= toks.len {
-        b.errorCount += 1
-        return
-    }
-    const start = pos
-    const k = toks[pos].kind
-    if k == TokKind.Ident {
-        let afterName = pos + 1
-        skipTrivia(toks, inout afterName)
-        if afterName < toks.len && tokIs(src, toks, afterName, "@") {
-            const _bp = b.startNode(NodeKind.BindingPattern, start)
-            pos = afterName + 1
-            skipTrivia(toks, inout pos)
-            parseSwitchPattern(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-    }
-    if k == TokKind.IntLit || k == TokKind.ByteLit || tokIs(src, toks, pos, "-") {
-        if tokIs(src, toks, pos, "-") {
-            pos += 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        } else {
-            pos += 1
-        }
-        let sawRange = false
-        let rangeOp = pos
-        skipTrivia(toks, inout rangeOp)
-        if rangeOp < toks.len && (tokIs(src, toks, rangeOp, "..") || tokIs(
-            src,
-            toks,
-            rangeOp,
-            "..="
-            )) {
-            sawRange = true
-            pos = rangeOp + 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, "-") {
-                pos += 1
-                skipTrivia(toks, inout pos)
-            }
-            if pos < toks.len && (toks[pos].kind == .IntLit || toks[pos].kind == .ByteLit) {
-                pos += 1
-            } else {
-                b.errorCount += 1
-            }
-        }
-        const patKind: NodeKind = if sawRange {
-            .RangePattern
-        } else {
-            .LiteralPattern
-        }
-        const _sp = b.startNode(patKind, start)
-        b.finishNode(pos)
-        return
-    }
-    if k == TokKind.StringLit || tokIs(src, toks, pos, "true") || tokIs(
-        src,
-        toks,
-        pos,
-        "false"
-    ) || tokIs(src, toks, pos, "null") {
-        pos += 1
-        const _sp = b.startNode(NodeKind.LiteralPattern, start)
-        b.finishNode(pos)
-        return
-    }
-    if tokIs(src, toks, pos, ".") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && (toks[pos].kind == .Ident || toks[pos].kind == .Keyword) {
-            pos += 1
-        } else {
-            b.errorCount += 1
-        }
-        let paren = pos
-        skipTrivia(toks, inout paren)
-        if paren < toks.len && tokIs(src, toks, paren, "{") {
-            const _sp = b.startNode(NodeKind.StructPattern, start)
-            const _qi = b.startNode(NodeKind.QualIdent, start)
-            b.finishNode(pos)
-            pos = paren
-            parseStructPatFields(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-        const atParen = tokIs(src, toks, paren, "(")
-        if paren < toks.len && atParen {
-            pos = paren
-            skipParenTokens(src, toks, inout pos)
-        }
-        const _sp = b.startNode(NodeKind.VariantPattern, start)
-        b.finishNode(pos)
-        return
-    }
-    if tokIs(src, toks, pos, "_") {
-        pos += 1
-        const _sp = b.startNode(NodeKind.WildcardPattern, start)
-        b.finishNode(pos)
-        return
-    }
-    if k == TokKind.Ident || k == TokKind.Keyword {
-        // `Type { ... }` / `A.B.Type { ... }` struct pattern: lookahead past
-        // the dotted path for a `{` before committing to the ident branches.
-        let pathEnd = pos + 1
-        let scanningPath = true
-        while scanningPath {
-            let nd = pathEnd
-            skipTrivia(toks, inout nd)
-            if nd + 1 < toks.len && tokIs(src, toks, nd, ".") {
-                let seg = nd + 1
-                skipTrivia(toks, inout seg)
-                if seg < toks.len && (toks[seg].kind == .Ident || toks[seg].kind == .Keyword) {
-                    pathEnd = seg + 1
-                    continue
-                }
-            }
-            scanningPath = false
-        }
-        let braceAt = pathEnd
-        skipTrivia(toks, inout braceAt)
-        if braceAt < toks.len && tokIs(src, toks, braceAt, "{") {
-            const _sp2 = b.startNode(NodeKind.StructPattern, start)
-            const _qi2 = b.startNode(NodeKind.QualIdent, start)
-            pos = pathEnd
-            b.finishNode(pos)
-            pos = braceAt
-            parseStructPatFields(src, toks, inout pos, inout b)
-            b.finishNode(pos)
-            return
-        }
-        pos += 1
-        let dot = pos
-        skipTrivia(toks, inout dot)
-        if dot + 1 < toks.len && tokIs(src, toks, dot, ".") {
-            let after = dot + 1
-            skipTrivia(toks, inout after)
-            if after < toks.len && (toks[after].kind == .Ident || toks[after].kind == .Keyword) {
-                pos = after + 1
-                let paren = pos
-                skipTrivia(toks, inout paren)
-                if paren < toks.len && tokIs(src, toks, paren, "(") {
-                    pos = paren
-                    skipParenTokens(src, toks, inout pos)
-                }
-                const _sp = b.startNode(NodeKind.VariantPattern, start)
-                b.finishNode(pos)
-                return
-            }
-        }
-        let paren2 = pos
-        skipTrivia(toks, inout paren2)
-        let patKind2: NodeKind = .IdentPattern
-        if paren2 < toks.len && tokIs(src, toks, paren2, "(") {
-            patKind2 = .VariantPattern
-            pos = paren2
-            skipParenTokens(src, toks, inout pos)
-        }
-        const _sp = b.startNode(patKind2, start)
-        b.finishNode(pos)
-        return
-    }
-    b.errorCount += 1
-    pos += 1
-    const _sp = b.startNode(NodeKind.ErrorNode, start)
     b.finishNode(pos)
 }
 
@@ -1528,50 +1301,6 @@ func parseStmt(
     b.finishNode(pos)
 }
 
-func parseReturnStmt(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-    start: usize,
-    inout hook: poly<ParseHook>) ! Alloc {
-    const _rs = b.startNode(NodeKind.ReturnStmt, start)
-    pos += 1
-    const kwEnd = pos
-    skipInline(toks, inout pos)
-    if pos < toks.len && !hasNewlineBetween(toks, kwEnd, pos) && toks[pos].kind != .Newline && !tokIs(
-        src,
-        toks,
-        pos,
-        "}"
-    ) && !tokIs(src, toks, pos, ";") {
-        hook.expr(
-            src,
-            toks,
-            inout pos,
-            inout b, 1,
-            true
-        , inout hook)
-    }
-    b.finishNode(pos)
-    return
-}
-
-func parseThrowStmt(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-    start: usize,
-    inout hook: poly<ParseHook>) ! Alloc {
-    const _ts = b.startNode(NodeKind.ThrowStmt, start)
-    pos += 1
-    skipTrivia(toks, inout pos)
-    hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
-    b.finishNode(pos)
-    return
-}
-
 // `lock (a = m1, b = m2) { ... }` (Sprint 33): contextual — only taken
 // when `lock` is immediately followed by `(`. Bindings are
 // `[Ident "="] Expr`; the optional name stays in the token stream for
@@ -1907,24 +1636,6 @@ func parseWhileStmt(
             , hook)
         }
     }
-    b.finishNode(pos)
-}
-
-func parseYieldStmt(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-    start: usize,
-    inout hook: poly<ParseHook>) ! Alloc {
-    const id = b.startNode(NodeKind.YieldStmt, start)
-    pos += 1
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && tokIs(src, toks, pos, "inout") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-    }
-    hook.expr(src, toks, inout pos, inout b, 1, true, inout hook)
     b.finishNode(pos)
 }
 
