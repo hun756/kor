@@ -3,6 +3,16 @@ module sys.rt
 
 export type Str = u8[]
 
+export meta const BLAKE3_DIGEST_LEN: usize = 32
+export meta const ENV_VALUE_CAP: usize = 64
+
+export meta const TRAP_ASSERT: u32 = 1
+export meta const TRAP_UNWRAP: u32 = 2
+export meta const TRAP_BOUNDS: u32 = 3
+export meta const TRAP_OVERFLOW: u32 = 4
+export meta const TRAP_DIV_ZERO: u32 = 5
+export meta const TRAP_PANIC: u32 = 6
+
 export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_alloc(bytes: usize, align: usize): u8*
 
 export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_realloc(
@@ -16,18 +26,17 @@ export raw @trust_effects() extern "C" func kor_rt_free(ptr: u8*, bytes: usize, 
 
 export raw @trust_effects() extern "C" func kor_rt_memset(ptr: u8*, val: i32, len: usize)
 
-// Sprint 57: overlap-safe byte copy (memmove semantics, JIT/AOT + wasm32).
 export raw @trust_effects() extern "C" func kor_rt_memmove(ptr: u8*, src: u8 ro*, len: usize)
 
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_write_stdout(ptr: u8 ro*, len: usize)
+export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdout_write(ptr: u8 ro*, len: usize): i32
 
 export raw @trust_effects(Io.Console) extern "C" func kor_rt_write_stderr(ptr: u8 ro*, len: usize)
 
 export raw @trust_effects(Io.Console) extern "C" func kor_rt_print_i32(val: i32)
 
 export func print(msg: Str) uses { Io.Console } {
-    raw {
-        kor_rt_write_stdout(msg.ptr, msg.len)
+    const _ = raw {
+        kor_rt_stdout_write(msg.ptr, msg.len)
     }
 }
 
@@ -36,10 +45,15 @@ export func println(msg: Str) uses { Io.Console } {
     print("\n")
 }
 
-export func eprintln(msg: Str) uses { Io.Console } {
+export func eprint(msg: Str) uses { Io.Console } {
     raw {
         kor_rt_write_stderr(msg.ptr, msg.len)
     }
+}
+
+export func eprintln(msg: Str) uses { Io.Console } {
+    eprint(msg)
+    eprint("\n")
 }
 
 export func printI32(val: i32) uses { Io.Console } {
@@ -48,38 +62,31 @@ export func printI32(val: i32) uses { Io.Console } {
     }
 }
 
-// Sprint 32B: native BLAKE3-256 + env probe (pure, no effects). Both the
-// JIT runtime and the AOT shim register these symbols.
-// outPtr is declared ro* because slice `.ptr` projections are read-only in
-// kor1's type system; the runtime writes exactly 32 digest bytes there.
-export raw extern "C" func kor_rt_blake3(ptr: u8 ro*, len: usize, outPtr: u8 ro*)
+export raw @trust_effects() extern "C" func kor_rt_blake3(
+    ptr: u8 ro*,
+    len: usize,
+    outPtr: u8*
+)
 
-export raw extern "C" func kor_rt_env_is_set(namePtr: u8 ro*, nameLen: usize): i32
+export raw @trust_effects(Env) extern "C" func kor_rt_env_is_set(namePtr: u8 ro*, nameLen: usize): i32
 
-// Sprint 39: monotonic milliseconds since process start (pure).
-export raw extern "C" func kor_rt_now_ms(): i64
+export raw @trust_effects(Clock) extern "C" func kor_rt_now_ms(): i64
 
-// Sprint 40: hardware thread count for the parallel front-end (pure).
-export raw extern "C" func kor_rt_cpu_count(): u32
+export raw @trust_effects(Env) extern "C" func kor_rt_cpu_count(): u32
 
-// Sprint 45: monotonic nanoseconds, wall-clock milliseconds, sleep.
-export raw extern "C" func kor_rt_now_ns(): u64
+export raw @trust_effects(Clock) extern "C" func kor_rt_now_ns(): u64
 
-export raw extern "C" func kor_rt_wall_ms(): u64
+export raw @trust_effects(Clock) extern "C" func kor_rt_wall_ms(): u64
 
-export raw extern "C" func kor_rt_sleep_ms(ms: u64)
+export raw @trust_effects(Clock, Suspend) extern "C" func kor_rt_sleep_ms(ms: u64)
 
-// Sprint 45: thin filesystem operations (error codes: 0 ok,
-// -1 NotFound, -2 PermissionDenied, -3 AlreadyExists, -4 IoFailure;
-// list_dir returns needed bytes or a negative code).
-// Sprint 46: observability sinks (see sema.effects Diag exception).
-export raw extern "C" func kor_rt_diag_emit(
+export raw @trust_effects(Diag) extern "C" func kor_rt_diag_emit(
     tagPtr: u8 ro*,
     tagLen: usize,
     val: f64
 )
 
-export raw extern "C" func kor_rt_dbg_emit(
+export raw @trust_effects() extern "C" func kor_rt_dbg_emit(
     msgPtr: u8 ro*,
     msgLen: usize,
     val: i64
@@ -94,43 +101,27 @@ export raw @trust_effects(Fs.Read, Fs.Write) extern "C" func kor_rt_fs_rename(
     dstLen: usize
 ): i32
 
-export raw @trust_effects(Fs.Read, Fs.Write) extern "C" func kor_rt_fs_list_dir(
+export raw @trust_effects(Fs.Read) extern "C" func kor_rt_fs_list_dir(
     pathPtr: u8 ro*,
     pathLen: usize,
-    outPtr: u8 ro*,
+    outPtr: u8*,
     outCap: usize
 ): i64
 
-// Sprint 47: TLS KorContext handler stack (fixed depth 32, trap on
-// overflow; foreign threads start at depth 0) and DiagCapture rings.
-// `kor_rt_ctx_push_ptr` is synthesized by kir lowering with a pointer
-// handle, so it is not declared here.
-export raw extern "C" func kor_rt_ctx_pop(channel: u32)
+export raw @trust_effects() extern "C" func kor_rt_ctx_pop(channel: u32)
 
-export raw extern "C" func kor_rt_ctx_cur(channel: u32): u64
+export raw @trust_effects() extern "C" func kor_rt_ctx_cur(channel: u32): u64
 
-export raw extern "C" func kor_rt_ctx_depth(): u32
+export raw @trust_effects() extern "C" func kor_rt_ctx_depth(): u32
 
 export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_diag_capture_new(): u64
 
-export raw extern "C" func kor_rt_diag_capture_free(handle: u64)
+export raw @trust_effects() extern "C" func kor_rt_diag_capture_free(handle: u64)
 
-export raw extern "C" func kor_rt_diag_capture_count(handle: u64): u64
+export raw @trust_effects() extern "C" func kor_rt_diag_capture_count(handle: u64): u64
 
-export raw extern "C" func kor_rt_diag_capture_slot(handle: u64, idx: u32): u64
+export raw @trust_effects() extern "C" func kor_rt_diag_capture_slot(handle: u64, idx: u32): u64
 
-// Sprint 44: panic/trap report codes (mirror of the runtime shim's
-// reason table in kor-codegen-cranelift jit.rs).
-export meta const TRAP_ASSERT: u32 = 1
-export meta const TRAP_UNWRAP: u32 = 2
-export meta const TRAP_BOUNDS: u32 = 3
-export meta const TRAP_OVERFLOW: u32 = 4
-export meta const TRAP_DIV_ZERO: u32 = 5
-export meta const TRAP_PANIC: u32 = 6
-
-// Sprint 44: prints `kor panic[T<code>]: <reason> at <file>:<line>:<col>
-// in <fn>` to stderr, flushes, exits 101. Zero-length file/msg select
-// the `<unknown>` location / per-code default reason.
 export raw @trust_effects() extern "C" func kor_rt_trap_at(
     code: u32,
     filePtr: u8 ro*,
@@ -141,84 +132,90 @@ export raw @trust_effects() extern "C" func kor_rt_trap_at(
     fnLen: usize,
     msgPtr: u8 ro*,
     msgLen: usize
-)
+): never
 
-export func blake3Digest(data: u8[], out: u8[]) {
+export func blake3Digest(data: u8[], inout out: u8[]) {
+    if out.len < BLAKE3_DIGEST_LEN {
+        raw {
+            kor_rt_trap_at(
+                TRAP_BOUNDS,
+                ptrNull<u8>(),
+                0,
+                0,
+                0,
+                ptrNull<u8>(),
+                0,
+                ptrNull<u8>(),
+                0
+            )
+        }
+    }
     raw {
-        kor_rt_blake3(data.ptr, data.len, out.ptr)
+        kor_rt_blake3(data.ptr, data.len, out.mutPtr())
     }
 }
 
-export func envIsSet(name: Str): bool {
+export func envIsSet(name: Str): bool uses { Env } {
     return raw {
         kor_rt_env_is_set(name.ptr, name.len)
     } != 0
 }
 
-export func nowMs(): i64 {
+export func nowMs(): i64 uses { Clock } {
     return raw {
         kor_rt_now_ms()
     }
 }
 
-export func cpuCount(): u32 {
+export func cpuCount(): u32 uses { Env } {
     return raw {
         kor_rt_cpu_count()
     }
 }
 
-// Sprint 40: env var VALUE copy (envIsSet only reports presence).
-// Writes up to out.len bytes into `out`, returns the copied byte
-// count, or -1 when the variable is unset.
 export raw @trust_effects(Env) extern "C" func kor_rt_env_get(
     namePtr: u8 ro*,
     nameLen: usize,
-    outPtr: u8 ro*,
+    outPtr: u8*,
     outCap: usize
 ): i32
 
-// Sprint 53: std.env runtime shims (JIT + AOT). argc/argv are Env
-// observations; cwd is Fs.Read. kor_rt_str_dup is the owned-string
-// allocation helper behind String.fromOwnedHeap.
 export raw @trust_effects(Env) extern "C" func kor_rt_argc(): usize
 
 export raw @trust_effects(Env) extern "C" func kor_rt_argv_len(idx: usize): usize
 
 export raw @trust_effects(Env) extern "C" func kor_rt_argv_copy(
     idx: usize,
-    dst: u8 ro*,
+    dst: u8*,
     cap: usize
 ): usize
 
 export raw @trust_effects(Fs.Read) extern "C" func kor_rt_cwd(
-    outPtr: u8 ro*,
+    outPtr: u8*,
     outCap: usize
 ): i64
 
-export raw extern "C" func kor_rt_str_dup(srcPtr: u8 ro*, srcLen: usize): u8*
+export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_str_dup(srcPtr: u8 ro*, srcLen: usize): u8*
 
-export meta const ENV_VALUE_CAP: usize = 64
-
-export func envCopy(name: Str, out: u8[]): i32 {
+export func envCopy(name: Str, inout out: u8[]): i32 uses { Env } {
+    if out.len == 0 {
+        return raw {
+            kor_rt_env_get(name.ptr, name.len, raw { ptrDangling<u8>() }, 0)
+        }
+    }
     return raw {
-        kor_rt_env_get(name.ptr, name.len, out.ptr, out.len)
+        kor_rt_env_get(name.ptr, name.len, out.mutPtr(), out.len)
     }
 }
 
-// Sprint 35: stdio shims for the native `kor1 lsp` JSON-RPC loop.
-// The pointer is declared ro* like blake3's outPtr: slice `.ptr`
-// projections are read-only in kor1's type system, and the runtime
-// fills exactly `cap` bytes (stdin) or reads `len` bytes (stdout).
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdin_read(ptr: u8 ro*, cap: usize): isize
-
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdout_write(ptr: u8 ro*, len: usize): i32
+export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdin_read(ptr: u8*, cap: usize): isize
 
 export func stdinRead(inout buf: u8[]): isize uses { Io.Console } {
     if buf.len == 0 {
         return 0
     }
     return raw {
-        kor_rt_stdin_read(buf.ptr, buf.len)
+        kor_rt_stdin_read(buf.mutPtr(), buf.len)
     }
 }
 

@@ -1495,7 +1495,8 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 161 after Sprint 58 (v0.1.3): std.alloc and std.list_sort joined
     // the std layer for the checked allocator policy and introsort.
     // 162 after Sprint 59 (v0.1.4): std.slice joined the std layer.
-    assert_eq!(ws_tokens.get(2), Some(&"162"), "{ws_stdout}");
+    // 166 after Sprint 60 (v0.1.5): the four sema.effects submodules joined.
+    assert_eq!(ws_tokens.get(2), Some(&"166"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1652,8 +1653,9 @@ fn checks_workspaces_with_kor1_sema() {
     // app.doc/app.lsp_snapshot joined for v0.0.9 kor doc + LSP v2;
     // 156 after the Sprint 57 v0.1.2 monolith split into focused modules;
     // 158 after Sprint 58 (v0.1.3): std.alloc and std.list_sort joined;
-    // 159 after Sprint 59 (v0.1.4): std.slice joined via std.list.)
-    assert_eq!(tokens.get(1), Some(&"159"), "{stdout}");
+    // 159 after Sprint 59 (v0.1.4): std.slice joined via std.list;
+    // 163 after Sprint 60 (v0.1.5): four sema.effects submodules joined.)
+    assert_eq!(tokens.get(1), Some(&"163"), "{stdout}");
     assert!(
         tokens
             .get(2)

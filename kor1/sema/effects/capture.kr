@@ -1,0 +1,611 @@
+@profile(.native)
+module sema.effects.capture
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.string { String }
+import std.interner { Interner }
+import syntax.kind { NodeKind, NO_NODE, SyntaxNode, TokKind, Token }
+import syntax.parser_core { tokIs, skipTrivia }
+import hir.types { HirItemKind }
+import sema.model {
+    GENK_EFFECTS,
+    SemaItem,
+    SemaProgram,
+    buildProgramIndices,
+    findLocalTopItem,
+    genDefaultMaskAt,
+    genKindAt,
+    itemWithFx
+}
+import sema.diag { SemaDiag, DiagKind }
+import sema.effects.mask {
+    EffectMask,
+    LegacyMask,
+    ParsedFxSet,
+    FXM_FS_READ,
+    FXM_DIAG,
+    FXM_UNTRUSTED,
+    FXM_PROP_OBSERVABILITY,
+    FXM_FXF_PURE,
+    FXM_FXF_HAS_USES,
+    FXM_FXF_TRUSTED,
+    FXM_FXF_PARAM_USES,
+    FXM_NO_ITEM,
+    appendUsize,
+    effectOfParts,
+    familyOfChannelId,
+    channelOfNameValue,
+    emptyParsedFxSet,
+    propByName
+}
+
+export struct DottedName {
+    export firstSym: u32
+    export secondSym: u32
+    export valid: bool
+}
+
+export struct CallTarget {
+    export nameSym: u32
+    export isDiag: bool
+}
+
+func triviaEndAt(toks: Token[], from: usize): usize {
+    let p: usize = from
+    skipTrivia(toks, inout p)
+    return p
+}
+
+func isNameTok(k: TokKind): bool => k == .Ident || k == .Keyword
+
+func lineOfTok(prog: SemaProgram, toks: Token[], tokIdx: usize): usize {
+    if tokIdx >= toks.len { return 1 }
+    const start: usize = toks[tokIdx].start
+    const pos = prog.fxNlPos.asSlice()
+    let lo: usize = 0
+    let hi: usize = pos.len
+    while lo < hi {
+        const mid: usize = (lo + hi) / 2
+        if pos[mid] < start { lo = mid + 1 } else { hi = mid }
+    }
+    return lo + 1
+}
+
+func labelOf(inout interner: Interner, prog: SemaProgram, itemIdx: u32, line: usize): u32 uses { Alloc.Heap } {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let s = String.new()
+    s.appendBytes(interner.resolve(it.nameSym))
+    s.appendBytes(" (")
+    if it.modIdx.toUsize() < prog.modules.len() {
+        s.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+    }
+    s.appendByte(b':')
+    appendUsize(inout s, line)
+    s.appendByte(b')')
+    return interner.intern(s.asStr())
+}
+
+func emitFxDiag(inout diags: List<SemaDiag>, kind: DiagKind, modSym: u32, subjectSym: u32, tokByte: usize) uses { Alloc.Heap } {
+    diags.push(SemaDiag { msgSym: 0, kind: kind, modSym: modSym, subjectSym: subjectSym, tokStart: tokByte, tokLen: 0 })
+}
+
+export func aliasMaskOf(prog: SemaProgram, nameSym: u32): EffectMask {
+    for i in 0..prog.fxAliasName.len() {
+        if prog.fxAliasName.asSlice()[i] == nameSym { return EffectMask.of(prog.fxAliasMask.asSlice()[i]) }
+    }
+    return EffectMask.none()
+}
+
+export func aliasExists(prog: SemaProgram, nameSym: u32): bool {
+    for i in 0..prog.fxAliasName.len() {
+        if prog.fxAliasName.asSlice()[i] == nameSym { return true }
+    }
+    return false
+}
+
+export func readDottedName(src: Str, toks: Token[], inout pos: usize, stop: usize): DottedName {
+    const limit = if stop < toks.len { stop } else { toks.len }
+    let p = triviaEndAt(toks, pos)
+    if p >= limit || !isNameTok(toks[p].kind) { return DottedName { firstSym: 0, secondSym: 0, valid: false } }
+    const first = toks[p].sym
+    p += 1
+    let second: u32 = 0
+    let segs: usize = 1
+    let valid = true
+    loop {
+        const d = triviaEndAt(toks, p)
+        if d >= limit || !tokIs(src, toks, d, ".") { break }
+        const a = triviaEndAt(toks, d + 1)
+        if a >= limit || !isNameTok(toks[a].kind) {
+            p = d + 1
+            valid = false
+            break
+        }
+        segs += 1
+        if segs == 2 { second = toks[a].sym } else { valid = false }
+        p = a + 1
+    }
+    pos = p
+    return DottedName { firstSym: first, secondSym: second, valid: valid }
+}
+
+export func parseDelimitedList(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>,
+    src: Str,
+    toks: Token[],
+    at: usize,
+    endTok: Str,
+    allowProps: bool,
+    allowAlias: bool,
+    modSym: u32
+): ParsedFxSet uses { Alloc.Heap } {
+    let out = emptyParsedFxSet()
+    let i = triviaEndAt(toks, at)
+    if allowAlias && (i >= toks.len || !tokIs(src, toks, i, "{")) {
+        if i < toks.len && isNameTok(toks[i].kind) {
+            const sym = toks[i].sym
+            if aliasExists(prog, sym) {
+                out.eff = aliasMaskOf(prog, sym)
+                out.empty = false
+                return out
+            }
+        }
+        out.bad = true
+        if i < toks.len && isNameTok(toks[i].kind) {
+            emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[i].sym, toks[i].start)
+        }
+        return out
+    }
+    let endStr = endTok
+    if i < toks.len && tokIs(src, toks, i, "{") {
+        i += 1
+        endStr = "}"
+    }
+    loop {
+        i = triviaEndAt(toks, i)
+        if i >= toks.len {
+            out.bad = true
+            break
+        }
+        if tokIs(src, toks, i, endStr) { break }
+        if tokIs(src, toks, i, ",") {
+            i += 1
+            continue
+        }
+        const nameTok: usize = i
+        const dn = readDottedName(src, toks, inout i, toks.len)
+        if dn.firstSym == 0 {
+            if i <= nameTok { i = nameTok + 1 }
+            continue
+        }
+        out.empty = false
+        let eff = EffectMask.none()
+        if dn.valid {
+            const second = if dn.secondSym != 0 { interner.resolve(dn.secondSym) } else { "" }
+            eff = effectOfParts(interner.resolve(dn.firstSym), second)
+        }
+        if !eff.isEmpty() {
+            out.eff = out.eff.union(eff)
+            continue
+        }
+        if allowProps && dn.secondSym == 0 {
+            const pm = propByName(interner.resolve(dn.firstSym))
+            if !pm.isEmpty() {
+                out.props = out.props.union(pm)
+                continue
+            }
+        }
+        out.bad = true
+        emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[nameTok].sym, toks[nameTok].start)
+    }
+    return out
+}
+
+func captureAliases(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.TypeAliasDecl || nd.firstTok >= toks.len || !tokIs(src, toks, nd.firstTok, "effects") { continue }
+        const modSym: u32 = 0
+        let i = triviaEndAt(toks, nd.firstTok + 1)
+        if i >= toks.len || !isNameTok(toks[i].kind) { continue }
+        const nameSym: u32 = toks[i].sym
+        i = triviaEndAt(toks, i + 1)
+        if i < toks.len && tokIs(src, toks, i, "=") { i += 1 }
+        if !propByName(interner.resolve(nameSym)).isEmpty() {
+            emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, nameSym, toks[nd.firstTok].start)
+            continue
+        }
+        const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i, "}", false, false, modSym)
+        if set.bad { continue }
+        let hit: usize = FXM_NO_ITEM.toUsize()
+        for ai in 0..prog.fxAliasName.len() {
+            if prog.fxAliasName.asSlice()[ai] == nameSym {
+                hit = ai
+                break
+            }
+        }
+        if hit == FXM_NO_ITEM.toUsize() {
+            prog.fxAliasName.push(nameSym)
+            prog.fxAliasMask.push(set.eff.bits)
+        } else {
+            const _ = prog.fxAliasMask.set(hit, set.eff.bits)
+        }
+    }
+}
+
+func captureModuleUses(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    if modIdx.toUsize() >= prog.fxModUses.len() { return }
+    const modSym: u32 = prog.modules.asSlice()[modIdx.toUsize()].modSym
+    for ni in 0..nodes.len {
+        const nd = nodes[ni]
+        if nd.kind != NodeKind.ModuleDecl { continue }
+        const end: usize = nd.firstTok + nd.tokCount
+        let i: usize = nd.firstTok
+        while i < end && i < toks.len {
+            if tokIs(src, toks, i, "uses") {
+                const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i + 1, "}", false, true, modSym)
+                if !set.bad { const _ = prog.fxModUses.set(modIdx.toUsize(), set.eff.bits) }
+                return
+            }
+            i += 1
+        }
+        return
+    }
+}
+
+export func resolveCalleeItem(prog: SemaProgram, nameSym: u32, preferMod: u32): u32 {
+    const local = findLocalTopItem(prog, preferMod, nameSym)
+    if local != FXM_NO_ITEM { return local }
+    if const hitE = prog.fxExternFirst.get(nameSym) { return hitE }
+    if const hitA = prog.fxNameFirst.get(nameSym) {
+        const itA = prog.items.asSlice()[hitA.toUsize()]
+        if itA.kind != HirItemKind.ExternFunc { return hitA }
+        return FXM_NO_ITEM
+    }
+    return FXM_NO_ITEM
+}
+
+func lastIdentSym(toks: Token[], node: SyntaxNode): u32 {
+    let i: usize = node.firstTok + node.tokCount
+    while i > node.firstTok {
+        i -= 1
+        if isNameTok(toks[i].kind) { return toks[i].sym }
+    }
+    return 0
+}
+
+func isDiagMember(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], calleeId: u32): bool {
+    const cn = nodes[calleeId.toUsize()]
+    if cn.kind != NodeKind.FieldExpr { return false }
+    const baseId: u32 = cn.firstChild
+    if baseId == NO_NODE || baseId.toUsize() >= nodes.len { return false }
+    const bn = nodes[baseId.toUsize()]
+    if bn.tokCount != 1 || bn.firstTok >= toks.len { return false }
+    if !strEq(interner.resolve(toks[bn.firstTok].sym), "diag") { return false }
+    const mname: Str = interner.resolve(lastIdentSym(toks, cn))
+    return strEq(mname, "warn") || strEq(mname, "warnOnce")
+}
+
+export func classifyCallExpr(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], callId: u32): CallTarget {
+    let out = CallTarget { nameSym: 0, isDiag: false }
+    if callId.toUsize() >= nodes.len { return out }
+    const nd = nodes[callId.toUsize()]
+    const calleeId = nd.firstChild
+    if calleeId == NO_NODE || calleeId.toUsize() >= nodes.len { return out }
+    const cn = nodes[calleeId.toUsize()]
+    if cn.kind == NodeKind.FieldExpr {
+        out.isDiag = isDiagMember(inout interner, src, toks, nodes, calleeId)
+        out.nameSym = lastIdentSym(toks, cn)
+        return out
+    }
+    if cn.tokCount == 1 && cn.firstTok < toks.len { out.nameSym = toks[cn.firstTok].sym }
+    return out
+}
+
+export func resolveExternEffect(item: SemaItem, strip: EffectMask): EffectMask {
+    if (item.fxFlags & FXM_FXF_HAS_USES) != 0 { return EffectMask.of(item.fxUses).without(strip) }
+    if item.declaredEff != 0 { return LegacyMask.of(item.declaredEff).toV2().without(strip) }
+    return EffectMask.of(FXM_UNTRUSTED).without(strip)
+}
+
+func captureItem(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], itemIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.cstNodeId == NO_NODE || it.cstNodeId.toUsize() >= nodes.len { return }
+    const dn = nodes[it.cstNodeId.toUsize()]
+    const declEnd: usize = dn.firstTok + dn.tokCount
+    const modSym: u32 = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+    const isExtern: bool = dn.kind == NodeKind.ExternFuncDecl
+    let mutFlags: u8 = it.fxFlags
+    let mutUses: u64 = it.fxUses
+    let mutForbids: u64 = it.fxForbids
+    let mutForbidsProp: u32 = it.fxForbidsProp
+    let pureIdx = dn.firstTok
+    while pureIdx < declEnd && pureIdx < toks.len {
+        if tokIs(src, toks, pureIdx, "pure") { mutFlags |= FXM_FXF_PURE }
+        if tokIs(src, toks, pureIdx, "func") { break }
+        pureIdx += 1
+    }
+    let child: u32 = dn.firstChild
+    while child != NO_NODE && child.toUsize() < nodes.len {
+        const cn = nodes[child.toUsize()]
+        if cn.kind == NodeKind.UsesClause && cn.firstTok < toks.len {
+            const isUses: bool = tokIs(src, toks, cn.firstTok, "uses")
+            if isUses {
+                const afterKw = triviaEndAt(toks, cn.firstTok + 1)
+                const braced: bool = afterKw < toks.len && tokIs(src, toks, afterKw, "{")
+                if !braced {
+                    const aliasSym: u32 = if afterKw < toks.len { toks[afterKw].sym } else { 0 }
+                    let gpi: i32 = -1
+                    const gitPre = prog.items.asSlice()[itemIdx.toUsize()]
+                    const gpPre = prog.genericParams.asSlice()
+                    for gz in 0..gitPre.genericCount {
+                        if gitPre.genericStart + gz < gpPre.len && gpPre[gitPre.genericStart + gz] == aliasSym {
+                            gpi = (gitPre.genericStart + gz).toI32()
+                        }
+                    }
+                    if gpi >= 0 && genKindAt(prog, gpi.toUsize()) == GENK_EFFECTS {
+                        mutUses = mutUses | genDefaultMaskAt(prog, gpi.toUsize())
+                        mutFlags |= FXM_FXF_HAS_USES | FXM_FXF_PARAM_USES
+                        child = cn.nextSibling
+                        continue
+                    }
+                    if !aliasExists(prog, aliasSym) {
+                        child = cn.nextSibling
+                        continue
+                    }
+                }
+            }
+            const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, cn.firstTok + 1, "}",!isUses, true, modSym)
+            if isUses {
+                if set.empty && !set.bad {
+                    emitFxDiag(inout diags, .EmptyUsesForbidden, modSym, it.nameSym, toks[dn.firstTok].start)
+                }
+                if !set.bad {
+                    mutUses = set.eff.bits
+                    mutFlags |= FXM_FXF_HAS_USES
+                }
+            } else if !set.bad {
+                mutForbids |= set.eff.bits
+                mutForbidsProp |= set.props.bits
+            }
+        }
+        child = cn.nextSibling
+    }
+    if (mutFlags & FXM_FXF_PURE) != 0 && (mutFlags & FXM_FXF_HAS_USES) != 0 {
+        emitFxDiag(inout diags, .EmptyUsesForbidden, modSym, it.nameSym, toks[dn.firstTok].start)
+    }
+    let tj: usize = dn.firstTok
+    while tj + 1 < declEnd && tj + 1 < toks.len {
+        if tokIs(src, toks, tj, "@") && tokIs(src, toks, tj + 1, "trust_effects") {
+            if isExtern {
+                const k = triviaEndAt(toks, tj + 2)
+                if k < toks.len && tokIs(src, toks, k, "(") {
+                    const set2 = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, k + 1, ")", false, false, modSym)
+                    if !set2.bad {
+                        mutUses = set2.eff.bits
+                        mutFlags |= FXM_FXF_HAS_USES | FXM_FXF_TRUSTED
+                    }
+                }
+            } else {
+                emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, it.nameSym, toks[tj].start)
+            }
+            break
+        }
+        tj += 1
+    }
+    const updated = itemWithFx(it, mutUses, mutForbids, mutForbidsProp, mutFlags)
+    const _ = prog.items.set(itemIdx.toUsize(), updated)
+    const label: u32 = labelOf(inout interner, prog, itemIdx, lineOfTok(prog, toks, dn.firstTok))
+    if itemIdx.toUsize() < prog.fxItemLabel.len() {
+        const _ = prog.fxItemLabel.set(itemIdx.toUsize(), label)
+    }
+}
+
+export func withFamilyAt(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], withId: u32): EffectMask {
+    const n = nodes[withId.toUsize()]
+    let out = EffectMask.none()
+    let i = n.firstTok + 1
+    const stop = n.firstTok + n.tokCount
+    while i < stop && i < toks.len {
+        if toks[i].kind == .Ident {
+            let eq = i + 1
+            skipTrivia(toks, inout eq)
+            if eq < stop && tokIs(src, toks, eq, "=") {
+                out = out.union(familyOfChannelId(channelOfNameValue(interner.resolve(toks[i].sym))))
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+export func withStripAt(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], callId: u32): EffectMask {
+    let out = EffectMask.none()
+    let cur = callId
+    while cur != NO_NODE && cur.toUsize() < nodes.len {
+        const p = nodes[cur.toUsize()].parent
+        if p == NO_NODE || p.toUsize() >= nodes.len { break }
+        if nodes[p.toUsize()].kind == NodeKind.WithStmt && nodes[cur.toUsize()].kind == NodeKind.Block {
+            out = out.union(withFamilyAt(inout interner, src, toks, nodes, p))
+        }
+        cur = p
+    }
+    return out
+}
+
+export func withImplUses(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], withId: u32): EffectMask {
+    let out = EffectMask.none()
+    const wnode = nodes[withId.toUsize()]
+    let ch = wnode.firstChild
+    while ch != NO_NODE && ch.toUsize() < nodes.len {
+        const cn = nodes[ch.toUsize()]
+        if cn.kind == NodeKind.WithBinding && cn.firstTok < toks.len && toks[cn.firstTok].kind == .Ident && tokIs(src, toks, cn.firstTok, "fs") {
+            const eid = cn.firstChild
+            if eid != NO_NODE && eid.toUsize() < nodes.len {
+                const en = nodes[eid.toUsize()]
+                const stop = en.firstTok + en.tokCount
+                let isOs = false
+                let isPure = false
+                let ti = en.firstTok
+                while ti < stop && ti < toks.len {
+                    if toks[ti].kind == .Ident || toks[ti].kind == .Keyword {
+                        if tokIs(src, toks, ti, "readOnly") || tokIs(src, toks, ti, "DirReadOnly") { isOs = true }
+                        if tokIs(src, toks, ti, "MemFs") { isPure = true }
+                    }
+                    ti += 1
+                }
+                if isOs && !isPure { out = out.union(EffectMask.of(FXM_FS_READ)) }
+            }
+        }
+        ch = cn.nextSibling
+    }
+    return out
+}
+
+func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], itemIdx: u32, hasWith: bool, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.cstNodeId == NO_NODE || it.cstNodeId.toUsize() >= nodes.len { return }
+    const dn = nodes[it.cstNodeId.toUsize()]
+    let root: u32 = NO_NODE
+    let ch0: u32 = dn.firstChild
+    while ch0 != NO_NODE && ch0.toUsize() < nodes.len {
+        const cn2 = nodes[ch0.toUsize()]
+        if cn2.kind == NodeKind.Block || cn2.kind == NodeKind.ArrowBody {
+            root = ch0
+            break
+        }
+        ch0 = cn2.nextSibling
+    }
+    if root == NO_NODE { return }
+    let mutDirect = EffectMask.of(prog.fxDirect.asSlice()[itemIdx.toUsize()])
+    let stack = List<u32>.new()
+    stack.push(root)
+    while stack.len() > 0 {
+        const top: usize = stack.len() - 1
+        const nid: u32 = stack.asSlice()[top]
+        stack.truncate(top)
+        if nid.toUsize() >= nodes.len { continue }
+        const nd = nodes[nid.toUsize()]
+        if nd.kind == NodeKind.ClosureExpr { continue }
+        if nd.kind == NodeKind.WithStmt {
+            mutDirect = mutDirect.union(withImplUses(inout interner, src, toks, nodes, nid))
+        }
+        if nd.kind == NodeKind.CallExpr {
+            const callStrip = if hasWith { withStripAt(inout interner, src, toks, nodes, nid) } else { EffectMask.none() }
+            const target = classifyCallExpr(inout interner, src, toks, nodes, nid)
+            if target.isDiag {
+                mutDirect = mutDirect.union(EffectMask.of(FXM_DIAG).without(callStrip))
+            } else if target.nameSym != 0 {
+                const nm: Str = interner.resolve(target.nameSym)
+                if strEq(nm, "dbg") {
+                    if (it.fxForbidsProp & FXM_PROP_OBSERVABILITY) != 0 || (it.fxForbids & FXM_DIAG) != 0 {
+                        const modSym: u32 = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+                        const calleeId = nd.firstChild
+                        let tokByte: usize = 0
+                        if calleeId != NO_NODE && calleeId.toUsize() < nodes.len && nodes[calleeId.toUsize()].firstTok < toks.len {
+                            tokByte = toks[nodes[calleeId.toUsize()].firstTok].start
+                        }
+                        emitFxDiag(inout diags, .EffectPropertyForbidden, modSym, target.nameSym, tokByte)
+                    }
+                } else {
+                    const calleeIdx: u32 = resolveCalleeItem(prog, target.nameSym, it.modIdx)
+                    if calleeIdx != FXM_NO_ITEM {
+                        const calleeIt = prog.items.asSlice()[calleeIdx.toUsize()]
+                        if calleeIt.kind == HirItemKind.ExternFunc {
+                            mutDirect = mutDirect.union(resolveExternEffect(calleeIt, callStrip))
+                        } else {
+                            const calleeId = nd.firstChild
+                            const tokIdx = if calleeId != NO_NODE && calleeId.toUsize() < nodes.len { nodes[calleeId.toUsize()].firstTok } else { 0 }
+                            const tokByte = if tokIdx < toks.len { toks[tokIdx].start } else { 0 }
+                            prog.fxEdgeFrom.push(itemIdx)
+                            prog.fxEdgeTo.push(calleeIdx)
+                            prog.fxEdgeTok.push(tokByte)
+                            prog.fxEdgeLabel.push(lineOfTok(prog, toks, tokIdx).toU32())
+                            prog.fxEdgeStrip.push(callStrip.bits)
+                            if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (it.fxFlags & FXM_FXF_PARAM_USES) == 0 {
+                                mutDirect = mutDirect.union(EffectMask.of(calleeIt.fxUses).without(callStrip))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch2: u32 = nd.firstChild
+        while ch2 != NO_NODE && ch2.toUsize() < nodes.len {
+            stack.push(ch2)
+            ch2 = nodes[ch2.toUsize()].nextSibling
+        }
+    }
+    const _ = prog.fxDirect.set(itemIdx.toUsize(), mutDirect.bits)
+}
+
+func refreshNewlines(inout prog: SemaProgram, src: Str) {
+    prog.fxNlPos.truncate(0)
+    for bi in 0..src.len {
+        if src.bytes[bi] == b'\n' { prog.fxNlPos.push(bi) }
+    }
+}
+
+export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    prog.fxInferred.clear()
+    if prog.fxDirect.len() == 0 {
+        buildProgramIndices(inout prog)
+        for i in 0..prog.items.len() {
+            prog.fxDirect.push(0)
+            prog.fxItemLabel.push(0)
+        }
+        for i in 0..prog.items.len() {
+            const itm = prog.items.asSlice()[i]
+            if itm.nameSym != 0 {
+                if prog.fxNameFirst.get(itm.nameSym) == none { const _ = prog.fxNameFirst.insert(itm.nameSym, i.toU32()) }
+                if itm.kind == HirItemKind.ExternFunc && prog.fxExternFirst.get(itm.nameSym) == none {
+                    const _ = prog.fxExternFirst.insert(itm.nameSym, i.toU32())
+                }
+            }
+        }
+    }
+    if prog.fxModUses.len() == 0 {
+        for i in 0..prog.modules.len() { prog.fxModUses.push(0) }
+    }
+    refreshNewlines(inout prog, src)
+    captureAliases(inout prog, src, toks, nodes, inout interner, inout diags)
+    captureModuleUses(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+    if modIdx.toUsize() >= prog.modules.len() { return }
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    const end: usize = if mm.itemStart + mm.itemCount > prog.items.len() { prog.items.len() } else { mm.itemStart + mm.itemCount }
+    for ii in mm.itemStart..end {
+        const it = prog.items.asSlice()[ii]
+        if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
+            captureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+        }
+    }
+}
+
+export func captureModuleBodies(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    prog.fxInferred.clear()
+    if modIdx.toUsize() >= prog.modules.len() || prog.fxDirect.len() == 0 { return }
+    refreshNewlines(inout prog, src)
+    const mm = prog.modules.asSlice()[modIdx.toUsize()]
+    const end: usize = if mm.itemStart + mm.itemCount > prog.items.len() { prog.items.len() } else { mm.itemStart + mm.itemCount }
+    let hasWith = false
+    for ni in 0..nodes.len {
+        if nodes[ni].kind == NodeKind.WithStmt {
+            hasWith = true
+            break
+        }
+    }
+    for ii in mm.itemStart..end {
+        const it = prog.items.asSlice()[ii]
+        if it.kind == HirItemKind.Func {
+            walkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
+        }
+    }
+}
+
+export func captureModule(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    captureModuleDecls(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+    captureModuleBodies(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+}

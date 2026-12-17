@@ -1,0 +1,464 @@
+@profile(.native)
+module sema.effects.gates
+
+import std.str { Str, startsWith, strEq }
+import std.list { List }
+import std.string { String }
+import std.interner { Interner }
+import syntax.kind { NodeKind, NO_NODE, SyntaxNode, Token }
+import hir.types { HirItemKind, Visibility }
+import sema.model { SemaProgram }
+import sema.diag { SemaDiag, DiagKind }
+import sema.effects.mask {
+    EffectMask,
+    PropMask,
+    LegacyMask,
+    FXM_DIAG,
+    FXM_FXF_PURE,
+    FXM_FXF_HAS_USES,
+    FXM_FXF_PARAM_USES,
+    FXM_NO_ITEM,
+    FXM_ALLOC_HEAP,
+    FXM_ALLOC_FRAME,
+    FXM_FS_READ,
+    FXM_FS_WRITE,
+    FXM_NET_CONNECT,
+    FXM_NET_LISTEN,
+    FXM_IO_CONSOLE,
+    FXM_CLOCK,
+    FXM_RAND,
+    FXM_ENV,
+    FXM_SPAWN,
+    FXM_SUSPEND,
+    FXM_FOREIGN,
+    FXM_PROP_BLOCKING,
+    FXM_PROP_UNBOUNDED,
+    FXM_PROP_NONDETERMINISTIC,
+    FXM_PROP_OBSERVABILITY,
+    effectNameOfBit,
+    propTextOfBit,
+    propsOf
+}
+import sema.effects.capture {
+    CallTarget,
+    classifyCallExpr,
+    resolveCalleeItem,
+    resolveExternEffect,
+    withImplUses,
+    withStripAt
+}
+import sema.effects.graph {
+    buildChain,
+    ensureInferred,
+    quoteName
+}
+
+export struct FxViolation {
+    export bit: EffectMask
+    export propBit: PropMask
+    export propMode: bool
+    export present: bool
+}
+
+export func pickViolation(
+    actual: EffectMask,
+    forbEff: EffectMask,
+    forbProp: PropMask
+): FxViolation {
+    const propBad = propsOf(actual).bits & forbProp.bits
+    if propBad != 0 {
+        const pbit = PropMask.of(propBad).lowestBit()
+        const bit = actual.firstForProp(pbit)
+        if !bit.isEmpty() {
+            return FxViolation {
+                bit: bit,
+                propBit: pbit,
+                propMode: true,
+                present: true
+            }
+        }
+    }
+    const effBad = actual.bits & forbEff.bits
+    if effBad != 0 {
+        const bit = EffectMask.of(effBad).lowestBit()
+        return FxViolation {
+            bit: bit,
+            propBit: PropMask.none(),
+            propMode: false,
+            present: true
+        }
+    }
+    return FxViolation {
+        bit: EffectMask.none(),
+        propBit: PropMask.none(),
+        propMode: false,
+        present: false
+    }
+}
+
+func emitChainDiag(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>,
+    kind: DiagKind,
+    modSym: u32,
+    subjectSym: u32,
+    tokStart: usize,
+    fromIdx: u32,
+    v: FxViolation,
+    firstLine: String
+) uses { Alloc.Heap } {
+    const chain = buildChain(
+        inout prog,
+        inout interner,
+        fromIdx,
+        v.bit,
+        v.propBit,
+        v.propMode,
+        firstLine
+    )
+    diags.push(SemaDiag {
+            msgSym: chain,
+            kind: kind,
+            modSym: modSym,
+            subjectSym: subjectSym,
+            tokStart: tokStart,
+            tokLen: 0
+        })
+}
+
+export func closureBodyMask(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    cloNodeId: u32,
+    inout interner: Interner
+): EffectMask uses { Alloc.Heap } {
+    if prog.fxDirect.len() == 0 || cloNodeId == NO_NODE || cloNodeId.toUsize() >= nodes.len {
+        return EffectMask.none()
+    }
+    ensureInferred(inout prog)
+    let bits = EffectMask.none()
+    let stack = List<u32>.new()
+    stack.push(cloNodeId)
+    while stack.len() > 0 {
+        const top = stack.len() - 1
+        const nid = stack.asSlice()[top]
+        stack.truncate(top)
+        if nid == NO_NODE || nid.toUsize() >= nodes.len {
+            continue
+        }
+        const nd = nodes[nid.toUsize()]
+        if nid != cloNodeId && nd.kind == NodeKind.ClosureExpr {
+            continue
+        }
+        if nd.kind == NodeKind.WithStmt {
+            bits = bits.union(withImplUses(inout interner, src, toks, nodes, nid))
+        }
+        if nd.kind == NodeKind.CallExpr {
+            const callStrip = withStripAt(inout interner, src, toks, nodes, nid)
+            const target = classifyCallExpr(inout interner, src, toks, nodes, nid)
+            if target.isDiag {
+                bits = bits.union(EffectMask.of(FXM_DIAG).without(callStrip))
+            } else if target.nameSym != 0 && !strEq(interner.resolve(target.nameSym), "dbg") {
+                const ci = resolveCalleeItem(prog, target.nameSym, modIdx)
+                if ci != FXM_NO_ITEM {
+                    const cit = prog.items.asSlice()[ci.toUsize()]
+                    if cit.kind == HirItemKind.ExternFunc {
+                        bits = bits.union(resolveExternEffect(cit, callStrip))
+                    } else if ci.toUsize() < prog.fxInferred.len() {
+                        const inf = prog.fxInferred.asSlice()[ci.toUsize()]
+                        bits = bits.union(
+                            EffectMask.of(inf).union(EffectMask.of(cit.fxUses)).without(callStrip)
+                        )
+                    }
+                }
+            }
+        }
+        let ch = nd.firstChild
+        while ch != NO_NODE && ch.toUsize() < nodes.len {
+            stack.push(ch)
+            ch = nodes[ch.toUsize()].nextSibling
+        }
+    }
+    return bits
+}
+
+export func polyImplForbidMessage(
+    inout prog: SemaProgram,
+    concreteItem: u32,
+    ifaceItem: u32,
+    forbMask: u64,
+    forbProp: u32,
+    inout interner: Interner
+): u32 uses { Alloc.Heap } {
+    if concreteItem.toUsize() >= prog.items.len() || ifaceItem.toUsize() >= prog.items.len() {
+        return 0
+    }
+    if forbMask == 0 && forbProp == 0 {
+        return 0
+    }
+    ensureInferred(inout prog)
+    const forbEff = EffectMask.of(forbMask)
+    const forbProps = PropMask.of(forbProp)
+    const items = prog.items.asSlice()
+    for i in 0..items.len {
+        const im = items[i]
+        if im.ownerItemIdx != concreteItem || im.kind != HirItemKind.Func {
+            continue
+        }
+        const cit = items[i]
+        let bits = EffectMask.of(prog.fxInferred.asSlice()[i])
+        bits = bits.union(EffectMask.of(cit.fxUses))
+        bits = bits.union(LegacyMask.of(cit.declaredEff).toV2())
+        if bits.isEmpty() {
+            continue
+        }
+        const v = pickViolation(bits, forbEff, forbProps)
+        if !v.present {
+            continue
+        }
+        let s = String.new()
+        s.appendBytes("poly '")
+        s.appendBytes(interner.resolve(items[ifaceItem.toUsize()].nameSym))
+        s.appendBytes("' forbids '")
+        s.appendBytes(if v.propMode {
+                propTextOfBit(v.propBit)
+            } else {
+                effectNameOfBit(v.bit)
+            })
+        s.appendBytes("', but implementation '")
+        s.appendBytes(interner.resolve(items[concreteItem.toUsize()].nameSym))
+        s.appendBytes("' uses '")
+        s.appendBytes(effectNameOfBit(v.bit))
+        s.appendByte(b'\'')
+        return buildChain(inout prog, inout interner, i.toU32(), v.bit, v.propBit, v.propMode, s)
+    }
+    return 0
+}
+
+export func runStaticGates(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const n: usize = prog.items.len()
+    if prog.fxDirect.len() == 0 || n == 0 {
+        return
+    }
+    ensureInferred(inout prog)
+    for i in 0..n {
+        const it = prog.items.asSlice()[i]
+        if it.kind != HirItemKind.Func {
+            continue
+        }
+        const inf = EffectMask.of(prog.fxInferred.asSlice()[i])
+        const modSym: u32 = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+        if (it.fxFlags & FXM_FXF_PURE) != 0 && !inf.isEmpty() {
+            const bit = inf.lowestBit()
+            let fl = quoteName(inout interner, prog, i.toU32())
+            fl.appendBytes(" is pure, but its transitive call graph uses '")
+            fl.appendBytes(effectNameOfBit(bit))
+            fl.appendByte(b'\'')
+            const v = FxViolation {
+                bit: bit,
+                propBit: PropMask.none(),
+                propMode: false,
+                present: true
+            }
+            emitChainDiag(
+                inout prog,
+                inout interner,
+                inout diags,
+                .EffectPropertyForbidden,
+                modSym,
+                it.nameSym,
+                it.tokStart,
+                i.toU32(),
+                v,
+                fl
+            )
+        }
+        const v2 = pickViolation(
+            inf,
+            EffectMask.of(it.fxForbids),
+            PropMask.of(it.fxForbidsProp)
+        )
+        if v2.present {
+            let fl2 = quoteName(inout interner, prog, i.toU32())
+            fl2.appendBytes(" forbids '")
+            fl2.appendBytes(if v2.propMode {
+                    propTextOfBit(v2.propBit)
+                } else {
+                    effectNameOfBit(v2.bit)
+                })
+            fl2.appendBytes("', but its transitive call graph uses '")
+            fl2.appendBytes(effectNameOfBit(v2.bit))
+            fl2.appendByte(b'\'')
+            emitChainDiag(
+                inout prog,
+                inout interner,
+                inout diags,
+                .EffectPropertyForbidden,
+                modSym,
+                it.nameSym,
+                it.tokStart,
+                i.toU32(),
+                v2,
+                fl2
+            )
+        }
+        const hasUses: bool = (it.fxFlags & FXM_FXF_HAS_USES) != 0
+        const isExport: bool = it.vis == Visibility.Export
+        const modCeiling: u64 = if it.modIdx.toUsize() < prog.fxModUses.len() {
+            prog.fxModUses.asSlice()[it.modIdx.toUsize()]
+        } else {
+            0
+        }
+        if hasUses || (isExport && modCeiling != 0) {
+            const ceiling: u64 = if hasUses {
+                it.fxUses
+            } else {
+                modCeiling
+            }
+            const allowMask = EffectMask.of(ceiling | FXM_DIAG)
+            const excess = inf.without(allowMask)
+            if !excess.isEmpty() {
+                const bit4 = excess.lowestBit()
+                let fl4 = String.new()
+                fl4.appendByte(b'\'')
+                fl4.appendBytes(interner.resolve(it.nameSym))
+                fl4.appendBytes("' expands effects beyond its declared ceiling; transitive call graph uses '")
+                fl4.appendBytes(effectNameOfBit(bit4))
+                fl4.appendByte(b'\'')
+                const v4 = FxViolation {
+                    bit: bit4,
+                    propBit: PropMask.none(),
+                    propMode: false,
+                    present: true
+                }
+                emitChainDiag(
+                    inout prog,
+                    inout interner,
+                    inout diags,
+                    .PublicEffectExpansion,
+                    modSym,
+                    it.nameSym,
+                    it.tokStart,
+                    i.toU32(),
+                    v4,
+                    fl4
+                )
+            }
+        }
+    }
+}
+
+export func packageEffectCeilOf(name: Str): u64 => switch name {
+    "-Alloc" => FXM_ALLOC_HEAP
+    "-Alloc.Heap" => FXM_ALLOC_HEAP
+    "-Alloc.Frame" => FXM_ALLOC_FRAME
+    "-Fs" => FXM_FS_READ | FXM_FS_WRITE
+    "-Fs.Read" => FXM_FS_READ
+    "-Fs.Write" => FXM_FS_WRITE
+    "-Net" => FXM_NET_CONNECT | FXM_NET_LISTEN
+    "-Net.Connect" => FXM_NET_CONNECT
+    "-Net.Listen" => FXM_NET_LISTEN
+    "-Io" => FXM_IO_CONSOLE
+    "-Io.Console" => FXM_IO_CONSOLE
+    "-Clock" => FXM_CLOCK
+    "-Rand" => FXM_RAND
+    "-Env" => FXM_ENV
+    "-Thread" => FXM_SPAWN
+    "-Spawn" => FXM_SPAWN
+    "-Suspend" => FXM_SUSPEND
+    "-Foreign" => FXM_FOREIGN
+    _ => 0
+}
+
+export func packagePropCeilOf(name: Str): u32 => switch name {
+    "-Blocking" => FXM_PROP_BLOCKING
+    "-Unbounded" => FXM_PROP_UNBOUNDED
+    "-Nondeterministic" => FXM_PROP_NONDETERMINISTIC
+    "-Observability" => FXM_PROP_OBSERVABILITY
+    _ => 0
+}
+
+func modMatchesPkg(modName: Str, pkgName: Str): bool {
+    if pkgName.len == 0 || !startsWith(modName, pkgName) {
+        return false
+    }
+    if modName.len == pkgName.len {
+        return true
+    }
+    return modName[pkgName.len] == b'.'
+}
+
+export func checkPackageCeilings(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    pkgNames: u32[],
+    pkgCeilEff: u64[],
+    pkgCeilProp: u32[],
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if pkgNames.len == 0 || prog.fxDirect.len() == 0 || prog.items.len() == 0 {
+        return
+    }
+    ensureInferred(inout prog)
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.kind != HirItemKind.Func || it.modIdx.toUsize() >= mods.len {
+            continue
+        }
+        const modName = interner.resolve(mods[it.modIdx.toUsize()].modSym)
+        for pi in 0..pkgNames.len {
+            if pi >= pkgCeilEff.len || pi >= pkgCeilProp.len {
+                continue
+            }
+            const pname = interner.resolve(pkgNames[pi])
+            if !modMatchesPkg(modName, pname) {
+                continue
+            }
+            const bits = EffectMask.of(prog.fxInferred.asSlice()[i])
+            const v = pickViolation(
+                bits,
+                EffectMask.of(pkgCeilEff[pi]),
+                PropMask.of(pkgCeilProp[pi])
+            )
+            if !v.present {
+                continue
+            }
+            let fl = String.new()
+            fl.appendBytes("dependency package '")
+            fl.appendBytes(pname)
+            fl.appendBytes("' exceeds ceiling: '")
+            fl.appendBytes(interner.resolve(it.nameSym))
+            fl.appendBytes("' transitively uses '")
+            fl.appendBytes(effectNameOfBit(v.bit))
+            fl.appendByte(b'\'')
+            if v.propMode {
+                fl.appendBytes(" [property: ")
+                fl.appendBytes(propTextOfBit(v.propBit))
+                fl.appendByte(b']')
+            }
+            emitChainDiag(
+                inout prog,
+                inout interner,
+                inout diags,
+                .CeilingViolation,
+                mods[it.modIdx.toUsize()].modSym,
+                it.nameSym,
+                it.tokStart,
+                i.toU32(),
+                v,
+                fl
+            )
+            break
+        }
+    }
+}

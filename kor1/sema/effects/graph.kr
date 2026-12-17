@@ -1,0 +1,362 @@
+@profile(.native)
+module sema.effects.graph
+
+import std.str { Str }
+import std.list { List }
+import std.string { String }
+import std.interner { Interner }
+import hir.types { HirItemKind }
+import sema.model { SemaProgram }
+import sema.effects.mask {
+    EffectMask,
+    PropMask,
+    LegacyMask,
+    FXM_FXF_PARAM_USES,
+    FXM_NO_ITEM,
+    appendUsize,
+    effectNameOfBit,
+    propTextOfBit,
+    propsOf
+}
+
+// Compressed sparse row call graph: outgoing adjacency powers the causal
+// chain BFS and incoming adjacency powers the backward worklist fixpoint.
+// Edge labels live in the CSR rows so path rendering is O(1) per hop.
+export class FxGraph {
+    export n: usize
+    export outStart: List<usize>
+    export outTo: List<u32>
+    export outStrip: List<EffectMask>
+    export outLabel: List<u32>
+    export inStart: List<usize>
+    export inFrom: List<u32>
+    export inStrip: List<EffectMask>
+}
+
+export func buildFxGraph(prog: SemaProgram): FxGraph uses { Alloc.Heap } {
+    const n: usize = prog.items.len()
+    const m: usize = prog.fxEdgeFrom.len()
+    let outStart = List<usize>.withCapacity(n + 1)
+    outStart.fillBytes(n + 1, 0)
+    let inStart = List<usize>.withCapacity(n + 1)
+    inStart.fillBytes(n + 1, 0)
+    for ei in 0..m {
+        const f: u32 = prog.fxEdgeFrom.asSlice()[ei]
+        const t: u32 = prog.fxEdgeTo.asSlice()[ei]
+        if f.toUsize() >= n || t.toUsize() >= n {
+            continue
+        }
+        const of = outStart.asSlice()[f.toUsize() + 1] + 1
+        const _ = outStart.set(f.toUsize() + 1, of)
+        const it = inStart.asSlice()[t.toUsize() + 1] + 1
+        const _ = inStart.set(t.toUsize() + 1, it)
+    }
+    for i in 1..n + 1 {
+        const so = outStart.asSlice()[i - 1] + outStart.asSlice()[i]
+        const _ = outStart.set(i, so)
+        const si = inStart.asSlice()[i - 1] + inStart.asSlice()[i]
+        const _ = inStart.set(i, si)
+    }
+    let outTo = List<u32>.withCapacity(m)
+    outTo.fillBytes(m, 0)
+    let outLabel = List<u32>.withCapacity(m)
+    outLabel.fillBytes(m, 0)
+    let outStrip = List<EffectMask>.withCapacity(m)
+    for _i in 0..m {
+        outStrip.push(EffectMask.none())
+    }
+    let inFrom = List<u32>.withCapacity(m)
+    inFrom.fillBytes(m, 0)
+    let inStrip = List<EffectMask>.withCapacity(m)
+    for _i in 0..m {
+        inStrip.push(EffectMask.none())
+    }
+    let curOut = List<usize>.withCapacity(n)
+    curOut.fillBytes(n, 0)
+    let curIn = List<usize>.withCapacity(n)
+    curIn.fillBytes(n, 0)
+    for i in 0..n {
+        const _ = curOut.set(i, outStart.asSlice()[i])
+        const _ = curIn.set(i, inStart.asSlice()[i])
+    }
+    for ei in 0..m {
+        const f: u32 = prog.fxEdgeFrom.asSlice()[ei]
+        const t: u32 = prog.fxEdgeTo.asSlice()[ei]
+        if f.toUsize() >= n || t.toUsize() >= n {
+            continue
+        }
+        const strip: EffectMask = if ei < prog.fxEdgeStrip.len() {
+            EffectMask.of(prog.fxEdgeStrip.asSlice()[ei])
+        } else {
+            EffectMask.none()
+        }
+        const label: u32 = if ei < prog.fxEdgeLabel.len() {
+            prog.fxEdgeLabel.asSlice()[ei]
+        } else {
+            0
+        }
+        const opos = curOut.asSlice()[f.toUsize()]
+        const _ = outTo.set(opos, t)
+        const _ = outStrip.set(opos, strip)
+        const _ = outLabel.set(opos, label)
+        const _ = curOut.set(f.toUsize(), opos + 1)
+        const ipos = curIn.asSlice()[t.toUsize()]
+        const _ = inFrom.set(ipos, f)
+        const _ = inStrip.set(ipos, strip)
+        const _ = curIn.set(t.toUsize(), ipos + 1)
+    }
+    return FxGraph {
+        n: n,
+        outStart: move outStart,
+        outTo: move outTo,
+        outStrip: move outStrip,
+        outLabel: move outLabel,
+        inStart: move inStart,
+        inFrom: move inFrom,
+        inStrip: move inStrip
+    }
+}
+
+export func leafBits(prog: SemaProgram, idx: u32): EffectMask {
+    if idx.toUsize() >= prog.fxDirect.len() || idx.toUsize() >= prog.items.len() {
+        return EffectMask.none()
+    }
+    const it = prog.items.asSlice()[idx.toUsize()]
+    let bits = EffectMask.of(prog.fxDirect.asSlice()[idx.toUsize()]).union(
+        LegacyMask.of(it.declaredEff).toV2()
+    )
+    if (it.fxFlags & FXM_FXF_PARAM_USES) != 0 {
+        bits = bits.union(EffectMask.of(it.fxUses))
+    }
+    return bits
+}
+
+export func ensureInferred(inout prog: SemaProgram) uses { Alloc.Heap } {
+    const n: usize = prog.items.len()
+    if n == 0 || prog.fxDirect.len() == 0 {
+        return
+    }
+    if prog.fxInferred.len() == n {
+        return
+    }
+    prog.fxInferred.clear()
+    for i in 0..n {
+        prog.fxInferred.push(leafBits(prog, i.toU32()).bits)
+    }
+    const g = buildFxGraph(prog)
+    const cap: usize = n + 1
+    let ring = List<u32>.withCapacity(cap)
+    ring.fillBytes(cap, 0)
+    let inQueue = List<u8>.withCapacity(n)
+    inQueue.fillBytes(n, 0)
+    let head: usize = 0
+    let tail: usize = 0
+    let qcount: usize = 0
+    for i in 0..n {
+        if prog.fxInferred.asSlice()[i] != 0 {
+            const _ = inQueue.set(i, 1)
+            const _ = ring.set(tail, i.toU32())
+            tail = (tail + 1) % cap
+            qcount += 1
+        }
+    }
+    while qcount > 0 {
+        const t: u32 = ring.asSlice()[head]
+        head = (head + 1) % cap
+        qcount -= 1
+        const _ = inQueue.set(t.toUsize(), 0)
+        const tBits = EffectMask.of(prog.fxInferred.asSlice()[t.toUsize()])
+        const start = g.inStart.asSlice()[t.toUsize()]
+        const stop = g.inStart.asSlice()[t.toUsize() + 1]
+        for pos in start..stop {
+            const f: u32 = g.inFrom.asSlice()[pos]
+            const contrib = tBits.without(g.inStrip.asSlice()[pos])
+            if contrib.isEmpty() {
+                continue
+            }
+            const before = EffectMask.of(prog.fxInferred.asSlice()[f.toUsize()])
+            const after = before.union(contrib)
+            if after.bits != before.bits {
+                const _ = prog.fxInferred.set(f.toUsize(), after.bits)
+                if inQueue.asSlice()[f.toUsize()] == 0 {
+                    const _ = inQueue.set(f.toUsize(), 1)
+                    const _ = ring.set(tail, f)
+                    tail = (tail + 1) % cap
+                    qcount += 1
+                }
+            }
+        }
+    }
+}
+
+export func computeInferred(inout prog: SemaProgram): List<u64> uses { Alloc.Heap } {
+    let out = List<u64>.new()
+    if prog.items.len() == 0 || prog.fxDirect.len() == 0 {
+        return out
+    }
+    ensureInferred(inout prog)
+    out.appendSlice(prog.fxInferred.asSlice())
+    return move out
+}
+
+export func appendEdgeLabel(
+    inout out: String,
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    line: u32
+) uses { Alloc.Heap } {
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    out.appendBytes(interner.resolve(it.nameSym))
+    out.appendBytes(" (")
+    if it.modIdx.toUsize() < prog.modules.len() {
+        out.appendBytes(interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym))
+    }
+    out.appendByte(b':')
+    appendUsize(inout out, line.toUsize())
+    out.appendByte(b')')
+}
+
+export func quoteName(
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32
+): String uses { Alloc.Heap } {
+    let s = String.new()
+    s.appendByte(b'\'')
+    s.appendBytes(interner.resolve(prog.items.asSlice()[itemIdx.toUsize()].nameSym))
+    s.appendByte(b'\'')
+    return move s
+}
+
+export func isLeaf(
+    prog: SemaProgram,
+    idx: u32,
+    bit: EffectMask,
+    propBit: PropMask,
+    propMode: bool
+): bool {
+    const bits = leafBits(prog, idx)
+    if propMode {
+        return propsOf(bits).intersects(propBit)
+    }
+    return bits.intersects(bit)
+}
+
+func carries(eff: EffectMask, bit: EffectMask, propBit: PropMask, propMode: bool): bool {
+    if eff.isEmpty() {
+        return false
+    }
+    if propMode {
+        return propsOf(eff).intersects(propBit)
+    }
+    return eff.intersects(bit)
+}
+
+export func buildChain(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    fromIdx: u32,
+    bit: EffectMask,
+    propBit: PropMask,
+    propMode: bool,
+    firstLine: String
+): u32 uses { Alloc.Heap } {
+    const n: usize = prog.items.len()
+    if fromIdx.toUsize() >= n {
+        return 0
+    }
+    const g = buildFxGraph(prog)
+    let parent = List<u32>.withCapacity(n)
+    parent.fillBytes(n, 0xFF)
+    let parentLabel = List<u32>.withCapacity(n)
+    parentLabel.fillBytes(n, 0)
+    let queue = List<u32>.withCapacity(n)
+    queue.push(fromIdx)
+    const _ = parent.set(fromIdx.toUsize(), fromIdx)
+    let leaf: u32 = FXM_NO_ITEM
+    let qi: usize = 0
+    while qi < queue.len() {
+        const cur: u32 = queue.asSlice()[qi]
+        qi += 1
+        if cur != fromIdx && isLeaf(prog, cur, bit, propBit, propMode) {
+            leaf = cur
+            break
+        }
+        const start = g.outStart.asSlice()[cur.toUsize()]
+        const stop = g.outStart.asSlice()[cur.toUsize() + 1]
+        for pos in start..stop {
+            const nx: u32 = g.outTo.asSlice()[pos]
+            if nx.toUsize() >= n || parent.asSlice()[nx.toUsize()] != FXM_NO_ITEM {
+                continue
+            }
+            const targetBits: EffectMask = if nx.toUsize() < prog.fxInferred.len() {
+                EffectMask.of(prog.fxInferred.asSlice()[nx.toUsize()])
+            } else {
+                leafBits(prog, nx)
+            }
+            const effective = targetBits.without(g.outStrip.asSlice()[pos])
+            if effective.isEmpty() || !carries(effective, bit, propBit, propMode) {
+                continue
+            }
+            const _ = parent.set(nx.toUsize(), cur)
+            const _ = parentLabel.set(nx.toUsize(), g.outLabel.asSlice()[pos])
+            queue.push(nx)
+        }
+    }
+    let out = String.new()
+    out.appendBytes(firstLine.asStr())
+    out.appendBytes("\n  = causal chain:")
+    if leaf == FXM_NO_ITEM {
+        out.appendBytes("\n    1. ")
+        out.appendBytes(interner.resolve(prog.fxItemLabel.asSlice()[fromIdx.toUsize()]))
+        out.appendBytes(" uses ")
+        out.appendBytes(effectNameOfBit(bit))
+        if propMode {
+            out.appendBytes(" [property: ")
+            out.appendBytes(propTextOfBit(propBit))
+            out.appendByte(b']')
+        }
+        return interner.intern(out.asStr())
+    }
+    let path = List<u32>.new()
+    let cur2: u32 = leaf
+    loop {
+        path.push(cur2)
+        if cur2 == fromIdx {
+            break
+        }
+        cur2 = parent.asSlice()[cur2.toUsize()]
+        if cur2 == FXM_NO_ITEM {
+            break
+        }
+    }
+    const plen: usize = path.len()
+    for si in 0..plen {
+        const nodeRev: u32 = path.asSlice()[plen - 1 - si]
+        out.appendBytes("\n    ")
+        appendUsize(inout out, si + 1)
+        out.appendBytes(". ")
+        if si + 1 < plen {
+            const nxt: u32 = path.asSlice()[plen - 2 - si]
+            const lab: u32 = parentLabel.asSlice()[nxt.toUsize()]
+            if lab != 0 {
+                appendEdgeLabel(inout out, inout interner, prog, nodeRev, lab)
+            } else {
+                out.appendBytes(interner.resolve(prog.fxItemLabel.asSlice()[nodeRev.toUsize()]))
+            }
+            out.appendBytes(" calls ")
+            out.appendBytes(interner.resolve(prog.items.asSlice()[nxt.toUsize()].nameSym))
+        } else {
+            out.appendBytes(interner.resolve(prog.fxItemLabel.asSlice()[nodeRev.toUsize()]))
+            out.appendBytes(" uses ")
+            out.appendBytes(effectNameOfBit(bit))
+            if propMode {
+                out.appendBytes(" [property: ")
+                out.appendBytes(propTextOfBit(propBit))
+                out.appendByte(b']')
+            }
+        }
+    }
+    return interner.intern(out.asStr())
+}
