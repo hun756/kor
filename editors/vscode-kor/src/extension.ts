@@ -3,6 +3,7 @@ import {
   LanguageClient,
   LanguageClientOptions,
   ServerOptions,
+  Trace,
   TransportKind,
 } from "vscode-languageclient/node";
 
@@ -36,6 +37,17 @@ function setStatus(state: ServerState, detail?: string): void {
       break;
   }
   statusBar.show();
+}
+
+function traceLevel(name: string): Trace {
+  switch (name) {
+    case "messages":
+      return Trace.Messages;
+    case "verbose":
+      return Trace.Verbose;
+    default:
+      return Trace.Off;
+  }
 }
 
 function serverConfig(): { command: string; args: string[]; trace: string } {
@@ -77,12 +89,13 @@ async function startClient(): Promise<void> {
       fileEvents: vscode.workspace.createFileSystemWatcher("**/*.kr"),
     },
     diagnosticCollectionName: "kor",
-    traceOutputChannel: trace === "off" ? undefined : outputChannel,
+    traceOutputChannel: outputChannel,
   };
   const next = new LanguageClient("kor", "KOR Language Server", serverOptions, clientOptions);
   client = next;
   try {
     await next.start();
+    await next.setTrace(traceLevel(trace));
     if (client === next) {
       setStatus("running", `${command} ${args.join(" ")}`.trim());
     }
@@ -125,6 +138,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("kor.server")) {
         void restartClient();
+        return;
+      }
+      if (event.affectsConfiguration("kor.trace.server") && client) {
+        const { trace } = serverConfig();
+        void client.setTrace(traceLevel(trace));
       }
     }),
   );
