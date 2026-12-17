@@ -2,7 +2,7 @@
 module std.alloc
 
 import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free, kor_rt_memmove, kor_rt_trap_at }
-import std.arena { Arena }
+import std.arena { Arena, checkedAlignUp }
 
 // Sprint 58 (v0.1.3): shared zero-cost memory policy for the standard
 // library. Checked layout arithmetic (ISIZE_MAX byte ceiling), the
@@ -73,10 +73,10 @@ export func minNonZeroCap(elemSize: usize): usize {
 // the doubling itself is a CapacityOverflow, never a wrap.
 export func calcAmortizedCap(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
     let target0 = need
-    let doubled: usize = curCap * 2
-    if curCap > 0 && doubled < curCap {
+    if curCap > ISIZE_MAX / 2 {
         throw AllocErr.CapacityOverflow
     }
+    let doubled: usize = curCap * 2
     let target1: usize = if doubled > target0 {
         doubled
     } else {
@@ -156,20 +156,51 @@ export struct HeapAlloc: IAllocator< { Alloc.Heap }> {
 // Eight-byte arena handle: every allocation is a bump into the
 // arena backing block, zero heap traffic, and old blocks are simply
 // abandoned to the arena (reset reclaims them wholesale).
-export struct ArenaAlloc: IAllocator< { Alloc.Frame }> {
-    export arena: thin<Arena>
+// Bump allocation through a shared arena state block
+// [base, cap, used, peak]. Free-function form so callers holding
+// the block pointer never copy an allocator handle by value.
+export func arenaBump(state: u8*, layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+    if layout.size == 0 {
+        return raw { ptrFromAddr<u8>(layout.align) }
+    }
+    if raw { ptrIsNull(state) } {
+        throw AllocErr.OutOfMemory
+    }
+    const cap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 8))) }
+    const used: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 16))) }
+    const alignedOpt = checkedAlignUp(used, layout.align)
+    if alignedOpt == none {
+        throw AllocErr.OutOfMemory
+    }
+    let aligned: usize = 0
+    if const av = alignedOpt {
+        aligned = av
+    }
+    if aligned > cap || layout.size > cap - aligned {
+        throw AllocErr.OutOfMemory
+    }
+    const newUsed: usize = aligned + layout.size
+    raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 16)), newUsed) }
+    const peak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 24))) }
+    if newUsed > peak {
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 24)), newUsed) }
+    }
+    const base: u8* = raw { ptrRead(ptrCast<u8*>(state)) }
+    return raw { ptrAdd(base, aligned) }
+}
 
-    export static func from(inout arena: Arena): ArenaAlloc => ArenaAlloc { arena: arena }
+export struct ArenaAlloc: IAllocator< { Alloc.Frame }> {
+    // Pointer to the arena's shared 32-byte state block
+    // [base, cap, used, peak], allocated by the arena itself at
+    // construction, so bridging from `inout Arena` never allocates.
+    export state: u8*
+
+    export static func from(inout arena: Arena): ArenaAlloc {
+        return ArenaAlloc { state: arena.statePtr() }
+    }
 
     export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
-        if layout.size == 0 {
-            return raw { ptrFromAddr<u8>(layout.align) }
-        }
-        const opt = this.arena.allocRaw(layout.size, layout.align)
-        if opt == none {
-            throw AllocErr.OutOfMemory
-        }
-        return opt.unwrap()
+        return try arenaBump(this.state, layout)
     }
 
     export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
