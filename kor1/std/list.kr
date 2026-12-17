@@ -5,6 +5,7 @@ import sys.rt { kor_rt_alloc, kor_rt_memset, kor_rt_memmove, kor_rt_free }
 import std.arena { Arena, checkedAlignUp }
 import std.alloc {
     AllocErr,
+    CapErr,
     MemLayout,
     IAllocator,
     HeapAlloc,
@@ -15,10 +16,9 @@ import std.alloc {
     checkedBytes,
     ISIZE_MAX,
     calcAmortizedCap,
+    calcGrowth15x,
     trapAllocErr,
-    trapBounds,
-    AllocBlock,
-    tryAllocateBlock
+    trapBounds
 }
 import std.list_sort { sortList, sortListPoly, ICmp }
 
@@ -1169,5 +1169,396 @@ export class PolyList<T> {
         this.count = 0
         this.cap = 0
         this.heapBacked = false
+    }
+}
+
+// Owning uninitialized storage: a capacity-only buffer with no
+// element count. Growth is 1.5x amortized through the stored
+// allocator; freeing returns the block to that allocator.
+export class RawBuffer<T, A: IAllocator = HeapAlloc> {
+    private ptr: T*
+    private cap: usize
+    private alloc: A
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
+
+    export static func new(): RawBuffer<T, A> => RawBuffer<T, A> { ptr: RawBuffer<T, A>.sentinel(), cap: 0, alloc: HeapAlloc {} }
+
+    export static func newWithAlloc(alloc: A): RawBuffer<T, A> => RawBuffer<T, A> { ptr: RawBuffer<T, A>.sentinel(), cap: 0, alloc: alloc }
+
+    export static func tryWithCapacityIn(cap: usize, alloc: A): RawBuffer<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        let buf = RawBuffer<T, A>.newWithAlloc(alloc)
+        buf.rbTryGrowTo(cap)
+        return buf
+    }
+
+    export static func withCapacityIn(cap: usize, alloc: A): RawBuffer<T, A> uses { Alloc.Heap, Alloc.Frame } {
+        let buf = RawBuffer<T, A>.newWithAlloc(alloc)
+        buf.rbGrowTo(cap)
+        return buf
+    }
+
+    export static func tryWithCapacity(cap: usize): RawBuffer<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        let buf = RawBuffer<T, A>.new()
+        buf.rbTryGrowTo(cap) catch (e) => throw e
+        return buf
+    }
+
+    export static func withCapacity(cap: usize): RawBuffer<T, A> uses { Alloc.Heap, Alloc.Frame } {
+        let buf = RawBuffer<T, A>.new()
+        buf.rbGrowTo(cap)
+        return buf
+    }
+
+    @inline(.always)
+    export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.cap == 0
+
+    @inline(.always)
+    export func bufPtr(): T* => this.ptr
+
+    @inline(.always)
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.cap) }
+
+    export inout func rbTryGrowTo(newCap: usize) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if newCap <= this.cap {
+            return
+        }
+        const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
+        const np = this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout) catch (e) => throw e
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = newCap
+    }
+
+    export inout func rbGrowTo(newCap: usize) uses { Alloc.Heap, Alloc.Frame } {
+        this.rbTryGrowTo(newCap) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func rbTryGrowBy(additional: usize) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if additional > ISIZE_MAX - this.cap {
+            throw AllocErr.CapacityOverflow
+        }
+        this.rbTryGrowTo(this.cap + additional)
+    }
+
+    export inout func rbGrowBy(additional: usize) uses { Alloc.Heap, Alloc.Frame } {
+        this.rbTryGrowBy(additional) catch (e) => trapAllocErr(e)
+    }
+
+    export move func free() {
+        if this.cap > 0 {
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
+            this.ptr = RawBuffer<T, A>.sentinel()
+            this.cap = 0
+        }
+        consume(move this)
+    }
+
+    destroy {
+        if this.cap > 0 {
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
+            this.ptr = RawBuffer<T, A>.sentinel()
+            this.cap = 0
+        }
+    }
+}
+
+// Zero-heap fixed-capacity list: elements live inline in
+// `buf: T[N]`; pushing past `N` fails with `CapErr.Full` (tryPush)
+// or traps (push). No method touches the heap allocator.
+export class FixedList<T, N> {
+    private buf: T[N]
+    private count: usize
+
+    export static func new(): FixedList<T, N> => FixedList<T, N> { count: 0 }
+
+    @inline(.always)
+    export func len(): usize => this.count
+
+    @inline(.always)
+    export func capacity(): usize => this.buf.len
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export func isFull(): bool => this.count >= this.buf.len
+
+    @inline(.always)
+    export func asSlice(): T[] => this.buf[0..this.count]
+
+    export inout func fxTryPush(val: T) ! CapErr forbids { Alloc.Heap } {
+        if this.count >= this.buf.len {
+            throw CapErr.Full
+        }
+        this.buf[this.count] = val
+        this.count += 1
+    }
+
+    export inout func fxPush(val: T) forbids { Alloc.Heap } {
+        this.fxTryPush(val) catch (e) => trapBounds()
+    }
+
+    @inline(.always)
+    export func get(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        return this.buf[idx]
+    }
+
+    @inline(.always)
+    export func first(): T? {
+        if this.count == 0 {
+            return null
+        }
+        return this.buf[0]
+    }
+
+    @inline(.always)
+    export func last(): T? {
+        if this.count == 0 {
+            return null
+        }
+        return this.buf[this.count - 1]
+    }
+
+    export inout func set(idx: usize, val: T): bool forbids { Alloc.Heap } {
+        if idx >= this.count {
+            return false
+        }
+        let old: T = this.buf[idx]
+        this.buf[idx] = val
+        return true
+    }
+
+    @inline(.always)
+    export inout func pop(): T? forbids { Alloc.Heap } {
+        if this.count == 0 {
+            return null
+        }
+        this.count -= 1
+        return this.buf[this.count]
+    }
+
+    export inout func swapRemove(idx: usize): T? forbids { Alloc.Heap } {
+        if idx >= this.count {
+            return null
+        }
+        const removed: T = this.buf[idx]
+        this.count -= 1
+        if idx != this.count {
+            this.buf[idx] = this.buf[this.count]
+        }
+        return removed
+    }
+
+    export inout func clear() forbids { Alloc.Heap } {
+        let i: usize = this.count
+        while i > 0 {
+            i -= 1
+            let tmp: T = this.buf[i]
+        }
+        this.count = 0
+    }
+
+    export inout func truncate(count: usize) forbids { Alloc.Heap } {
+        if count < this.count {
+            let i: usize = this.count
+            while i > count {
+                i -= 1
+                let tmp: T = this.buf[i]
+            }
+            this.count = count
+        }
+    }
+
+    destroy {
+        let i: usize = this.count
+        while i > 0 {
+            i -= 1
+            let tmp: T = this.buf[i]
+        }
+        this.count = 0
+    }
+}
+
+// Small-vector list: the first `N` elements live inline in
+// `buf: T[N]` (move-safe: the class object address is stable, so
+// inline element addresses survive owner moves); past `N` the
+// storage spills to a heap `RawBuffer` grown 1.5x-amortized, and
+// every accessor transparently uses the active storage.
+export class SmallList<T, N, A: IAllocator = HeapAlloc> {
+    private buf: T[N]
+    private count: usize
+    private heap: RawBuffer<T, A>
+    private spilled: bool
+
+    export static func new(): SmallList<T, N, A> => SmallList<T, N, A> { count: 0, heap: RawBuffer<T, A>.new(), spilled: false }
+
+    export static func newWithAlloc(alloc: A): SmallList<T, N, A> => SmallList<T, N, A> { count: 0, heap: RawBuffer<T, A>.newWithAlloc(alloc), spilled: false }
+
+    @inline(.always)
+    export func len(): usize => this.count
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export func isSpilled(): bool => this.spilled
+
+    @inline(.always)
+    export func capacity(): usize {
+        if this.spilled {
+            return this.heap.capacity()
+        }
+        return this.buf.len
+    }
+
+    @inline(.always)
+    export func asSlice(): T[] {
+        if this.spilled {
+            return raw { ptrSlice<T>(this.heap.bufPtr(), this.count) }
+        }
+        return this.buf[0..this.count]
+    }
+
+    inout func spillTo(newCap: usize) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        this.heap.rbTryGrowTo(newCap)
+        let i: usize = 0
+        while i < this.count {
+            raw {
+                ptrWrite(ptrAdd(this.heap.bufPtr(), i), this.buf[i])
+            }
+            i += 1
+        }
+        this.spilled = true
+    }
+
+    export inout func tryPush(val: T) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+        if !this.spilled && this.count >= this.buf.len {
+            const grown = try calcGrowth15x(this.buf.len, this.count + 1, sizeOf<T>())
+            this.spillTo(grown)
+        }
+        if this.spilled && this.count >= this.heap.capacity() {
+            const grownH = try calcGrowth15x(this.heap.capacity(), this.count + 1, sizeOf<T>())
+            this.heap.rbTryGrowTo(grownH)
+        }
+        if this.spilled {
+            raw {
+                ptrWrite(ptrAdd(this.heap.bufPtr(), this.count), val)
+            }
+        } else {
+            this.buf[this.count] = val
+        }
+        this.count += 1
+    }
+
+    export inout func push(val: T) uses { Alloc.Heap, Alloc.Frame } {
+        this.tryPush(val) catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export func get(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        if this.spilled {
+            return raw { ptrRead(ptrAdd(this.heap.bufPtr(), idx)) }
+        }
+        return this.buf[idx]
+    }
+
+    @inline(.always)
+    export func first(): T? {
+        if this.count == 0 {
+            return null
+        }
+        if this.spilled {
+            return raw { ptrRead(this.heap.bufPtr()) }
+        }
+        return this.buf[0]
+    }
+
+    @inline(.always)
+    export func last(): T? {
+        if this.count == 0 {
+            return null
+        }
+        if this.spilled {
+            return raw { ptrRead(ptrAdd(this.heap.bufPtr(), this.count - 1)) }
+        }
+        return this.buf[this.count - 1]
+    }
+
+    export inout func set(idx: usize, val: T): bool {
+        if idx >= this.count {
+            return false
+        }
+        if this.spilled {
+            if needsDrop<T>() {
+                raw {
+                    dropInPlace<T>(ptrAdd(this.heap.bufPtr(), idx))
+                }
+            }
+            raw {
+                ptrWrite(ptrAdd(this.heap.bufPtr(), idx), val)
+            }
+            return true
+        }
+        let old: T = this.buf[idx]
+        this.buf[idx] = val
+        return true
+    }
+
+    @inline(.always)
+    export inout func pop(): T? {
+        if this.count == 0 {
+            return null
+        }
+        this.count -= 1
+        if this.spilled {
+            return raw { ptrRead(ptrAdd(this.heap.bufPtr(), this.count)) }
+        }
+        return this.buf[this.count]
+    }
+
+    inout func dropLive(from: usize) {
+        if this.spilled {
+            dropRange<T>(raw { ptrAdd(this.heap.bufPtr(), from) }, this.count - from)
+            return
+        }
+        let i: usize = this.count
+        while i > from {
+            i -= 1
+            let tmp: T = this.buf[i]
+        }
+    }
+
+    export inout func clear() {
+        this.dropLive(0)
+        this.count = 0
+    }
+
+    export inout func truncate(count: usize) {
+        if count < this.count {
+            this.dropLive(count)
+            this.count = count
+        }
+    }
+
+    export move func free() {
+        this.dropLive(0)
+        this.count = 0
+        consume(move this)
+    }
+
+    destroy {
+        this.dropLive(0)
+        this.count = 0
     }
 }
