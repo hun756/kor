@@ -1,0 +1,921 @@
+@profile(.native)
+module sema.scan_spec
+
+import sema.ty { POLY_LIST_DEFAULT_INLINE }
+import sema.model { SemaProgram, TypeRefSpec }
+import std.list { List }
+import std.str { Str }
+import syntax.kind { Token }
+import sema.scan {
+    isTypeTok,
+    matchAngle,
+    isAttached,
+    intLitU32,
+    nextSig,
+    scanPropNameMask,
+    tokIs,
+    pushUnknownSpec,
+    polyListHasClause,
+    scanInlineCap,
+    scanTypeTailEnd,
+    scanDottedEnd,
+    matchDelim,
+    scanEffNameMask
+}
+
+
+export func pushFnTypeSpec(
+    src: Str,
+    toks: Token[],
+    headTok: usize,
+    stop: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    const lp = nextSig(toks, headTok + 1)
+    if lp >= stop || !tokIs(src, toks, lp, "(") {
+        return pushUnknownSpec(inout prog)
+    }
+    const close = matchDelim(src, toks, lp, stop, "(", ")")
+    if close >= toks.len || close >= stop {
+        return pushUnknownSpec(inout prog)
+    }
+    const colon = nextSig(toks, close + 1)
+    if colon >= stop || !tokIs(src, toks, colon, ":") {
+        return pushUnknownSpec(inout prog)
+    }
+    let paramIds = List<u32>.withCapacity(4)
+    defer {
+        (move paramIds).free()
+    }
+    let depth: i32 = 0
+    let segFrom = nextSig(toks, lp + 1)
+    let ai = lp + 1
+    while ai < close {
+        if tokIs(src, toks, ai, "<") || tokIs(src, toks, ai, "(") || tokIs(src, toks, ai, "[") {
+            depth += 1
+        } else if tokIs(src, toks, ai, ">") || tokIs(src, toks, ai, ")") || tokIs(src, toks, ai, "]") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(src, toks, ai, ",") {
+            if segFrom < ai {
+                paramIds.push(fnParamSpecOf(src, toks, segFrom, ai, inout prog))
+            }
+            segFrom = nextSig(toks, ai + 1)
+        }
+        ai += 1
+    }
+    if segFrom < close {
+        paramIds.push(fnParamSpecOf(src, toks, segFrom, close, inout prog))
+    }
+    const retFrom = nextSig(toks, colon + 1)
+    const retTo = scanTypeTailEnd(src, toks, retFrom, stop, true)
+    if retFrom >= retTo {
+        return pushUnknownSpec(inout prog)
+    }
+    const retSpec = pushTypeSpec(src, toks, retFrom, retTo, inout prog)
+    let errSpec: u32 = 0xFFFFFFFF
+    let p = nextSig(toks, retTo)
+    if p < stop && tokIs(src, toks, p, "!") {
+        const eFrom = nextSig(toks, p + 1)
+        const eTo = scanTypeTailEnd(src, toks, eFrom, stop, true)
+        if eFrom < eTo {
+            errSpec = pushTypeSpec(src, toks, eFrom, eTo, inout prog)
+        }
+        p = nextSig(toks, eTo)
+    }
+    let usesMask: u64 = 0
+    let usesSym: u32 = 0
+    let forbMask: u64 = 0
+    let forbProp: u32 = 0
+    let seenU = false
+    let seenF = false
+    loop {
+        if p >= stop {
+            break
+        }
+        if !seenU && tokIs(src, toks, p, "uses") {
+            seenU = true
+            let q = nextSig(toks, p + 1)
+            if q < stop && tokIs(src, toks, q, "{") {
+                q += 1
+                loop {
+                    q = nextSig(toks, q)
+                    if q >= stop {
+                        break
+                    }
+                    if tokIs(src, toks, q, "}") {
+                        q += 1
+                        break
+                    }
+                    if tokIs(src, toks, q, ",") {
+                        q += 1
+                        continue
+                    }
+                    usesMask = usesMask | scanEffNameMask(src, toks, q, stop)
+                    q = scanDottedEnd(src, toks, q, stop)
+                }
+                p = q
+            } else if q < stop {
+                const eb = scanEffNameMask(src, toks, q, stop)
+                if eb != 0 {
+                    usesMask = usesMask | eb
+                } else {
+                    usesSym = toks[q].sym
+                }
+                p = scanDottedEnd(src, toks, q, stop)
+            } else {
+                break
+            }
+            continue
+        }
+        if !seenF && tokIs(src, toks, p, "forbids") {
+            seenF = true
+            let q2 = nextSig(toks, p + 1)
+            if q2 < stop && tokIs(src, toks, q2, "{") {
+                q2 += 1
+                loop {
+                    q2 = nextSig(toks, q2)
+                    if q2 >= stop {
+                        break
+                    }
+                    if tokIs(src, toks, q2, "}") {
+                        q2 += 1
+                        break
+                    }
+                    if tokIs(src, toks, q2, ",") {
+                        q2 += 1
+                        continue
+                    }
+                    const pb = scanPropNameMask(src, toks, q2, stop)
+                    if pb != 0 {
+                        forbProp = forbProp | pb
+                    } else {
+                        forbMask = forbMask | scanEffNameMask(src, toks, q2, stop)
+                    }
+                    q2 = scanDottedEnd(src, toks, q2, stop)
+                }
+                p = q2
+            } else if q2 < stop {
+                const pb2 = scanPropNameMask(src, toks, q2, stop)
+                if pb2 != 0 {
+                    forbProp = forbProp | pb2
+                } else {
+                    forbMask = forbMask | scanEffNameMask(src, toks, q2, stop)
+                }
+                p = scanDottedEnd(src, toks, q2, stop)
+            } else {
+                break
+            }
+            continue
+        }
+        break
+    }
+    const fnArgStart = prog.typeArgSpecs.len()
+    const fnArgCount = paramIds.len()
+    const pslice = paramIds.asSlice()
+    for k in 0..pslice.len {
+        prog.typeArgSpecs.push(pslice[k])
+    }
+    const fidx = prog.typeSpecs.len().toU32()
+    prog.typeSpecs.push(TypeRefSpec {
+            baseSym: 0,
+            hasSlice: false,
+            sliceMut: false,
+            hasArray: false,
+            arrLen: 0,
+            arrLenSym: 0,
+            hasPtr: false,
+            ptrMut: false,
+            hasOption: false,
+            isUnknown: false,
+            argStart: fnArgStart,
+            argCount: fnArgCount,
+            isFn: true,
+            fnRetSpec: retSpec,
+            fnErrSpec: errSpec,
+            fnUsesMask: usesMask,
+            fnUsesSym: usesSym,
+            fnForbidsMask: forbMask,
+            fnForbidsProp: forbProp,
+            isPoly: false,
+            isThin: false,
+            isPolyList: false,
+            polyInlineCap: 0,
+            polyListInlineCap: 0,
+            polyForbidsMask: 0,
+            polyForbidsProp: 0,
+            polyForbidsSym: 0,
+            isConstArg: false,
+            constVal: 0,
+            isFxArg: false,
+            fxArgMask: 0,
+            isNeverArg: false
+        })
+    return fidx
+}
+
+export func fnParamSpecOf(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    let tyFrom = nextSig(toks, from)
+    if tyFrom < to && (tokIs(src, toks, tyFrom, "in") || tokIs(src, toks, tyFrom, "inout") || tokIs(src, toks, tyFrom, "move")) {
+        tyFrom = nextSig(toks, tyFrom + 1)
+    }
+    let depth: i32 = 0
+    let i = tyFrom
+    while i < to {
+        if tokIs(src, toks, i, "<") || tokIs(src, toks, i, "(") || tokIs(src, toks, i, "[") {
+            depth += 1
+        } else if tokIs(src, toks, i, ">") || tokIs(src, toks, i, ")") || tokIs(src, toks, i, "]") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(src, toks, i, ":") {
+            tyFrom = nextSig(toks, i + 1)
+            break
+        }
+        i += 1
+    }
+    return pushTypeSpec(src, toks, tyFrom, to, inout prog)
+}
+
+export func pushTypeSpec(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    const headTok = nextSig(toks, from)
+    if headTok >= stop {
+        return pushUnknownSpec(inout prog)
+    }
+    // Sprint 51: effects-kind generic argument (`{}` / `{ Fs.Read }`)
+    // and the bottom error kind `never`.
+    if tokIs(src, toks, headTok, "{") {
+        const closeFx = matchDelim(src, toks, headTok, stop, "{", "}")
+        if closeFx < stop {
+            let maskFx: u64 = 0
+            let qFx = headTok + 1
+            while qFx < closeFx {
+                qFx = nextSig(toks, qFx)
+                if qFx >= closeFx {
+                    break
+                }
+                if tokIs(src, toks, qFx, ",") {
+                    qFx += 1
+                    continue
+                }
+                const ebFx = scanEffNameMask(src, toks, qFx, closeFx)
+                if ebFx != 0 {
+                    maskFx = maskFx | ebFx
+                }
+                qFx = scanDottedEnd(src, toks, qFx, closeFx)
+            }
+            const idxFx = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: 0,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: 0,
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: 0,
+                    argCount: 0,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF,
+                    fnErrSpec: 0xFFFFFFFF,
+                    fnUsesMask: 0,
+                    fnUsesSym: 0,
+                    fnForbidsMask: 0,
+                    fnForbidsProp: 0,
+                    isPoly: false,
+                    isThin: false,
+                    isPolyList: false,
+                    polyInlineCap: 0,
+                    polyListInlineCap: 0,
+                    polyForbidsMask: 0,
+                    polyForbidsProp: 0,
+                    polyForbidsSym: 0,
+                    isConstArg: false,
+                    constVal: 0,
+                    isFxArg: true,
+                    fxArgMask: maskFx,
+                    isNeverArg: false
+                })
+            return idxFx
+        }
+    }
+    if tokIs(src, toks, headTok, "never") && nextSig(toks, headTok + 1) >= stop {
+        const idxNv = prog.typeSpecs.len().toU32()
+        prog.typeSpecs.push(TypeRefSpec {
+                baseSym: 0,
+                hasSlice: false,
+                sliceMut: false,
+                hasArray: false,
+                arrLen: 0,
+                arrLenSym: 0,
+                hasPtr: false,
+                ptrMut: false,
+                hasOption: false,
+                isUnknown: false,
+                argStart: 0,
+                argCount: 0,
+                isFn: false,
+                fnRetSpec: 0xFFFFFFFF,
+                fnErrSpec: 0xFFFFFFFF,
+                fnUsesMask: 0,
+                fnUsesSym: 0,
+                fnForbidsMask: 0,
+                fnForbidsProp: 0,
+                isPoly: false,
+                isThin: false,
+                isPolyList: false,
+                polyInlineCap: 0,
+                polyListInlineCap: 0,
+                polyForbidsMask: 0,
+                polyForbidsProp: 0,
+                polyForbidsSym: 0,
+                isConstArg: false,
+                constVal: 0,
+                isFxArg: false,
+                fxArgMask: 0,
+                isNeverArg: true
+            })
+        return idxNv
+    }
+    // Const generic argument segment (`10`, or named `rank: 10`):
+    // resolves to a ConstIntArg pool node (Sprint 33 Mutex ranks).
+    {
+        let vTok = headTok
+        if toks[vTok].kind == .Ident || toks[vTok].kind == .Keyword {
+            const colonTok = nextSig(toks, vTok + 1)
+            if colonTok < stop && tokIs(src, toks, colonTok, ":") {
+                vTok = nextSig(toks, colonTok + 1)
+            }
+        }
+        if vTok < stop && toks[vTok].kind == .IntLit && nextSig(toks, vTok + 1) >= stop {
+            const idxC = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: 0,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: 0,
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: 0,
+                    argCount: 0,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF,
+                    fnErrSpec: 0xFFFFFFFF,
+                    fnUsesMask: 0,
+                    fnUsesSym: 0,
+                    fnForbidsMask: 0,
+                    fnForbidsProp: 0,
+                    isPoly: false,
+                    isThin: false,
+                    isPolyList: false,
+                    polyInlineCap: 0,
+                    polyListInlineCap: 0,
+                    polyForbidsMask: 0,
+                    polyForbidsProp: 0,
+                    polyForbidsSym: 0,
+                    isConstArg: true,
+                    constVal: intLitU32(src, toks, vTok),
+                    isFxArg: false,
+                    fxArgMask: 0,
+                    isNeverArg: false
+                })
+            return idxC
+        }
+    }
+    if tokIs(src, toks, headTok, "PolyList") && polyListHasClause(src, toks, headTok, stop) {
+        const ltP = nextSig(toks, headTok + 1)
+        if ltP < stop && tokIs(src, toks, ltP, "<") {
+            const gtP = matchAngle(src, toks, ltP, stop)
+            if gtP >= stop {
+                return pushUnknownSpec(inout prog)
+            }
+            let segEndP = gtP
+            let forbStartP: usize = gtP
+            let aiP = ltP + 1
+            let depthP: i32 = 0
+            while aiP < gtP {
+                if tokIs(src, toks, aiP, "<") {
+                    depthP += 1
+                } else if tokIs(src, toks, aiP, ">") {
+                    if depthP > 0 {
+                        depthP -= 1
+                    }
+                } else if depthP == 0 && tokIs(src, toks, aiP, "forbids") {
+                    segEndP = aiP
+                    forbStartP = aiP
+                    break
+                } else if depthP == 0 && tokIs(src, toks, aiP, ",") {
+                    segEndP = aiP
+                    break
+                }
+                aiP += 1
+            }
+            let plForbForb: u64 = 0
+            let plForbProp: u32 = 0
+            let plForbSym: u32 = 0
+            if forbStartP < gtP {
+                const qf = nextSig(toks, forbStartP + 1)
+                if qf < gtP && tokIs(src, toks, qf, "{") {
+                    let q = qf + 1
+                    loop {
+                        q = nextSig(toks, q)
+                        if q >= gtP {
+                            break
+                        }
+                        if tokIs(src, toks, q, "}") {
+                            break
+                        }
+                        if tokIs(src, toks, q, ",") {
+                            q += 1
+                            continue
+                        }
+                        const pbit = scanPropNameMask(src, toks, q, gtP)
+                        if pbit != 0 {
+                            plForbProp = plForbProp | pbit
+                        } else {
+                            plForbForb = plForbForb | scanEffNameMask(src, toks, q, gtP)
+                        }
+                        q = scanDottedEnd(src, toks, q, gtP)
+                    }
+                } else if qf < gtP {
+                    const pbit2 = scanPropNameMask(src, toks, qf, gtP)
+                    if pbit2 != 0 {
+                        plForbProp = plForbProp | pbit2
+                    } else {
+                        const ebit2 = scanEffNameMask(src, toks, qf, gtP)
+                        if ebit2 != 0 {
+                            plForbForb = plForbForb | ebit2
+                        } else {
+                            plForbSym = toks[qf].sym
+                        }
+                    }
+                }
+            }
+            let plInline = scanInlineCap(src, toks, ltP + 1, gtP)
+            if plInline == 0 {
+                plInline = POLY_LIST_DEFAULT_INLINE
+            }
+            const innerSpecP = pushTypeSpec(src, toks, ltP + 1, segEndP, inout prog)
+            const argStartP = prog.typeArgSpecs.len()
+            prog.typeArgSpecs.push(innerSpecP)
+            const idxP = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: toks[headTok].sym,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: 0,
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: argStartP,
+                    argCount: 1,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF,
+                    fnErrSpec: 0xFFFFFFFF,
+                    fnUsesMask: 0,
+                    fnUsesSym: 0,
+                    fnForbidsMask: 0,
+                    fnForbidsProp: 0,
+                    isPoly: false,
+                    isThin: false,
+                    isPolyList: true,
+                    polyInlineCap: 0,
+                    polyListInlineCap: plInline,
+                    polyForbidsMask: plForbForb,
+                    polyForbidsProp: plForbProp,
+                    polyForbidsSym: plForbSym,
+                    isConstArg: false,
+                    constVal: 0,
+                    isFxArg: false,
+                    fxArgMask: 0,
+                    isNeverArg: false
+                })
+            return idxP
+        }
+    }
+    if tokIs(src, toks, headTok, "poly") || tokIs(src, toks, headTok, "thin") {
+        const isPolyKw = tokIs(src, toks, headTok, "poly")
+        const ltTok = nextSig(toks, headTok + 1)
+        if ltTok < stop && tokIs(src, toks, ltTok, "<") {
+            const gtTok = matchAngle(src, toks, ltTok, stop)
+            if gtTok >= stop {
+                return pushUnknownSpec(inout prog)
+            }
+            const gtDouble = tokIs(src, toks, gtTok, ">>")
+            let segEnd = if gtDouble {
+                gtTok + 1
+            } else {
+                gtTok
+            }
+            let forbStart: usize = gtTok
+            let ai2 = ltTok + 1
+            let depth2: i32 = 0
+            while ai2 < gtTok {
+                if tokIs(src, toks, ai2, "<") {
+                    depth2 += 1
+                } else if tokIs(src, toks, ai2, ">") {
+                    if depth2 > 0 {
+                        depth2 -= 1
+                    }
+                } else if depth2 == 0 && tokIs(src, toks, ai2, "+") {
+                    segEnd = ai2
+                    break
+                } else if depth2 == 0 && tokIs(src, toks, ai2, "forbids") {
+                    segEnd = ai2
+                    forbStart = ai2
+                    break
+                } else if depth2 == 0 && tokIs(src, toks, ai2, ",") {
+                    segEnd = ai2
+                    break
+                }
+                ai2 += 1
+            }
+            let polyForbForb: u64 = 0
+            let polyForbProp: u32 = 0
+            let polyForbSym: u32 = 0
+            if forbStart < gtTok {
+                let qf = nextSig(toks, forbStart + 1)
+                if qf < gtTok && tokIs(src, toks, qf, "{") {
+                    qf += 1
+                    loop {
+                        qf = nextSig(toks, qf)
+                        if qf >= gtTok {
+                            break
+                        }
+                        if tokIs(src, toks, qf, "}") {
+                            break
+                        }
+                        if tokIs(src, toks, qf, ",") {
+                            qf += 1
+                            continue
+                        }
+                        const pbit = scanPropNameMask(src, toks, qf, gtTok)
+                        if pbit != 0 {
+                            polyForbProp = polyForbProp | pbit
+                        } else {
+                            polyForbForb = polyForbForb | scanEffNameMask(src, toks, qf, gtTok)
+                        }
+                        qf = scanDottedEnd(src, toks, qf, gtTok)
+                    }
+                } else if qf < gtTok {
+                    const pbit2 = scanPropNameMask(src, toks, qf, gtTok)
+                    if pbit2 != 0 {
+                        polyForbProp = polyForbProp | pbit2
+                    } else {
+                        const ebit2 = scanEffNameMask(src, toks, qf, gtTok)
+                        if ebit2 != 0 {
+                            polyForbForb = polyForbForb | ebit2
+                        } else {
+                            polyForbSym = toks[qf].sym
+                        }
+                    }
+                }
+            }
+            const innerSpec = pushTypeSpec(src, toks, ltTok + 1, segEnd, inout prog)
+            const polyInlineCap = if isPolyKw {
+                scanInlineCap(src, toks, ltTok + 1, gtTok)
+            } else {
+                0
+            }
+            const argStart2 = prog.typeArgSpecs.len()
+            prog.typeArgSpecs.push(innerSpec)
+            const idx2 = prog.typeSpecs.len().toU32()
+            prog.typeSpecs.push(TypeRefSpec {
+                    baseSym: 0,
+                    hasSlice: false,
+                    sliceMut: false,
+                    hasArray: false,
+                    arrLen: 0,
+                    arrLenSym: 0,
+                    hasPtr: false,
+                    ptrMut: false,
+                    hasOption: false,
+                    isUnknown: false,
+                    argStart: argStart2,
+                    argCount: 1,
+                    isFn: false,
+                    fnRetSpec: 0xFFFFFFFF,
+                    fnErrSpec: 0xFFFFFFFF,
+                    fnUsesMask: 0,
+                    fnUsesSym: 0,
+                    fnForbidsMask: 0,
+                    fnForbidsProp: 0,
+                    isPoly: isPolyKw,
+                    isThin: !isPolyKw,
+                    isPolyList: false,
+                    polyInlineCap: polyInlineCap,
+                    polyListInlineCap: 0,
+                    polyForbidsMask: polyForbForb,
+                    polyForbidsProp: polyForbProp,
+                    polyForbidsSym: polyForbSym,
+                    isConstArg: false,
+                    constVal: 0,
+                    isFxArg: false,
+                    fxArgMask: 0,
+                    isNeverArg: false
+                })
+            return idx2
+        }
+    }
+    if tokIs(src, toks, headTok, "fn") {
+        const fnLp = nextSig(toks, headTok + 1)
+        if fnLp < stop && tokIs(src, toks, fnLp, "(") {
+            return pushFnTypeSpec(src, toks, headTok, stop, inout prog)
+        }
+    }
+    if tokIs(src, toks, headTok, "(") {
+        const close = matchDelim(src, toks, headTok, stop, "(", ")")
+        if close >= toks.len {
+            return pushUnknownSpec(inout prog)
+        }
+        const arrow = nextSig(toks, close + 1)
+        if arrow >= stop || !tokIs(src, toks, arrow, "=>") {
+            return pushUnknownSpec(inout prog)
+        }
+        let paramIds = List<u32>.withCapacity(4)
+        defer {
+            (move paramIds).free()
+        }
+        let depth: i32 = 0
+        let segFrom = nextSig(toks, headTok + 1)
+        let ai = headTok + 1
+        while ai < close {
+            if tokIs(src, toks, ai, "<") || tokIs(src, toks, ai, "(") || tokIs(src, toks, ai, "[") {
+                depth += 1
+            } else if tokIs(src, toks, ai, ">") || tokIs(src, toks, ai, ")") || tokIs(src, toks, ai, "]") {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokIs(src, toks, ai, ",") {
+                if segFrom < ai {
+                    paramIds.push(fnParamSpecOf(src, toks, segFrom, ai, inout prog))
+                }
+                segFrom = nextSig(toks, ai + 1)
+            }
+            ai += 1
+        }
+        if segFrom < close {
+            paramIds.push(fnParamSpecOf(src, toks, segFrom, close, inout prog))
+        }
+        const retSpec = pushTypeSpec(src, toks, nextSig(toks, arrow + 1), stop, inout prog)
+        const fnArgStart = prog.typeArgSpecs.len()
+        const fnArgCount = paramIds.len()
+        const pslice = paramIds.asSlice()
+        for k in 0..pslice.len {
+            prog.typeArgSpecs.push(pslice[k])
+        }
+        const fidx = prog.typeSpecs.len().toU32()
+        prog.typeSpecs.push(TypeRefSpec {
+                baseSym: 0,
+                hasSlice: false,
+                sliceMut: false,
+                hasArray: false,
+                arrLen: 0,
+                arrLenSym: 0,
+                hasPtr: false,
+                ptrMut: false,
+                hasOption: false,
+                isUnknown: false,
+                argStart: fnArgStart,
+                argCount: fnArgCount,
+                isFn: true,
+                fnRetSpec: retSpec,
+                fnErrSpec: 0xFFFFFFFF,
+                fnUsesMask: 0,
+                fnUsesSym: 0,
+                fnForbidsMask: 0,
+                fnForbidsProp: 0,
+                isPoly: false,
+                isThin: false,
+                isPolyList: false,
+                polyInlineCap: 0,
+                polyListInlineCap: 0,
+                polyForbidsMask: 0,
+                polyForbidsProp: 0,
+                polyForbidsSym: 0,
+                isConstArg: false,
+                constVal: 0,
+                isFxArg: false,
+                fxArgMask: 0,
+                isNeverArg: false
+            })
+        return fidx
+    }
+    if !isTypeTok(toks[headTok]) {
+        return pushUnknownSpec(inout prog)
+    }
+    let head = headTok
+    loop {
+        const dot = nextSig(toks, head + 1)
+        if dot >= stop || !tokIs(src, toks, dot, ".") {
+            break
+        }
+        const seg = nextSig(toks, dot + 1)
+        if seg >= stop || !isTypeTok(toks[seg]) {
+            break
+        }
+        head = seg
+    }
+    let prev = head
+    let argStart: usize = 0
+    let argCount: usize = 0
+    const angle = nextSig(toks, head + 1)
+    if angle < stop && tokIs(src, toks, angle, "<") {
+        const gt = matchAngle(src, toks, angle, stop)
+        if gt >= stop {
+            return pushUnknownSpec(inout prog)
+        }
+        const gtDouble2 = tokIs(src, toks, gt, ">>")
+        const argStop = if gtDouble2 {
+            gt + 1
+        } else {
+            gt
+        }
+        let argIds = List<u32>.withCapacity(4)
+        defer (move argIds).free()
+        let depth: i32 = 0
+        let argFrom = angle + 1
+        let ai = angle + 1
+        while ai < gt {
+            if tokIs(src, toks, ai, "<") || tokIs(src, toks, ai, "(") || tokIs(
+                src,
+                toks,
+                ai,
+                "["
+            ) || tokIs(src, toks, ai, "{") {
+                depth += 1
+            } else if tokIs(src, toks, ai, ">") || tokIs(src, toks, ai, ")") || tokIs(
+                src,
+                toks,
+                ai,
+                "]"
+            ) || tokIs(src, toks, ai, "}") {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokIs(src, toks, ai, ",") {
+                if argFrom < ai {
+                    argIds.push(pushTypeSpec(src, toks, argFrom, ai, inout prog))
+                }
+                argFrom = ai + 1
+            }
+            ai += 1
+        }
+        if argFrom < gt {
+            argIds.push(pushTypeSpec(src, toks, argFrom, argStop, inout prog))
+        }
+        argStart = prog.typeArgSpecs.len()
+        argCount = argIds.len()
+        const slice = argIds.asSlice()
+        for k in 0..slice.len {
+            prog.typeArgSpecs.push(slice[k])
+        }
+        prev = gt
+    }
+    let hasSlice = false
+    let hasArray = false
+    let arrLen: u32 = 0
+    let arrLenSym: u32 = 0
+    let hasPtr = false
+    let ptrMut = false
+    let hasOption = false
+    let bad = false
+    loop {
+        const at = nextSig(toks, prev + 1)
+        if at >= stop {
+            break
+        }
+        if tokIs(src, toks, at, "[") {
+            const close = matchDelim(src, toks, at, stop, "[", "]")
+            if close >= toks.len || hasSlice || hasArray {
+                bad = true
+                break
+            }
+            if close == at + 1 {
+                hasSlice = true
+            } else {
+                hasArray = true
+                const lenTok = nextSig(toks, at + 1)
+                if lenTok < close {
+                    if toks[lenTok].kind == .IntLit {
+                        arrLen = intLitU32(src, toks, lenTok)
+                    } else if toks[lenTok].kind == .Ident && nextSig(toks, lenTok + 1) >= close {
+                        arrLenSym = toks[lenTok].sym
+                    }
+                }
+            }
+            prev = close
+            continue
+        }
+        if tokIs(src, toks, at, "?") {
+            if hasOption {
+                bad = true
+                break
+            }
+            hasOption = true
+            prev = at
+            continue
+        }
+        if tokIs(src, toks, at, "ro") {
+            const star = at + 1
+            if star >= stop {
+                break
+            }
+            if !tokIs(src, toks, star, "*") && !tokIs(src, toks, star, "*?") {
+                break
+            }
+            if hasPtr || !isAttached(toks, at, star) {
+                bad = true
+                break
+            }
+            hasPtr = true
+            ptrMut = false
+            hasOption = hasOption || tokIs(src, toks, star, "*?")
+            prev = star
+            continue
+        }
+        if tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?") {
+            if !isAttached(toks, prev, at) {
+                break
+            }
+            if hasPtr {
+                bad = true
+                break
+            }
+            hasPtr = true
+            ptrMut = tokIs(src, toks, at, "*") || tokIs(src, toks, at, "*?")
+            hasOption = hasOption || tokIs(src, toks, at, "*?")
+            prev = at
+            continue
+        }
+        break
+    }
+    const trail = nextSig(toks, prev + 1)
+    if bad || (trail < stop && ! (tokIs(src, toks, trail, ">>") && trail + 1 == stop)) {
+        return pushUnknownSpec(inout prog)
+    }
+    const idx = prog.typeSpecs.len().toU32()
+    prog.typeSpecs.push(TypeRefSpec {
+            baseSym: toks[head].sym,
+            hasSlice,
+            sliceMut: false,
+            hasArray,
+            arrLen,
+            arrLenSym,
+            hasPtr,
+            ptrMut,
+            hasOption,
+            isUnknown: false,
+            argStart,
+            argCount,
+            isFn: false,
+            fnRetSpec: 0xFFFFFFFF,
+            fnErrSpec: 0xFFFFFFFF,
+            fnUsesMask: 0,
+            fnUsesSym: 0,
+            fnForbidsMask: 0,
+            fnForbidsProp: 0,
+            isPoly: false,
+            isThin: false,
+            isPolyList: false,
+            polyInlineCap: 0,
+            polyListInlineCap: 0,
+            polyForbidsMask: 0,
+            polyForbidsProp: 0,
+            polyForbidsSym: 0,
+            isConstArg: false,
+            constVal: 0,
+            isFxArg: false,
+            fxArgMask: 0,
+            isNeverArg: false
+        })
+    return idx
+}
