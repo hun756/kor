@@ -391,12 +391,23 @@ fn list_private_encapsulation_zero_legacy_and_no_raw_drain_guard() {
     let root = kor1_root();
     // 1. List internals are strictly private (`ptr/count/cap` never exported).
     let list_src = std::fs::read_to_string(root.join("kor1/std/list.kr")).unwrap();
-    let class_at = list_src
-        .find("export class List<T, A: IAllocator = HeapAlloc> {")
-        .expect("List class declaration");
-    let list_body = &list_src[class_at..];
-    let body_end = list_body.find("\n}\n").expect("List class end");
-    let list_body = &list_body[..body_end];
+    let mut list_body = String::new();
+    let mut in_list = false;
+    for line in list_src.lines() {
+        if !in_list {
+            if line.contains("export class List<T, A: IAllocator = HeapAlloc> {") {
+                in_list = true;
+            }
+            continue;
+        }
+        if line.trim_end() == "}" {
+            break;
+        }
+        list_body.push_str(line);
+        list_body.push('\n');
+    }
+    assert!(in_list && !list_body.is_empty(), "List class body not found");
+    let list_body = list_body.as_str();
     assert!(
         list_body.contains("private ptr: T*"),
         "List.ptr must be private"
