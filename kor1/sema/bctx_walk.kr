@@ -1,0 +1,766 @@
+@profile(.native)
+module sema.bctx_walk
+
+import hir.types { FN_INIT, HirItemKind, ISO_LOCK_SYM }
+import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
+    CAP_VAL,
+    SemaProgram
+}
+import sema.ty {
+    TY_F64,
+    TY_FLOATLIT,
+    TY_I32,
+    TY_INTLIT,
+    TY_NONE,
+    TY_STR,
+    TY_UNKNOWN,
+    TyId
+}
+import std.list { List }
+import std.str { strEq }
+import syntax.kind { SyntaxNode }
+import syntax.parser_core {
+    prevSig,
+    skipTrivia,
+    tokIs,
+    tokText
+}
+import std.interner { Interner }
+import sema.bctx_preds {
+    expandViewGroupNames,
+    fmtSpecText,
+    isRangeOp,
+    findLocal,
+    findNamed,
+    isContainerKind,
+    isViewTy,
+    localCopy,
+    nodeEnd,
+    isAsciiDigitByte,
+    genericIndex
+}
+import sema.bctx {
+    SP_BOOL,
+    BCtx,
+    SP_VARIANT,
+    declareLocal,
+    SP_STR,
+    SP_RANGE,
+    fieldSpan,
+    PatScan,
+    aggregateOf,
+    SP_INT,
+    NO_ITEM,
+    FmtSpecInfo,
+    intLitValue,
+    isOwnedTy,
+    OwnState,
+    poolGet,
+    SP_WILD,
+    EInfo,
+    isLinearTy
+}
+import sema.bctx_types {
+    emitTok,
+    byteLitValue,
+    kindOf,
+    bindSignatureParams
+}
+
+export func parseFmtSpec(c: BCtx, idx: usize): FmtSpecInfo {
+    const s = fmtSpecText(c.src, c.toks, idx)
+    let mode: u32 = 0
+    let align: u32 = 0
+    let width: usize = 0
+    let fill: u8 = b' '
+    let precision: i32 = -1
+    let i: usize = 0
+    if s.len >= 2 && (s[1] == b'<' || s[1] == b'>') {
+        fill = s[0]
+        align = if s[1] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = 2
+    } else if s.len >= 1 && (s[0] == b'<' || s[0] == b'>') {
+        align = if s[0] == b'<' {
+            1
+        } else {
+            2
+        }
+        i = 1
+    }
+    if i + 1 < s.len && s[i] == b'0' && isAsciiDigitByte(s[i + 1]) {
+        fill = b'0'
+        if align == 0 {
+            align = 2
+        }
+        i += 1
+    }
+    while i < s.len && isAsciiDigitByte(s[i]) {
+        width = width * 10 + (s[i] - b'0').toUsize()
+        i += 1
+    }
+    if i < s.len && s[i] == b'.' {
+        i += 1
+        let digits: i32 = 0
+        let had = false
+        while i < s.len && isAsciiDigitByte(s[i]) {
+            digits = digits * 10 + (s[i] - b'0').toI32()
+            had = true
+            i += 1
+        }
+        if !had {
+            return FmtSpecInfo { mode, align, width, fill, precision, ok: false }
+        }
+        precision = digits
+    }
+    if i < s.len {
+        if s[i] == b'x' {
+            mode = 1
+        } else if s[i] == b'X' {
+            mode = 2
+        } else if s[i] == b'b' {
+            mode = 3
+        } else {
+            return FmtSpecInfo { mode, align, width, fill, precision, ok: false }
+        }
+        i += 1
+    }
+    return FmtSpecInfo {
+        mode,
+        align,
+        width,
+        fill,
+        precision,
+        ok: i == s.len && fill != b'{' && fill != b'}' && fill != b'"' && fill != b'\n'
+    }
+}
+
+// ------------------------------------------------------------------ scope stack
+export func patBindContainsText(inout c: BCtx, sym: u32, inout interner: Interner): bool {
+    const want = interner.resolve(sym)
+    const sl = c.patBinds.asSlice()
+    for i in 0..sl.len {
+        if strEq(interner.resolve(sl[i]), want) {
+            return true
+        }
+    }
+    return false
+}
+
+export func projectionAllows(c: BCtx, sym: u32): bool {
+    const allowed = c.projectionFields.asSlice()
+    for i in 0..allowed.len {
+        if allowed[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+export func recordCapture(inout c: BCtx, sym: u32, tyId: TyId, mode: u32, slot: u32) ! Alloc {
+    if c.capCloId == 0xFFFFFFFF || sym == 0 {
+        return
+    }
+    let capTy = tyId
+    if capTy == TY_INTLIT {
+        capTy = TY_I32
+    } else if capTy == TY_FLOATLIT {
+        capTy = TY_F64
+    }
+    for i in 0..c.capSyms.len() {
+        if c.capSyms.asSlice()[i] == sym {
+            let cur = c.capModes.asSlice()[i]
+            let upgraded = cur
+            if mode == CAP_REF_INOUT {
+                upgraded = CAP_REF_INOUT
+            } else if mode == CAP_REF_IN && cur == CAP_VAL {
+                upgraded = CAP_REF_IN
+            } else if mode == CAP_MOVE {
+                upgraded = CAP_MOVE
+            }
+            if upgraded != cur {
+                let _ = c.capModes.set(i, upgraded)
+            }
+            return
+        }
+    }
+    c.capSyms.push(sym)
+    c.capTys.push(capTy)
+    c.capModes.push(mode)
+    c.capSlots.push(slot)
+}
+
+// Appends the transitive owner roots of a local. A view with recorded owners
+// forwards them; a plain slice/owner local is its own root.
+export func viewOwnerRoots(c: BCtx, sym: u32, inout out: List<u32>, depth: u32) ! Alloc {
+    if sym == 0 || depth >= 8 {
+        return
+    }
+    let found = false
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == sym {
+            found = true
+            viewOwnerRoots(
+                c,
+                c.provOwner.asSlice()[i],
+                inout out,
+                depth + 1
+            )
+        }
+    }
+    if !found {
+        out.push(sym)
+    }
+}
+
+export func viewEdgeExists(c: BCtx, dep: u32, owner: u32): bool {
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == dep && c.provOwner.asSlice()[i] == owner {
+            return true
+        }
+    }
+    return false
+}
+
+// Records which locals a view-struct (or slice/pointer) local borrows. The scan
+// is deliberately syntactic: every local identifier in the initializer that can
+// own storage contributes its owner roots to the new binding.
+export func recordViewDeps(inout c: BCtx, depSym: u32, fromTok: usize, toTok: usize) ! Alloc {
+    let owners = List<u32>.new()
+    defer {
+        (move owners).free()
+    }
+    const stop = if toTok < c.toks.len {
+        toTok
+    } else {
+        c.toks.len
+    }
+    for i in fromTok..stop {
+        const t = c.toks[i]
+        if t.kind != .Ident && t.kind != .Keyword {
+            continue
+        }
+        const prev = prevSig(c.toks, i)
+        if prev < c.toks.len && tokIs(c.src, c.toks, prev, ".") {
+            continue
+        }
+        const li = findLocal(c, t.sym)
+        if li >= c.localTop {
+            continue
+        }
+        const lty = c.locals.asSlice()[li].tyId
+        const k = kindOf(c, lty)
+        if k == .Slice || k == .Ptr || k == .Array || isViewTy(c, lty) || isOwnedTy(
+            c,
+            lty
+        ) || isLinearTy(c, lty) {
+            viewOwnerRoots(c, t.sym, inout owners, 0)
+        }
+    }
+    for i in 0..owners.len() {
+        const owner = owners.asSlice()[i]
+        if owner != 0 && owner != depSym && !viewEdgeExists(c, depSym, owner) {
+            c.provDep.push(depSym)
+            c.provOwner.push(owner)
+        }
+    }
+}
+
+export func requireLive(inout c: BCtx, sym: u32, tokIdx: usize) ! Alloc {
+    if sym == 0 {
+        return
+    }
+    const idx = findLocal(c, sym)
+    if idx >= c.localTop {
+        return
+    }
+    if c.locals.asSlice()[idx].state == .Moved {
+        emitTok(inout c, .UseAfterMove, sym, tokIdx)
+    }
+}
+
+export func requireMutable(inout c: BCtx, sym: u32, tokIdx: usize) ! Alloc {
+    if sym == 0 {
+        return
+    }
+    const idx = findLocal(c, sym)
+    if idx >= c.localTop {
+        return
+    }
+    if c.locals.asSlice()[idx].mutable {
+        return
+    }
+    emitTok(inout c, .AssignImmutable, sym, tokIdx)
+}
+
+export func restoreInitState(inout c: BCtx, src: List<u8>) ! Alloc {
+    c.initFieldState.clear()
+    for i in 0..src.len() {
+        c.initFieldState.push(src.asSlice()[i])
+    }
+}
+
+export func restoreStates(inout c: BCtx, snap: List<OwnState>) {
+    const top = c.localTop
+    let i: usize = 0
+    while i < top && i < snap.len() {
+        const v = c.locals.asSlice()[i]
+        const _ = c.locals.set(
+            i,
+            localCopy(v, snap.asSlice()[i], v.tyId)
+        )
+        i += 1
+    }
+}
+
+// `(a, b)` payload bindings after a variant pattern; records each bound name and
+// returns how many, advancing past the list.
+export func scanBindings(c: BCtx, inout pos: usize, inout binds: List<u32>): u32 ! Alloc {
+    let p = pos
+    skipTrivia(c.toks, inout p)
+    if p >= c.toks.len || !tokIs(c.src, c.toks, p, "(") {
+        return 0
+    }
+    p += 1
+    let count: u32 = 0
+    let depth: i32 = 0
+    while p < c.toks.len {
+        skipTrivia(c.toks, inout p)
+        if p >= c.toks.len {
+            break
+        }
+        if tokIs(c.src, c.toks, p, ")") {
+            if depth == 0 {
+                p += 1
+                break
+            }
+            depth -= 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, "(") || tokIs(c.src, c.toks, p, "[") || tokIs(
+            c.src,
+            c.toks,
+            p,
+            "{"
+        ) {
+            depth += 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, ",") {
+            p += 1
+            continue
+        }
+        if depth == 0 && (c.toks[p].kind == .Ident || c.toks[p].kind == .Keyword) {
+            binds.push(c.toks[p].sym)
+            count += 1
+        }
+        p += 1
+    }
+    pos = p
+    return count
+}
+
+// Reads one integer pattern (optionally negated) and advances past it.
+export func scanIntPat(c: BCtx, inout pos: usize): u64 {
+    let neg = false
+    if pos < c.toks.len && tokIs(c.src, c.toks, pos, "-") {
+        neg = true
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+    }
+    let v: u64 = 0
+    if pos < c.toks.len {
+        if c.toks[pos].kind == .IntLit {
+            v = intLitValue(c, pos)
+            pos += 1
+        } else if c.toks[pos].kind == .ByteLit {
+            v = byteLitValue(c, pos)
+            pos += 1
+        }
+    }
+    if neg {
+        const zero: u64 = 0
+        return zero -% v
+    }
+    return v
+}
+
+// Skips one pattern while recording the facts the switch checks need.
+export func scanPattern(
+    c: BCtx,
+    inout pos: usize,
+    inout ps: PatScan,
+    inout binds: List<u32>
+) ! Alloc {
+    skipTrivia(c.toks, inout pos)
+    if pos >= c.toks.len || pos >= c.endTok {
+        return
+    }
+    const t = c.toks[pos]
+    if t.kind == .Ident && strEq(tokText(c.src, t), "_") {
+        pos += 1
+        ps.kind = SP_WILD
+        return
+    }
+    if tokIs(c.src, c.toks, pos, "true") || tokIs(c.src, c.toks, pos, "false") {
+        ps.kind = SP_BOOL
+        ps.lo = if tokIs(c.src, c.toks, pos, "true") {
+            1
+        } else {
+            0
+        }
+        pos += 1
+        return
+    }
+    if t.kind == .IntLit || t.kind == .ByteLit || tokIs(c.src, c.toks, pos, "-") {
+        ps.kind = SP_INT
+        ps.lo = scanIntPat(c, inout pos)
+        let p = pos
+        skipTrivia(c.toks, inout p)
+        if p < c.toks.len && isRangeOp(tokText(c.src, c.toks[p])) {
+            const inclusive = strEq(tokText(c.src, c.toks[p]), "..=")
+            pos = p + 1
+            skipTrivia(c.toks, inout pos)
+            ps.hi = scanIntPat(c, inout pos)
+            ps.kind = SP_RANGE
+            ps.inverted = if inclusive {
+                ps.lo > ps.hi
+            } else {
+                ps.lo >= ps.hi
+            }
+        }
+        return
+    }
+    if t.kind == .StringLit {
+        ps.kind = SP_STR
+        pos += 1
+        return
+    }
+    if tokIs(c.src, c.toks, pos, ".") {
+        pos += 1
+        skipTrivia(c.toks, inout pos)
+        if pos < c.toks.len && pos < c.endTok {
+            ps.kind = SP_VARIANT
+            ps.variantSym = c.toks[pos].sym
+            pos += 1
+            ps.bindStart = binds.len().toU32()
+            ps.bindCount = scanBindings(c, inout pos, inout binds)
+        }
+        return
+    }
+    if t.kind == .Ident || t.kind == .Keyword {
+        pos += 1
+        let dot = pos
+        skipTrivia(c.toks, inout dot)
+        if dot + 1 < c.toks.len && tokIs(c.src, c.toks, dot, ".") {
+            let after = dot + 1
+            skipTrivia(c.toks, inout after)
+            if after < c.toks.len && (c.toks[after].kind == .Ident || c.toks[after].kind == .Keyword) {
+                pos = after + 1
+                ps.kind = SP_VARIANT
+                ps.variantSym = c.toks[after].sym
+                ps.bindStart = binds.len().toU32()
+                ps.bindCount = scanBindings(c, inout pos, inout binds)
+                return
+            }
+        }
+        return
+    }
+    pos += 1
+}
+// Collects the `inout(x, y)` receiver projection and the `T: Iface` bounds of a
+// function signature.
+export func scanProjection(inout c: BCtx, funcNode: SyntaxNode) ! Alloc {
+    c.projectionActive = false
+    c.projectionFields.clear()
+    c.boundParam.clear()
+    c.boundIface.clear()
+    const stop = nodeEnd(funcNode)
+    let p = funcNode.firstTok
+    let depth: i32 = 0
+    let lastIdent: u32 = 0
+    let seenFunc = false
+    while p < stop && p < c.toks.len {
+        if tokIs(c.src, c.toks, p, "{") || tokIs(c.src, c.toks, p, "=>") {
+            break
+        }
+        if !seenFunc && (tokIs(c.src, c.toks, p, "func") || tokIs(c.src, c.toks, p, "init")) {
+            seenFunc = true
+        }
+        if tokIs(c.src, c.toks, p, "<") {
+            depth += 1
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, ">") || tokIs(c.src, c.toks, p, ">>") {
+            if depth > 0 {
+                depth -= 1
+            }
+            p += 1
+            continue
+        }
+        if tokIs(c.src, c.toks, p, "inout") {
+            let q = p + 1
+            skipTrivia(c.toks, inout q)
+            if q < c.toks.len && tokIs(c.src, c.toks, q, "(") {
+                c.projectionActive = true
+                q += 1
+                while q < c.toks.len && !tokIs(c.src, c.toks, q, ")") {
+                    if c.toks[q].kind == .Ident || c.toks[q].kind == .Keyword {
+                        c.projectionFields.push(c.toks[q].sym)
+                    }
+                    q += 1
+                }
+            }
+        }
+        if !seenFunc && depth == 0 && (tokIs(c.src, c.toks, p, "in") || tokIs(c.src, c.toks, p, "on")) {
+            let q1 = p + 1
+            skipTrivia(c.toks, inout q1)
+            if q1 < c.toks.len && tokIs(c.src, c.toks, q1, "(") {
+                c.projectionActive = true
+                q1 += 1
+                while q1 < c.toks.len && !tokIs(c.src, c.toks, q1, ")") {
+                    if c.toks[q1].kind == .Ident || c.toks[q1].kind == .Keyword {
+                        let nx1 = q1 + 1
+                        let q2 = nx1
+                        skipTrivia(c.toks, inout q2)
+                        if ! (q2 < c.toks.len && tokIs(c.src, c.toks, q2, ".")) {
+                            c.projectionFields.push(c.toks[q1].sym)
+                        }
+                    }
+                    q1 += 1
+                }
+            }
+        }
+        if depth > 0 && (c.toks[p].kind == .Ident || c.toks[p].kind == .Keyword) {
+            lastIdent = c.toks[p].sym
+        }
+        if depth > 0 && tokIs(c.src, c.toks, p, ":") && lastIdent != 0 {
+            let q = p + 1
+            skipTrivia(c.toks, inout q)
+            if q < c.toks.len && (c.toks[q].kind == .Ident || c.toks[q].kind == .Keyword) {
+                const iface = findNamed(c, c.toks[q].sym, true)
+                if iface != NO_ITEM {
+                    const paramIdx = genericIndex(c, lastIdent)
+                    if paramIdx >= 0 {
+                        c.boundParam.push(paramIdx.toU32())
+                        c.boundIface.push(iface)
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    if c.projectionActive && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+        let owner0 = c.items[c.itemIdx.toUsize()].ownerItemIdx
+        if owner0 != NO_ITEM {
+            let expanded = List<u32>.new()
+            defer {
+                (move expanded).free()
+            }
+            let seenG = List<u32>.new()
+            defer {
+                (move seenG).free()
+            }
+            let orig = c.projectionFields.asSlice()
+            for oi in 0..orig.len {
+                expandViewGroupNames(inout c, owner0, orig[oi], inout expanded, inout seenG)
+            }
+            c.projectionFields.clear()
+            for oi in 0..expanded.len() {
+                c.projectionFields.push(expanded.asSlice()[oi])
+            }
+        }
+    }
+}
+
+export func selectorLocalName(c: BCtx, at: usize): u32 {
+    const alias = if at < c.selectorAliases.len {
+        c.selectorAliases[at]
+    } else {
+        0
+    }
+    if alias != 0 {
+        return alias
+    }
+    if at < c.selectors.len {
+        return c.selectors[at]
+    }
+    return 0
+}
+
+export func selectorOrigOf(c: BCtx, start: usize, count: usize, localSym: u32): u32 {
+    const end = if start + count > c.selectors.len {
+        c.selectors.len
+    } else {
+        start + count
+    }
+    for i in start..end {
+        if c.selectors[i] == localSym {
+            return c.selectors[i]
+        }
+        if localSym != 0 && i < c.selectorAliases.len && c.selectorAliases[i] == localSym {
+            return c.selectors[i]
+        }
+    }
+    return 0
+}
+
+// A selector matches a local name when either its original symbol or its
+// alias symbol equals it. Matching on the raw arrays (not the resolved
+// local name) keeps findNamed correct regardless of alias-array state.
+export func selectorsContain(c: BCtx, start: usize, count: usize, sym: u32): bool {
+    const end = if start + count > c.selectors.len {
+        c.selectors.len
+    } else {
+        start + count
+    }
+    for i in start..end {
+        if c.selectors[i] == sym {
+            return true
+        }
+        if sym != 0 && i < c.selectorAliases.len && c.selectorAliases[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+export func setupSignature(inout prog: SemaProgram, inout c: BCtx) ! Alloc {
+    const it = c.items[c.itemIdx.toUsize()]
+    c.fnDeclaredEff = it.declaredEff
+    c.fnErrTy = it.errTy
+    c.rawDepth = 0
+    c.fnRetTy = if it.retTy == TY_NONE {
+        TY_UNKNOWN
+    } else {
+        it.retTy
+    }
+    c.localTop = 0
+    c.depth = 0
+    let isMethod = false
+    if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len {
+        isMethod = isContainerKind(c.items[it.ownerItemIdx.toUsize()].kind)
+    }
+    if isMethod {
+        const selfTy = aggregateOf(inout prog, inout c, it.ownerItemIdx)
+        const selfSym = c.thisSym // `this` is only required to be consumed when the receiver itself is
+        // moved; an `in`/`inout` self is borrowed and must not trip E0303.
+        const selfOwned = isOwnedTy(c, selfTy)
+        const _ = declareLocal(
+            inout c,
+            selfSym,
+            selfTy,
+            it.recvMode != .In,
+            it.recvMode == .Move,
+            selfOwned && it.recvMode == .Move,
+            .Global,
+            0
+        )
+        c.depth = 1
+    }
+    c.initAssignField = NO_ITEM
+    c.initFieldBase = false
+    if (it.fnFlags & FN_INIT) != 0 {
+        c.inInit = true
+        c.initOwnerItem = it.ownerItemIdx
+        c.initFieldState.clear()
+        if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len {
+            const owner = c.items[it.ownerItemIdx.toUsize()]
+            const fend2 = fieldSpan(c, owner)
+            for f in owner.fieldStart..fend2 {
+                let fv: u8 = 0
+                // Sprint 41: the hidden __iso_lock field is created by
+                // kir lowering, so it counts as initialized from the
+                // start of every user init body.
+                if c.fields[f].hasDefault || c.fields[f].nameSym == ISO_LOCK_SYM {
+                    fv = 1
+                }
+                c.initFieldState.push(fv)
+            }
+        }
+    } else {
+        c.inInit = false
+        c.initFieldState.clear()
+    }
+    bindSignatureParams(inout c, it)
+}
+
+export func snapshotStates(c: BCtx, n: usize): List<OwnState> ! Alloc {
+    let out = List<OwnState>.withCapacity(n + 1)
+    const locals = c.locals.asSlice()
+    for i in 0..n {
+        out.push(locals[i].state)
+    }
+    return move out
+}
+
+export func strLike(c: BCtx, ty: TyId): bool => ty != TY_NONE && (ty == c.strTy || ty == TY_STR)
+
+export func tempOf(src: EInfo, ty: TyId): EInfo => EInfo {
+    ty: ty,
+    sym: 0,
+    member: 0,
+    owner: NO_ITEM,
+    typeName: NO_ITEM,
+    bare: false,
+    placeRoot: false,
+    fallible: src.fallible,
+    prov: src.prov,
+    moved: src.moved,
+    isFreshInit: src.isFreshInit
+}
+
+// Positional field index of `member` on `ownerItem`, or NO_ITEM.
+export func thisFieldIndexOf(c: BCtx, ownerItem: u32, member: u32): u32 {
+    const idx = ownerItem.toUsize()
+    if idx >= c.items.len {
+        return NO_ITEM
+    }
+    const it = c.items[idx]
+    const end = fieldSpan(c, it)
+    let f = it.fieldStart
+    while f < end {
+        if c.fields[f].nameSym == member {
+            return (f - it.fieldStart).toU32()
+        }
+        f += 1
+    }
+    return NO_ITEM
+}
+
+// The Unit item behind a type, or NO_ITEM when it is not a unit.
+export func unitItemOfTy(c: BCtx, ty: TyId): u32 {
+    const n = poolGet(c, ty)
+    if n.kind != .Aggregate {
+        return NO_ITEM
+    }
+    const idx = n.data.toUsize()
+    if idx >= c.items.len {
+        return NO_ITEM
+    }
+    if c.items[idx].kind != HirItemKind.Unit {
+        return NO_ITEM
+    }
+    return n.data
+}
+
+export func upgradeCapture(inout c: BCtx, sym: u32) ! Alloc {
+    if c.capCloId == 0xFFFFFFFF || sym == 0 {
+        return
+    }
+    for i in 0..c.capSyms.len() {
+        if c.capSyms.asSlice()[i] == sym && c.capModes.asSlice()[i] != CAP_MOVE {
+            let _ = c.capModes.set(i, CAP_REF_INOUT)
+            return
+        }
+    }
+}

@@ -1,0 +1,182 @@
+@profile(.native)
+module sema.check_top
+
+import sema.diag { SemaDiag }
+import sema.effects { checkPkgCeilings }
+import sema.model {
+    buildProgramIndices,
+    SemaProgram,
+    firstContainedTypeRef,
+    ownerSpanOf
+}
+import sema.scan_spec { pushTypeSpec }
+import sema.ty {
+    TY_NONE,
+    TY_UNKNOWN,
+    TyId,
+    primitiveTyId
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str }
+import syntax.kind { SyntaxNode, Token, TokKind }
+import syntax.parser_core { skipTrivia }
+import ws.manifest { WsManifest }
+import sema.check_impl { propagateAndCheckCeilings, expandInheritanceAndVTables }
+import sema.check_types {
+    checkLayouts,
+    checkParamRules,
+    checkSimdSpecs,
+    checkTestItems,
+    checkProfiles,
+    checkOwnedAndView
+}
+import sema.check {
+    checkInterfaces,
+    checkIsolatedClasses,
+    checkDuplicates,
+    checkCyclicTypes,
+    checkImportCycles,
+    checkKabiTypes,
+    checkExternSignatures,
+    checkClassMods
+}
+import sema.check_inherit {
+    nameFieldDefaults,
+    mapLayersAndCeilings,
+    expandMixinsAndExtends,
+    checkViewGroupsAndProjections
+}
+import sema.check_extra {
+    resolveTypeRefSpec,
+    resolveGenDefaults,
+    resolveAllSignatures,
+    resolveImportsAndWalls
+}
+
+export func checkWorkspace(
+    inout prog: SemaProgram,
+    ws: WsManifest,
+    hasWs: bool,
+    resolveImports: bool,
+    inout interner: Interner
+): List<SemaDiag> ! Alloc {
+    buildProgramIndices(inout prog)
+    let diags = List<SemaDiag>.withCapacity(8)
+    let layerCeil = List<u32>.withCapacity(8)
+    defer {
+        (move layerCeil).free()
+    }
+    if hasWs {
+        mapLayersAndCeilings(inout prog, ws, inout interner, inout layerCeil)
+    }
+    checkDuplicates(prog, inout diags)
+    resolveImportsAndWalls(inout prog, ws, hasWs, resolveImports, inout diags)
+    // Sprint 57: generic type defaults must be resolved before signatures
+    // that use abbreviated applications (`Container<i64>`).
+    resolveGenDefaults(inout prog, inout interner)
+    resolveAllSignatures(inout prog, inout interner, inout diags)
+    resolveGenDefaults(inout prog, inout interner)
+    checkParamRules(inout prog, inout interner, inout diags)
+    checkSimdSpecs(inout prog, inout interner, inout diags)
+    nameFieldDefaults(inout prog, inout interner)
+    checkLayouts(inout prog, inout interner, inout diags)
+    // Mixins expand first (Sprint 31 S2.5): inheritance flattening must copy
+    // the superclass's full field span including its mixin-appended fields,
+    // otherwise derived layouts miss the base mixin prefix entirely.
+    expandMixinsAndExtends(inout prog, inout interner, inout diags)
+    checkClassMods(prog, inout diags)
+    expandInheritanceAndVTables(inout prog, inout interner, inout diags)
+    checkIsolatedClasses(prog, inout diags)
+    checkKabiTypes(prog, inout diags)
+    checkTestItems(prog, inout diags)
+    checkViewGroupsAndProjections(inout prog, inout interner, inout diags)
+    checkOwnedAndView(inout prog, inout interner, inout diags)
+    checkCyclicTypes(prog, inout diags)
+    checkInterfaces(prog, inout diags)
+    checkExternSignatures(prog, inout diags)
+    checkProfiles(prog, inout diags)
+    checkImportCycles(prog, inout diags)
+    propagateAndCheckCeilings(
+        inout prog,
+        layerCeil.asSlice(),
+        hasWs,
+        inout diags
+    )
+    checkPkgCeilings(
+        inout prog,
+        inout interner,
+        ws.pkgNames.asSlice(),
+        ws.pkgCeilEff.asSlice(),
+        ws.pkgCeilProp.asSlice(),
+        inout diags
+    )
+    const extra = prog.deferred.asSlice()
+    for i in 0..extra.len {
+        diags.push(extra[i])
+    }
+    return move diags
+}
+// Convenience entry point for body checking: accepts a TypeRef node directly or any
+// node that owns one (VarStmt), and resolves it in the owning item's generic scope.
+export func resolveTypeRefNode(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    nodeIdx: usize,
+    itemIdx: u32,
+    inout interner: Interner
+): TyId ! Alloc {
+    if nodeIdx >= nodes.len {
+        return TY_UNKNOWN
+    }
+    const idx = itemIdx.toUsize()
+    if idx >= prog.items.len() {
+        return TY_UNKNOWN
+    }
+    const it = prog.items.asSlice()[idx]
+    const n = nodes[nodeIdx]
+    let tyIdx = nodeIdx
+    if n.kind != .TypeRef {
+        tyIdx = firstContainedTypeRef(nodes, n)
+        if tyIdx >= nodes.len {
+            return TY_UNKNOWN
+        }
+    }
+    const owner = ownerSpanOf(prog, it)
+    const tn = nodes[tyIdx]
+    // Sprint 56 perf: a bare single-token primitive type ref outside generic
+    // scopes resolves directly without building a type spec.
+    if owner.count == 0 && it.genericCount == 0 && tn.firstTok < toks.len && tn.tokCount > 0 {
+        const t0 = toks[tn.firstTok]
+        if t0.kind == TokKind.Ident || t0.kind == TokKind.Keyword {
+            let nx = tn.firstTok + 1
+            skipTrivia(toks, inout nx)
+            if nx >= tn.firstTok + tn.tokCount || nx >= toks.len {
+                const prim = primitiveTyId(src[t0.start..t0.start + t0.len])
+                if prim != TY_NONE {
+                    return prim
+                }
+            }
+        }
+    }
+    const specIdx = pushTypeSpec(
+        src,
+        toks,
+        tn.firstTok,
+        tn.firstTok + tn.tokCount,
+        inout prog
+    )
+    const spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    return resolveTypeRefSpec(
+        inout prog,
+        it.modIdx,
+        spec,
+        owner.start,
+        owner.count,
+        it.genericStart,
+        it.genericCount,
+        inout interner
+    )
+}

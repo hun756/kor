@@ -1,0 +1,646 @@
+@profile(.native)
+module sema.effect_audit
+
+import hir.types { HirItemKind }
+import sema.effects {
+    effectBit,
+    fxClosureBodyBits,
+    oldMaskToNew,
+    propMaskOf,
+    CH_ALLOC
+}
+import sema.bctx {
+    BCtx,
+    EInfo,
+    NO_ITEM,
+    fieldSpan,
+    internTy,
+    poolGet,
+    refreshPool
+}
+import sema.bctx_types {
+    compat,
+    elemTy,
+    emitTok,
+    modSym,
+    isVague,
+    kindOf,
+    paramSpan,
+    typeImplements
+}
+import sema.bctx_walk {
+    requireLive,
+    requireMutable,
+    selectorsContain,
+    strLike
+}
+import sema.bctx_preds {
+    findLocal,
+    findNamed,
+    isPinnedTy,
+    nodeEnd,
+    noteConsume,
+    ownerItemOf
+}
+import sema.diag { SemaDiag }
+import sema.model { SemaProgram, boundIfaceOfItem, isSubclassOf }
+import sema.ty {
+    TY_NONE,
+    TY_UNKNOWN,
+    TY_VOID,
+    TyId,
+    TyKind,
+    wrappedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, StrBuf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.parser_core { tokIs, tokText }
+import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
+import sema.body_base {
+    REGION_ESCAPE_SCAN_LIMIT,
+    checkPolyCoerceAt,
+    checkPolyForbidAt,
+    projFieldBit
+}
+
+export func checkCallArg(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    itemIdx: u32,
+    argIdx: usize,
+    arg: EInfo,
+    at: usize
+) ! Alloc {
+    if itemIdx == NO_ITEM {
+        return
+    }
+    const it = c.items[itemIdx.toUsize()]
+    if it.paramCount == 0 {
+        return
+    }
+    const pend = paramSpan(c, it)
+    const pidx = it.paramStart + argIdx
+    if pidx >= pend {
+        return
+    }
+    const p = c.params[pidx]
+    let polyMiss: bool = false
+    let sliceBad: bool = false
+    if kindOf(c, p.tyId) == .Poly && kindOf(c, arg.ty) == .Aggregate {
+        let pIface = poolGet(c, p.tyId).data
+        let aIface = poolGet(c, arg.ty).data
+        if pIface != NO_ITEM && aIface.toUsize() < c.items.len && !typeImplements(c, aIface, pIface) {
+            polyMiss = true
+        }
+    }
+    if p.mode != .Inout && kindOf(c, p.tyId) == .Aggregate && kindOf(c, arg.ty) == .Aggregate {
+        let eItA = poolGet(c, p.tyId).data
+        let aItA = poolGet(c, arg.ty).data
+        if eItA != aItA && eItA.toUsize() < c.items.len && aItA.toUsize() < c.items.len {
+            let eItmA = c.items[eItA.toUsize()]
+            let aItmA = c.items[aItA.toUsize()]
+            if eItmA.kind == aItmA.kind && (eItmA.kind == HirItemKind.Class || eItmA.kind == HirItemKind.LinearClass) && isSubclassOf(prog, aItA, eItA) {
+                sliceBad = true
+            }
+        }
+    }
+    if p.tyId != TY_NONE && !compat(inout prog, c, p.tyId, arg.ty) {
+        if polyMiss {
+            emitTok(inout c, .InterfaceMethodMissing, p.nameSym, at)
+        } else {
+            emitTok(inout c, .TypeMismatch, p.nameSym, at)
+        }
+    } else if sliceBad {
+        emitTok(inout c, .ImplicitCopyOfMoveOnly, p.nameSym, at)
+    }
+    checkPolyForbidAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+    checkPolyCoerceAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+    const pn = poolGet(c, p.tyId)
+    if pn.kind == .TypeParam {
+        const iface = boundIfaceOfItem(prog, itemIdx, pn.data)
+        if iface != 0 {
+            const ifaceItem = findNamed(c, iface, true)
+            if ifaceItem != NO_ITEM && kindOf(c, arg.ty) == .Aggregate {
+                const target = poolGet(c, arg.ty).data
+                if !typeImplements(c, target, ifaceItem) {
+                    emitTok(inout c, .UnsatisfiedGenericBound, p.nameSym, at)
+                }
+            }
+        }
+    }
+    if p.mode == .Inout {
+        requireMutable(inout c, arg.sym, at)
+        requireLive(inout c, arg.sym, at)
+    }
+    if p.mode == .Move && isPinnedTy(c, arg.ty) {
+        emitTok(inout c, .MoveOfPinnedClass, arg.sym, at)
+    }
+    if p.mode == .Inout && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && arg.sym == c.thisSym && arg.member != 0 {
+        let curIt2 = c.items[c.itemIdx.toUsize()]
+        if curIt2.hasProj {
+            let bit2 = projFieldBit(c, curIt2.ownerItemIdx, arg.member)
+            if bit2 != 0 && (curIt2.projWriteMask & bit2) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, arg.member, at)
+            }
+        }
+    }
+    if p.mode == .Move && arg.bare {
+        const slot = findLocal(c, arg.sym)
+        noteConsume(inout c, slot)
+    }
+}
+
+// Sprint 51: a closure value (already walked, possibly stored in a local) is
+// checked against an expected `fn(...): T ! Err uses E forbids { ... }` type at
+// the coercion point. The closure body's inferred effects must respect both the
+// negative `forbids` bound and the positive `uses` bound.
+export func checkClosureAgainstFnTy(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    expTy: TyId,
+    cid: u32,
+    at: usize,
+    subjectSym: u32
+) ! Alloc {
+    if kindOf(c, expTy) != TyKind.FnType || cid.toUsize() >= prog.cloNodeId.len() {
+        return
+    }
+    let sig = prog.pool.fnSigOf(expTy)
+    if sig.forbidsMask == 0 && sig.forbidsProp == 0 && sig.usesMask == 0 && sig.effMask == 0 {
+        return
+    }
+    const cloNode = prog.cloNodeId.asSlice()[cid.toUsize()]
+    const fbits = fxClosureBodyBits(
+        inout prog,
+        c.src,
+        c.toks,
+        c.nodes,
+        c.modIdx,
+        cloNode,
+        inout interner
+    )
+    if sig.forbidsProp != 0 && (propMaskOf(fbits) & sig.forbidsProp) != 0 {
+        emitTok(inout c, .EffectPropertyForbidden, subjectSym, at)
+        return
+    }
+    if sig.forbidsMask != 0 && (fbits & sig.forbidsMask) != 0 {
+        emitTok(inout c, .EffectPropertyForbidden, subjectSym, at)
+        return
+    }
+    if sig.usesMask != 0 || sig.effMask != 0 {
+        const allowed = sig.usesMask | oldMaskToNew(sig.effMask)
+        if (fbits & ~allowed) != 0 {
+            emitTok(inout c, .UnhandledEffect, subjectSym, at)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ calls
+export func checkFnSigCompat(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    expTy: TyId,
+    paramTys: TyId[],
+    retTy: TyId,
+    effMask: u32,
+    at: usize,
+    subjectSym: u32
+) ! Alloc {
+    if kindOf(c, expTy) != TyKind.FnType {
+        return
+    }
+    let sig = prog.pool.fnSigOf(expTy)
+    if paramTys.len != sig.paramCount.toUsize() {
+        emitTok(inout c, .TypeMismatch, subjectSym, at)
+        return
+    }
+    for pi in 0..paramTys.len {
+        let expP = prog.pool.fnParamAt(expTy, pi)
+        if !isVague(c, expP) && !isVague(c, paramTys[pi]) && !compat(inout prog, c, expP, paramTys[pi]) {
+            emitTok(inout c, .TypeMismatch, subjectSym, at)
+        }
+    }
+    if !isVague(c, sig.retTy) && !isVague(c, retTy) && !compat(inout prog, c, sig.retTy, retTy) {
+        emitTok(inout c, .TypeMismatch, subjectSym, at)
+    }
+    if (effMask & ~sig.effMask) != 0 {
+        emitTok(inout c, .UnhandledEffect, subjectSym, at)
+    }
+}
+
+export func checkWithExprEscape(inout c: BCtx, stmtId: u32, blockId: u32, resTy: TyId) ! Alloc {
+    if !regionEscapableTy(c, resTy) {
+        return
+    }
+    const tailId = withTailExprId(c, blockId)
+    if tailId == NO_NODE {
+        return
+    }
+    for wi in 0..c.withStack.len() {
+        const sc = c.withStack.asSlice()[wi]
+        if sc.channel != CH_ALLOC {
+            continue
+        }
+        let hit = nodeMentionsSym(c, tailId, sc.bindSym, 0) || nodeMentionsSym(c, tailId, sc.handlerSym, 0)
+        if !hit {
+            for ri in sc.regionBase..c.regionSyms.len() {
+                if nodeMentionsSym(c, tailId, c.regionSyms.asSlice()[ri], 0) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            const tn = c.nodes[stmtId.toUsize()]
+            emitTok(inout c, .RegionEscapeViolation, 0, tn.firstTok)
+            return
+        }
+    }
+}
+
+export func childList(c: BCtx, parentId: u32): List<u32> ! Alloc {
+    let out = List<u32>.new()
+    let cur = firstChildOf(c.nodes, parentId)
+    while cur != NO_NODE {
+        out.push(cur)
+        cur = nextSiblingOf(c.nodes, cur)
+    }
+    return out
+}
+
+export func closureEffOf(c: BCtx, nodeId: u32): u32 {
+    const effId = findChildKind(c.nodes, nodeId, NodeKind.EffectClause)
+    if effId == NO_NODE {
+        return 0
+    }
+    const en = c.nodes[effId.toUsize()]
+    let eff: u32 = 0
+    let signAdd = true
+    let i = en.firstTok
+    let stop = en.firstTok + en.tokCount
+    while i < stop && i < c.toks.len {
+        if tokIs(c.src, c.toks, i, "!") {
+            signAdd = true
+        } else if tokIs(c.src, c.toks, i, "+") {
+            signAdd = true
+        } else if tokIs(c.src, c.toks, i, "-") {
+            signAdd = false
+        } else if c.toks[i].kind == TokKind.Ident || c.toks[i].kind == TokKind.Keyword {
+            const bit = effectBit(tokText(c.src, c.toks[i]))
+            if signAdd {
+                eff = eff | bit
+            } else {
+                eff = eff & ~bit
+            }
+        }
+        i += 1
+    }
+    return eff
+}
+
+export func collectionElemTy(c: BCtx, interner: Interner, iterTy: TyId): TyId {
+    if isVague(c, iterTy) {
+        return TY_UNKNOWN
+    }
+    const k = kindOf(c, iterTy)
+    if k == .Slice || k == .Array {
+        return elemTy(c, iterTy)
+    }
+    if k == .GenericApp || k == .Aggregate {
+        const owner = ownerItemOf(c, iterTy)
+        if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+            return TY_UNKNOWN
+        }
+        const it = c.items[owner.toUsize()]
+        const name = interner.resolve(it.nameSym)
+        if !isListCollectionName(name) {
+            return TY_UNKNOWN
+        }
+        if c.pool.genericArgCount(iterTy) >= 1 {
+            return c.pool.genericArgAt(iterTy, 0)
+        }
+    }
+    return TY_UNKNOWN
+}
+
+export func countInoutYieldStmts(c: BCtx, nodeId: u32): u32 {
+    let n = c.nodes[nodeId.toUsize()]
+    let k = n.kind
+    if k == NodeKind.YieldStmt {
+        return if yieldStmtIsInout(c, nodeId) {
+            1
+        } else {
+            0
+        }
+    }
+    if k == NodeKind.ClosureExpr || k == NodeKind.FuncDecl {
+        return 0
+    }
+    let total: u32 = 0
+    let child = firstChildOf(c.nodes, nodeId)
+    while child != NO_NODE {
+        total += countInoutYieldStmts(c, child)
+        child = nextSiblingOf(c.nodes, child)
+    }
+    return total
+}
+
+export func countNamedFields(c: BCtx, itemIdx: u32): u32 {
+    if itemIdx.toUsize() >= c.items.len {
+        return 0
+    }
+    let it = c.items[itemIdx.toUsize()]
+    let fend = fieldSpan(c, it)
+    let n: u32 = 0
+    for f in it.fieldStart..fend {
+        if c.fields[f].nameSym != 0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+export func emitMethodCallParensDiag(
+    inout interner: Interner,
+    inout c: BCtx,
+    member: u32,
+    at: usize
+) ! Alloc {
+    let sb = StrBuf.new()
+    defer {
+        (move sb).free()
+    }
+    sb.pushStr("method '")
+    sb.pushStr(interner.resolve(member))
+    sb.pushStr("' must be called with '()'")
+    const msgSym = interner.intern(sb.asStr())
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    const d = SemaDiag {
+        msgSym: msgSym,
+        kind: .TypeMismatch,
+        modSym: modSym(c),
+        subjectSym: member,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+// Sprint 47: true when the expression is `<sym>.method(...)` or a bare
+// `<sym>` reference. Used by the with-alloc region escape check without
+// changing global borrow-root inference for str-returning methods.
+export func exprRootsSym(c: BCtx, exprId: u32, sym: u32): bool {
+    if sym == 0 || exprId == NO_NODE || exprId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[exprId.toUsize()]
+    if n.kind == NodeKind.CallExpr {
+        const calleeId = firstChildOf(c.nodes, exprId)
+        if calleeId != NO_NODE && calleeId.toUsize() < c.nodes.len && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            const baseId = firstChildOf(c.nodes, calleeId)
+            if baseId != NO_NODE && baseId.toUsize() < c.nodes.len {
+                const bn = c.nodes[baseId.toUsize()]
+                if bn.kind == NodeKind.IdentExpr && bn.firstTok < c.toks.len && c.toks[bn.firstTok].sym == sym {
+                    return true
+                }
+            }
+        }
+    }
+    if n.kind == NodeKind.IdentExpr && n.firstTok < c.toks.len && c.toks[n.firstTok].sym == sym {
+        return true
+    }
+    return false
+}
+
+export func fieldNameSymOf(c: BCtx, exprId: u32, baseId: u32): u32 {
+    const from = nodeEnd(c.nodes[baseId.toUsize()])
+    const stop = nodeEnd(c.nodes[exprId.toUsize()])
+    let i = from
+    while i < stop && i < c.toks.len {
+        const t = c.toks[i]
+        if t.kind == TokKind.Ident || t.kind == TokKind.Keyword || t.kind == TokKind.IntLit {
+            return t.sym
+        }
+        i += 1
+    }
+    return 0
+}
+
+export func firstSigTok(c: BCtx, fromTok: usize, stop: usize): usize {
+    let i = fromTok
+    while i < stop && i < c.toks.len {
+        if !isTriviaTok(c.toks[i].kind) {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+
+export func importedBySelector(c: BCtx, sym: u32): bool {
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    const mm = c.mods[midx]
+    const iend = if mm.importStart + mm.importCount > c.imports.len {
+        c.imports.len
+    } else {
+        mm.importStart + mm.importCount
+    }
+    for i in mm.importStart..iend {
+        const imp = c.imports[i]
+        if imp.selCount > 0 && selectorsContain(c, imp.selStart, imp.selCount, sym) {
+            return true
+        }
+    }
+    return false
+}
+
+export func isBuiltinCallName(name: Str): bool => switch name {
+    "consume" => true
+    "ptrNull" => true
+    "ptrIsNull" => true
+    "ptrCast" => true
+    "ptrAdd" => true
+    "ptrRead" => true
+    "ptrWrite" => true
+    "ptrSlice" => true
+    "ptrFromAddr" => true
+    "ptrAddrOf" => true
+    "needsDrop" => true
+    "dropInPlace" => true
+    "sizeOf" => true
+    "alignOf" => true
+    "fmtTo" => true
+    "print" => true
+    "println" => true
+    // Sprint 44: trap builtins lowered specially in kir (file:line:col).
+    "assert" => true
+    "assertMsg" => true
+    "panic" => true
+    "expectEq" => true
+    // Sprint 46: dbg is a compiler-recognized no-effect builtin.
+    "dbg" => true
+    _ => false
+}
+
+export func isListCollectionName(name: Str): bool => switch name {
+    "List" => true
+    "UnmanagedList" => true
+    "PolyList" => true
+    _ => false
+}
+// ------------------------------------------------------------------ node walks
+// Expressions and statements are walked over CST node ids (child chains),
+// never raw token cursors: the parser has already resolved precedence,
+// postfix binding and recovery into the tree shape.
+export func isTriviaTok(k: TokKind): bool => switch k {
+    TokKind.Whitespace,
+    TokKind.Newline,
+    TokKind.LineComment,
+    TokKind.DocComment,
+    TokKind.BlockComment => true
+    _ => false
+}
+
+// True when the CST subtree under nodeId contains an IdentExpr naming sym.
+// Used by the with-expression region escape check, including tail results.
+export func nodeMentionsSym(c: BCtx, nodeId: u32, sym: u32, depth: u32): bool {
+    if sym == 0 || depth > REGION_ESCAPE_SCAN_LIMIT || nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if n.kind == NodeKind.IdentExpr && n.firstTok < c.toks.len && c.toks[n.firstTok].sym == sym {
+        return true
+    }
+    let ch = firstChildOf(c.nodes, nodeId)
+    while ch != NO_NODE {
+        if nodeMentionsSym(c, ch, sym, depth + 1) {
+            return true
+        }
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    return false
+}
+
+export func regionEscapableTy(c: BCtx, ty: TyId): bool {
+    if isVague(c, ty) {
+        return false
+    }
+    const k = kindOf(c, ty)
+    if k == .Ptr || k == .Slice || k == .Str || strLike(c, ty) {
+        return true
+    }
+    if k == .Option {
+        return regionEscapableTy(c, poolGet(c, ty).inner)
+    }
+    return false
+}
+export func substIfaceTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    ty: TyId,
+    args: TyId[]
+): TyId ! Alloc {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return ty
+    }
+    const n = poolGet(c, ty)
+    if n.kind == TyKind.TypeParam {
+        const idx = n.data.toUsize()
+        if idx < args.len {
+            if args[idx] == TY_VOID {
+                return TY_NONE
+            }
+            return args[idx]
+        }
+        return ty
+    }
+    if n.kind == .Slice || n.kind == .Ptr || n.kind == .Option || n.kind == .Array {
+        const inner = substIfaceTy(inout prog, inout c, n.inner, args)
+        if inner == n.inner {
+            return ty
+        }
+        return internTy(inout prog, inout c, wrappedTy(n.kind, inner, n.data, n.isMut))
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let subArgs = List<TyId>.withCapacity(cnt)
+        defer {
+            (move subArgs).free()
+        }
+        let changed = false
+        for ai in 0..cnt {
+            const orig = prog.pool.genericArgAt(ty, ai)
+            const sub = substIfaceTy(inout prog, inout c, orig, args)
+            if sub != orig {
+                changed = true
+            }
+            subArgs.push(sub)
+        }
+        if !changed {
+            return ty
+        }
+        const out = prog.pool.internGenericApp(n.data, subArgs.asSlice())
+        refreshPool(inout prog, inout c)
+        return out
+    }
+    return ty
+}
+
+// Last value-producing expression of a block, or NO_NODE when the block ends
+// in a statement that yields no value.
+export func withTailExprId(c: BCtx, blockId: u32): u32 {
+    if blockId == NO_NODE || blockId.toUsize() >= c.nodes.len {
+        return NO_NODE
+    }
+    const blk = c.nodes[blockId.toUsize()]
+    if blk.kind != NodeKind.Block {
+        return blockId
+    }
+    let last: u32 = NO_NODE
+    let ch = firstChildOf(c.nodes, blockId)
+    while ch != NO_NODE {
+        last = ch
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    if last == NO_NODE {
+        return NO_NODE
+    }
+    const lk = c.nodes[last.toUsize()].kind
+    if lk == NodeKind.ExprStmt {
+        return firstChildOf(c.nodes, last)
+    }
+    if lk == NodeKind.Block {
+        return withTailExprId(c, last)
+    }
+    if lk == NodeKind.VarStmt || lk == NodeKind.ReturnStmt || lk == NodeKind.ThrowStmt || lk == NodeKind.BreakStmt || lk == NodeKind.ContinueStmt || lk == NodeKind.DeferStmt || lk == NodeKind.WhileStmt || lk == NodeKind.LoopExpr || lk == NodeKind.ForStmt || lk == NodeKind.GuardStmt || lk == NodeKind.LockStmt || lk == NodeKind.ScopeStmt || lk == NodeKind.WithStmt {
+        return NO_NODE
+    }
+    return last
+}
+
+export func yieldStmtIsInout(c: BCtx, nodeId: u32): bool {
+    let n = c.nodes[nodeId.toUsize()]
+    let i = firstSigTok(c, n.firstTok + 1, nodeEnd(n))
+    return i < c.toks.len && tokIs(c.src, c.toks, i, "inout")
+}

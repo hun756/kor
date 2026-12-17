@@ -1,0 +1,920 @@
+@profile(.native)
+module kir.ctrl_15
+
+import sys.rt { envIsSet }
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    badE,
+    bindPush,
+    bindRestore,
+    bindScope,
+    boolOf,
+    KCH_ALLOC,
+    KCH_FS,
+    KCH_DIAG,
+    KCH_SPAWN,
+    KCH_CLOCK,
+    KCH_RAND,
+    enumVariantBase,
+    enumVariantFieldCount,
+    enumVariantTag,
+    externSigOf,
+    scalarOf
+}
+import kir.ctx_types {
+    fieldTypeAt,
+    findModuleFunc,
+    findTypeItem,
+    i32Of,
+    isAggregateKir,
+    isFloatTy,
+    isIntTy,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    placeE,
+    placeEId,
+    setSlotDecl,
+    u8Of,
+    valE,
+    voidOf
+}
+import kir.drop {
+    emitOwnedDropsFrom,
+    emitOwnedFlagInitFalse,
+    initPlaceIsBorrowed,
+    isOwnedTyId,
+    ownedDisarmSym,
+    ownedEntryForSlot,
+    ownedPush,
+    ownedStateDegradeAll,
+    ownedStateJoinSnap,
+    ownedStateRestorePrefix,
+    ownedStateSet,
+    ownedStateSnapshot
+}
+import kir.emit_types { tryConstSsaSlot }
+import kir.emit {
+    allocSlotIdx,
+    constBool,
+    internPtr,
+    valOf
+}
+import kir.emit_ops {
+    allocKirSlot,
+    slotPtrFor,
+    coerce,
+    memStore
+}
+import kir.emit_flow {
+    isConstVarStmt,
+    isScalarOrPtrKirTy,
+    emitTrap,
+    ensureErrSlots,
+    fieldPtr,
+    funcAddr,
+    gammaTy,
+    loadSlotIdx,
+    memLoad
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    gammaVoid,
+    setResults2,
+    sliceLen,
+    slicePtr,
+    zeroOf
+}
+import kir.emit_mem { boolNot, callExtern, cmpOp }
+import kir.emit_str {
+    slotStoreE,
+    stackSlot,
+    storeSlotIdx,
+    thetaState
+}
+import kir.mono { NONE_MONO }
+import kir.pat { Arm, Pat, collectPatternsNode }
+import kir.tymap { enumStructTyOf, unitBackingOf }
+import kir.tymap_types { ensureMonoFreeFunc, ensureMonoType }
+import kir.tymap_generics { enumItemOfTy }
+import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
+import kir.tymap_mono { semaTyFromToks }
+import kir.types {
+    KOP_CMP_EQ,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SLICE,
+    KTY_U64,
+    KTY_U8,
+    KirModule
+}
+import sema.ty { TY_NONE, TyId }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.ast { argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { tokIs }
+import kir.ctrl_02 { clearFlags }
+import kir.ctrl_03 { containsTryNode }
+import kir.ctrl_05 { emitDefers, emitFxDiagCall }
+import kir.ctrl_06 {
+    emitTrapAtCall,
+    emitTrapIf2Call,
+    emitTrapIfCall,
+    ensureRetFlagImpl,
+    exitCbWithSig
+}
+import kir.ctrl_07 { initCallInfo, labelSymOfNodeKir }
+import kir.ctrl_08 { loopContinue }
+import kir.ctrl_09 { runLoopBodyNode }
+import kir.ctrl_00 { storePolyFat }
+import kir.ctrl_14 { switchChain }
+import kir.ctrl_01 { syncExternIdx }
+import kir.lower_hook { LowerHook }
+
+export func lowerSwitchNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const scrutId = firstChildOf(mv.nodes, nodeId)
+    if scrutId == NO_NODE {
+        return badE()
+    }
+    let swMode: u32 = 0
+    const swNode = mv.nodes[nodeId.toUsize()]
+    if swNode.firstTok < mv.toks.len && tokIs(mv.src, mv.toks, swNode.firstTok, "inout") {
+        swMode = 1
+    } else {
+        let ti3 = swNode.firstTok
+        const tend3 = mv.nodes[scrutId.toUsize()].firstTok
+        while ti3 < tend3 && ti3 < mv.toks.len {
+            if tokIs(mv.src, mv.toks, ti3, "move") {
+                swMode = 2
+                break
+            }
+            ti3 += 1
+        }
+    }
+    const scrut = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        scrutId,
+        NO_TY,
+        true, mv, inout hook)
+    if swMode == 2 && scrut.sym != 0 {
+        ownedDisarmSym(inout m, inout c, scrut.sym)
+    }
+    let pats = List<Pat>.new()
+    defer {
+        (move pats).free()
+    }
+    let binds = List<u32>.new()
+    defer {
+        (move binds).free()
+    }
+    let arms = List<Arm>.new()
+    defer {
+        (move arms).free()
+    }
+    const patHint = enumItemOfTy(c, scrut.placeId)
+    let armId = nextSiblingOf(mv.nodes, scrutId)
+    while armId != NO_NODE {
+        const patStart = pats.len()
+        let guardId: u32 = NO_NODE
+        const bodyNodeId = collectPatternsNode(
+            inout c,
+            armId,
+            patHint,
+            inout pats,
+            inout binds,
+            inout guardId, mv)
+        arms.push(Arm {
+                patStart: patStart.toU32(),
+                patCount: (pats.len() - patStart).toU32(),
+                bodyStart: 0,
+                bodyEnd: 0,
+                bodyNode: bodyNodeId,
+                guardNode: guardId
+            })
+        armId = nextSiblingOf(mv.nodes, armId)
+    }
+    if arms.len() == 0 {
+        return badE()
+    }
+    let resTy = NO_TY
+    if exprPos {
+        resTy = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+    }
+    const outTy = if exprPos {
+        resTy
+    } else {
+        voidOf(c)
+    }
+    return switchChain(
+        inout m,
+        inout c,
+        inout interner,
+        scrut,
+        arms,
+        pats,
+        binds,
+        0,
+        resTy,
+        exprPos,
+        outTy,
+        swMode, mv, hook)
+}
+
+export func lowerThreadSpawnNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    if argListId == NO_NODE {
+        return badE()
+    }
+    const a0raw = firstChildOf(mv.nodes, argListId)
+    if a0raw == NO_NODE {
+        return badE()
+    }
+    const a0 = if mv.nodes[a0raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a0raw)
+    } else {
+        a0raw
+    }
+    const a1raw = nextSiblingOf(mv.nodes, a0raw)
+    if a1raw == NO_NODE {
+        return badE()
+    }
+    const a1 = if mv.nodes[a1raw.toUsize()].kind == NodeKind.Arg {
+        firstChildOf(mv.nodes, a1raw)
+    } else {
+        a1raw
+    }
+    const n0 = mv.nodes[a0.toUsize()]
+    let wSym: u32 = 0
+    {
+        let i = n0.firstTok
+        while i < n0.firstTok + n0.tokCount && i < mv.toks.len {
+            if mv.toks[i].kind == TokKind.Ident || mv.toks[i].kind == TokKind.Keyword {
+                wSym = mv.toks[i].sym
+                break
+            }
+            i += 1
+        }
+    }
+    if wSym == 0 {
+        return badE()
+    }
+    let wItem = NO_ITEM
+    for mi in 0..c.module.mods.len {
+        const hit = findModuleFunc(c, mi.toU32(), wSym)
+        if hit != NO_ITEM {
+            wItem = hit
+            break
+        }
+    }
+    if wItem == NO_ITEM {
+        return badE()
+    }
+    let substE = List<u32>.new()
+    defer {
+        (move substE).free()
+    }
+    const mono = ensureMonoFreeFunc(inout m, inout c, wItem, substE.asSlice(), inout interner)
+    if mono == NONE_MONO {
+        return badE()
+    }
+    const lam = c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+    const ctxE = hook.expr(inout m, inout c, inout interner, a1, NO_TY, true, mv, inout hook)
+    // Class-typed contexts travel as pointer values (EVal.v); struct
+    // contexts travel as places (EVal.ptr is the struct address).
+    const ctxV = if ctxE.ty != NO_TY && typeTagOf(m, ctxE.ty) == KTY_PTR && ctxE.v != NO_VAL {
+        ctxE.v
+    } else if ctxE.ptr != NO_VAL {
+        ctxE.ptr
+    } else {
+        ctxE.v
+    }
+    if ctxV == NO_VAL {
+        return badE()
+    }
+    const ptrTy = internPtr(inout m, scalarOf(c, KTY_U8), false)
+    const addrV = funcAddr(inout m, inout c, lam, ptrTy)
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(ptrTy)
+    ps.push(ptrTy)
+    const extIdx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_thread_spawn", scalarOf(c, KTY_U64), ps)
+    if extIdx == NONE_INDEX {
+        return badE()
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    // Canonicalize both pointers to Ptr<u8> via PtrCast (verifier
+    // extern args need exact sig types up to ro-coercion; machine ABI
+    // is pointer-sized either way, matching the usize trampoline).
+    const ctxPtrTy = internPtr(inout m, scalarOf(c, KTY_U8), true)
+    args.push(addrV)
+    args.push(castPtr(inout m, inout c, ctxV, ctxPtrTy))
+    args.push(c.flow.state)
+    const sig = externSigOf(m, extIdx)
+    const rawHandle = callExtern(inout m, inout c, extIdx, args, sig)
+    // JoinHandle usually is NOT imported by the spawner (it only names
+    // Thread), so findTypeItem (current-module + imports) misses it:
+    // scan all items for the sys.sync JoinHandle instead.
+    let jItem = findTypeItem(c, interner.intern("JoinHandle"))
+    if jItem == NO_ITEM {
+        for ji in 0..c.module.items.len {
+            const cand = c.module.items[ji]
+            if cand.nameSym == interner.intern("JoinHandle") && cand.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[cand.modIdx.toUsize()].modSym), "sys.sync") {
+                jItem = ji.toU32()
+                break
+            }
+        }
+    }
+    if jItem == NO_ITEM {
+        return badE()
+    }
+    let noArgs = List<u32>.new()
+    defer {
+        (move noArgs).free()
+    }
+    const jMono = ensureMonoType(inout m, inout c, jItem, noArgs.asSlice(), inout interner)
+    if jMono == NONE_MONO {
+        return badE()
+    }
+    const jTy = c.types.mono.types.asSlice()[jMono.toUsize()].kirStructTy
+    const slot = stackSlot(inout m, inout c, jTy)
+    if slot == NO_VAL {
+        return badE()
+    }
+    const fp = fieldPtr(inout m, inout c, slot, 0, true)
+    memStore(inout m, inout c, fp, rawHandle)
+    return placeE(jTy, slot, slot, jTy, true)
+}
+
+export func lowerThrowNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    if c.loops.inLoopBodyCb {
+        let valId2 = firstChildOf(mv.nodes, nodeId)
+        if valId2 != NO_NODE {
+            let ev2 = hook.expr(inout m, inout c, inout interner, valId2, c.loops.cbErrTy, true, mv, inout hook)
+            if c.loops.cbErrTy != NO_TY && c.loops.cbCtxPtr != NO_VAL {
+                let efp = fieldPtr(inout m, inout c, c.loops.cbCtxPtr, c.loops.cbErrField, true)
+                let eptrTy = fieldTypeAt(m, c.loops.cbCtxTy, c.loops.cbErrField)
+                let eloaded = memLoad(inout m, inout c, efp, eptrTy)
+                if isAggregateKir(m, c.loops.cbErrTy) {
+                    if ev2.v != NO_VAL {
+                        copyAggregate(inout m, inout c, eloaded, ev2.v, c.loops.cbErrTy)
+                    }
+                } else {
+                    memStore(inout m, inout c, eloaded, coerce(inout m, inout c, ev2, c.loops.cbErrTy))
+                }
+            }
+        }
+        let sig3 = constInt(inout m, inout c, i32Of(c), 3, 0)
+        return exitCbWithSig(inout m, inout c, inout interner, sig3, mv, hook)
+    }
+    const ety = c.defers.errTy
+    let ev = badE()
+    const valId = firstChildOf(mv.nodes, nodeId)
+    if valId != NO_NODE {
+        ev = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            valId,
+            ety,
+            true, mv, inout hook)
+    }
+    c.flow.mayReturn = true
+    if ety != NO_TY {
+        ensureErrSlots(inout m, inout c)
+        const evSlot = c.defers.errVal
+        const ef = c.defers.errFlag
+        const cv = coerce(inout m, inout c, ev, ety)
+        slotStoreE(inout m, inout c, evSlot, valE(ety, cv))
+        emitDefers(inout m, inout c, inout interner, 0, true, mv, hook)
+        if c.owned.ownedCount > 0 {
+            emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+        }
+        storeSlotIdx(inout m, inout c, ef, constBool(inout m, inout c, true))
+    }
+    return badE()
+}
+
+export func lowerTrapBuiltin(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    name: Str,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let a0 = if argListId != NO_NODE {
+        firstChildOf(mv.nodes, argListId)
+    } else {
+        NO_NODE
+    }
+    let a0v = if a0 != NO_NODE {
+        argValueOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1 = if a0 != NO_NODE {
+        nextSiblingOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1v = if a1 != NO_NODE {
+        argValueOf(mv.nodes, a1)
+    } else {
+        NO_NODE
+    }
+    // Sprint 46: dbg(msg, val) — debug-only emit, stripped to zero
+    // nodes in release builds (KOR_RELEASE=1 at compile time).
+    if strEq(name, "dbg") {
+        if !envIsSet("KOR_RELEASE") {
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, true, mv, hook)
+        }
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    if strEq(name, "panic") {
+        let msgPtr: u32 = NO_VAL
+        let msgLen: u32 = NO_VAL
+        if a0v != NO_NODE {
+            let mvE = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
+            if mvE.v != NO_VAL && typeTagOf(m, mvE.ty) == KTY_SLICE {
+                msgPtr = slicePtr(inout m, inout c, mvE.v)
+                msgLen = sliceLen(inout m, inout c, mvE.v)
+            }
+        }
+        emitTrapAtCall(inout m, inout c, inout interner, mv, argListId, TRAP_PANIC, msgPtr, msgLen)
+        emitTrap(inout m, inout c, TRAP_PANIC)
+        let tty: u32 = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+        return valE(tty, zeroOf(inout m, inout c, tty))
+    }
+    if strEq(name, "assert") || strEq(name, "assertMsg") {
+        if a0v == NO_NODE {
+            return valE(voidOf(c), c.types.voidVal)
+        }
+        let ce = hook.expr(inout m, inout c, inout interner, a0v, boolOf(c), true, mv, inout hook)
+        let cv = coerce(inout m, inout c, ce, boolOf(c))
+        let msgPtr2: u32 = NO_VAL
+        let msgLen2: u32 = NO_VAL
+        if strEq(name, "assertMsg") && a1v != NO_NODE {
+            let me = hook.expr(inout m, inout c, inout interner, a1v, NO_TY, true, mv, inout hook)
+            if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
+                msgPtr2 = slicePtr(inout m, inout c, me.v)
+                msgLen2 = sliceLen(inout m, inout c, me.v)
+            }
+        }
+        let failCond = boolNot(inout m, inout c, cv)
+        if strEq(name, "assertMsg") {
+            emitTrapIfCall(inout m, inout c, inout interner, mv, argListId, failCond, TRAP_ASSERT, msgPtr2, msgLen2)
+        } else {
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failCond, TRAP_ASSERT)
+        }
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    // expectEq(actual, expected): scalar equality or a no-op.
+    if a0v != NO_NODE && a1v != NO_NODE {
+        let ea = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
+        let eb = hook.expr(inout m, inout c, inout interner, a1v, NO_TY, true, mv, inout hook)
+        if ea.ty != NO_TY && ea.v != NO_VAL && eb.v != NO_VAL && !isAggregateKir(m, ea.ty) && typeTagOf(m, ea.ty) != KTY_SLICE && typeTagOf(m, ea.ty) != KTY_OPTION && typeTagOf(m, ea.ty) != KTY_RESULT {
+            let bv = coerce(inout m, inout c, eb, ea.ty)
+            let eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ea.v, bv)
+            let failEq = boolNot(inout m, inout c, eq)
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failEq, TRAP_ASSERT)
+        }
+    }
+    return valE(voidOf(c), c.types.voidVal)
+}
+
+export func lowerUnitConstructNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    unitItem: u32,
+    argListId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const bt = unitBackingOf(inout m, inout c, unitItem)
+    let arg = badE()
+    if argListId != NO_NODE {
+        let argId = firstChildOf(mv.nodes, argListId)
+        while argId != NO_NODE {
+            const a = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                argValueOf(mv.nodes, argId),
+                bt,
+                true, mv, inout hook)
+            if arg.v == NO_VAL {
+                arg = a
+            }
+            argId = nextSiblingOf(mv.nodes, argId)
+        }
+    }
+    return valE(bt, coerce(inout m, inout c, arg, bt))
+}
+
+export func lowerVarNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const node = mv.nodes[stmtId.toUsize()]
+    let nameSym: u32 = 0
+    let ti = node.firstTok + 1
+    let stop = node.firstTok + node.tokCount
+    while ti < stop && ti < mv.toks.len {
+        const k = mv.toks[ti].kind
+        if k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment {
+            nameSym = mv.toks[ti].sym
+            break
+        }
+        ti += 1
+    }
+    let annTy = NO_TY
+    let annSema: TyId = TY_NONE
+    let initId = NO_NODE
+    let child = firstChildOf(mv.nodes, stmtId)
+    while child != NO_NODE {
+        const ck = mv.nodes[child.toUsize()].kind
+        if ck == NodeKind.TypeRef {
+            const tn = mv.nodes[child.toUsize()]
+            annSema = semaTyFromToks(inout m, inout c, tn.firstTok, tn.firstTok + tn.tokCount, inout interner, mv)
+            annTy = typeKirFromToks(inout m, inout c, tn.firstTok, tn.firstTok + tn.tokCount, inout interner, mv)
+        } else {
+            initId = child
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    let polyDecl = annSema != TY_NONE && c.types.pool.get(annSema).kind == .Poly
+    let slot = NO_SLOT
+    let preStructTy = NO_TY
+    if initId != NO_NODE {
+        let peekItem = NO_ITEM
+        let peekMono = NONE_MONO
+        let peekStruct = NO_TY
+        initCallInfo(
+            inout m,
+            inout c,
+            inout interner,
+            initId, mv,
+            inout peekItem, inout peekMono, inout peekStruct)
+        if peekItem != NO_ITEM && peekStruct != NO_TY && !polyDecl {
+            preStructTy = peekStruct
+            slot = allocKirSlot(inout m, inout c, nameSym, preStructTy)
+            if slot != NO_SLOT {
+                c.init.emplaceDst = slotPtrFor(inout m, inout c, slot)
+            }
+        }
+    }
+    let init = badE()
+    if initId != NO_NODE {
+        const savedHint = c.flow.declHint
+        if enumItemOfTy(c, annSema) != NO_ITEM {
+            c.flow.declHint = annSema
+        }
+        init = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            initId,
+            annTy,
+            true, mv, inout hook)
+        c.flow.declHint = savedHint
+    }
+    // Sprint 51: `let f: fn(...) = (x) => ...` keeps the closure's env
+    // representation (and Closure sema type) so direct calls and HOF
+    // specialization see the concrete lambda target.
+    const annFnClosure = annSema != TY_NONE && annSema.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(annSema).kind == .FnType && init.placeId != TY_NONE && init.placeId.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(init.placeId).kind == .Closure
+    if annFnClosure {
+        annTy = init.ty
+        annSema = init.placeId
+    }
+    let ty = annTy
+    if ty == NO_TY {
+        ty = if init.lit == LIT_BOOL {
+            boolOf(c)
+        } else if preStructTy != NO_TY {
+            preStructTy
+        } else {
+            init.ty
+        }
+    }
+    if ty == NO_TY {
+        return badE()
+    }
+    let isConstDecl = isConstVarStmt(mv, stmtId)
+    if isConstDecl && !polyDecl && slot == NO_SLOT && preStructTy == NO_TY && isScalarOrPtrKirTy(m, ty) {
+        let declSema0 = annSema
+        if declSema0 == TY_NONE {
+            if init.placeId != TY_NONE {
+                declSema0 = init.placeId
+            } else {
+                declSema0 = semaTyOfKir(inout m, inout c, ty)
+            }
+        }
+        if !isOwnedTyId(inout m, inout c, inout interner, declSema0) {
+            c.flow.declHint = 0
+            tryConstSsaSlot(inout m, inout c, nameSym, ty, init, declSema0, mv, stmtId)
+            if c.flow.declHint != 0 {
+                ownedDisarmSym(inout m, inout c, init.sym)
+                return badE()
+            }
+        }
+    }
+    if slot == NO_SLOT {
+        slot = allocKirSlot(inout m, inout c, nameSym, ty)
+    }
+    let emplacedVar = slot != NO_SLOT && preStructTy != NO_TY && c.init.emplaceDst == NO_VAL && init.ptr == slotPtrFor(inout m, inout c, slot)
+    if c.init.emplaceDst != NO_VAL {
+        c.init.emplaceDst = NO_VAL
+    }
+    if polyDecl {
+        let dstPlace = placeEId(ty, slotPtrFor(inout m, inout c, slot), slotPtrFor(inout m, inout c, slot), ty, true, annSema)
+        storePolyFat(inout m, inout c, inout interner, dstPlace, init)
+    } else if emplacedVar {
+        // Zero-copy emplace: the init call already built the value in place.
+    } else if init.v == NO_VAL {
+        let zero = zeroOf(inout m, inout c, ty)
+        storeSlotIdx(inout m, inout c, slot, zero)
+    } else {
+        slotStoreE(inout m, inout c, slot, init)
+    }
+    ownedDisarmSym(inout m, inout c, init.sym)
+    bindPush(inout c, nameSym, slot)
+    let declSema = annSema
+    if declSema == TY_NONE {
+        if init.placeId != TY_NONE {
+            declSema = init.placeId
+        } else {
+            declSema = semaTyOfKir(inout m, inout c, ty)
+        }
+    }
+    if isOwnedTyId(inout m, inout c, inout interner, declSema) && !initPlaceIsBorrowed(inout m, inout c, init) {
+        ownedPush(inout m, inout c, slot, declSema)
+        if c.defers.errFlag != NO_SLOT && initId != NO_NODE && containsTryNode(mv, initId) {
+            const oe2 = ownedEntryForSlot(c, slot)
+            if oe2 < c.owned.ownedCount {
+                const nf = boolNot(inout m, inout c, loadSlotIdx(inout m, inout c, c.defers.errFlag))
+                const oflag2 = c.owned.ownedFlag.asSlice()[oe2.toUsize()]
+                storeSlotIdx(inout m, inout c, oflag2, nf)
+                ownedStateSet(inout c, oe2, 0)
+            }
+        }
+    }
+    setSlotDecl(inout c, slot, declSema)
+    return badE()
+}
+
+export func lowerVariantConstructNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    enumItem: u32,
+    variantSym: u32,
+    argListId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const variant = enumVariantTag(c, enumItem, variantSym)
+    if variant == 0xFFFFFFFF {
+        return badE()
+    }
+    const vi = variant.toU32()
+    const structTy = enumStructTyOf(inout m, inout c, enumItem)
+    const base = stackSlot(inout m, inout c, structTy)
+    if base == NO_VAL {
+        return badE()
+    }
+    const tagPtr = fieldPtr(inout m, inout c, base, 0, true)
+    const tagTy = u8Of(c)
+    memStore(
+        inout m,
+        inout c,
+        tagPtr,
+        constInt(inout m, inout c, tagTy, vi.toU64(), 0)
+    )
+    const fieldBase = enumVariantBase(c, enumItem, vi)
+    const fieldCount = enumVariantFieldCount(c, enumItem, vi)
+    let argIdx: u32 = 0
+    if argListId != NO_NODE {
+        let argId = firstChildOf(mv.nodes, argListId)
+        while argId != NO_NODE {
+            const hint = if argIdx < fieldCount {
+                fieldTypeAt(m, structTy, fieldBase + argIdx + 1)
+            } else {
+                NO_TY
+            }
+            const a = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                argValueOf(mv.nodes, argId),
+                hint,
+                true, mv, inout hook)
+            if argIdx < fieldCount {
+                const fIdx = fieldBase + argIdx + 1
+                const fTy = fieldTypeAt(m, structTy, fIdx)
+                if fTy != NO_TY {
+                    const fp = fieldPtr(inout m, inout c, base, fIdx, true)
+                    if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
+                        if a.v != NO_VAL {
+                            copyAggregate(inout m, inout c, fp, a.v, fTy)
+                        }
+                    } else {
+                        memStore(
+                            inout m,
+                            inout c,
+                            fp,
+                            coerce(inout m, inout c, a, fTy)
+                        )
+                    }
+                }
+            }
+            argIdx += 1
+            argId = nextSiblingOf(mv.nodes, argId)
+        }
+    }
+    return placeE(structTy, base, base, structTy, true)
+}
+
+export func lowerWhileNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    bareLoop: bool,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    ensureRetFlagImpl(inout m, inout c)
+    const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    let valTy: u32 = want
+    if valTy == NO_TY || (!isIntTy(inout m, valTy) && valTy != boolOf(c) && !isFloatTy(inout m, valTy)) {
+        // The block-level `want` flows into every statement; it is the
+        // enclosing result type (possibly Option/Result/aggregate), not this
+        // loop's break-value type. Only scalar wants are honoured.
+        valTy = i32Of(c)
+    }
+    const valSlot = allocSlotIdx(inout m, inout c, 0, valTy)
+    clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
+    const lblSym = labelSymOfNodeKir(mv, nodeId)
+    let elseId: u32 = NO_NODE
+    const baseState = c.flow.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    clearFlags(inout m, inout c, brk, cont)
+    storeSlotIdx(inout m, inout c, valSlot, zeroOf(inout m, inout c, valTy))
+    if bareLoop {
+        const bodyId = firstChildOf(mv.nodes, nodeId)
+        if bodyId != NO_NODE {
+            runLoopBodyNode(
+                inout m,
+                inout c,
+                inout interner,
+                bodyId,
+                brk,
+                cont,
+                lblSym,
+                valSlot,
+                valTy, mv, hook)
+        }
+        const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
+        setResults2(inout m, bodyReg, c.flow.state, bareNext)
+    } else {
+        const condId = firstChildOf(mv.nodes, nodeId)
+        let condE = badE()
+        if condId != NO_NODE {
+            condE = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                condId,
+                boolOf(c),
+                true, mv, inout hook)
+        }
+        const cond = coerce(inout m, inout c, condE, boolOf(c))
+        const st0 = c.flow.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const ownedBeforeBody = c.owned.ownedCount
+        const snap0 = ownedStateSnapshot(inout c)
+        const bodyId = nextSiblingOf(mv.nodes, condId)
+        if bodyId != NO_NODE {
+            runLoopBodyNode(
+                inout m,
+                inout c,
+                inout interner,
+                bodyId,
+                brk,
+                cont,
+                lblSym,
+                valSlot,
+                valTy, mv, hook)
+            elseId = nextSiblingOf(mv.nodes, bodyId)
+        }
+        const snapThen = ownedStateSnapshot(inout c)
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeBody)
+        ownedStateRestorePrefix(inout c, snap0)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        ownedStateJoinSnap(inout c, snapThen)
+        const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+        c.flow.state = valOf(inout m, g, 1)
+        const whileNext = loopContinue(inout m, inout c, brk, cond)
+        setResults2(inout m, bodyReg, c.flow.state, whileNext)
+    }
+    endRegion(inout c)
+    const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
+    c.flow.state = valOf(inout m, th, 0)
+    if elseId == NO_NODE || elseId.toUsize() >= mv.nodes.len || mv.nodes[elseId.toUsize()].kind != NodeKind.Block {
+        return valE(valTy, loadSlotIdx(inout m, inout c, valSlot))
+    }
+    let broke = loadSlotIdx(inout m, inout c, brk)
+    let st1 = c.flow.state
+    let scope1 = bindScope(c)
+    let thenReg3 = beginStateRegion(inout m, inout c)
+    let bv = loadSlotIdx(inout m, inout c, valSlot)
+    setResults2(inout m, thenReg3, bv, c.flow.state)
+    bindRestore(inout c, scope1)
+    endRegion(inout c)
+    c.flow.state = st1
+    let elseReg3 = beginStateRegion(inout m, inout c)
+    let ev3 = hook.block(
+        inout m,
+        inout c,
+        inout interner,
+        elseId,
+        valTy,
+        true, mv, inout hook)
+    let evc = coerce(inout m, inout c, ev3, valTy)
+    setResults2(inout m, elseReg3, evc, c.flow.state)
+    bindRestore(inout c, scope1)
+    endRegion(inout c)
+    c.flow.state = st1
+    ownedStateDegradeAll(inout c)
+    let g3 = gammaTy(inout m, inout c, broke, st1, thenReg3, elseReg3, valTy)
+    c.flow.state = valOf(inout m, g3, 1)
+    return valE(valTy, valOf(inout m, g3, 0))
+}
+
+// Sprint 41 (RFC-0007 S2.1.2): `scope [(name)] { ... }` — allocate a
+// fresh TaskScope, bind the optional name, lower the block under a
+// scope-defer entry: normal/return exits joinAll, throw exits cancel
+// then joinAll (emitDefers runErr path), and the fallthrough emit
+// after the block covers plain completion.
+// Sprint 47: `with` handler lowering. Evaluates every binding in the
+// outer scope, binds the names, pushes each handler onto the TLS
+// KorContext stack and records a defer pop so return/throw unwind it.
+export func withChannelOf(inout interner: Interner, sym: u32): u32 => switch interner.resolve(sym) {
+    "alloc" => KCH_ALLOC
+    "fs" => KCH_FS
+    "diag" => KCH_DIAG
+    "spawn" => KCH_SPAWN
+    "clock" => KCH_CLOCK
+    "rand" => KCH_RAND
+    _ => 0
+}

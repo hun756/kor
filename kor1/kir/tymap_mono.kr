@@ -1,0 +1,692 @@
+@profile(.native)
+module kir.tymap_mono
+
+import hir.types { HirItemKind }
+import kir.ctx { LCtx, ModView, NO_ITEM }
+import kir.ctx_types { findTypeItem, structOwner }
+import kir.ctx_lookup { usizeOf, tokMagnitude }
+import kir.mono { NONE_MONO }
+import kir.types { KTY_STRUCT, KirModule }
+import sema.ty {
+    POLY_LIST_DEFAULT_INLINE,
+    TY_NONE,
+    TY_VOID,
+    TyId,
+    TyKind,
+    TyNode,
+    constArg
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { StrBuf, strEq }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import kir.tymap_generics {
+    semaPrimTy,
+    fillGenericDefaults,
+    ifaceMethodAt,
+    kirPolyListHasClause,
+    fnPtrTyOf,
+    kirFxArgMaskOf,
+    ifaceMethodCount,
+    kirScanInlineCap
+}
+import kir.tymap { applySubst, resolveTyId, plainStructTyOf }
+import kir.tymap_types { ensureMonoType }
+
+export func semaTyFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): TyId ! Alloc {
+    let p = from
+    skipTrivia(mv.toks, inout p)
+    if p >= stop || p >= mv.toks.len {
+        return TY_NONE
+    }
+    const t = mv.toks[p]
+    let base: TyId = TY_NONE
+    if (t.kind == .Ident || t.kind == .Keyword) && tokIs(mv.src, mv.toks, p, "PolyList") && kirPolyListHasClause(mv.src, mv.toks, p, stop) {
+        let ltP = p + 1
+        skipTrivia(mv.toks, inout ltP)
+        if ltP < stop && tokIs(mv.src, mv.toks, ltP, "<") {
+            let depthP: i32 = 0
+            let closeP = stop
+            let stopSeg = stop
+            let i = ltP
+            while i < stop && i < mv.toks.len {
+                if tokIs(mv.src, mv.toks, i, "<") {
+                    depthP += 1
+                } else if tokIs(mv.src, mv.toks, i, ">>") {
+                    depthP -= 2
+                } else if tokIs(mv.src, mv.toks, i, ">") {
+                    depthP -= 1
+                } else if depthP == 1 && stopSeg == stop && (tokIs(mv.src, mv.toks, i, "forbids") || tokIs(mv.src, mv.toks, i, ",")) {
+                    stopSeg = i
+                }
+                if depthP <= 0 && i > ltP {
+                    closeP = i
+                    break
+                }
+                i += 1
+            }
+            if closeP < stop {
+                const innerStopP = if stopSeg < closeP {
+                    stopSeg
+                } else {
+                    closeP
+                }
+                const innerP = semaTyFromToks(
+                    inout m,
+                    inout c,
+                    ltP + 1,
+                    innerStopP,
+                    inout interner,
+                    mv
+                )
+                if innerP != TY_NONE {
+                    const ikP = c.types.pool.get(innerP).kind
+                    if ikP == .Aggregate || ikP == .GenericApp {
+                        let cap = kirScanInlineCap(c, ltP + 1, closeP, mv)
+                        if cap == 0 {
+                            cap = POLY_LIST_DEFAULT_INLINE
+                        }
+                        const polyTyP = c.types.pool.intern(TyNode {
+                                kind: .Poly,
+                                data: c.types.pool.get(innerP).data,
+                                inner: innerP,
+                                isMut: false,
+                                inlineCap: cap
+                            })
+                        const plItem = findTypeItem(c, t.sym)
+                        if plItem != NO_ITEM {
+                            let pargsP = List<TyId>.withCapacity(1)
+                            defer {
+                                (move pargsP).free()
+                            }
+                            pargsP.push(polyTyP)
+                            return c.types.pool.internGenericApp(plItem, pargsP.asSlice())
+                        }
+                    }
+                }
+                return TY_NONE
+            }
+        }
+    }
+    if tokIs(mv.src, mv.toks, p, "poly") {
+        let lt = p + 1
+        skipTrivia(mv.toks, inout lt)
+        if lt < stop && tokIs(mv.src, mv.toks, lt, "<") {
+            let depth: i32 = 0
+            let close = stop
+            let forbTok = stop
+            let commaTok = stop
+            let i = lt
+            while i < stop && i < mv.toks.len {
+                let ang = false
+                if tokIs(mv.src, mv.toks, i, "<") {
+                    depth += 1
+                    ang = true
+                } else if tokIs(mv.src, mv.toks, i, ">>") {
+                    depth -= 2
+                    ang = true
+                } else if tokIs(mv.src, mv.toks, i, ">") {
+                    depth -= 1
+                    ang = true
+                }
+                if depth == 1 && tokIs(mv.src, mv.toks, i, "forbids") && forbTok == stop {
+                    forbTok = i
+                }
+                if depth == 1 && tokIs(mv.src, mv.toks, i, ",") && commaTok == stop {
+                    commaTok = i
+                }
+                if ang && depth <= 0 && i > lt {
+                    close = i
+                    break
+                }
+                i += 1
+            }
+            if close < stop {
+                const closeDouble = tokIs(mv.src, mv.toks, close, ">>")
+                let innerStop = if forbTok < close {
+                    forbTok
+                } else if commaTok < close {
+                    commaTok
+                } else if closeDouble {
+                    close + 1
+                } else {
+                    close
+                }
+                const inner = semaTyFromToks(
+                    inout m,
+                    inout c,
+                    lt + 1,
+                    innerStop,
+                    inout interner,
+                    mv
+                )
+                if inner != TY_NONE {
+                    if tokIs(mv.src, mv.toks, p, "poly") {
+                        const ik = c.types.pool.get(inner).kind
+                        if ik == .Aggregate || ik == .GenericApp {
+                            const icap = kirScanInlineCap(c, lt + 1, close, mv)
+                            base = c.types.pool.intern(TyNode {
+                                    kind: .Poly,
+                                    data: c.types.pool.get(inner).data,
+                                    inner: inner,
+                                    isMut: false,
+                                    inlineCap: icap
+                                })
+                        }
+                    } else {
+                        base = c.types.pool.intern(TyNode {
+                                kind: .Ptr,
+                                data: 0,
+                                inner: inner,
+                                isMut: false,
+                                inlineCap: 0
+                            })
+                    }
+                }
+                return base
+            }
+        }
+    }
+    if tokIs(mv.src, mv.toks, p, "fn") {
+        let lp = p + 1
+        skipTrivia(mv.toks, inout lp)
+        if lp < stop && tokIs(mv.src, mv.toks, lp, "(") {
+            let closeP = lp
+            let pdepth: i32 = 0
+            let pi = lp
+            while pi < stop && pi < mv.toks.len {
+                if tokIs(mv.src, mv.toks, pi, "(") {
+                    pdepth += 1
+                } else if tokIs(mv.src, mv.toks, pi, ")") {
+                    pdepth -= 1
+                    if pdepth == 0 {
+                        closeP = pi
+                        break
+                    }
+                }
+                pi += 1
+            }
+            if closeP < stop {
+                let colon = closeP + 1
+                skipTrivia(mv.toks, inout colon)
+                if colon < stop && tokIs(mv.src, mv.toks, colon, ":") {
+                    let retFrom = colon + 1
+                    skipTrivia(mv.toks, inout retFrom)
+                    let retTo = retFrom
+                    let rdepth: i32 = 0
+                    while retTo < stop && retTo < mv.toks.len {
+                        const rt = mv.toks[retTo]
+                        if rt.kind == .Newline && rdepth == 0 {
+                            break
+                        }
+                        if tokIs(mv.src, mv.toks, retTo, "<") || tokIs(mv.src, mv.toks, retTo, "(") || tokIs(mv.src, mv.toks, retTo, "[") {
+                            rdepth += 1
+                        } else if tokIs(mv.src, mv.toks, retTo, ">>") {
+                            if rdepth >= 2 {
+                                rdepth -= 2
+                            } else {
+                                rdepth = 0
+                            }
+                        } else if tokIs(mv.src, mv.toks, retTo, ">") || tokIs(mv.src, mv.toks, retTo, ")") || tokIs(mv.src, mv.toks, retTo, "]") {
+                            if rdepth > 0 {
+                                rdepth -= 1
+                            }
+                        } else if rdepth == 0 && (tokIs(mv.src, mv.toks, retTo, ",") || tokIs(mv.src, mv.toks, retTo, "!") || tokIs(mv.src, mv.toks, retTo, "uses") || tokIs(mv.src, mv.toks, retTo, "forbids") || tokIs(mv.src, mv.toks, retTo, "=") || tokIs(mv.src, mv.toks, retTo, ";") || tokIs(mv.src, mv.toks, retTo, "{") || tokIs(mv.src, mv.toks, retTo, "}")) {
+                            break
+                        }
+                        retTo += 1
+                    }
+                    let gargs = List<TyId>.withCapacity(4)
+                    defer {
+                        (move gargs).free()
+                    }
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        lp + 1,
+                        closeP,
+                        inout interner,
+                        inout gargs,
+                        mv
+                    )
+                    const retTy = if retFrom < retTo {
+                        semaTyFromToks(inout m, inout c, retFrom, retTo, inout interner, mv)
+                    } else {
+                        TY_VOID
+                    }
+                    return c.types.pool.internFnType(
+                        gargs.asSlice(),
+                        retTy,
+                        0,
+                        TY_NONE,
+                        0,
+                        0,
+                        0
+                    )
+                }
+            }
+        }
+    }
+    if t.kind == .Ident || t.kind == .Keyword {
+        const text = tokText(mv.src, t)
+        const genSyms = c.types.activeGenSyms.asSlice()
+        const substs = c.types.activeSubst.asSlice()
+        for gi in 0..genSyms.len {
+            if genSyms[gi] == t.sym && gi < substs.len {
+                base = substs[gi]
+                break
+            }
+        }
+        if base == TY_NONE {
+            if strEq(text, "never") {
+                base = TY_VOID
+            }
+        }
+        if base == TY_NONE {
+            const prim = semaPrimTy(text)
+            if prim != TY_NONE {
+                base = prim
+            } else if strEq(text, "Str") {
+                base = c.types.pool.intern(TyNode {
+                        kind: .Slice,
+                        data: 0,
+                        inner: 7,
+                        isMut: false,
+                        inlineCap: 0
+                    })
+            } else {
+                const item = findTypeItem(c, t.sym)
+                if item != NO_ITEM {
+                    const it = c.module.items[item.toUsize()]
+                    if it.kind == HirItemKind.TypeAlias && it.aliasTy != TY_NONE {
+                        base = it.aliasTy
+                    } else if it.kind == HirItemKind.Enum || it.kind == HirItemKind.SealedStruct {
+                        base = c.types.pool.intern(TyNode {
+                                kind: TyKind.Enum,
+                                data: item,
+                                inner: TY_NONE,
+                                isMut: false,
+                                inlineCap: 0
+                            })
+                    } else {
+                        let q = p + 1
+                        skipTrivia(mv.toks, inout q)
+                        if it.genericCount > 0 && q < stop && tokIs(
+                            mv.src,
+                            mv.toks,
+                            q,
+                            "<"
+                        ) {
+                            let endAngle = q
+                            let depth: i32 = 0
+                            while endAngle < stop && endAngle < mv.toks.len {
+                                if tokIs(mv.src, mv.toks, endAngle, "<") {
+                                    depth += 1
+                                } else if tokIs(mv.src, mv.toks, endAngle, ">>") {
+                                    depth -= 2
+                                } else if tokIs(mv.src, mv.toks, endAngle, ">") {
+                                    depth -= 1
+                                }
+                                if depth <= 0 && endAngle > q {
+                                    break
+                                }
+                                endAngle += 1
+                            }
+                            if endAngle < stop && depth <= 0 {
+                                let gargs = List<TyId>.withCapacity(4)
+                                defer (move gargs).free()
+                                const argStop = if tokIs(mv.src, mv.toks, endAngle, ">>") {
+                                    endAngle + 1
+                                } else {
+                                    endAngle
+                                }
+                                parseTypeArgsFromToks(
+                                    inout m,
+                                    inout c,
+                                    q + 1,
+                                    argStop,
+                                    inout interner,
+                                    inout gargs
+                                    , mv)
+                                const _defOk = fillGenericDefaults(inout c, item, inout gargs)
+                                const monoIdx = ensureMonoType(
+                                    inout m,
+                                    inout c,
+                                    item,
+                                    gargs.asSlice(),
+                                    inout interner
+                                )
+                                if monoIdx != NONE_MONO {
+                                    base = c.types.mono.types.asSlice()[monoIdx.toUsize()].concreteTyId
+                                } else {
+                                    base = c.types.pool.internGenericApp(
+                                        item,
+                                        gargs.asSlice()
+                                    )
+                                }
+                                p = endAngle
+                            }
+                        } else {
+                            base = c.types.pool.intern(TyNode {
+                                    kind: .Aggregate,
+                                    data: item,
+                                    inner: TY_NONE,
+                                    isMut: false,
+                                    inlineCap: 0
+                                })
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    if base == TY_NONE {
+        return TY_NONE
+    }
+    while p < stop && p < mv.toks.len {
+        skipTrivia(mv.toks, inout p)
+        if p >= stop || p >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "?") {
+            base = c.types.pool.intern(TyNode {
+                    kind: .Option,
+                    data: 0,
+                    inner: base,
+                    isMut: false,
+                    inlineCap: 0
+                })
+            p += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, p, "*") {
+            base = c.types.pool.intern(TyNode {
+                    kind: .Ptr,
+                    data: 0,
+                    inner: base,
+                    isMut: true,
+                    inlineCap: 0
+                })
+            p += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, p, "ro") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "*") {
+                base = c.types.pool.intern(TyNode {
+                        kind: .Ptr,
+                        data: 0,
+                        inner: base,
+                        isMut: false,
+                        inlineCap: 0
+                    })
+                p = q + 1
+                continue
+            }
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "mut") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "[") {
+                let r = q + 1
+                skipTrivia(mv.toks, inout r)
+                if r < stop && tokIs(mv.src, mv.toks, r, "]") {
+                    base = c.types.pool.intern(TyNode {
+                            kind: .Slice,
+                            data: 0,
+                            inner: base,
+                            isMut: true,
+                            inlineCap: 0
+                        })
+                    p = r + 1
+                    continue
+                }
+            }
+            break
+        }
+        if tokIs(mv.src, mv.toks, p, "[") {
+            let q = p + 1
+            skipTrivia(mv.toks, inout q)
+            if q < stop && tokIs(mv.src, mv.toks, q, "]") {
+                base = c.types.pool.intern(TyNode {
+                        kind: .Slice,
+                        data: 0,
+                        inner: base,
+                        isMut: false,
+                        inlineCap: 0
+                    })
+                p = q + 1
+                continue
+            }
+            if q < stop && mv.toks[q].kind == .IntLit {
+                const len = tokMagnitude(c, q, mv)
+                q += 1
+                skipTrivia(mv.toks, inout q)
+                if q < stop && tokIs(mv.src, mv.toks, q, "]") {
+                    base = c.types.pool.intern(TyNode {
+                            kind: .Array,
+                            data: len.toU32(),
+                            inner: base,
+                            isMut: false,
+                            inlineCap: 0
+                        })
+                    p = q + 1
+                    continue
+                }
+            }
+            break
+        }
+        break
+    }
+    return base
+}
+
+// One generic argument: an integer literal is a compile-time constant argument
+// (`FixedBuf<i32, 4>`), everything else resolves as a type.
+export func typeArgFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): TyId ! Alloc {
+    let p = from
+    skipTrivia(mv.toks, inout p)
+    // Named const argument (`rank: 10`): skip the `name:` prefix.
+    if p < stop && (mv.toks[p].kind == .Ident || mv.toks[p].kind == .Keyword) {
+        let afterName = p + 1
+        skipTrivia(mv.toks, inout afterName)
+        if afterName < stop && tokIs(mv.src, mv.toks, afterName, ":") {
+            p = afterName + 1
+            skipTrivia(mv.toks, inout p)
+        }
+    }
+    if p < stop && tokIs(mv.src, mv.toks, p, "{") {
+        const mask = kirFxArgMaskOf(mv.src, mv.toks, p, stop)
+        return c.types.pool.intern(constArg(0x80000000 | (mask & 0xFFFFFFFF).toU32()))
+    }
+    if p < stop && tokIs(mv.src, mv.toks, p, "never") {
+        return TY_VOID
+    }
+    if p < stop && mv.toks[p].kind == .IntLit {
+        let after = p + 1
+        skipTrivia(mv.toks, inout after)
+        if after >= stop {
+            return c.types.pool.intern(constArg(tokMagnitude(c, p, mv).toU32()))
+        }
+    }
+    return semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
+}
+
+export func parseTypeArgsFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner,
+    inout out: List<TyId>
+    , mv: ModView) ! Alloc {
+    // PolyList<Inner [forbids { ... }], inline: N> keeps its inline capacity
+    // and forbids clause attached to the single polymorphic element argument.
+    let plPoly = false
+    let plDepth: i32 = 0
+    let plInnerStop = stop
+    let pli = from
+    while pli < stop && pli < mv.toks.len {
+        if tokIs(mv.src, mv.toks, pli, "<") || tokIs(mv.src, mv.toks, pli, "(") || tokIs(mv.src, mv.toks, pli, "[") || tokIs(mv.src, mv.toks, pli, "{") {
+            plDepth += 1
+        } else if tokIs(mv.src, mv.toks, pli, ">") || tokIs(mv.src, mv.toks, pli, ")") || tokIs(mv.src, mv.toks, pli, "]") || tokIs(mv.src, mv.toks, pli, "}") {
+            if plDepth > 0 {
+                plDepth -= 1
+            }
+        } else if plDepth == 0 && tokIs(mv.src, mv.toks, pli, "forbids") {
+            plPoly = true
+            if plInnerStop == stop {
+                plInnerStop = pli
+            }
+        } else if plDepth == 0 && tokIs(mv.src, mv.toks, pli, ",") {
+            if plInnerStop == stop {
+                plInnerStop = pli
+            }
+            let nxt = pli + 1
+            skipTrivia(mv.toks, inout nxt)
+            if nxt < stop && tokIs(mv.src, mv.toks, nxt, "inline") {
+                plPoly = true
+            }
+        }
+        pli += 1
+    }
+    if plPoly {
+        let cap = kirScanInlineCap(c, from, stop, mv)
+        if cap == 0 {
+            cap = POLY_LIST_DEFAULT_INLINE
+        }
+        const innerPL = semaTyFromToks(inout m, inout c, from, plInnerStop, inout interner, mv)
+        if innerPL != TY_NONE {
+            const ikPL = c.types.pool.get(innerPL).kind
+            if ikPL == .Aggregate || ikPL == .GenericApp {
+                out.push(c.types.pool.intern(TyNode {
+                        kind: .Poly,
+                        data: c.types.pool.get(innerPL).data,
+                        inner: innerPL,
+                        isMut: false,
+                        inlineCap: cap
+                    }))
+                return
+            }
+        }
+    }
+    let depth: i32 = 0
+    let argFrom = from
+    let i = from
+    while i < stop && i < mv.toks.len {
+        if tokIs(mv.src, mv.toks, i, "<") || tokIs(mv.src, mv.toks, i, "(") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "["
+        ) || tokIs(mv.src, mv.toks, i, "{") {
+            depth += 1
+        } else if tokIs(mv.src, mv.toks, i, ">>") {
+            if depth >= 2 {
+                depth -= 2
+            } else {
+                depth = 0
+            }
+        } else if tokIs(mv.src, mv.toks, i, ">") || tokIs(mv.src, mv.toks, i, ")") || tokIs(
+            mv.src,
+            mv.toks,
+            i,
+            "]"
+        ) || tokIs(mv.src, mv.toks, i, "}") {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokIs(mv.src, mv.toks, i, ",") {
+            if argFrom < i {
+                const ty = typeArgFromToks(
+                    inout m,
+                    inout c,
+                    argFrom,
+                    i,
+                    inout interner
+                    , mv)
+                if ty != TY_NONE {
+                    out.push(ty)
+                }
+            }
+            argFrom = i + 1
+        }
+        i += 1
+    }
+    if argFrom < stop {
+        const ty = typeArgFromToks(inout m, inout c, argFrom, stop, inout interner, mv)
+        if ty != TY_NONE {
+            out.push(ty)
+        }
+    }
+}
+
+// The iface-keyed vtable layout type for poly dispatch: [size, align,
+// destroyFn, one fn slot per interface method in declaration order].
+export func polyVTableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: Interner, ifaceItem: u32): u32 ! Alloc {
+    let iit = c.module.items[ifaceItem.toUsize()]
+    let slotCount = ifaceMethodCount(c, ifaceItem)
+    let nb = StrBuf.new()
+    defer {
+        (move nb).free()
+    }
+    nb.pushStr("VTable_")
+    nb.pushStr(interner.resolve(iit.nameSym))
+    nb.pushStr("_poly")
+    let vName = interner.intern(nb.asStr())
+    for ti in 0..m.types.len() {
+        let tr = m.types.asSlice()[ti]
+        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == 3 + slotCount {
+            return ti.toU32()
+        }
+    }
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(usizeOf(c))
+    fields.push(usizeOf(c))
+    fields.push(fnPtrTyOf(inout m, c, NO_ITEM))
+    let si: u32 = 0
+    while si < slotCount {
+        let mItem = ifaceMethodAt(c, ifaceItem, si)
+        fields.push(fnPtrTyOf(inout m, c, mItem))
+        si += 1
+    }
+    return plainStructTyOf(inout m, vName, fields)
+}
+
+export func resolveTy(c: LCtx, id: TyId): TyId => resolveTyId(c, id, 0)
+
+export func semaFieldTyOf(
+    m: KirModule,
+    inout c: LCtx,
+    structTy: u32,
+    fieldIdx: u32
+): TyId ! Alloc {
+    const owner = structOwner(m, c, structTy)
+    if owner == NO_ITEM || owner.toUsize() >= c.module.items.len {
+        return TY_NONE
+    }
+    const it = c.module.items[owner.toUsize()]
+    if fieldIdx.toUsize() >= it.fieldCount {
+        return TY_NONE
+    }
+    const rawTy = c.module.sfields[(it.fieldStart + fieldIdx.toUsize())].tyId
+    return applySubst(inout c, rawTy)
+}

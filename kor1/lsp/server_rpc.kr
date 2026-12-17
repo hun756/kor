@@ -1,0 +1,290 @@
+@profile(.native)
+module lsp.server_rpc
+
+import sys.rt { Str }
+import std.list { List }
+import std.json { JsonSink }
+import std.string { String }
+import hir.types { HirItemKind }
+import sema.diag { inferSpanLen }
+import query.db { FileId, QueryDb }
+import syntax.kind { TokKind }
+import lsp.server_doc {
+    NO_ITEM,
+    findTopLevelItem,
+    RpcError,
+    tokenAtOffset,
+    findEnclosingScope,
+    utf16WidthOf,
+    utf8SeqLen,
+    lspSymbolKindOf,
+    findMethodItem,
+    findLocalBinding,
+    byteOffsetToLspPos
+}
+import lsp.server {
+    isAsciiAlpha,
+    LspPos,
+    DefLocation,
+    WorkspaceSnapshot,
+    ByteSpan
+}
+
+export func findNameSpanInRange(db: QueryDb, fid: FileId, rangeStart: usize, rangeEnd: usize, sym: u32): ByteSpan {
+    const toks = db.tokSlice(fid)
+    for i in 0..toks.len {
+        const t = toks[i]
+        if t.start < rangeStart {
+            continue
+        }
+        if t.start >= rangeEnd {
+            break
+        }
+        if t.sym == sym && t.kind == TokKind.Ident {
+            return ByteSpan {
+                start: t.start,
+                len: t.len.toU32()
+            }
+        }
+    }
+    return ByteSpan {
+        start: rangeStart,
+        len: inferSpanLen(db.srcSlice(fid), rangeStart)
+    }
+}
+
+// ============================================================================
+// 4. Zero-Alloc Structured JSON & Frame Writer
+// ============================================================================
+
+export func writePosObj(inout out: JsonSink, p: LspPos) ! Alloc {
+    out.writeRaw("{\"line\":")
+    out.writeI64(p.line.toI64())
+    out.writeRaw(",\"character\":")
+    out.writeI64(p.character.toI64())
+    out.writeByte(b'}')
+}
+
+export func writeRangeObj(inout out: JsonSink, src: Str, startByte: usize, endByte: usize) ! Alloc {
+    out.writeRaw("{\"start\":")
+    writePosObj(inout out, byteOffsetToLspPos(src, startByte))
+    out.writeRaw(",\"end\":")
+    writePosObj(inout out, byteOffsetToLspPos(src, endByte))
+    out.writeByte(b'}')
+}
+
+// Single-pass document symbol emission with exact per-field spans.
+export func writeDocumentSymbols(ws: WorkspaceSnapshot, fid: FileId, inout out: JsonSink) ! Alloc {
+    const src = ws.db.srcSlice(fid)
+    const modIdx = ws.db.slotAt(fid).modIdx
+
+    let topItems = List<u32>.withCapacity(32)
+    defer {
+        (move topItems).free()
+    }
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.kind != HirItemKind.Extend {
+            topItems.push(i.toU32())
+        }
+    }
+
+    out.writeByte(b'[')
+    for idx in 0..topItems.len() {
+        if idx > 0 {
+            out.writeByte(b',')
+        }
+        const itemIdx = topItems[idx]
+        const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+        const endByte = if idx + 1 < topItems.len() {
+            ws.prog.items.asSlice()[topItems[idx + 1].toUsize()].tokStart
+        } else {
+            src.len
+        }
+        const nameSpan = findNameSpanInRange(ws.db, fid, it.tokStart, endByte, it.nameSym)
+
+        out.writeRaw("{\"name\":")
+        out.writeStr(ws.interner.resolve(it.nameSym))
+        out.writeRaw(",\"kind\":")
+        out.writeI64(lspSymbolKindOf(it.kind, false))
+        out.writeRaw(",\"range\":")
+        writeRangeObj(out, src, it.tokStart, endByte)
+        out.writeRaw(",\"selectionRange\":")
+        writeRangeObj(out, src, nameSpan.start, nameSpan.start + nameSpan.len.toUsize())
+        out.writeRaw(",\"children\":[")
+
+        let cfirst = true
+        for fi in 0..it.fieldCount {
+            const f = ws.prog.fields.asSlice()[it.fieldStart + fi]
+            if !cfirst {
+                out.writeByte(b',')
+            }
+            cfirst = false
+            const fspan = findNameSpanInRange(ws.db, fid, nameSpan.start + nameSpan.len.toUsize(), endByte, f.nameSym)
+            out.writeRaw("{\"name\":")
+            out.writeStr(ws.interner.resolve(f.nameSym))
+            out.writeRaw(",\"kind\":8,\"range\":")
+            writeRangeObj(out, src, fspan.start, fspan.start + fspan.len.toUsize())
+            out.writeRaw(",\"selectionRange\":")
+            writeRangeObj(out, src, fspan.start, fspan.start + fspan.len.toUsize())
+            out.writeByte(b'}')
+        }
+
+        for mi in 0..ws.prog.items.len() {
+            const m = ws.prog.items.asSlice()[mi]
+            if m.ownerItemIdx != itemIdx {
+                continue
+            }
+            if !cfirst {
+                out.writeByte(b',')
+            }
+            cfirst = false
+            const mspan = findNameSpanInRange(ws.db, fid, m.tokStart, endByte, m.nameSym)
+            out.writeRaw("{\"name\":")
+            out.writeStr(ws.interner.resolve(m.nameSym))
+            out.writeRaw(",\"kind\":")
+            out.writeI64(lspSymbolKindOf(m.kind, true))
+            out.writeRaw(",\"range\":")
+            writeRangeObj(out, src, m.tokStart, mspan.start + mspan.len.toUsize())
+            out.writeRaw(",\"selectionRange\":")
+            writeRangeObj(out, src, mspan.start, mspan.start + mspan.len.toUsize())
+            out.writeByte(b'}')
+        }
+        out.writeRaw("]}")
+    }
+    out.writeByte(b']')
+}
+
+export func noneLoc(): DefLocation {
+    return DefLocation {
+        found: false,
+        fidRaw: 0,
+        span: ByteSpan { start: 0, len: 0 }
+    }
+}
+
+export func resolveDefinition(ws: WorkspaceSnapshot, fid: FileId, byteOff: usize): DefLocation {
+    const hit = tokenAtOffset(ws.db, fid, byteOff)
+    guard hit.valid && hit.sym != 0 else { return noneLoc() }
+
+    const fidMod = ws.db.slotAt(fid).modIdx
+    const scope = findEnclosingScope(ws, fidMod, byteOff)
+
+    // 1. Local variable / enclosing parameter jump inside the current file.
+    if !hit.prevDot && scope.fnItemIdx >= 0 {
+        const fnItem = ws.prog.items.asSlice()[scope.fnItemIdx.toUsize()]
+        for pi in 0..fnItem.paramCount {
+            if ws.prog.params.asSlice()[fnItem.paramStart + pi].nameSym == hit.sym {
+                const span = findNameSpanInRange(ws.db, fid, fnItem.tokStart, byteOff + 1, hit.sym)
+                return DefLocation {
+                    found: true,
+                    fidRaw: fid.raw,
+                    span: span
+                }
+            }
+        }
+        const loc = findLocalBinding(ws.db, fid, scope.fnStartByte, hit.tokIdx, hit.sym)
+        if loc.found {
+            return DefLocation {
+                found: true,
+                fidRaw: fid.raw,
+                span: ByteSpan { start: loc.declStart, len: loc.declLen }
+            }
+        }
+    }
+
+    // 2. Method or top-level declaration (same module or cross-module).
+    const itemIdx = if hit.prevDot {
+        findMethodItem(ws, hit.sym, if hit.prevIsThis { scope.typeItemIdx } else { -1 }, fidMod)
+    } else {
+        findTopLevelItem(ws, hit.sym, fidMod)
+    }
+    guard itemIdx >= 0 else { return noneLoc() }
+
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    const targetFid = ws.findFileByModIdx(it.modIdx)
+    guard targetFid >= 0 else { return noneLoc() }
+
+    const tfid = FileId { raw: targetFid.toU32() }
+    const tsrc = ws.db.srcSlice(tfid)
+    const span = findNameSpanInRange(ws.db, tfid, it.tokStart, tsrc.len, it.nameSym)
+    return DefLocation {
+        found: true,
+        fidRaw: targetFid.toU32(),
+        span: span
+    }
+}
+
+export func lspPosToByteOffset(src: Str, line0: i32, char16: i32): usize {
+    let lineStart: usize = 0
+    let curLine: i32 = 0
+    let idx: usize = 0
+    while curLine < line0 && idx < src.len {
+        if src[idx] == b'\n' {
+            curLine += 1
+            lineStart = idx + 1
+        }
+        idx += 1
+    }
+
+    let lineEnd = lineStart
+    while lineEnd < src.len && src[lineEnd] != b'\n' && src[lineEnd] != b'\r' {
+        lineEnd += 1
+    }
+
+    let units: i32 = 0
+    let i = lineStart
+    while i < lineEnd && units < char16 {
+        const lead = src[i]
+        const w = utf16WidthOf(lead)
+        if units + w > char16 {
+            break
+        }
+        units += w
+        i += utf8SeqLen(lead)
+    }
+    return if i > lineEnd { lineEnd } else { i }
+}
+
+export enum ServerPhase: u8 {
+    Uninitialized,
+    Running,
+    ShuttingDown
+}
+
+export func rpcErrorCode(err: RpcError): i64 => switch err {
+    RpcError.ParseError => -32700,
+    RpcError.InvalidRequest => -32600,
+    RpcError.MethodNotFound => -32601,
+    RpcError.InvalidParams => -32602,
+    RpcError.InternalError => -32603
+}
+
+@derive(Json)
+export struct LspServerInfo {
+    export name: String
+    export version: String
+}
+
+export func writeFileUriVal(inout out: JsonSink, path: Str) ! Alloc {
+    out.writeByte(b'"')
+    const hasDrive = path.len >= 2 && isAsciiAlpha(path[0]) && path[1] == b':'
+    if hasDrive {
+        out.writeRaw("file:///")
+    } else if path.len > 0 && path[0] == b'/' {
+        out.writeRaw("file://")
+    } else {
+        out.writeRaw("file:///")
+    }
+    for i in 0..path.len {
+        const c = path[i]
+        switch c {
+            b'\\' => out.writeByte(b'/'),
+            b' ' => out.writeRaw("%20"),
+            b'%' => out.writeRaw("%25"),
+            b'"' => out.writeRaw("%22"),
+            _ => out.writeByte(c)
+        }
+    }
+    out.writeByte(b'"')
+}

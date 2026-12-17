@@ -1,0 +1,810 @@
+@profile(.native)
+module sema.bctx_types
+
+import hir.types { HirItemKind }
+import sema.diag { DiagKind, SemaDiag }
+import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_VAL,
+    SemaItem,
+    SemaProgram,
+    findTypeItem,
+    isSubclassOf
+}
+import sema.ty {
+    TY_BOOL,
+    TY_ERROR,
+    TY_F32,
+    TY_F64,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_ISIZE,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_UNKNOWN,
+    TY_USIZE,
+    TyId,
+    TyKind,
+    tyCompatible
+}
+import sema.units {
+    NO_UNIT,
+    deltaItemOf,
+    dimsEqual,
+    isAffineUnit
+}
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import std.interner { Interner }
+import sema.bctx {
+    BCtx,
+    declareLocal,
+    fieldSpan,
+    Provenance,
+    PatScan,
+    NO_ITEM,
+    FmtSpecInfo,
+    intLitValue,
+    isOwnedTy,
+    SP_OTHER,
+    poolGet,
+    findMethodOf,
+    bindLocal,
+    EInfo,
+    SRes,
+    isLinearTy
+}
+
+export func bindLocalRaw(
+    inout c: BCtx,
+    sym: u32,
+    tyId: TyId,
+    mutable: bool,
+    isLinear: bool,
+    isOwned: bool,
+    prov: Provenance,
+    tokStart: usize
+) ! Alloc {
+    const _ = declareLocal(
+        inout c,
+        sym,
+        tyId,
+        mutable,
+        isLinear,
+        isOwned,
+        prov,
+        tokStart
+    )
+}
+
+export func kindOf(c: BCtx, id: TyId): TyKind => poolGet(c, id).kind
+
+export func isArrayTy(c: BCtx, ty: TyId): bool => kindOf(c, ty) == .Array
+
+export func paramSpan(c: BCtx, it: SemaItem): usize {
+    const end = it.paramStart + it.paramCount
+    return if end > c.params.len {
+        c.params.len
+    } else {
+        end
+    }
+}
+
+export func bindSignatureParams(inout c: BCtx, it: SemaItem) ! Alloc {
+    const pend = paramSpan(c, it)
+    let j = it.paramStart
+    while j < pend {
+        const p = c.params[j]
+        const ty = if p.tyId == TY_NONE {
+            TY_UNKNOWN
+        } else {
+            p.tyId
+        }
+        const prov: Provenance = if isArrayTy(c, ty) {
+            .Local
+        } else {
+            .Global
+        }
+        bindLocal(inout c, p.nameSym, ty, p.mode != .In, prov, 0)
+        j += 1
+    }
+}
+
+// ------------------------------------------------------------------ expression info
+export func blankE(): EInfo => EInfo {
+    ty: TY_UNKNOWN,
+    sym: 0,
+    member: 0,
+    owner: NO_ITEM,
+    typeName: NO_ITEM,
+    bare: false,
+    placeRoot: false,
+    fallible: false,
+    prov: .Global,
+    moved: false,
+    isFreshInit: false
+}
+
+export func litE(ty: TyId): EInfo => EInfo {
+    ty: ty,
+    sym: 0,
+    member: 0,
+    owner: NO_ITEM,
+    typeName: NO_ITEM,
+    bare: false,
+    placeRoot: false,
+    fallible: false,
+    prov: .Global,
+    moved: false,
+    isFreshInit: false
+}
+
+export func boolE(): EInfo => litE(TY_BOOL) // ------------------------------------------------------------------ expressions
+
+export func boundIfaceOf(c: BCtx, paramIdx: u32): u32 {
+    const ps = c.boundParam.asSlice()
+    const is = c.boundIface.asSlice()
+    for i in 0..ps.len {
+        if ps[i] == paramIdx && i < is.len {
+            return is[i]
+        }
+    }
+    return NO_ITEM
+}
+
+// Value of a byte literal token (`b'x'`, `b'\n'`).
+export func byteLitValue(c: BCtx, idx: usize): u64 {
+    if idx >= c.toks.len {
+        return 0
+    }
+    const t = c.toks[idx]
+    let i = t.start
+    const end = t.start + t.len
+    while i < end && c.src[i] != b'\'' {
+        i += 1
+    }
+    if i >= end {
+        return 0
+    }
+    i += 1
+    if i >= end {
+        return 0
+    }
+    if c.src[i] == b'\\' && i + 1 < end {
+        const e = c.src[i + 1]
+        return switch e {
+            b'n' => 10
+            b't' => 9
+            b'r' => 13
+            b'0' => 0
+            b'\\' => 92
+            b'\'' => 39
+            _ => e.toU64()
+        }
+    }
+    return c.src[i].toU64()
+}
+
+export func captureModeForTy(inout c: BCtx, tyId: TyId, isMoveClo: bool): u32 ! Alloc {
+    if isMoveClo {
+        return CAP_MOVE
+    }
+    const k = kindOf(c, tyId)
+    if k == .Aggregate || k == .Enum {
+        const itemIdx = poolGet(c, tyId).data
+        if itemIdx.toUsize() < c.items.len {
+            const ik = c.items[itemIdx.toUsize()].kind
+            if ik == HirItemKind.Class || ik == HirItemKind.LinearClass {
+                return CAP_REF_IN
+            }
+        }
+    }
+    if isOwnedTy(c, tyId) || isLinearTy(c, tyId) {
+        return CAP_REF_IN
+    }
+    return CAP_VAL
+}
+
+export func castTy(name: Str): TyId => switch name {
+    "toU8" => TY_U8
+    "toU16" => TY_U16
+    "toU32" => TY_U32
+    "toU64" => TY_U64
+    "toUsize" => TY_USIZE
+    "toI8" => TY_I8
+    "toI16" => TY_I16
+    "toI32" => TY_I32
+    "toI64" => TY_I64
+    "toIsize" => TY_ISIZE
+    "toF32" => TY_F32
+    "toF64" => TY_F64
+    _ => TY_NONE
+}
+
+// ------------------------------------------------------------------ type tests
+// `unit` declarations name a dimension algebra (`Meter / Second`, `Second^2`)
+// that a flat TyNode cannot carry, so sema.check maps them to a plain Aggregate.
+// A dimensioned value is opaque here: judging `Speed * Second` against a nominal
+// `Meter` would invent a mismatch the language does not have.
+export func isUnitTy(c: BCtx, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind != .Aggregate {
+        return false
+    }
+    const idx = n.data.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    return c.items[idx].kind == HirItemKind.Unit
+}
+
+export func isVague(c: BCtx, ty: TyId): bool {
+    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return true
+    }
+    if kindOf(c, ty) == .TypeParam {
+        return true
+    }
+    return isUnitTy(c, ty)
+}
+
+export func modSym(c: BCtx): u32 {
+    const idx = c.modIdx.toUsize()
+    if idx >= c.mods.len {
+        return 0
+    }
+    return c.mods[idx].modSym
+}
+
+// `diags` is a stack too: dropping a desynced walk rewinds `diagTop` so the
+// guesswork never reaches the caller.
+export func emitByteLen(inout c: BCtx, kind: DiagKind, subject: u32, byteAt: usize, byteLen: u32) ! Alloc {
+    const d = SemaDiag {
+        kind: kind,
+        modSym: modSym(c),
+        subjectSym: subject,
+        tokStart: byteAt,
+        tokLen: byteLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+export func emitTok(inout c: BCtx, kind: DiagKind, subject: u32, tokIdx: usize) ! Alloc {
+    const at = if tokIdx < c.toks.len {
+        c.toks[tokIdx].start
+    } else {
+        0
+    }
+    const ln = if tokIdx < c.toks.len {
+        c.toks[tokIdx].len.toU32()
+    } else {
+        0
+    }
+    emitByteLen(inout c, kind, subject, at, ln)
+}
+
+export func checkFmtSpecForTy(
+    inout c: BCtx,
+    inout interner: Interner,
+    ty: TyId,
+    spec: FmtSpecInfo,
+    at: usize
+) ! Alloc {
+    if !spec.ok {
+        emitTok(inout c, .TypeMismatch, 0, at)
+        return
+    }
+    const k = kindOf(c, ty)
+    if k == TyKind.Slice {
+        if ty == c.strTy {
+            if spec.mode != 0 || spec.precision >= 0 {
+                emitTok(inout c, .TypeMismatch, 0, at)
+            }
+        } else {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    // Sprint 36: `str` holes format like `Str` holes.
+    if k == TyKind.Str {
+        if spec.mode != 0 || spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.IntLit {
+        if spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.FloatLit {
+        if spec.mode != 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.Bool {
+        if spec.mode != 0 || spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.I8 || k == TyKind.I16 || k == TyKind.I32 || k == TyKind.I64 || k == TyKind.Isize || k == TyKind.U8 || k == TyKind.U16 || k == TyKind.U32 || k == TyKind.U64 || k == TyKind.Usize {
+        if spec.precision >= 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.F32 || k == TyKind.F64 {
+        if spec.mode != 0 {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if k == TyKind.Aggregate {
+        const owner = poolGet(c, ty).data
+        if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        } else if c.items[owner.toUsize()].nameSym != c.stringSym && findMethodOf(c, owner, c.writeToSym) == NO_ITEM {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        return
+    }
+    if !isVague(c, ty) {
+        emitTok(inout c, .TypeMismatch, 0, at)
+    }
+}
+
+export func emitByte(inout c: BCtx, kind: DiagKind, subject: u32, byteAt: usize) ! Alloc {
+    emitByteLen(inout c, kind, subject, byteAt, 0)
+}
+export func checkScopeExit(inout c: BCtx, base: usize) ! Alloc {
+    const locals = c.locals.asSlice()
+    for i in base..c.localTop {
+        const v = locals[i]
+        if v.sym != 0 && v.isLinear && !v.isOwned && v.state == .Live {
+            emitByte(inout c, .LinearLeak, v.sym, v.tokStart)
+        }
+    }
+}
+
+export func isCmpOp(op: Str): bool => switch op {
+    "==" => true
+    "!=" => true
+    "<" => true
+    "<=" => true
+    ">" => true
+    ">=" => true
+    _ => false
+}
+
+// Dimensional rules for +, -, and comparisons. Points (affine units) may not be
+// added or compared to each other, only differenced; a point plus/minus a delta
+// of matching dimensions is a point. Plain units must agree exactly, and a unit
+// never mixes with a bare scalar.
+export func checkUnitOperands(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    lu: u32,
+    ru: u32,
+    lhs: EInfo,
+    rhs: EInfo,
+    at: usize,
+    op: Str
+) ! Alloc {
+    if lu == NO_ITEM && ru == NO_ITEM {
+        return
+    }
+    if lu == NO_ITEM {
+        if !isVague(c, lhs.ty) {
+            emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+        }
+        return
+    }
+    if ru == NO_ITEM {
+        if !isVague(c, rhs.ty) {
+            emitTok(inout c, .UnitDimensionMismatch, rhs.sym, at)
+        }
+        return
+    }
+    const la = isAffineUnit(prog.pool, lu)
+    const ra = isAffineUnit(prog.pool, ru)
+    if la && ra {
+        if strEq(op, "+") || isCmpOp(op) {
+            emitTok(inout c, .InvalidAffineUnitOp, lhs.sym, at)
+        }
+        return
+    }
+    if la {
+        const d = deltaItemOf(prog.pool, lu)
+        if d != NO_UNIT && !dimsEqual(prog.pool, d, ru) {
+            emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+        }
+        return
+    }
+    if ra {
+        const d = deltaItemOf(prog.pool, ru)
+        if d != NO_UNIT && !dimsEqual(prog.pool, d, lu) {
+            emitTok(inout c, .UnitDimensionMismatch, rhs.sym, at)
+        }
+        return
+    }
+    if !dimsEqual(prog.pool, lu, ru) {
+        emitTok(inout c, .UnitDimensionMismatch, lhs.sym, at)
+    }
+}
+
+// Whether `itemIdx` defines every method an interface requires.
+export func typeImplements(c: BCtx, itemIdx: u32, ifaceIdx: u32): bool {
+    if itemIdx.toUsize() >= c.items.len || ifaceIdx.toUsize() >= c.items.len {
+        return true
+    }
+    for i in 0..c.items.len {
+        let im = c.items[i]
+        if im.ownerItemIdx != ifaceIdx || im.kind != HirItemKind.Func {
+            continue
+        }
+        if findMethodOf(c, itemIdx, im.nameSym) == NO_ITEM && !im.hasBody {
+            return false
+        }
+    }
+    return true
+}
+// Sprint 36: the std.string `String` class by identity (name only the
+// compiler tree never defines one, so this cannot collide in-tree).
+export func isStringClassTy(prog: SemaProgram, c: BCtx, ty: TyId): bool {
+    if kindOf(c, ty) != .Aggregate {
+        return false
+    }
+    let itemIdx = poolGet(c, ty).data
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    return it.ownerItemIdx == NO_ITEM && it.nameSym == c.stringSym && it.kind == HirItemKind.Class
+}
+
+// of the pooled node, so an array literal would read as a mismatch.
+// Whether `itemIdx` (or any superclass of it) conforms to `ifaceItem`
+// through a `: I` conformance edge recorded during scan.
+export func conformsToItem(prog: SemaProgram, itemIdx: u32, ifaceItem: u32): bool {
+    let cur: u32 = itemIdx
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < prog.items.len() && hops < 64 {
+        let owners = prog.conformOwner.asSlice()
+        let ifaces = prog.conformIface.asSlice()
+        for i in 0..owners.len {
+            if owners[i] == cur && i < ifaces.len {
+                let tgt = findTypeItem(prog, prog.items.asSlice()[cur.toUsize()].modIdx, ifaces[i])
+                if tgt == ifaceItem {
+                    return true
+                }
+            }
+        }
+        cur = prog.items.asSlice()[cur.toUsize()].superItemIdx
+        hops += 1
+    }
+    return false
+}
+
+export func compat(inout prog: SemaProgram, c: BCtx, expected: TyId, actual: TyId): bool {
+    if expected == actual {
+        return true
+    }
+    if isVague(c, expected) || isVague(c, actual) {
+        return true
+    }
+    const ek = kindOf(c, expected)
+    const ak = kindOf(c, actual)
+    // Sprint 36: `str` and `Str` (u8 slice) are interchangeable.
+    if ek == .Str && ak == .Slice && poolGet(c, actual).inner == TY_U8 {
+        return true
+    }
+    if ak == .Str && ek == .Slice && poolGet(c, expected).inner == TY_U8 {
+        return true
+    }
+    // Sprint 36: `String` assignments borrow/view as `str`/`Str`, and
+    // text values materialize into `String` at typed boundaries.
+    if ek == .Str || ak == .Str {
+        if isStringClassTy(prog, c, expected) || isStringClassTy(prog, c, actual) {
+            return true
+        }
+    }
+    // Sprint 37: field lenses. A template (declared parameter type,
+    // chain length 0) accepts any concrete chain with a compatible
+    // leaf; two concrete chains must match step for step.
+    if ek == .FieldLens && ak == .FieldLens {
+        let en = poolGet(c, expected)
+        let an = poolGet(c, actual)
+        if c.pool.lensChainLen(expected) == 0 || c.pool.lensChainLen(actual) == 0 {
+            return compat(inout prog, c, en.inner, an.inner)
+        }
+        if en.inner != an.inner || c.pool.lensChainLen(expected) != c.pool.lensChainLen(actual) {
+            return false
+        }
+        let steps: u32 = c.pool.lensChainLen(expected)
+        let si: u32 = 0
+        while si < steps {
+            if c.pool.lensStepItem(expected, si) != c.pool.lensStepItem(actual, si) || c.pool.lensStepField(expected, si) != c.pool.lensStepField(actual, si) {
+                return false
+            }
+            si += 1
+        }
+        return true
+    }
+    if ek == .Array && (ak == .Array || ak == .Slice) {
+        return compat(
+            inout prog,
+            c,
+            poolGet(c, expected).inner,
+            poolGet(c, actual).inner
+        )
+    }
+    if ek == .Ptr && ak == .Ptr {
+        const en = poolGet(c, expected)
+        const an = poolGet(c, actual)
+        if en.isMut && !an.isMut {
+            return false
+        }
+        return compat(inout prog, c, en.inner, an.inner)
+    }
+    if ek == .Ptr && (ak == .Aggregate || ak == .GenericApp) {
+        return compat(inout prog, c, poolGet(c, expected).inner, actual)
+    }
+    if ek == .Aggregate && ak == .Aggregate {
+        const eItem = poolGet(c, expected).data
+        const aItem = poolGet(c, actual).data
+        if eItem.toUsize() >= prog.items.len() || aItem.toUsize() >= prog.items.len() {
+            return tyCompatible(prog.pool, expected, actual)
+        }
+        if eItem != NO_ITEM && aItem != NO_ITEM && isSubclassOf(prog, aItem, eItem) {
+            let items = prog.items.asSlice()
+            let eKind = items[eItem.toUsize()].kind
+            let aKind = items[aItem.toUsize()].kind
+            if (eKind == HirItemKind.Class || eKind == HirItemKind.LinearClass) && aKind == eKind {
+                return true
+            }
+            if eKind == HirItemKind.Interface && conformsToItem(prog, aItem, eItem) {
+                return true
+            }
+        }
+    }
+    if ek == .Poly {
+        const expPoly = poolGet(c, expected)
+        let ifaceItem = expPoly.data
+        if ak == .Poly {
+            const actPoly = poolGet(c, actual)
+            return actPoly.data == ifaceItem && actPoly.inlineCap == expPoly.inlineCap
+        }
+        if ak == .Aggregate || ak == .GenericApp {
+            let aItem2 = poolGet(c, actual).data
+            if aItem2.toUsize() < prog.items.len() {
+                if conformsToItem(prog, aItem2, ifaceItem) {
+                    return true
+                }
+                return typeImplements(c, aItem2, ifaceItem)
+            }
+        }
+        return false
+    }
+    return tyCompatible(prog.pool, expected, actual)
+}
+
+export func condOk(c: BCtx, ty: TyId): bool => isVague(c, ty) || ty == TY_BOOL
+
+// A constant index expression: a lone (possibly negated) integer literal. The
+// u64 max sentinel means "not a constant"; a negative index also returns it
+// because it is always out of bounds.
+export func constIndexValue(c: BCtx, from: usize, stop: usize): u64 {
+    let p = from
+    skipTrivia(c.toks, inout p)
+    let neg = false
+    if p < stop && tokIs(c.src, c.toks, p, "-") {
+        neg = true
+        p += 1
+        skipTrivia(c.toks, inout p)
+    }
+    if p >= stop || c.toks[p].kind != .IntLit {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    let after = p + 1
+    skipTrivia(c.toks, inout after)
+    if after < stop || neg {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    return intLitValue(c, p)
+}
+
+export func copyInitState(c: BCtx): List<u8> ! Alloc {
+    let out = List<u8>.withCapacity(c.initFieldState.len())
+    for i in 0..c.initFieldState.len() {
+        out.push(c.initFieldState.asSlice()[i])
+    }
+    return move out
+}
+
+// Number of top-level comma-separated entries in a token span, used to check a
+// generic application's arity against its declaration.
+export func countTypeArgs(c: BCtx, from: usize, to: usize): u32 {
+    let depth: i32 = 0
+    let commas: u32 = 0
+    let any = false
+    for i in from..to {
+        if i >= c.toks.len {
+            break
+        }
+        const t = c.toks[i]
+        if t.kind == .Punct {
+            const text = tokText(c.src, t)
+            if strEq(text, "<") || strEq(text, "(") || strEq(text, "[") {
+                depth += 1
+                any = true
+                continue
+            }
+            if strEq(text, ">") || strEq(text, ")") || strEq(text, "]") {
+                if depth > 0 {
+                    depth -= 1
+                }
+                continue
+            }
+            if depth == 0 && strEq(text, ",") {
+                commas += 1
+                continue
+            }
+        }
+        if depth == 0 && t.kind != .Whitespace && t.kind != .Newline && t.kind != .LineComment && t.kind != .DocComment && t.kind != .BlockComment {
+            any = true
+        }
+    }
+    if !any && commas == 0 {
+        return 0
+    }
+    return commas + 1
+}
+
+export func distinctCount(values: List<u32>): u32 {
+    const sl = values.asSlice()
+    let n: u32 = 0
+    for i in 0..sl.len {
+        let dup = false
+        for k in 0..i {
+            if sl[k] == sl[i] {
+                dup = true
+            }
+        }
+        if !dup {
+            n += 1
+        }
+    }
+    return n
+}
+
+export func divRes(): SRes => SRes { ty: TY_NONE, diverges: true } // Per-function checking state. The program's arrays are captured once as slices
+
+export func elemTy(c: BCtx, ty: TyId): TyId {
+    if isVague(c, ty) {
+        return TY_UNKNOWN
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .Slice || n.kind == .Array || n.kind == .Ptr || n.kind == .Option {
+        return n.inner
+    }
+    return TY_UNKNOWN
+}
+
+// ------------------------------------------------------------------ switch support
+export func emptyPat(): PatScan => PatScan {
+    kind: SP_OTHER,
+    lo: 0,
+    hi: 0,
+    variantSym: 0,
+    bindStart: 0,
+    bindCount: 0,
+    inverted: false
+}
+
+export func enumHasPayload(c: BCtx, itemIdx: u32): bool {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if c.fields[f].nameSym == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+export func enumVariantIndexOf(c: BCtx, enumItem: u32, variantSym: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return NO_ITEM
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if c.fields[j].nameSym == variantSym {
+                return idx
+            }
+            idx += 1
+        }
+    }
+    return NO_ITEM
+}
+
+export func enumVariantPayloadCount(c: BCtx, enumItem: u32, variant: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return 0
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    let count: u32 = 0
+    let inVariant = false
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if inVariant {
+                return count
+            }
+            if idx == variant {
+                inVariant = true
+            }
+            idx += 1
+        } else if inVariant {
+            count += 1
+        }
+    }
+    if inVariant {
+        return count
+    }
+    return 0
+}
+
+// Type of the `field`-th payload field of `variant`, or TY_NONE.
+export func enumVariantPayloadTy(c: BCtx, enumItem: u32, variant: u32, field: u32): TyId {
+    if enumItem.toUsize() >= c.items.len {
+        return TY_NONE
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let idx: u32 = 0
+    let fld: u32 = 0
+    let inVariant = false
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            if inVariant {
+                return TY_NONE
+            }
+            if idx == variant {
+                inVariant = true
+            }
+            idx += 1
+        } else if inVariant {
+            if fld == field {
+                return c.fields[j].tyId
+            }
+            fld += 1
+        }
+    }
+    return TY_NONE
+}

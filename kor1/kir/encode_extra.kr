@@ -1,0 +1,195 @@
+@profile(.native)
+module kir.encode_extra
+
+import std.list { List }
+import std.interner { Interner }
+import kir.types { KirModule, KIR_EDITION }
+import sys.rt { blake3Digest }
+import kir.encode {
+    KBC_SECTION_RVSDG_CODE_BODY,
+    KBC_MAGIC_2,
+    KBC_SECTION_RODATA_AND_VTABLES,
+    KBC_HEADER_SIZE,
+    KBC_SECTION_ENTRY_SIZE,
+    KBC_SECTION_RODATA_EXTENSIONS,
+    KBC_SECTION_CAP_MANIFEST,
+    KBC_PROOF_CERTS_LEN,
+    KBC_BODY_CAP_MIN,
+    align8,
+    ByteBufWriter,
+    KBC_SECTION_PROOF_CERTS,
+    KBC_MAGIC_0,
+    B3Cv,
+    KBC_BODY_CAP_PER_NODE,
+    KBC_HEADER_FLAGS,
+    KBC_CAP_MANIFEST_LEN,
+    KBC_MAGIC_1
+}
+import kir.encode_ops {
+    putCvAt,
+    putSectionEntry,
+    copyWriter,
+    putU16At,
+    putU64At,
+    encodeDeltasV3,
+    putU8At,
+    deltaHasExtensions,
+    putU32At,
+    encodeDeltaExtensionsV3
+}
+import kir.encode_kbc { encodeOmegaV3 }
+
+// KBC3 counterpart of encodeKbc2: identical container, section table and
+// fixed-width CAP_MANIFEST/PROOF_CERTS payloads; only the section bodies use
+// the varint wire forms. Decoded by decode_kbc on abi_version == 3.
+export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): List<u8> ! Alloc {
+    let cap = ByteBufWriter.withCapacity(KBC_CAP_MANIFEST_LEN)
+    defer {
+        (move cap).free()
+    }
+    cap.writeU64Le(allowedCapMask)
+    let body = ByteBufWriter.withCapacity(m.nodeCount() * KBC_BODY_CAP_PER_NODE + KBC_BODY_CAP_MIN)
+    defer {
+        (move body).free()
+    }
+    encodeOmegaV3(inout body, m, interner)
+    let proof = ByteBufWriter.withCapacity(KBC_PROOF_CERTS_LEN)
+    defer {
+        (move proof).free()
+    }
+    proof.writeU32Le(m.lambdaCount().toU32())
+    proof.writeU32Le(m.valueCount().toU32())
+    proof.writeU32Le(m.nodeCount().toU32())
+    proof.writeU32Le(m.regionCount().toU32())
+    proof.writeU64Le(m.capMask)
+    let rodata = ByteBufWriter.withCapacity(m.deltaBytes.len() + KBC_BODY_CAP_MIN)
+    defer {
+        (move rodata).free()
+    }
+    const hasDeltas = m.deltaCount() > 0
+    if hasDeltas {
+        encodeDeltasV3(inout rodata, m, interner)
+    }
+    let ext = ByteBufWriter.withCapacity(m.deltaRelocOff.len() * 4 + KBC_BODY_CAP_MIN)
+    defer {
+        (move ext).free()
+    }
+    const hasExt = hasDeltas && deltaHasExtensions(m)
+    if hasExt {
+        encodeDeltaExtensionsV3(inout ext, m)
+    }
+    let sectionCount: usize = 3
+    if hasDeltas {
+        sectionCount += 1
+    }
+    if hasExt {
+        sectionCount += 1
+    }
+    const tableOff = KBC_HEADER_SIZE
+    const tableLen = KBC_SECTION_ENTRY_SIZE * sectionCount
+    let cursor = align8(tableOff + tableLen)
+    const capOff = cursor
+    cursor += cap.len()
+    const bodyOff = align8(cursor)
+    cursor = bodyOff + body.len()
+    const proofOff = align8(cursor)
+    cursor = proofOff + proof.len()
+    let rodataOff: usize = 0
+    if hasDeltas {
+        rodataOff = align8(cursor)
+        cursor = rodataOff + rodata.len()
+    }
+    let extOff: usize = 0
+    if hasExt {
+        extOff = align8(cursor)
+        cursor = extOff + ext.len()
+    }
+    const total = align8(cursor)
+    let bytes = List<u8>.withCapacity(total)
+    bytes.fillBytes(total, 0)
+    let entry = tableOff
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_CAP_MANIFEST,
+        capOff,
+        cap.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_RVSDG_CODE_BODY,
+        bodyOff,
+        body.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_PROOF_CERTS,
+        proofOff,
+        proof.len()
+    )
+    if hasDeltas {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_AND_VTABLES,
+            rodataOff,
+            rodata.len()
+        )
+    }
+    if hasExt {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_EXTENSIONS,
+            extOff,
+            ext.len()
+        )
+    }
+    copyWriter(inout bytes, capOff, cap)
+    copyWriter(inout bytes, bodyOff, body)
+    copyWriter(inout bytes, proofOff, proof)
+    if hasDeltas {
+        copyWriter(inout bytes, rodataOff, rodata)
+    }
+    if hasExt {
+        copyWriter(inout bytes, extOff, ext)
+    }
+    // Sprint 32B: native kor_rt_blake3 (pure-kr b3Hash remains for the
+    // selftest cross-check below).
+    let digestBuf = List<u8>.withCapacity(32)
+    for di in 0..32 {
+        digestBuf.push(0)
+    }
+    blake3Digest(bytes.asSlice()[KBC_HEADER_SIZE..], digestBuf.asSlice())
+    let digestWords = digestBuf.asSlice()
+    let digest = B3Cv {
+        w0: digestWords[0].toU32() | digestWords[1].toU32() << 8 | digestWords[2].toU32() << 16 | digestWords[3].toU32() << 24,
+        w1: digestWords[4].toU32() | digestWords[5].toU32() << 8 | digestWords[6].toU32() << 16 | digestWords[7].toU32() << 24,
+        w2: digestWords[8].toU32() | digestWords[9].toU32() << 8 | digestWords[10].toU32() << 16 | digestWords[11].toU32() << 24,
+        w3: digestWords[12].toU32() | digestWords[13].toU32() << 8 | digestWords[14].toU32() << 16 | digestWords[15].toU32() << 24,
+        w4: digestWords[16].toU32() | digestWords[17].toU32() << 8 | digestWords[18].toU32() << 16 | digestWords[19].toU32() << 24,
+        w5: digestWords[20].toU32() | digestWords[21].toU32() << 8 | digestWords[22].toU32() << 16 | digestWords[23].toU32() << 24,
+        w6: digestWords[24].toU32() | digestWords[25].toU32() << 8 | digestWords[26].toU32() << 16 | digestWords[27].toU32() << 24,
+        w7: digestWords[28].toU32() | digestWords[29].toU32() << 8 | digestWords[30].toU32() << 16 | digestWords[31].toU32() << 24
+    }
+    (move digestBuf).free()
+    putU8At(inout bytes, 0, KBC_MAGIC_0)
+    putU8At(inout bytes, 1, KBC_MAGIC_1)
+    putU8At(inout bytes, 2, KBC_MAGIC_2)
+    putU8At(inout bytes, 3, 0x33)
+    putU16At(inout bytes, 4, 3)
+    putU16At(inout bytes, 6, KIR_EDITION)
+    putU32At(inout bytes, 8, m.profileMask)
+    putU32At(inout bytes, 12, m.dialectMask)
+    putU32At(inout bytes, 16, KBC_HEADER_FLAGS)
+    putU32At(inout bytes, 20, sectionCount.toU32())
+    putU64At(inout bytes, 24, tableOff.toU64())
+    putCvAt(inout bytes, 32, digest)
+    return move bytes
+}

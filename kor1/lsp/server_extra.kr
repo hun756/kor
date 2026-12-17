@@ -1,0 +1,230 @@
+@profile(.native)
+module lsp.server_extra
+
+import sys.rt { stdinRead }
+import std.list { List }
+import lsp.json {
+    jGet,
+    jStr,
+    jsonParse,
+    newJsonDoc
+}
+import lsp.server {
+    COMPACT_THRESHOLD,
+    DaemonWorker,
+    LoopAction,
+    WorkspaceSnapshot,
+    INITIAL_RX_CAP
+}
+import lsp.server_state { parseContentLengthHeader, READ_CHUNK_BYTES, LspServer }
+
+// ============================================================================
+// 5. Buffered Stdio Transport Reader (In-Place Compaction)
+// ============================================================================
+export class TransportReader {
+    export rx: List<u8>
+    export pos: usize
+    export chunk: List<u8>
+    export eof: bool
+
+    export static func new(): TransportReader ! Alloc {
+        let chunk = List<u8>.withCapacity(READ_CHUNK_BYTES)
+        for _ in 0..READ_CHUNK_BYTES {
+            chunk.push(0)
+        }
+        return TransportReader {
+            rx: List<u8>.withCapacity(INITIAL_RX_CAP),
+            pos: 0,
+            chunk: move chunk,
+            eof: false
+        }
+    }
+
+    export inout func compactInPlace() {
+        const total = this.rx.len()
+        if this.pos >= total {
+            this.rx.clear()
+            this.pos = 0
+            return
+        }
+        const rem = total - this.pos
+        for i in 0..rem {
+            const b = this.rx[this.pos + i]
+            const _ = this.rx.set(i, b)
+        }
+        this.rx.truncate(rem)
+        this.pos = 0
+    }
+
+    export inout func fill(): bool ! Alloc + Io {
+        guard !this.eof else { return false }
+        if this.pos >= COMPACT_THRESHOLD {
+            this.compactInPlace()
+        }
+        const n = stdinRead(inout this.chunk.asSlice())
+        if n <= 0 {
+            this.eof = true
+            return false
+        }
+        const count = n.toUsize()
+        for i in 0..count {
+            const cb = this.chunk[i]
+            this.rx.push(cb)
+        }
+        return true
+    }
+
+    export inout func nextByte(): i32 ! Alloc + Io {
+        if this.pos >= this.rx.len() {
+            guard this.fill() else { return -1 }
+        }
+        const b = this.rx[this.pos]
+        this.pos += 1
+        return b.toI32()
+    }
+
+    export inout func readHeaderLine(inout line: List<u8>): bool ! Alloc + Io {
+        line.clear()
+        while true {
+            const b = this.nextByte()
+            if b < 0 {
+                return line.len() > 0
+            }
+            if b == b'\n'.toI32() {
+                if line.len() > 0 && line[line.len() - 1] == b'\r' {
+                    line.truncate(line.len() - 1)
+                }
+                return true
+            }
+            line.push(b.toU8())
+        }
+    }
+
+    export inout func readFrame(inout body: List<u8>, inout hdrScratch: List<u8>): bool ! Alloc + Io {
+        body.clear()
+        let contentLen: i64 = -1
+
+        while true {
+            guard this.readHeaderLine(inout hdrScratch) else { return false }
+            if hdrScratch.len() == 0 {
+                break
+            }
+            const parsed = parseContentLengthHeader(hdrScratch.asSlice())
+            if parsed == -2 {
+                // Malformed or oversized Content-Length: abort stream safely.
+                return false
+            }
+            if parsed >= 0 {
+                contentLen = parsed
+            }
+        }
+
+        guard contentLen >= 0 else { return false }
+
+        let remaining = contentLen
+        while remaining > 0 {
+            if this.pos >= this.rx.len() {
+                guard this.fill() else { return false }
+            }
+            const avail = this.rx.len() - this.pos
+            const take = if remaining < avail.toI64() { remaining.toUsize() } else { avail }
+            for i in 0..take {
+                body.push(this.rx[this.pos + i])
+            }
+            this.pos += take
+            remaining -= take.toI64()
+        }
+        return true
+    }
+
+    export move func free() {
+        (move this.rx).free()
+        (move this.chunk).free()
+        consume(move this)
+    }
+}
+
+export func hexUpperDigit(n: u8): u8 => if n < 10 { b'0' + n } else { b'A' + (n - 10) }
+
+export func isAsciiSpace(b: u8): bool => b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+
+export func runDaemonWorker(): i32 ! Alloc + Fs + Io + Thread {
+    let worker = DaemonWorker.new()
+    let reader = TransportReader.new()
+    let frameBody = List<u8>.withCapacity(4096)
+    let hdrScratch = List<u8>.withCapacity(128)
+
+    while reader.readFrame(inout frameBody, inout hdrScratch) {
+        let doc = newJsonDoc()
+        if jsonParse(inout doc, frameBody.asSlice()) {
+            let method = jStr(doc, jGet(doc, 0, "method"))
+            let idNode = jGet(doc, 0, "id")
+            let params = jGet(doc, 0, "params")
+            worker.requests += 1
+            let stop = false
+            switch method {
+                "kord/check" => worker.handleDaemonCheck(doc, idNode, params),
+                "kord/emit" => worker.handleDaemonEmit(doc, idNode, params),
+                "kord/status" => worker.handleDaemonStatus(doc, idNode),
+                "kord/shutdown" => {
+                    worker.beginResult(doc, idNode)
+                    worker.scratch.writeRaw("true")
+                    worker.sendDaemonResult(doc, idNode)
+                    stop = true
+                },
+                _ => {
+                    if idNode >= 0 {
+                        worker.beginResult(doc, idNode)
+                        worker.scratch.writeRaw("false,\"elapsedMs\":0,\"diagnostics\":[]")
+                        worker.sendDaemonResult(doc, idNode)
+                    }
+                }
+            }
+            (move doc).free()
+            if stop {
+                break
+            }
+        } else {
+            (move doc).free()
+        }
+    }
+
+    (move hdrScratch).free()
+    (move frameBody).free()
+    (move reader).free()
+    (move worker).close()
+    return 0
+}
+
+// ============================================================================
+// 10. Public Stdio Entrypoint
+// ============================================================================
+
+export func runLspStdio(): i32 ! Alloc + Fs + Io {
+    let server = LspServer.new()
+    let ws = WorkspaceSnapshot.empty()
+    let reader = TransportReader.new()
+    let frameBody = List<u8>.withCapacity(4096)
+    let hdrScratch = List<u8>.withCapacity(128)
+
+    while reader.readFrame(inout frameBody, inout hdrScratch) {
+        let doc = newJsonDoc()
+        if jsonParse(inout doc, frameBody.asSlice()) {
+            const action = server.dispatch(doc, inout ws)
+            (move doc).free()
+            if action == LoopAction.Exit {
+                break
+            }
+        } else {
+            (move doc).free()
+        }
+    }
+
+    const rc = server.exitCode()
+    (move hdrScratch).free()
+    (move frameBody).free()
+    (move reader).free()
+    (move ws).dispose()
+    (move server).close()
+    return rc
+}
