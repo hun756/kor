@@ -16,7 +16,6 @@ import kir.ctx {
 import kir.ctx_meta { withBitfield, withMember }
 import kir.ctx_eval {
     SK_AGGREGATE,
-    SK_SCALAR,
     arrayElemOf,
     arrayLenOf,
     badE,
@@ -38,7 +37,6 @@ import kir.ctx_eval {
     deferMark,
     deferPushScopeVal,
     deferPop,
-    deferPushLockVal,
     deferPushNode,
     deferPushNodeBind,
     elemTy,
@@ -71,7 +69,6 @@ import kir.ctx_types {
     isIntTy,
     isUnitItem,
     itemKindOf,
-    kirTypeAlignOf,
     kirTypeSizeOf,
     lambdaOf,
     lambdaSigOf,
@@ -104,7 +101,6 @@ import kir.ctx_lookup {
     placeEId,
     ptrIsMut,
     resultOkTy,
-    retOf,
     setSlotDecl,
     sigResult,
     sliceElemOf,
@@ -122,14 +118,12 @@ import kir.ctx_lookup {
     voidOf
 }
 import kir.drop {
-    emitDropValue,
     emitPolyListDropElements,
     emitOwnedDropsAboveLoop,
     emitOwnedDropsFrom,
     emitOwnedFlagInitFalse,
     initPlaceIsBorrowed,
     isOwnedTyId,
-    needsDropTyId,
     ownedDisarmSym,
     ownedEntryForSlot,
     ownedPush,
@@ -145,7 +139,6 @@ import kir.emit {
     constBool,
     internPtr,
     internSlice,
-    nullPtr,
     valOf
 }
 import kir.emit_inst {
@@ -177,8 +170,7 @@ import kir.emit_mem {
     callExtern,
     callRet,
     cmpOp,
-    emitCallIndirect,
-    emitPtrIsNull
+    emitCallIndirect
 }
 import kir.emit_ops {
     allocKirSlot,
@@ -186,7 +178,6 @@ import kir.emit_ops {
     atomicFence,
     coerce,
     elemPtr,
-    loadAggregate,
     memStore
 }
 import kir.emit_flow {
@@ -290,7 +281,6 @@ import kir.tymap_mono {
 }
 import kir.tymap_extra { vtableStructTyOf, semaTyOfKir, typeKirFromToks }
 import kir.types {
-    KOP_ADD_EXACT,
     KOP_ADD_WRAP,
     KOP_CMP_EQ,
     KOP_CMP_NE,
@@ -376,15 +366,13 @@ import kir.ctrl_01 {
     bindAtSymbols,
     callFieldDefaultGetterImpl,
     binaryOpOf,
-    armBodyNode,
-    emitSyncMutexCall
+    armBodyNode
 }
 import kir.ctrl_02 { catchBindSymOf, clearFlags, callGateMask }
 import kir.ctrl_03 {
     deriveOwnerOf,
     collectArgsCountedNode,
     containsTryNode,
-    constBindingName,
     deriveSinkMethodLam
 }
 import kir.ctrl_04 { lowerDeriveFromJsonInto }
@@ -419,7 +407,6 @@ import kir.ctrl_07 {
     initCallInfo,
     isoLockEnterImpl,
     kirAggregateSourceImpl,
-    isPtrSliceName,
     finishItemCallNode,
     labelSymOfNodeKir,
     lensChainTyOfNode,
@@ -455,6 +442,13 @@ import kir.ctrl_11 {
     lowerGuardedStmtNode,
     lowerForNode,
     lowerHofParamCall
+}
+import kir.ctrl_12 {
+    lowerIntrinsicCallNode,
+    lowerLockArmBody,
+    lowerInitCall,
+    lowerIndexSliceNode,
+    lowerIfNode
 }
 
 // Builds one enum value in a fresh slot: tag field first, then each payload
@@ -1997,195 +1991,6 @@ export func lowerExprNodeImpl(
     return badE()
 }
 
-func lowerIndexSliceNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    nodeId: u32,
-    want: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const baseId = firstChildOf(mv.nodes, nodeId)
-    if baseId == NO_NODE {
-        return badE()
-    }
-    let base = hook.expr(
-        inout m,
-        inout c,
-        inout interner,
-        baseId,
-        want,
-        exprPos, mv, inout hook)
-    if base.ty == NO_TY || base.v == NO_VAL {
-        return badE()
-    }
-    const tag = typeTagOf(m, base.ty)
-    // Sprint 32C (Faz 0.1): `List<T>[i]` reception rule. Stage-0 sema
-    // indexes only Array/Slice; kor1 sema accepts vague-typed List
-    // receivers (generic-app locals often stay unresolved there), so the
-    // kir is the authority: a `std.list.List` receiver indexes through
-    // its `ptr`/`count` fields with the identical BoundsCheck + ElemPtr
-    // path as a slice. Before this it fell to badE()/zeroOf and silently
-    // produced 0. Non-List aggregates still badE (sema already emitted
-    // E0212 NotIndexable for concrete ones).
-    let listRecv = false
-    if tag == KTY_STRUCT {
-        let ownerL = structOwner(m, c, base.ty)
-        if ownerL != NO_ITEM && ownerL.toUsize() < c.module.items.len {
-            let ownerItem = c.module.items[ownerL.toUsize()]
-            if ownerItem.nameSym == interner.intern("List") && ownerItem.modIdx.toUsize() < c.module.mods.len {
-                if strEq(interner.resolve(c.module.mods[ownerItem.modIdx.toUsize()].modSym), "std.list") {
-                    listRecv = true
-                }
-            }
-        }
-    }
-    if tag != KTY_SLICE && tag != KTY_ARRAY && !listRecv {
-        return badE()
-    }
-    const ut = usizeOf(c)
-    let elem: u32 = 0
-    let isMut: bool = base.placeMut
-    let baseLen: u32 = 0
-    let basePtr: u32 = 0
-    if listRecv {
-        let addr0 = if base.ptr != NO_VAL {
-            base.ptr
-        } else {
-            base.v
-        }
-        let ptrIdx = fieldIndexByName(m, c, base.ty, interner.intern("ptr"))
-        let countIdx = fieldIndexByName(m, c, base.ty, interner.intern("count"))
-        if ptrIdx == 0xFFFFFFFF || countIdx == 0xFFFFFFFF || addr0 == NO_VAL {
-            return badE()
-        }
-        let ptrTy = semaFieldTypeAt(m, c, base.ty, ptrIdx)
-        let countTy = semaFieldTypeAt(m, c, base.ty, countIdx)
-        if typeTagOf(m, ptrTy) != KTY_PTR {
-            return badE()
-        }
-        elem = pointeeOf(m, ptrTy)
-        let ptrFp = fieldPtr(inout m, inout c, addr0, ptrIdx, base.placeMut)
-        basePtr = memLoad(inout m, inout c, ptrFp, ptrTy)
-        let countFp = fieldPtr(inout m, inout c, addr0, countIdx, base.placeMut)
-        baseLen = memLoad(inout m, inout c, countFp, countTy)
-        if typeTagOf(m, countTy) != ut {
-            baseLen = coerce(inout m, inout c, valE(countTy, baseLen), ut)
-        }
-    } else if tag == KTY_SLICE {
-        elem = sliceElemOf(m, base.ty)
-        isMut = sliceIsMut(m, base.ty)
-        baseLen = sliceLen(inout m, inout c, base.v)
-        basePtr = slicePtr(inout m, inout c, base.v)
-    } else {
-        elem = arrayElemOf(m, base.ty)
-        baseLen = constInt(inout m, inout c, ut, arrayLenOf(m, base.ty), 0)
-        basePtr = base.v
-    }
-    const node = mv.nodes[nodeId.toUsize()]
-    const baseNode = mv.nodes[baseId.toUsize()]
-    const opTok = sliceRangeOpTok(mv, nodeId, baseNode.firstTok + baseNode.tokCount)
-    const hasRange = opTok < node.firstTok + node.tokCount
-    const c1 = nextSiblingOf(mv.nodes, baseId)
-    if !hasRange {
-        if c1 == NO_NODE {
-            return badE()
-        }
-        const idxE = hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            c1,
-            ut,
-            true, mv, inout hook)
-        const idxV = coerce(inout m, inout c, idxE, ut)
-        let outBounds = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLen)
-        emitTrapIf2Call(inout m, inout c, inout interner, mv, nodeId, outBounds, TRAP_BOUNDS)
-        boundsCheck(inout m, inout c, idxV, baseLen)
-        const ep = elemPtr(inout m, inout c, basePtr, idxV, isMut)
-        if isAggregateKir(m, elem) || typeTagOf(m, elem) == KTY_ARRAY {
-            return placeE(elem, ep, ep, elem, isMut)
-        }
-        return placeE(
-            elem,
-            memLoad(inout m, inout c, ep, elem),
-            ep,
-            elem,
-            isMut
-        )
-    }
-    const inclusive = strEq(tokText(mv.src, mv.toks[opTok]), "..=")
-    let startId = NO_NODE
-    let endId = NO_NODE
-    if c1 != NO_NODE {
-        const c1n = mv.nodes[c1.toUsize()]
-        if c1n.firstTok < opTok {
-            startId = c1
-            endId = nextSiblingOf(mv.nodes, c1)
-        } else {
-            endId = c1
-        }
-    }
-    let startV = constInt(inout m, inout c, ut, 0, 0)
-    if startId != NO_NODE {
-        const sE = hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            startId,
-            ut,
-            true, mv, inout hook)
-        startV = coerce(inout m, inout c, sE, ut)
-    }
-    let endV = baseLen
-    if endId != NO_NODE {
-        const eE = hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            endId,
-            ut,
-            true, mv, inout hook)
-        endV = coerce(inout m, inout c, eE, ut)
-    }
-    sliceBoundsCheck(inout m, inout c, startV, endV, baseLen, inclusive)
-    let rawEnd = endV
-    if inclusive {
-        rawEnd = binOp(
-            inout m,
-            inout c,
-            KOP_ADD_EXACT,
-            endV,
-            constInt(inout m, inout c, ut, 1, 0),
-            ut
-        )
-    }
-    const newLen = binOp(inout m, inout c, KOP_SUB_EXACT, rawEnd, startV, ut)
-    const newPtr = elemPtr(inout m, inout c, basePtr, startV, isMut)
-    const slTy = internSlice(inout m, elem, isMut)
-    return valE(slTy, sliceMake(inout m, inout c, newPtr, newLen, elem, isMut))
-}
-
-func sliceRangeOpTok(mv: ModView, nodeId: u32, fromTok: usize): usize {
-    const n = mv.nodes[nodeId.toUsize()]
-    let stop = n.firstTok + n.tokCount
-    let depth: i32 = 0
-    let i = fromTok
-    while i < stop && i < mv.toks.len {
-        const txt = tokText(mv.src, mv.toks[i])
-        if strEq(txt, "[") || strEq(txt, "(") || strEq(txt, "{") {
-            depth += 1
-        } else if strEq(txt, "]") || strEq(txt, ")") || strEq(txt, "}") {
-            if depth > 0 {
-                depth -= 1
-            }
-        } else if depth == 1 && (strEq(txt, "..") || strEq(txt, "..=")) {
-            return i
-        }
-        i += 1
-    }
-    return stop
-}
-
 func lowerLogicNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -2747,76 +2552,6 @@ func lowerQualCallNode(
     let thisE = slotEVal(inout m, inout c, slot, thisSym)
     let callee = withMember(thisE, c.module.items[synth.toUsize()].nameSym)
     return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
-}
-
-// Zero-copy emplace init call: `this` (param 0) is the caller's destination
-// slot/field/sret slot when one was published in c.init.emplaceDst, else a fresh
-// stack slot. The destination is consumed on entry so nested arguments can
-// never steal it. Returns a place EVal rooted at the destination.
-func lowerInitCall(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    item: u32,
-    monoMIdx: u32,
-    argListId: u32,
-    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const extDst = c.init.emplaceDst
-    c.init.emplaceDst = NO_VAL
-    let wantLambda = lambdaOf(c, item)
-    let thisTy = thisOf(c, item)
-    if monoMIdx != NONE_MONO {
-        const mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
-        wantLambda = mm.kirFuncIdx
-        thisTy = mm.kirThisTy
-    }
-    let structTy = NO_TY
-    if thisTy != NO_TY {
-        structTy = pointeeOf(m, thisTy)
-    }
-    if structTy == NO_TY {
-        return badE()
-    }
-    const dstPtr = if extDst != NO_VAL {
-        extDst
-    } else {
-        stackSlot(inout m, inout c, structTy)
-    }
-    let vals = List<u32>.new()
-    defer {
-        (move vals).free()
-    }
-    vals.push(dstPtr)
-    let argTys = List<u32>.new()
-    defer {
-        (move argTys).free()
-    }
-    let argCount: usize = 0
-    collectArgsCountedNode(
-        inout m,
-        inout c,
-        inout interner,
-        item,
-        monoMIdx,
-        argListId,
-        inout vals,
-        inout argTys,
-        inout argCount, mv, hook)
-    if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
-        return placeE(structTy, dstPtr, dstPtr, structTy, true)
-    }
-    const lamSig = lambdaSigOf(inout m, wantLambda)
-    let retTy = sigResult(inout m, lamSig, 0)
-    if retTy == NO_TY {
-        retTy = retOf(c, item)
-    }
-    vals.push(c.flow.state)
-    const n = callRet(inout m, inout c, wantLambda, vals, retTy)
-    c.flow.state = valOf(inout m, n, 1)
-    if typeTagOf(m, retTy) == KTY_RESULT {
-        return placeE(retTy, valOf(inout m, n, 0), dstPtr, structTy, true)
-    }
-    return placeE(structTy, dstPtr, dstPtr, structTy, true)
 }
 
 // Field index when `lhsId` is exactly `this.<field>` of the init owner.
@@ -3987,45 +3722,6 @@ func lowerScopeNode(
     }
     bindRestore(inout c, savedBindS)
     return tailS
-}
-
-func lowerLockArmBody(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    order: List<u32>,
-    handles: List<u32>,
-    valuePtrs: List<u32>,
-    bindNames: List<u32>,
-    bindTys: List<u32>,
-    bindPtrTys: List<u32>,
-    blockId: u32,
-    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const dmark = deferMark(c)
-    for oi in 0..order.len() {
-        const hi = order.asSlice()[oi]
-        emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_lock", handles.asSlice()[hi.toUsize()])
-        deferPushLockVal(inout c, handles.asSlice()[hi.toUsize()])
-    }
-    for bi in 0..bindNames.len() {
-        const nm = bindNames.asSlice()[bi]
-        if nm != 0 {
-            const bty = bindTys.asSlice()[bi]
-            const kind = if isAggregateKir(m, bty) || typeTagOf(m, bty) == KTY_ARRAY {
-                SK_AGGREGATE
-            } else {
-                SK_SCALAR
-            }
-            const slot = bindAliasSlot(inout c, nm, bty, bindPtrTys.asSlice()[bi], valuePtrs.asSlice()[bi], semaTyOfKir(inout m, inout c, bty), kind)
-            bindPush(inout c, nm, slot)
-        }
-    }
-    const tail = hook.block(inout m, inout c, inout interner, blockId, want, false, mv, inout hook)
-    if c.defers.deferCount > dmark {
-        emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
-        deferPop(inout c, dmark)
-    }
-    return tail
 }
 
 func lowerLockNode(
@@ -5688,259 +5384,6 @@ func finishVirtualCallNode(
     return out
 }
 
-func lowerIntrinsicCallNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    callee: EVal,
-    argListId: u32,
-    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const name = interner.resolve(callee.sym)
-    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd') {
-        return badE()
-    }
-    let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
-        name,
-        "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace")
-    if !isIntrin {
-        return badE()
-    }
-    if strEq(name, "dropInPlace") && callee.hi > callee.lo {
-        // Sprint 57: dropInPlace on a statically POD/plain type is a
-        // zero-node no-op: do not even materialise the raw pointer argument.
-        const gtFromP = callee.lo.toUsize()
-        const gtStopP = callee.hi.toUsize()
-        const podSema = semaTyFromToks(
-            inout m,
-            inout c,
-            gtFromP,
-            gtStopP,
-            inout interner,
-            mv)
-        if podSema != TY_NONE && podSema != TY_UNKNOWN && !needsDropTyId(inout m, inout c, inout interner, podSema, 0) {
-            return valE(voidOf(c), c.types.voidVal)
-        }
-    }
-    let genTy = NO_TY
-    if callee.lit == LIT_NONE && callee.hi > callee.lo {
-        genTy = typeKirFromToks(
-            inout m,
-            inout c,
-            callee.lo.toUsize(),
-            callee.hi.toUsize(),
-            inout interner, mv)
-    }
-    let args = List<EVal>.new()
-    defer {
-        (move args).free()
-    }
-    if argListId != NO_NODE {
-        let argId = firstChildOf(mv.nodes, argListId)
-        while argId != NO_NODE {
-            args.push(hook.expr(
-                inout m,
-                inout c,
-                inout interner,
-                argValueOf(mv.nodes, argId),
-                NO_TY,
-                true, mv, inout hook))
-            argId = nextSiblingOf(mv.nodes, argId)
-        }
-    }
-    const sl = args.asSlice()
-    if strEq(name, "ptrNull") {
-        let pt = if genTy != NO_TY {
-            genTy
-        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            pointeeOf(m, want)
-        } else {
-            u8Of(c)
-        }
-        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            ptrIsMut(m, want)
-        } else {
-            true
-        }
-        return valE(
-            internPtr(inout m, pt, isMut),
-            nullPtr(inout m, inout c, pt, isMut)
-        )
-    }
-    if strEq(name, "needsDrop") {
-        const gtFrom = callee.lo.toUsize()
-        const gtStop = callee.hi.toUsize()
-        const styN = if gtStop > gtFrom {
-            semaTyFromToks(inout m, inout c, gtFrom, gtStop, inout interner, mv)
-        } else {
-            TY_NONE
-        }
-        let nd = false
-        if styN != TY_NONE && styN != TY_UNKNOWN {
-            nd = needsDropTyId(inout m, inout c, inout interner, styN, 0)
-        }
-        return valE(boolOf(c), constBool(inout m, inout c, nd))
-    }
-    if strEq(name, "ptrFromAddr") {
-        const addrRaw = if sl.len >= 1 {
-            sl[0].v
-        } else {
-            constInt(inout m, inout c, usizeOf(c), 0, 0)
-        }
-        const addrV = coerce(inout m, inout c, valE(usizeOf(c), addrRaw), usizeOf(c))
-        const dstPt = if genTy != NO_TY {
-            genTy
-        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            pointeeOf(m, want)
-        } else {
-            u8Of(c)
-        }
-        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            ptrIsMut(m, want)
-        } else {
-            true
-        }
-        const nullU8 = nullPtr(inout m, inout c, u8Of(c), true)
-        const baseV = elemPtr(inout m, inout c, nullU8, addrV, true)
-        const dstPtrTy = internPtr(inout m, dstPt, isMut)
-        const casted = castPtr(inout m, inout c, baseV, dstPtrTy)
-        return valE(dstPtrTy, casted)
-    }
-    if strEq(name, "ptrAddrOf") && sl.len >= 1 {
-        const dstPt = if genTy != NO_TY {
-            genTy
-        } else if sl[0].ty != NO_TY {
-            if typeTagOf(m, sl[0].ty) == KTY_PTR && sl[0].placeTy != NO_TY {
-                sl[0].placeTy
-            } else {
-                sl[0].ty
-            }
-        } else {
-            u8Of(c)
-        }
-        let pAddr = sl[0].ptr
-        if pAddr == NO_VAL && sl[0].sym != 0 {
-            const aslot = bindFind(c, sl[0].sym)
-            if aslot != NO_SLOT {
-                pAddr = slotPtrFor(inout m, inout c, aslot)
-            }
-        }
-        if pAddr == NO_VAL {
-            return badE()
-        }
-        const dstPtrTy = internPtr(inout m, dstPt, true)
-        const castedP = castPtr(inout m, inout c, pAddr, dstPtrTy)
-        return valE(dstPtrTy, castedP)
-    }
-    if strEq(name, "dropInPlace") && sl.len >= 1 {
-        const gtFrom = callee.lo.toUsize()
-        const gtStop = callee.hi.toUsize()
-        let dropSema = if gtStop > gtFrom {
-            semaTyFromToks(inout m, inout c, gtFrom, gtStop, inout interner, mv)
-        } else {
-            TY_NONE
-        }
-        if dropSema == TY_NONE || dropSema == TY_UNKNOWN {
-            if sl[0].ty != NO_TY && typeTagOf(m, sl[0].ty) == KTY_PTR {
-                dropSema = semaTyOfKir(inout m, inout c, pointeeOf(m, sl[0].ty))
-            }
-        }
-        if dropSema != TY_NONE && dropSema != TY_UNKNOWN && needsDropTyId(inout m, inout c, inout interner, dropSema, 0) {
-            emitDropValue(inout m, inout c, inout interner, sl[0].v, dropSema, 0, false)
-        }
-        return valE(voidOf(c), c.types.voidVal)
-    }
-    if strEq(name, "ptrIsNull") && sl.len >= 1 {
-        return valE(boolOf(c), emitPtrIsNull(inout m, inout c, sl[0].v))
-    }
-    if strEq(name, "ptrCast") && sl.len >= 1 {
-        const dstPt = if genTy != NO_TY {
-            genTy
-        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            pointeeOf(m, want)
-        } else {
-            u8Of(c)
-        }
-        const isMut = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
-            ptrIsMut(m, want)
-        } else {
-            ptrIsMut(m, sl[0].ty)
-        }
-        const dstPtrTy = internPtr(inout m, dstPt, isMut)
-        return valE(dstPtrTy, castPtr(inout m, inout c, sl[0].v, dstPtrTy))
-    }
-    if strEq(name, "ptrAdd") && sl.len >= 2 {
-        const idx = coerce(inout m, inout c, sl[1], usizeOf(c))
-        return valE(
-            sl[0].ty,
-            elemPtr(
-            inout m,
-            inout c,
-            sl[0].v,
-            idx,
-            ptrIsMut(m, sl[0].ty)
-            )
-        )
-    }
-    if strEq(name, "ptrRead") && sl.len >= 1 {
-        const pt = pointeeOf(m, sl[0].ty)
-        if isAggregateKir(m, pt) || typeTagOf(m, pt) == KTY_ARRAY {
-            return valE(
-                pt,
-                loadAggregate(inout m, inout c, sl[0].v, pt, 0)
-            )
-        }
-        return valE(pt, memLoad(inout m, inout c, sl[0].v, pt))
-    }
-    if strEq(name, "ptrWrite") && sl.len >= 2 {
-        const pt = pointeeOf(m, sl[0].ty)
-        if isAggregateKir(m, pt) || typeTagOf(m, pt) == KTY_ARRAY {
-            copyAggregate(inout m, inout c, sl[0].v, sl[1].v, pt)
-        } else {
-            memStore(
-                inout m,
-                inout c,
-                sl[0].v,
-                coerce(inout m, inout c, sl[1], pt)
-            )
-        }
-        return valE(voidOf(c), c.types.voidVal)
-    }
-    if isPtrSliceName(name) && sl.len >= 2 {
-        const pt = pointeeOf(m, sl[0].ty)
-        const isMut = ptrIsMut(m, sl[0].ty)
-        const len = coerce(inout m, inout c, sl[1], usizeOf(c))
-        const st = internSlice(inout m, pt, isMut)
-        return valE(
-            st,
-            sliceMake(inout m, inout c, sl[0].v, len, pt, isMut)
-        )
-    }
-    if strEq(name, "sizeOf") {
-        const sz = if genTy != NO_TY {
-            kirTypeSizeOf(m, genTy)
-        } else {
-            0
-        }
-        return valE(
-            usizeOf(c),
-            constInt(inout m, inout c, usizeOf(c), sz, 0)
-        )
-    }
-    if strEq(name, "alignOf") {
-        const al = if genTy != NO_TY {
-            kirTypeAlignOf(m, genTy)
-        } else {
-            1
-        }
-        return valE(
-            usizeOf(c),
-            constInt(inout m, inout c, usizeOf(c), al, 0)
-        )
-    }
-    return badE()
-}
-
 func lowerVariantConstructNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -6161,195 +5604,6 @@ func lowerWhileNode(
     let g3 = gammaTy(inout m, inout c, broke, st1, thenReg3, elseReg3, valTy)
     c.flow.state = valOf(inout m, g3, 1)
     return valE(valTy, valOf(inout m, g3, 0))
-}
-
-func lowerIfNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    nodeId: u32,
-    want: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const c1 = firstChildOf(mv.nodes, nodeId)
-    if c1 == NO_NODE {
-        return badE()
-    }
-    const thenId = nextSiblingOf(mv.nodes, c1)
-    const elseId = if thenId != NO_NODE {
-        nextSiblingOf(mv.nodes, thenId)
-    } else {
-        NO_NODE
-    }
-    let cond: u32 = NO_VAL
-    let opt = badE()
-    let nameSym: u32 = 0
-    let isConst = mv.nodes[c1.toUsize()].kind == NodeKind.IfConstBinding
-    if isConst {
-        nameSym = constBindingName(mv, c1)
-        const valId = firstChildOf(mv.nodes, c1)
-        if valId != NO_NODE {
-            opt = hook.expr(
-                inout m,
-                inout c,
-                inout interner,
-                valId,
-                NO_TY,
-                false, mv, inout hook)
-        }
-        if opt.ty == NO_TY || typeTagOf(m, opt.ty) != KTY_OPTION {
-            return badE()
-        }
-        cond = optionIsSome(inout m, inout c, opt.v)
-    } else {
-        const condE = hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            c1,
-            boolOf(c),
-            true, mv, inout hook)
-        cond = coerce(inout m, inout c, condE, boolOf(c))
-    }
-    const st0 = c.flow.state
-    const scope = bindScope(c)
-    let resTy = NO_TY
-    if exprPos {
-        resTy = want
-    }
-    const ownedBeforeThen = c.owned.ownedCount
-    const snap0 = ownedStateSnapshot(inout c)
-    const mayRet0 = c.flow.mayReturn
-    const mayBrk0 = c.flow.mayBreak
-    const mayCont0 = c.flow.mayContinue
-    const thenReg = beginStateRegion(inout m, inout c)
-    if isConst && nameSym != 0 {
-        const inner = optInnerOf(m, opt.ty)
-        const unwrapped = optionUnwrap(inout m, inout c, opt.v)
-        if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
-            const aggTy = pointeeOf(m, inner)
-            const slot = allocKirSlot(inout m, inout c, nameSym, aggTy)
-            copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slot), unwrapped, aggTy)
-            bindPush(inout c, nameSym, slot)
-        } else {
-            const slot = allocKirSlot(inout m, inout c, nameSym, inner)
-            slotStoreE(inout m, inout c, slot, valE(inner, unwrapped))
-            bindPush(inout c, nameSym, slot)
-        }
-    }
-    let t1 = badE()
-    if thenId != NO_NODE {
-        if mv.nodes[thenId.toUsize()].kind == NodeKind.Block {
-            t1 = hook.block(
-                inout m,
-                inout c,
-                inout interner,
-                thenId,
-                resTy,
-                exprPos, mv, inout hook)
-        } else {
-            t1 = hook.stmt(
-                inout m,
-                inout c,
-                inout interner,
-                thenId,
-                resTy,
-                exprPos, mv, inout hook)
-        }
-    }
-    let outTy = voidOf(c)
-    if exprPos {
-        if resTy == NO_TY {
-            resTy = if t1.ty != NO_TY {
-                t1.ty
-            } else if t1.lit == LIT_BOOL {
-                boolOf(c)
-            } else {
-                i32Of(c)
-            }
-        }
-        outTy = if isAggregateKir(m, resTy) {
-            internPtr(inout m, resTy, true)
-        } else {
-            resTy
-        }
-    }
-    const thenV = if exprPos {
-        coerce(inout m, inout c, t1, resTy)
-    } else {
-        c.types.voidVal
-    }
-    const thenMayRet = c.flow.mayReturn
-    const thenMayBrk = c.flow.mayBreak
-    const thenMayCont = c.flow.mayContinue
-    const snapThen = ownedStateSnapshot(inout c)
-    setResults2(inout m, thenReg, thenV, c.flow.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.flow.state = st0
-    const elseReg = beginStateRegion(inout m, inout c)
-    emitOwnedFlagInitFalse(inout m, inout c, ownedBeforeThen)
-    ownedStateRestorePrefix(inout c, snap0)
-    c.flow.mayReturn = mayRet0
-    c.flow.mayBreak = mayBrk0
-    c.flow.mayContinue = mayCont0
-    if elseId != NO_NODE && mv.nodes[elseId.toUsize()].kind == NodeKind.ElseBranch {
-        let t2 = badE()
-        const eChild = firstChildOf(mv.nodes, elseId)
-        if eChild != NO_NODE {
-            const ek = mv.nodes[eChild.toUsize()].kind
-            if ek == NodeKind.IfExpr {
-                t2 = lowerIfNode(
-                    inout m,
-                    inout c,
-                    inout interner,
-                    eChild,
-                    resTy,
-                    exprPos, mv, hook)
-            } else if ek == NodeKind.Block {
-                t2 = hook.block(
-                    inout m,
-                    inout c,
-                    inout interner,
-                    eChild,
-                    resTy,
-                    exprPos, mv, inout hook)
-            } else {
-                t2 = hook.stmt(
-                    inout m,
-                    inout c,
-                    inout interner,
-                    eChild,
-                    resTy,
-                    exprPos, mv, inout hook)
-            }
-        }
-        const elseV = if exprPos {
-            coerce(inout m, inout c, t2, resTy)
-        } else {
-            c.types.voidVal
-        }
-        setResults2(inout m, elseReg, elseV, c.flow.state)
-    } else {
-        setResults2(
-            inout m,
-            elseReg,
-            zeroOf(inout m, inout c, outTy),
-            c.flow.state
-        )
-    }
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.flow.state = st0
-    c.flow.mayReturn = c.flow.mayReturn || thenMayRet
-    c.flow.mayBreak = c.flow.mayBreak || thenMayBrk
-    c.flow.mayContinue = c.flow.mayContinue || thenMayCont
-    ownedStateJoinSnap(inout c, snapThen)
-    const n = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, outTy)
-    c.flow.state = valOf(inout m, n, 1)
-    if !exprPos {
-        return badE()
-    }
-    return valE(resTy, valOf(inout m, n, 0))
 }
 
 func lowerThrowNode(
