@@ -1,0 +1,675 @@
+@profile(.native)
+module lsp.server_doc
+
+import sys.rt { Str }
+import std.json { JsonSink }
+import hir.types {
+    HirItemKind,
+    MOD_FINAL,
+    MOD_OPEN,
+    MOD_PINNED,
+    MOD_SEALED,
+    MOD_THIN
+}
+import sema.diag { offsetToLineCol }
+import sema.effects {
+    EFF_ALLOC,
+    EFF_CLOCK,
+    EFF_FIBER,
+    EFF_FS,
+    EFF_IO,
+    EFF_MAIN_THREAD,
+    EFF_NET,
+    EFF_RAND,
+    EFF_THREAD
+}
+import sema.model { ParamMode }
+import sema.ty {
+    TY_NONE,
+    TY_VOID,
+    TyId,
+    TyKind
+}
+import query.db { FileId, QueryDb }
+import syntax.kind { TokKind }
+import lsp.server {
+    TokenHit,
+    prevNonTriviaIndex,
+    LspPos,
+    LocalBinding,
+    isTriviaTok,
+    WorkspaceSnapshot,
+    emptyTokenHit,
+    EnclosingScope
+}
+
+
+export func tokenAtOffset(db: QueryDb, fid: FileId, byteOff: usize): TokenHit {
+    const toks = db.tokSlice(fid)
+    const src = db.srcSlice(fid)
+
+    // Binary search over monotonically ordered token byte starts.
+    let lo: usize = 0
+    let hi = toks.len
+    while lo < hi {
+        const mid = lo + (hi - lo) / 2
+        if toks[mid].start + toks[mid].len <= byteOff {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    guard lo < toks.len else { return emptyTokenHit() }
+
+    const t = toks[lo]
+    guard byteOff >= t.start && byteOff < t.start + t.len else { return emptyTokenHit() }
+    guard t.kind == TokKind.Ident || t.kind == TokKind.Keyword else { return emptyTokenHit() }
+
+    let prevDot = false
+    let prevIsThis = false
+    const p1 = prevNonTriviaIndex(toks, lo)
+    if p1 >= 0 {
+        const dotTok = toks[p1.toUsize()]
+        if dotTok.len == 1 && src[dotTok.start] == b'.' {
+            prevDot = true
+            const p2 = prevNonTriviaIndex(toks, p1.toUsize())
+            if p2 >= 0 {
+                const recv = toks[p2.toUsize()]
+                if src[recv.start..recv.start + recv.len] == "this" {
+                    prevIsThis = true
+                }
+            }
+        }
+    }
+    return TokenHit {
+        valid: true,
+        sym: t.sym,
+        tokIdx: lo,
+        prevDot: prevDot,
+        prevIsThis: prevIsThis
+    }
+}
+export meta const MAX_TYPE_RENDER_DEPTH: i32 = 6
+
+export func renderItemName(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonSink) ! Alloc {
+    guard itemIdx.toUsize() < ws.prog.items.len() else {
+        out.writeRaw("?")
+        return
+    }
+    out.writeRaw(ws.interner.resolve(ws.prog.items.asSlice()[itemIdx.toUsize()].nameSym))
+}
+
+export func primTypeName(ty: TyId): Str => switch ty {
+    1 => "bool",
+    2 => "i8",
+    3 => "i16",
+    4 => "i32",
+    5 => "i64",
+    6 => "isize",
+    7 => "u8",
+    8 => "u16",
+    9 => "u32",
+    10 => "u64",
+    11 => "usize",
+    12 => "f32",
+    13 => "f64",
+    14 => "int",
+    15 => "float",
+    16 => "null",
+    17 => "unknown",
+    _ => "error"
+}
+
+export func renderType(ws: WorkspaceSnapshot, ty: TyId, depth: i32, inout out: JsonSink) ! Alloc {
+    if depth > MAX_TYPE_RENDER_DEPTH || ty == TY_NONE {
+        out.writeRaw("?")
+        return
+    }
+    if ty == TY_VOID {
+        out.writeRaw("void")
+        return
+    }
+    if ty <= 18 {
+        out.writeRaw(primTypeName(ty))
+        return
+    }
+    const node = ws.prog.pool.get(ty)
+    switch node.kind {
+        TyKind.Slice => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.writeRaw("[]")
+        }
+        TyKind.Ptr => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.writeByte(b'*')
+        }
+        TyKind.Array => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.writeByte(b'[')
+            out.writeI64(node.data.toI64())
+            out.writeByte(b']')
+        }
+        TyKind.Option => {
+            renderType(ws, node.inner, depth + 1, inout out)
+            out.writeByte(b'?')
+        }
+        TyKind.Aggregate,
+        TyKind.Enum,
+        TyKind.Poly => {
+            renderItemName(ws, node.data, inout out)
+        }
+        TyKind.GenericApp => {
+            renderItemName(ws, node.data, inout out)
+            out.writeByte(b'<')
+            const argc = ws.prog.pool.genericArgCount(ty)
+            for i in 0..argc {
+                if i > 0 {
+                    out.writeRaw(", ")
+                }
+                renderType(ws, ws.prog.pool.genericArgAt(ty, i), depth + 1, inout out)
+            }
+            out.writeByte(b'>')
+        }
+        TyKind.TypeParam => {
+            out.writeByte(b'T')
+            out.writeI64(node.data.toI64())
+        }
+        TyKind.ConstIntArg => {
+            out.writeI64(node.data.toI64())
+        }
+        TyKind.FnType => {
+            out.writeRaw("fn(")
+            const pc = ws.prog.pool.fnParamCount(ty)
+            for i in 0..pc {
+                if i > 0 {
+                    out.writeRaw(", ")
+                }
+                renderType(ws, ws.prog.pool.fnParamAt(ty, i), depth + 1, inout out)
+            }
+            out.writeRaw("): ")
+            const sig = ws.prog.pool.fnSigOf(ty)
+            renderType(ws, sig.retTy, depth + 1, inout out)
+        }
+        _ => out.writeRaw("?")
+    }
+}
+
+export func bytesEqAt(s: Str, start: usize, lit: Str): bool {
+    if start + lit.len > s.len {
+        return false
+    }
+    for i in 0..lit.len {
+        if s[start + i] != lit[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Scans the enclosing function's tokens before `cursorTokIdx` for `let`/`const` bindings.
+export func findLocalBinding(db: QueryDb, fid: FileId, fnStartByte: usize, cursorTokIdx: usize, targetSym: u32): LocalBinding {
+    const none = LocalBinding {
+        found: false,
+        declStart: 0,
+        declLen: 0,
+        typeStart: 0,
+        typeEnd: 0,
+        isConst: false
+    }
+    const toks = db.tokSlice(fid)
+    const src = db.srcSlice(fid)
+    let result = none
+
+    let i: usize = 0
+    while i < cursorTokIdx && i < toks.len {
+        const t = toks[i]
+        if t.start < fnStartByte || t.kind != TokKind.Keyword {
+            i += 1
+            continue
+        }
+        const isLet = bytesEqAt(src, t.start, "let") && t.len == 3
+        const isConst = bytesEqAt(src, t.start, "const") && t.len == 5
+        if !isLet && !isConst {
+            i += 1
+            continue
+        }
+        // Advance to identifier token after let/const.
+        let j = i + 1
+        while j < toks.len && isTriviaTok(toks[j].kind) {
+            j += 1
+        }
+        if j < toks.len && toks[j].kind == TokKind.Ident && toks[j].sym == targetSym {
+            let tyStart: usize = 0
+            let tyEnd: usize = 0
+            let k = j + 1
+            while k < toks.len && isTriviaTok(toks[k].kind) {
+                k += 1
+            }
+            if k < toks.len && toks[k].len == 1 && src[toks[k].start] == b':' {
+                k += 1
+                while k < toks.len && isTriviaTok(toks[k].kind) {
+                    k += 1
+                }
+                if k < toks.len {
+                    tyStart = toks[k].start
+                    while k < toks.len {
+                        const tk = toks[k]
+                        if (bytesEqAt(src, tk.start, "=") && tk.len == 1) || (bytesEqAt(src, tk.start, ";") && tk.len == 1) || tk.kind == TokKind.Newline {
+                            break
+                        }
+                        if !isTriviaTok(tk.kind) {
+                            tyEnd = tk.start + tk.len
+                        }
+                        k += 1
+                    }
+                }
+            }
+            // Keep the nearest preceding binding (shadowing-aware).
+            result = LocalBinding {
+                found: true,
+                declStart: toks[j].start,
+                declLen: toks[j].len.toU32(),
+                typeStart: tyStart,
+                typeEnd: tyEnd,
+                isConst: isConst
+            }
+        }
+        i += 1
+    }
+    return result
+}
+
+export func findFieldOnOwner(ws: WorkspaceSnapshot, ownerIdx: u32, sym: u32): i32 {
+    guard ownerIdx.toUsize() < ws.prog.items.len() else { return -1 }
+    const owner = ws.prog.items.asSlice()[ownerIdx.toUsize()]
+    for fi in 0..owner.fieldCount {
+        const idx = owner.fieldStart + fi
+        if ws.prog.fields.asSlice()[idx].nameSym == sym {
+            return idx.toI32()
+        }
+    }
+    return -1
+}
+export meta const MAX_HOVER_FIELDS: u32 = 8
+
+export func itemKindKeyword(k: HirItemKind): Str => switch k {
+    HirItemKind.Func => "func",
+    HirItemKind.ExternFunc => "extern func",
+    HirItemKind.Struct => "struct",
+    HirItemKind.Class => "class",
+    HirItemKind.LinearClass => "linear class",
+    HirItemKind.ViewStruct => "view struct",
+    HirItemKind.Enum => "enum",
+    HirItemKind.Interface => "interface",
+    HirItemKind.TypeAlias => "type",
+    HirItemKind.Unit => "unit",
+    HirItemKind.MetaConst => "const",
+    HirItemKind.SealedStruct => "sealed struct",
+    HirItemKind.Mixin => "mixin",
+    HirItemKind.Extend => "extend"
+}
+
+export func renderTypeSignature(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonSink) ! Alloc {
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    out.writeRaw("```kor\n")
+    if (it.classMods & MOD_THIN) != 0 {
+        out.writeRaw("@thin ")
+    }
+    if (it.classMods & MOD_PINNED) != 0 {
+        out.writeRaw("pinned ")
+    }
+    if (it.classMods & MOD_OPEN) != 0 {
+        out.writeRaw("open ")
+    }
+    if (it.classMods & MOD_SEALED) != 0 {
+        out.writeRaw("sealed ")
+    }
+    if (it.classMods & MOD_FINAL) != 0 {
+        out.writeRaw("final ")
+    }
+    out.writeRaw(itemKindKeyword(it.kind))
+    out.writeByte(b' ')
+    out.writeRaw(ws.interner.resolve(it.nameSym))
+    out.writeRaw("\n```")
+    if it.fieldCount > 0 {
+        out.writeRaw("\n\n**Fields:** ")
+        const limit = if it.fieldCount < MAX_HOVER_FIELDS.toUsize() {
+            it.fieldCount
+        } else {
+            MAX_HOVER_FIELDS.toUsize()
+        }
+        for fi in 0..limit {
+            if fi > 0 {
+                out.writeRaw(", ")
+            }
+            const f = ws.prog.fields.asSlice()[it.fieldStart + fi]
+            out.writeByte(b'`')
+            out.writeRaw(ws.interner.resolve(f.nameSym))
+            out.writeRaw(": ")
+            renderType(ws, f.tyId, 0, inout out)
+            out.writeByte(b'`')
+        }
+        if it.fieldCount > limit {
+            out.writeRaw(", ...")
+        }
+    }
+}
+// ============================================================================
+// 1. Protocol Constants & Typed Enums
+// ============================================================================
+export meta const NO_ITEM: u32 = 0xFFFFFFFF
+
+export func findMethodItem(ws: WorkspaceSnapshot, sym: u32, preferredOwner: i32, fidMod: u32): i32 {
+    let modMatch: i32 = -1
+    let anyMatch: i32 = -1
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.nameSym != sym || it.ownerItemIdx == NO_ITEM {
+            continue
+        }
+        if preferredOwner >= 0 && it.ownerItemIdx == preferredOwner.toU32() {
+            return i.toI32()
+        }
+        if it.modIdx == fidMod && modMatch < 0 {
+            modMatch = i.toI32()
+        }
+        if anyMatch < 0 {
+            anyMatch = i.toI32()
+        }
+    }
+    return if modMatch >= 0 { modMatch } else { anyMatch }
+}
+
+// Finds the tightest function and/or aggregate item enclosing `byteOff` inside `modIdx`.
+export func findEnclosingScope(ws: WorkspaceSnapshot, modIdx: u32, byteOff: usize): EnclosingScope {
+    let bestFn: i32 = -1
+    let bestFnStart: usize = 0
+    let bestType: i32 = -1
+    let bestTypeStart: usize = 0
+
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.modIdx != modIdx || it.tokStart > byteOff {
+            continue
+        }
+        const isFn = it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc
+        if isFn {
+            if bestFn < 0 || it.tokStart >= bestFnStart {
+                bestFn = i.toI32()
+                bestFnStart = it.tokStart
+            }
+        } else if it.ownerItemIdx == NO_ITEM {
+            if bestType < 0 || it.tokStart >= bestTypeStart {
+                bestType = i.toI32()
+                bestTypeStart = it.tokStart
+            }
+        }
+    }
+
+    // If the enclosing function is a method, its ownerItemIdx is the exact enclosing type.
+    if bestFn >= 0 {
+        const fnItem = ws.prog.items.asSlice()[bestFn.toUsize()]
+        if fnItem.ownerItemIdx != NO_ITEM {
+            bestType = fnItem.ownerItemIdx.toI32()
+        } else {
+            bestType = -1
+        }
+    }
+
+    return EnclosingScope {
+        fnItemIdx: bestFn,
+        typeItemIdx: bestType,
+        fnStartByte: bestFnStart
+    }
+}
+
+export func findTopLevelItem(ws: WorkspaceSnapshot, sym: u32, fidMod: u32): i32 {
+    let anyMatch: i32 = -1
+    for i in 0..ws.prog.items.len() {
+        const it = ws.prog.items.asSlice()[i]
+        if it.nameSym != sym || it.ownerItemIdx != NO_ITEM {
+            continue
+        }
+        if it.modIdx == fidMod {
+            return i.toI32()
+        }
+        if anyMatch < 0 {
+            anyMatch = i.toI32()
+        }
+    }
+    return anyMatch
+}
+
+export func renderEffects(eff: u32, inout out: JsonSink) ! Alloc {
+    const masks: u32[9] = [
+        EFF_ALLOC,
+        EFF_IO,
+        EFF_FS,
+        EFF_NET,
+        EFF_CLOCK,
+        EFF_RAND,
+        EFF_THREAD,
+        EFF_FIBER,
+        EFF_MAIN_THREAD
+    ]
+    const names: Str[9] = [
+        "Alloc",
+        "Io",
+        "Fs",
+        "Net",
+        "Clock",
+        "Rand",
+        "Thread",
+        "Fiber",
+        "MainThread"
+    ]
+    let first = true
+    for i in 0..9 {
+        if (eff & masks[i]) != 0 {
+            if !first {
+                out.writeRaw(" + ")
+            }
+            out.writeRaw(names[i])
+            first = false
+        }
+    }
+}
+
+export func renderFuncSignature(ws: WorkspaceSnapshot, itemIdx: u32, inout out: JsonSink) ! Alloc {
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    out.writeRaw("```kor\n")
+    if it.isStatic {
+        out.writeRaw("static ")
+    }
+    if it.ownerItemIdx != NO_ITEM {
+        renderItemName(ws, it.ownerItemIdx, inout out)
+        out.writeByte(b'.')
+    }
+    out.writeRaw(ws.interner.resolve(it.nameSym))
+    out.writeByte(b'(')
+    for pi in 0..it.paramCount {
+        if pi > 0 {
+            out.writeRaw(", ")
+        }
+        const prm = ws.prog.params.asSlice()[it.paramStart + pi]
+        switch prm.mode {
+            ParamMode.Inout => out.writeRaw("inout "),
+            ParamMode.Move => out.writeRaw("move "),
+            _ => {}
+        }
+        out.writeRaw(ws.interner.resolve(prm.nameSym))
+        out.writeRaw(": ")
+        renderType(ws, prm.tyId, 0, inout out)
+    }
+    out.writeByte(b')')
+    if it.retTy != TY_NONE && it.retTy != TY_VOID {
+        out.writeRaw(": ")
+        renderType(ws, it.retTy, 0, inout out)
+    }
+    if it.declaredEff != 0 {
+        out.writeRaw(" ! ")
+        renderEffects(it.declaredEff, inout out)
+    }
+    out.writeRaw("\n```")
+    if itemIdx.toUsize() < ws.prog.lockDirectMin.len() {
+        const rank = ws.prog.lockDirectMin[itemIdx.toUsize()]
+        if rank > 0 {
+            out.writeRaw("\n\n**Lock rank:** `")
+            out.writeI64(rank.toI64())
+            out.writeByte(b'`')
+        }
+    }
+}
+
+// Scope-accurate hover: local -> enclosing param -> member/field -> top-level item.
+export func buildHoverMarkdown(ws: WorkspaceSnapshot, fid: FileId, byteOff: usize, inout md: JsonSink): bool ! Alloc {
+    const hit = tokenAtOffset(ws.db, fid, byteOff)
+    guard hit.valid && hit.sym != 0 else { return false }
+
+    const fidMod = ws.db.slotAt(fid).modIdx
+    const scope = findEnclosingScope(ws, fidMod, byteOff)
+
+    if hit.prevDot {
+        // 1. Direct `this.field` / `this.method` on the enclosing type.
+        if hit.prevIsThis && scope.typeItemIdx >= 0 {
+            const ownerIdx = scope.typeItemIdx.toU32()
+            const fieldIdx = findFieldOnOwner(ws, ownerIdx, hit.sym)
+            if fieldIdx >= 0 {
+                const f = ws.prog.fields.asSlice()[fieldIdx.toUsize()]
+                md.writeRaw("```kor\n(field) ")
+                renderItemName(ws, ownerIdx, inout md)
+                md.writeByte(b'.')
+                md.writeRaw(ws.interner.resolve(f.nameSym))
+                md.writeRaw(": ")
+                renderType(ws, f.tyId, 0, inout md)
+                md.writeRaw("\n```")
+                return true
+            }
+        }
+        const preferredOwner = if hit.prevIsThis { scope.typeItemIdx } else { -1 }
+        const methIdx = findMethodItem(ws, hit.sym, preferredOwner, fidMod)
+        if methIdx >= 0 {
+            renderFuncSignature(ws, methIdx.toU32(), inout md)
+            return true
+        }
+        return false
+    }
+
+    // 2. Parameters strictly inside the enclosing function (never leaked globally).
+    if scope.fnItemIdx >= 0 {
+        const fnItem = ws.prog.items.asSlice()[scope.fnItemIdx.toUsize()]
+        for pi in 0..fnItem.paramCount {
+            const prm = ws.prog.params.asSlice()[fnItem.paramStart + pi]
+            if prm.nameSym == hit.sym {
+                md.writeRaw("```kor\n(parameter) ")
+                switch prm.mode {
+                    ParamMode.Inout => md.writeRaw("inout "),
+                    ParamMode.Move => md.writeRaw("move "),
+                    _ => {}
+                }
+                md.writeRaw(ws.interner.resolve(prm.nameSym))
+                md.writeRaw(": ")
+                renderType(ws, prm.tyId, 0, inout md)
+                md.writeRaw("\n```")
+                return true
+            }
+        }
+
+        // 3. Local let/const binding inside the enclosing function.
+        const loc = findLocalBinding(ws.db, fid, scope.fnStartByte, hit.tokIdx, hit.sym)
+        if loc.found {
+            const src = ws.db.srcSlice(fid)
+            md.writeRaw("```kor\n")
+            md.writeRaw(if loc.isConst { "const " } else { "let " })
+            md.writeRaw(ws.interner.resolve(hit.sym))
+            if loc.typeEnd > loc.typeStart {
+                md.writeRaw(": ")
+                md.writeRaw(src[loc.typeStart..loc.typeEnd])
+            }
+            md.writeRaw("\n```")
+            return true
+        }
+    }
+
+    // 4. Top-level function, type, or const item (current module preferred, then workspace).
+    const itemIdx = findTopLevelItem(ws, hit.sym, fidMod)
+    guard itemIdx >= 0 else { return false }
+
+    const it = ws.prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
+        renderFuncSignature(ws, itemIdx.toU32(), inout md)
+    } else {
+        renderTypeSignature(ws, itemIdx.toU32(), inout md)
+    }
+    return true
+}
+
+export enum RpcError: u8 {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    InternalError
+}
+
+export func utf8SeqLen(lead: u8): usize {
+    if lead < 0x80 {
+        return 1
+    }
+    if lead >= 0xF0 {
+        return 4
+    }
+    if lead >= 0xE0 {
+        return 3
+    }
+    if lead >= 0xC0 {
+        return 2
+    }
+    return 1
+}
+
+export func utf16WidthOf(lead: u8): i32 => if lead >= 0xF0 { 2 } else { 1 }
+
+export func countUtf16Units(src: Str, start: usize, end: usize): i32 {
+    const clampedEnd = if end > src.len { src.len } else { end }
+    let units: i32 = 0
+    let i = start
+    while i < clampedEnd {
+        const lead = src[i]
+        units += utf16WidthOf(lead)
+        i += utf8SeqLen(lead)
+    }
+    return units
+}
+
+export func byteOffsetToLspPos(src: Str, byteOff: usize): LspPos {
+    const clamped = if byteOff > src.len { src.len } else { byteOff }
+    const lc = offsetToLineCol(src, clamped.toU32())
+    const line0 = if lc.line > 0 { (lc.line - 1).toI32() } else { 0 }
+    return LspPos {
+        line: line0,
+        character: countUtf16Units(src, lc.lineStart, clamped)
+    }
+}
+
+export func lspSymbolKindOf(k: HirItemKind, isMethod: bool): i64 {
+    if isMethod {
+        return 6 // Method
+    }
+    return switch k {
+        HirItemKind.Func,
+        HirItemKind.ExternFunc => 12,
+        HirItemKind.Struct,
+        HirItemKind.ViewStruct,
+        HirItemKind.SealedStruct => 23,
+        HirItemKind.Class,
+        HirItemKind.LinearClass => 5,
+        HirItemKind.Enum => 10,
+        HirItemKind.Interface,
+        HirItemKind.Mixin => 11,
+        HirItemKind.TypeAlias => 26,
+        HirItemKind.MetaConst => 14,
+        HirItemKind.Unit,
+        HirItemKind.Extend => 2
+    }
+}
