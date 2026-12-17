@@ -466,6 +466,7 @@ import hir.types {
     MOD_SEALED,
     Visibility
 }
+import kir.lower_hook { LowerHook }
 
 export func isAssignOp(op: Str): bool ! Alloc => switch op {
     "=" => true
@@ -1050,7 +1051,7 @@ func loadBitfieldValue(
     return coerce(inout m, inout c, valE(backingTy, ext), dst.ty)
 }
 
-export func storeBitfieldValue(
+export func storeBitfieldValueImpl(
     inout m: KirModule,
     inout c: LCtx,
     dst: EVal,
@@ -1138,7 +1139,7 @@ func lowerAssign(
             }
             if rhs.ptr == NO_VAL || rhs.ptr != lhs.ptr {
                 if lhs.bfOwner != NO_ITEM {
-                    storeBitfieldValue(inout m, inout c, lhs, rhs)
+                    storeBitfieldValueImpl(inout m, inout c, lhs, rhs)
                 } else {
                     storePolyFat(inout m, inout c, inout interner, lhs, rhs)
                 }
@@ -1184,7 +1185,7 @@ func lowerAssign(
             } else {
                 binOp(inout m, inout c, o, lhs.v, bb, lhs.ty)
             }
-            storeBitfieldValue(inout m, inout c, lhs, valE(lhs.ty, bres))
+            storeBitfieldValueImpl(inout m, inout c, lhs, valE(lhs.ty, bres))
             return
         }
         const old = memLoad(inout m, inout c, lhs.ptr, lhs.placeTy)
@@ -1302,7 +1303,7 @@ func lowerAssign(
     storeSlotIdx(inout m, inout c, slot, res)
 }
 // ------------------------------------------------------------------ early-return machinery
-export func ensureRetFlag(inout m: KirModule, inout c: LCtx) ! Alloc {
+export func ensureRetFlagImpl(inout m: KirModule, inout c: LCtx) ! Alloc {
     if c.flow.retFlag != NO_SLOT {
         return
     }
@@ -1407,7 +1408,7 @@ func emitDefers(
     inout c: LCtx,
     inout interner: Interner,
     fromMark: u32,
-    runErr: bool, mv: ModView) ! Alloc {
+    runErr: bool, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     let i = c.defers.deferCount
     while i > fromMark {
         i -= 1
@@ -1449,21 +1450,21 @@ func emitDefers(
             }
         }
         if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
-            const _ = lowerBlockNode(
+            const _ = hook.block(
                 inout m,
                 inout c,
                 inout interner,
                 dnode,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         } else {
-            const _ = lowerStmtNode(
+            const _ = hook.stmt(
                 inout m,
                 inout c,
                 inout interner,
                 dnode,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         }
         if bindScopeD != 0xFFFFFFFF {
             bindRestore(inout c, bindScopeD)
@@ -1478,7 +1479,7 @@ func emitDefers(
 func becomeCleanupAll(
     inout m: KirModule,
     inout c: LCtx,
-    inout interner: Interner, mv: ModView) ! Alloc {
+    inout interner: Interner, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     let i = c.defers.deferCount
     while i > 0 {
         i -= 1
@@ -1509,21 +1510,21 @@ func becomeCleanupAll(
             }
         }
         if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
-            const _ = lowerBlockNode(
+            const _ = hook.block(
                 inout m,
                 inout c,
                 inout interner,
                 dnode,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         } else {
-            const _ = lowerStmtNode(
+            const _ = hook.stmt(
                 inout m,
                 inout c,
                 inout interner,
                 dnode,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         }
         if bindScopeB != 0xFFFFFFFF {
             bindRestore(inout c, bindScopeB)
@@ -1539,7 +1540,7 @@ func becomeCleanupAll(
 // Splits an Option<T> into the sret payload + presence flag ABI used by
 // RS_OPTION_SRET functions (lower/signature.rs). Shared by `return expr` and
 // expression-bodied functions so both write the payload exactly once.
-export func storeOptionSret(inout m: KirModule, inout c: LCtx, v: EVal) ! Alloc {
+export func storeOptionSretImpl(inout m: KirModule, inout c: LCtx, v: EVal) ! Alloc {
     const sret = c.flow.sretVal
     const inner = pointeeOf(inout m, valueType(m, sret))
     const optTy = internOption(inout m, inner)
@@ -1721,7 +1722,7 @@ func switchChain(
     resTy: u32,
     exprPos: bool,
     outTy: u32,
-    swMode: u32, mv: ModView): EVal ! Alloc {
+    swMode: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const asl = arms.asSlice()
     // Sprint 43 Faz 0.3: aggregate switch results join on the
     // pointer type (arms yield place pointers; joining on the
@@ -1780,13 +1781,13 @@ func switchChain(
     )
     let armVal = badE()
     if arm.guardNode != NO_NODE {
-        const guardE = lowerExprNode(
+        const guardE = hook.expr(
             inout m,
             inout c,
             inout interner,
             arm.guardNode,
             boolOf(c),
-            true, mv)
+            true, mv, inout hook)
         const guardVal = coerce(inout m, inout c, guardE, boolOf(c))
         const gSt0 = c.flow.state
         const gScope = bindScope(c)
@@ -1797,7 +1798,7 @@ func switchChain(
         const gMayC = c.flow.mayContinue
         const gThen = beginStateRegion(inout m, inout c)
         const gv = if arm.bodyNode != NO_NODE {
-            armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
+            armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv, hook)
         } else {
             badE()
         }
@@ -1832,7 +1833,7 @@ func switchChain(
             resTy,
             exprPos,
             outTy,
-            swMode, mv)
+            swMode, mv, hook)
         const gElseV = if exprPos {
             coerce(inout m, inout c, rest2, joinTy)
         } else {
@@ -1856,7 +1857,7 @@ func switchChain(
             badE()
         }
     } else if arm.bodyNode != NO_NODE {
-        armVal = armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv)
+        armVal = armBodyNode(inout m, inout c, inout interner, arm.bodyNode, resTy, exprPos, mv, hook)
     }
     const thenV = if exprPos {
         coerce(inout m, inout c, armVal, joinTy)
@@ -1889,7 +1890,7 @@ func switchChain(
         resTy,
         exprPos,
         outTy,
-        swMode, mv)
+        swMode, mv, hook)
     const elseV = if exprPos {
         coerce(inout m, inout c, rest, joinTy)
     } else {
@@ -1923,12 +1924,12 @@ export func retVal(c: LCtx): u32 => c.flow.retVal // ---------------------------
 // Lowers the whole body of one function, block-shaped or `=> expr`.
 // Node-based body entry: Block/ArrowBody child id in, token walk confined
 // to that node's span (the Phase B expr conversion replaces the interior).
-export func lowerFuncBodyNode(
+export func lowerFuncBodyNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     bodyId: u32,
-    isArrow: bool, mv: ModView): EVal ! Alloc {
+    isArrow: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const bnode = mv.nodes[bodyId.toUsize()]
     const fEnd = bnode.firstTok + bnode.tokCount
     const saved = c.flow.endTok
@@ -1937,18 +1938,18 @@ export func lowerFuncBodyNode(
     if isArrow {
         const exprId = firstChildOf(mv.nodes, bodyId)
         if exprId != NO_NODE {
-            tail = lowerReturnNode(inout m, inout c, inout interner, exprId, mv)
+            tail = lowerReturnNodeImpl(inout m, inout c, inout interner, exprId, mv, hook)
         } else {
-            tail = lowerReturnExitTail(inout m, inout c, inout interner, mv)
+            tail = lowerReturnExitTail(inout m, inout c, inout interner, mv, hook)
         }
     } else {
-        tail = lowerBlockNode(
+        tail = hook.block(
             inout m,
             inout c,
             inout interner,
             bodyId,
             fnRet(c),
-            fnRet(c) != voidOf(c), mv)
+            fnRet(c) != voidOf(c), mv, inout hook)
     }
     c.flow.endTok = saved
     return tail
@@ -1957,13 +1958,13 @@ export func lowerFuncBodyNode(
 func lowerReturnExitTail(
     inout m: KirModule,
     inout c: LCtx,
-    inout interner: Interner, mv: ModView): EVal ! Alloc {
+    inout interner: Interner, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     c.flow.mayReturn = true
-    emitDefers(inout m, inout c, inout interner, 0, false, mv)
+    emitDefers(inout m, inout c, inout interner, 0, false, mv, hook)
     if c.owned.ownedCount > 0 {
         emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
     }
-    ensureRetFlag(inout m, inout c)
+    ensureRetFlagImpl(inout m, inout c)
     const on = constBool(inout m, inout c, true)
     storeSlotIdx(inout m, inout c, retFlag(c), on)
     return badE()
@@ -2047,21 +2048,21 @@ func lowerBecomeNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    stmtId: u32, mv: ModView): EVal ! Alloc {
+    stmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let callId = firstChildOf(mv.nodes, stmtId)
     if callId == NO_NODE {
         return badE()
     }
     let item = peekBecomeItem(inout c, mv, callId)
     if item == NO_ITEM || item.toUsize() >= c.module.items.len {
-        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+        return lowerReturnNodeImpl(inout m, inout c, inout interner, callId, mv, hook)
     }
     let it = c.module.items[item.toUsize()]
     if itemKindOf(c, item) == 4 || it.genericCount > 0 {
-        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+        return lowerReturnNodeImpl(inout m, inout c, inout interner, callId, mv, hook)
     }
     if sretOf(c, item) != NO_TY && c.flow.sretVal == NO_VAL {
-        return lowerReturnNode(inout m, inout c, inout interner, callId, mv)
+        return lowerReturnNodeImpl(inout m, inout c, inout interner, callId, mv, hook)
     }
     let calleeId = firstChildOf(mv.nodes, callId)
     let argListId = nextSiblingOf(mv.nodes, calleeId)
@@ -2072,7 +2073,7 @@ func lowerBecomeNode(
         inout interner,
         calleeId,
         hint,
-        true, mv)
+        true, mv, hook)
     return finishItemCallNode(
         inout m,
         inout c,
@@ -2081,14 +2082,14 @@ func lowerBecomeNode(
         NONE_MONO,
         callee,
         argListId,
-        hint, mv, true)
+        hint, mv, true, hook)
 }
 
-export func lowerReturnNode(
+export func lowerReturnNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    exprId: u32, mv: ModView): EVal ! Alloc {
+    exprId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const savedHint = c.flow.declHint
     if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len {
         const rawRet = c.module.items[c.slots.curItem.toUsize()].retTy
@@ -2098,14 +2099,14 @@ export func lowerReturnNode(
         }
     }
     if c.init.fnOptSret && c.flow.sretVal != NO_VAL {
-        const v = lowerExprNode(
+        const v = hook.expr(
             inout m,
             inout c,
             inout interner,
             exprId,
             NO_TY,
-            true, mv)
-        storeOptionSret(inout m, inout c, v)
+            true, mv, inout hook)
+        storeOptionSretImpl(inout m, inout c, v)
         ownedDisarmSym(inout m, inout c, v.sym)
     } else if c.flow.sretVal != NO_VAL {
         const sret = c.flow.sretVal
@@ -2125,13 +2126,13 @@ export func lowerReturnNode(
                 c.init.emplaceDst = sret
             }
         }
-        const v = lowerExprNode(
+        const v = hook.expr(
             inout m,
             inout c,
             inout interner,
             exprId,
             dstTy,
-            true, mv)
+            true, mv, inout hook)
         if c.init.emplaceDst != NO_VAL {
             c.init.emplaceDst = NO_VAL
         }
@@ -2146,33 +2147,33 @@ export func lowerReturnNode(
         ownedDisarmSym(inout m, inout c, v.sym)
     } else if c.flow.fnRetTy != NO_TY && c.flow.fnRetTy != voidOf(c) {
         ensureRetValue(inout m, inout c)
-        const v = lowerExprNode(
+        const v = hook.expr(
             inout m,
             inout c,
             inout interner,
             exprId,
             fnRet(c),
-            true, mv)
+            true, mv, inout hook)
         const rt = fnRet(c)
         const stored = coerce(inout m, inout c, v, rt)
         slotStoreE(inout m, inout c, retVal(c), valE(rt, stored))
         ownedDisarmSym(inout m, inout c, v.sym)
     } else {
-        const _ = lowerExprNode(
+        const _ = hook.expr(
             inout m,
             inout c,
             inout interner,
             exprId,
             NO_TY,
-            true, mv)
+            true, mv, inout hook)
     }
     c.flow.declHint = savedHint
-    return lowerReturnExitTail(inout m, inout c, inout interner, mv)
+    return lowerReturnExitTail(inout m, inout c, inout interner, mv, hook)
 }
 
 // Root-region tail: the early-return Gamma selects the recorded return value over
 // the fall-through tail whenever a nested `return` fired.
-export func selectEarlyReturn(inout m: KirModule, inout c: LCtx, tail: EVal): u32 ! Alloc {
+export func selectEarlyReturnImpl(inout m: KirModule, inout c: LCtx, tail: EVal): u32 ! Alloc {
     if c.flow.retVal == NO_SLOT {
         return coerce(inout m, inout c, tail, fnRet(c))
     }
@@ -2197,13 +2198,13 @@ export func selectEarlyReturn(inout m: KirModule, inout c: LCtx, tail: EVal): u3
 // Bounded token fallback for constructs not yet converted: lowers one CST
 // subtree with the legacy token walker confined to the node's token span.
 
-func lowerBlockNode(
+func lowerBlockNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     blockId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const scope = bindScope(c)
     const dmark = deferMark(c)
     const omark = c.owned.ownedCount
@@ -2216,7 +2217,7 @@ func lowerBlockNode(
             inout interner,
             child,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         child = nextSiblingOf(mv.nodes, child)
     }
     if c.defers.deferCount > dmark {
@@ -2227,7 +2228,7 @@ func lowerBlockNode(
             const thenReg = beginStateRegion(inout m, inout c)
             const ownedBeforeDefer = c.owned.ownedCount
             const snap0 = ownedStateSnapshot(inout c)
-            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
             const snapThen = ownedStateSnapshot(inout c)
             setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
             bindRestore(inout c, keepTop)
@@ -2244,7 +2245,7 @@ func lowerBlockNode(
             const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
             c.flow.state = valOf(inout m, nv, 1)
         } else {
-            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
         }
         deferPop(inout c, dmark)
     }
@@ -2262,15 +2263,15 @@ func lowerGuardedStmtNode(
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if !needGuard(c) {
-        return lowerStmtNode(
+        return hook.stmt(
             inout m,
             inout c,
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, inout hook)
     }
     const bindBefore = bindScope(c)
     const run = runCondition(inout m, inout c)
@@ -2278,13 +2279,13 @@ func lowerGuardedStmtNode(
     const ownedBefore = c.owned.ownedCount
     const snap0 = ownedStateSnapshot(inout c)
     const thenReg = beginStateRegion(inout m, inout c)
-    const inner = lowerStmtNode(
+    const inner = hook.stmt(
         inout m,
         inout c,
         inout interner,
         stmtId,
         want,
-        exprPos, mv)
+        exprPos, mv, inout hook)
     // Sprint 51: a `const` declared inside a guarded region must not leave a
     // direct-SSA value bound across the gamma join; spill such bindings into
     // their stack slot while the defining region is still active.
@@ -2345,52 +2346,52 @@ func lowerGuardedStmtNode(
     return valE(origTy, valOf(inout m, n, 0))
 }
 
-func lowerStmtNode(
+func lowerStmtNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[stmtId.toUsize()]
     const kind = node.kind
     if kind == NodeKind.Block {
         if exprPos {
-            return lowerBlockNode(
+            return lowerBlockNodeImpl(
                 inout m,
                 inout c,
                 inout interner,
                 stmtId,
                 want,
-                true, mv)
+                true, mv, hook)
         }
-        const _ = lowerBlockNode(
+        const _ = lowerBlockNodeImpl(
             inout m,
             inout c,
             inout interner,
             stmtId,
             NO_TY,
-            false, mv)
+            false, mv, hook)
         return badE()
     }
     if kind == NodeKind.VarStmt {
-        return lowerVarNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerVarNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.ExprStmt {
         const exprId = firstChildOf(mv.nodes, stmtId)
         if exprId == NO_NODE {
             return badE()
         }
-        return lowerExprNode(
+        return lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             exprId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.ReturnStmt {
-        return lowerReturnStmtNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerReturnStmtNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.IfExpr {
         return lowerIfNode(
@@ -2399,16 +2400,16 @@ func lowerStmtNode(
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.ForStmt {
-        return lowerForNode(inout m, inout c, inout interner, stmtId, want, mv)
+        return lowerForNode(inout m, inout c, inout interner, stmtId, want, mv, hook)
     }
     if kind == NodeKind.WhileStmt {
-        return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, want, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, false, want, mv, hook)
     }
     if kind == NodeKind.LoopExpr {
-        return lowerWhileNode(inout m, inout c, inout interner, stmtId, true, want, mv)
+        return lowerWhileNode(inout m, inout c, inout interner, stmtId, true, want, mv, hook)
     }
     if kind == NodeKind.SwitchExpr {
         return lowerSwitchNode(
@@ -2417,10 +2418,10 @@ func lowerStmtNode(
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.BecomeStmt {
-        return lowerBecomeNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerBecomeNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.YieldStmt {
         if !c.loops.inYieldSpec {
@@ -2433,7 +2434,7 @@ func lowerStmtNode(
         let nextTok = node.firstTok + 1
         skipTrivia(mv.toks, inout nextTok)
         let yieldInout = nextTok < mv.toks.len && tokIs(mv.src, mv.toks, nextTok, "inout")
-        let v = lowerExprNode(inout m, inout c, inout interner, exprId, c.loops.iterElemTy, true, mv)
+        let v = lowerExprNodeImpl(inout m, inout c, inout interner, exprId, c.loops.iterElemTy, true, mv, hook)
         let elemVal = if yieldInout {
             if v.ptr != NO_VAL {
                 v.ptr
@@ -2456,11 +2457,11 @@ func lowerStmtNode(
         let condY = cmpOp(inout m, inout c, KOP_CMP_NE, sigVal, constInt(inout m, inout c, i32Of(c), 0, 0))
         let stY = c.flow.state
         let thenY = beginStateRegion(inout m, inout c)
-        emitDefers(inout m, inout c, inout interner, 0, false, mv)
+        emitDefers(inout m, inout c, inout interner, 0, false, mv, hook)
         if c.owned.ownedCount > 0 {
             emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
         }
-        ensureRetFlag(inout m, inout c)
+        ensureRetFlagImpl(inout m, inout c)
         ensureRetValue(inout m, inout c)
         if c.flow.retVal != NO_SLOT {
             slotStoreE(inout m, inout c, retVal(c), valE(i32Of(c), sigVal))
@@ -2483,13 +2484,13 @@ func lowerStmtNode(
             if kind == NodeKind.BreakStmt {
                 let cbValId = firstChildOf(mv.nodes, stmtId)
                 if cbValId != NO_NODE {
-                    let _cbv = lowerExprNode(
+                    let _cbv = lowerExprNodeImpl(
                         inout m,
                         inout c,
                         inout interner,
                         cbValId,
                         NO_TY,
-                        true, mv)
+                        true, mv, hook)
                 }
             }
             let sigC = constInt(inout m, inout c, i32Of(c), if kind == NodeKind.BreakStmt {
@@ -2497,7 +2498,7 @@ func lowerStmtNode(
                 } else {
                     0
                 }, 0)
-            return exitCbWithSig(inout m, inout c, inout interner, sigC, mv)
+            return exitCbWithSig(inout m, inout c, inout interner, sigC, mv, hook)
         }
         if loopTop(c) == 0 {
             return badE()
@@ -2529,13 +2530,13 @@ func lowerStmtNode(
             let valId = firstChildOf(mv.nodes, stmtId)
             if valId != NO_NODE {
                 hasVal = true
-                valE2 = lowerExprNode(
+                valE2 = lowerExprNodeImpl(
                     inout m,
                     inout c,
                     inout interner,
                     valId,
                     loopValTyAt(c, absIdx),
-                    true, mv)
+                    true, mv, hook)
             }
         }
         emitOwnedDropsAboveLoop(inout m, inout c, inout interner, absIdx + 1)
@@ -2566,7 +2567,7 @@ func lowerStmtNode(
         return badE()
     }
     if kind == NodeKind.GuardStmt {
-        return lowerGuardNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerGuardNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.ScopeStmt {
         return lowerScopeNode(
@@ -2575,7 +2576,7 @@ func lowerStmtNode(
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.WithStmt {
         return lowerWithNode(
@@ -2584,7 +2585,7 @@ func lowerStmtNode(
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.LockStmt {
         return lowerLockNode(
@@ -2593,7 +2594,7 @@ func lowerStmtNode(
             inout interner,
             stmtId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.DeferStmt {
         const kwTok = node.firstTok
@@ -2633,32 +2634,32 @@ func lowerStmtNode(
         return badE()
     }
     if kind == NodeKind.ThrowStmt {
-        return lowerThrowNode(inout m, inout c, inout interner, stmtId, mv)
+        return lowerThrowNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.ErrorNode || kind == NodeKind.Missing {
         return badE()
     }
-    return lowerExprNode(
+    return lowerExprNodeImpl(
         inout m,
         inout c,
         inout interner,
         stmtId,
         want,
-        exprPos, mv)
+        exprPos, mv, hook)
 }
 
 // Lowers a whole function body from its Block or ArrowBody child node.
 
 // True when the subtree rooted at nodeId contains a ReturnStmt, ThrowStmt
 // or TryExpr -- the node-level replacement for the old token scan.
-export func escapeScanNode(mv: ModView, nodeId: u32): bool {
+export func escapeScanNodeImpl(mv: ModView, nodeId: u32): bool {
     const k = mv.nodes[nodeId.toUsize()].kind
     if k == NodeKind.ReturnStmt || k == NodeKind.ThrowStmt || k == NodeKind.TryExpr {
         return true
     }
     let child = firstChildOf(mv.nodes, nodeId)
     while child != NO_NODE {
-        if escapeScanNode(mv, child) {
+        if escapeScanNodeImpl(mv, child) {
             return true
         }
         child = nextSiblingOf(mv.nodes, child)
@@ -2671,13 +2672,13 @@ export func escapeScanNode(mv: ModView, nodeId: u32): bool {
 // here via exprNodeAt; unconverted kinds fall back to the token walker
 // confined to the node's span.
 
-export func lowerExprNode(
+export func lowerExprNodeImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     const kind = node.kind
     if kind == NodeKind.LiteralExpr {
@@ -2766,13 +2767,13 @@ export func lowerExprNode(
         if baseId == NO_NODE {
             return badE()
         }
-        let cur = lowerExprNode(
+        let cur = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             baseId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         const mSym = fieldNameSym(mv, nodeId, baseId)
         if mSym != 0 && cur.v == NO_VAL && cur.sym != 0 {
             const ti = findTypeItem(c, cur.sym)
@@ -2838,7 +2839,7 @@ export func lowerExprNode(
                         NONE_MONO,
                         calleeG,
                         NO_NODE,
-                        want, mv, false)
+                        want, mv, false, hook)
                 }
                 let yItem1 = findPropYieldItemKir(inout c, pOwner0, mSym)
                 if yItem1 != NO_ITEM {
@@ -2853,7 +2854,7 @@ export func lowerExprNode(
                     let scope0 = bindScope(c)
                     let slot0 = bindAliasSlot(inout c, thisSym0, structTy0, ptrTy0, recvPtr0, TY_NONE, SK_AGGREGATE)
                     bindPush(inout c, thisSym0, slot0)
-                    let pe0 = propYieldPlaceE(inout m, inout c, inout interner, yItem1, mv)
+                    let pe0 = propYieldPlaceE(inout m, inout c, inout interner, yItem1, mv, hook)
                     bindRestore(inout c, scope0)
                     return pe0
                 }
@@ -2922,7 +2923,7 @@ export func lowerExprNode(
                     inout interner,
                     dei,
                     dvsym,
-                    argListId, mv)
+                    argListId, mv, hook)
             }
         }
         if mv.nodes[calleeId.toUsize()].kind == NodeKind.IdentExpr {
@@ -2942,16 +2943,16 @@ export func lowerExprNode(
                                     inout c,
                                     inout interner,
                                     argValueOf(mv.nodes, wId),
-                                    fmtVal, mv)
+                                    fmtVal, mv, hook)
                             }
                         }
-                        const _ = lowerExprNode(
+                        const _ = lowerExprNodeImpl(
                             inout m,
                             inout c,
                             inout interner,
                             argValueOf(mv.nodes, wId),
                             NO_TY,
-                            true, mv)
+                            true, mv, hook)
                     }
                     return badE()
                 }
@@ -2967,7 +2968,7 @@ export func lowerExprNode(
                                     inout c,
                                     inout interner,
                                     firstVal,
-                                    nm, mv)
+                                    nm, mv, hook)
                             }
                         }
                     }
@@ -2980,14 +2981,14 @@ export func lowerExprNode(
             inout interner,
             calleeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         return lowerCallNode(
             inout m,
             inout c,
             inout interner,
             callee,
             argListId,
-            want, mv)
+            want, mv, hook)
     }
     if kind == NodeKind.BinaryExpr || kind == NodeKind.CatchExpr {
         const leftId = firstChildOf(mv.nodes, nodeId)
@@ -3007,18 +3008,18 @@ export func lowerExprNode(
                 inout interner,
                 leftId,
                 rightId,
-                op, mv, inout propHandled)
+                op, mv, inout propHandled, hook)
             if propHandled {
                 return propRes
             }
         }
-        let acc = lowerExprNode(
+        let acc = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             leftId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         if strEq(op, "&&") || strEq(op, "||") {
             return lowerLogicNode(
                 inout m,
@@ -3026,7 +3027,7 @@ export func lowerExprNode(
                 inout interner,
                 acc,
                 strEq(op, "&&"),
-                rightId, mv)
+                rightId, mv, hook)
         }
         if strEq(op, "??") {
             return lowerCoalesceNode(
@@ -3034,7 +3035,7 @@ export func lowerExprNode(
                 inout c,
                 inout interner,
                 acc,
-                rightId, mv)
+                rightId, mv, hook)
         }
         if strEq(op, "catch") {
             return lowerCatchNode(
@@ -3043,7 +3044,7 @@ export func lowerExprNode(
                 inout interner,
                 acc,
                 rightId,
-                catchBindSymOf(mv, nodeId), mv)
+                catchBindSymOf(mv, nodeId), mv, hook)
         }
         if strEq(op, "=") && acc.ptr != NO_VAL {
             let peekItem = NO_ITEM
@@ -3070,13 +3071,13 @@ export func lowerExprNode(
                 c.flow.declHint = acc.placeId
             }
         }
-        const rhs = lowerExprNode(
+        const rhs = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             rightId,
             operandHint(acc),
-            true, mv)
+            true, mv, hook)
         c.flow.declHint = savedHint
         if acc.dotSym != 0 && isCmpOp(op) {
             const hitem = enumItemOfTy(c, rhs.placeId)
@@ -3103,7 +3104,7 @@ export func lowerExprNode(
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.UnaryExpr {
         const opIdx = node.firstTok
@@ -3114,25 +3115,25 @@ export func lowerExprNode(
         }
         if strEq(op, "move") || strEq(op, "inout") || strEq(op, "in") {
             const wasMove = strEq(op, "move")
-            const inner = lowerExprNode(
+            const inner = lowerExprNodeImpl(
                 inout m,
                 inout c,
                 inout interner,
                 operandId,
                 want,
-                exprPos, mv)
+                exprPos, mv, hook)
             if wasMove && inner.sym != 0 {
                 ownedDisarmSym(inout m, inout c, inner.sym)
             }
             return inner
         }
-        const rhs = lowerExprNode(
+        const rhs = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             operandId,
             want,
-            true, mv)
+            true, mv, hook)
         if strEq(op, "!") {
             const b = coerce(inout m, inout c, rhs, boolOf(c))
             return valE(boolOf(c), boolNot(inout m, inout c, b))
@@ -3207,26 +3208,26 @@ export func lowerExprNode(
         if innerId == NO_NODE {
             return badE()
         }
-        return lowerExprNode(
+        return lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             innerId,
             want,
-            true, mv)
+            true, mv, hook)
     }
     if kind == NodeKind.TypeInstExpr {
         const baseId = firstChildOf(mv.nodes, nodeId)
         if baseId == NO_NODE {
             return badE()
         }
-        let cur = lowerExprNode(
+        let cur = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             baseId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         const talId = nextSiblingOf(mv.nodes, baseId)
         if talId != NO_NODE && cur.lit == LIT_NONE {
             const tal = mv.nodes[talId.toUsize()]
@@ -3242,16 +3243,16 @@ export func lowerExprNode(
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.Block {
-        return lowerBlockNode(
+        return lowerBlockNodeImpl(
             inout m,
             inout c,
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.SwitchExpr {
         return lowerSwitchNode(
@@ -3260,14 +3261,14 @@ export func lowerExprNode(
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.StructLitExpr {
         return lowerStructLitNode(
             inout m,
             inout c,
             inout interner,
-            nodeId, mv)
+            nodeId, mv, hook)
     }
     if kind == NodeKind.ArrayLitExpr {
         return lowerArrayLitNode(
@@ -3275,7 +3276,7 @@ export func lowerExprNode(
             inout c,
             inout interner,
             nodeId,
-            want, mv)
+            want, mv, hook)
     }
     if kind == NodeKind.ClosureExpr {
         return lowerClosureExprNode(inout m, inout c, inout interner, nodeId, mv)
@@ -3284,13 +3285,13 @@ export func lowerExprNode(
         const opTok = rangeOpTokOf(mv, nodeId)
         const c1 = firstChildOf(mv.nodes, nodeId)
         if c1 != NO_NODE && mv.nodes[c1.toUsize()].firstTok < opTok {
-            return lowerExprNode(
+            return lowerExprNodeImpl(
                 inout m,
                 inout c,
                 inout interner,
                 c1,
                 want,
-                exprPos, mv)
+                exprPos, mv, hook)
         }
         return badE()
     }
@@ -3306,7 +3307,7 @@ export func lowerExprNode(
         if lensId == NO_NODE {
             return badE()
         }
-        let lbase = lowerExprNode(inout m, inout c, inout interner, lbaseId, want, true, mv)
+        let lbase = lowerExprNodeImpl(inout m, inout c, inout interner, lbaseId, want, true, mv, hook)
         let chainTy = lensChainTyOfNode(inout m, inout c, inout interner, lensId, mv)
         if chainTy == TY_NONE || c.types.pool.lensChainLen(chainTy) == 0 {
             return valE(want, zeroOf(inout m, inout c, want))
@@ -3349,13 +3350,13 @@ export func lowerExprNode(
         if baseId == NO_NODE {
             return badE()
         }
-        let cur = lowerExprNode(
+        let cur = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             baseId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         if cur.ty != NO_TY && typeTagOf(m, cur.ty) == KTY_PTR {
             const pt = pointeeOf(m, cur.ty)
             const mutPtr = ptrIsMut(m, cur.ty)
@@ -3380,10 +3381,10 @@ export func lowerExprNode(
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     if kind == NodeKind.QualCallExpr {
-        return lowerQualCallNode(inout m, inout c, inout interner, nodeId, want, mv)
+        return lowerQualCallNode(inout m, inout c, inout interner, nodeId, want, mv, hook)
     }
     if kind == NodeKind.RawBlockExpr {
         // The node span starts at `{` (the `raw` keyword is outside it);
@@ -3391,26 +3392,26 @@ export func lowerExprNode(
         // confined to the raw block's own span.
         const savedEnd = c.flow.endTok
         c.flow.endTok = node.firstTok + node.tokCount
-        const r = lowerBlockNode(
+        const r = lowerBlockNodeImpl(
             inout m,
             inout c,
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         c.flow.endTok = savedEnd
         return r
     }
     if kind == NodeKind.TrapExpr {
         let tChild = firstChildOf(mv.nodes, nodeId)
         if tChild != NO_NODE {
-            let _tv = lowerExprNode(
+            let _tv = lowerExprNodeImpl(
                 inout m,
                 inout c,
                 inout interner,
                 tChild,
                 NO_TY,
-                true, mv)
+                true, mv, hook)
         }
         emitTrap(inout m, inout c, 1)
         let tty: u32 = if want != NO_TY {
@@ -3421,20 +3422,20 @@ export func lowerExprNode(
         return valE(tty, zeroOf(inout m, inout c, tty))
     }
     if kind == NodeKind.OptFieldExpr || kind == NodeKind.OptCallExpr || kind == NodeKind.OptIndexExpr {
-        return lowerOptChainNode(inout m, inout c, inout interner, nodeId, mv)
+        return lowerOptChainNode(inout m, inout c, inout interner, nodeId, mv, hook)
     }
     if kind == NodeKind.TryExpr {
         const operandId = firstChildOf(mv.nodes, nodeId)
         if operandId == NO_NODE {
             return badE()
         }
-        const inner = lowerExprNode(
+        const inner = lowerExprNodeImpl(
             inout m,
             inout c,
             inout interner,
             operandId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
         if inner.ty == NO_TY || typeTagOf(m, inner.ty) != KTY_RESULT {
             return inner
         }
@@ -3463,7 +3464,7 @@ export func lowerExprNode(
                 let efA = c.defers.errFlag
                 let evA = resultUnwrapErr(inout m, inout c, inner.v)
                 slotStoreE(inout m, inout c, evSlotA, valE(etyA, evA))
-                emitDefers(inout m, inout c, inout interner, 0, true, mv)
+                emitDefers(inout m, inout c, inout interner, 0, true, mv, hook)
                 storeSlotIdx(
                     inout m,
                     inout c,
@@ -3498,7 +3499,7 @@ export func lowerExprNode(
             const ef = c.defers.errFlag
             const ev = resultUnwrapErr(inout m, inout c, inner.v)
             slotStoreE(inout m, inout c, evSlot, valE(ety, ev))
-            emitDefers(inout m, inout c, inout interner, 0, true, mv)
+            emitDefers(inout m, inout c, inout interner, 0, true, mv, hook)
             storeSlotIdx(
                 inout m,
                 inout c,
@@ -3526,16 +3527,16 @@ export func lowerExprNode(
     }
     if kind == NodeKind.FmtStringExpr {
         // Sprint 36: value-context interpolation materializes a String.
-        return lowerFmtValueNode(inout m, inout c, inout interner, nodeId, want, mv)
+        return lowerFmtValueNode(inout m, inout c, inout interner, nodeId, want, mv, hook)
     }
     if kind == NodeKind.WhileStmt || kind == NodeKind.LoopExpr || kind == NodeKind.ForStmt || kind == NodeKind.GuardStmt || kind == NodeKind.VarStmt || kind == NodeKind.ReturnStmt || kind == NodeKind.BecomeStmt || kind == NodeKind.ThrowStmt || kind == NodeKind.DeferStmt || kind == NodeKind.BreakStmt || kind == NodeKind.ContinueStmt || kind == NodeKind.ExprStmt {
-        return lowerStmtNode(
+        return lowerStmtNodeImpl(
             inout m,
             inout c,
             inout interner,
             nodeId,
             want,
-            exprPos, mv)
+            exprPos, mv, hook)
     }
     return badE()
 }
@@ -3582,18 +3583,18 @@ func lowerIndexSliceNode(
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const baseId = firstChildOf(mv.nodes, nodeId)
     if baseId == NO_NODE {
         return badE()
     }
-    let base = lowerExprNode(
+    let base = hook.expr(
         inout m,
         inout c,
         inout interner,
         baseId,
         want,
-        exprPos, mv)
+        exprPos, mv, inout hook)
     if base.ty == NO_TY || base.v == NO_VAL {
         return badE()
     }
@@ -3669,13 +3670,13 @@ func lowerIndexSliceNode(
         if c1 == NO_NODE {
             return badE()
         }
-        const idxE = lowerExprNode(
+        const idxE = hook.expr(
             inout m,
             inout c,
             inout interner,
             c1,
             ut,
-            true, mv)
+            true, mv, inout hook)
         const idxV = coerce(inout m, inout c, idxE, ut)
         let outBounds = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLen)
         emitTrapIf2Call(inout m, inout c, inout interner, mv, nodeId, outBounds, TRAP_BOUNDS)
@@ -3706,24 +3707,24 @@ func lowerIndexSliceNode(
     }
     let startV = constInt(inout m, inout c, ut, 0, 0)
     if startId != NO_NODE {
-        const sE = lowerExprNode(
+        const sE = hook.expr(
             inout m,
             inout c,
             inout interner,
             startId,
             ut,
-            true, mv)
+            true, mv, inout hook)
         startV = coerce(inout m, inout c, sE, ut)
     }
     let endV = baseLen
     if endId != NO_NODE {
-        const eE = lowerExprNode(
+        const eE = hook.expr(
             inout m,
             inout c,
             inout interner,
             endId,
             ut,
-            true, mv)
+            true, mv, inout hook)
         endV = coerce(inout m, inout c, eE, ut)
     }
     sliceBoundsCheck(inout m, inout c, startV, endV, baseLen, inclusive)
@@ -3809,18 +3810,18 @@ func lowerLogicNode(
     inout interner: Interner,
     lhs: EVal,
     isAnd: bool,
-    rightId: u32, mv: ModView): EVal ! Alloc {
+    rightId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const a = coerce(inout m, inout c, lhs, boolOf(c))
     const st0 = c.flow.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
-    const rhs = lowerExprNode(
+    const rhs = hook.expr(
         inout m,
         inout c,
         inout interner,
         rightId,
         boolOf(c),
-        true, mv)
+        true, mv, inout hook)
     const b = coerce(inout m, inout c, rhs, boolOf(c))
     setResults2(inout m, thenReg, b, c.flow.state)
     bindRestore(inout c, scope)
@@ -3847,15 +3848,15 @@ func lowerCoalesceNode(
     inout c: LCtx,
     inout interner: Interner,
     lhs: EVal,
-    rightId: u32, mv: ModView): EVal ! Alloc {
+    rightId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if lhs.ty == NO_TY || typeTagOf(m, lhs.ty) != KTY_OPTION {
-        return lowerExprNode(
+        return hook.expr(
             inout m,
             inout c,
             inout interner,
             rightId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     }
     const inner = optInnerOf(m, lhs.ty)
     const aggTy = pointeeOf(m, inner)
@@ -3866,7 +3867,7 @@ func lowerCoalesceNode(
             inout interner,
             lhs,
             aggTy,
-            rightId, mv)
+            rightId, mv, hook)
     }
     const isSome = optionIsSome(inout m, inout c, lhs.v)
     const st0 = c.flow.state
@@ -3878,13 +3879,13 @@ func lowerCoalesceNode(
     endRegion(inout c)
     c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
-    const rhs = lowerExprNode(
+    const rhs = hook.expr(
         inout m,
         inout c,
         inout interner,
         rightId,
         inner,
-        false, mv)
+        false, mv, inout hook)
     const fb = coerce(inout m, inout c, rhs, inner)
     setResults2(inout m, elseReg, fb, c.flow.state)
     bindRestore(inout c, scope)
@@ -3902,7 +3903,7 @@ func lowerCoalesceAggNode(
     inout interner: Interner,
     lhs: EVal,
     aggTy: u32,
-    rightId: u32, mv: ModView): EVal ! Alloc {
+    rightId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const dst = stackSlot(inout m, inout c, aggTy)
     if dst == NO_VAL {
         return badE()
@@ -3918,13 +3919,13 @@ func lowerCoalesceAggNode(
     endRegion(inout c)
     c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
-    const rhs = lowerExprNode(
+    const rhs = hook.expr(
         inout m,
         inout c,
         inout interner,
         rightId,
         aggTy,
-        true, mv)
+        true, mv, inout hook)
     copyAggregate(inout m, inout c, dst, rhs.v, aggTy)
     setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
@@ -4017,7 +4018,7 @@ func lowerPropPhase(
     inout c: LCtx,
     inout interner: Interner,
     blk: u32,
-    phase: u32, mv: ModView) ! Alloc {
+    phase: u32, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     if blk == NO_NODE {
         return
     }
@@ -4028,13 +4029,13 @@ func lowerPropPhase(
         if ck == NodeKind.YieldStmt && stmtIsInoutYieldKir(mv, child) {
             seenYield = true
         } else if (phase == 0 && !seenYield) || (phase == 1 && seenYield) {
-            const _ = lowerStmtNode(
+            const _ = hook.stmt(
                 inout m,
                 inout c,
                 inout interner,
                 child,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         }
         child = nextSiblingOf(mv.nodes, child)
     }
@@ -4044,7 +4045,7 @@ func propYieldPlaceE(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    yItem: u32, mv: ModView): EVal ! Alloc {
+    yItem: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let blk = propYieldBlockIdKir(c, mv, yItem)
     if blk == NO_NODE {
         return badE()
@@ -4056,13 +4057,13 @@ func propYieldPlaceE(
             if yExpr == NO_NODE {
                 return badE()
             }
-            return lowerExprNode(
+            return hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 yExpr,
                 NO_TY,
-                true, mv)
+                true, mv, inout hook)
         }
         child = nextSiblingOf(mv.nodes, child)
     }
@@ -4105,7 +4106,7 @@ func tryPropAssign(
     lhsId: u32,
     rhsId: u32,
     op: Str,
-    mv: ModView, inout handled: bool): EVal ! Alloc {
+    mv: ModView, inout handled: bool, inout hook: poly<LowerHook>): EVal ! Alloc {
     handled = false
     let members = List<u32>.new()
     defer {
@@ -4173,13 +4174,13 @@ func tryPropAssign(
         return badE()
     }
     handled = true
-    let baseE = lowerExprNode(
+    let baseE = hook.expr(
         inout m,
         inout c,
         inout interner,
         baseId,
         NO_TY,
-        true, mv)
+        true, mv, inout hook)
     let recvPtr = if baseE.ptr != NO_VAL {
         baseE.ptr
     } else {
@@ -4192,8 +4193,8 @@ func tryPropAssign(
     let yBlk = propYieldBlockIdKir(c, mv, yItemFound)
     let scopeP = bindScope(c)
     bindPush(inout c, thisSymP, slotP)
-    lowerPropPhase(inout m, inout c, inout interner, yBlk, 0, mv)
-    let placeE0 = propYieldPlaceE(inout m, inout c, inout interner, yItemFound, mv)
+    lowerPropPhase(inout m, inout c, inout interner, yBlk, 0, mv, hook)
+    let placeE0 = propYieldPlaceE(inout m, inout c, inout interner, yItemFound, mv, hook)
     bindRestore(inout c, scopeP)
     if placeE0.ty == NO_TY {
         return badE()
@@ -4209,13 +4210,13 @@ func tryPropAssign(
             chainE,
             members.asSlice()[oi], mv)
     }
-    let rhsE = lowerExprNode(
+    let rhsE = hook.expr(
         inout m,
         inout c,
         inout interner,
         rhsId,
         operandHint(chainE),
-        true, mv)
+        true, mv, inout hook)
     let res = applyBinary(
         inout m,
         inout c,
@@ -4224,7 +4225,7 @@ func tryPropAssign(
         op, rhsE)
     let scopeP1 = bindScope(c)
     bindPush(inout c, thisSymP, slotP)
-    lowerPropPhase(inout m, inout c, inout interner, yBlk, 1, mv)
+    lowerPropPhase(inout m, inout c, inout interner, yBlk, 1, mv, hook)
     bindRestore(inout c, scopeP1)
     return res
 }
@@ -4290,20 +4291,20 @@ func lowerOptChainNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    nodeId: u32, mv: ModView): EVal ! Alloc {
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     const kind = node.kind
     const baseId = firstChildOf(mv.nodes, nodeId)
     if baseId == NO_NODE {
         return badE()
     }
-    let base = lowerExprNode(
+    let base = hook.expr(
         inout m,
         inout c,
         inout interner,
         baseId,
         NO_TY,
-        true, mv)
+        true, mv, inout hook)
     if base.ty == NO_TY || typeTagOf(m, base.ty) != KTY_OPTION || base.v == NO_VAL {
         return badE()
     }
@@ -4339,7 +4340,7 @@ func lowerOptChainNode(
             inout interner,
             callee,
             argListId,
-            NO_TY, mv)
+            NO_TY, mv, hook)
         resTy = res.ty
         thenV = res.v
     } else {
@@ -4367,13 +4368,13 @@ func lowerOptChainNode(
             } else {
                 innerE.v
             }
-            let idxE = lowerExprNode(
+            let idxE = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 idxId,
                 utI,
-                true, mv)
+                true, mv, inout hook)
             let idxV = coerce(inout m, inout c, idxE, utI)
             let outBoundsI = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLenI)
             emitTrapIf2Call(inout m, inout c, inout interner, mv, idxId, outBoundsI, TRAP_BOUNDS)
@@ -4465,15 +4466,15 @@ func lowerCatchNode(
     inout interner: Interner,
     lhs: EVal,
     rightId: u32,
-    bindSym: u32, mv: ModView): EVal ! Alloc {
+    bindSym: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if lhs.ty == NO_TY {
-        return lowerExprNode(
+        return hook.expr(
             inout m,
             inout c,
             inout interner,
             rightId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     }
     if typeTagOf(m, lhs.ty) != KTY_RESULT {
         // Sprint 51: a monomorphized `never` error row collapses the call to a
@@ -4499,13 +4500,13 @@ func lowerCatchNode(
                 bindPush(inout c, bindSym, eslotA)
             }
         }
-        const rhs = lowerExprNode(
+        const rhs = hook.expr(
             inout m,
             inout c,
             inout interner,
             rightId,
             lhs.placeTy,
-            true, mv)
+            true, mv, inout hook)
         if rhs.v != NO_VAL {
             copyAggregate(inout m, inout c, lhs.ptr, rhs.v, lhs.placeTy)
         }
@@ -4537,13 +4538,13 @@ func lowerCatchNode(
                 bindPush(inout c, bindSym, eslotP)
             }
         }
-        const rhsP = lowerExprNode(
+        const rhsP = hook.expr(
             inout m,
             inout c,
             inout interner,
             rightId,
             okTy,
-            true, mv)
+            true, mv, inout hook)
         let rhsPtrP: u32 = rhsP.ptr
         if rhsPtrP == NO_VAL {
             rhsPtrP = rhsP.v
@@ -4573,13 +4574,13 @@ func lowerCatchNode(
             bindPush(inout c, bindSym, eslotB)
         }
     }
-    const rhs = lowerExprNode(
+    const rhs = hook.expr(
         inout m,
         inout c,
         inout interner,
         rightId,
         okTy,
-        true, mv)
+        true, mv, inout hook)
     const fb = coerce(inout m, inout c, rhs, okTy)
     setResults2(inout m, elseReg, fb, c.flow.state)
     bindRestore(inout c, scope)
@@ -4597,20 +4598,20 @@ func lowerCalleeNode(
     inout interner: Interner,
     calleeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const cn = mv.nodes[calleeId.toUsize()]
     if cn.kind == NodeKind.FieldExpr {
         const baseId = firstChildOf(mv.nodes, calleeId)
         if baseId == NO_NODE {
             return badE()
         }
-        let base = lowerExprNode(
+        let base = hook.expr(
             inout m,
             inout c,
             inout interner,
             baseId,
             want,
-            exprPos, mv)
+            exprPos, mv, inout hook)
         return withMember(base, fieldNameSym(mv, calleeId, baseId))
     }
     if cn.kind == NodeKind.TypeInstExpr {
@@ -4624,22 +4625,22 @@ func lowerCalleeNode(
             if fBaseId == NO_NODE {
                 return badE()
             }
-            let base = lowerExprNode(
+            let base = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 fBaseId,
                 want,
-                exprPos, mv)
+                exprPos, mv, inout hook)
             v = withMember(base, fieldNameSym(mv, innerId, fBaseId))
         } else {
-            v = lowerExprNode(
+            v = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 innerId,
                 want,
-                exprPos, mv)
+                exprPos, mv, inout hook)
         }
         const talId = nextSiblingOf(mv.nodes, innerId)
         if talId != NO_NODE && v.lit == LIT_NONE {
@@ -4649,13 +4650,13 @@ func lowerCalleeNode(
         }
         return v
     }
-    return lowerExprNode(
+    return hook.expr(
         inout m,
         inout c,
         inout interner,
         calleeId,
         want,
-        exprPos, mv)
+        exprPos, mv, inout hook)
 }
 
 // True when the subtree rooted at nodeId contains a TryExpr (used to gate
@@ -4682,7 +4683,7 @@ func lowerQualCallNode(
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let node = mv.nodes[nodeId.toUsize()]
     let qsym: u32 = 0
     if node.firstTok < mv.toks.len {
@@ -4730,7 +4731,7 @@ func lowerQualCallNode(
     }
     let thisE = slotEVal(inout m, inout c, slot, thisSym)
     let callee = withMember(thisE, c.module.items[synth.toUsize()].nameSym)
-    return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+    return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
 }
 
 // Zero-copy emplace init call: `this` (param 0) is the caller's destination
@@ -4744,7 +4745,7 @@ func lowerInitCall(
     item: u32,
     monoMIdx: u32,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const extDst = c.init.emplaceDst
     c.init.emplaceDst = NO_VAL
     let wantLambda = lambdaOf(c, item)
@@ -4785,7 +4786,7 @@ func lowerInitCall(
         argListId,
         inout vals,
         inout argTys,
-        inout argCount, mv)
+        inout argCount, mv, hook)
     if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
         return placeE(structTy, dstPtr, dstPtr, structTy, true)
     }
@@ -4987,7 +4988,7 @@ func lowerSuperCallNode(
     inout interner: Interner,
     member: u32,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if c.slots.curItem == NO_ITEM || c.slots.curItem.toUsize() >= c.module.items.len {
         return badE()
     }
@@ -5010,7 +5011,7 @@ func lowerSuperCallNode(
         } else if c.init.initThisPtr != NO_VAL {
             c.init.emplaceDst = c.init.initThisPtr
         }
-        let initRes = lowerInitCall(inout m, inout c, inout interner, baseInit, NONE_MONO, argListId, want, mv)
+        let initRes = lowerInitCall(inout m, inout c, inout interner, baseInit, NONE_MONO, argListId, want, mv, hook)
         if needsVptrHeader(c, curOwner) && kirStructHasHeader(inout m, inout c, curOwner) && c.init.initThisPtr != NO_VAL {
             let vtD2 = ensureVTable(inout m, inout c, inout interner, curOwner)
             let vtAddr2 = rodataAddr(inout m, inout c, vtD2)
@@ -5046,7 +5047,7 @@ func lowerSuperCallNode(
         thisE.placeTy = pointeeOf(m, mitThisTy)
     }
     let callee2 = withMember(thisE, member)
-    return finishItemCallNode(inout m, inout c, inout interner, mit, NONE_MONO, callee2, argListId, want, mv, false)
+    return finishItemCallNode(inout m, inout c, inout interner, mit, NONE_MONO, callee2, argListId, want, mv, false, hook)
 }
 
 // ----------------------------------------------------------------------
@@ -5139,11 +5140,11 @@ func emitMutexNewVal(inout m: KirModule, inout c: LCtx, inout interner: Interner
 // Sprint 41: at function-body entry for isolated-class methods.
 // FN_INIT creates the actor mutex; every non-static export method
 // (inout included) locks it and rides the defer stack so all exits
-// (return, throw, fallthrough via isoLockExit) unlock exactly once.
-// Returns the defer mark to hand to isoLockExit, or 0xFFFFFFFF when
+// (return, throw, fallthrough via isoLockExitImpl) unlock exactly once.
+// Returns the defer mark to hand to isoLockExitImpl, or 0xFFFFFFFF when
 // the function must not lock (non-isolated owner, private helper,
 // static, destroy/init, prop-yield inline).
-export func isoLockEnter(inout m: KirModule, inout c: LCtx, inout interner: Interner, thisPtrVal: u32): u32 ! Alloc {
+export func isoLockEnterImpl(inout m: KirModule, inout c: LCtx, inout interner: Interner, thisPtrVal: u32): u32 ! Alloc {
     const noLock: u32 = 0xFFFFFFFF
     const curItem = c.slots.curItem
     if curItem == NO_ITEM || curItem.toUsize() >= c.module.items.len || thisPtrVal == NO_VAL {
@@ -5188,12 +5189,12 @@ export func isoLockEnter(inout m: KirModule, inout c: LCtx, inout interner: Inte
     return dmark
 }
 
-export func isoLockExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView) ! Alloc {
+export func isoLockExitImpl(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     if dmark == 0xFFFFFFFF {
         return
     }
     if c.defers.deferCount > dmark {
-        emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+        emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
         deferPop(inout c, dmark)
     }
 }
@@ -5640,11 +5641,11 @@ func lowerStrArg(
     inout interner: Interner,
     argIds: List<u32>,
     idx: usize,
-    wantTy: u32, mv: ModView): u32 ! Alloc {
+    wantTy: u32, mv: ModView, inout hook: poly<LowerHook>): u32 ! Alloc {
     if idx >= argIds.len() {
         return NO_VAL
     }
-    let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[idx], wantTy, true, mv)
+    let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[idx], wantTy, true, mv, inout hook)
     if av.v != NO_VAL {
         return coerce(inout m, inout c, av, wantTy)
     }
@@ -5660,7 +5661,7 @@ func lowerStrMethodNode(
     inout interner: Interner,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const mname = interner.resolve(callee.member)
     let recv = if callee.v != NO_VAL {
         callee.v
@@ -5687,28 +5688,28 @@ func lowerStrMethodNode(
     }
     simdArgIds(mv, argListId, inout argIds)
     if strEq(mname, "startsWith") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
         if a0 == NO_VAL {
             return badE()
         }
         return valE(boolOf(c), strStartsWith(inout m, inout c, recv, a0))
     }
     if strEq(mname, "endsWith") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
         if a0 == NO_VAL {
             return badE()
         }
         return valE(boolOf(c), strEndsWith(inout m, inout c, recv, a0))
     }
     if strEq(mname, "contains") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
         if a0 == NO_VAL {
             return badE()
         }
         return valE(boolOf(c), strContains(inout m, inout c, recv, a0))
     }
     if strEq(mname, "eqIgnoreAsciiCase") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
         if a0 == NO_VAL {
             return badE()
         }
@@ -5718,15 +5719,15 @@ func lowerStrMethodNode(
         return valE(callee.ty, strTrim(inout m, inout c, recv))
     }
     if strEq(mname, "findByte") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, u8Of(c), mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, u8Of(c), mv, hook)
         if a0 == NO_VAL {
             return badE()
         }
         return valE(i32Of(c), strFindByte(inout m, inout c, recv, a0))
     }
     if strEq(mname, "sliceBytes") {
-        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, usizeOf(c), mv)
-        let a1 = lowerStrArg(inout m, inout c, inout interner, argIds, 1, usizeOf(c), mv)
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, usizeOf(c), mv, hook)
+        let a1 = lowerStrArg(inout m, inout c, inout interner, argIds, 1, usizeOf(c), mv, hook)
         if a0 == NO_VAL || a1 == NO_VAL {
             return badE()
         }
@@ -5745,7 +5746,7 @@ func lowerSimdMethodNode(
     inout interner: Interner,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const mname = interner.resolve(callee.member)
     let argIds = List<u32>.new()
     defer {
@@ -5777,7 +5778,7 @@ func lowerSimdMethodNode(
                 return badE()
             }
             let elemKir = m.types.asSlice()[staticTy.toUsize()].a
-            let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemKir, true, mv)
+            let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemKir, true, mv, inout hook)
             if av.v == NO_VAL {
                 return badE()
             }
@@ -5797,8 +5798,8 @@ func lowerSimdMethodNode(
             if argIds.len() < 2 {
                 return badE()
             }
-            let src = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
-            let offE = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv)
+            let src = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
+            let offE = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv, inout hook)
             let offV = coerce(inout m, inout c, offE, usizeOf(c))
             let simdTy = staticTy
             if simdTy == NO_TY || src.v == NO_VAL {
@@ -5819,7 +5820,7 @@ func lowerSimdMethodNode(
             if argIds.len() < 1 {
                 return badE()
             }
-            let pv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
+            let pv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
             let simdTy = staticTy
             if simdTy == NO_TY || pv.v == NO_VAL {
                 return badE()
@@ -5844,8 +5845,8 @@ func lowerSimdMethodNode(
         if argIds.len() < 2 {
             return badE()
         }
-        let dst = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv)
-        let offE = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv)
+        let dst = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], NO_TY, true, mv, inout hook)
+        let offE = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], usizeOf(c), true, mv, inout hook)
         if dst.v == NO_VAL {
             return badE()
         }
@@ -5868,7 +5869,7 @@ func lowerSimdMethodNode(
         if argIds.len() < 1 {
             return badE()
         }
-        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
         let other = simdValueOf(inout m, inout c, ov, recvTy)
         let code: u32 = if strEq(mname, "min") {
             4
@@ -5881,8 +5882,8 @@ func lowerSimdMethodNode(
         if argIds.len() < 2 {
             return badE()
         }
-        let bv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
-        let cv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv)
+        let bv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let cv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv, inout hook)
         let b2 = simdValueOf(inout m, inout c, bv, recvTy)
         let c2 = simdValueOf(inout m, inout c, cv, recvTy)
         return valE(recvTy, simdFma(inout m, inout c, recv, b2, c2, recvTy))
@@ -5906,7 +5907,7 @@ func lowerSimdMethodNode(
         if argIds.len() < 1 {
             return badE()
         }
-        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
         let other = simdValueOf(inout m, inout c, ov, recvTy)
         let maskTy = simdMaskTyOf(inout m, inout c, recvTy)
         return valE(maskTy, simdCmp(inout m, inout c, recv, other, cmpOp, maskTy))
@@ -5915,8 +5916,8 @@ func lowerSimdMethodNode(
         if argIds.len() < 2 {
             return badE()
         }
-        let tv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
-        let fv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv)
+        let tv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
+        let fv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], recvTy, true, mv, inout hook)
         let resTy0 = simdKirTyOf(m, tv.ty)
         let resTy = if resTy0 != NO_TY {
             resTy0
@@ -5942,7 +5943,7 @@ func lowerSimdMethodNode(
             return badE()
         }
         let lane = simdIntLitArgOf(mv, argIds.asSlice()[0])
-        let vv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], elemKir, true, mv)
+        let vv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], elemKir, true, mv, inout hook)
         let val2 = coerce(inout m, inout c, vv, elemKir)
         return valE(recvTy, simdReplace(inout m, inout c, recv, val2, lane, recvTy))
     }
@@ -5962,7 +5963,7 @@ func lowerSimdMethodNode(
         if argIds.len() < 5 || lanes != 4 {
             return badE()
         }
-        let ov = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv)
+        let ov = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], recvTy, true, mv, inout hook)
         let other = simdValueOf(inout m, inout c, ov, recvTy)
         let i0 = simdIntLitArgOf(mv, argIds.asSlice()[1])
         let i1 = simdIntLitArgOf(mv, argIds.asSlice()[2])
@@ -6027,7 +6028,7 @@ func lowerAtomicMethodNode(
     inout interner: Interner,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const mname = interner.resolve(callee.member)
     let recvTy: u32 = callee.ty
     if recvTy != NO_TY && typeTagOf(m, recvTy) == KTY_PTR {
@@ -6083,7 +6084,7 @@ func lowerAtomicMethodNode(
         if argIds.len() < 2 {
             return badE()
         }
-        let av = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
+        let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
         const avV = coerce(inout m, inout c, av, elemTy)
         atomicStore(inout m, inout c, fp, avV, ord)
         return valE(voidOf(c), c.types.voidVal)
@@ -6106,7 +6107,7 @@ func lowerAtomicMethodNode(
         if argIds.len() < 2 {
             return badE()
         }
-        let av2 = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
+        let av2 = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
         const avV2 = coerce(inout m, inout c, av2, elemTy)
         const old = atomicRmw(inout m, inout c, fp, avV2, elemTy, rmwOp, ord)
         return valE(elemTy, old)
@@ -6115,8 +6116,8 @@ func lowerAtomicMethodNode(
         if argIds.len() < 3 {
             return badE()
         }
-        let ev = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv)
-        let dv = lowerExprNode(inout m, inout c, inout interner, argIds.asSlice()[1], elemTy, true, mv)
+        let ev = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
+        let dv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], elemTy, true, mv, inout hook)
         const old2 = atomicCas(inout m, inout c, fp, coerce(inout m, inout c, ev, elemTy), coerce(inout m, inout c, dv, elemTy), elemTy, ord)
         return valE(elemTy, old2)
     }
@@ -6131,7 +6132,7 @@ func lowerScopeSpawnNode(
     inout interner: Interner,
     callee: EVal,
     scopeItem: u32,
-    argListId: u32, mv: ModView): EVal ! Alloc {
+    argListId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if argListId == NO_NODE {
         return badE()
     }
@@ -6188,7 +6189,7 @@ func lowerScopeSpawnNode(
         return badE()
     }
     const lam = c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
-    const ctxE = lowerExprNode(inout m, inout c, inout interner, a1, NO_TY, true, mv)
+    const ctxE = hook.expr(inout m, inout c, inout interner, a1, NO_TY, true, mv, inout hook)
     const ctxV = if ctxE.ty != NO_TY && typeTagOf(m, ctxE.ty) == KTY_PTR && ctxE.v != NO_VAL {
         ctxE.v
     } else if ctxE.ptr != NO_VAL {
@@ -6256,7 +6257,7 @@ func lowerThreadSpawnNode(
     inout c: LCtx,
     inout interner: Interner,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if argListId == NO_NODE {
         return badE()
     }
@@ -6313,7 +6314,7 @@ func lowerThreadSpawnNode(
         return badE()
     }
     const lam = c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
-    const ctxE = lowerExprNode(inout m, inout c, inout interner, a1, NO_TY, true, mv)
+    const ctxE = hook.expr(inout m, inout c, inout interner, a1, NO_TY, true, mv, inout hook)
     // Class-typed contexts travel as pointer values (EVal.v); struct
     // contexts travel as places (EVal.ptr is the struct address).
     const ctxV = if ctxE.ty != NO_TY && typeTagOf(m, ctxE.ty) == KTY_PTR && ctxE.v != NO_VAL {
@@ -6440,7 +6441,7 @@ func lowerWithNode(
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let syms = List<u32>.new()
     defer {
         (move syms).free()
@@ -6471,7 +6472,7 @@ func lowerWithNode(
             const exprId = firstChildOf(mv.nodes, child)
             let ev = badE()
             if exprId != NO_NODE {
-                ev = lowerExprNode(inout m, inout c, inout interner, exprId, NO_TY, true, mv)
+                ev = hook.expr(inout m, inout c, inout interner, exprId, NO_TY, true, mv, inout hook)
             }
             const ch = if nameSym != 0 {
                 withChannelOf(inout interner, nameSym)
@@ -6519,7 +6520,7 @@ func lowerWithNode(
             deferPushCtxVal(inout c, ch)
         }
     }
-    const tail = lowerBlockNode(inout m, inout c, inout interner, blockId, want, exprPos, mv)
+    const tail = hook.block(inout m, inout c, inout interner, blockId, want, exprPos, mv, inout hook)
     let tailSlot: u32 = NO_SLOT
     let tailStoreTy: u32 = NO_TY
     if exprPos {
@@ -6539,13 +6540,13 @@ func lowerWithNode(
     if c.defers.deferCount > dmark {
         // A throwing try inside the body already ran the defers (including
         // the ctx pop) on the error path; only run the normal-path pops when
-        // no error is pending (same guard shape as lowerBlockNode).
+        // no error is pending (same guard shape as lowerBlockNodeImpl).
         if needGuard(c) {
             const run = runCondition(inout m, inout c)
             const st0 = c.flow.state
             const keepTop = bindScope(c)
             const thenReg = beginStateRegion(inout m, inout c)
-            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
             setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
             bindRestore(inout c, keepTop)
             endRegion(inout c)
@@ -6558,7 +6559,7 @@ func lowerWithNode(
             const nv = gammaVoid(inout m, inout c, run, st0, thenReg, elseReg)
             c.flow.state = valOf(inout m, nv, 1)
         } else {
-            emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+            emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
         }
         deferPop(inout c, dmark)
     }
@@ -6575,7 +6576,7 @@ func lowerScopeNode(
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let blockId: u32 = NO_NODE
     let nameSymS: u32 = 0
     {
@@ -6639,9 +6640,9 @@ func lowerScopeNode(
     }
     let dmarkS = deferMark(c)
     deferPushScopeVal(inout c, slotPtrS, tsItem)
-    let tailS = lowerBlockNode(inout m, inout c, inout interner, blockId, want, false, mv)
+    let tailS = hook.block(inout m, inout c, inout interner, blockId, want, false, mv, inout hook)
     if c.defers.deferCount > dmarkS {
-        emitDefers(inout m, inout c, inout interner, dmarkS, false, mv)
+        emitDefers(inout m, inout c, inout interner, dmarkS, false, mv, hook)
         deferPop(inout c, dmarkS)
     }
     bindRestore(inout c, savedBindS)
@@ -6674,7 +6675,7 @@ func lowerLockArmBody(
     bindTys: List<u32>,
     bindPtrTys: List<u32>,
     blockId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const dmark = deferMark(c)
     for oi in 0..order.len() {
         const hi = order.asSlice()[oi]
@@ -6694,9 +6695,9 @@ func lowerLockArmBody(
             bindPush(inout c, nm, slot)
         }
     }
-    const tail = lowerBlockNode(inout m, inout c, inout interner, blockId, want, false, mv)
+    const tail = hook.block(inout m, inout c, inout interner, blockId, want, false, mv, inout hook)
     if c.defers.deferCount > dmark {
-        emitDefers(inout m, inout c, inout interner, dmark, false, mv)
+        emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
         deferPop(inout c, dmark)
     }
     return tail
@@ -6708,7 +6709,7 @@ func lowerLockNode(
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let bindExprs = List<u32>.new()
     defer {
         (move bindExprs).free()
@@ -6751,7 +6752,7 @@ func lowerLockNode(
     let searchFrom = mv.nodes[stmtId.toUsize()].firstTok
     for bi in 0..bindExprs.len() {
         const exprId = bindExprs.asSlice()[bi]
-        const e = lowerExprNode(inout m, inout c, inout interner, exprId, NO_TY, true, mv)
+        const e = hook.expr(inout m, inout c, inout interner, exprId, NO_TY, true, mv, inout hook)
         if e.v == NO_VAL || e.ty == NO_TY {
             return badE()
         }
@@ -6795,7 +6796,7 @@ func lowerLockNode(
         }
         ordT.push(0)
         ordT.push(1)
-        const tailT = lowerLockArmBody(inout m, inout c, inout interner, ordT, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+        const tailT = lowerLockArmBody(inout m, inout c, inout interner, ordT, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv, hook)
         setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
         bindRestore(inout c, scope0)
         endRegion(inout c)
@@ -6807,7 +6808,7 @@ func lowerLockNode(
         }
         ordE.push(1)
         ordE.push(0)
-        const _tailE = lowerLockArmBody(inout m, inout c, inout interner, ordE, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+        const _tailE = lowerLockArmBody(inout m, inout c, inout interner, ordE, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv, hook)
         setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
         bindRestore(inout c, scope0)
         endRegion(inout c)
@@ -6826,7 +6827,7 @@ func lowerLockNode(
         ordAll.push(i.toU32())
     }
     const scope1 = bindScope(c)
-    const tail1 = lowerLockArmBody(inout m, inout c, inout interner, ordAll, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv)
+    const tail1 = lowerLockArmBody(inout m, inout c, inout interner, ordAll, handles, valuePtrs, bindNames, bindTys, bindPtrTys, blockId, want, mv, hook)
     bindRestore(inout c, scope1)
     return tail1
 }
@@ -7938,7 +7939,7 @@ export func kirStringFromSlice(
 // field-default stores: a str slice flowing into a String field
 // is materialized through String.fromStr; anything else passes
 // through unchanged.
-export func kirAggregateSource(
+export func kirAggregateSourceImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
@@ -8862,8 +8863,8 @@ func emitFxDiagCall(
     inout interner: Interner,
     argListId: u32,
     isDbg: bool,
-    mv: ModView
-) ! Alloc {
+    mv: ModView,
+    inout hook: poly<LowerHook>) ! Alloc {
     let a0 = if argListId != NO_NODE {
         firstChildOf(mv.nodes, argListId)
     } else {
@@ -8888,7 +8889,7 @@ func emitFxDiagCall(
     let msgPtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
     let msgLen: u32 = zeroOf(inout m, inout c, usizeOf(c))
     if a0v != NO_NODE {
-        let me = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
+        let me = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
         if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
             msgPtr = slicePtr(inout m, inout c, me.v)
             msgLen = sliceLen(inout m, inout c, me.v)
@@ -8901,7 +8902,7 @@ func emitFxDiagCall(
     }
     let valV: u32 = zeroOf(inout m, inout c, valTy)
     if a1v != NO_NODE {
-        let ve = lowerExprNode(inout m, inout c, inout interner, a1v, valTy, true, mv)
+        let ve = hook.expr(inout m, inout c, inout interner, a1v, valTy, true, mv, inout hook)
         let vc = coerce(inout m, inout c, ve, valTy)
         valV = vc.v
     }
@@ -8951,7 +8952,7 @@ func lowerTrapBuiltin(
     inout interner: Interner,
     name: Str,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let a0 = if argListId != NO_NODE {
         firstChildOf(mv.nodes, argListId)
     } else {
@@ -8976,7 +8977,7 @@ func lowerTrapBuiltin(
     // nodes in release builds (KOR_RELEASE=1 at compile time).
     if strEq(name, "dbg") {
         if !envIsSet("KOR_RELEASE") {
-            emitFxDiagCall(inout m, inout c, inout interner, argListId, true, mv)
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, true, mv, hook)
         }
         return valE(voidOf(c), c.types.voidVal)
     }
@@ -8984,7 +8985,7 @@ func lowerTrapBuiltin(
         let msgPtr: u32 = NO_VAL
         let msgLen: u32 = NO_VAL
         if a0v != NO_NODE {
-            let mvE = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
+            let mvE = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
             if mvE.v != NO_VAL && typeTagOf(m, mvE.ty) == KTY_SLICE {
                 msgPtr = slicePtr(inout m, inout c, mvE.v)
                 msgLen = sliceLen(inout m, inout c, mvE.v)
@@ -9003,12 +9004,12 @@ func lowerTrapBuiltin(
         if a0v == NO_NODE {
             return valE(voidOf(c), c.types.voidVal)
         }
-        let ce = lowerExprNode(inout m, inout c, inout interner, a0v, boolOf(c), true, mv)
+        let ce = hook.expr(inout m, inout c, inout interner, a0v, boolOf(c), true, mv, inout hook)
         let cv = coerce(inout m, inout c, ce, boolOf(c))
         let msgPtr2: u32 = NO_VAL
         let msgLen2: u32 = NO_VAL
         if strEq(name, "assertMsg") && a1v != NO_NODE {
-            let me = lowerExprNode(inout m, inout c, inout interner, a1v, NO_TY, true, mv)
+            let me = hook.expr(inout m, inout c, inout interner, a1v, NO_TY, true, mv, inout hook)
             if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
                 msgPtr2 = slicePtr(inout m, inout c, me.v)
                 msgLen2 = sliceLen(inout m, inout c, me.v)
@@ -9024,8 +9025,8 @@ func lowerTrapBuiltin(
     }
     // expectEq(actual, expected): scalar equality or a no-op.
     if a0v != NO_NODE && a1v != NO_NODE {
-        let ea = lowerExprNode(inout m, inout c, inout interner, a0v, NO_TY, true, mv)
-        let eb = lowerExprNode(inout m, inout c, inout interner, a1v, NO_TY, true, mv)
+        let ea = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
+        let eb = hook.expr(inout m, inout c, inout interner, a1v, NO_TY, true, mv, inout hook)
         if ea.ty != NO_TY && ea.v != NO_VAL && eb.v != NO_VAL && !isAggregateKir(m, ea.ty) && typeTagOf(m, ea.ty) != KTY_SLICE && typeTagOf(m, ea.ty) != KTY_OPTION && typeTagOf(m, ea.ty) != KTY_RESULT {
             let bv = coerce(inout m, inout c, eb, ea.ty)
             let eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ea.v, bv)
@@ -9240,7 +9241,7 @@ func lowerCallNode(
     inout interner: Interner,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
     if c.symbols.atomicFenceSym == 0xFFFFFFFF {
         c.symbols.atomicFenceSym = interner.intern("atomicFence")
@@ -9268,7 +9269,7 @@ func lowerCallNode(
             c.symbols.clearSym = interner.intern("clear")
         }
         if callee.sym == c.symbols.superSym {
-            return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv)
+            return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv, hook)
         }
         let gateMask: u32 = 0
         let tag: u32 = NO_TY
@@ -9391,7 +9392,7 @@ func lowerCallNode(
             if ownerA != NO_ITEM && ownerA.toUsize() < c.module.items.len {
                 const ownerItemA = c.module.items[ownerA.toUsize()]
                 if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[ownerItemA.modIdx.toUsize()].modSym), "sys.sync") {
-                    return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+                    return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
                 }
             }
         }
@@ -9400,14 +9401,14 @@ func lowerCallNode(
         // the member-name prefilter is the whole gate.
         const simdish = (gateMask & CG_SIMD) != 0
         if simdish && c.module.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.module.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
-            return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+            return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
         }
         // Sprint 36: `str`/`Str` builtin method intercepts. The KIR
         // receiver type is a u8 slice for both, so the tag + element
         // check plus the member-name prefilter is the whole gate.
         const strish = (gateMask & CG_STR) != 0
         if strish && recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_SLICE && sliceElemOf(m, recvTyA) == u8Of(c) {
-            return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv)
+            return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
         }
         // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams
         // the interpolation into the receiver (zero allocation) instead
@@ -9428,7 +9429,7 @@ func lowerCallNode(
                 let wNode = c.types.pool.get(callee.placeId)
                 let wbItem = methodItemOf(c, wNode.data, interner.intern("writeBytes"))
                 if wPtr != NO_VAL && callee.placeId != TY_NONE && wNode.data != NO_ITEM && wbItem != NO_ITEM {
-                    lowerFmtStringNode(inout m, inout c, inout interner, aIds.asSlice()[0], wPtr, callee.placeId, mv)
+                    lowerFmtStringNode(inout m, inout c, inout interner, aIds.asSlice()[0], wPtr, callee.placeId, mv, hook)
                     return valE(voidOf(c), c.types.voidVal)
                 }
             }
@@ -9446,7 +9447,7 @@ func lowerCallNode(
                     }
                     simdArgIds(mv, argListId, inout aIds3)
                     if aIds3.len() > 0 {
-                        let sinkE = lowerExprNode(inout m, inout c, inout interner, aIds3.asSlice()[0], NO_TY, true, mv)
+                        let sinkE = hook.expr(inout m, inout c, inout interner, aIds3.asSlice()[0], NO_TY, true, mv, inout hook)
                         let wPtr3 = if sinkE.ptr != NO_VAL { sinkE.ptr } else { sinkE.v }
                         let wTy3: u32 = sinkE.placeId
                         if wTy3 == TY_NONE {
@@ -9560,7 +9561,7 @@ func lowerCallNode(
                         }
                         simdArgIds(mv, argListId, inout aIds4)
                         if aIds4.len() > 0 {
-                            let srcE = lowerExprNode(inout m, inout c, inout interner, aIds4.asSlice()[0], NO_TY, true, mv)
+                            let srcE = hook.expr(inout m, inout c, inout interner, aIds4.asSlice()[0], NO_TY, true, mv, inout hook)
                             let srcValR = if srcE.ptr != NO_VAL {
                                 memLoad(inout m, inout c, srcE.ptr, srcE.ty)
                             } else {
@@ -9591,7 +9592,7 @@ func lowerCallNode(
                         }
                         simdArgIds(mv, argListId, inout aIds5)
                         if aIds5.len() > 0 {
-                            let rdrE = lowerExprNode(inout m, inout c, inout interner, aIds5.asSlice()[0], NO_TY, true, mv)
+                            let rdrE = hook.expr(inout m, inout c, inout interner, aIds5.asSlice()[0], NO_TY, true, mv, inout hook)
                             readerPtrR = if rdrE.ptr != NO_VAL { rdrE.ptr } else { rdrE.v }
                         }
                     }
@@ -9634,7 +9635,7 @@ func lowerCallNode(
             if tItem != NO_ITEM && tItem.toUsize() < c.module.items.len {
                 const tIt = c.module.items[tItem.toUsize()]
                 if tIt.nameSym == interner.intern("Thread") && tIt.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[tIt.modIdx.toUsize()].modSym), "sys.sync") {
-                    return lowerThreadSpawnNode(inout m, inout c, inout interner, argListId, want, mv)
+                    return lowerThreadSpawnNode(inout m, inout c, inout interner, argListId, want, mv, hook)
                 }
             }
         }
@@ -9651,7 +9652,7 @@ func lowerCallNode(
                         NONE_MONO,
                         callee,
                         argListId,
-                        want, mv, false)
+                        want, mv, false, hook)
                 }
             }
         }
@@ -9669,7 +9670,7 @@ func lowerCallNode(
                     inout interner,
                     en,
                     callee.member,
-                    argListId, mv)
+                    argListId, mv, hook)
             }
         }
         let ownerMono = NONE_MONO
@@ -9723,14 +9724,14 @@ func lowerCallNode(
         // raw, and the handle is registered on the scope through its
         // __pushHandle method so joinAll/cancel can reach it.
         if callee.member != 0 && callee.member == c.symbols.spawnSym && owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("TaskScope") && c.module.items[owner.toUsize()].modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[c.module.items[owner.toUsize()].modIdx.toUsize()].modSym), "sys.sync") {
-            return lowerScopeSpawnNode(inout m, inout c, inout interner, callee, owner, argListId, mv)
+            return lowerScopeSpawnNode(inout m, inout c, inout interner, callee, owner, argListId, mv, hook)
         }
         // Sprint 47: `diag.warn` / `diag.warnOnce` on the `diag` pseudo-module
         // (no method item exists, so intercept before the NO_ITEM fallback).
         if callee.sym != 0 && callee.sym == c.symbols.diagSym {
             const memName = interner.resolve(callee.member)
             if strEq(memName, "warn") || strEq(memName, "warnOnce") {
-                emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv)
+                emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv, hook)
                 return valE(voidOf(c), c.types.voidVal)
             }
         }
@@ -9761,7 +9762,7 @@ func lowerCallNode(
                 mitem,
                 monoMIdx,
                 argListId,
-                want, mv)
+                want, mv, hook)
         }
         if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == c.symbols.polyListSym && callee.member == c.symbols.clearSym {
             const recvP = if callee.ptr != NO_VAL {
@@ -9778,14 +9779,14 @@ func lowerCallNode(
             return valE(voidOf(c), c.types.voidVal)
         }
         if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].kind == HirItemKind.Interface {
-            return finishPolyCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, owner, mv)
+            return finishPolyCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, owner, mv, hook)
         }
         let slotIdxV = c.module.items[mitem.toUsize()].vtableSlotIdx
         if slotIdxV != NO_ITEM && owner != NO_ITEM && owner.toUsize() < c.module.items.len {
             let oMods = c.module.items[owner.toUsize()].classMods
             if (oMods & MOD_OPEN) != 0 || (oMods & MOD_SEALED) != 0 {
                 if needsVptrHeader(c, owner) && kirStructHasHeader(inout m, inout c, owner) {
-                    return finishVirtualCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, slotIdxV, owner, mv)
+                    return finishVirtualCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, slotIdxV, owner, mv, hook)
                 }
             }
         }
@@ -9797,7 +9798,7 @@ func lowerCallNode(
             monoMIdx,
             callee,
             argListId,
-            want, mv, false)
+            want, mv, false, hook)
     }
     if callee.sym != 0 && callee.member == 0 {
         const ti = findTypeItem(c, callee.sym)
@@ -9807,7 +9808,7 @@ func lowerCallNode(
                 inout c,
                 inout interner,
                 ti,
-                argListId, mv)
+                argListId, mv, hook)
         }
         if ti != NO_ITEM && (c.module.items[ti.toUsize()].kind == HirItemKind.Class || c.module.items[ti.toUsize()].kind == HirItemKind.LinearClass) {
             const initItem = methodItemOf(c, ti, interner.intern("__init"))
@@ -9849,7 +9850,7 @@ func lowerCallNode(
                     initItem,
                     monoMIdx2,
                     argListId,
-                    want, mv)
+                    want, mv, hook)
             }
         }
     }
@@ -9860,7 +9861,7 @@ func lowerCallNode(
             inout interner,
             callee,
             argListId,
-            want, mv)
+            want, mv, hook)
         if intr.ty != NO_TY || intr.v != NO_VAL {
             return intr
         }
@@ -9868,7 +9869,7 @@ func lowerCallNode(
     if callee.sym != 0 && callee.member == 0 && callee.placeId != TY_NONE && callee.placeId.toUsize() < c.types.pool.nodes.len() {
         let pn = c.types.pool.get(callee.placeId)
         if pn.kind == TyKind.Closure {
-            return lowerDirectClosureCall(inout m, inout c, inout interner, pn.data, callee, argListId, want, mv)
+            return lowerDirectClosureCall(inout m, inout c, inout interner, pn.data, callee, argListId, want, mv, hook)
         }
     }
     if callee.sym != 0 && callee.member == 0 && c.poly.hofActive && c.slots.curItem.toUsize() < c.module.items.len {
@@ -9877,7 +9878,7 @@ func lowerCallNode(
             if c.module.sparams[curIt.paramStart + pj2].nameSym == callee.sym {
                 for hi in 0..c.poly.hofParamIdx.len() {
                     if c.poly.hofParamIdx.asSlice()[hi] == pj2.toU32() {
-                        return lowerHofParamCall(inout m, inout c, inout interner, hi, callee, argListId, want, mv)
+                        return lowerHofParamCall(inout m, inout c, inout interner, hi, callee, argListId, want, mv, hook)
                     }
                 }
             }
@@ -9889,13 +9890,13 @@ func lowerCallNode(
             if argListId != NO_NODE {
                 let argId = firstChildOf(mv.nodes, argListId)
                 while argId != NO_NODE {
-                    const _ = lowerExprNode(
+                    const _ = hook.expr(
                         inout m,
                         inout c,
                         inout interner,
                         argValueOf(mv.nodes, argId),
                         NO_TY,
-                        true, mv)
+                        true, mv, inout hook)
                     argId = nextSiblingOf(mv.nodes, argId)
                 }
             }
@@ -9909,7 +9910,7 @@ func lowerCallNode(
         if callee.sym != 0 {
             let tname = interner.resolve(callee.sym)
             if strEq(tname, "assert") || strEq(tname, "assertMsg") || strEq(tname, "panic") || strEq(tname, "expectEq") || strEq(tname, "dbg") {
-                return lowerTrapBuiltin(inout m, inout c, inout interner, tname, argListId, want, mv)
+                return lowerTrapBuiltin(inout m, inout c, inout interner, tname, argListId, want, mv, hook)
             }
         }
         return valE(want, zeroOf(inout m, inout c, want))
@@ -9931,7 +9932,7 @@ func lowerCallNode(
         freeMonoMIdx,
         callee,
         argListId,
-        want, mv, false)
+        want, mv, false, hook)
 }
 
 func cloIdOfNode(c: LCtx, nodeId: u32): u32 {
@@ -10005,7 +10006,7 @@ func lowerDirectClosureCall(
     cloId: u32,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let idx = cloId.toUsize()
     let lam = cloLambdaOf(c, cloId)
     if lam == NO_VAL || idx >= c.poly.cloRetTy.len {
@@ -10056,7 +10057,7 @@ func lowerDirectClosureCall(
             valueTyKir(inout m, inout c, pty, 0)
         }
         if pj < argVals.len() {
-            let a = lowerExprNode(inout m, inout c, inout interner, argVals.asSlice()[pj], hint, true, mv)
+            let a = hook.expr(inout m, inout c, inout interner, argVals.asSlice()[pj], hint, true, mv, inout hook)
             if modeRaw == 1 {
                 vals.push(if a.ptr != NO_VAL {
                         a.ptr
@@ -10097,7 +10098,7 @@ func lowerHofParamCall(
     substRow: usize,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let targetLam = c.poly.hofTargetLam.asSlice()[substRow]
     let kind = c.poly.hofKind.asSlice()[substRow]
     if targetLam == NO_VAL {
@@ -10169,7 +10170,7 @@ func lowerHofParamCall(
         let pty = c.types.pool.fnParamAt(fnTy, pj2)
         let hint = valueTyKir(inout m, inout c, pty, 0)
         if pj2 < argVals.len() {
-            let a = lowerExprNode(inout m, inout c, inout interner, argVals.asSlice()[pj2], hint, true, mv)
+            let a = hook.expr(inout m, inout c, inout interner, argVals.asSlice()[pj2], hint, true, mv, inout hook)
             vals.push(coerce(inout m, inout c, a, hint))
         } else {
             vals.push(zeroOf(inout m, inout c, hint))
@@ -10745,8 +10746,8 @@ func finishInlinePolyCallNode(
     want: u32,
     owner: u32,
     polyTy: TyId,
-    mv: ModView
-): EVal ! Alloc {
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal ! Alloc {
     let argVals = List<u32>.new()
     defer {
         (move argVals).free()
@@ -10767,7 +10768,7 @@ func finishInlinePolyCallNode(
         inout argTys,
         inout argCount,
         mv
-    )
+    , hook)
     if argCount != paramCountOf(c, item) {
         return valE(want, zeroOf(inout m, inout c, want))
     }
@@ -10897,7 +10898,7 @@ func finishPolyCallNode(
     callee: EVal,
     argListId: u32,
     want: u32,
-    owner: u32, mv: ModView): EVal ! Alloc {
+    owner: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if callee.placeId != TY_NONE && callee.placeId.toUsize() < c.types.pool.nodes.len() {
         const pinl = c.types.pool.get(callee.placeId)
         if pinl.kind == .Poly && pinl.inlineCap > 0 {
@@ -10913,7 +10914,7 @@ func finishPolyCallNode(
                 owner,
                 callee.placeId,
                 mv
-            )
+            , hook)
         }
     }
     let wantLambda = lambdaOf(c, item)
@@ -10944,7 +10945,7 @@ func finishPolyCallNode(
         sig = buildIfaceDeclSig(inout m, inout c, item, itemThisTy, polyTy, inout sretStruct)
     }
     if sig == NO_TY || itemThisTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let fatPtr = if callee.ptr != NO_VAL {
         callee.ptr
@@ -10952,24 +10953,24 @@ func finishPolyCallNode(
         callee.v
     }
     if fatPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let fatTy = pointeeOf(m, valueType(m, fatPtr))
     let dataTyF = fieldTypeAt(m, fatTy, 0)
     let vtTyF = fieldTypeAt(m, fatTy, 1)
     let slotIdxP = ifaceMethodIndex(c, owner, item)
     if dataTyF == NO_TY || vtTyF == NO_TY || slotIdxP == NO_ITEM {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let vtStructTy = polyVTableStructTyOf(inout m, inout c, inout interner, owner)
     let fnPtrTy = fieldTypeAt(m, vtStructTy, 3 + slotIdxP)
     if vtStructTy == NO_TY || fnPtrTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let dataPtr = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 0, true), dataTyF)
     let recv = castPtr(inout m, inout c, dataPtr, itemThisTy)
     if recv == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let sretSlot = if sretStruct != NO_TY {
         stackSlot(inout m, inout c, sretStruct)
@@ -10979,11 +10980,11 @@ func finishPolyCallNode(
     let vtVal = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 1, true), vtTyF)
     let vtCasted = castPtr(inout m, inout c, vtVal, internPtr(inout m, vtStructTy, false))
     if vtCasted == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let slotPtr = fieldPtrRaw(inout m, inout c, vtCasted, 3 + slotIdxP, false)
     if slotPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let fnPtr = memLoad(inout m, inout c, slotPtr, fnPtrTy)
     let vals = List<u32>.new()
@@ -10999,7 +11000,7 @@ func finishPolyCallNode(
     defer {
         (move argTys).free()
     }
-    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv)
+    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv, hook)
     if argCount != paramCountOf(c, item) {
         return valE(want, zeroOf(inout m, inout c, want))
     }
@@ -11088,7 +11089,7 @@ func finishVirtualCallNode(
     argListId: u32,
     want: u32,
     slotIdx: u32,
-    owner: u32, mv: ModView): EVal ! Alloc {
+    owner: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let wantLambda = lambdaOf(c, item)
     let sretStruct = sretOf(c, item)
     let itemThisTy = thisOf(c, item)
@@ -11099,11 +11100,11 @@ func finishVirtualCallNode(
         itemThisTy = mm.kirThisTy
     }
     if wantLambda == NO_VAL || itemThisTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let sig = lambdaSigOf(inout m, wantLambda)
     if sig == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let recv0 = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_PTR {
         callee.v
@@ -11113,21 +11114,21 @@ func finishVirtualCallNode(
         callee.v
     }
     if recv0 == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let vtStructTy = vtableStructTyOf(inout m, inout c, inout interner, owner)
     let ownerStructTy = pointeeOf(m, itemThisTy)
     if vtStructTy == NO_TY || ownerStructTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let hdrTy = fieldTypeAt(m, ownerStructTy, 0)
     let fnPtrTy = fieldTypeAt(m, vtStructTy, 3 + slotIdx)
     if hdrTy == NO_TY || fnPtrTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let recv = castPtr(inout m, inout c, recv0, itemThisTy)
     if recv == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let sretSlot = if sretStruct != NO_TY {
         stackSlot(inout m, inout c, sretStruct)
@@ -11136,16 +11137,16 @@ func finishVirtualCallNode(
     }
     let hp = headerPtr(inout m, inout c, recv)
     if hp == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let vtVal = memLoad(inout m, inout c, hp, hdrTy)
     let vtCasted = castPtr(inout m, inout c, vtVal, internPtr(inout m, vtStructTy, false))
     if vtCasted == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let slotPtr = fieldPtrRaw(inout m, inout c, vtCasted, 3 + slotIdx, false)
     if slotPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false)
+        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
     }
     let fnPtr = memLoad(inout m, inout c, slotPtr, fnPtrTy)
     let vals = List<u32>.new()
@@ -11161,7 +11162,7 @@ func finishVirtualCallNode(
     defer {
         (move argTys).free()
     }
-    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv)
+    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv, hook)
     if argCount != paramCountOf(c, item) {
         return valE(want, zeroOf(inout m, inout c, want))
     }
@@ -11231,13 +11232,13 @@ func finishItemCallNode(
     monoMIdx: u32,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView, tailMode: bool): EVal ! Alloc {
+    want: u32, mv: ModView, tailMode: bool, inout hook: poly<LowerHook>): EVal ! Alloc {
     // Sprint 46: diag.warn / diag.warnOnce builtins (member calls on
     // the `diag` pseudo-module); lowered straight to the ring sink.
     if callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag") {
         let memName = interner.resolve(callee.member)
         if strEq(memName, "warn") || strEq(memName, "warnOnce") {
-            emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv)
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv, hook)
             return valE(voidOf(c), c.types.voidVal)
         }
     }
@@ -11461,7 +11462,7 @@ func finishItemCallNode(
         argListId,
         inout vals,
         inout argTys,
-        inout argCount, mv)
+        inout argCount, mv, hook)
     if wantLambda == NO_VAL && c.types.activeSubst.len() == 0 && item.toUsize() < c.module.items.len {
         const genItem = c.module.items[item.toUsize()]
         if genItem.genericCount > 0 && genItem.ownerItemIdx == NO_ITEM {
@@ -11553,7 +11554,7 @@ func finishItemCallNode(
         return valE(want, zeroOf(inout m, inout c, want))
     }
     if tailMode {
-        becomeCleanupAll(inout m, inout c, inout interner, mv)
+        becomeCleanupAll(inout m, inout c, inout interner, mv, hook)
         vals.push(c.flow.state)
         const tn = emitTailCall(inout m, inout c, wantLambda, vals, retTy)
         c.flow.state = valOf(inout m, tn, 1)
@@ -11615,7 +11616,7 @@ func finishItemCallNode(
     return out
 }
 
-export func callFieldDefaultGetter(
+export func callFieldDefaultGetterImpl(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
@@ -11706,17 +11707,17 @@ func defaultValueForParam(
     item: u32,
     monoMIdx: u32,
     paramIdx: usize,
-    hintTy: u32, mv: ModView): EVal ! Alloc {
+    hintTy: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let it = c.module.items[item.toUsize()]
     let prm = c.module.sparams[it.paramStart + paramIdx]
     if monoMIdx != NONE_MONO || prm.defaultExprModIdx == c.module.modIdx {
-        return lowerExprNode(
+        return hook.expr(
             inout m,
             inout c,
             inout interner,
             prm.defaultExprNode,
             hintTy,
-            true, mv)
+            true, mv, inout hook)
     }
     let lam = paramDefaultLambdaOf(c, (it.paramStart + paramIdx).toU32())
     if lam == NO_VAL {
@@ -11794,7 +11795,7 @@ func collectArgsCountedNode(
     argListId: u32,
     inout vals: List<u32>,
     inout argTys: List<u32>,
-    inout argCount: usize, mv: ModView) ! Alloc {
+    inout argCount: usize, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     let itemIdx = item.toUsize()
     if itemIdx >= c.module.items.len {
         return
@@ -11877,13 +11878,13 @@ func collectArgsCountedNode(
                         if enumItemOfTy(c, hintSema) != NO_ITEM {
                             c.flow.declHint = hintSema
                         }
-                        let a = lowerExprNode(
+                        let a = hook.expr(
                             inout m,
                             inout c,
                             inout interner,
                             argNodeId,
                             hintTy,
-                            true, mv)
+                            true, mv, inout hook)
                         c.flow.declHint = savedHint
                         slot.val = a
                         const _s2 = slots.set(pj, slot)
@@ -11953,7 +11954,7 @@ func collectArgsCountedNode(
                     item,
                     monoMIdx,
                     j,
-                    hintTy, mv)
+                    hintTy, mv, hook)
                 if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
                     vals.push(da.v)
                 } else {
@@ -12085,13 +12086,13 @@ func collectArgsCountedNode(
         if enumItemOfTy(c, hintSema) != NO_ITEM {
             c.flow.declHint = hintSema
         }
-        let a = lowerExprNode(
+        let a = hook.expr(
             inout m,
             inout c,
             inout interner,
             providedVals.asSlice()[ai],
             hintTy,
-            true, mv)
+            true, mv, inout hook)
         c.flow.declHint = savedHint
         let _ = slotVals.set(pj.toUsize(), a)
         if paramIsMove(c, item, pj.toUsize()) {
@@ -12154,7 +12155,7 @@ func collectArgsCountedNode(
                 item,
                 monoMIdx,
                 j,
-                hintTy, mv)
+                hintTy, mv, hook)
             if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
                 vals.push(da.v)
             } else {
@@ -12171,7 +12172,7 @@ func lowerIntrinsicCallNode(
     inout interner: Interner,
     callee: EVal,
     argListId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const name = interner.resolve(callee.sym)
     if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd') {
         return badE()
@@ -12215,13 +12216,13 @@ func lowerIntrinsicCallNode(
     if argListId != NO_NODE {
         let argId = firstChildOf(mv.nodes, argListId)
         while argId != NO_NODE {
-            args.push(lowerExprNode(
+            args.push(hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 argValueOf(mv.nodes, argId),
                 NO_TY,
-                true, mv))
+                true, mv, inout hook))
             argId = nextSiblingOf(mv.nodes, argId)
         }
     }
@@ -12424,7 +12425,7 @@ func lowerVariantConstructNode(
     inout interner: Interner,
     enumItem: u32,
     variantSym: u32,
-    argListId: u32, mv: ModView): EVal ! Alloc {
+    argListId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const variant = enumVariantTag(c, enumItem, variantSym)
     if variant == 0xFFFFFFFF {
         return badE()
@@ -12454,13 +12455,13 @@ func lowerVariantConstructNode(
             } else {
                 NO_TY
             }
-            const a = lowerExprNode(
+            const a = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 argValueOf(mv.nodes, argId),
                 hint,
-                true, mv)
+                true, mv, inout hook)
             if argIdx < fieldCount {
                 const fIdx = fieldBase + argIdx + 1
                 const fTy = fieldTypeAt(m, structTy, fIdx)
@@ -12492,19 +12493,19 @@ func lowerUnitConstructNode(
     inout c: LCtx,
     inout interner: Interner,
     unitItem: u32,
-    argListId: u32, mv: ModView): EVal ! Alloc {
+    argListId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const bt = unitBackingOf(inout m, inout c, unitItem)
     let arg = badE()
     if argListId != NO_NODE {
         let argId = firstChildOf(mv.nodes, argListId)
         while argId != NO_NODE {
-            const a = lowerExprNode(
+            const a = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 argValueOf(mv.nodes, argId),
                 bt,
-                true, mv)
+                true, mv, inout hook)
             if arg.v == NO_VAL {
                 arg = a
             }
@@ -12562,7 +12563,7 @@ func runLoopBodyNode(
     cont: u32,
     lbl: u32,
     valSlot: u32,
-    valTy: u32, mv: ModView) ! Alloc {
+    valTy: u32, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     const savedRet = c.flow.mayReturn
     const savedBrk = c.flow.mayBreak
     const savedCont = c.flow.mayContinue
@@ -12580,21 +12581,21 @@ func runLoopBodyNode(
     const scope = bindScope(c)
     loopPushEx(inout c, brk, cont, lbl, valSlot, valTy)
     if mv.nodes[bodyId.toUsize()].kind == NodeKind.Block {
-        const _ = lowerBlockNode(
+        const _ = hook.block(
             inout m,
             inout c,
             inout interner,
             bodyId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     } else {
-        const _ = lowerStmtNode(
+        const _ = hook.stmt(
             inout m,
             inout c,
             inout interner,
             bodyId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     }
     loopPop(inout c)
     bindRestore(inout c, scope)
@@ -12610,8 +12611,8 @@ func lowerWhileNode(
     inout interner: Interner,
     nodeId: u32,
     bareLoop: bool,
-    want: u32, mv: ModView): EVal ! Alloc {
-    ensureRetFlag(inout m, inout c)
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    ensureRetFlagImpl(inout m, inout c)
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     let valTy: u32 = want
@@ -12642,7 +12643,7 @@ func lowerWhileNode(
                 cont,
                 lblSym,
                 valSlot,
-                valTy, mv)
+                valTy, mv, hook)
         }
         const bareNext = loopContinue(inout m, inout c, brk, NO_VAL)
         setResults2(inout m, bodyReg, c.flow.state, bareNext)
@@ -12650,13 +12651,13 @@ func lowerWhileNode(
         const condId = firstChildOf(mv.nodes, nodeId)
         let condE = badE()
         if condId != NO_NODE {
-            condE = lowerExprNode(
+            condE = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 condId,
                 boolOf(c),
-                true, mv)
+                true, mv, inout hook)
         }
         const cond = coerce(inout m, inout c, condE, boolOf(c))
         const st0 = c.flow.state
@@ -12675,7 +12676,7 @@ func lowerWhileNode(
                 cont,
                 lblSym,
                 valSlot,
-                valTy, mv)
+                valTy, mv, hook)
             elseId = nextSiblingOf(mv.nodes, bodyId)
         }
         const snapThen = ownedStateSnapshot(inout c)
@@ -12712,13 +12713,13 @@ func lowerWhileNode(
     endRegion(inout c)
     c.flow.state = st1
     let elseReg3 = beginStateRegion(inout m, inout c)
-    let ev3 = lowerBlockNode(
+    let ev3 = hook.block(
         inout m,
         inout c,
         inout interner,
         elseId,
         valTy,
-        true, mv)
+        true, mv, inout hook)
     let evc = coerce(inout m, inout c, ev3, valTy)
     setResults2(inout m, elseReg3, evc, c.flow.state)
     bindRestore(inout c, scope1)
@@ -12748,13 +12749,13 @@ func exitCbWithSig(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    sigVal: u32, mv: ModView): EVal ! Alloc {
+    sigVal: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     c.flow.mayReturn = true
-    emitDefers(inout m, inout c, inout interner, 0, false, mv)
+    emitDefers(inout m, inout c, inout interner, 0, false, mv, hook)
     if c.owned.ownedCount > 0 {
         emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
     }
-    ensureRetFlag(inout m, inout c)
+    ensureRetFlagImpl(inout m, inout c)
     ensureRetValue(inout m, inout c)
     if c.flow.retVal != NO_SLOT {
         slotStoreE(inout m, inout c, retVal(c), valE(i32Of(c), sigVal))
@@ -12841,7 +12842,7 @@ func lowerForIterNode(
     iterId: u32,
     bodyId: u32,
     item: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let it = c.module.items[item.toUsize()]
     let calleeId = firstChildOf(mv.nodes, iterId)
     let argListId = if calleeId != NO_NODE {
@@ -12850,7 +12851,7 @@ func lowerForIterNode(
         NO_NODE
     }
     let calleeE = if calleeId != NO_NODE {
-        lowerExprNode(inout m, inout c, inout interner, calleeId, NO_TY, true, mv)
+        hook.expr(inout m, inout c, inout interner, calleeId, NO_TY, true, mv, inout hook)
     } else {
         badE()
     }
@@ -13152,7 +13153,7 @@ func lowerForIterNode(
     c.poly.iterPendBodyLam.push(bodyLam)
     c.poly.iterPendCtxTy.push(ctxTy)
     c.poly.iterPendErrField.push(errFieldIdx)
-    ensureRetFlag(inout m, inout c)
+    ensureRetFlagImpl(inout m, inout c)
     ensureRetValue(inout m, inout c)
     if c.defers.errTy != NO_TY {
         ensureErrSlots(inout m, inout c)
@@ -13219,7 +13220,7 @@ func lowerForIterNode(
         argListId,
         inout vals,
         inout argTys2,
-        inout argCount2, mv)
+        inout argCount2, mv, hook)
     vals.push(ctxSlotVal)
     vals.push(c.flow.state)
     let n = callRet(inout m, inout c, specLam, vals, i32Of(c))
@@ -13270,13 +13271,13 @@ func lowerForIterNode(
     let scopeE = bindScope(c)
     if want == NO_TY {
         let thenE = beginStateRegion(inout m, inout c)
-        let _evE = lowerBlockNode(
+        let _evE = hook.block(
             inout m,
             inout c,
             inout interner,
             elseIdIt,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
         setResults2(inout m, thenE, c.types.voidVal, c.flow.state)
         bindRestore(inout c, scopeE)
         endRegion(inout c)
@@ -13292,13 +13293,13 @@ func lowerForIterNode(
         return badE()
     }
     let thenE2 = beginStateRegion(inout m, inout c)
-    let evE2 = lowerBlockNode(
+    let evE2 = hook.block(
         inout m,
         inout c,
         inout interner,
         elseIdIt,
         want,
-        true, mv)
+        true, mv, inout hook)
     let evcE = coerce(inout m, inout c, evE2, want)
     setResults2(inout m, thenE2, evcE, c.flow.state)
     bindRestore(inout c, scopeE)
@@ -13327,7 +13328,7 @@ func lowerForNode(
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     let nameSym: u32 = 0
     let ti = node.firstTok + 1
@@ -13367,20 +13368,20 @@ func lowerForNode(
                     }
                     scanTi += 1
                 }
-                return lowerForIterNode(inout m, inout c, inout interner, nodeId, nameSym, forInout2, iterId, bodyId, iterItem, want, mv)
+                return lowerForIterNode(inout m, inout c, inout interner, nodeId, nameSym, forInout2, iterId, bodyId, iterItem, want, mv, hook)
             }
         }
     }
     let preStart = badE()
     let havePreStart = false
     if mv.nodes[iterId.toUsize()].kind != NodeKind.RangeExpr {
-        const collE = lowerExprNode(
+        const collE = hook.expr(
             inout m,
             inout c,
             inout interner,
             iterId,
             NO_TY,
-            true, mv)
+            true, mv, inout hook)
         let collectionOk = false
         const ctag = typeTagOf(m, collE.ty)
         if ctag == KTY_SLICE || ctag == KTY_ARRAY {
@@ -13423,7 +13424,7 @@ func lowerForNode(
                 collE,
                 bodyId,
                 elseId,
-                want, mv)
+                want, mv, hook)
         }
         preStart = collE
         havePreStart = true
@@ -13450,34 +13451,34 @@ func lowerForNode(
             }
         }
         if startId != NO_NODE {
-            start = lowerExprNode(
+            start = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 startId,
                 NO_TY,
-                true, mv)
+                true, mv, inout hook)
         }
         if endId != NO_NODE {
-            endE = lowerExprNode(
+            endE = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 endId,
                 operandHint(start),
-                true, mv)
+                true, mv, inout hook)
         }
     } else {
         if havePreStart {
             start = preStart
         } else {
-            start = lowerExprNode(
+            start = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 iterId,
                 NO_TY,
-                true, mv)
+                true, mv, inout hook)
         }
     }
     let loopTy = NO_TY
@@ -13493,7 +13494,7 @@ func lowerForNode(
     }
     const startV = coerce(inout m, inout c, start, loopTy)
     const endV = coerce(inout m, inout c, endE, loopTy)
-    ensureRetFlag(inout m, inout c)
+    ensureRetFlagImpl(inout m, inout c)
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     let valTyF: u32 = want
@@ -13549,7 +13550,7 @@ func lowerForNode(
             cont,
             lblSymF,
             valSlotF,
-            valTyF, mv)
+            valTyF, mv, hook)
     }
     const snapThen = ownedStateSnapshot(inout c)
     setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
@@ -13600,13 +13601,13 @@ func lowerForNode(
     endRegion(inout c)
     c.flow.state = stF
     let elseRegF2 = beginStateRegion(inout m, inout c)
-    let evF2 = lowerBlockNode(
+    let evF2 = hook.block(
         inout m,
         inout c,
         inout interner,
         elseId,
         valTyF,
-        true, mv)
+        true, mv, inout hook)
     let evcF = coerce(inout m, inout c, evF2, valTyF)
     setResults2(inout m, elseRegF2, evcF, c.flow.state)
     bindRestore(inout c, scopeF)
@@ -13628,7 +13629,7 @@ func lowerForCollectionNode(
     coll: EVal,
     bodyId: u32,
     elseId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const ut = usizeOf(c)
     const tagC = typeTagOf(m, coll.ty)
     let elem: u32 = NO_TY
@@ -13692,7 +13693,7 @@ func lowerForCollectionNode(
     if elem == NO_TY || elem == NO_VAL || basePtr == NO_VAL || lenVal == NO_VAL {
         return badE()
     }
-    ensureRetFlag(inout m, inout c)
+    ensureRetFlagImpl(inout m, inout c)
     const brk = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     const cont = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     let valTyF: u32 = want
@@ -13764,7 +13765,7 @@ func lowerForCollectionNode(
                 cont,
                 lblSymF,
                 valSlotF,
-                valTyF, mv)
+                valTyF, mv, hook)
         }
     } else {
         if bindSlot != NO_SLOT && nameSym != 0 {
@@ -13789,7 +13790,7 @@ func lowerForCollectionNode(
                 cont,
                 lblSymF,
                 valSlotF,
-                valTyF, mv)
+                valTyF, mv, hook)
         }
     }
     const snapThen = ownedStateSnapshot(inout c)
@@ -13833,13 +13834,13 @@ func lowerForCollectionNode(
     endRegion(inout c)
     c.flow.state = stF
     let elseRegF2 = beginStateRegion(inout m, inout c)
-    let evF2 = lowerBlockNode(
+    let evF2 = hook.block(
         inout m,
         inout c,
         inout interner,
         elseId,
         valTyF,
-        true, mv)
+        true, mv, inout hook)
     let evcF = coerce(inout m, inout c, evF2, valTyF)
     setResults2(inout m, elseRegF2, evcF, c.flow.state)
     bindRestore(inout c, scopeF)
@@ -13870,7 +13871,7 @@ func lowerIfNode(
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const c1 = firstChildOf(mv.nodes, nodeId)
     if c1 == NO_NODE {
         return badE()
@@ -13889,26 +13890,26 @@ func lowerIfNode(
         nameSym = constBindingName(mv, c1)
         const valId = firstChildOf(mv.nodes, c1)
         if valId != NO_NODE {
-            opt = lowerExprNode(
+            opt = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 valId,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         }
         if opt.ty == NO_TY || typeTagOf(m, opt.ty) != KTY_OPTION {
             return badE()
         }
         cond = optionIsSome(inout m, inout c, opt.v)
     } else {
-        const condE = lowerExprNode(
+        const condE = hook.expr(
             inout m,
             inout c,
             inout interner,
             c1,
             boolOf(c),
-            true, mv)
+            true, mv, inout hook)
         cond = coerce(inout m, inout c, condE, boolOf(c))
     }
     const st0 = c.flow.state
@@ -13940,21 +13941,21 @@ func lowerIfNode(
     let t1 = badE()
     if thenId != NO_NODE {
         if mv.nodes[thenId.toUsize()].kind == NodeKind.Block {
-            t1 = lowerBlockNode(
+            t1 = hook.block(
                 inout m,
                 inout c,
                 inout interner,
                 thenId,
                 resTy,
-                exprPos, mv)
+                exprPos, mv, inout hook)
         } else {
-            t1 = lowerStmtNode(
+            t1 = hook.stmt(
                 inout m,
                 inout c,
                 inout interner,
                 thenId,
                 resTy,
-                exprPos, mv)
+                exprPos, mv, inout hook)
         }
     }
     let outTy = voidOf(c)
@@ -14005,23 +14006,23 @@ func lowerIfNode(
                     inout interner,
                     eChild,
                     resTy,
-                    exprPos, mv)
+                    exprPos, mv, hook)
             } else if ek == NodeKind.Block {
-                t2 = lowerBlockNode(
+                t2 = hook.block(
                     inout m,
                     inout c,
                     inout interner,
                     eChild,
                     resTy,
-                    exprPos, mv)
+                    exprPos, mv, inout hook)
             } else {
-                t2 = lowerStmtNode(
+                t2 = hook.stmt(
                     inout m,
                     inout c,
                     inout interner,
                     eChild,
                     resTy,
-                    exprPos, mv)
+                    exprPos, mv, inout hook)
             }
         }
         const elseV = if exprPos {
@@ -14057,7 +14058,7 @@ func lowerGuardNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    nodeId: u32, mv: ModView): EVal ! Alloc {
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const c1 = firstChildOf(mv.nodes, nodeId)
     if c1 == NO_NODE {
         return badE()
@@ -14072,13 +14073,13 @@ func lowerGuardNode(
         gBindSym = constBindingName(mv, c1)
         const valId = firstChildOf(mv.nodes, c1)
         if valId != NO_NODE {
-            gOpt = lowerExprNode(
+            gOpt = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 valId,
                 NO_TY,
-                false, mv)
+                false, mv, inout hook)
         }
         if gOpt.ty != NO_TY && typeTagOf(m, gOpt.ty) == KTY_OPTION {
             cond = optionIsSome(inout m, inout c, gOpt.v)
@@ -14086,13 +14087,13 @@ func lowerGuardNode(
             cond = constBool(inout m, inout c, false)
         }
     } else {
-        const condE = lowerExprNode(
+        const condE = hook.expr(
             inout m,
             inout c,
             inout interner,
             c1,
             boolOf(c),
-            true, mv)
+            true, mv, inout hook)
         cond = coerce(inout m, inout c, condE, boolOf(c))
     }
     if elseId == NO_NODE {
@@ -14105,21 +14106,21 @@ func lowerGuardNode(
     const snap0 = ownedStateSnapshot(inout c)
     const thenReg = beginStateRegion(inout m, inout c)
     if mv.nodes[elseId.toUsize()].kind == NodeKind.Block {
-        const _ = lowerBlockNode(
+        const _ = hook.block(
             inout m,
             inout c,
             inout interner,
             elseId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     } else {
-        const _ = lowerStmtNode(
+        const _ = hook.stmt(
             inout m,
             inout c,
             inout interner,
             elseId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     }
     const snapThen = ownedStateSnapshot(inout c)
     setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
@@ -14183,11 +14184,11 @@ func lowerThrowNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    nodeId: u32, mv: ModView): EVal ! Alloc {
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if c.loops.inLoopBodyCb {
         let valId2 = firstChildOf(mv.nodes, nodeId)
         if valId2 != NO_NODE {
-            let ev2 = lowerExprNode(inout m, inout c, inout interner, valId2, c.loops.cbErrTy, true, mv)
+            let ev2 = hook.expr(inout m, inout c, inout interner, valId2, c.loops.cbErrTy, true, mv, inout hook)
             if c.loops.cbErrTy != NO_TY && c.loops.cbCtxPtr != NO_VAL {
                 let efp = fieldPtr(inout m, inout c, c.loops.cbCtxPtr, c.loops.cbErrField, true)
                 let eptrTy = fieldTypeAt(m, c.loops.cbCtxTy, c.loops.cbErrField)
@@ -14202,19 +14203,19 @@ func lowerThrowNode(
             }
         }
         let sig3 = constInt(inout m, inout c, i32Of(c), 3, 0)
-        return exitCbWithSig(inout m, inout c, inout interner, sig3, mv)
+        return exitCbWithSig(inout m, inout c, inout interner, sig3, mv, hook)
     }
     const ety = c.defers.errTy
     let ev = badE()
     const valId = firstChildOf(mv.nodes, nodeId)
     if valId != NO_NODE {
-        ev = lowerExprNode(
+        ev = hook.expr(
             inout m,
             inout c,
             inout interner,
             valId,
             ety,
-            true, mv)
+            true, mv, inout hook)
     }
     c.flow.mayReturn = true
     if ety != NO_TY {
@@ -14223,7 +14224,7 @@ func lowerThrowNode(
         const ef = c.defers.errFlag
         const cv = coerce(inout m, inout c, ev, ety)
         slotStoreE(inout m, inout c, evSlot, valE(ety, cv))
-        emitDefers(inout m, inout c, inout interner, 0, true, mv)
+        emitDefers(inout m, inout c, inout interner, 0, true, mv, hook)
         if c.owned.ownedCount > 0 {
             emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
         }
@@ -14256,7 +14257,7 @@ func lowerArrayLitNode(
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let elemHint = NO_TY
     if want != NO_TY && typeTagOf(m, want) == KTY_ARRAY {
         elemHint = arrayElemOf(m, want)
@@ -14267,13 +14268,13 @@ func lowerArrayLitNode(
     if firstId == NO_NODE {
         return badE()
     }
-    const first = lowerExprNode(
+    const first = hook.expr(
         inout m,
         inout c,
         inout interner,
         firstId,
         elemHint,
-        true, mv)
+        true, mv, inout hook)
     let ety = if elemHint != NO_TY {
         elemHint
     } else if first.ty != NO_TY {
@@ -14327,13 +14328,13 @@ func lowerArrayLitNode(
     }
     let elemId = nextSiblingOf(mv.nodes, firstId)
     while elemId != NO_NODE {
-        const ev = lowerExprNode(
+        const ev = hook.expr(
             inout m,
             inout c,
             inout interner,
             elemId,
             ety,
-            true, mv)
+            true, mv, inout hook)
         if isAggregateKir(m, ety) || typeTagOf(m, ety) == KTY_ARRAY {
             elems.push(ev.v)
         } else {
@@ -14433,7 +14434,7 @@ func lowerBitfieldStructLitNode(
     nodeId: u32,
     slotPtr: u32,
     structTy: u32,
-    ownerIdx: u32, mv: ModView): EVal ! Alloc {
+    ownerIdx: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let owner = c.module.items[ownerIdx.toUsize()]
     let backingTy = fieldTypeAt(m, structTy, 0)
     let acc = constInt(inout m, inout c, backingTy, 0, 0)
@@ -14464,7 +14465,7 @@ func lowerBitfieldStructLitNode(
                     if enumItemOfTy(c, fld.tyId) != NO_ITEM {
                         c.flow.declHint = fld.tyId
                     }
-                    fval = lowerExprNode(inout m, inout c, inout interner, valId, accessTy, true, mv)
+                    fval = hook.expr(inout m, inout c, inout interner, valId, accessTy, true, mv, inout hook)
                     c.flow.declHint = savedHint
                 } else {
                     let bslot = bindFind(c, fsym)
@@ -14487,15 +14488,15 @@ func lowerBitfieldStructLitNode(
             let accessTy = fieldTyKir(inout m, inout c, fld.tyId, 0)
             let crossLam2 = fieldDefaultLambdaOf(c, (owner.fieldStart + f).toU32())
             let dv: EVal = if fld.defaultExprModIdx != c.module.modIdx && crossLam2 != NO_VAL {
-                callFieldDefaultGetter(inout m, inout c, inout interner, crossLam2, fld.tyId)
+                callFieldDefaultGetterImpl(inout m, inout c, inout interner, crossLam2, fld.tyId)
             } else {
-                lowerExprNode(
+                hook.expr(
                     inout m,
                     inout c,
                     inout interner,
                     fld.defaultExprNode,
                     accessTy,
-                    true, mv)
+                    true, mv, inout hook)
             }
             acc = packBitfieldValue(inout m, inout c, acc, backingTy, ownerIdx, f.toU32(), dv)
         }
@@ -14514,7 +14515,7 @@ func lowerStructLitNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    nodeId: u32, mv: ModView): EVal ! Alloc {
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     if node.firstTok >= mv.toks.len {
         return badE()
@@ -14588,7 +14589,7 @@ func lowerStructLitNode(
     const slotPtr = stackSlot(inout m, inout c, structTy)
     let litOwner = structOwner(m, c, structTy)
     if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len && c.module.items[litOwner.toUsize()].layoutKind == LAYOUT_BITFIELD {
-        return lowerBitfieldStructLitNode(inout m, inout c, inout interner, nodeId, slotPtr, structTy, litOwner, mv)
+        return lowerBitfieldStructLitNode(inout m, inout c, inout interner, nodeId, slotPtr, structTy, litOwner, mv, hook)
     }
     let semaFieldCount: usize = if litOwner != NO_ITEM && litOwner.toUsize() < c.module.items.len {
         c.module.items[litOwner.toUsize()].fieldCount
@@ -14627,13 +14628,13 @@ func lowerStructLitNode(
                         c.flow.declHint = fsema
                     }
                 }
-                fval = lowerExprNode(
+                fval = hook.expr(
                     inout m,
                     inout c,
                     inout interner,
                     valId,
                     fTy,
-                    true, mv)
+                    true, mv, inout hook)
                 c.flow.declHint = savedHint
             } else {
                 const bslot = bindFind(c, fsym)
@@ -14648,7 +14649,7 @@ func lowerStructLitNode(
                 const fp = fieldPtr(inout m, inout c, slotPtr, fIdx, true)
                 if isAggregateKir(m, fTy) || typeTagOf(m, fTy) == KTY_ARRAY {
                     if fval.v != NO_VAL {
-                        let srcV = kirAggregateSource(inout m, inout c, inout interner, fval.v, fval.ty, fTy)
+                        let srcV = kirAggregateSourceImpl(inout m, inout c, inout interner, fval.v, fval.ty, fTy)
                         if srcV != NO_VAL {
                             copyAggregate(inout m, inout c, fp, srcV, fTy)
                         }
@@ -14689,15 +14690,15 @@ func lowerStructLitNode(
                 c.init.emplaceDst = fp
                 let crossLam = fieldDefaultLambdaOf(c, (oc.fieldStart + f).toU32())
                 let dv: EVal = if sfield.defaultExprModIdx != c.module.modIdx && crossLam != NO_VAL {
-                    callFieldDefaultGetter(inout m, inout c, inout interner, crossLam, sfield.tyId)
+                    callFieldDefaultGetterImpl(inout m, inout c, inout interner, crossLam, sfield.tyId)
                 } else {
-                    lowerExprNode(
+                    hook.expr(
                         inout m,
                         inout c,
                         inout interner,
                         sfield.defaultExprNode,
                         fTy2,
-                        true, mv)
+                        true, mv, inout hook)
                 }
                 if c.init.emplaceDst != NO_VAL {
                     c.init.emplaceDst = NO_VAL
@@ -14731,7 +14732,7 @@ func lowerSwitchNode(
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const scrutId = firstChildOf(mv.nodes, nodeId)
     if scrutId == NO_NODE {
         return badE()
@@ -14751,13 +14752,13 @@ func lowerSwitchNode(
             ti3 += 1
         }
     }
-    const scrut = lowerExprNode(
+    const scrut = hook.expr(
         inout m,
         inout c,
         inout interner,
         scrutId,
         NO_TY,
-        true, mv)
+        true, mv, inout hook)
     if swMode == 2 && scrut.sym != 0 {
         ownedDisarmSym(inout m, inout c, scrut.sym)
     }
@@ -14823,7 +14824,7 @@ func lowerSwitchNode(
         resTy,
         exprPos,
         outTy,
-        swMode, mv)
+        swMode, mv, hook)
 }
 
 func armBodyNode(
@@ -14832,49 +14833,49 @@ func armBodyNode(
     inout interner: Interner,
     bodyId: u32,
     resTy: u32,
-    exprPos: bool, mv: ModView): EVal ! Alloc {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const k = mv.nodes[bodyId.toUsize()].kind
     if k == NodeKind.Block {
-        return lowerBlockNode(
+        return hook.block(
             inout m,
             inout c,
             inout interner,
             bodyId,
             resTy,
-            exprPos, mv)
+            exprPos, mv, inout hook)
     }
     if k == NodeKind.ReturnStmt || k == NodeKind.BreakStmt || k == NodeKind.ContinueStmt || k == NodeKind.ThrowStmt {
-        return lowerStmtNode(
+        return hook.stmt(
             inout m,
             inout c,
             inout interner,
             bodyId,
             NO_TY,
-            false, mv)
+            false, mv, inout hook)
     }
     if exprPos {
-        return lowerExprNode(
+        return hook.expr(
             inout m,
             inout c,
             inout interner,
             bodyId,
             resTy,
-            true, mv)
+            true, mv, inout hook)
     }
-    return lowerStmtNode(
+    return hook.stmt(
         inout m,
         inout c,
         inout interner,
         bodyId,
         NO_TY,
-        false, mv)
+        false, mv, inout hook)
 }
 
 func lowerVarNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    stmtId: u32, mv: ModView): EVal ! Alloc {
+    stmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     const node = mv.nodes[stmtId.toUsize()]
     let nameSym: u32 = 0
     let ti = node.firstTok + 1
@@ -14929,13 +14930,13 @@ func lowerVarNode(
         if enumItemOfTy(c, annSema) != NO_ITEM {
             c.flow.declHint = annSema
         }
-        init = lowerExprNode(
+        init = hook.expr(
             inout m,
             inout c,
             inout interner,
             initId,
             annTy,
-            true, mv)
+            true, mv, inout hook)
         c.flow.declHint = savedHint
     }
     // Sprint 51: `let f: fn(...) = (x) => ...` keeps the closure's env
@@ -15026,11 +15027,11 @@ func lowerReturnStmtNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    stmtId: u32, mv: ModView): EVal ! Alloc {
+    stmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     if c.loops.inLoopBodyCb {
         let child2 = firstChildOf(mv.nodes, stmtId)
         if child2 != NO_NODE {
-            let v = lowerExprNode(inout m, inout c, inout interner, child2, c.loops.cbRetTy, true, mv)
+            let v = hook.expr(inout m, inout c, inout interner, child2, c.loops.cbRetTy, true, mv, inout hook)
             if c.loops.cbRetTy != NO_TY && c.loops.cbRetTy != voidOf(c) && c.loops.cbCtxPtr != NO_VAL {
                 let rfp = fieldPtr(inout m, inout c, c.loops.cbCtxPtr, c.loops.cbRetField, true)
                 let rptrTy = fieldTypeAt(m, c.loops.cbCtxTy, c.loops.cbRetField)
@@ -15046,13 +15047,13 @@ func lowerReturnStmtNode(
             ownedDisarmSym(inout m, inout c, v.sym)
         }
         let sig2 = constInt(inout m, inout c, i32Of(c), 2, 0)
-        return exitCbWithSig(inout m, inout c, inout interner, sig2, mv)
+        return exitCbWithSig(inout m, inout c, inout interner, sig2, mv, hook)
     }
     const child = firstChildOf(mv.nodes, stmtId)
     if child != NO_NODE {
-        return lowerReturnNode(inout m, inout c, inout interner, child, mv)
+        return lowerReturnNodeImpl(inout m, inout c, inout interner, child, mv, hook)
     }
-    return lowerReturnExitTail(inout m, inout c, inout interner, mv)
+    return lowerReturnExitTail(inout m, inout c, inout interner, mv, hook)
 }
 
 func lowerFmtStringNode(
@@ -15061,7 +15062,7 @@ func lowerFmtStringNode(
     inout interner: Interner,
     nodeId: u32,
     wPtr: u32,
-    wTy: TyId, mv: ModView) ! Alloc {
+    wTy: TyId, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
     const node = mv.nodes[nodeId.toUsize()]
     let pos = node.firstTok
     const stop = node.firstTok + node.tokCount
@@ -15128,13 +15129,13 @@ func lowerFmtStringNode(
         }
         let expr = badE()
         if holeId != NO_NODE {
-            expr = lowerExprNode(
+            expr = hook.expr(
                 inout m,
                 inout c,
                 inout interner,
                 holeId,
                 NO_TY,
-                true, mv)
+                true, mv, inout hook)
             holeId = nextSiblingOf(mv.nodes, holeId)
         }
         const parts = fmtParts(c, specIdx, mv)
@@ -15152,7 +15153,7 @@ func lowerFmtValueNode(
     inout c: LCtx,
     inout interner: Interner,
     nodeId: u32,
-    want: u32, mv: ModView): EVal ! Alloc {
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let strItem = NO_ITEM
     if c.caches.stringItemReady {
         strItem = c.caches.stringItem
@@ -15194,7 +15195,7 @@ func lowerFmtValueNode(
     c.flow.state = valOf(inout m, nn, 1)
     // The out-slot holds the object image; its address is the value.
     let strPtr = slot
-    lowerFmtStringNode(inout m, inout c, inout interner, nodeId, strPtr, semaTy, mv)
+    lowerFmtStringNode(inout m, inout c, inout interner, nodeId, strPtr, semaTy, mv, hook)
     if want != NO_TY && typeTagOf(m, want) == KTY_SLICE {
         let asItem = methodItemOf(c, strItem, interner.intern("asStr"))
         if asItem == NO_ITEM {
@@ -15218,14 +15219,14 @@ func lowerFmtToNode(
     inout c: LCtx,
     inout interner: Interner,
     wId: u32,
-    fmtId: u32, mv: ModView): EVal ! Alloc {
-    const w = lowerExprNode(
+    fmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const w = hook.expr(
         inout m,
         inout c,
         inout interner,
         wId,
         NO_TY,
-        true, mv)
+        true, mv, inout hook)
     let wty = w.placeId
     if wty == TY_NONE {
         wty = semaTyOfKir(inout m, inout c, w.ty)
@@ -15236,7 +15237,7 @@ func lowerFmtToNode(
         inout interner,
         fmtId,
         fmtWriterPtr(w),
-        wty, mv)
+        wty, mv, hook)
     return badE()
 }
 
@@ -15245,7 +15246,7 @@ func lowerPrintFmtNode(
     inout c: LCtx,
     inout interner: Interner,
     fmtId: u32,
-    printName: Str, mv: ModView): EVal ! Alloc {
+    printName: Str, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
     let fixed = NO_ITEM
     if c.caches.fixedWriterReady {
         fixed = c.caches.fixedWriterItem
@@ -15284,7 +15285,7 @@ func lowerPrintFmtNode(
     )
     c.flow.state = valOf(inout m, nn, 1)
     const fixedSema = c.types.pool.intern(namedTy(.Aggregate, fixed))
-    lowerFmtStringNode(inout m, inout c, inout interner, fmtId, slot, fixedSema, mv)
+    lowerFmtStringNode(inout m, inout c, inout interner, fmtId, slot, fixedSema, mv, hook)
     const asStrSym = interner.intern("asStr")
     const asStr = methodItemOf(c, fixed, asStrSym)
     if asStr == NO_ITEM {
@@ -15332,4 +15333,128 @@ func lowerPrintFmtNode(
         }
     }
     return badE()
+}
+
+export func callFieldDefaultGetter(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lam: u32,
+    tyId: TyId
+): EVal ! Alloc {
+    return callFieldDefaultGetterImpl(inout m, inout c, inout interner, lam, tyId)
+}
+// ------------------------------------------------------------------ early-return machinery
+export func ensureRetFlag(inout m: KirModule, inout c: LCtx) ! Alloc {
+    ensureRetFlagImpl(inout m, inout c)
+}
+
+// Lowers a whole function body from its Block or ArrowBody child node.
+
+// True when the subtree rooted at nodeId contains a ReturnStmt, ThrowStmt
+// or TryExpr -- the node-level replacement for the old token scan.
+export func escapeScanNode(mv: ModView, nodeId: u32): bool {
+    return escapeScanNodeImpl(mv, nodeId)
+}
+
+// Sprint 41: at function-body entry for isolated-class methods.
+// FN_INIT creates the actor mutex; every non-static export method
+// (inout included) locks it and rides the defer stack so all exits
+// (return, throw, fallthrough via isoLockExit) unlock exactly once.
+// Returns the defer mark to hand to isoLockExit, or 0xFFFFFFFF when
+// the function must not lock (non-isolated owner, private helper,
+// static, destroy/init, prop-yield inline).
+export func isoLockEnter(inout m: KirModule, inout c: LCtx, inout interner: Interner, thisPtrVal: u32): u32 ! Alloc {
+    return isoLockEnterImpl(inout m, inout c, inout interner, thisPtrVal)
+}
+
+export func isoLockExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView) ! Alloc {
+    let hookImpl = LowerHookImpl {}
+    let hook: poly<LowerHook> = move hookImpl
+    isoLockExitImpl(inout m, inout c, inout interner, dmark, mv, hook)
+}
+
+// Aggregate-source adaptation shared by struct-literal and
+// field-default stores: a str slice flowing into a String field
+// is materialized through String.fromStr; anything else passes
+// through unchanged.
+export func kirAggregateSource(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    srcVal: u32,
+    srcTy: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    return kirAggregateSourceImpl(inout m, inout c, inout interner, srcVal, srcTy, wantTy)
+}
+
+// ------------------------------------------------------------------ node exprs
+// Lowering entry for one expression subtree. Token-position callers land
+// here via exprNodeAt; unconverted kinds fall back to the token walker
+// confined to the node's span.
+
+export func lowerExprNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32,
+    exprPos: bool, mv: ModView): EVal ! Alloc {
+    let hookImpl = LowerHookImpl {}
+    let hook: poly<LowerHook> = move hookImpl
+    return lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hook)
+}
+
+// Lowers the whole body of one function, block-shaped or `=> expr`.
+// Node-based body entry: Block/ArrowBody child id in, token walk confined
+// to that node's span (the Phase B expr conversion replaces the interior).
+export func lowerFuncBodyNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    bodyId: u32,
+    isArrow: bool, mv: ModView): EVal ! Alloc {
+    let hookImpl = LowerHookImpl {}
+    let hook: poly<LowerHook> = move hookImpl
+    return lowerFuncBodyNodeImpl(inout m, inout c, inout interner, bodyId, isArrow, mv, hook)
+}
+
+export func lowerReturnNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    exprId: u32, mv: ModView): EVal ! Alloc {
+    let hookImpl = LowerHookImpl {}
+    let hook: poly<LowerHook> = move hookImpl
+    return lowerReturnNodeImpl(inout m, inout c, inout interner, exprId, mv, hook)
+}
+
+// Root-region tail: the early-return Gamma selects the recorded return value over
+// the fall-through tail whenever a nested `return` fired.
+export func selectEarlyReturn(inout m: KirModule, inout c: LCtx, tail: EVal): u32 ! Alloc {
+    return selectEarlyReturnImpl(inout m, inout c, tail)
+}
+
+export func storeBitfieldValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    dst: EVal,
+    src: EVal
+) ! Alloc {
+    storeBitfieldValueImpl(inout m, inout c, dst, src)
+}
+
+// ------------------------------------------------------------------ statements
+
+// Splits an Option<T> into the sret payload + presence flag ABI used by
+// RS_OPTION_SRET functions (lower/signature.rs). Shared by `return expr` and
+// expression-bodied functions so both write the payload exactly once.
+export func storeOptionSret(inout m: KirModule, inout c: LCtx, v: EVal) ! Alloc {
+    storeOptionSretImpl(inout m, inout c, v)
+}
+class LowerHookImpl: LowerHook {
+    export func expr(inout m: KirModule, inout c: LCtx, inout interner: Interner, nodeId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal ! Alloc => lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hookSelf)
+    export func stmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, stmtId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal ! Alloc => lowerStmtNodeImpl(inout m, inout c, inout interner, stmtId, want, exprPos, mv, hookSelf)
+    export func block(inout m: KirModule, inout c: LCtx, inout interner: Interner, blockId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal ! Alloc => lowerBlockNodeImpl(inout m, inout c, inout interner, blockId, want, exprPos, mv, hookSelf)
 }
