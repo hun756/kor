@@ -1,0 +1,455 @@
+@profile(.native)
+module kir.interp_lower
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval { badE, boolOf }
+import kir.ctx_types {
+    findModuleFunc,
+    i32Of,
+    lambdaOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    sliceIsMut,
+    u8Of,
+    usizeOf,
+    valE,
+    voidOf
+}
+import kir.emit_types { strTrim }
+import kir.emit { internPtr, internSlice, valOf }
+import kir.emit_ops { coerce, elemPtr }
+import kir.emit_flow { memLoad }
+import kir.emit_inst {
+    constInt,
+    sliceLen,
+    sliceMake,
+    slicePtr
+}
+import kir.emit_mem { binOp, callRet, cmpOp }
+import kir.emit_str { sliceBoundsCheck, stackSlot }
+import kir.emit_low {
+    strContains,
+    strEndsWith,
+    strEqIgnoreCase,
+    strFindByte,
+    strStartsWith
+}
+import kir.tymap { structTyOf }
+import kir.tymap_extra { semaTyOfKir }
+import kir.types {
+    KOP_CMP_EQ,
+    KOP_SUB_EXACT,
+    KTY_SLICE,
+    KirModule
+}
+import sema.ty { TY_NONE, TyId, namedTy }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.kind { TokKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import kir.fmt {
+    fmtParts,
+    fmtWriterPtr,
+    lowerFmtInterp,
+    lowerFmtLiteral
+}
+import hir.types { HirItemKind }
+import kir.ctrl_13 { simdArgIds }
+import kir.lower_hook { LowerHook }
+
+
+export func lowerFmtStringNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    wPtr: u32,
+    wTy: TyId, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    let pos = node.firstTok
+    const stop = node.firstTok + node.tokCount
+    let holeId = firstChildOf(mv.nodes, nodeId)
+    // K-dollar interpolation: K leading `$` bytes mean a K+1 byte prefix
+    // and K-brace hole delimiters; literal text keeps braces for K >= 2.
+    let braceK: u32 = 1
+    if node.firstTok < mv.toks.len {
+        const ft0 = mv.toks[node.firstTok]
+        if ft0.kind == TokKind.FmtStrStart && ft0.start < mv.src.len && mv.src[ft0.start] == b'$' {
+            let run: u32 = 0
+            while ft0.start + run.toUsize() < mv.src.len && mv.src[ft0.start + run.toUsize()] == b'$' {
+                run += 1
+            }
+            if run >= 1 {
+                braceK = run
+            }
+        }
+    }
+    const braceCount = braceK.toUsize()
+    while pos < stop && pos < mv.toks.len {
+        const tk = mv.toks[pos].kind
+        if tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid || tk == TokKind.FmtStrEnd {
+            const t = mv.toks[pos]
+            let from = t.start
+            let to = t.start + t.len
+            if tk == TokKind.FmtStrStart {
+                from += braceCount + 1
+            }
+            if (tk == TokKind.FmtStrStart || tk == TokKind.FmtStrMid) && to > from {
+                let opens = 0
+                while opens < braceCount && to - from > opens && mv.src[to - 1 - opens] == b'{' {
+                    opens += 1
+                }
+                if opens == braceCount {
+                    to -= braceCount
+                }
+            }
+            if tk == TokKind.FmtStrEnd && to > from && mv.src[to - 1] == b'"' {
+                to -= 1
+            }
+            lowerFmtLiteral(
+                inout m,
+                inout c,
+                inout interner,
+                wPtr,
+                wTy,
+                pos,
+                from,
+                to,
+                braceK, mv)
+            pos += 1
+            if tk == TokKind.FmtStrEnd {
+                return
+            }
+            continue
+        }
+        let specIdx = pos
+        while specIdx < stop && specIdx < mv.toks.len && mv.toks[specIdx].kind != TokKind.FmtSpecTok {
+            specIdx += 1
+        }
+        if specIdx >= stop || specIdx >= mv.toks.len {
+            return
+        }
+        let expr = badE()
+        if holeId != NO_NODE {
+            expr = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                holeId,
+                NO_TY,
+                true, mv, inout hook)
+            holeId = nextSiblingOf(mv.nodes, holeId)
+        }
+        const parts = fmtParts(c, specIdx, mv)
+        lowerFmtInterp(inout m, inout c, inout interner, wPtr, wTy, expr, parts)
+        pos = specIdx + 1
+    }
+}
+
+// Sprint 36: `str`/`Str` builtin methods lower to inline emit
+// helpers (no helper item needs to exist in the program).
+export func lowerStrArg(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argIds: List<u32>,
+    idx: usize,
+    wantTy: u32, mv: ModView, inout hook: poly<LowerHook>): u32 ! Alloc {
+    if idx >= argIds.len() {
+        return NO_VAL
+    }
+    let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[idx], wantTy, true, mv, inout hook)
+    if av.v != NO_VAL {
+        return coerce(inout m, inout c, av, wantTy)
+    }
+    if av.ptr != NO_VAL {
+        return memLoad(inout m, inout c, av.ptr, wantTy)
+    }
+    return NO_VAL
+}
+
+export func lowerStrMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const mname = interner.resolve(callee.member)
+    let recv = if callee.v != NO_VAL {
+        callee.v
+    } else if callee.ptr != NO_VAL {
+        memLoad(inout m, inout c, callee.ptr, callee.ty)
+    } else {
+        NO_VAL
+    }
+    if recv == NO_VAL {
+        return badE()
+    }
+    if strEq(mname, "bytes") || strEq(mname, "asBytes") {
+        return valE(callee.ty, recv)
+    }
+    if strEq(mname, "isEmpty") {
+        const ln = sliceLen(inout m, inout c, recv)
+        const z = constInt(inout m, inout c, usizeOf(c), 0, 0)
+        const eq = cmpOp(inout m, inout c, KOP_CMP_EQ, ln, z)
+        return valE(boolOf(c), eq)
+    }
+    let argIds = List<u32>.new()
+    defer {
+        (move argIds).free()
+    }
+    simdArgIds(mv, argListId, inout argIds)
+    if strEq(mname, "startsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strStartsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "endsWith") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEndsWith(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "contains") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strContains(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "eqIgnoreAsciiCase") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, callee.ty, mv, hook)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(boolOf(c), strEqIgnoreCase(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "trim") {
+        return valE(callee.ty, strTrim(inout m, inout c, recv))
+    }
+    if strEq(mname, "findByte") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, u8Of(c), mv, hook)
+        if a0 == NO_VAL {
+            return badE()
+        }
+        return valE(i32Of(c), strFindByte(inout m, inout c, recv, a0))
+    }
+    if strEq(mname, "sliceBytes") {
+        let a0 = lowerStrArg(inout m, inout c, inout interner, argIds, 0, usizeOf(c), mv, hook)
+        let a1 = lowerStrArg(inout m, inout c, inout interner, argIds, 1, usizeOf(c), mv, hook)
+        if a0 == NO_VAL || a1 == NO_VAL {
+            return badE()
+        }
+        let lenS = sliceLen(inout m, inout c, recv)
+        sliceBoundsCheck(inout m, inout c, a0, a1, lenS, false)
+        let base = elemPtr(inout m, inout c, slicePtr(inout m, inout c, recv), a0, false)
+        let ln2 = binOp(inout m, inout c, KOP_SUB_EXACT, a1, a0, usizeOf(c))
+        return valE(callee.ty, sliceMake(inout m, inout c, base, ln2, u8Of(c), sliceIsMut(m, callee.ty)))
+    }
+    return badE()
+}
+
+export func lowerFmtToNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    wId: u32,
+    fmtId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const w = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        wId,
+        NO_TY,
+        true, mv, inout hook)
+    let wty = w.placeId
+    if wty == TY_NONE {
+        wty = semaTyOfKir(inout m, inout c, w.ty)
+    }
+    lowerFmtStringNode(
+        inout m,
+        inout c,
+        inout interner,
+        fmtId,
+        fmtWriterPtr(w),
+        wty, mv, hook)
+    return badE()
+}
+
+// Sprint 36: value-context interpolation streams its parts into a
+// fresh std.string String and returns it (or its Str view when the
+// expected type is a slice; the String then outlives the view by
+// design — prefer String-typed targets).
+export func lowerFmtValueNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let strItem = NO_ITEM
+    if c.caches.stringItemReady {
+        strItem = c.caches.stringItem
+    } else {
+        let strSym = interner.intern("String")
+        for i in 0..c.module.items.len {
+            let it2 = c.module.items[i]
+            if it2.ownerItemIdx == NO_ITEM && it2.nameSym == strSym && (it2.kind == HirItemKind.Class || it2.kind == HirItemKind.LinearClass) {
+                strItem = i.toU32()
+                break
+            }
+        }
+        c.caches.stringItem = strItem
+        c.caches.stringItemReady = true
+    }
+    if strItem == NO_ITEM {
+        return badE()
+    }
+    let newItem = methodItemOf(c, strItem, interner.intern("new"))
+    if newItem == NO_ITEM {
+        return badE()
+    }
+    let semaTy = c.types.pool.intern(namedTy(.Aggregate, strItem))
+    // Static `new` uses the struct out-slot convention: the caller
+    // supplies a slot that receives the class pointer.
+    let structKirTy = structTyOf(inout m, inout c, strItem)
+    if structKirTy == NO_TY {
+        return badE()
+    }
+    let kirTy = internPtr(inout m, structKirTy, true)
+    let slot = stackSlot(inout m, inout c, structKirTy)
+    let nvals = List<u32>.new()
+    defer {
+        (move nvals).free()
+    }
+    nvals.push(slot)
+    nvals.push(c.flow.state)
+    let nn = callRet(inout m, inout c, lambdaOf(c, newItem), nvals, voidOf(c))
+    c.flow.state = valOf(inout m, nn, 1)
+    // The out-slot holds the object image; its address is the value.
+    let strPtr = slot
+    lowerFmtStringNode(inout m, inout c, inout interner, nodeId, strPtr, semaTy, mv, hook)
+    if want != NO_TY && typeTagOf(m, want) == KTY_SLICE {
+        let asItem = methodItemOf(c, strItem, interner.intern("asStr"))
+        if asItem == NO_ITEM {
+            return badE()
+        }
+        let avals = List<u32>.new()
+        defer {
+            (move avals).free()
+        }
+        avals.push(strPtr)
+        avals.push(c.flow.state)
+        let na = callRet(inout m, inout c, lambdaOf(c, asItem), avals, want)
+        c.flow.state = valOf(inout m, na, 1)
+        return valE(want, valOf(inout m, na, 0))
+    }
+    return valE(kirTy, strPtr)
+}
+
+export func lowerPrintFmtNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fmtId: u32,
+    printName: Str, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let fixed = NO_ITEM
+    if c.caches.fixedWriterReady {
+        fixed = c.caches.fixedWriterItem
+    } else {
+        const fixedSym = interner.intern("FixedWriter")
+        for i in 0..c.module.items.len {
+            const it = c.module.items[i]
+            if it.ownerItemIdx == NO_ITEM && it.nameSym == fixedSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
+                fixed = i.toU32()
+            }
+        }
+        c.caches.fixedWriterItem = fixed
+        c.caches.fixedWriterReady = true
+    }
+    if fixed == NO_ITEM {
+        return badE()
+    }
+    const fixedTy = structTyOf(inout m, inout c, fixed)
+    const slot = stackSlot(inout m, inout c, fixedTy)
+    const newItem = methodItemOf(c, fixed, interner.intern("new"))
+    if newItem == NO_ITEM {
+        return badE()
+    }
+    let nvals = List<u32>.new()
+    defer {
+        (move nvals).free()
+    }
+    nvals.push(slot)
+    nvals.push(c.flow.state)
+    const nn = callRet(
+        inout m,
+        inout c,
+        lambdaOf(c, newItem),
+        nvals,
+        voidOf(c)
+    )
+    c.flow.state = valOf(inout m, nn, 1)
+    const fixedSema = c.types.pool.intern(namedTy(.Aggregate, fixed))
+    lowerFmtStringNode(inout m, inout c, inout interner, fmtId, slot, fixedSema, mv, hook)
+    const asStrSym = interner.intern("asStr")
+    const asStr = methodItemOf(c, fixed, asStrSym)
+    if asStr == NO_ITEM {
+        return badE()
+    }
+    const asLam = lambdaOf(c, asStr)
+    let avals = List<u32>.new()
+    defer {
+        (move avals).free()
+    }
+    avals.push(slot)
+    avals.push(c.flow.state)
+    const an = callRet(
+        inout m,
+        inout c,
+        asLam,
+        avals,
+        internSlice(inout m, u8Of(c), false)
+    )
+    c.flow.state = valOf(inout m, an, 1)
+    const strVal = valOf(inout m, an, 0)
+    const sysWant = interner.intern("sys.rt")
+    let sysIdx: i32 = -1
+    for i in 0..c.module.mods.len {
+        if c.module.mods[i].modSym == sysWant {
+            sysIdx = i.toI32()
+        }
+    }
+    if sysIdx >= 0 {
+        const pitem = findModuleFunc(
+            c,
+            sysIdx.toU32(),
+            interner.intern(printName)
+        )
+        if pitem != NO_ITEM {
+            const plam = lambdaOf(c, pitem)
+            let pvals = List<u32>.new()
+            defer {
+                (move pvals).free()
+            }
+            pvals.push(strVal)
+            pvals.push(c.flow.state)
+            const pn = callRet(inout m, inout c, plam, pvals, voidOf(c))
+            c.flow.state = valOf(inout m, pn, 1)
+        }
+    }
+    return badE()
+}
