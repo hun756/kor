@@ -25,12 +25,8 @@ import sema.effects {
     FXF_PURE
 }
 import sema.model {
-    ArenaSpan,
     CallSite,
-    GENK_ERROR,
     GENK_EFFECTS,
-    GEN_NEVER_SPEC,
-    GEN_NO_DEFAULT,
     buildProgramIndices,
     genDefaultMaskAt,
     genKindAt,
@@ -39,36 +35,25 @@ import sema.model {
     NONE_ITEM,
     ParamMode,
     NO_SPEC,
-    SemaImport,
     SemaItem,
     SemaProgram,
     TypeRefSpec,
-    countPendingAliases,
-    fieldWithTy,
     fieldWithBits,
     findLocalTopItem,
     findMethodOf,
     findTypeItem,
     importedTargetHasType,
     isContainerKind,
-    itemWithAliasTy,
-    itemWithErrTy,
     itemWithLayout,
     itemWithOwnerBody,
     itemWithProj,
-    itemWithRetTy,
     itemWithTransEff,
-    lookupGenericParamIdx,
     modSymOfItem,
-    ownerSpanOf,
-    paramWithTy,
-    resolveBaseTy,
     selectorOrigOf,
     selectorsContain,
     specAt
 }
 import sema.ty {
-    ARRAY_LEN_PARAM,
     TY_BOOL,
     TY_I16,
     TY_I32,
@@ -83,10 +68,8 @@ import sema.ty {
     TY_VOID,
     TyId,
     TyKind,
-    constArg,
     isFloatKind,
     isIntKind,
-    namedTy,
     primitiveTyId,
     tyCompatible,
     wrappedTy
@@ -97,16 +80,6 @@ import std.map { SymMap }
 import std.str { Str, StrBuf, strEq }
 import ws.manifest { WsManifest, globMatch }
 
-func layerAllows(ws: WsManifest, fromLayer: usize, targetNameSym: u32): bool {
-    const layer = ws.layers.asSlice()[fromLayer]
-    const allows = ws.allows.asSlice()
-    for i in 0..layer.allowCount {
-        if allows[layer.allowStart + i] == targetNameSym {
-            return true
-        }
-    }
-    return false
-}
 
 export func mapLayersAndCeilings(
     inout prog: SemaProgram,
@@ -2234,83 +2207,6 @@ export func checkDuplicates(prog: SemaProgram, inout diags: List<SemaDiag>) ! Al
     }
 }
 
-export func resolveImportsAndWalls(
-    inout prog: SemaProgram,
-    ws: WsManifest,
-    hasWs: bool,
-    resolveImports: bool,
-    inout diags: List<SemaDiag>
-) ! Alloc {
-    for idx in 0..prog.imports.len() {
-        const imp = prog.imports.asSlice()[idx]
-        const fromMeta = prog.modules.asSlice()[imp.fromModIdx.toUsize()]
-        const targetIdx = if const found = prog.modBySym.get(imp.targetModSym) {
-            found.toI32()
-        } else {
-            -1
-        }
-        const _ = prog.imports.set(
-            idx,
-            SemaImport {
-                fromModIdx: imp.fromModIdx,
-                targetModSym: imp.targetModSym,
-                targetModIdx: targetIdx,
-                aliasSym: imp.aliasSym,
-                selStart: imp.selStart,
-                selCount: imp.selCount,
-                tokStart: imp.tokStart
-            }
-        )
-        if targetIdx < 0 {
-            if resolveImports {
-                diags.push(SemaDiag { msgSym: 0,
-                        kind: .UnresolvedModule,
-                        modSym: fromMeta.modSym,
-                        subjectSym: imp.targetModSym,
-                        tokStart: imp.tokStart
-                        tokLen: 0,
-                    })
-            }
-            continue
-        }
-        const toMeta = prog.modules.asSlice()[targetIdx.toUsize()]
-        if hasWs && fromMeta.layerIdx >= 0 && toMeta.layerIdx >= 0 && fromMeta.layerIdx != toMeta.layerIdx {
-            const targetLayerName = ws.layers.asSlice()[toMeta.layerIdx.toUsize()].nameSym
-            if !layerAllows(ws, fromMeta.layerIdx.toUsize(), targetLayerName) {
-                diags.push(SemaDiag { msgSym: 0,
-                        kind: .LayerViolation,
-                        modSym: fromMeta.modSym,
-                        subjectSym: imp.targetModSym,
-                        tokStart: imp.tokStart
-                        tokLen: 0,
-                    })
-            }
-        }
-        const sels = prog.selectors.asSlice()
-        for s in 0..imp.selCount {
-            const selSym = sels[imp.selStart + s]
-            const hit = findLocalTopItem(prog, targetIdx.toU32(), selSym)
-            if hit == NONE_ITEM {
-                diags.push(SemaDiag { msgSym: 0,
-                        kind: .UnresolvedImport,
-                        modSym: fromMeta.modSym,
-                        subjectSym: selSym,
-                        tokStart: imp.tokStart
-                        tokLen: 0,
-                    })
-            } else if prog.items.asSlice()[hit.toUsize()].vis == .Private {
-                diags.push(SemaDiag { msgSym: 0,
-                        kind: .PrivateImport,
-                        modSym: fromMeta.modSym,
-                        subjectSym: selSym,
-                        tokStart: imp.tokStart
-                        tokLen: 0,
-                    })
-            }
-        }
-    }
-}
-
 func dfsCycle(
     prog: SemaProgram,
     modIdx: u32,
@@ -2716,7 +2612,7 @@ export func checkSimdSpecs(inout prog: SemaProgram, inout interner: Interner, in
     }
 }
 
-func resolveFxSymMask(
+export func resolveFxSymMask(
     prog: SemaProgram,
     sym: u32,
     ownerGenericStart: usize,
@@ -2744,603 +2640,6 @@ func resolveFxSymMask(
         }
     }
     return 0
-}
-
-export func resolveTypeRefSpec(
-    inout prog: SemaProgram,
-    modIdx: u32,
-    spec: TypeRefSpec,
-    ownerGenericStart: usize,
-    ownerGenericCount: usize,
-    itemGenericStart: usize,
-    itemGenericCount: usize,
-    inout interner: Interner
-): TyId ! Alloc {
-    if spec.isFxArg {
-        return prog.pool.intern(constArg(0x80000000 | (spec.fxArgMask & 0xFFFFFFFF).toU32()))
-    }
-    if spec.isNeverArg {
-        return TY_VOID
-    }
-    if spec.isConstArg {
-        return prog.pool.intern(constArg(spec.constVal))
-    }
-    if spec.isUnknown {
-        return TY_UNKNOWN
-    }
-    if spec.isFn {
-        let fargs = List<TyId>.withCapacity(spec.argCount)
-        defer {
-            (move fargs).free()
-        }
-        for ai in 0..spec.argCount {
-            let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
-            let childSpec = prog.typeSpecs.asSlice()[childIdx]
-            fargs.push(resolveTypeRefSpec(
-                inout prog,
-                modIdx,
-                childSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                inout interner
-                ))
-        }
-        let fret: TyId = TY_VOID
-        if spec.fnRetSpec != 0xFFFFFFFF && spec.fnRetSpec.toUsize() < prog.typeSpecs.len() {
-            let retSpec = prog.typeSpecs.asSlice()[spec.fnRetSpec.toUsize()]
-            fret = resolveTypeRefSpec(
-                inout prog,
-                modIdx,
-                retSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                inout interner
-            )
-        }
-        let ferr: TyId = TY_NONE
-        if spec.fnErrSpec != 0xFFFFFFFF && spec.fnErrSpec.toUsize() < prog.typeSpecs.len() {
-            let errSpec = prog.typeSpecs.asSlice()[spec.fnErrSpec.toUsize()]
-            const ety = resolveTypeRefSpec(
-                inout prog,
-                modIdx,
-                errSpec,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount,
-                inout interner
-            )
-            if ety != TY_NONE && ety != TY_UNKNOWN {
-                ferr = ety
-            }
-        }
-        let usesMask: u64 = spec.fnUsesMask
-        if spec.fnUsesSym != 0 {
-            usesMask = usesMask | resolveFxSymMask(
-                prog,
-                spec.fnUsesSym,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount
-            )
-        }
-        let forbMask: u64 = spec.fnForbidsMask
-        let forbProp: u32 = spec.fnForbidsProp
-        return prog.pool.internFnType(
-            fargs.asSlice(),
-            fret,
-            0,
-            ferr,
-            usesMask,
-            forbMask,
-            forbProp
-        )
-    }
-    if spec.isPoly {
-        if spec.argCount == 0 {
-            return TY_UNKNOWN
-        }
-        let innerIdx = prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()
-        if innerIdx >= prog.typeSpecs.len() {
-            return TY_UNKNOWN
-        }
-        let innerSpec = prog.typeSpecs.asSlice()[innerIdx]
-        let innerTy = resolveTypeRefSpec(
-            inout prog,
-            modIdx,
-            innerSpec,
-            ownerGenericStart,
-            ownerGenericCount,
-            itemGenericStart,
-            itemGenericCount,
-            inout interner
-        )
-        if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
-            return TY_UNKNOWN
-        }
-        let ik = prog.pool.get(innerTy).kind
-        if ik != .Aggregate && ik != .GenericApp {
-            return TY_UNKNOWN
-        }
-        let ikey = prog.pool.get(innerTy).data
-        let forbMask: u64 = spec.polyForbidsMask
-        let forbProp: u32 = spec.polyForbidsProp
-        let forbSym: u32 = spec.polyForbidsSym
-        if forbSym != 0 {
-            const sm = resolveFxSymMask(
-                prog,
-                forbSym,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount
-            )
-            forbMask = forbMask | sm
-        }
-        return prog.internPolyMeta(ikey, innerTy, forbMask, forbProp, forbSym, spec.polyInlineCap)
-    }
-    if spec.isPolyList {
-        if spec.argCount == 0 {
-            return TY_UNKNOWN
-        }
-        const innerIdxP = prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()
-        if innerIdxP >= prog.typeSpecs.len() {
-            return TY_UNKNOWN
-        }
-        const innerSpecP = prog.typeSpecs.asSlice()[innerIdxP]
-        const innerTyP = resolveTypeRefSpec(
-            inout prog,
-            modIdx,
-            innerSpecP,
-            ownerGenericStart,
-            ownerGenericCount,
-            itemGenericStart,
-            itemGenericCount,
-            inout interner
-        )
-        if innerTyP == TY_NONE || innerTyP == TY_UNKNOWN {
-            return TY_UNKNOWN
-        }
-        const ikP = prog.pool.get(innerTyP).kind
-        if ikP != .Aggregate && ikP != .GenericApp {
-            return TY_UNKNOWN
-        }
-        const ifaceP = prog.pool.get(innerTyP).data
-        let forbMaskP: u64 = spec.polyForbidsMask
-        let forbPropP: u32 = spec.polyForbidsProp
-        const forbSymP: u32 = spec.polyForbidsSym
-        if forbSymP != 0 {
-            const smP = resolveFxSymMask(
-                prog,
-                forbSymP,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount
-            )
-            forbMaskP = forbMaskP | smP
-        }
-        const polyElem = prog.internPolyMeta(
-            ifaceP,
-            innerTyP,
-            forbMaskP,
-            forbPropP,
-            forbSymP,
-            spec.polyListInlineCap
-        )
-        const plItem = findTypeItem(prog, modIdx, spec.baseSym)
-        if plItem == NONE_ITEM {
-            return TY_UNKNOWN
-        }
-        let pargs = List<TyId>.withCapacity(1)
-        defer {
-            (move pargs).free()
-        }
-        pargs.push(polyElem)
-        return prog.pool.internGenericApp(plItem, pargs.asSlice())
-    }
-    if spec.isThin {
-        if spec.argCount == 0 {
-            return TY_UNKNOWN
-        }
-        let innerIdx2 = prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()
-        if innerIdx2 >= prog.typeSpecs.len() {
-            return TY_UNKNOWN
-        }
-        let innerSpec2 = prog.typeSpecs.asSlice()[innerIdx2]
-        let innerTy2 = resolveTypeRefSpec(
-            inout prog,
-            modIdx,
-            innerSpec2,
-            ownerGenericStart,
-            ownerGenericCount,
-            itemGenericStart,
-            itemGenericCount,
-            inout interner
-        )
-        if innerTy2 == TY_NONE || innerTy2 == TY_UNKNOWN {
-            return TY_UNKNOWN
-        }
-        return prog.pool.intern(wrappedTy(.Ptr, innerTy2, 0, false))
-    }
-    if spec.baseSym == 0 {
-        return TY_UNKNOWN
-    }
-    let base: TyId = TY_NONE
-    const itemParamIdx = lookupGenericParamIdx(
-        prog,
-        itemGenericStart,
-        itemGenericCount,
-        spec.baseSym
-    )
-    const ownerParamIdx = lookupGenericParamIdx(
-        prog,
-        ownerGenericStart,
-        ownerGenericCount,
-        spec.baseSym
-    )
-    if itemParamIdx >= 0 {
-        base = prog.pool.intern(namedTy(
-            .TypeParam,
-            ownerGenericCount.toU32() + itemParamIdx.toU32()
-            ))
-    } else if ownerParamIdx >= 0 {
-        base = prog.pool.intern(namedTy(.TypeParam, ownerParamIdx.toU32()))
-    } else if spec.argCount > 0 && spec.baseSym == interner.intern("FieldLens") {
-        // Sprint 37: `FieldLens<Root, Leaf>` declared parameter type.
-        // The chain itself comes from the binding at each call site.
-        if spec.argCount != 2 {
-            return TY_UNKNOWN
-        }
-        let leafSpec = prog.typeSpecs.asSlice()[prog.typeArgSpecs.asSlice()[spec.argStart + 1].toUsize()]
-        let leafTy = resolveTypeRefSpec(
-            inout prog,
-            modIdx,
-            leafSpec,
-            ownerGenericStart,
-            ownerGenericCount,
-            itemGenericStart,
-            itemGenericCount,
-            inout interner
-        )
-        if leafTy == TY_NONE || leafTy == TY_UNKNOWN {
-            return TY_UNKNOWN
-        }
-        return prog.pool.internFieldLensTemplate(leafTy)
-    } else if spec.argCount > 0 && spec.baseSym == interner.intern("Option") {
-        // Sprint 46 Faz 0.2: source-written `Option<T>` resolves to the
-        // builtin wrapped Option node (there is no Option item to find);
-        // without this branch it fell through to TY_UNKNOWN and the KIR
-        // signature planner rejected the whole function (RS_REJECT).
-        if spec.argCount != 1 {
-            return TY_UNKNOWN
-        }
-        let innerSpec = prog.typeSpecs.asSlice()[prog.typeArgSpecs.asSlice()[spec.argStart].toUsize()]
-        let innerTy = resolveTypeRefSpec(
-            inout prog,
-            modIdx,
-            innerSpec,
-            ownerGenericStart,
-            ownerGenericCount,
-            itemGenericStart,
-            itemGenericCount,
-            inout interner
-        )
-        if innerTy == TY_NONE || innerTy == TY_UNKNOWN {
-            return TY_UNKNOWN
-        }
-        return prog.pool.intern(wrappedTy(.Option, innerTy, 0, false))
-    } else if spec.argCount > 0 {
-        const itemIdx = findTypeItem(prog, modIdx, spec.baseSym)
-        if itemIdx == NONE_ITEM {
-            base = TY_UNKNOWN
-        } else {
-            let args = List<TyId>.withCapacity(spec.argCount)
-            defer (move args).free()
-            for ai in 0..spec.argCount {
-                const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
-                const childSpec = prog.typeSpecs.asSlice()[childIdx]
-                args.push(resolveTypeRefSpec(
-                    inout prog,
-                    modIdx,
-                    childSpec,
-                    ownerGenericStart,
-                    ownerGenericCount,
-                    itemGenericStart,
-                    itemGenericCount,
-                    inout interner
-                    ))
-            }
-            const targetIt = prog.items.asSlice()[itemIdx.toUsize()]
-            while args.len() < targetIt.genericCount {
-                const flat = targetIt.genericStart + args.len()
-                if flat >= prog.genKind.len() {
-                    break
-                }
-                const gk = prog.genKind.asSlice()[flat]
-                if gk == GENK_EFFECTS {
-                    args.push(TY_NONE)
-                    continue
-                }
-                if flat >= prog.genDefaultSpec.len() || prog.genDefaultSpec.asSlice()[flat] == GEN_NO_DEFAULT {
-                    break
-                }
-                if flat >= prog.genDefaultTy.len() {
-                    break
-                }
-                const rawDefault = prog.genDefaultTy.asSlice()[flat]
-                if rawDefault == 0 {
-                    break
-                }
-                const dv = substGenDefaultTy(inout prog, rawDefault, args.asSlice(), 0)
-                args.push(dv)
-            }
-            base = prog.pool.internGenericApp(itemIdx, args.asSlice())
-        }
-    } else {
-        // Named types are keyed by item index, which stays unique across modules.
-        base = resolveBaseTy(inout prog, modIdx, spec.baseSym, inout interner)
-    }
-    if base == TY_NONE {
-        return TY_NONE
-    }
-    if spec.hasArray || spec.hasSlice {
-        const kind: TyKind = if spec.hasArray {
-            .Array
-        } else {
-            .Slice
-        }
-        let lenData: u32 = 0
-        if spec.hasArray {
-            if spec.arrLenSym != 0 {
-                const itemLenIdx = lookupGenericParamIdx(
-                    prog,
-                    itemGenericStart,
-                    itemGenericCount,
-                    spec.arrLenSym
-                )
-                const ownerLenIdx = lookupGenericParamIdx(
-                    prog,
-                    ownerGenericStart,
-                    ownerGenericCount,
-                    spec.arrLenSym
-                )
-                if itemLenIdx >= 0 {
-                    lenData = ARRAY_LEN_PARAM | (ownerGenericCount.toU32() + itemLenIdx.toU32())
-                } else if ownerLenIdx >= 0 {
-                    lenData = ARRAY_LEN_PARAM | ownerLenIdx.toU32()
-                }
-            } else {
-                lenData = spec.arrLen
-            }
-        }
-        base = prog.pool.intern(wrappedTy(kind, base, lenData, spec.sliceMut))
-    }
-    if spec.hasPtr {
-        base = prog.pool.intern(wrappedTy(.Ptr, base, 0, spec.ptrMut))
-    }
-    if spec.hasOption {
-        base = prog.pool.intern(wrappedTy(.Option, base, 0, false))
-    }
-    return base
-}
-
-// Alias targets may chain (A -> B -> u8[]) in any declaration order, so aliases
-// reach a fixed point first; anything still pending afterwards is a cycle.
-func resolveAliasChain(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout diags: List<SemaDiag>
-) ! Alloc {
-    loop {
-        const before = countPendingAliases(prog)
-        if before == 0 {
-            break
-        }
-        for idx in 0..prog.items.len() {
-            const it = prog.items.asSlice()[idx]
-            if it.kind != .TypeAlias || it.aliasTy != TY_NONE {
-                continue
-            }
-            let resolved = TY_UNKNOWN
-            if it.aliasSpecIdx != NO_SPEC && it.aliasSpecIdx.toUsize() < prog.typeSpecs.len() {
-                resolved = resolveTypeRefSpec(
-                    inout prog,
-                    it.modIdx,
-                    specAt(prog, it.aliasSpecIdx),
-                    0,
-                    0,
-                    it.genericStart,
-                    it.genericCount,
-                    inout interner
-                )
-            }
-            if resolved == TY_NONE {
-                continue
-            }
-            const _ = prog.items.set(idx, itemWithAliasTy(it, resolved))
-        }
-        if countPendingAliases(prog) == before {
-            // Nothing can resolve: every remaining alias is part of a cycle.
-            for idx in 0..prog.items.len() {
-                const it = prog.items.asSlice()[idx]
-                if it.kind == .TypeAlias && it.aliasTy == TY_NONE {
-                    diags.push(SemaDiag { msgSym: 0,
-                            kind: .CyclicDefinition,
-                            modSym: modSymOfItem(prog, it),
-                            subjectSym: it.nameSym,
-                            tokStart: it.tokStart
-                            tokLen: 0,
-                        })
-                }
-            }
-            break
-        }
-    }
-    for idx in 0..prog.items.len() {
-        const it = prog.items.asSlice()[idx]
-        if it.kind == .TypeAlias && it.aliasTy == TY_NONE {
-            const _ = prog.items.set(idx, itemWithAliasTy(it, TY_UNKNOWN))
-        }
-    }
-}
-func resolveParamsOf(
-    inout prog: SemaProgram,
-    it: SemaItem,
-    owner: ArenaSpan,
-    inout interner: Interner
-) ! Alloc {
-    const total = prog.params.len()
-    const end = if it.paramStart + it.paramCount > total {
-        total
-    } else {
-        it.paramStart + it.paramCount
-    }
-    for j in it.paramStart..end {
-        const p = prog.params.asSlice()[j]
-        if p.tyId != TY_NONE {
-            continue
-        }
-        let tyId = TY_UNKNOWN
-        if p.specIdx.toUsize() < prog.typeSpecs.len() {
-            tyId = resolveTypeRefSpec(
-                inout prog,
-                it.modIdx,
-                specAt(prog, p.specIdx),
-                owner.start,
-                owner.count,
-                it.genericStart,
-                it.genericCount,
-                inout interner
-            )
-        }
-        if tyId == TY_NONE {
-            tyId = TY_UNKNOWN
-        }
-        const _ = prog.params.set(j, paramWithTy(p, tyId))
-    }
-}
-
-func resolveFieldsOf(
-    inout prog: SemaProgram,
-    it: SemaItem,
-    owner: ArenaSpan,
-    inout interner: Interner
-) ! Alloc {
-    const total = prog.fields.len()
-    const end = if it.fieldStart + it.fieldCount > total {
-        total
-    } else {
-        it.fieldStart + it.fieldCount
-    }
-    for j in it.fieldStart..end {
-        const f = prog.fields.asSlice()[j]
-        if f.tyId != TY_NONE {
-            continue
-        }
-        let tyId = TY_UNKNOWN
-        if f.specIdx.toUsize() < prog.typeSpecs.len() {
-            tyId = resolveTypeRefSpec(
-                inout prog,
-                it.modIdx,
-                specAt(prog, f.specIdx),
-                owner.start,
-                owner.count,
-                it.genericStart,
-                it.genericCount,
-                inout interner
-            )
-        }
-        if tyId == TY_NONE {
-            tyId = TY_UNKNOWN
-        }
-        const _ = prog.fields.set(j, fieldWithTy(f, tyId))
-    }
-}
-
-func resolveItemSignatures(
-    inout prog: SemaProgram,
-    idx: usize,
-    inout interner: Interner
-) ! Alloc {
-    const it = prog.items.asSlice()[idx]
-    const owner = ownerSpanOf(prog, it)
-    resolveParamsOf(inout prog, it, owner, inout interner)
-    resolveFieldsOf(inout prog, it, owner, inout interner)
-    if it.kind == .Unit && it.aliasSpecIdx != NO_SPEC && it.aliasSpecIdx.toUsize() < prog.typeSpecs.len() {
-        const cur = prog.items.asSlice()[idx]
-        const bty = resolveTypeRefSpec(
-            inout prog,
-            cur.modIdx,
-            specAt(prog, cur.aliasSpecIdx),
-            owner.start,
-            owner.count,
-            cur.genericStart,
-            cur.genericCount,
-            inout interner
-        )
-        const _ = prog.items.set(
-            idx,
-            itemWithAliasTy(cur, if bty == TY_NONE {
-                TY_UNKNOWN
-            } else {
-                bty
-            })
-        )
-    }
-    if it.retSpecIdx != NO_SPEC && it.retSpecIdx.toUsize() < prog.typeSpecs.len() {
-        const retTy = resolveTypeRefSpec(
-            inout prog,
-            it.modIdx,
-            specAt(prog, it.retSpecIdx),
-            owner.start,
-            owner.count,
-            it.genericStart,
-            it.genericCount,
-            inout interner
-        )
-        const _ = prog.items.set(
-            idx,
-            itemWithRetTy(it, if retTy == TY_NONE {
-                TY_UNKNOWN
-            } else {
-                retTy
-            })
-        )
-    }
-    if it.errSpecIdx != NO_SPEC && it.errSpecIdx.toUsize() < prog.typeSpecs.len() {
-        const cur = prog.items.asSlice()[idx]
-        const ety = resolveTypeRefSpec(
-            inout prog,
-            cur.modIdx,
-            specAt(prog, cur.errSpecIdx),
-            owner.start,
-            owner.count,
-            cur.genericStart,
-            cur.genericCount,
-            inout interner
-        )
-        if ety != TY_NONE && ety != TY_UNKNOWN {
-            const _ = prog.items.set(idx, itemWithErrTy(cur, ety))
-        }
-    }
-}
-
-// Pass 2.5 — every signature in the program becomes a TyId in prog.pool.
-export func resolveAllSignatures(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout diags: List<SemaDiag>
-) ! Alloc {
-    resolveAliasChain(inout prog, inout interner, inout diags)
-    for idx in 0..prog.items.len() {
-        resolveItemSignatures(inout prog, idx, inout interner)
-    }
 }
 
 // Orthogonal ClassMod validity matrix (RFC-0004 S2.1, Sprint 31; extracted
@@ -3628,7 +2927,7 @@ export func checkTestItems(prog: SemaProgram, inout diags: List<SemaDiag>) ! All
 
 // Sprint 57: substitute earlier generic parameters into a default type
 // (`struct Pair<T, U = T>` -> Pair<i32> fills U with i32).
-func substGenDefaultTy(
+export func substGenDefaultTy(
     inout prog: SemaProgram,
     ty: TyId,
     args: TyId[],
@@ -3690,7 +2989,7 @@ func substGenDefaultTy(
 
 // Sprint 47: resolve `<Err: error = SomeEnum>` / `= never` defaults and
 // Sprint 57 type defaults to TyIds parallel to genericParams (genDefaultTy).
-func genOwnerModOf(prog: SemaProgram, gi: usize): u32 {
+export func genOwnerModOf(prog: SemaProgram, gi: usize): u32 {
     for i in 0..prog.items.len() {
         const it = prog.items.asSlice()[i]
         if gi >= it.genericStart && gi < it.genericStart + it.genericCount {
@@ -3698,49 +2997,4 @@ func genOwnerModOf(prog: SemaProgram, gi: usize): u32 {
         }
     }
     return 0
-}
-
-export func resolveGenDefaults(inout prog: SemaProgram, inout interner: Interner) ! Alloc {
-    const n = prog.genericParams.len()
-    while prog.genDefaultTy.len() < n {
-        prog.genDefaultTy.push(0)
-    }
-    for gi in 0..n {
-        if gi >= prog.genKind.len() {
-            continue
-        }
-        const gk = prog.genKind.asSlice()[gi]
-        if gk != GENK_ERROR && gk != GENK_TYPE {
-            continue
-        }
-        if gi >= prog.genDefaultSpec.len() {
-            continue
-        }
-        const sp = prog.genDefaultSpec.asSlice()[gi]
-        if sp == GEN_NO_DEFAULT {
-            continue
-        }
-        if sp == GEN_NEVER_SPEC {
-            let _ = prog.genDefaultTy.set(gi, TY_NONE)
-            continue
-        }
-        if sp.toUsize() < prog.typeSpecs.len() {
-            const modIdx = genOwnerModOf(prog, gi)
-            let ownerStart: usize = 0
-            let ownerCount: usize = 0
-            for oi in 0..prog.items.len() {
-                const oit = prog.items.asSlice()[oi]
-                if gi >= oit.genericStart && gi < oit.genericStart + oit.genericCount {
-                    ownerStart = oit.genericStart
-                    ownerCount = oit.genericCount
-                    break
-                }
-            }
-            const spec = prog.typeSpecs.asSlice()[sp.toUsize()]
-            const ty = resolveTypeRefSpec(inout prog, modIdx, spec, ownerStart, ownerCount, 0, 0, inout interner)
-            if ty != TY_NONE && ty != TY_UNKNOWN {
-                let _ = prog.genDefaultTy.set(gi, ty)
-            }
-        }
-    }
 }
