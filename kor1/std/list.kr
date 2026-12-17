@@ -4,6 +4,7 @@ module std.list
 import sys.rt { kor_rt_alloc, kor_rt_memset, kor_rt_memmove, kor_rt_free }
 import std.arena { Arena, checkedAlignUp }
 import std.alloc {
+    AllocBlock,
     AllocErr,
     CapErr,
     MemLayout,
@@ -159,7 +160,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
         return List<T, A> { ptr: List<T, A>.sentinel(), count: 0, cap: 0, alloc: alloc }
     }
 
-    export static func tryWithCapacityIn(cap: usize, alloc: A): List<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export static func tryWithCapacityUsing(cap: usize, alloc: A): List<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
         if cap == 0 {
             return List<T, A>.newWithAlloc(alloc)
         }
@@ -169,8 +170,8 @@ export class List<T, A: IAllocator = HeapAlloc> {
         return List<T, A> { ptr: p, count: 0, cap: cap, alloc: alloc }
     }
 
-    export static func withCapacityIn(cap: usize, alloc: A): List<T, A> uses { Alloc.Heap, Alloc.Frame } {
-        return List<T, A>.tryWithCapacityIn(cap, alloc) catch (e) => trapAllocErr(e)
+    export static func withCapacityUsing(cap: usize, alloc: A): List<T, A> uses { Alloc.Heap, Alloc.Frame } {
+        return List<T, A>.tryWithCapacityUsing(cap, alloc) catch (e) => trapAllocErr(e)
     }
 
     export static func tryWithCapacity(cap: usize): List<T, A> ! AllocErr uses { Alloc.Heap } {
@@ -188,11 +189,11 @@ export class List<T, A: IAllocator = HeapAlloc> {
         return xs
     }
 
-    // Fallible allocation through the stored allocator into an
-    // out slot (statement catch at call sites; expression catches
-    // with `never` fallbacks do not lower cleanly yet).
-    export inout func tryAllocLayout(layout: MemLayout, inout out: u8*) ! AllocErr uses { Alloc.Heap } {
-        out = this.alloc.allocate(layout) catch (e) => throw e
+    // Fallible allocation through the stored allocator, returning
+    // the owned block (call sites use a typed block fallback).
+    export inout func tryAllocBlock(layout: MemLayout): AllocBlock ! AllocErr uses { Alloc.Heap } {
+        const p = this.alloc.allocate(layout) catch (e) => throw e
+        return AllocBlock { ptr: p, layout: layout }
     }
 
     // Fallible capacity initialization on a fresh list (statement
@@ -294,7 +295,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
             return
         }
         const newCap = try calcAmortizedCap(this.cap, need, sizeOf<T>())
-        this.tryGrowExact(newCap)
+        try this.tryGrowExact(newCap)
     }
 
     @cold @inline(.never)
@@ -325,7 +326,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
     }
 
     export inout func tryPush(val: T) ! AllocErr uses { Alloc.Heap } {
-        this.tryGrowToNeed(this.count + 1)
+        try this.tryGrowToNeed(this.count + 1)
         raw {
             ptrWrite(ptrAdd(this.ptr, this.count), val)
         }
@@ -333,7 +334,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
     }
 
     export inout func tryPushMove(move val: T) ! AllocErr uses { Alloc.Heap } {
-        this.tryGrowToNeed(this.count + 1)
+        try this.tryGrowToNeed(this.count + 1)
         raw {
             ptrWrite(ptrAdd(this.ptr, this.count), move val)
         }
@@ -369,7 +370,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
             throw AllocErr.CapacityOverflow
         }
         const need: usize = this.count + additional
-        this.tryGrowToNeed(need)
+        try this.tryGrowToNeed(need)
     }
 
     export inout func reserve(additional: usize) uses { Alloc.Heap } {
@@ -381,7 +382,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
             throw AllocErr.CapacityOverflow
         }
         const need: usize = this.count + additional
-        this.tryGrowExact(need)
+        try this.tryGrowExact(need)
     }
 
     export inout func reserveExact(additional: usize) uses { Alloc.Heap } {
@@ -436,7 +437,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
         if at > this.count {
             trapBounds()
         }
-        this.tryGrowToNeed(this.count + 1)
+        try this.tryGrowToNeed(this.count + 1)
         if at < this.count {
             raw {
                 kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, at + 1)), ptrCast<u8>(ptrAdd(this.ptr, at)), (this.count - at) * sizeOf<T>())
@@ -528,7 +529,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
         if n == 0 {
             return
         }
-        this.tryGrowToNeed(this.count + n)
+        try this.tryGrowToNeed(this.count + n)
         raw {
             kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, this.count)), ptrCast<u8>(src.ptr), n * sizeOf<T>())
         }
@@ -559,7 +560,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
         this.count += n
     }
 
-    export inout func splitOff(at0: usize): List<T, A> uses { Alloc.Heap, Alloc.Frame } {
+    export inout func splitOff(at0: usize): List<T, A> uses { Alloc.Heap } {
         let at: usize = at0
         if at > this.count {
             at = this.count
@@ -573,9 +574,11 @@ export class List<T, A: IAllocator = HeapAlloc> {
             trapAllocErr(AllocErr.CapacityOverflow)
         }
         const layout = MemLayout { size: n * sizeOf<T>(), align: alignOf<T>() }
-        let rawBuf: u8* = raw { ptrNull<u8>() }
-        this.tryAllocLayout(layout, inout rawBuf) catch (e) => trapAllocErr(e)
-        const buf = raw { ptrCast<T>(rawBuf) }
+        const block = this.tryAllocBlock(layout) catch (e) => AllocBlock { ptr: raw { ptrNull<u8>() }, layout: layout }
+        if raw { ptrIsNull(block.ptr) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const buf = raw { ptrCast<T>(block.ptr) }
         raw {
             kor_rt_memmove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, at)), n * sizeOf<T>())
         }
@@ -703,7 +706,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
         if newLen == this.count {
             return
         }
-        this.tryReserveExact(newLen - this.count)
+        try this.tryReserveExact(newLen - this.count)
         while this.count < newLen {
             let v = makeElem(this.count)
             raw {
@@ -1208,13 +1211,13 @@ export class RawBuffer<T, A: IAllocator = HeapAlloc> {
 
     export static func newWithAlloc(alloc: A): RawBuffer<T, A> => RawBuffer<T, A> { ptr: RawBuffer<T, A>.sentinel(), cap: 0, alloc: alloc }
 
-    export static func tryWithCapacityIn(cap: usize, alloc: A): RawBuffer<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export static func tryWithCapacityUsing(cap: usize, alloc: A): RawBuffer<T, A> ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
         let buf = RawBuffer<T, A>.newWithAlloc(alloc)
-        buf.rbTryGrowTo(cap)
+        try buf.rbTryGrowTo(cap)
         return buf
     }
 
-    export static func withCapacityIn(cap: usize, alloc: A): RawBuffer<T, A> uses { Alloc.Heap, Alloc.Frame } {
+    export static func withCapacityUsing(cap: usize, alloc: A): RawBuffer<T, A> uses { Alloc.Heap, Alloc.Frame } {
         let buf = RawBuffer<T, A>.newWithAlloc(alloc)
         buf.rbGrowTo(cap)
         return buf
@@ -1262,7 +1265,7 @@ export class RawBuffer<T, A: IAllocator = HeapAlloc> {
         if additional > ISIZE_MAX - this.cap {
             throw AllocErr.CapacityOverflow
         }
-        this.rbTryGrowTo(this.cap + additional)
+        try this.rbTryGrowTo(this.cap + additional)
     }
 
     export inout func rbGrowBy(additional: usize) uses { Alloc.Heap, Alloc.Frame } {
@@ -1465,7 +1468,7 @@ export class SmallList<T, N, A: IAllocator = HeapAlloc> {
     export inout func asSlice(): T[] => raw { ptrSlice<T>(this.storagePtr(), this.count) }
 
     inout func spillTo(newCap: usize) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
-        this.heap.rbTryGrowTo(newCap)
+        try this.heap.rbTryGrowTo(newCap)
         if this.count > 0 {
             raw {
                 kor_rt_memmove(ptrCast<u8>(this.heap.bufPtr()), ptrCast<u8>(this.buf.basePtr()), this.count * sizeOf<T>())
@@ -1474,14 +1477,14 @@ export class SmallList<T, N, A: IAllocator = HeapAlloc> {
         this.spilled = true
     }
 
-    export inout func tryPush(val: T) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
+    export inout func tryPushSmall(val: T) ! AllocErr uses { Alloc.Heap, Alloc.Frame } {
         if !this.spilled && this.count >= this.capacity() {
             const grown = try calcGrowth15x(this.capacity(), this.count + 1, sizeOf<T>())
-            this.spillTo(grown)
+            try this.spillTo(grown)
         }
         if this.spilled && this.count >= this.heap.capacity() {
             const grownH = try calcGrowth15x(this.heap.capacity(), this.count + 1, sizeOf<T>())
-            this.heap.rbTryGrowTo(grownH)
+            try this.heap.rbTryGrowTo(grownH)
         }
         raw {
             ptrWrite(ptrAdd(this.storagePtr(), this.count), val)
@@ -1489,8 +1492,8 @@ export class SmallList<T, N, A: IAllocator = HeapAlloc> {
         this.count += 1
     }
 
-    export inout func push(val: T) uses { Alloc.Heap, Alloc.Frame } {
-        this.tryPush(val) catch (e) => trapAllocErr(e)
+    export inout func pushSmall(val: T) uses { Alloc.Heap, Alloc.Frame } {
+        this.tryPushSmall(val) catch (e) => trapAllocErr(e)
     }
 
     @inline(.always)
