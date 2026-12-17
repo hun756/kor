@@ -871,7 +871,11 @@ fn run_test_aot(
             return Err(ExitCode::from(1));
         }
     };
-    let exe = std::env::temp_dir().join(format!("kor-test-aot-{}.exe", std::process::id()));
+    let exe = std::env::temp_dir().join(format!(
+        "kor-test-aot-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
     let timed = match link_executable_timed(&omega, &exe, &extra, false) {
         Ok(timed) => timed,
         Err(error) => {
@@ -1388,11 +1392,11 @@ fn run_linked_temp(
             return ExitCode::from(1);
         }
     };
-    let exe_name = if cfg!(windows) {
-        format!("kor-run-aot-{}.exe", std::process::id())
-    } else {
-        format!("kor-run-aot-{}", std::process::id())
-    };
+    let exe_name = format!(
+        "kor-run-aot-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    );
     let temp_exe = std::env::temp_dir().join(exe_name);
     let timings = match link_executable_timed(omega, &temp_exe, &extra, preverified) {
         Ok(timings) => timings,
@@ -1444,13 +1448,26 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         return Err(ExitCode::from(1));
     };
     let temp_kbc = std::env::temp_dir().join(format!("kor-run-s1-{}.kbc", std::process::id()));
-    let parent = Path::new(path)
+    // Resolve the entry before changing the worker's working directory:
+    // a relative nested path like `examples/foo/main.kr` would otherwise
+    // be resolved a second time against its own parent directory.
+    let entry_path = {
+        let given = Path::new(path);
+        if given.is_absolute() {
+            given.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(given))
+                .unwrap_or_else(|_| given.to_path_buf())
+        }
+    };
+    let parent = entry_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let emitted = std::process::Command::new(&worker)
         .arg("emit")
-        .arg(path)
+        .arg(&entry_path)
         .arg("-o")
         .arg(&temp_kbc)
         .current_dir(parent)
