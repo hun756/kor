@@ -49,7 +49,7 @@ import kir.ctx_lookup {
 }
 import kir.emit { internPtr, valOf }
 import kir.emit_ops { memStore }
-import kir.emit_flow { fieldPtr, gammaTy, memLoad }
+import kir.emit_flow { emitTrap, fieldPtr, gammaTy, memLoad }
 import kir.emit_inst {
     beginStateRegion,
     endRegion,
@@ -71,6 +71,7 @@ import kir.types {
     KTY_RESULT,
     KTY_SLICE,
     KTY_U64,
+    TRAP_PANIC,
     KirModule
 }
 import sema.ty { TY_NONE, TyId, TyKind }
@@ -79,6 +80,7 @@ import std.list { List }
 import std.str { Str, strEq }
 import syntax.ast { argNameSymOf, argValueOf }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.parser_core { tokIs }
 import syntax.tree { firstChildOf, nextSiblingOf }
 import hir.types {
     FN_DESTROY,
@@ -105,6 +107,43 @@ import kir.ctrl_06 {
     inferPatternSubst
 }
 import kir.lower_hook { LowerHook }
+
+func itemRetIsNever(c: LCtx, item: u32, mv: ModView): bool {
+    const idx = item.toUsize()
+    if idx >= c.module.items.len {
+        return false
+    }
+    const nid = c.module.items[idx].cstNodeId
+    if nid == NO_NODE || nid.toUsize() >= mv.nodes.len {
+        return false
+    }
+    const nd = mv.nodes[nid.toUsize()]
+    let stop = nd.firstTok + nd.tokCount
+    let ch = firstChildOf(mv.nodes, nid)
+    while ch != NO_NODE {
+        const ck = mv.nodes[ch.toUsize()].kind
+        if ck == NodeKind.Block || ck == NodeKind.ArrowBody {
+            const ct = mv.nodes[ch.toUsize()].firstTok
+            if ct < stop {
+                stop = ct
+            }
+            break
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    if stop > mv.toks.len {
+        stop = mv.toks.len
+    }
+    let i = stop
+    while i > nd.firstTok {
+        i -= 1
+        const k = mv.toks[i].kind
+        if k != .Whitespace && k != .Newline && k != .LineComment && k != .DocComment && k != .BlockComment {
+            return tokIs(mv.src, mv.toks, i, "never")
+        }
+    }
+    return false
+}
 
 export func finishItemCallNode(
     inout m: KirModule,
@@ -614,6 +653,10 @@ export func finishItemCallNode(
         const eret = sigResult(inout m, esig, 0)
         vals.push(c.flow.state)
         const rv = callExtern(inout m, inout c, wantLambda, vals, esig)
+        if itemRetIsNever(c, item, mv) {
+            emitTrap(inout m, inout c, TRAP_PANIC)
+            return badE()
+        }
         if eret == voidOf(c) || eret == NO_TY {
             return valE(voidOf(c), c.types.voidVal)
         }
@@ -639,6 +682,10 @@ export func finishItemCallNode(
     vals.push(c.flow.state)
     const n = callRet(inout m, inout c, wantLambda, vals, retTy)
     c.flow.state = valOf(inout m, n, 1)
+    if itemRetIsNever(c, item, mv) {
+        emitTrap(inout m, inout c, TRAP_PANIC)
+        return badE()
+    }
     if sretSlot != NO_VAL {
         if retTy == boolOf(c) {
             const flag = valOf(inout m, n, 0)
