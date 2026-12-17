@@ -11,7 +11,6 @@ import hir.types {
     FN_PROP_YIELD,
     FN_VIRTUAL,
     HirItemKind,
-    LAYOUT_PACKED,
     MOD_ISOLATED,
     MOD_OPEN,
     MOD_SEALED,
@@ -23,17 +22,12 @@ import sema.effects {
     EFF_IO,
     fxClosureBodyBits,
     newMaskToOld,
-    oldMaskToNew,
     channelOfName,
     familyOfChannel,
-    lowestEffBit,
-    effNameOfBit,
     propMaskOf,
     providedOfHandlerSym,
     CH_ALLOC,
-    CH_NONE,
-    FXF_HAS_USES,
-    FXF_PURE
+    CH_NONE
 }
 import sema.bctx {
     BCtx,
@@ -45,7 +39,6 @@ import sema.bctx {
     LocalVar,
     NO_IDX_CODE,
     NO_ITEM,
-    OwnState,
     Provenance,
     SP_BOOL,
     SP_STR,
@@ -58,7 +51,6 @@ import sema.bctx {
     bindLocal,
     allInitFieldsReady,
     andInitState,
-    fieldSpan,
     findMethodOf,
     intLitValue,
     internTy,
@@ -70,8 +62,6 @@ import sema.bctx_types {
     bindLocalRaw,
     blankE,
     boolE,
-    boundIfaceOf,
-    castTy,
     checkScopeExit,
     compat,
     condOk,
@@ -97,7 +87,6 @@ import sema.bctx_types {
 import sema.bctx_preds {
     enumVariantTotal,
     fieldTyByName,
-    isContainerKind,
     findAnyTopItem,
     findLocal,
     findNamed,
@@ -120,17 +109,14 @@ import sema.bctx_preds {
     isTrivialScalarCopy,
     isViewTy,
     literalAssignOk,
-    localCopy,
     noDiv,
     nodeEnd,
     noteConsume,
-    ownerItemOf,
     syncOwnerIs
 }
 import sema.bctx_walk {
     upgradeCapture,
     patBindContainsText,
-    projectionAllows,
     recordViewDeps,
     requireLive,
     requireMutable,
@@ -146,7 +132,6 @@ import sema.bctx_walk {
 }
 import sema.diag { DiagKind, SemaDiag }
 import sema.check_top { resolveTypeRefNode }
-import sema.check_extra { resolveTypeRefSpec }
 import sema.scan_spec { pushTypeSpec }
 import sema.derive { DERIVE_JSON }
 import sema.model {
@@ -179,7 +164,6 @@ import sema.ty {
     wrappedTy
 }
 import std.interner { Interner }
-import std.string { String }
 import std.list { List }
 import std.str { Str, StrBuf, strEq }
 import syntax.kind {
@@ -194,9 +178,7 @@ import syntax.ast { argNameSymOf, argValueOf }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import sema.body_hook { ExprWalkHook }
 import sema.body_base {
-    rootIsMutPtr,
     projFieldBit,
-    naturalAlignOf,
     CallValArg,
     checkPolyForbidAt,
     bindingNameTok,
@@ -214,13 +196,11 @@ import sema.effect_audit {
     fieldNameSymOf,
     childList,
     countNamedFields,
-    substIfaceTy,
     countInoutYieldStmts,
     importedBySelector,
     yieldStmtIsInout,
     checkClosureAgainstFnTy,
     checkCallArg,
-    isBuiltinCallName,
     exprRootsSym,
     checkWithExprEscape,
     closureEffOf
@@ -240,12 +220,26 @@ import sema.body_expr {
     strEqDiagFx,
     simdChainedElemFloat
 }
-
-func opTokBetween(c: BCtx, lhsId: u32, rhsId: u32): usize {
-    const lhsEnd = nodeEnd(c.nodes[lhsId.toUsize()])
-    const rhsStart = c.nodes[rhsId.toUsize()].firstTok
-    return firstSigTok(c, lhsEnd, rhsStart)
+import sema.body_ops {
+    lookupLensBindSema,
+    lockBindingNameSym,
+    indexResult,
+    opTokBetween,
+    isPackedUnalignedInfo,
+    isUncalledMethodAccess,
+    lockResolveMutexTy,
+    labelSymOf,
+    fmtWriterSupports,
+    handlerNameSymOf,
+    pathE,
+    isPackedUnalignedField,
+    finishCall,
+    optMemberSym,
+    joinIfStates,
+    memberAccess,
+    importAliasExists
 }
+
 
 // Sprint 37: field-lens chain resolution for `T::f1::f2`. Walks the
 // LensExpr token range (root ident, then `::` + ident pairs),
@@ -352,15 +346,6 @@ func walkLensChainNode(
     // The pool grew past the BCtx snapshot; resync so poolGet sees it.
     refreshPool(inout prog, inout c)
     return chainTy
-}
-
-func lookupLensBindSema(prog: SemaProgram, itemIdx: u32, paramSym: u32): TyId {
-    for i in 0..prog.pool.lensBinds.item.len() {
-        if prog.pool.lensBinds.item.asSlice()[i] == itemIdx && prog.pool.lensBinds.param.asSlice()[i] == paramSym {
-            return prog.pool.lensBinds.ty.asSlice()[i]
-        }
-    }
-    return TY_NONE
 }
 
 func walkExprNode(
@@ -1268,592 +1253,6 @@ func walkExprNode(
 
     return blankE()
 }
-func pathE(base: EInfo, ty: TyId, member: u32, owner: u32): EInfo {
-    return EInfo {
-        ty: ty,
-        sym: base.sym,
-        member: member,
-        owner: owner,
-        typeName: base.typeName,
-        bare: false,
-        placeRoot: false,
-        fallible: base.fallible,
-        prov: .Global,
-        moved: base.moved,
-        isFreshInit: false
-    }
-}
-
-// Sprint 53 Faz 0.2: a method name reached through field-access syntax
-// (`list.len`) is a compile error, never a silent zero in KIR. Field and
-// property accesses keep working through their own declarations.
-func isUncalledMethodAccess(c: BCtx, exprId: u32, owner: u32, member: u32): bool {
-    if owner.toUsize() >= c.items.len || member == 0 {
-        return false
-    }
-    const parentId = c.nodes[exprId.toUsize()].parent
-    if parentId != NO_NODE && parentId.toUsize() < c.nodes.len {
-        const pn = c.nodes[parentId.toUsize()]
-        if (pn.kind == NodeKind.CallExpr || pn.kind == NodeKind.OptCallExpr) && pn.firstChild == exprId {
-            return false
-        }
-    }
-    if findMethodOf(c, owner, member) == NO_ITEM {
-        return false
-    }
-    if findPropItem(c, owner, member, FN_PROP_GET) != NO_ITEM || findPropItem(c, owner, member, FN_PROP_YIELD) != NO_ITEM {
-        return false
-    }
-    const oit = c.items[owner.toUsize()]
-    const fend = fieldSpan(c, oit)
-    for i in oit.fieldStart..fend {
-        if c.fields[i].nameSym == member {
-            return false
-        }
-    }
-    return true
-}
-
-func packedFieldInfoOfNode(c: BCtx, nodeId: u32): EInfo {
-    let nid = nodeId
-    while nid != NO_NODE && c.nodes[nid.toUsize()].kind == NodeKind.ParenExpr {
-        nid = firstChildOf(c.nodes, nid)
-    }
-    if nid == NO_NODE || c.nodes[nid.toUsize()].kind != NodeKind.FieldExpr {
-        return blankE()
-    }
-    let baseId = firstChildOf(c.nodes, nid)
-    if baseId == NO_NODE {
-        return blankE()
-    }
-    let member = fieldNameSymOf(c, nid, baseId)
-    if member == 0 {
-        return blankE()
-    }
-    let baseTy: TyId = TY_UNKNOWN
-    if c.nodes[baseId.toUsize()].kind == NodeKind.FieldExpr {
-        let inner = packedFieldInfoOfNode(c, baseId)
-        if inner.owner == NO_ITEM {
-            return blankE()
-        }
-        baseTy = inner.ty
-    } else if c.nodes[baseId.toUsize()].kind == NodeKind.IdentExpr || c.nodes[baseId.toUsize()].kind == NodeKind.ThisExpr {
-        let sym = c.toks[c.nodes[baseId.toUsize()].firstTok].sym
-        let slot = findLocal(c, sym)
-        if slot >= c.localTop {
-            return blankE()
-        }
-        baseTy = c.locals.asSlice()[slot].tyId
-    } else {
-        return blankE()
-    }
-    let bn = poolGet(c, baseTy)
-    let elemTy = if bn.kind == TyKind.Ptr {
-        bn.inner
-    } else {
-        baseTy
-    }
-    let owner = ownerItemOf(c, elemTy)
-    if owner == NO_ITEM {
-        return blankE()
-    }
-    let oit = c.items[owner.toUsize()]
-    let fend = fieldSpan(c, oit)
-    for f in oit.fieldStart..fend {
-        if c.fields[f].nameSym == member {
-            let e = blankE()
-            e.ty = c.fields[f].tyId
-            e.member = member
-            e.owner = owner
-            return e
-        }
-    }
-    return blankE()
-}
-
-func isPackedUnalignedField(c: BCtx, nodeId: u32): bool {
-    let info = packedFieldInfoOfNode(c, nodeId)
-    if info.owner == NO_ITEM {
-        return false
-    }
-    let oit = c.items[info.owner.toUsize()]
-    if oit.layoutKind != LAYOUT_PACKED {
-        return false
-    }
-    return naturalAlignOf(c, info.ty, 0) > 1
-}
-
-func isPackedUnalignedInfo(c: BCtx, e: EInfo): bool {
-    if e.owner == NO_ITEM || e.member == 0 || e.owner.toUsize() >= c.items.len {
-        return false
-    }
-    let oit = c.items[e.owner.toUsize()]
-    if oit.layoutKind != LAYOUT_PACKED {
-        return false
-    }
-    let fend = fieldSpan(c, oit)
-    for f in oit.fieldStart..fend {
-        if c.fields[f].nameSym == e.member {
-            return naturalAlignOf(c, c.fields[f].tyId, 0) > 1
-        }
-    }
-    return false
-}
-
-func memberAccess(inout c: BCtx, base: EInfo, member: u32): EInfo ! Alloc {
-    if kindOf(c, base.ty) == .TypeParam {
-        const tp = poolGet(c, base.ty).data
-        const iface = boundIfaceOf(c, tp)
-        if iface != NO_ITEM {
-            if findMethodOf(c, iface, member) == NO_ITEM {
-                emitTok(inout c, .UnsatisfiedGenericBound, member, 0)
-            }
-            return pathE(base, TY_UNKNOWN, member, NO_ITEM)
-        }
-    }
-    const owner = if base.typeName != NO_ITEM {
-        base.typeName
-    } else {
-        ownerItemOf(c, base.ty)
-    }
-    if member == c.lenSym && isSlicey(c, base.ty) {
-        return pathE(base, TY_USIZE, member, owner)
-    }
-    if owner == NO_ITEM || member == 0 {
-        return pathE(base, TY_UNKNOWN, member, owner)
-    }
-    const oidx = owner.toUsize()
-    if oidx >= c.items.len {
-        return pathE(base, TY_UNKNOWN, member, owner)
-    }
-    const oit = c.items[oidx]
-    const fend = fieldSpan(c, oit)
-    const isMethod = findMethodOf(c, owner, member) != NO_ITEM
-    let fty = TY_UNKNOWN
-    let i = oit.fieldStart
-    while i < fend {
-        const f = c.fields[i]
-        if f.nameSym == member {
-            fty = f.tyId
-            if base.sym == c.thisSym && c.projectionActive && !projectionAllows(
-                c,
-                member
-            ) {
-                let isAssignLhs = c.initAssignField != NO_ITEM && (i - oit.fieldStart).toU32() == c.initAssignField
-                if !isAssignLhs {
-                    emitTok(inout c, .FieldProjectionViolation, member, 0)
-                }
-            }
-            if !isMethod && f.vis == Visibility.Private && oit.modIdx != c.modIdx {
-                emitTok(inout c, .PrivateImport, member, 0)
-            }
-            i = fend
-        } else {
-            i += 1
-        }
-    }
-    if fty == TY_UNKNOWN {
-        let getItem = findPropItem(c, owner, member, FN_PROP_GET)
-        let yieldItem = findPropItem(c, owner, member, FN_PROP_YIELD)
-        if getItem != NO_ITEM || yieldItem != NO_ITEM {
-            let pty = if getItem != NO_ITEM {
-                c.items[getItem.toUsize()].retTy
-            } else {
-                c.items[yieldItem.toUsize()].retTy
-            }
-            let pe = pathE(base, pty, member, owner)
-            pe.placeRoot = yieldItem != NO_ITEM
-            return pe
-        }
-    }
-    let e = pathE(base, fty, member, owner)
-    e.placeRoot = base.placeRoot && isMethod
-    return e
-}
-func indexResult(
-    inout prog: SemaProgram,
-    inout c: BCtx,
-    base: EInfo,
-    isSlice: bool
-): EInfo ! Alloc {
-    if isVague(c, base.ty) {
-        return tempOf(base, TY_UNKNOWN)
-    }
-    const inner = elemTy(c, base.ty)
-    if !isSlice {
-        let e = litE(inner) // Keep the root so an assignment can check its mutability/liveness.
-        e.sym = base.sym
-        return e
-    }
-    if !isSlicey(c, base.ty) && !isPtrTy(c, base.ty) {
-        return tempOf(base, TY_UNKNOWN)
-    }
-    const n = poolGet(c, base.ty)
-    const sliced = internTy(
-        inout prog,
-        inout c,
-        wrappedTy(.Slice, inner, 0, n.isMut)
-    )
-    let e = tempOf(base, sliced)
-    e.sym = base.sym
-    return e
-}
-func fmtWriterSupports(c: BCtx, e: EInfo): bool {
-    if e.ty == TY_NONE {
-        return false
-    }
-    if kindOf(c, e.ty) == .TypeParam {
-        const tp = poolGet(c, e.ty).data
-        const iface = boundIfaceOf(c, tp)
-        return iface != NO_ITEM
-    }
-    const owner = ownerItemOf(c, e.ty)
-    if owner != NO_ITEM && findMethodOf(c, owner, c.writeBytesSym) != NO_ITEM {
-        return true
-    }
-    for i in 0..c.items.len {
-        const it = c.items[i]
-        if it.ownerItemIdx != NO_ITEM && it.kind == HirItemKind.Func && it.nameSym == c.writeBytesSym {
-            return true
-        }
-    }
-    return false
-}
-
-func isSinkMemberName(name: Str): bool => switch name {
-    "write" => true
-    "append" => true
-    "writeFmt" => true
-    _ => false
-}
-
-func importAliasExists(c: BCtx, sym: u32): bool {
-    const midx = c.modIdx.toUsize()
-    if midx >= c.mods.len {
-        return false
-    }
-    const mm = c.mods[midx]
-    const iend = if mm.importStart + mm.importCount > c.imports.len {
-        c.imports.len
-    } else {
-        mm.importStart + mm.importCount
-    }
-    for i in mm.importStart..iend {
-        if c.imports[i].aliasSym == sym {
-            return true
-        }
-    }
-    return false
-}
-
-func finishCall(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout c: BCtx,
-    callee: EInfo,
-    itemIdx: u32,
-    argc: usize,
-    at: usize
-): EInfo ! Alloc {
-    if itemIdx == NO_ITEM {
-        if callee.typeName != NO_ITEM && callee.typeName.toUsize() < c.items.len && c.items[callee.typeName.toUsize()].kind == HirItemKind.Unit {
-            return litE(internTy(
-                inout prog,
-                inout c,
-                namedTy(.Aggregate, callee.typeName)
-                ))
-        }
-        // Sprint 51: calling a local/parameter whose type is `fn(...): T ! Err
-        // uses E` carries the signature's result, error and effect bounds.
-        if callee.member == 0 && kindOf(c, callee.ty) == TyKind.FnType {
-            const fsig = prog.pool.fnSigOf(callee.ty)
-            if argc.toUsize() != fsig.paramCount.toUsize() {
-                emitTok(inout c, .TypeMismatch, callee.sym, at)
-            }
-            let needOld = fsig.effMask
-            if fsig.usesMask != 0 {
-                needOld = needOld | newMaskToOld(fsig.usesMask)
-            }
-            if needOld != 0 {
-                let allowOld = c.fnDeclaredEff
-                if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-                    allowOld = allowOld | newMaskToOld(c.items[c.itemIdx.toUsize()].fxUses)
-                }
-                if (needOld & ~allowOld) != 0 {
-                    emitTok(inout c, .UnhandledEffect, callee.sym, at)
-                }
-            }
-            let out = blankE()
-            if fsig.retTy != TY_NONE && fsig.retTy != TY_VOID {
-                out = litE(fsig.retTy)
-            } else {
-                out = litE(TY_VOID)
-            }
-            out.fallible = fsig.errTy != TY_NONE && fsig.errTy != TY_VOID
-            return out
-        }
-        // Raw-only operations used outside a raw block. Raw blocks are walked
-        // with rawDepth raised, so anything seen at depth zero is outside one.
-        if c.rawDepth == 0 && callee.member == 0 && callee.sym != 0 && isRawPtrOp(interner.resolve(callee.sym)) {
-            emitTok(inout c, .RawRequiresRawContext, callee.sym, at)
-        }
-        const name = if callee.member != 0 {
-            callee.member
-        } else {
-            callee.sym
-        }
-        const cast = castTy(interner.resolve(name))
-        if cast != TY_NONE {
-            return litE(cast)
-        }
-        // Sprint 57: intrinsic return typing for the compile-time/raw
-        // primitives whose KIR lowering materializes the real value.
-        if callee.member == 0 && callee.sym != 0 {
-            const bn = interner.resolve(callee.sym)
-            if strEq(bn, "needsDrop") || strEq(bn, "ptrIsNull") {
-                return litE(TY_BOOL)
-            }
-            if strEq(bn, "dropInPlace") {
-                return litE(TY_VOID)
-            }
-            if strEq(bn, "ptrFromAddr") || strEq(bn, "ptrAddrOf") {
-                return litE(TY_UNKNOWN)
-            }
-        }
-        // Silent-missing-import lock: a bare call that resolves to no item,
-        // no local and no builtin is an undefined symbol (E0203), never a
-        // silent zero. Builtin names stay exempt (kir lowers them specially).
-        if callee.member == 0 && callee.typeName == NO_ITEM && callee.sym != 0 {
-            if findLocal(c, callee.sym) >= c.localTop && !patBindContainsText(inout c, callee.sym, inout interner) && !importedBySelector(c, callee.sym) && !isBuiltinCallName(interner.resolve(callee.sym)) {
-                emitTok(inout c, .UnresolvedImport, callee.sym, at)
-            }
-        }
-        // Sprint 37: synthetic fallible callees (@derive(Json)
-        // fromJson/fromJsonReader) carry fallible on the callee EInfo.
-        if callee.fallible {
-            let fr = litE(callee.ty)
-            fr.fallible = true
-            return fr
-        }
-        // Sprint 51: Option::unwrap() typing resolved in FieldExpr.
-        if callee.member != 0 && strEq(interner.resolve(callee.member), "unwrap") && callee.ty != TY_NONE && callee.ty != TY_UNKNOWN {
-            return litE(callee.ty)
-        }
-        return blankE()
-    }
-    const it = c.items[itemIdx.toUsize()] // Destroy is compiler-owned: an explicit call would double-drop at scope exit.
-    let effRetTy = it.retTy
-    let effErrTy = it.errTy
-    if callee.member != 0 && callee.sym != 0 {
-        const recvSlot = findLocal(c, callee.sym)
-        if recvSlot < c.localTop {
-            const recvSemaTy = c.locals.asSlice()[recvSlot].tyId
-            if recvSemaTy != TY_NONE && kindOf(c, recvSemaTy) == .Poly {
-                const rp = poolGet(c, recvSemaTy)
-                const inner = rp.inner
-                if inner != TY_NONE && kindOf(c, inner) == .GenericApp {
-                    const cnt = prog.pool.genericArgCount(inner)
-                    let iargs = List<TyId>.withCapacity(cnt)
-                    defer {
-                        (move iargs).free()
-                    }
-                    for ai in 0..cnt {
-                        iargs.push(prog.pool.genericArgAt(inner, ai))
-                    }
-                    effRetTy = substIfaceTy(inout prog, inout c, it.retTy, iargs.asSlice())
-                    effErrTy = substIfaceTy(inout prog, inout c, it.errTy, iargs.asSlice())
-                }
-            }
-        }
-    }
-    if callee.member != 0 && callee.owner != NO_ITEM && callee.owner.toUsize() < c.items.len && c.items[callee.owner.toUsize()].kind == HirItemKind.Class && callee.member == c.destroySym {
-        emitTok(inout c, .AsymmetricLinearBranch, callee.member, at)
-    }
-    if it.vis == Visibility.Private && it.modIdx != c.modIdx {
-        emitTok(inout c, .PrivateImport, it.nameSym, at)
-    }
-    if it.kind == HirItemKind.ExternFunc && c.rawDepth == 0 {
-        emitTok(inout c, .RawRequiresRawContext, it.nameSym, at)
-    }
-    // Arity (incl. omitted defaults) is diagnosed by walkCallNode's argument
-    // mapping; the raw source count no longer needs to equal paramCount here.
-    if !it.isStatic && it.ownerItemIdx != NO_ITEM {
-        if it.recvMode == .Inout {
-            if !rootIsMutPtr(c, callee.sym) && !callee.moved {
-                requireMutable(inout c, callee.sym, at)
-            }
-            if !callee.moved {
-                requireLive(inout c, callee.sym, at)
-            }
-            if callee.sym == c.thisSym && callee.member != 0 && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-                let curIt3 = c.items[c.itemIdx.toUsize()]
-                if curIt3.hasProj && (!it.hasProj || (it.projWriteMask & ~curIt3.projWriteMask) != 0) {
-                    emitTok(inout c, .OverlappingViewAccess, callee.member, at)
-                }
-            }
-        }
-        if it.recvMode == .Move {
-            if callee.placeRoot {
-                const slot = findLocal(c, callee.sym)
-                if slot < c.localTop {
-                    if !callee.moved {
-                        emitTok(
-                            inout c,
-                            .ImplicitCopyOfMoveOnly,
-                            callee.member,
-                            at
-                        )
-                    }
-                    noteConsume(inout c, slot)
-                }
-            }
-        }
-    }
-    const need = it.transEff
-    let allowEff: u32 = c.fnDeclaredEff
-    let callerFxDecl: bool = false
-    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-        let curFx = c.items[c.itemIdx.toUsize()]
-        allowEff = allowEff | newMaskToOld(curFx.fxUses)
-        callerFxDecl = (curFx.fxFlags & FXF_HAS_USES) != 0 || (curFx.fxFlags & FXF_PURE) != 0 || curFx.fxForbids != 0 || curFx.fxForbidsProp != 0
-    }
-    if c.dbgSym == 0xFFFFFFFF {
-        c.dbgSym = interner.intern("dbg")
-    }
-    if c.diagNameSym == 0xFFFFFFFF {
-        c.diagNameSym = interner.intern("diag")
-    }
-    let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && callee.sym == c.dbgSym) || (callee.member != 0 && callee.sym != 0 && callee.sym == c.diagNameSym)
-    if !callerFxDecl && !isFxBuiltin && (need & ~allowEff) != 0 {
-        emitTok(inout c, .UnhandledEffect, it.nameSym, at)
-    }
-    // Sprint 47: `with` family closure. A call inside a handler block may
-    // not use an effect in the handler's closed family that the handler
-    // does not provide (E0277).
-    if c.withStack.len() > 0 {
-        const wCalleeUses: u64 = it.fxUses | oldMaskToNew(it.declaredEff) | oldMaskToNew(it.transEff)
-        if wCalleeUses != 0 {
-            const wsub = if callee.member != 0 {
-                callee.member
-            } else if callee.sym != 0 {
-                callee.sym
-            } else {
-                it.nameSym
-            }
-            for wi in 0..c.withStack.len() {
-                const sc = c.withStack.asSlice()[wi]
-                const closed = sc.family & (sc.family ^ sc.provided)
-                const denied = wCalleeUses & closed
-                if denied != 0 {
-                    let msg = String.new()
-                    msg.appendBytes("with handler family closed: callee '")
-                    msg.appendBytes(interner.resolve(wsub))
-                    msg.appendBytes("' uses '")
-                    msg.appendBytes(effNameOfBit(lowestEffBit(denied)))
-                    msg.appendBytes("' outside the provided subset")
-                    const msgSym = interner.intern(msg.asStr())
-                    (move msg).free()
-                    const tokAt = if at < c.toks.len {
-                        c.toks[at].start
-                    } else {
-                        0
-                    }
-                    const tokLen = if at < c.toks.len {
-                        c.toks[at].len.toU32()
-                    } else {
-                        0
-                    }
-                    const wDiag = SemaDiag {
-                        msgSym: msgSym,
-                        kind: .WithFamilyCapabilityDenied,
-                        modSym: modSym(c),
-                        subjectSym: wsub,
-                        tokStart: tokAt,
-                        tokLen: tokLen
-                    }
-                    if c.diagTop == c.diags.len() {
-                        c.diags.push(wDiag)
-                    } else {
-                        const _ = c.diags.set(c.diagTop, wDiag)
-                    }
-                    c.diagTop += 1
-                    break
-                }
-            }
-        }
-    }
-    const ty = if effRetTy == TY_NONE {
-        TY_UNKNOWN
-    } else {
-        effRetTy
-    }
-    let out = litE(ty) // A method returning a slice/pointer hands back a borrow rooted at its
-    // receiver; keep that root so exclusivity can see the alias.
-    if callee.member != 0 && callee.sym != 0 {
-        const rtag = kindOf(c, ty)
-        if rtag == .Slice || rtag == .Ptr {
-            out.sym = callee.sym
-            out.member = callee.member
-        }
-    }
-    out.fallible = effErrTy != TY_NONE && effErrTy != TY_VOID
-    if (it.fnFlags & FN_INIT) != 0 {
-        out.isFreshInit = true
-        const oty = poolGet(c, callee.ty)
-        if oty.kind == .Aggregate || oty.kind == .GenericApp {
-            out.ty = callee.ty
-        } else if it.ownerItemIdx != NO_ITEM {
-            out.ty = aggregateOf(inout prog, inout c, it.ownerItemIdx)
-        }
-    } // A slice or pointer returned by a method on an owned local is a view into
-    // it; a view into a borrowed receiver (`this` in an `in` method) is not.
-    if callee.member != 0 && callee.sym != 0 {
-        const rtag = kindOf(c, ty)
-        if rtag == .Slice || rtag == .Ptr {
-            const slot = findLocal(c, callee.sym)
-            if slot < c.localTop && c.locals.asSlice()[slot].isLinear {
-                out.prov = .Local
-            }
-        }
-    }
-    return out
-}
-func joinIfStates(
-    inout c: BCtx,
-    pre: List<OwnState>,
-    thenS: List<OwnState>,
-    elseS: List<OwnState>,
-    thenDiv: bool,
-    elseDiv: bool
-) ! Alloc {
-    const n = pre.len()
-    const top = if n < c.localTop {
-        n
-    } else {
-        c.localTop
-    }
-    for i in 0..top {
-        const v = c.locals.asSlice()[i]
-        let next: OwnState = pre.asSlice()[i]
-        if thenDiv && !elseDiv {
-            next = elseS.asSlice()[i]
-        } else if elseDiv && !thenDiv {
-            next = thenS.asSlice()[i]
-        } else if !thenDiv && !elseDiv {
-            const a = thenS.asSlice()[i]
-            const b = elseS.asSlice()[i]
-            if a != b && v.isLinear {
-                emitTok(inout c, .AsymmetricLinearBranch, v.sym, 0)
-            }
-            next = if a == b {
-                a
-            } else {
-                .Live
-            }
-        }
-        const _ = c.locals.set(i, localCopy(v, next, v.tyId))
-    }
-}
 
 func walkCallNode(
     inout prog: SemaProgram,
@@ -2756,27 +2155,6 @@ func walkBlockNode(
     return SRes { ty: ty, diverges: diverges }
 }
 
-func labelSymOf(c: BCtx, nodeId: u32): u32 {
-    // A loop's label is its first significant token; a break's label is the
-    // second (after the keyword). Scanning deeper would find labels that
-    // belong to nested loops or breaks inside the span.
-    const n = c.nodes[nodeId.toUsize()]
-    let stop = n.firstTok + n.tokCount
-    let i = n.firstTok
-    let seen: u32 = 0
-    while i < stop && i < c.toks.len && seen < 2 {
-        let tk = c.toks[i].kind
-        if tk != TokKind.Whitespace && tk != TokKind.Newline && tk != TokKind.LineComment && tk != TokKind.DocComment && tk != TokKind.BlockComment {
-            if tk == TokKind.Label {
-                return c.toks[i].sym
-            }
-            seen += 1
-        }
-        i += 1
-    }
-    return 0
-}
-
 func walkLoopBodyNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -2815,22 +2193,6 @@ func walkLoopBodyNode(
         restoreInitState(inout c, initSaved)
     }
     return brkTy
-}
-
-func optMemberSym(c: BCtx, nodeId: u32): u32 {
-    const n = c.nodes[nodeId.toUsize()]
-    let i = n.firstTok
-    let stop = n.firstTok + n.tokCount
-    let seenQ = false
-    while i < stop && i < c.toks.len {
-        if tokIs(c.src, c.toks, i, "?.") {
-            seenQ = true
-        } else if seenQ && c.toks[i].kind == TokKind.Ident {
-            return c.toks[i].sym
-        }
-        i += 1
-    }
-    return 0
 }
 
 func wrapOptTy(inout prog: SemaProgram, inout c: BCtx, ty: TyId): TyId ! Alloc {
@@ -3041,125 +2403,6 @@ func walkBecomeNode(
     return divRes()
 }
 
-// The optional `name =` prefix of a lock binding: the binding name is
-// the Ident token followed by a single `=` before the binding
-// expression's first token. Returns 0 when unnamed.
-func lockBindingNameSym(c: BCtx, fromTok: usize, exprFirstTok: usize): u32 {
-    let i = fromTok
-    while i < exprFirstTok && i < c.toks.len {
-        if c.toks[i].kind == TokKind.Ident {
-            const j = firstSigTok(c, i + 1, exprFirstTok)
-            if j < exprFirstTok && tokIs(c.src, c.toks, j, "=") {
-                return c.toks[i].sym
-            }
-        }
-        i += 1
-    }
-    return 0
-}
-
-// `lock (a = m1, b = m2) { ... }` (Sprint 33, RFC-0007 S2.3): each
-// binding expression must be a `sys.sync.Mutex<T, rank: R>`; its rank
-// must exceed the currently held rank (E0601 direct order), ranks are
-// recorded into the per-item direct minimum for the transitive
-// fixpoint, and the body walks with heldRank raised and each named
-// binding opened as an `inout T` local.
-// Resolves the Mutex application type of a lock binding expression.
-// Scan-time TyIds for imported generic apps are often TY_UNKNOWN at
-// body-walk time (forward references), so fall back to the declared
-// spec of the bound local/parameter, or the declared field type.
-func lockResolveMutexTy(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout c: BCtx,
-    exprId: u32,
-    e: EInfo
-): TyId ! Alloc {
-    if isMutexTy(c, e.ty) {
-        // Fast path only when the rank argument is already concrete;
-        // unsubstituted apps (TypeParam args from inferred locals)
-        // fall through to spec resolution below.
-        const cnt0 = prog.pool.genericArgCount(e.ty)
-        if cnt0 < 2 {
-            return e.ty
-        }
-        const a1 = poolGet(c, prog.pool.genericArgAt(e.ty, 1))
-        if a1.kind == TyKind.ConstIntArg {
-            return e.ty
-        }
-    }
-    const en = c.nodes[exprId.toUsize()]
-    if en.kind == NodeKind.FieldExpr && e.owner != NO_ITEM && e.member != 0 {
-        const fty = fieldTyByName(c, e.owner, e.member)
-        if isMutexTy(c, fty) {
-            return fty
-        }
-    }
-    if en.kind == NodeKind.IdentExpr && e.sym != 0 {
-        const lidx = findLocal(c, e.sym)
-        if lidx < c.localTop && lidx < c.locals.len() {
-            let specIdx = c.locals.asSlice()[lidx].specIdx
-            if specIdx == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
-                const it = c.items[c.itemIdx.toUsize()]
-                let thisOff: usize = 0
-                if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len && isContainerKind(c.items[it.ownerItemIdx.toUsize()].kind) {
-                    thisOff = 1
-                }
-                if lidx >= thisOff && it.paramStart + (lidx - thisOff) < it.paramStart + it.paramCount {
-                    specIdx = c.params[it.paramStart + (lidx - thisOff)].specIdx
-                }
-            }
-            if specIdx != 0xFFFFFFFF && specIdx.toUsize() < prog.typeSpecs.len() {
-                const spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
-                const it2 = c.items[c.itemIdx.toUsize()]
-                let oStart: usize = 0
-                let oCount: usize = 0
-                if it2.ownerItemIdx != NO_ITEM && it2.ownerItemIdx.toUsize() < c.items.len {
-                    const ow = c.items[it2.ownerItemIdx.toUsize()]
-                    oStart = ow.genericStart
-                    oCount = ow.genericCount
-                }
-                const ty2 = resolveTypeRefSpec(inout prog, c.modIdx, spec, oStart, oCount, it2.genericStart, it2.genericCount, inout interner)
-                refreshPool(inout prog, inout c)
-                if isMutexTy(c, ty2) {
-                    return ty2
-                }
-                // Fallback: scan-time resolution of imported generic
-                // apps often stays TY_UNKNOWN (forward references), so
-                // construct the Mutex app directly from the spec args.
-                if spec.argCount >= 1 && spec.baseSym == c.mutexSym {
-                    let mItem = NO_ITEM
-                    for ii in 0..prog.items.len() {
-                        const cand = prog.items.asSlice()[ii]
-                        if cand.nameSym == c.mutexSym && cand.modIdx.toUsize() < prog.modules.len() && prog.modules.asSlice()[cand.modIdx.toUsize()].modSym == c.mutexModSym {
-                            mItem = ii.toU32()
-                            break
-                        }
-                    }
-                    if mItem != NO_ITEM {
-                        let margs = List<TyId>.withCapacity(spec.argCount)
-                        defer {
-                            (move margs).free()
-                        }
-                        for ai in 0..spec.argCount {
-                            const childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai].toUsize()
-                            const childSpec = prog.typeSpecs.asSlice()[childIdx]
-                            margs.push(resolveTypeRefSpec(inout prog, c.modIdx, childSpec, oStart, oCount, it2.genericStart, it2.genericCount, inout interner))
-                        }
-                        refreshPool(inout prog, inout c)
-                        const appTy = prog.pool.internGenericApp(mItem, margs.asSlice())
-                        refreshPool(inout prog, inout c)
-                        if isMutexTy(c, appTy) {
-                            return appTy
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return e.ty
-}
-
 // Sprint 41 (RFC-0007 S2.1.2): `scope (s) { ... }` binds `s` to a fresh
 // sys.sync TaskScope for the block. kir lowers the statement and
 // guarantees joinAll on every exit (cancel + joinAll when the block
@@ -3206,29 +2449,6 @@ func walkScopeNode(
         return SRes { ty: TY_NONE, diverges: false }
     }
     return walkBlockNode(inout prog, inout interner, inout c, blockId, hook)
-}
-
-// Sprint 47 (RFC-0003 §with): handler block. All handler expressions
-// are evaluated in the outer scope, then every binding closes its whole
-// effect family for the body. E0277 fires when a handler type cannot
-// serve its channel or a body call escapes the provided subset.
-func handlerNameSymOf(c: BCtx, ty: TyId): u32 {
-    if ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
-        return 0
-    }
-    const n = poolGet(c, ty)
-    if n.kind == .Aggregate || n.kind == .GenericApp {
-        if n.data.toUsize() < c.items.len {
-            return c.items[n.data.toUsize()].nameSym
-        }
-    }
-    if n.kind == .Ptr {
-        const inner = poolGet(c, n.inner)
-        if inner.data.toUsize() < c.items.len {
-            return c.items[inner.data.toUsize()].nameSym
-        }
-    }
-    return 0
 }
 
 func walkWithBindingExpr(
