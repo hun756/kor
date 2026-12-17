@@ -1,0 +1,368 @@
+@profile(.native)
+module kir.tymap_extra
+
+import hir.types { HirItemKind, LAYOUT_BITFIELD }
+import kir.ctx_eval {
+    D_AGGREGATE,
+    D_ARRAY,
+    D_ENUM,
+    D_OPTION,
+    D_PTR,
+    D_SCALAR,
+    D_SLICE,
+    D_UNSUPPORTED,
+    D_VOID,
+    RS_OPTION_SRET,
+    RS_REJECT,
+    RS_SRET,
+    RS_VALUE,
+    VarDecl,
+    aggregateDecl,
+    arrayDecl,
+    boolOf,
+    enumFieldEnd,
+    enumIsTagged,
+    scalarOf,
+    cloEnvTyOf,
+    typeRecOf
+}
+import kir.ctx {
+    LCtx,
+    ModView,
+    GEN_DEFAULT_MISSING,
+    NO_ITEM,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_types {
+    genDefaultArgOf,
+    f64Of,
+    findTypeItem,
+    fieldTypeAt,
+    isAggregateKir,
+    isUnitItem,
+    kindToTag,
+    pointeeOf,
+    i32Of,
+    i64Of,
+    lambdaOf,
+    lambdaSigOf,
+    structOwner,
+    typeTag,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    needsVptrHeader,
+    optionDecl,
+    poolKind,
+    scalarDecl,
+    setCloEnvTy,
+    sliceDecl,
+    resultOkTy,
+    sigResult,
+    usizeOf,
+    tokMagnitude,
+    u32Of,
+    u8Of,
+    voidOf
+}
+import kir.emit {
+    AGG_DEPTH_LIMIT,
+    addLambda,
+    addLambdaHinted,
+    baseRec,
+    internPtr,
+    internSlice,
+    valOf
+}
+import kir.emit_ops { allocDeclSlot, beginRegion }
+import kir.emit_inst {
+    allocVal,
+    castPtr,
+    endRegion,
+    internOption,
+    setResults2
+}
+import kir.emit_mem { callRet }
+import kir.emit_flow {
+    internArray,
+    internFnSig,
+    internResult,
+    internSimdTy,
+    pushAux,
+    resultOk
+}
+import kir.emit_types { withLists, withLayout }
+import kir.layout { fieldCountOf, fieldOffsets, layoutOf }
+import kir.mono {
+    monoContentKey,
+    MonoMethodEntry,
+    MonoTypeEntry,
+    NONE_MONO,
+    containsTypeParam,
+    mangleFreeGenericName,
+    mangleGenericBaseSym,
+    mangleMonoMethodName,
+    substTy
+}
+import kir.types {
+    KTY_ARRAY,
+    KTY_BOOL,
+    KTY_F32,
+    KTY_F64,
+    KTY_I16,
+    KTY_I32,
+    KTY_I64,
+    KTY_I8,
+    KTY_ISIZE,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_SIMD,
+    KTY_SLICE,
+    KTY_STRUCT,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KTY_U8,
+    KTY_USIZE,
+    KTY_VOID,
+    KirModule,
+    KirTypeRec,
+    NONE_INDEX,
+    pushUnindexedType
+}
+import sema.effects {
+    EFF_ALLOC_FRAME,
+    EFF_ALLOC_HEAP,
+    EFF_DIAG,
+    EFF_ENV,
+    EFF_FOREIGN,
+    EFF_FS_READ,
+    EFF_FS_WRITE,
+    EFF_IO_CONSOLE,
+    EFF_NET_CONNECT,
+    EFF_NET_LISTEN,
+    EFF_SPAWN,
+    EFF_SUSPEND,
+    NEFF_CLOCK,
+    NEFF_RAND
+}
+import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
+    CAP_VAL,
+    ParamMode
+}
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    POLY_LIST_DEFAULT_INLINE,
+    TY_BOOL,
+    TY_F32,
+    TY_F64,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_ISIZE,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_USIZE,
+    TY_VOID,
+    TyId,
+    TyKind,
+    TyNode,
+    constArg,
+    namedTy,
+    wrappedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind { TokKind }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import kir.tymap_generics {
+    vtableNameSym,
+    fnPtrTyOf,
+    findSlotMethod,
+    findDestroyChain
+}
+import kir.tymap_mono { semaTyFromToks }
+import kir.tymap_types { ensureMonoForTyId }
+import kir.tymap { fieldTyKir, valueTyKir, plainStructTyOf }
+
+export func semaTyOfKirCore(inout m: KirModule, inout c: LCtx, kirTy: u32): TyId ! Alloc {
+    const tag = typeTagOf(inout m, kirTy)
+    if tag == NO_TY {
+        return TY_UNKNOWN
+    }
+    if tag == KTY_BOOL {
+        return TY_BOOL
+    }
+    if tag == KTY_I8 {
+        return TY_I8
+    }
+    if tag == KTY_I16 {
+        return TY_I16
+    }
+    if tag == KTY_I32 {
+        return TY_I32
+    }
+    if tag == KTY_I64 {
+        return TY_I64
+    }
+    if tag == KTY_ISIZE {
+        return TY_ISIZE
+    }
+    if tag == KTY_U8 {
+        return TY_U8
+    }
+    if tag == KTY_U16 {
+        return TY_U16
+    }
+    if tag == KTY_U32 {
+        return TY_U32
+    }
+    if tag == KTY_U64 {
+        return TY_U64
+    }
+    if tag == KTY_USIZE {
+        return TY_USIZE
+    }
+    if tag == KTY_F32 {
+        return TY_F32
+    }
+    if tag == KTY_F64 {
+        return TY_F64
+    }
+    const rec = typeRecOf(m, kirTy)
+    if tag == KTY_PTR {
+        return c.types.pool.intern(wrappedTy(
+            .Ptr,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+            ))
+    }
+    if tag == KTY_SLICE {
+        return c.types.pool.intern(wrappedTy(
+            .Slice,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            rec.b != 0
+            ))
+    }
+    if tag == KTY_OPTION {
+        return c.types.pool.intern(wrappedTy(
+            .Option,
+            semaTyOfKir(inout m, inout c, rec.a),
+            0,
+            false
+            ))
+    }
+    if tag == KTY_ARRAY {
+        return c.types.pool.intern(wrappedTy(
+            .Array,
+            semaTyOfKir(inout m, inout c, rec.a),
+            rec.w.toU32(),
+            false
+            ))
+    }
+    if tag == KTY_STRUCT {
+        const monoIdx = c.types.mono.findTypeByKir(kirTy)
+        if monoIdx != NONE_MONO {
+            return c.types.mono.types.asSlice()[monoIdx.toUsize()].concreteTyId
+        }
+        const owner = structOwner(m, c, kirTy)
+        if owner != NO_ITEM {
+            if c.module.items[owner.toUsize()].kind == HirItemKind.Enum || c.module.items[owner.toUsize()].kind == HirItemKind.SealedStruct {
+                return c.types.pool.intern(namedTy(TyKind.Enum, owner))
+            }
+            return c.types.pool.intern(namedTy(.Aggregate, owner))
+        }
+    }
+    if tag == KTY_VOID {
+        return TY_VOID
+    }
+    if tag == KTY_SIMD && c.module.simdItem != NO_ITEM {
+        let simdArgs = List<TyId>.new()
+        defer {
+            (move simdArgs).free()
+        }
+        simdArgs.push(semaTyOfKir(inout m, inout c, rec.a))
+        simdArgs.push(c.types.pool.intern(constArg(rec.b)))
+        return c.types.pool.internGenericApp(c.module.simdItem, simdArgs.asSlice())
+    }
+    return TY_UNKNOWN
+}
+
+// for. Used to infer a free generic call's type arguments from its arguments.
+export func semaTyOfKir(inout m: KirModule, inout c: LCtx, kirTy: u32): TyId ! Alloc {
+    // Sprint 56 perf: kir type -> sema TyId is pure and heavily repeated.
+    if kirTy < 0x40000000 {
+        const tkey = 0xC0000000 | kirTy
+        if const hit = c.caches.nameMemo.get(tkey) {
+            return hit
+        }
+        const res = semaTyOfKirCore(inout m, inout c, kirTy)
+        const _kts = c.caches.nameMemo.insert(tkey, res)
+        return res
+    }
+    return semaTyOfKirCore(inout m, inout c, kirTy)
+}
+
+// The public value-representation entry point.
+export func tyToKirOf(inout m: KirModule, inout c: LCtx, id: TyId): u32 ! Alloc => valueTyKir(
+    inout m,
+    inout c,
+    id,
+    0
+) // Best-effort reverse of valueTyKir: the sema type a lowered Kir value stands
+
+export func typeKirFromToks(
+    inout m: KirModule,
+    inout c: LCtx,
+    from: usize,
+    stop: usize,
+    inout interner: Interner
+    , mv: ModView): u32 ! Alloc {
+    const sty = semaTyFromToks(inout m, inout c, from, stop, inout interner, mv)
+    if sty == TY_NONE {
+        return NO_TY
+    }
+    ensureMonoForTyId(inout m, inout c, sty, inout interner)
+    return fieldTyKir(inout m, inout c, sty, 0)
+}
+
+// The .rodata vtable layout type for a class: [size, align, destroyFn,
+// slot fns...]. Built once per class per module (dedup by name+arity).
+export func vtableStructTyOf(inout m: KirModule, inout c: LCtx, inout interner: Interner, classItem: u32): u32 ! Alloc {
+    let it = c.module.items[classItem.toUsize()]
+    let slotCount = it.vtableSlotCount
+    let vName = vtableNameSym(inout interner, c, classItem)
+    for ti in 0..m.types.len() {
+        let tr = m.types.asSlice()[ti]
+        if tr.tag == KTY_STRUCT && tr.nameSym == vName && tr.listACount == 3 + slotCount {
+            return ti.toU32()
+        }
+    }
+    let fields = List<u32>.new()
+    defer {
+        (move fields).free()
+    }
+    fields.push(usizeOf(c))
+    fields.push(usizeOf(c))
+    let dItem = findDestroyChain(c, classItem, interner.intern("__destroy"))
+    fields.push(fnPtrTyOf(inout m, c, dItem))
+    let si: u32 = 0
+    while si < slotCount {
+        let sItem = findSlotMethod(c, classItem, si)
+        fields.push(fnPtrTyOf(inout m, c, sItem))
+        si += 1
+    }
+    return plainStructTyOf(inout m, vName, fields)
+}

@@ -1,0 +1,701 @@
+@profile(.native)
+module kir.ctrl_10
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    badE,
+    bindFind,
+    bindRestore,
+    bindScope,
+    curBrk,
+    curCont,
+    elemTy
+}
+import kir.ctx_types {
+    findFuncItem,
+    findTypeItem,
+    i32Of,
+    itemIsStatic,
+    loopTop
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    slotDeclOf,
+    thisOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.drop { ownedStateDegradeAll }
+import kir.emit {
+    addLambda,
+    allocSlotIdx,
+    constBool,
+    internPtr,
+    valOf
+}
+import kir.emit_ops {
+    slotPtrFor,
+    beginRegion,
+    coerce,
+    memStore
+}
+import kir.emit_flow {
+    ensureErrSlots,
+    fieldPtr,
+    gammaTy,
+    internFnSig,
+    loadSlotIdx,
+    memLoad
+}
+import kir.emit_inst {
+    allocVal,
+    beginStateRegion,
+    constInt,
+    endRegion,
+    gammaVoid,
+    setResults2,
+    zeroOf
+}
+import kir.emit_mem {
+    boolAnd,
+    boolAndNot,
+    boolNot,
+    callRet,
+    cmpOp
+}
+import kir.emit_str { stackSlot, storeSlotIdx }
+import kir.mono { NONE_MONO }
+import kir.tymap {
+    applySubst,
+    fieldTyKir,
+    plainStructTyOf,
+    valueTyKir
+}
+import kir.tymap_types { paramTyKir }
+import kir.types { KOP_CMP_EQ, KirModule }
+import sema.ty {
+    TY_NONE,
+    TyId,
+    TyKind,
+    namedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { StrBuf, strEq }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import kir.ctrl_03 { collectArgsCountedNode }
+import kir.ctrl_06 {
+    ensureRetFlagImpl,
+    ensureRetValue,
+    fieldNameSym,
+    fnRet,
+    retFlag
+}
+import kir.ctrl_09 { prevSigTokIdx }
+import kir.lower_hook { LowerHook }
+
+export func runCondition(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
+    let run: u32 = NO_VAL
+    if loopTop(c) > 0 && c.flow.mayBreak {
+        const broken = loadSlotIdx(inout m, inout c, curBrk(c))
+        run = boolNot(inout m, inout c, broken)
+    }
+    if loopTop(c) > 0 && c.flow.mayContinue {
+        const continued = loadSlotIdx(inout m, inout c, curCont(c))
+        let notCont = boolNot(inout m, inout c, continued)
+        run = if run == NO_VAL {
+            notCont
+        } else {
+            boolAnd(inout m, inout c, run, notCont)
+        }
+    }
+    if c.flow.mayReturn && c.flow.retFlag != NO_SLOT {
+        const returned = loadSlotIdx(inout m, inout c, retFlag(c))
+        run = if run == NO_VAL {
+            boolNot(inout m, inout c, returned)
+        } else {
+            boolAndNot(inout m, inout c, run, returned)
+        }
+    }
+    if c.flow.mayReturn && c.defers.errFlag != NO_SLOT {
+        const ef = c.defers.errFlag
+        const errored = loadSlotIdx(inout m, inout c, ef)
+        run = if run == NO_VAL {
+            boolNot(inout m, inout c, errored)
+        } else {
+            boolAndNot(inout m, inout c, run, errored)
+        }
+    }
+    if run == NO_VAL {
+        return constBool(inout m, inout c, true)
+    }
+    return run
+}
+
+export func lowerForIterNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    nameSym: u32,
+    forInout: bool,
+    iterId: u32,
+    bodyId: u32,
+    item: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let it = c.module.items[item.toUsize()]
+    let calleeId = firstChildOf(mv.nodes, iterId)
+    let argListId = if calleeId != NO_NODE {
+        nextSiblingOf(mv.nodes, calleeId)
+    } else {
+        NO_NODE
+    }
+    let calleeE = if calleeId != NO_NODE {
+        hook.expr(inout m, inout c, inout interner, calleeId, NO_TY, true, mv, inout hook)
+    } else {
+        badE()
+    }
+    let thisSym = interner.intern("this")
+    let capSyms = List<u32>.new()
+    defer {
+        (move capSyms).free()
+    }
+    let capTys = List<u32>.new()
+    defer {
+        (move capTys).free()
+    }
+    let capModes = List<u32>.new()
+    defer {
+        (move capModes).free()
+    }
+    if bodyId != NO_NODE && bodyId.toUsize() < mv.nodes.len {
+        let bn = mv.nodes[bodyId.toUsize()]
+        let stop = bn.firstTok + bn.tokCount
+        let ti0 = bn.firstTok
+        let ti = ti0
+        while ti < stop && ti < mv.toks.len {
+            if mv.toks[ti].kind == TokKind.Ident {
+                let sym = mv.toks[ti].sym
+                if sym != nameSym {
+                    let slot = bindFind(c, sym)
+                    if slot != NO_SLOT {
+                        let seenIdx: i32 = -1
+                        for ci in 0..capSyms.len() {
+                            if capSyms.asSlice()[ci] == sym {
+                                seenIdx = ci.toI32()
+                            }
+                        }
+                        {
+                            let mode: u32 = 1
+                            let pv = prevSigTokIdx(mv.toks, ti)
+                            if pv < ti && tokIs(mv.src, mv.toks, pv, "inout") {
+                                mode = 2
+                            }
+                            let j = ti + 1
+                            let scanning = true
+                            while scanning {
+                                let nx = j
+                                skipTrivia(mv.toks, inout j)
+                                if j < stop && tokIs(mv.src, mv.toks, j, ".") {
+                                    j += 1
+                                    skipTrivia(mv.toks, inout j)
+                                    if j < stop && mv.toks[j].kind == TokKind.Ident {
+                                        let mSym = mv.toks[j].sym
+                                        j += 1
+                                        let afterM = j
+                                        skipTrivia(mv.toks, inout afterM)
+                                        if afterM < stop && tokIs(mv.src, mv.toks, afterM, "(") {
+                                            let declW = slotDeclOf(c, slot)
+                                            if declW != TY_NONE && declW.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(declW).kind == TyKind.Aggregate {
+                                                let mitW = methodItemOf(c, c.types.pool.get(declW).data, mSym)
+                                                if mitW != NO_ITEM && mitW.toUsize() < c.module.items.len && c.module.items[mitW.toUsize()].recvMode == .Inout {
+                                                    mode = 2
+                                                }
+                                            }
+                                        }
+                                        continue
+                                    }
+                                    scanning = false
+                                } else if j < stop && tokIs(mv.src, mv.toks, j, "[") {
+                                    let depthB: i32 = 0
+                                    while j < stop {
+                                        if tokIs(mv.src, mv.toks, j, "[") {
+                                            depthB += 1
+                                        } else if tokIs(mv.src, mv.toks, j, "]") {
+                                            depthB -= 1
+                                            j += 1
+                                            if depthB == 0 {
+                                                break
+                                            }
+                                            continue
+                                        }
+                                        j += 1
+                                    }
+                                    continue
+                                } else {
+                                    scanning = false
+                                }
+                                let _ = nx
+                            }
+                            if j < stop {
+                                let opTxt = tokText(mv.src, mv.toks[j])
+                                if strEq(opTxt, "=") || strEq(opTxt, "+=") || strEq(opTxt, "-=") || strEq(opTxt, "*=") || strEq(opTxt, "/=") || strEq(opTxt, "%=") || strEq(opTxt, "&=") || strEq(opTxt, "|=") || strEq(opTxt, "^=") || strEq(opTxt, "<<=") || strEq(opTxt, ">>=") {
+                                    mode = 2
+                                }
+                            }
+                            let capTy: TyId = if sym == thisSym && c.slots.curItem.toUsize() < c.module.items.len && c.module.items[c.slots.curItem.toUsize()].ownerItemIdx != NO_ITEM {
+                                c.types.pool.intern(namedTy(TyKind.Aggregate, c.module.items[c.slots.curItem.toUsize()].ownerItemIdx))
+                            } else {
+                                slotDeclOf(c, slot)
+                            }
+                            if seenIdx >= 0 {
+                                if mode == 2 {
+                                    let _ = capModes.set(seenIdx.toUsize(), 2)
+                                }
+                            } else {
+                                capSyms.push(sym)
+                                capTys.push(capTy)
+                                capModes.push(mode)
+                            }
+                        }
+                    }
+                }
+            }
+            ti += 1
+        }
+    }
+    let capCount = capSyms.len()
+    let retKirOuter = fnRet(c)
+    let errKirOuter = if c.defers.errTy != NO_TY {
+        c.defers.errTy
+    } else {
+        i32Of(c)
+    }
+    let seq = c.loops.iterSeq
+    c.loops.iterSeq = seq + 1
+    let ctxNameBuf = StrBuf.new()
+    ctxNameBuf.pushStr("__loopctx")
+    ctxNameBuf.pushByte(95)
+    let seqTmp = seq
+    if seqTmp == 0 {
+        ctxNameBuf.pushByte(48)
+    } else {
+        let digs = List<u8>.new()
+        defer {
+            (move digs).free()
+        }
+        let sv = seqTmp
+        let sdone2 = false
+        let sv2 = sv
+        while !sdone2 {
+            let dg: u8 = (sv2 % 10).toU8()
+            digs.push(dg + 48)
+            sv2 = sv2 / 10
+            if sv2 == 0 {
+                sdone2 = true
+            }
+        }
+        let di = digs.len()
+        while di > 0 {
+            di -= 1
+            ctxNameBuf.pushByte(digs.asSlice()[di])
+        }
+    }
+    let ctxName = interner.intern(ctxNameBuf.asStr())
+    (move ctxNameBuf).free()
+    let ctxFields = List<u32>.new()
+    defer {
+        (move ctxFields).free()
+    }
+    for ci in 0..capCount {
+        let baseTy = fieldTyKir(inout m, inout c, capTys.asSlice()[ci], 0)
+        let pty = internPtr(inout m, baseTy, capModes.asSlice()[ci] == 2)
+        ctxFields.push(pty)
+    }
+    let retFieldIdx = capCount.toU32()
+    let errFieldIdx = (capCount + 1).toU32()
+    ctxFields.push(internPtr(inout m, retKirOuter, true))
+    ctxFields.push(internPtr(inout m, errKirOuter, true))
+    let yieldCtxFieldIdx = (capCount + 2).toU32()
+    if c.loops.inYieldSpec {
+        ctxFields.push(valueType(m, c.loops.iterCtxPtr))
+    }
+    let ctxTy = plainStructTyOf(inout m, ctxName, ctxFields)
+    let ctxPtrTy = internPtr(inout m, ctxTy, true)
+    let elemSema = applySubst(inout c, it.retTy)
+    let elemBaseTy = fieldTyKir(inout m, inout c, elemSema, 0)
+    let elemParamTy = if forInout {
+        internPtr(inout m, elemBaseTy, false)
+    } else {
+        valueTyKir(inout m, inout c, elemSema, 0)
+    }
+    let bodyNameBuf = StrBuf.new()
+    bodyNameBuf.pushStr("__loopbody")
+    bodyNameBuf.pushByte(95)
+    bodyNameBuf.pushByte((seq % 10).toU8() + 48)
+    let bodyName = interner.intern(bodyNameBuf.asStr())
+    (move bodyNameBuf).free()
+    let bps = List<u32>.new()
+    defer {
+        (move bps).free()
+    }
+    let brs = List<u32>.new()
+    defer {
+        (move brs).free()
+    }
+    let bvals = List<u32>.new()
+    defer {
+        (move bvals).free()
+    }
+    bps.push(ctxPtrTy)
+    bvals.push(allocVal(inout m, ctxPtrTy))
+    bps.push(elemParamTy)
+    bvals.push(allocVal(inout m, elemParamTy))
+    bps.push(c.types.kState)
+    bvals.push(allocVal(inout m, c.types.kState))
+    brs.push(i32Of(c))
+    brs.push(c.types.kState)
+    let bsig = internFnSig(inout m, bps, brs)
+    let broot = beginRegion(inout m, inout c, bvals)
+    endRegion(inout c)
+    let bodyLam = addLambda(inout m, bodyName, bsig, broot)
+    let pbIdx = c.poly.pbRec.len() / 17
+    c.poly.pbRec.push(bodyLam)
+    c.poly.pbRec.push(ctxTy)
+    c.poly.pbRec.push(bodyId)
+    c.poly.pbRec.push(c.slots.curItem)
+    c.poly.pbRec.push(retFieldIdx)
+    c.poly.pbRec.push(errFieldIdx)
+    c.poly.pbRec.push(retKirOuter)
+    c.poly.pbRec.push(errKirOuter)
+    c.poly.pbRec.push(elemSema)
+    c.poly.pbRec.push(if forInout {
+            1
+        } else {
+            0
+        })
+    c.poly.pbRec.push(nameSym)
+    c.poly.pbRec.push(c.poly.pbCapSym.len().toU32())
+    c.poly.pbRec.push(capCount.toU32())
+    c.poly.pbRec.push(c.module.modIdx)
+    c.poly.pbRec.push(if c.loops.inYieldSpec {
+            c.loops.iterBodyLam
+        } else {
+            NO_VAL
+        })
+    c.poly.pbRec.push(if c.loops.inYieldSpec {
+            yieldCtxFieldIdx
+        } else {
+            0xFFFFFFFF
+        })
+    c.poly.pbRec.push(if c.loops.inYieldSpec {
+            c.loops.iterElemTy
+        } else {
+            NO_TY
+        })
+    let _ = pbIdx
+    for ci in 0..capCount {
+        c.poly.pbCapSym.push(capSyms.asSlice()[ci])
+        c.poly.pbCapTy.push(capTys.asSlice()[ci])
+        c.poly.pbCapMode.push(capModes.asSlice()[ci])
+    }
+    let _ = pbIdx
+    let sps = List<u32>.new()
+    defer {
+        (move sps).free()
+    }
+    let srs = List<u32>.new()
+    defer {
+        (move srs).free()
+    }
+    let svals = List<u32>.new()
+    defer {
+        (move svals).free()
+    }
+    let thisTyS = thisOf(c, item)
+    if thisTyS != NO_TY {
+        sps.push(thisTyS)
+        svals.push(allocVal(inout m, thisTyS))
+    }
+    let pendS = if it.paramStart + it.paramCount > c.module.sparams.len {
+        c.module.sparams.len
+    } else {
+        it.paramStart + it.paramCount
+    }
+    for pj in it.paramStart..pendS {
+        let p = c.module.sparams[pj]
+        let t = paramTyKir(inout m, inout c, p.tyId, p.mode)
+        if t == NO_TY {
+            return badE()
+        }
+        sps.push(t)
+        svals.push(allocVal(inout m, t))
+    }
+    sps.push(ctxPtrTy)
+    svals.push(allocVal(inout m, ctxPtrTy))
+    sps.push(c.types.kState)
+    svals.push(allocVal(inout m, c.types.kState))
+    srs.push(i32Of(c))
+    srs.push(c.types.kState)
+    let ssig = internFnSig(inout m, sps, srs)
+    let sroot = beginRegion(inout m, inout c, svals)
+    endRegion(inout c)
+    let specNameBuf = StrBuf.new()
+    specNameBuf.pushStr(interner.resolve(it.nameSym))
+    specNameBuf.pushStr("__iter")
+    specNameBuf.pushByte(95)
+    specNameBuf.pushByte((seq % 10).toU8() + 48)
+    let specName = interner.intern(specNameBuf.asStr())
+    (move specNameBuf).free()
+    let specLam = addLambda(inout m, specName, ssig, sroot)
+    c.poly.iterPendCallee.push(item)
+    c.poly.iterPendLam.push(specLam)
+    c.poly.iterPendBodyLam.push(bodyLam)
+    c.poly.iterPendCtxTy.push(ctxTy)
+    c.poly.iterPendErrField.push(errFieldIdx)
+    ensureRetFlagImpl(inout m, inout c)
+    ensureRetValue(inout m, inout c)
+    if c.defers.errTy != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let ctxSlotVal = stackSlot(inout m, inout c, ctxTy)
+    for ci in 0..capCount {
+        let sym = capSyms.asSlice()[ci]
+        let slot = bindFind(c, sym)
+        if slot == NO_SLOT {
+            continue
+        }
+        let fp = fieldPtr(inout m, inout c, ctxSlotVal, ci.toU32(), true)
+        if sym == thisSym {
+            const thisPtr = memLoad(inout m, inout c, slotPtrFor(inout m, inout c, slot), elemTy(c, slot))
+            memStore(inout m, inout c, fp, thisPtr)
+        } else {
+            memStore(inout m, inout c, fp, slotPtrFor(inout m, inout c, slot))
+        }
+    }
+    let retFieldPtr = fieldPtr(inout m, inout c, ctxSlotVal, retFieldIdx, true)
+    let errFieldPtr = fieldPtr(inout m, inout c, ctxSlotVal, errFieldIdx, true)
+    let retSlotPtrVal = if c.flow.retVal != NO_SLOT {
+        slotPtrFor(inout m, inout c, c.flow.retVal)
+    } else {
+        let dummy = allocSlotIdx(inout m, inout c, 0, i32Of(c))
+        storeSlotIdx(inout m, inout c, dummy, constInt(inout m, inout c, i32Of(c), 0, 0))
+        slotPtrFor(inout m, inout c, dummy)
+    }
+    memStore(inout m, inout c, retFieldPtr, retSlotPtrVal)
+    let errSlotPtrVal = if c.defers.errVal != NO_SLOT {
+        slotPtrFor(inout m, inout c, c.defers.errVal)
+    } else {
+        let dummy2 = allocSlotIdx(inout m, inout c, 0, i32Of(c))
+        storeSlotIdx(inout m, inout c, dummy2, constInt(inout m, inout c, i32Of(c), 0, 0))
+        slotPtrFor(inout m, inout c, dummy2)
+    }
+    memStore(inout m, inout c, errFieldPtr, errSlotPtrVal)
+    if c.loops.inYieldSpec {
+        let yfp = fieldPtr(inout m, inout c, ctxSlotVal, yieldCtxFieldIdx, true)
+        memStore(inout m, inout c, yfp, c.loops.iterCtxPtr)
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if calleeE.member != 0 && !itemIsStatic(c, item) && thisTyS != NO_TY {
+        vals.push(if calleeE.ptr != NO_VAL {
+                calleeE.ptr
+            } else {
+                calleeE.v
+            })
+    }
+    let argTys2 = List<u32>.new()
+    defer {
+        (move argTys2).free()
+    }
+    let argCount2: usize = 0
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        NONE_MONO,
+        argListId,
+        inout vals,
+        inout argTys2,
+        inout argCount2, mv, hook)
+    vals.push(ctxSlotVal)
+    vals.push(c.flow.state)
+    let n = callRet(inout m, inout c, specLam, vals, i32Of(c))
+    c.flow.state = valOf(inout m, n, 1)
+    let sigVal = valOf(inout m, n, 0)
+    let cond2 = cmpOp(inout m, inout c, KOP_CMP_EQ, sigVal, constInt(inout m, inout c, i32Of(c), 2, 0))
+    let st0 = c.flow.state
+    let thenReg = beginStateRegion(inout m, inout c)
+    storeSlotIdx(inout m, inout c, retFlag(c), constBool(inout m, inout c, true))
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    let elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    let g2 = gammaTy(inout m, inout c, cond2, st0, thenReg, elseReg, voidOf(c))
+    c.flow.state = valOf(inout m, g2, 1)
+    if c.defers.errFlag != NO_SLOT {
+        let cond3 = cmpOp(inout m, inout c, KOP_CMP_EQ, sigVal, constInt(inout m, inout c, i32Of(c), 3, 0))
+        let st1 = c.flow.state
+        let thenReg3 = beginStateRegion(inout m, inout c)
+        storeSlotIdx(inout m, inout c, c.defers.errFlag, constBool(inout m, inout c, true))
+        setResults2(inout m, thenReg3, c.types.voidVal, c.flow.state)
+        endRegion(inout c)
+        c.flow.state = st1
+        let elseReg3 = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg3, c.types.voidVal, c.flow.state)
+        endRegion(inout c)
+        c.flow.state = st1
+        let g3 = gammaTy(inout m, inout c, cond3, st1, thenReg3, elseReg3, voidOf(c))
+        c.flow.state = valOf(inout m, g3, 1)
+    }
+    c.flow.mayReturn = true
+    let elseIdIt: u32 = NO_NODE
+    if bodyId != NO_NODE {
+        elseIdIt = nextSiblingOf(mv.nodes, bodyId)
+    }
+    if elseIdIt == NO_NODE || elseIdIt.toUsize() >= mv.nodes.len || mv.nodes[elseIdIt.toUsize()].kind != NodeKind.Block {
+        return badE()
+    }
+    // `for ... else`: the else block runs only on natural completion
+    // (sig 0) and only when no earlier escape is already in flight.
+    let condN = cmpOp(inout m, inout c, KOP_CMP_EQ, sigVal, constInt(inout m, inout c, i32Of(c), 0, 0))
+    let condRun = runCondition(inout m, inout c)
+    let condElse = boolAnd(inout m, inout c, condN, condRun)
+    let stE = c.flow.state
+    let scopeE = bindScope(c)
+    if want == NO_TY {
+        let thenE = beginStateRegion(inout m, inout c)
+        let _evE = hook.block(
+            inout m,
+            inout c,
+            inout interner,
+            elseIdIt,
+            NO_TY,
+            false, mv, inout hook)
+        setResults2(inout m, thenE, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scopeE)
+        endRegion(inout c)
+        c.flow.state = stE
+        let elseE = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseE, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scopeE)
+        endRegion(inout c)
+        c.flow.state = stE
+        ownedStateDegradeAll(inout c)
+        let gE = gammaVoid(inout m, inout c, condElse, stE, thenE, elseE)
+        c.flow.state = valOf(inout m, gE, 1)
+        return badE()
+    }
+    let thenE2 = beginStateRegion(inout m, inout c)
+    let evE2 = hook.block(
+        inout m,
+        inout c,
+        inout interner,
+        elseIdIt,
+        want,
+        true, mv, inout hook)
+    let evcE = coerce(inout m, inout c, evE2, want)
+    setResults2(inout m, thenE2, evcE, c.flow.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.flow.state = stE
+    let elseE2 = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseE2, zeroOf(inout m, inout c, want), c.flow.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.flow.state = stE
+    ownedStateDegradeAll(inout c)
+    let gE2 = gammaTy(inout m, inout c, condElse, stE, thenE2, elseE2, want)
+    c.flow.state = valOf(inout m, gE2, 1)
+    return valE(want, valOf(inout m, gE2, 0))
+}
+
+export func resolveIterItemPure(inout c: LCtx, mv: ModView, calleeId: u32): u32 ! Alloc {
+    if calleeId.toUsize() >= mv.nodes.len {
+        return NO_ITEM
+    }
+    let cn = mv.nodes[calleeId.toUsize()]
+    if cn.kind == NodeKind.IdentExpr {
+        return findFuncItem(c, mv.toks[cn.firstTok].sym)
+    }
+    if cn.kind == NodeKind.FieldExpr {
+        let baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return NO_ITEM
+        }
+        let member = fieldNameSym(mv, calleeId, baseId)
+        if member == 0 {
+            return NO_ITEM
+        }
+        let bn = mv.nodes[baseId.toUsize()]
+        if bn.kind == NodeKind.TypeInstExpr {
+            let innerId = firstChildOf(mv.nodes, baseId)
+            if innerId == NO_NODE {
+                return NO_ITEM
+            }
+            let owner = findTypeItem(c, mv.toks[mv.nodes[innerId.toUsize()].firstTok].sym)
+            if owner == NO_ITEM {
+                return NO_ITEM
+            }
+            return methodItemOf(c, owner, member)
+        }
+        if bn.kind == NodeKind.IdentExpr {
+            let sym = mv.toks[bn.firstTok].sym
+            let slot = bindFind(c, sym)
+            if slot == NO_SLOT {
+                return NO_ITEM
+            }
+            let decl = slotDeclOf(c, slot)
+            if decl == TY_NONE || decl.toUsize() >= c.types.pool.nodes.len() {
+                return NO_ITEM
+            }
+            let dn = c.types.pool.get(decl)
+            if dn.kind != TyKind.Aggregate {
+                return NO_ITEM
+            }
+            return methodItemOf(c, dn.data, member)
+        }
+        return NO_ITEM
+    }
+    return NO_ITEM
+}
+
+// The context type a partially parsed operand should materialise at: a literal
+// adopts the type of the side that already has one.
+export func operandHint(lhs: EVal): u32 ! Alloc {
+    if lhs.ty != NO_TY {
+        return lhs.ty
+    }
+    return NO_TY
+}
+
+export func rangeOpTokOf(mv: ModView, nodeId: u32): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    while i < stop && i < mv.toks.len {
+        const txt = tokText(mv.src, mv.toks[i])
+        if strEq(txt, "..") || strEq(txt, "..=") {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}

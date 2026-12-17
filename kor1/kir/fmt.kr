@@ -2,70 +2,50 @@
 module kir.fmt
 
 import hir.types { HirItemKind }
-
 import kir.ctx {
     EVal,
     LCtx,
     LIT_BOOL,
     ModView,
     NO_ITEM,
-    NO_VAL,
+    NO_VAL
+}
+import kir.ctx_eval {
     boolOf,
     byteEscape,
     f32Of,
+    scalarOf
+}
+import kir.ctx_types {
     f64Of,
     findModuleFunc,
     i32Of,
     i64Of,
     lambdaOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
     methodItemOf,
-    scalarOf,
-    typeTagOf,
     u32Of,
     u8Of,
     usizeOf,
-    voidOf,
+    voidOf
 }
-
-import kir.emit {
-    callRet,
-    castPtr,
-    coerce,
-    constInt,
-    internPtr,
-    internSlice,
-    memLoad,
-    memStore,
-    rodataDeltaBytes,
-    rodataSlice,
-    stackSlot,
-    stringSliceView,
-    valOf,
-}
-
+import kir.emit_mem { callRet }
+import kir.emit_inst { castPtr, constInt }
+import kir.emit_ops { coerce, memStore }
+import kir.emit { internPtr, internSlice, valOf }
+import kir.emit_flow { memLoad, rodataDeltaBytes, rodataSlice }
+import kir.emit_str { stackSlot }
+import kir.emit_types { stringSliceView }
 import kir.mono { NONE_MONO }
-
-import kir.tymap {
-    ensureMonoFreeFunc,
-    ensureMonoMethod,
-    ensureMonoType,
-    structTyOf,
-}
-
-import kir.types {
-    KTY_SLICE,
-    KTY_U64,
-    KirModule,
-}
-
+import kir.tymap_types { ensureMonoFreeFunc, ensureMonoMethod, ensureMonoType }
+import kir.tymap { structTyOf }
+import kir.types { KTY_SLICE, KTY_U64, KirModule }
 import sema.ty { TyId, namedTy }
-
 import std.interner { Interner }
-
 import std.list { List }
-
 import std.str { Str }
-
 import syntax.parser_core { tokText }
 
 // ------------------------------------------------------------------ f-strings
@@ -98,11 +78,9 @@ func fmtFill(p: u64): u8 => ((p >> 32) & 0xFF).toU8()
 
 func fmtPrecision(p: u64): i32 => (((p >> 40) & 0xFF).toI32()) - 1
 
-func fmtOk(p: u64): bool => (p >> 63) != 0
-
 func fmtModuleIdx(c: LCtx, inout interner: Interner): i32 ! Alloc {
     const want = interner.intern("std.fmt")
-    const mods = c.mods
+    const mods = c.module.mods
     for i in 0..mods.len {
         if mods[i].modSym == want {
             return i.toI32()
@@ -122,8 +100,8 @@ func fmtFunction(c: LCtx, inout interner: Interner, name: Str): u32 ! Alloc {
     }
     // The fixture-local std/ tree is loaded as a module but some passes carry
     // only the import view; fall back to the unique top-level definition.
-    for i in 0..c.items.len {
-        const it = c.items[i]
+    for i in 0..c.module.items.len {
+        const it = c.module.items[i]
         if it.ownerItemIdx == NO_ITEM && it.nameSym == sym && (it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc) {
             return i.toU32()
         }
@@ -214,8 +192,8 @@ export func fmtSpecPtr(
     const item = fmtFunction(c, inout interner, "makeSpec")
     let specItem = NO_ITEM
     const specSym = interner.intern("FmtSpec")
-    for i in 0..c.items.len {
-        const it = c.items[i]
+    for i in 0..c.module.items.len {
+        const it = c.module.items[i]
         if it.ownerItemIdx == NO_ITEM && it.nameSym == specSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
             specItem = i.toU32()
         }
@@ -266,9 +244,9 @@ export func fmtSpecPtr(
         fmtPrecision(packed).toU32().toU64(),
         0
         ))
-    vals.push(c.state)
+    vals.push(c.flow.state)
     const node = callRet(inout m, inout c, lam, vals, voidOf(c))
-    c.state = valOf(inout m, node, 1)
+    c.flow.state = valOf(inout m, node, 1)
     return slot
 }
 
@@ -294,7 +272,7 @@ export func fmtCall(
         return false
     }
     let mono = NONE_MONO
-    if c.items[item.toUsize()].genericCount > 0 {
+    if c.module.items[item.toUsize()].genericCount > 0 {
         let args = List<TyId>.withCapacity(1)
         defer {
             (move args).free()
@@ -309,7 +287,7 @@ export func fmtCall(
         )
     }
     const lam = if mono != NONE_MONO {
-        c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+        c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
     } else {
         lambdaOf(c, item)
     }
@@ -327,9 +305,9 @@ export func fmtCall(
     if specPtr != NO_VAL {
         vals.push(specPtr)
     }
-    vals.push(c.state)
+    vals.push(c.flow.state)
     const node = callRet(inout m, inout c, lam, vals, voidOf(c))
-    c.state = valOf(inout m, node, 1)
+    c.flow.state = valOf(inout m, node, 1)
     return true
 }
 
@@ -347,20 +325,20 @@ func sinkMethodLam(
     }
     // Generic writers (FixedString<Cap>) keep their methods on mono
     // instances, not the declaration item; resolve the application args.
-    const margc = c.pool.genericArgCount(wTy)
+    const margc = c.types.pool.genericArgCount(wTy)
     if margc > 0 {
         let margs = List<TyId>.withCapacity(margc)
         defer {
             (move margs).free()
         }
         for ai in 0..margc {
-            margs.push(c.pool.genericArgAt(wTy, ai))
+            margs.push(c.types.pool.genericArgAt(wTy, ai))
         }
         const omono = ensureMonoType(inout m, inout c, owner, margs.asSlice(), inout interner)
         if omono != NONE_MONO {
             const mm = ensureMonoMethod(inout m, inout c, methodItem, omono, margs.asSlice(), inout interner)
             if mm != NONE_MONO {
-                lam = c.mono.methods.asSlice()[mm.toUsize()].kirFuncIdx
+                lam = c.types.mono.methods.asSlice()[mm.toUsize()].kirFuncIdx
             }
         }
     }
@@ -378,7 +356,7 @@ func sinkWriteSlice(
     if wPtr == NO_VAL || sliceVal == NO_VAL || wTy == TY_NONE {
         return
     }
-    const owner = c.pool.get(wTy).data
+    const owner = c.types.pool.get(wTy).data
     let wb = methodItemOf(c, owner, interner.intern("writeBytes"))
     if wb == NO_ITEM {
         wb = methodItemOf(c, owner, interner.intern("writeStr"))
@@ -396,9 +374,9 @@ func sinkWriteSlice(
     }
     vals.push(wPtr)
     vals.push(sliceVal)
-    vals.push(c.state)
+    vals.push(c.flow.state)
     const node = callRet(inout m, inout c, lam, vals, voidOf(c))
-    c.state = valOf(inout m, node, 1)
+    c.flow.state = valOf(inout m, node, 1)
 }
 
 export func lowerFmtLiteral(
@@ -446,18 +424,18 @@ export func lowerFmtLiteral(
 
 func fmtFixedWriterItem(inout c: LCtx, inout interner: Interner): u32 ! Alloc {
     let fixed = NO_ITEM
-    if c.meta.fixedWriterReady {
-        fixed = c.meta.fixedWriterItem
+    if c.caches.fixedWriterReady {
+        fixed = c.caches.fixedWriterItem
     } else {
         const fixedSym = interner.intern("FixedWriter")
-        for i in 0..c.items.len {
-            const it = c.items[i]
+        for i in 0..c.module.items.len {
+            const it = c.module.items[i]
             if it.ownerItemIdx == NO_ITEM && it.nameSym == fixedSym && (it.kind == HirItemKind.Struct || it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass) {
                 fixed = i.toU32()
             }
         }
-        c.meta.fixedWriterItem = fixed
-        c.meta.fixedWriterReady = true
+        c.caches.fixedWriterItem = fixed
+        c.caches.fixedWriterReady = true
     }
     return fixed
 }
@@ -479,9 +457,9 @@ func fmtFixedWriterSlot(
         (move nvals).free()
     }
     nvals.push(slot)
-    nvals.push(c.state)
+    nvals.push(c.flow.state)
     const nn = callRet(inout m, inout c, lambdaOf(c, newItem), nvals, voidOf(c))
-    c.state = valOf(inout m, nn, 1)
+    c.flow.state = valOf(inout m, nn, 1)
     return slot
 }
 
@@ -547,10 +525,10 @@ func lowerF32AsF64(
         (move vals).free()
     }
     vals.push(fslot)
-    vals.push(c.state)
+    vals.push(c.flow.state)
     const bitsTy = scalarOf(c, KTY_U64)
     const node = callRet(inout m, inout c, lam, vals, bitsTy)
-    c.state = valOf(inout m, node, 1)
+    c.flow.state = valOf(inout m, node, 1)
     const bits = valOf(inout m, node, 0)
     const uslot = stackSlot(inout m, inout c, bitsTy)
     memStore(inout m, inout c, uslot, bits)
@@ -647,9 +625,9 @@ export func lowerFmtInterp(
     const tag = typeTagOf(m, expr.ty)
     let isStringVal = false
     if expr.placeId != TY_NONE && expr.placeId != TY_UNKNOWN {
-        const pn = c.pool.get(expr.placeId)
-        if pn.kind == .Aggregate && pn.data.toUsize() < c.items.len {
-            const oit = c.items[pn.data.toUsize()]
+        const pn = c.types.pool.get(expr.placeId)
+        if pn.kind == .Aggregate && pn.data.toUsize() < c.module.items.len {
+            const oit = c.module.items[pn.data.toUsize()]
             if oit.nameSym == interner.intern("String") {
                 isStringVal = true
             }
@@ -679,7 +657,7 @@ export func lowerFmtInterp(
     if slot == NO_VAL {
         return
     }
-    const fixedSema = c.pool.intern(namedTy(.Aggregate, fixed))
+    const fixedSema = c.types.pool.intern(namedTy(.Aggregate, fixed))
     if isStringVal {
         const recv = if expr.ptr != NO_VAL {
             expr.ptr
@@ -700,7 +678,7 @@ export func lowerFmtInterp(
         (move avals).free()
     }
     avals.push(slot)
-    avals.push(c.state)
+    avals.push(c.flow.state)
     const an = callRet(
         inout m,
         inout c,
@@ -708,6 +686,6 @@ export func lowerFmtInterp(
         avals,
         internSlice(inout m, u8Of(c), false)
     )
-    c.state = valOf(inout m, an, 1)
+    c.flow.state = valOf(inout m, an, 1)
     sinkWriteSlice(inout m, inout c, inout interner, wPtr, wTy, valOf(inout m, an, 0))
 }

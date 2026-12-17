@@ -1,0 +1,655 @@
+@profile(.native)
+module kir.ctrl_04
+
+import kir.ctx { LCtx, NO_ITEM, NO_VAL }
+import kir.ctx_eval { bindRestore, bindScope, boolOf }
+import kir.ctx_types {
+    f64Of,
+    i32Of,
+    i64Of,
+    isAggregateKir,
+    kirTypeSizeOf,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    semaFieldTypeAt,
+    optInnerOf,
+    u8Of,
+    usizeOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.emit {
+    allocSlotIdx,
+    constBool,
+    emit2,
+    internPtr,
+    valOf
+}
+import kir.emit_ops {
+    slotPtrFor,
+    bytePtrAt,
+    coerce,
+    memStore
+}
+import kir.emit_flow {
+    fieldPtr,
+    internArray,
+    loadSlotIdx,
+    memLoad,
+    rodataDeltaBytes,
+    rodataSlice
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    gammaVoid,
+    optionPayloadOffset,
+    setResults2
+}
+import kir.emit_mem { boolAnd, boolNot, callRet }
+import kir.emit_str { stackSlot, thetaState }
+import kir.emit_low { strSliceEq }
+import kir.tymap { applySubst, structTyOf, valueTyKir }
+import kir.types {
+    KOP_CMP_EQ,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KirModule
+}
+import sema.derive {
+    DERIVE_JSON,
+    JSON_DUP_LAST_WINS,
+    JSON_SKIP,
+    JSON_SKIP_IF_NULL
+}
+import sema.ty { TY_U8 }
+import std.interner { Interner }
+import std.list { List }
+import kir.fmt { fmtCall }
+import hir.types { Visibility }
+import kir.ctrl_01 { bytesOfStr }
+import kir.ctrl_03 {
+    deriveCastTo,
+    deriveErrNow,
+    deriveLatchCheck,
+    deriveOwnerOf,
+    deriveRaiseErr,
+    deriveReaderCall0,
+    deriveSinkMethodLam,
+    u64Of2
+}
+import kir.ctrl_00 { fieldIndexOfStructTy }
+
+export func lowerDeriveFromJsonInto(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    resultPtr: u32,
+    owner: u32,
+    readerPtr: u32,
+    readerItem: u32,
+    depth: u32
+) ! Alloc {
+    let it = c.module.items[owner.toUsize()]
+    let aggTy = structTyOf(inout m, inout c, owner)
+    let dupReject = (it.deriveFlags & JSON_DUP_LAST_WINS) == 0
+    let seenSlots = List<u32>.new()
+    defer {
+        (move seenSlots).free()
+    }
+    let tempSlots = List<u32>.new()
+    defer {
+        (move tempSlots).free()
+    }
+    let sfi: usize = 0
+    while sfi < it.fieldCount {
+        let ss = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+        memStore(inout m, inout c, slotPtrFor(inout m, inout c, ss), constBool(inout m, inout c, false))
+        seenSlots.push(ss)
+        let fldT = c.module.sfields[it.fieldStart + sfi]
+        let kIdxT = fieldIndexOfStructTy(inout m, inout c, aggTy, fldT.nameSym, inout interner)
+        let fTyT = if kIdxT != 0xFFFFFFFF {
+            semaFieldTypeAt(m, c, aggTy, kIdxT)
+        } else {
+            i64Of(c)
+        }
+        let slotTyT = if typeTagOf(m, fTyT) == KTY_OPTION {
+            internArray(inout m, u8Of(c), (optionPayloadOffset(m, fTyT).toU64() + kirTypeSizeOf(m, optInnerOf(m, fTyT))))
+        } else if typeTagOf(m, fTyT) == KTY_PTR {
+            pointeeOf(m, fTyT)
+        } else {
+            fTyT
+        }
+        let tmpT = stackSlot(inout m, inout c, slotTyT)
+        tempSlots.push(if tmpT != NO_VAL { tmpT } else { resultPtr })
+        sfi += 1
+    }
+    let dupSlot = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, dupSlot), constBool(inout m, inout c, false))
+    let _bo = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("beginObject"))
+    let bt = boolOf(c)
+    let thSt0 = c.flow.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    let hasKey = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("hasNextKey"))
+    let errNowA = deriveErrNow(inout m, inout c)
+    let runA = boolAnd(inout m, inout c, hasKey, boolNot(inout m, inout c, errNowA))
+    let bSt0 = c.flow.state
+    let bScope = bindScope(c)
+    const cmpReg = beginStateRegion(inout m, inout c)
+    let keyVal = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("nextKey"))
+    let matchedSlot = allocSlotIdx(inout m, inout c, 0, bt)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, matchedSlot), constBool(inout m, inout c, false))
+    let fi2: usize = 0
+    while fi2 < it.fieldCount {
+        let fld2 = c.module.sfields[it.fieldStart + fi2]
+        if fld2.vis == Visibility.Export && (fld2.jsonFlags & JSON_SKIP) == 0 {
+            let keySym2 = if fld2.jsonNameSym != 0 { fld2.jsonNameSym } else { fld2.nameSym }
+            let kStr = interner.resolve(keySym2)
+            let rod = rodataDeltaBytes(inout m, inout interner, kStr, bytesOfStr(kStr))
+            let rodSl = rodataSlice(inout m, inout c, rod, kStr.len.toU32())
+            let keyEq = strSliceEq(inout m, inout c, keyVal, rodSl)
+            let matchedNow = loadSlotIdx(inout m, inout c, matchedSlot)
+            let errNowB = deriveErrNow(inout m, inout c)
+            let seenB = loadSlotIdx(inout m, inout c, seenSlots.asSlice()[fi2])
+            let isDupNow = if dupReject {
+                boolAnd(inout m, inout c, keyEq, boolAnd(inout m, inout c, seenB, boolNot(inout m, inout c, matchedNow)))
+            } else {
+                constBool(inout m, inout c, false)
+            }
+            let dupSafe = if dupReject {
+                boolNot(inout m, inout c, seenB)
+            } else {
+                constBool(inout m, inout c, true)
+            }
+            let tryField = boolAnd(inout m, inout c, keyEq, boolAnd(inout m, inout c, boolNot(inout m, inout c, matchedNow), boolAnd(inout m, inout c, boolNot(inout m, inout c, errNowB), dupSafe)))
+            let stD = c.flow.state
+            let scopeD = bindScope(c)
+            let dupReg2 = beginStateRegion(inout m, inout c)
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, dupSlot), constBool(inout m, inout c, true))
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, matchedSlot), constBool(inout m, inout c, true))
+            setResults2(inout m, dupReg2, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scopeD)
+            endRegion(inout c)
+            c.flow.state = stD
+            let noDupReg = beginStateRegion(inout m, inout c)
+            setResults2(inout m, noDupReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scopeD)
+            endRegion(inout c)
+            c.flow.state = stD
+            let ggD = gammaVoid(inout m, inout c, isDupNow, stD, dupReg2, noDupReg)
+            c.flow.state = valOf(inout m, ggD, 1)
+            let stB = c.flow.state
+            let scopeB = bindScope(c)
+            let thenB = beginStateRegion(inout m, inout c)
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, seenSlots.asSlice()[fi2]), constBool(inout m, inout c, true))
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, matchedSlot), constBool(inout m, inout c, true))
+            let kIdxB = fieldIndexOfStructTy(inout m, inout c, aggTy, fld2.nameSym, inout interner)
+            if kIdxB != 0xFFFFFFFF {
+                deriveParseValue(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    tempSlots.asSlice()[fi2],
+                    fld2.tyId,
+                    readerPtr,
+                    readerItem,
+                    depth + 1)
+            }
+            setResults2(inout m, thenB, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scopeB)
+            endRegion(inout c)
+            c.flow.state = stB
+            let elseB = beginStateRegion(inout m, inout c)
+            setResults2(inout m, elseB, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scopeB)
+            endRegion(inout c)
+            c.flow.state = stB
+            let gB = gammaVoid(inout m, inout c, tryField, stB, thenB, elseB)
+            c.flow.state = valOf(inout m, gB, 1)
+        }
+        fi2 += 1
+    }
+    let matchedF = loadSlotIdx(inout m, inout c, matchedSlot)
+    let errNowC = deriveErrNow(inout m, inout c)
+    let stC = c.flow.state
+    let scopeC = bindScope(c)
+    let skipReg2 = beginStateRegion(inout m, inout c)
+    let _sv = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("skipValue"))
+    setResults2(inout m, skipReg2, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeC)
+    endRegion(inout c)
+    c.flow.state = stC
+    let noSkipReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noSkipReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeC)
+    endRegion(inout c)
+    c.flow.state = stC
+    let needSkip = boolAnd(inout m, inout c, boolNot(inout m, inout c, matchedF), boolNot(inout m, inout c, errNowC))
+    let gC = gammaVoid(inout m, inout c, needSkip, stC, skipReg2, noSkipReg)
+    c.flow.state = valOf(inout m, gC, 1)
+    setResults2(inout m, cmpReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    const skipReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, skipReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    let gA = gammaVoid(inout m, inout c, runA, bSt0, cmpReg, skipReg)
+    c.flow.state = valOf(inout m, gA, 1)
+    let errNowD = deriveErrNow(inout m, inout c)
+    let contD = boolAnd(inout m, inout c, runA, boolNot(inout m, inout c, errNowD))
+    setResults2(inout m, bodyReg, c.flow.state, contD)
+    endRegion(inout c)
+    c.flow.state = thSt0
+    let thA = thetaState(inout m, inout c, thSt0, bodyReg, 1)
+    c.flow.state = valOf(inout m, thA, 0)
+    // Missing-required-field check + expectEof, guarded on no error yet.
+    let dupNow = loadSlotIdx(inout m, inout c, dupSlot)
+    let errNowPre = deriveErrNow(inout m, inout c)
+    let stPre = c.flow.state
+    let scopePre = bindScope(c)
+    let dupRaiseReg = beginStateRegion(inout m, inout c)
+    deriveRaiseErr(inout m, inout c, 4)
+    setResults2(inout m, dupRaiseReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopePre)
+    endRegion(inout c)
+    c.flow.state = stPre
+    let noDupRaiseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noDupRaiseReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopePre)
+    endRegion(inout c)
+    c.flow.state = stPre
+    let gPre = gammaVoid(inout m, inout c, boolAnd(inout m, inout c, dupNow, boolNot(inout m, inout c, errNowPre)), stPre, dupRaiseReg, noDupRaiseReg)
+    c.flow.state = valOf(inout m, gPre, 1)
+    let errNowE = deriveErrNow(inout m, inout c)
+    let stE = c.flow.state
+    let scopeE = bindScope(c)
+    let tailReg = beginStateRegion(inout m, inout c)
+    let fi3: usize = 0
+    while fi3 < it.fieldCount {
+        let fld3 = c.module.sfields[it.fieldStart + fi3]
+        if fld3.vis == Visibility.Export && (fld3.jsonFlags & JSON_SKIP) == 0 && (fld3.jsonFlags & JSON_SKIP_IF_NULL) == 0 {
+            let sub3 = applySubst(inout c, fld3.tyId)
+            if c.types.pool.get(sub3).kind != .Option {
+                let seen3 = loadSlotIdx(inout m, inout c, seenSlots.asSlice()[fi3])
+                let stF = c.flow.state
+                let scopeF = bindScope(c)
+                let missReg = beginStateRegion(inout m, inout c)
+                deriveRaiseErr(inout m, inout c, 5)
+                setResults2(inout m, missReg, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, scopeF)
+                endRegion(inout c)
+                c.flow.state = stF
+                let okReg3 = beginStateRegion(inout m, inout c)
+                setResults2(inout m, okReg3, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, scopeF)
+                endRegion(inout c)
+                c.flow.state = stF
+                let gF = gammaVoid(inout m, inout c, boolNot(inout m, inout c, seen3), stF, missReg, okReg3)
+                c.flow.state = valOf(inout m, gF, 1)
+            }
+        }
+        fi3 += 1
+    }
+    let errNowG = deriveErrNow(inout m, inout c)
+    let stG = c.flow.state
+    let scopeG = bindScope(c)
+    let eofReg = beginStateRegion(inout m, inout c)
+    if depth == 0 {
+        let _eo = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("expectEof"))
+    }
+    setResults2(inout m, eofReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeG)
+    endRegion(inout c)
+    c.flow.state = stG
+    let noEofReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noEofReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeG)
+    endRegion(inout c)
+    c.flow.state = stG
+    let gG = gammaVoid(inout m, inout c, boolNot(inout m, inout c, errNowG), stG, eofReg, noEofReg)
+    c.flow.state = valOf(inout m, gG, 1)
+    setResults2(inout m, tailReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.flow.state = stE
+    let noTailReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noTailReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeE)
+    endRegion(inout c)
+    c.flow.state = stE
+    let gE = gammaVoid(inout m, inout c, boolNot(inout m, inout c, errNowE), stE, tailReg, noTailReg)
+    c.flow.state = valOf(inout m, gE, 1)
+    // Sprint 37: field stores inside the theta/gamma loop are unreliable
+    // (gen40 gamma-in-theta struct-store bug, cf. manual while+if probe);
+    // values were parsed into per-field temp slots above, so copy them into
+    // the result here, straight-line and seen-guarded.
+    let errNowH = deriveErrNow(inout m, inout c)
+    let stH = c.flow.state
+    let scopeH = bindScope(c)
+    let copyReg = beginStateRegion(inout m, inout c)
+    let fi4: usize = 0
+    while fi4 < it.fieldCount {
+        let fld4 = c.module.sfields[it.fieldStart + fi4]
+        if fld4.vis == Visibility.Export && (fld4.jsonFlags & JSON_SKIP) == 0 {
+            let seen4 = loadSlotIdx(inout m, inout c, seenSlots.asSlice()[fi4])
+            let st4 = c.flow.state
+            let scope4 = bindScope(c)
+            let oneReg = beginStateRegion(inout m, inout c)
+            let kIdx4 = fieldIndexOfStructTy(inout m, inout c, aggTy, fld4.nameSym, inout interner)
+            if kIdx4 != 0xFFFFFFFF {
+                let fTy4 = semaFieldTypeAt(m, c, aggTy, kIdx4)
+                let fp4 = fieldPtr(inout m, inout c, resultPtr, kIdx4, true)
+                let tmp4 = tempSlots.asSlice()[fi4]
+                if typeTagOf(m, fTy4) == KTY_PTR {
+                    memStore(inout m, inout c, fp4, tmp4)
+                } else if isAggregateKir(m, fTy4) || typeTagOf(m, fTy4) == KTY_ARRAY {
+                    copyAggregate(inout m, inout c, fp4, tmp4, fTy4)
+                } else if typeTagOf(m, fTy4) == KTY_OPTION {
+                    // Sprint 38: copy option bytes out of the temp
+                    // array slot; an SSA memLoad/memStore of an
+                    // aggregate-payload option loses the payload.
+                    let optArrTy = internArray(inout m, u8Of(c), (optionPayloadOffset(m, fTy4).toU64() + kirTypeSizeOf(m, optInnerOf(m, fTy4))))
+                    copyAggregate(inout m, inout c, castPtr(inout m, inout c, fp4, internPtr(inout m, optArrTy, true)), tmp4, optArrTy)
+                } else {
+                    memStore(inout m, inout c, fp4, memLoad(inout m, inout c, tmp4, fTy4))
+                }
+            }
+            setResults2(inout m, oneReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope4)
+            endRegion(inout c)
+            c.flow.state = st4
+            let noneReg = beginStateRegion(inout m, inout c)
+            setResults2(inout m, noneReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope4)
+            endRegion(inout c)
+            c.flow.state = st4
+            let g4 = gammaVoid(inout m, inout c, seen4, st4, oneReg, noneReg)
+            c.flow.state = valOf(inout m, g4, 1)
+        }
+        fi4 += 1
+    }
+    setResults2(inout m, copyReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeH)
+    endRegion(inout c)
+    c.flow.state = stH
+    let noCopyReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noCopyReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scopeH)
+    endRegion(inout c)
+    c.flow.state = stH
+    let gH = gammaVoid(inout m, inout c, boolNot(inout m, inout c, errNowH), stH, copyReg, noCopyReg)
+    c.flow.state = valOf(inout m, gH, 1)
+}
+
+export func deriveParseValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fp: u32,
+    semaTy: u32,
+    readerPtr: u32,
+    readerItem: u32,
+    depth: u32
+) ! Alloc {
+    if depth > 24 {
+        return
+    }
+    let sub = applySubst(inout c, semaTy)
+    let n = c.types.pool.get(sub)
+    let k = n.kind
+    let fKir = valueTyKir(inout m, inout c, sub, 0)
+    if k == .Bool {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readBool"))
+        memStore(inout m, inout c, fp, deriveCastTo(inout m, inout c, coerce(inout m, inout c, valE(boolOf(c), v), fKir), fKir))
+        return
+    }
+    if k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize || k == .IntLit {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readI64"))
+        memStore(inout m, inout c, fp, deriveCastTo(inout m, inout c, coerce(inout m, inout c, valE(i64Of(c), v), fKir), fKir))
+        return
+    }
+    if k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readU64"))
+        memStore(inout m, inout c, fp, deriveCastTo(inout m, inout c, coerce(inout m, inout c, valE(u64Of2(c), v), fKir), fKir))
+        return
+    }
+    if k == .F32 || k == .F64 || k == .FloatLit {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readF64"))
+        deriveLatchCheck(inout m, inout c, inout interner, readerPtr, readerItem)
+        memStore(inout m, inout c, fp, deriveCastTo(inout m, inout c, coerce(inout m, inout c, valE(f64Of(c), v), fKir), fKir))
+        return
+    }
+    if k == .Str || (k == .Slice && n.inner == TY_U8) {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readStrZeroCopy"))
+        memStore(inout m, inout c, fp, v)
+        return
+    }
+    if k == .Enum {
+        let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readU64"))
+        memStore(inout m, inout c, fp, coerce(inout m, inout c, valE(u64Of2(c), v), fKir))
+        return
+    }
+    if k == .Option {
+        let innerTyId = n.inner
+        let innerKir = optInnerOf(m, fKir)
+        let pv = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("peek"))
+        let isNull = valOf(
+            inout m,
+            emit2(inout m, inout c, KOP_CMP_EQ, pv, constInt(inout m, inout c, i32Of(c), 110, 0), boolOf(c)),
+            0
+        )
+        let st0 = c.flow.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let _nv = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readNull"))
+        memStore(inout m, inout c, bytePtrAt(inout m, inout c, fp, 0, boolOf(c)), constBool(inout m, inout c, false))
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        memStore(inout m, inout c, bytePtrAt(inout m, inout c, fp, 0, boolOf(c)), constBool(inout m, inout c, true))
+        let payloadOff = optionPayloadOffset(m, fKir)
+        let innerStoreTy = if typeTagOf(m, innerKir) == KTY_PTR {
+            pointeeOf(m, innerKir)
+        } else {
+            innerKir
+        }
+        let payloadPtrO = bytePtrAt(inout m, inout c, fp, payloadOff, innerStoreTy)
+        deriveParseValue(inout m, inout c, inout interner, payloadPtrO, innerTyId, readerPtr, readerItem, depth + 1)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let g = gammaVoid(inout m, inout c, isNull, st0, thenReg, elseReg)
+        c.flow.state = valOf(inout m, g, 1)
+        return
+    }
+    if k == .Aggregate || k == .GenericApp {
+        let owner = n.data
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("String") {
+            let v = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("readString"))
+            let vt = valueType(m, v)
+            let pointeeVt = if typeTagOf(m, vt) == KTY_PTR {
+                pointeeOf(m, vt)
+            } else {
+                vt
+            }
+            copyAggregate(inout m, inout c, fp, v, pointeeVt)
+            return
+        }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && (c.module.items[owner.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
+            lowerDeriveFromJsonInto(inout m, inout c, inout interner, fp, owner, readerPtr, readerItem, depth + 1)
+            return
+        }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("List") {
+            deriveParseList(inout m, inout c, inout interner, fp, sub, readerPtr, readerItem, depth)
+            return
+        }
+        let _sk = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("skipValue"))
+        return
+    }
+    let _sk2 = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("skipValue"))
+}
+
+export func deriveParseList(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fp: u32,
+    semaTy: u32,
+    readerPtr: u32,
+    readerItem: u32,
+    depth: u32
+) ! Alloc {
+    let owner = c.types.pool.get(semaTy).data
+    let elemTyId = c.types.pool.genericArgAt(semaTy, 0)
+    let elemKir = valueTyKir(inout m, inout c, elemTyId, 0)
+    let newLam = deriveSinkMethodLam(inout m, inout c, inout interner, owner, interner.intern("new"), semaTy)
+    if newLam == NO_VAL {
+        let _sk0 = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("skipValue"))
+        return
+    }
+    let listKir = valueTyKir(inout m, inout c, semaTy, 0)
+    let listStruct = if typeTagOf(m, listKir) == KTY_PTR {
+        pointeeOf(m, listKir)
+    } else {
+        listKir
+    }
+    let listSlot = stackSlot(inout m, inout c, listStruct)
+    let nv = List<u32>.new()
+    defer {
+        (move nv).free()
+    }
+    nv.push(listSlot)
+    nv.push(c.flow.state)
+    let nn = callRet(inout m, inout c, newLam, nv, voidOf(c))
+    c.flow.state = valOf(inout m, nn, 1)
+    let _ba = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("beginArray"))
+    let pushLam = deriveSinkMethodLam(inout m, inout c, inout interner, owner, interner.intern("push"), semaTy)
+    if pushLam == NO_VAL {
+        copyAggregate(inout m, inout c, fp, listSlot, listStruct)
+        return
+    }
+    let bt = boolOf(c)
+    let ut = usizeOf(c)
+    let condSlot = allocSlotIdx(inout m, inout c, 0, bt)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, condSlot), constBool(inout m, inout c, true))
+    let thSt0 = c.flow.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    let hasElem = deriveReaderCall0(inout m, inout c, inout interner, readerItem, readerPtr, interner.intern("hasNextArrayElem"))
+    let errNow1 = deriveErrNow(inout m, inout c)
+    let run1 = boolAnd(inout m, inout c, hasElem, boolNot(inout m, inout c, errNow1))
+    let bSt0 = c.flow.state
+    let bScope = bindScope(c)
+    const cmpReg = beginStateRegion(inout m, inout c)
+    let elemIsOpt = typeTagOf(m, elemKir) == KTY_OPTION
+    let elemSlotTy = if elemIsOpt {
+        internArray(inout m, u8Of(c), (optionPayloadOffset(m, elemKir).toU64() + kirTypeSizeOf(m, optInnerOf(m, elemKir))))
+    } else {
+        elemKir
+    }
+    let elemSlot = stackSlot(inout m, inout c, elemSlotTy)
+    deriveParseValue(inout m, inout c, inout interner, elemSlot, elemTyId, readerPtr, readerItem, depth + 1)
+    let elemVal = if elemIsOpt {
+        memLoad(inout m, inout c, castPtr(inout m, inout c, elemSlot, internPtr(inout m, elemKir, true)), elemKir)
+    } else {
+        memLoad(inout m, inout c, elemSlot, elemKir)
+    }
+    let pv = List<u32>.new()
+    defer {
+        (move pv).free()
+    }
+    pv.push(listSlot)
+    pv.push(elemVal)
+    pv.push(c.flow.state)
+    let np = callRet(inout m, inout c, pushLam, pv, voidOf(c))
+    c.flow.state = valOf(inout m, np, 1)
+    setResults2(inout m, cmpReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    const skipReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, skipReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    let gg = gammaVoid(inout m, inout c, run1, bSt0, cmpReg, skipReg)
+    c.flow.state = valOf(inout m, gg, 1)
+    let errNow2 = deriveErrNow(inout m, inout c)
+    let cont2 = boolAnd(inout m, inout c, run1, boolNot(inout m, inout c, errNow2))
+    setResults2(inout m, bodyReg, c.flow.state, cont2)
+    endRegion(inout c)
+    c.flow.state = thSt0
+    let th = thetaState(inout m, inout c, thSt0, bodyReg, 1)
+    c.flow.state = valOf(inout m, th, 0)
+    copyAggregate(inout m, inout c, fp, listSlot, listStruct)
+}
+
+export func deriveWriteBytes(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    bytes: List<u8>,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32
+) ! Alloc {
+    if wbLam == NO_VAL || bytes.len() == 0 {
+        return
+    }
+    let rod = rodataDeltaBytes(inout m, inout interner, bytes.asSlice(), bytes)
+    let sl = rodataSlice(inout m, inout c, rod, bytes.len().toU32())
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(wPtr)
+    vals.push(sl)
+    vals.push(c.flow.state)
+    let nn = callRet(inout m, inout c, wbLam, vals, voidOf(c))
+    c.flow.state = valOf(inout m, nn, 1)
+}
+
+export func deriveWriteStrSlice(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sliceVal: u32,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32
+) ! Alloc {
+    let sinkOwner = deriveOwnerOf(c, wTy)
+    if sinkOwner != NO_ITEM {
+        let lam = deriveSinkMethodLam(inout m, inout c, inout interner, sinkOwner, interner.intern("writeStr"), wTy)
+        if lam != NO_VAL {
+            let vals = List<u32>.new()
+            defer {
+                (move vals).free()
+            }
+            vals.push(wPtr)
+            vals.push(sliceVal)
+            vals.push(c.flow.state)
+            let nn = callRet(inout m, inout c, lam, vals, voidOf(c))
+            c.flow.state = valOf(inout m, nn, 1)
+            return
+        }
+    }
+    let extras = List<u32>.new()
+    defer {
+        (move extras).free()
+    }
+    extras.push(sliceVal)
+    let _ok = fmtCall(inout m, inout c, inout interner, "writeStr", wPtr, wTy, extras, NO_VAL)
+}

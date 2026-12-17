@@ -1,0 +1,910 @@
+@profile(.native)
+module kir.emit_ops
+
+import kir.ctx {
+    EVal,
+    FRAG_BODY,
+    FRAG_HOIST,
+    LCtx,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_NONE,
+    ModView,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    SK_AGGREGATE,
+    SK_ARRAY,
+    SK_OPTION,
+    SK_OPT_AGG,
+    SK_SCALAR,
+    SK_SLICE,
+    SK_SSA,
+    VarDecl,
+    arrayElemOf,
+    arrayLenOf,
+    arrayStrideOf,
+    bindRestore,
+    bindScope,
+    boolOf,
+    byteEscape,
+    clampId,
+    constIntKey,
+    elemTy,
+    f32BitsFromF64,
+    f32Of,
+    listPut,
+    scalarOf,
+    bindPush,
+    typeRecOf
+}
+import kir.ctx_types {
+    f64BitsFromF32,
+    f64Of,
+    fieldTypeAt,
+    i32Of,
+    isAggregateKir,
+    isIntTy,
+    pointeeOf,
+    structOwner,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    optInnerOf,
+    placeEId,
+    ptrIsMut,
+    pushStack,
+    resultErrTy,
+    resultOkTy,
+    sigResult,
+    sliceDecl,
+    sliceElemOf,
+    sliceIsMut,
+    slotAuxOf,
+    slotAuxTypeOf,
+    slotDeclOf,
+    slotKindOf,
+    setSlotDecl,
+    slotP,
+    slotPut,
+    needsVptrHeader,
+    u8Of,
+    usizeOf,
+    valE,
+    valEId,
+    valueType,
+    voidOf
+}
+import kir.ctx_meta { withSym }
+import hir.types { LAYOUT_BITFIELD, LAYOUT_PACKED }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import syntax.kind { TokKind }
+import kir.layout {
+    alignUp,
+    fieldOffsetOf,
+    fieldCountOf,
+    typeAlignOf,
+    typeSizeOf
+}
+import kir.types {
+    KCC_KOR,
+    KOP_BIT_NOT,
+    KOP_BOUNDS_CHECK,
+    KOP_CALL,
+    KOP_CMP_EQ,
+    KOP_CMP_SGT,
+    KOP_CMP_NE,
+    KOP_CONST_BOOL,
+    KOP_CONST_FLOAT,
+    KOP_BIT_AND,
+    KOP_BIT_OR,
+    KOP_CONST_INT,
+    KOP_ELEM_PTR,
+    KOP_EXTERN_CALL,
+    KOP_FIELD_PTR,
+    KOP_FLOAT_TO_I32_SAT,
+    KOP_FNEG,
+    KOP_GAMMA,
+    KOP_GLOBAL_DATA_ADDR,
+    KOP_INT_CAST,
+    KOP_MEM_COPY,
+    KOP_MEM_LOAD,
+    KOP_MEM_LOAD_UNALIGNED,
+    KOP_MEM_STORE_UNALIGNED,
+    KOP_FUNC_ADDR,
+    KOP_CALL_INDIRECT,
+    KOP_TAIL_CALL,
+    KOP_ATOMIC_LOAD,
+    KOP_ATOMIC_STORE,
+    KOP_ATOMIC_RMW,
+    KOP_ATOMIC_CAS,
+    KOP_ATOMIC_FENCE,
+    KOP_SIMD_SPLAT,
+    KOP_SIMD_LOAD,
+    KOP_SIMD_STORE,
+    KOP_SIMD_UNARY,
+    KOP_SIMD_BINARY,
+    KOP_SIMD_FMA,
+    KOP_SIMD_CMP,
+    KOP_SIMD_SELECT,
+    KOP_SIMD_EXTRACT,
+    KOP_SIMD_REPLACE,
+    KOP_SIMD_SHUFFLE,
+    KOP_SIMD_BITMASK,
+    KOP_SIMD_REDUCE,
+    KOP_MEM_STORE,
+    KOP_OPTION_IS_SOME,
+    KOP_OPTION_NONE,
+    KOP_OPTION_SOME,
+    KOP_OPTION_UNWRAP,
+    KOP_PTR_CAST,
+    KOP_PTR_IS_NULL,
+    KOP_PTR_NULL,
+    KOP_RESULT_ERR,
+    KOP_RESULT_IS_OK,
+    KOP_RESULT_OK,
+    KOP_SHL_EXACT,
+    KOP_SHR_EXACT,
+    KOP_SUB_WRAP,
+    KOP_RESULT_UNWRAP_ERR,
+    KOP_RESULT_UNWRAP_OK,
+    KOP_SLICE_BOUNDS_CHECK,
+    KOP_SLICE_LEN,
+    KOP_SLICE_MAKE,
+    KOP_SLICE_PTR,
+    KOP_STACK_SLOT,
+    KOP_THETA,
+    KOP_TRAP,
+    KSTATE_MEM,
+    KTY_ARRAY,
+    KTY_F32,
+    KTY_F64,
+    KTY_FNSIG,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SIMD,
+    KTY_SLICE,
+    KTY_STATE,
+    KTY_STRUCT,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KirLambdaRec,
+    KirModule,
+    KirNodeRec,
+    KirRegionRec,
+    KirTypeRec,
+    KirValueRec,
+    NONE_INDEX
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str }
+import kir.emit_inst {
+    zeroOf,
+    sliceMake,
+    constInt,
+    gammaVoid,
+    beginStateRegion,
+    optionIsSome,
+    copyAggregate,
+    floatConst,
+    setResults2,
+    endRegion,
+    slicePtr,
+    optionSome,
+    optionPayloadOffset,
+    sliceLen,
+    patchRegion,
+    optionNone,
+    floatToI32,
+    optionUnwrap,
+    castPtr
+}
+import kir.emit {
+    curRegion,
+    emit2,
+    constBool,
+    emit1,
+    allocSlotIdx,
+    emit3,
+    valOf,
+    emitN,
+    internPtr
+}
+
+export func bytePtrAt(
+    inout m: KirModule,
+    inout c: LCtx,
+    ptr: u32,
+    offset: u32,
+    dstTy: u32
+): u32 ! Alloc {
+    if ptr == NO_VAL || dstTy == NO_TY {
+        return NO_VAL
+    }
+    let isMut = ptrIsMut(m, valueType(m, ptr))
+    let bytePtrTy = internPtr(inout m, u8Of(c), isMut)
+    let bp = castPtr(inout m, inout c, ptr, bytePtrTy)
+    if bp == NO_VAL {
+        return NO_VAL
+    }
+    let idx = constInt(inout m, inout c, usizeOf(c), offset.toU64(), 0)
+    let off = elemPtr(inout m, inout c, bp, idx, isMut)
+    let dstPtrTy = internPtr(inout m, dstTy, isMut)
+    return castPtr(inout m, inout c, off, dstPtrTy)
+}
+
+// Reading an aggregate out of a place is a copy into a fresh slot, never a
+// MemLoad of the struct: Cranelift rejects a struct-typed register
+// (lower/signature.rs:109-111), which is why memory.rs:1036-1046 allocates.
+export func loadAggregate(
+    inout m: KirModule,
+    inout c: LCtx,
+    srcPtr: u32,
+    aggTy: u32,
+    sym: u32
+): u32 ! Alloc {
+    if srcPtr == NO_VAL || !isAggregateKir(m, aggTy) {
+        return NO_VAL
+    }
+    const slot = allocSlotIdx(inout m, inout c, sym, aggTy)
+    if slot == NO_SLOT {
+        return NO_VAL
+    }
+    const dst = slotPtrFor(inout m, inout c, slot)
+    copyAggregate(inout m, inout c, dst, srcPtr, aggTy)
+    return dst
+}
+
+// ElemPtr verifies the index as strictly Usize and, when the pointee is an Array,
+// requires elem_stride == KirType::Array.stride (verify/ops_mem.rs:175-201). The
+// stride is read from the pointee, so it cannot disagree with the interned array.
+export func elemPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    basePtr: u32,
+    idxVal: u32,
+    isMut: bool
+): u32 ! Alloc {
+    if basePtr == NO_VAL || idxVal == NO_VAL {
+        return NO_VAL
+    }
+    const baseTy = valueType(m, basePtr)
+    const pointee = pointeeOf(m, baseTy)
+    if pointee == NO_TY {
+        return NO_VAL
+    }
+    const arrElem = arrayElemOf(m, pointee)
+    const elem = if arrElem != NO_TY {
+        arrElem
+    } else {
+        pointee
+    }
+    const stride = if arrElem != NO_TY {
+        arrayStrideOf(m, pointee)
+    } else {
+        typeSizeOf(inout m, pointee)
+    }
+    // The verifier requires the result pointer's mutability to equal the base's
+    // (ops_mem.rs elem_ptr); a read through a mutable base still yields `T*`.
+    const wantMut = ptrIsMut(m, baseTy)
+    const resTy = internPtr(inout m, elem, wantMut)
+    const ut = usizeOf(c) // Keep the operand's real type: coerce() short-circuits when EVal.ty already
+    // equals the target, so claiming Usize here would skip the IntCast.
+    const idxTy = valueType(m, idxVal)
+    const index = coerce(inout m, inout c, valE(idxTy, idxVal), ut)
+    const node = emitN(
+        inout m,
+        inout c,
+        KOP_ELEM_PTR,
+        basePtr,
+        index,
+        NO_VAL,
+        NO_VAL,
+        stride,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        resTy,
+        NO_TY
+    )
+    return valOf(inout m, node, 0)
+}
+
+// ------------------------------------------------------------------ coercion
+// Re-materialises a literal at the wanted type, inserts IntCast between int
+// types, and produces a typed zero when the expression carries no value.
+export func coerce(inout m: KirModule, inout c: LCtx, e: EVal, want: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    if want == NO_TY {
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_OPTION {
+        const inner = optInnerOf(m, want)
+        if e.v == NO_VAL && e.lit == LIT_NONE {
+            return optionNone(inout m, inout c, inner)
+        }
+        if e.ty == want {
+            return e.v
+        }
+        if isAggregateKir(m, inner) {
+            const loaded = loadAggregate(inout m, inout c, e.v, inner, 0)
+            return optionSome(inout m, inout c, loaded, inner)
+        }
+        const coerced = coerce(inout m, inout c, e, inner)
+        return optionSome(inout m, inout c, coerced, inner)
+    }
+    if typeTagOf(m, want) == KTY_SLICE && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_SLICE {
+        if sliceElemOf(m, want) == sliceElemOf(m, e.ty) && !sliceIsMut(m, want) {
+            return sliceMake(
+                inout m,
+                inout c,
+                slicePtr(inout m, inout c, e.v),
+                sliceLen(inout m, inout c, e.v),
+                sliceElemOf(m, want),
+                false
+            )
+        }
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_SLICE && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_ARRAY {
+        const elem = arrayElemOf(m, e.ty)
+        const len = arrayLenOf(m, e.ty)
+        const isMut = sliceIsMut(m, want)
+        const ut = usizeOf(c)
+        const lenV = constInt(inout m, inout c, ut, len, 0)
+        const zeroIdx = constInt(inout m, inout c, ut, 0, 0)
+        const basePtr = elemPtr(inout m, inout c, e.v, zeroIdx, isMut)
+        return sliceMake(inout m, inout c, basePtr, lenV, elem, isMut)
+    }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && isAggregateKir(m, e.ty) && pointeeOf(
+        m,
+        want
+    ) == e.ty {
+        return e.v
+    }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && isAggregateKir(m, e.ty) {
+        let srcPtr = if e.ptr != NO_VAL {
+            e.ptr
+        } else {
+            e.v
+        }
+        if srcPtr != NO_VAL {
+            let casted = castPtr(inout m, inout c, srcPtr, want)
+            if casted != NO_VAL {
+                return casted
+            }
+            return srcPtr
+        }
+    }
+    if typeTagOf(m, want) == KTY_PTR && e.ty != NO_TY && typeTagOf(m, e.ty) == KTY_PTR {
+        if pointeeOf(m, want) == pointeeOf(m, e.ty) && !ptrIsMut(m, want) {
+            return castPtr(inout m, inout c, e.v, want)
+        }
+        return e.v
+    }
+    if e.lit == LIT_INT && isIntTy(inout m, want) {
+        if e.ty == want {
+            return e.v
+        }
+        return constInt(inout m, inout c, want, e.lo, e.hi)
+    }
+    if e.lit == LIT_BOOL {
+        if want == bt {
+            return constBool(inout m, inout c, e.lo != 0)
+        }
+        if isIntTy(inout m, want) {
+            return constInt(inout m, inout c, want, e.lo & 0x1, 0)
+        }
+        return zeroOf(inout m, inout c, want)
+    }
+    if e.v == NO_VAL {
+        return zeroOf(inout m, inout c, want)
+    }
+    if e.ty == want {
+        return e.v
+    }
+    if want == bt {
+        if !isIntTy(inout m, e.ty) {
+            return zeroOf(inout m, inout c, want)
+        }
+        const zero = constInt(inout m, inout c, e.ty, 0, 0)
+        return valOf(
+            inout m,
+            emit2(inout m, inout c, KOP_CMP_NE, e.v, zero, bt),
+            0
+        )
+    }
+    if e.ty == bt && isIntTy(inout m, want) {
+        return constInt(inout m, inout c, want, e.lo & 0x1, 0)
+    }
+    if isIntTy(inout m, e.ty) && isIntTy(inout m, want) {
+        return valOf(
+            inout m,
+            emit2(inout m, inout c, KOP_INT_CAST, e.v, want, want),
+            0
+        )
+    }
+    // Float narrowing/widening of a constant producer re-emits the literal
+    // at the wanted width (no float-cast opcode exists); float -> i32 uses
+    // the saturating conversion instead of dropping to zero (Sprint 31).
+    const eTag2 = typeTagOf(m, e.ty)
+    const wTag2 = typeTagOf(m, want)
+    if (eTag2 == KTY_F32 || eTag2 == KTY_F64) && (wTag2 == KTY_F32 || wTag2 == KTY_F64) {
+        if e.v != NO_VAL && e.v < m.values.len().toU32() {
+            const prod2 = m.values.asSlice()[e.v.toUsize()].producer
+            if prod2 != NONE_INDEX && prod2 < m.nodes.len().toU32() {
+                const pn2 = m.nodes.asSlice()[prod2.toUsize()]
+                if pn2.op == KOP_CONST_FLOAT {
+                    if wTag2 == KTY_F32 {
+                        return floatConst(inout m, inout c, want, f32BitsFromF64(pn2.lo))
+                    }
+                    return floatConst(inout m, inout c, want, f64BitsFromF32(pn2.lo))
+                }
+            }
+        }
+        return zeroOf(inout m, inout c, want)
+    }
+    if (eTag2 == KTY_F32 || eTag2 == KTY_F64) && want == i32Of(c) {
+        return floatToI32(inout m, inout c, e.v)
+    }
+    return zeroOf(inout m, inout c, want)
+}
+
+export func memStore(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32) ! Alloc {
+    if ptr == NO_VAL || val == NO_VAL {
+        return
+    }
+    let optTy = pointeeOf(m, valueType(m, ptr))
+    if optTy != NO_TY && typeTagOf(m, optTy) == KTY_OPTION {
+        let inner = optInnerOf(m, optTy)
+        if inner == NO_TY {
+            return
+        }
+        let src = if valueType(m, val) == optTy {
+            val
+        } else {
+            coerce(inout m, inout c, valE(valueType(m, val), val), optTy)
+        }
+        let tagPtr = bytePtrAt(inout m, inout c, ptr, 0, boolOf(c))
+        let payloadPtr = bytePtrAt(inout m, inout c, ptr, optionPayloadOffset(m, optTy), inner)
+        let on = optionIsSome(inout m, inout c, src)
+        memStore(inout m, inout c, tagPtr, on)
+        let st0 = c.flow.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let payload = optionUnwrap(inout m, inout c, src)
+        if isAggregateKir(m, inner) {
+            copyAggregate(inout m, inout c, payloadPtr, payload, inner)
+        } else {
+            memStore(inout m, inout c, payloadPtr, payload)
+        }
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
+        c.flow.state = valOf(inout m, g, 1)
+        return
+    }
+    const st = c.flow.state
+    const n = emit3(inout m, inout c, KOP_MEM_STORE, st, ptr, val, c.types.kState)
+    c.flow.state = valOf(inout m, n, 0)
+}
+
+// The slot's address, spilling a direct-SSA const into a real StackSlot on
+// first use. Non-SSA slots answer exactly like slotP.
+export func slotPtrFor(inout m: KirModule, inout c: LCtx, i: u32): u32 ! Alloc {
+    if i == NO_SLOT {
+        return NO_VAL
+    }
+    if slotKindOf(c, i) != SK_SSA {
+        return slotP(c, i)
+    }
+    const cur = slotP(c, i)
+    if cur != NO_VAL {
+        return cur
+    }
+    const ty = elemTy(c, i)
+    const saved = c.flow.hoist
+    c.flow.hoist = FRAG_HOIST
+    const ptrTy = internPtr(inout m, ty, true)
+    const n = emit1(inout m, inout c, KOP_STACK_SLOT, ty, ptrTy)
+    c.flow.hoist = saved
+    const p = valOf(inout m, n, 0)
+    listPut(inout c.slots.slotPtr, i, p)
+    const aux = slotAuxOf(c, i)
+    slotPut(i, SK_SCALAR, NO_VAL, NO_TY, slotDeclOf(c, i), inout c)
+    if aux != NO_VAL {
+        memStore(inout m, inout c, p, aux)
+    }
+    return p
+}
+
+// Declares the storage a VarDesc asks for. A slice takes a pointer slot and a
+// Usize slot, an option a Bool flag slot and a payload slot, mirroring
+// lower/memory.rs:13-111: Cranelift expands both at every register boundary
+// (lower/signature.rs:63-79) and cannot load or store either as one value.
+export func allocDeclSlot(
+    inout m: KirModule,
+    inout c: LCtx,
+    sym: u32,
+    d: VarDecl
+): u32 ! Alloc {
+    if d.ty == NO_TY {
+        return NO_SLOT
+    }
+    if d.kind == SK_SLICE {
+        const ptrTy = internPtr(inout m, d.auxTy, sliceIsMut(m, d.ty))
+        const pslot = allocSlotIdx(inout m, inout c, sym, ptrTy)
+        if pslot == NO_SLOT {
+            return NO_SLOT
+        }
+        const lslot = allocSlotIdx(inout m, inout c, 0, usizeOf(c))
+        slotPut(pslot, SK_SLICE, slotPtrFor(inout m, inout c, lslot), d.ty, d.declId, inout c)
+        return pslot
+    }
+    if d.kind == SK_OPTION || d.kind == SK_OPT_AGG {
+        const bslot = allocSlotIdx(inout m, inout c, sym, boolOf(c))
+        if bslot == NO_SLOT {
+            return NO_SLOT
+        }
+        const vslot = allocSlotIdx(inout m, inout c, 0, d.auxTy)
+        slotPut(
+            bslot,
+            d.kind,
+            slotPtrFor(inout m, inout c, vslot),
+            d.auxTy,
+            d.declId,
+            inout c
+        )
+        return bslot
+    }
+    const slot = allocSlotIdx(inout m, inout c, sym, d.ty)
+    if slot != NO_SLOT {
+        slotPut(slot, d.kind, NO_VAL, NO_TY, d.declId, inout c)
+    }
+    return slot
+}
+
+export func allocKirSlot(inout m: KirModule, inout c: LCtx, sym: u32, kirTy: u32): u32 ! Alloc {
+    if kirTy == NO_TY {
+        return NO_SLOT
+    }
+    const tag = typeTagOf(m, kirTy)
+    let d = VarDecl { kind: SK_SCALAR, ty: kirTy, auxTy: NO_TY, declId: NO_TY }
+    if tag == KTY_STRUCT {
+        d.kind = SK_AGGREGATE
+    } else if tag == KTY_ARRAY {
+        d.kind = SK_ARRAY
+    } else if tag == KTY_SLICE {
+        d = sliceDecl(kirTy, sliceElemOf(m, kirTy), NO_TY)
+    } else if tag == KTY_OPTION {
+        const inner = optInnerOf(m, kirTy)
+        d.kind = if isAggregateKir(m, inner) {
+            SK_OPT_AGG
+        } else {
+            SK_OPTION
+        }
+        d.ty = boolOf(c)
+        d.auxTy = inner
+    }
+    return allocDeclSlot(inout m, inout c, sym, d)
+}
+
+// Direct-SSA const local: reserves a slot-table entry whose slotAux holds
+// the initializer's value id. No StackSlot node and no store are emitted;
+// reads return the SSA value directly (loadSlotIdx fast path) until the
+// first address-taken use spills it into a real slot (slotPtrFor).
+export func allocSsaSlot(inout m: KirModule, inout c: LCtx, sym: u32, ty: u32, val: u32): u32 ! Alloc {
+    if val == NO_VAL {
+        return NO_SLOT
+    }
+    const idx = c.slots.slotCount
+    const declRegion = curRegion(c)
+    listPut(inout c.slots.slotSym, idx, sym)
+    listPut(inout c.slots.slotTy, idx, ty)
+    // slotPtrTy doubles as the declaration-region stamp for SSA slots:
+    // reads in another region spill instead of referencing the value.
+    listPut(inout c.slots.slotPtrTy, idx, declRegion)
+    listPut(inout c.slots.slotPtr, idx, NO_VAL)
+    listPut(inout c.slots.slotKind, idx, SK_SSA)
+    listPut(inout c.slots.slotAux, idx, val)
+    // slotAuxTy doubles as the gammaSeq stamp for SSA slots (see slotEVal).
+    listPut(inout c.slots.slotAuxTy, idx, c.flow.gammaSeq)
+    listPut(inout c.slots.slotDecl, idx, NO_TY)
+    c.slots.slotCount = idx + 1
+    return idx
+}
+
+// ------------------------------------------------------------------ region assembly
+export func assembleRegions(inout m: KirModule, inout c: LCtx) ! Alloc {
+    const total = c.regions.pairNode.len()
+    let acc: u32 = 0
+    for r in 0..c.regions.regCount.len() {
+        const _ = c.regions.regStart.set(r, acc)
+        const _ = c.regions.regWrite.set(r, acc)
+        acc += c.regions.regCount.asSlice()[r]
+    }
+    for i in 0..acc.toUsize() {
+        m.regionNodes.push(0)
+    }
+    for pass in 0..2 {
+        const want: u32 = if pass == 0 {
+            FRAG_HOIST
+        } else {
+            FRAG_BODY
+        }
+        for p in 0..total {
+            if c.regions.pairFrag.asSlice()[p] != want {
+                continue
+            }
+            const reg = c.regions.pairReg.asSlice()[p].toUsize()
+            const at = c.regions.regWrite.asSlice()[reg]
+            const _ = c.regions.regWrite.set(reg, at + 1)
+            const _ = m.regionNodes.set(
+                at.toUsize(),
+                c.regions.pairNode.asSlice()[p]
+            )
+        }
+    }
+    for r in 0..c.regions.regCount.len() {
+        const old = m.regions.asSlice()[r]
+        patchRegion(
+            inout m,
+            r.toU32(),
+            c.regions.regStart.asSlice()[r],
+            c.regions.regCount.asSlice()[r],
+            old.resultStart,
+            old.resultCount
+        )
+    }
+}
+
+export func atomicCas(inout m: KirModule, inout c: LCtx, ptr: u32, expected: u32, desired: u32, ty: u32, ordering: u32): u32 ! Alloc {
+    if ptr == NO_VAL || expected == NO_VAL || desired == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_ATOMIC_CAS,
+        st,
+        ptr,
+        expected,
+        desired,
+        ordering,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        c.types.kState
+    )
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func atomicFence(inout m: KirModule, inout c: LCtx, ordering: u32) ! Alloc {
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_ATOMIC_FENCE,
+        st,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        ordering,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.types.kState,
+        NO_TY
+    )
+    c.flow.state = valOf(inout m, n, 0)
+}
+
+// Sprint 33 hardware atomics (tags 81..85). Each threads the current
+// memory state like MemLoad/MemStore (v1=state in, last result=state
+// out); ordering imm1 (and imm2 on RMW = ordering, imm1 = rmw op).
+export func atomicLoad(inout m: KirModule, inout c: LCtx, ptr: u32, ty: u32, ordering: u32): u32 ! Alloc {
+    if ptr == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_ATOMIC_LOAD,
+        st,
+        ptr,
+        NO_VAL,
+        NO_VAL,
+        ordering,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        c.types.kState
+    )
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func atomicRmw(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32, ty: u32, rmwOp: u32, ordering: u32): u32 ! Alloc {
+    if ptr == NO_VAL || val == NO_VAL || ty == NO_TY {
+        return NO_VAL
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_ATOMIC_RMW,
+        st,
+        ptr,
+        val,
+        NO_VAL,
+        rmwOp,
+        ordering,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ty,
+        c.types.kState
+    )
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func atomicStore(inout m: KirModule, inout c: LCtx, ptr: u32, val: u32, ordering: u32) ! Alloc {
+    if ptr == NO_VAL || val == NO_VAL {
+        return
+    }
+    const st = c.flow.state
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_ATOMIC_STORE,
+        st,
+        ptr,
+        val,
+        NO_VAL,
+        ordering,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        c.types.kState,
+        NO_TY
+    )
+    c.flow.state = valOf(inout m, n, 0)
+}
+
+export func auxEq(aux: u32[], start: u32, count: u32, src: List<u32>): bool ! Alloc {
+    if count.toUsize() != src.len() {
+        return false
+    }
+    const sl = src.asSlice()
+    const base = start.toUsize()
+    for i in 0..sl.len {
+        if aux[base + i] != sl[i] {
+            return false
+        }
+    }
+    return true
+}
+
+export func beginRegion(inout m: KirModule, inout c: LCtx, params: List<u32>): u32 ! Alloc {
+    const ps = m.regionParams.count.toU32()
+    const sl = params.asSlice()
+    let pi: usize = 0
+    while pi < sl.len {
+        const pv = clampId(sl[pi])
+        if m.regionParams.count == m.regionParams.cap {
+            m.regionParams.push(pv)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.regionParams.ptr, m.regionParams.count), pv)
+            }
+            m.regionParams.count += 1
+        }
+        pi += 1
+    }
+    const idx = m.regions.count.toU32()
+    const rr = KirRegionRec {
+        paramStart: ps,
+        paramCount: params.len().toU32(),
+        nodeStart: 0,
+        nodeCount: 0,
+        resultStart: 0,
+        resultCount: 0,
+        subRegionStart: 0,
+        subRegionCount: 0
+    }
+    if m.regions.count == m.regions.cap {
+        m.regions.push(rr)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(m.regions.ptr, m.regions.count), rr)
+        }
+        m.regions.count += 1
+    }
+    if c.regions.regCount.count == c.regions.regCount.cap {
+        c.regions.regCount.push(0)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.regCount.ptr, c.regions.regCount.count), 0.toU32())
+        }
+        c.regions.regCount.count += 1
+    }
+    if c.regions.regStart.count == c.regions.regStart.cap {
+        c.regions.regStart.push(0)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.regStart.ptr, c.regions.regStart.count), 0.toU32())
+        }
+        c.regions.regStart.count += 1
+    }
+    if c.regions.regWrite.count == c.regions.regWrite.cap {
+        c.regions.regWrite.push(0)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.regWrite.ptr, c.regions.regWrite.count), 0.toU32())
+        }
+        c.regions.regWrite.count += 1
+    }
+    const stkAt = c.regions.rtop.toUsize()
+    if stkAt < c.regions.regionStk.count {
+        raw {
+            ptrWrite(ptrAdd(c.regions.regionStk.ptr, stkAt), idx)
+        }
+    } else {
+        c.regions.regionStk.push(idx)
+    }
+    c.regions.rtop += 1
+    return idx
+}

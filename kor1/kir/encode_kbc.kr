@@ -1,0 +1,743 @@
+@profile(.native)
+module kir.encode_kbc
+
+import std.list { List }
+import std.str { Str }
+import std.interner { Interner }
+import kir.types {
+    KirModule,
+    KirNodeRec,
+    KirTypeRec,
+    KIR_ABI_VERSION,
+    KIR_EDITION
+}
+import sys.rt {
+    blake3Digest,
+    kor_rt_alloc,
+    kor_rt_realloc,
+    kor_rt_free
+}
+import kir.encode {
+    KBC_SECTION_RVSDG_CODE_BODY,
+    KBC_MAGIC_2,
+    KBC_SECTION_RODATA_AND_VTABLES,
+    KBC_HEADER_SIZE,
+    KBC_SECTION_ENTRY_SIZE,
+    KBC_SECTION_RODATA_EXTENSIONS,
+    KBC_SECTION_CAP_MANIFEST,
+    KBC_PROOF_CERTS_LEN,
+    align8,
+    ByteBufWriter,
+    KBC_SECTION_PROOF_CERTS,
+    KBC_MAGIC_0,
+    B3Cv,
+    KBC_HEADER_FLAGS,
+    KBC_MAGIC_3,
+    KBC_CAP_MANIFEST_LEN,
+    KBC_MAGIC_1
+}
+import kir.encode_ops {
+    encodeDeltas,
+    putCvAt,
+    putSectionEntry,
+    encodeOmega,
+    copyWriter,
+    encodeDeltaExtensions,
+    putU16At,
+    putU64At,
+    putU8At,
+    deltaHasExtensions,
+    putU32At
+}
+
+// Assembles CAP_MANIFEST, RVSDG_CODE_BODY, PROOF_CERTS and - only when the
+// module carries data - RODATA_AND_VTABLES, then stamps the header.
+// Note this encodes without emit_kbc's verify_module pre-pass: kor1 has no
+// K0xxx verifier yet, so a caller shipping these bytes still has to prove the
+// module verifies, and that m.capMask stays within allowedCapMask (decode
+// accepts any value there, verify_module does not).
+export func encodeKbc2(m: KirModule, interner: Interner, allowedCapMask: u64): List<u8> ! Alloc {
+    let cap = ByteBufWriter.withCapacity(KBC_CAP_MANIFEST_LEN)
+    defer {
+        (move cap).free()
+    }
+    cap.writeU64Le(allowedCapMask)
+    let body = ByteBufWriter.withCapacity(256)
+    defer {
+        (move body).free()
+    }
+    encodeOmega(inout body, m, interner)
+    let proof = ByteBufWriter.withCapacity(KBC_PROOF_CERTS_LEN)
+    defer {
+        (move proof).free()
+    }
+    proof.writeU32Le(m.lambdaCount().toU32())
+    proof.writeU32Le(m.valueCount().toU32())
+    proof.writeU32Le(m.nodeCount().toU32())
+    proof.writeU32Le(m.regionCount().toU32())
+    proof.writeU64Le(m.capMask)
+    let rodata = ByteBufWriter.new()
+    defer {
+        (move rodata).free()
+    }
+    const hasDeltas = m.deltaCount() > 0
+    if hasDeltas {
+        encodeDeltas(inout rodata, m, interner)
+    }
+    let ext = ByteBufWriter.new()
+    defer {
+        (move ext).free()
+    }
+    const hasExt = hasDeltas && deltaHasExtensions(m)
+    if hasExt {
+        encodeDeltaExtensions(inout ext, m)
+    }
+    let sectionCount: usize = 3
+    if hasDeltas {
+        sectionCount += 1
+    }
+    if hasExt {
+        sectionCount += 1
+    }
+    const tableOff = KBC_HEADER_SIZE
+    const tableLen = KBC_SECTION_ENTRY_SIZE * sectionCount
+    let cursor = align8(tableOff + tableLen)
+    const capOff = cursor
+    cursor += cap.len()
+    const bodyOff = align8(cursor)
+    cursor = bodyOff + body.len()
+    const proofOff = align8(cursor)
+    cursor = proofOff + proof.len()
+    let rodataOff: usize = 0
+    if hasDeltas {
+        rodataOff = align8(cursor)
+        cursor = rodataOff + rodata.len()
+    }
+    let extOff: usize = 0
+    if hasExt {
+        extOff = align8(cursor)
+        cursor = extOff + ext.len()
+    }
+    const total = align8(cursor)
+    let bytes = List<u8>.withCapacity(total)
+    bytes.fillBytes(total, 0)
+    let entry = tableOff
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_CAP_MANIFEST,
+        capOff,
+        cap.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_RVSDG_CODE_BODY,
+        bodyOff,
+        body.len()
+    )
+    entry += KBC_SECTION_ENTRY_SIZE
+    putSectionEntry(
+        inout bytes,
+        entry,
+        KBC_SECTION_PROOF_CERTS,
+        proofOff,
+        proof.len()
+    )
+    if hasDeltas {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_AND_VTABLES,
+            rodataOff,
+            rodata.len()
+        )
+    }
+    if hasExt {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_RODATA_EXTENSIONS,
+            extOff,
+            ext.len()
+        )
+    }
+    copyWriter(inout bytes, capOff, cap)
+    copyWriter(inout bytes, bodyOff, body)
+    copyWriter(inout bytes, proofOff, proof)
+    if hasDeltas {
+        copyWriter(inout bytes, rodataOff, rodata)
+    }
+    if hasExt {
+        copyWriter(inout bytes, extOff, ext)
+    }
+    // Header last: the digest covers the section table, the payloads and the
+    // alignment padding, i.e. everything from byte 64 to the end. The header
+    // carries the format constants, not the module's copy of them.
+    // Sprint 32B: native kor_rt_blake3 (pure-kr b3Hash remains for the
+    // selftest cross-check below).
+    let digestBuf = List<u8>.withCapacity(32)
+    for di in 0..32 {
+        digestBuf.push(0)
+    }
+    blake3Digest(bytes.asSlice()[KBC_HEADER_SIZE..], digestBuf.asSlice())
+    let digestWords = digestBuf.asSlice()
+    let digest = B3Cv {
+        w0: digestWords[0].toU32() | digestWords[1].toU32() << 8 | digestWords[2].toU32() << 16 | digestWords[3].toU32() << 24,
+        w1: digestWords[4].toU32() | digestWords[5].toU32() << 8 | digestWords[6].toU32() << 16 | digestWords[7].toU32() << 24,
+        w2: digestWords[8].toU32() | digestWords[9].toU32() << 8 | digestWords[10].toU32() << 16 | digestWords[11].toU32() << 24,
+        w3: digestWords[12].toU32() | digestWords[13].toU32() << 8 | digestWords[14].toU32() << 16 | digestWords[15].toU32() << 24,
+        w4: digestWords[16].toU32() | digestWords[17].toU32() << 8 | digestWords[18].toU32() << 16 | digestWords[19].toU32() << 24,
+        w5: digestWords[20].toU32() | digestWords[21].toU32() << 8 | digestWords[22].toU32() << 16 | digestWords[23].toU32() << 24,
+        w6: digestWords[24].toU32() | digestWords[25].toU32() << 8 | digestWords[26].toU32() << 16 | digestWords[27].toU32() << 24,
+        w7: digestWords[28].toU32() | digestWords[29].toU32() << 8 | digestWords[30].toU32() << 16 | digestWords[31].toU32() << 24
+    }
+    (move digestBuf).free()
+    putU8At(inout bytes, 0, KBC_MAGIC_0)
+    putU8At(inout bytes, 1, KBC_MAGIC_1)
+    putU8At(inout bytes, 2, KBC_MAGIC_2)
+    putU8At(inout bytes, 3, KBC_MAGIC_3)
+    putU16At(inout bytes, 4, KIR_ABI_VERSION)
+    putU16At(inout bytes, 6, KIR_EDITION)
+    putU32At(inout bytes, 8, m.profileMask)
+    putU32At(inout bytes, 12, m.dialectMask)
+    putU32At(inout bytes, 16, KBC_HEADER_FLAGS)
+    putU32At(inout bytes, 20, sectionCount.toU32())
+    putU64At(inout bytes, 24, tableOff.toU64())
+    putCvAt(inout bytes, 32, digest)
+    return move bytes
+}
+
+export func writeOpV3(inout w: ByteBufWriter, n: KirNodeRec, m: KirModule) ! Alloc {
+    // Sprint 56 perf: hot ops take a shallow if cascade into the combined
+    // writer instead of walking the full pattern-switch arm chain per node.
+    const op = n.op
+    if op >= 3 && op <= 17 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 22 || op == 76 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 23 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.v3, 0, 3)
+        return
+    }
+    if op == 18 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        w.writeIdListV3(m.nodeOperands, n.list2Start, n.list2Count)
+        return
+    }
+    if op == 0 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeConstIntV3(n.lo, n.hi)
+        return
+    }
+    if op == 20 || op == 62 || op == 80 {
+        w.writeU8(op)
+        w.writeUleb32(n.v1)
+        w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        return
+    }
+    if op == 21 || op == 24 || op == 25 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 46 || op == 47 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 27 {
+        w.writeOpFieldsV3(op, n.v1, n.imm1, n.imm2, 0, 3)
+        return
+    }
+    if op == 45 || op == 75 || op == 77 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.v3, 0, 3)
+        return
+    }
+    if op == 1 {
+        w.writeOpFieldsV3(op, if n.flag {
+                1
+            } else {
+                0
+            }, 0, 0, 0, 1)
+        return
+    }
+    if op == 28 || op == 29 || op == 31 || op == 35 || op == 44 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 39 && op <= 42 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 48 && op <= 51 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 52 || op == 59 || op == 60 || op == 71 || op == 78 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 53 && op <= 58 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 61 {
+        w.writeOpFieldsV3(op, n.v1, n.imm1, n.imm2, n.imm3, 4)
+        return
+    }
+    if op >= 63 && op <= 65 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 66 && op <= 70 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op == 72 || op == 73 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, 0, 0, 2)
+        return
+    }
+    if op >= 32 && op <= 34 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op >= 36 && op <= 38 {
+        w.writeOpFieldsV3(op, n.v1, 0, 0, 0, 1)
+        return
+    }
+    if op == 26 {
+        w.writeOpFieldsV3(op, n.imm1, 0, 0, 0, 1)
+        return
+    }
+    if op == 43 {
+        w.writeOpFieldsV3(op, n.v1, n.v2, n.imm1, 0, 3)
+        return
+    }
+    switch op {
+        0 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeConstIntV3(n.lo, n.hi)
+        }
+        1 => {
+            w.writeOpFieldsV3(n.op, if n.flag {
+                    1
+                } else {
+                    0
+                }, 0, 0, 0, 1)
+        }
+        2 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeU64Le(n.lo)
+        }
+        18 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeIdListV3(m.nodeOperands, n.list2Start, n.list2Count)
+        }
+        19 => {
+            w.writeU8(n.op)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.imm1)
+        }
+        20,
+        62,
+        80 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        }
+        79 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, 0, 0, 2)
+            w.writeIdListV3(m.nodeOperands, n.list1Start, n.list1Count)
+        }
+        26 => {
+            w.writeOpFieldsV3(n.op, n.imm1, 0, 0, 0, 1)
+        }
+        27 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.imm1, n.imm2, 0, 3)
+        }
+        43 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, n.imm1, 0, 3)
+        }
+        23,
+        45,
+        75,
+        77 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, n.v3, 0, 3)
+        }
+        30 => {
+            w.writeU8(n.op)
+            w.writeOptIdV3(n.v1)
+            w.writeUleb32(n.v2)
+        }
+        61 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.imm1, n.imm2, n.imm3, 4)
+        }
+        74 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(if n.flag {
+                    1
+                } else {
+                    0
+                })
+            w.writeUleb32(n.v4)
+        }
+        21,
+        24,
+        25,
+        32,
+        33,
+        34,
+        36,
+        37,
+        38,
+        46,
+        47,
+        52,
+        59,
+        60,
+        63,
+        64,
+        65,
+        71,
+        78 => {
+            w.writeOpFieldsV3(n.op, n.v1, 0, 0, 0, 1)
+        }
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        22,
+        76,
+        28,
+        29,
+        31,
+        35,
+        39,
+        40,
+        41,
+        42,
+        44,
+        48,
+        49,
+        50,
+        51,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        66,
+        67,
+        68,
+        69,
+        70,
+        72,
+        73 => {
+            w.writeOpFieldsV3(n.op, n.v1, n.v2, 0, 0, 2)
+        }
+        81 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeU8(n.imm1)
+        }
+        82 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(n.imm1)
+        }
+        83 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(n.imm1)
+            w.writeU8(n.imm2)
+        }
+        84 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeUleb32(n.v4)
+            w.writeU8(n.imm1)
+        }
+        85 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeU8(n.imm1)
+        }
+        86 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+        }
+        87 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(if n.flag {
+                    1
+                } else {
+                    0
+                })
+        }
+        88 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+            w.writeU8(if n.flag {
+                    1
+                } else {
+                    0
+                })
+        }
+        89 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeU8(n.imm1)
+        }
+        90 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeU8(n.imm1)
+        }
+        91 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+        }
+        92 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeU8(n.imm1)
+        }
+        93 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb32(n.v3)
+        }
+        94 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeU8(n.imm1)
+        }
+        95 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeU8(n.imm1)
+        }
+        96 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeUleb32(n.v2)
+            w.writeUleb64(n.lo)
+            w.writeUleb64(n.hi)
+        }
+        97 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+        }
+        98 => {
+            w.writeU8(n.op)
+            w.writeUleb32(n.v1)
+            w.writeU8(n.imm1)
+        }
+        _ => {}
+    }
+}
+
+// ---- KBC3 payload encoders ---------------------------------------------------
+// Mirror writeType/writeOp/encodeOmega line for line with varint writers:
+// every u32 becomes uleb32, Array.len becomes uleb64, id lists become the
+// consecutive-range form, strings gain a uleb32 length, ConstInt gains the
+// tagged compact form, values drop their producer field entirely (the Rust
+// decoder rebuilds producers from node results), and Trap's u16 code widens
+// to uleb32. Tag numbering is unchanged.
+export func writeTypeV3(
+    inout w: ByteBufWriter,
+    t: KirTypeRec,
+    m: KirModule,
+    interner: Interner
+) ! Alloc {
+    w.writeU8(t.tag)
+    switch t.tag {
+        14 => {
+            w.writeUleb32(t.a)
+            w.writeU8(t.b)
+        }
+        15,
+        20 => {
+            w.writeUleb32(t.a)
+        }
+        16 => {
+            w.writeU8(t.b)
+            if t.b == 3 {
+                w.writeUleb32(t.c)
+            }
+        }
+        17 => {
+            w.writeUleb32(t.a)
+            w.writeUleb32(t.b)
+        }
+        18 => {
+            w.writeIdListV3(m.typeAux, t.listAStart, t.listACount)
+            w.writeIdListV3(m.typeAux, t.listBStart, t.listBCount)
+        }
+        19 => {
+            w.writeStringV3(t.nameSym, interner)
+            w.writeIdListV3(m.typeAux, t.listAStart, t.listACount)
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+            w.writeIdListV3(m.typeAux, t.listBStart, t.listBCount)
+        }
+        21 => {
+            w.writeUleb32(t.a)
+            w.writeUleb64(t.w)
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+        }
+        22 => {
+            w.writeUleb32(t.a)
+            w.writeU8(t.b)
+        }
+        23 => {
+            w.writeStringV3(t.nameSym, interner)
+            w.writeUleb32(t.a)
+            w.writeUleb32(t.listCCount)
+            const variants = m.variants.asSlice()
+            const vBase = t.listCStart.toUsize()
+            for i in 0..t.listCCount.toUsize() {
+                const v = variants[vBase + i]
+                w.writeIdListV3(m.typeAux, v.fieldsStart, v.fieldsCount)
+                w.writeIdListV3(m.typeAux, v.offsetsStart, v.offsetsCount)
+            }
+            w.writeUleb32(t.c)
+            w.writeUleb32(t.d)
+        }
+        24 => {
+            w.writeUleb32(t.a)
+            w.writeU8(t.b)
+        }
+        _ => {}
+    }
+}
+
+export func encodeOmegaV3(inout w: ByteBufWriter, m: KirModule, interner: Interner) ! Alloc {
+    w.writeStringV3(m.nameSym, interner)
+    w.writeUleb32(3)
+    w.writeUleb32(m.edition)
+    w.writeUleb32(m.profileMask)
+    w.writeUleb32(m.dialectMask)
+    w.writeUleb64(m.capMask)
+    w.writeUleb32(m.typeCount().toU32())
+    const types = m.types.asSlice()
+    for i in 0..m.typeCount() {
+        writeTypeV3(inout w, types[i], m, interner)
+    }
+    w.writeUleb32(m.valueCount().toU32())
+    const values = m.values.asSlice()
+    for i in 0..m.valueCount() {
+        w.writeUleb32(values[i].ty)
+    }
+    w.writeUleb32(m.nodeCount().toU32())
+    const nodes = m.nodes.asSlice()
+    for i in 0..m.nodeCount() {
+        const node = nodes[i]
+        writeOpV3(inout w, node, m)
+        if node.resultCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstRes = m.nodeResults.asSlice()[node.resultStart.toUsize()]
+            w.writeConsecListV3(node.resultCount, firstRes)
+        }
+    }
+    w.writeUleb32(m.regionCount().toU32())
+    const regions = m.regions.asSlice()
+    for i in 0..m.regionCount() {
+        const r = regions[i]
+        if r.paramCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstParam = m.regionParams.asSlice()[r.paramStart.toUsize()]
+            w.writeConsecListV3(r.paramCount, firstParam)
+        }
+        if r.nodeCount == 0 {
+            w.writeConsecListV3(0, 0)
+        } else {
+            const firstNode = m.regionNodes.asSlice()[r.nodeStart.toUsize()]
+            w.writeConsecListV3(r.nodeCount, firstNode)
+        }
+        w.writeIdListV3(m.regionResults, r.resultStart, r.resultCount)
+    }
+    w.writeUleb32(m.lambdaCount().toU32())
+    const lambdas = m.lambdas.asSlice()
+    for i in 0..m.lambdaCount() {
+        const l = lambdas[i]
+        w.writeStringV3(l.nameSym, interner)
+        w.writeUleb32(l.sig)
+        w.writeU8(l.callingConv)
+        w.writeUleb32(l.rootRegion)
+    }
+    w.writeUleb32(m.externCount().toU32())
+    const externs = m.externs.asSlice()
+    for i in 0..m.externCount() {
+        const e = externs[i]
+        w.writeStringV3(e.nameSym, interner)
+        w.writeUleb32(e.sig)
+        w.writeU8(e.callingConv)
+    }
+    const groups = m.recGroups.asSlice()
+    const total = m.recGroups.len()
+    let groupCount: u32 = 0
+    let probe: usize = 0
+    while probe < total {
+        groupCount += 1
+        probe = probe + groups[probe].toUsize() + 1
+    }
+    w.writeUleb32(groupCount)
+    let p: usize = 0
+    while p < total {
+        const count = groups[p]
+        w.writeIdListV3(m.recGroups, (p + 1).toU32(), count)
+        p = p + count.toUsize() + 1
+    }
+}

@@ -1,0 +1,1060 @@
+@profile(.native)
+module kir.call_lower
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    LIT_NONE,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    arrayElemOf,
+    arrayLenOf,
+    badE,
+    bindFind,
+    bindRestore,
+    bindScope,
+    castTag,
+    elemTy,
+    enumVariantTag,
+    scalarOf
+}
+import kir.ctx_types {
+    findFuncItem,
+    findModuleFunc,
+    findTypeItem,
+    i32Of,
+    isAggregateKir,
+    isUnitItem,
+    itemKindOf,
+    lambdaOf,
+    pointeeOf,
+    structOwner,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    needsVptrHeader,
+    moduleAliasTarget,
+    optInnerOf,
+    placeE,
+    sliceElemOf,
+    sliceIsMut,
+    u8Of,
+    usizeOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.ctx_meta { withMember }
+import kir.drop { emitPolyListDropElements, ownedStateDegradeAll }
+import kir.emit { internPtr, internSlice, valOf }
+import kir.emit_ops { atomicFence, coerce, elemPtr }
+import kir.emit_flow {
+    ensureErrSlots,
+    gammaTy,
+    loadSlotIdx,
+    memLoad,
+    resultOk,
+    resultTy
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    copyAggregate,
+    endRegion,
+    floatToI32,
+    internOption,
+    optionIsSome,
+    optionNone,
+    optionSome,
+    optionUnwrap,
+    resultErr,
+    setResults2,
+    sliceLen,
+    sliceMake,
+    slicePtr,
+    zeroOf
+}
+import kir.emit_mem {
+    boolNot,
+    boundsCheck,
+    callRet,
+    cmpOp
+}
+import kir.emit_str { slotEVal, stackSlot }
+import kir.mono { NONE_MONO }
+import kir.tymap { isSimdAppTy, structTyOf, valueTyKir }
+import kir.tymap_types { ensureMonoMethod, ensureMonoType }
+import kir.tymap_generics { kirStructHasHeader, fillGenericDefaults }
+import kir.tymap_extra { semaTyOfKir }
+import kir.tymap_mono { parseTypeArgsFromToks }
+import kir.types {
+    KOP_CMP_SGE,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_SLICE,
+    KirModule
+}
+import sema.derive { DERIVE_JSON }
+import sema.ty {
+    TY_NONE,
+    TyId,
+    TyKind,
+    namedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { strEq }
+import syntax.ast { argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
+import syntax.parser_core { tokIs }
+import hir.types {
+    FN_INIT,
+    HirItemKind,
+    MOD_OPEN,
+    MOD_SEALED
+}
+import kir.ctrl_00 {
+    CG_AS_SLICE,
+    CG_ATOMIC,
+    CG_BYTES,
+    CG_JSON,
+    CG_JSON_READ,
+    CG_LEN,
+    CG_PTR,
+    CG_SIMD,
+    CG_SINK,
+    CG_STR,
+    CG_TRUNC,
+    CG_UNWRAP,
+    ownerItemOfStructTy
+}
+import kir.ctrl_02 { callGateMask }
+import kir.ctrl_03 { deriveOwnerOf, deriveSinkMethodLam }
+import kir.ctrl_05 { deriveZeroFields, emitFxDiagCall, lowerDeriveWriteJson }
+import kir.ctrl_06 { emitTrapIf2Call }
+import kir.ctrl_07 { finishItemCallNode }
+import kir.poly_dispatch { finishPolyCallNode, finishVirtualCallNode }
+import kir.ctrl_08 { lowerAtomicMethodNode, orderingOfExpr }
+import kir.ctrl_04 { lowerDeriveFromJsonInto }
+import kir.ctrl_09 { lowerDirectClosureCall }
+import kir.interp_lower { lowerFmtStringNode, lowerStrMethodNode }
+import kir.ctrl_11 { lowerHofParamCall }
+import kir.ctrl_12 { lowerInitCall, lowerIntrinsicCallNode }
+import kir.ctrl_13 { lowerScopeSpawnNode, simdArgIds, simdKirTyOf }
+import kir.ctrl_14 { lowerSimdMethodNode, lowerSuperCallNode }
+import kir.ctrl_15 {
+    lowerThreadSpawnNode,
+    lowerTrapBuiltin,
+    lowerUnitConstructNode,
+    lowerVariantConstructNode
+}
+import kir.ctrl_16 {
+    optFieldAccess,
+    optMemberSymKir,
+    resolveFreeMonoCall,
+    syncModIdxOf
+}
+import kir.lower_hook { LowerHook }
+
+export func lowerCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
+    if c.symbols.atomicFenceSym == 0xFFFFFFFF {
+        c.symbols.atomicFenceSym = interner.intern("atomicFence")
+    }
+    if c.symbols.consumeSym == 0xFFFFFFFF {
+        c.symbols.consumeSym = interner.intern("consume")
+    }
+    if callee.member == 0 && callee.sym == c.symbols.atomicFenceSym {
+        const syncMod = syncModIdxOf(c, inout interner)
+        if syncMod != NO_ITEM && findModuleFunc(c, syncMod, callee.sym) != NO_ITEM && argListId != NO_NODE {
+            const argId0 = firstChildOf(mv.nodes, argListId)
+            if argId0 != NO_NODE {
+                atomicFence(inout m, inout c, orderingOfExpr(mv, argId0, inout interner))
+                return valE(voidOf(c), c.types.voidVal)
+            }
+            return badE()
+        }
+    }
+    if callee.member != 0 {
+        if c.symbols.superSym == 0xFFFFFFFF {
+            c.symbols.superSym = interner.intern("super")
+            c.symbols.spawnSym = interner.intern("spawn")
+            c.symbols.diagSym = interner.intern("diag")
+            c.symbols.polyListSym = interner.intern("PolyList")
+            c.symbols.clearSym = interner.intern("clear")
+        }
+        if callee.sym == c.symbols.superSym {
+            return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv, hook)
+        }
+        let gateMask: u32 = 0
+        let tag: u32 = NO_TY
+        if const gateHit = c.caches.gateCache.get(callee.member) {
+            gateMask = gateHit.toU32()
+            tag = (gateHit >> 32).toU32()
+        } else {
+            const gateName = interner.resolve(callee.member)
+            gateMask = callGateMask(gateName)
+            tag = castTag(gateName)
+            const _gateIns = c.caches.gateCache.insert(callee.member, gateMask.toU64() | (tag.toU64() << 32))
+        }
+        if tag != NO_TY {
+            const target = scalarOf(c, tag)
+            return valE(target, coerce(inout m, inout c, callee, target))
+        }
+        if (gateMask & CG_TRUNC) != 0 {
+            return valE(i32Of(c), floatToI32(inout m, inout c, callee.v))
+        }
+        // Sprint 37: Option::unwrap() is a builtin with no item method;
+        // without this intercept it degenerates to zeroOf(want).
+        // Sprint 44: the receiver type is recovered from the value
+        // itself when the walked callee type is vague (annotated or
+        // call-result receivers), and a place receiver is loaded —
+        // the none arm now traps with file:line:col diagnostics.
+        if (gateMask & CG_UNWRAP) != 0 {
+            let optTyU: u32 = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_OPTION {
+                callee.ty
+            } else if callee.placeTy != NO_TY && typeTagOf(m, callee.placeTy) == KTY_OPTION {
+                callee.placeTy
+            } else {
+                NO_TY
+            }
+            let recvVal: u32 = callee.v
+            if optTyU == NO_TY && recvVal != NO_VAL {
+                let vt2 = valueType(m, recvVal)
+                if vt2 != NO_TY && typeTagOf(m, vt2) == KTY_OPTION {
+                    optTyU = vt2
+                }
+            }
+            if optTyU != NO_TY && recvVal == NO_VAL && callee.ptr != NO_VAL {
+                recvVal = memLoad(inout m, inout c, callee.ptr, optTyU)
+            }
+            if optTyU != NO_TY && recvVal != NO_VAL {
+                let innerU = optInnerOf(m, optTyU)
+                let payloadU = optionUnwrap(inout m, inout c, recvVal)
+                let isSomeU = optionIsSome(inout m, inout c, recvVal)
+                let failSome = boolNot(inout m, inout c, isSomeU)
+                emitTrapIf2Call(inout m, inout c, inout interner, mv, argListId, failSome, TRAP_UNWRAP)
+                return valE(innerU, payloadU)
+            }
+        }
+        // Slice/array `len()` and slice `ptr()` are builtins, not item
+        // methods: resolve them here from the receiver type. Without this
+        // branch the owner lookup below finds no item and the call
+        // degenerates to zeroOf(want), which silently zeroed range bounds
+        // like `for i in 0..xs.len()`.
+        // Sprint 32C (Faz 0.1): `slice.asSlice()` is the identity builtin
+        // (`T[].asSlice() -> T[]` returns the receiver slice value itself);
+        // `array.asSlice()` materializes a slice over the array storage.
+        // Before this, a slice receiver fell through to the owner lookup,
+        // found no item, and returned an empty zero slice.
+        if callee.ty != NO_TY && (argListId == NO_NODE || firstChildOf(mv.nodes, argListId) == NO_NODE) {
+            let recvTag = typeTagOf(m, callee.ty)
+            if recvTag == KTY_SLICE && (gateMask & CG_AS_SLICE) != 0 {
+                return callee
+            }
+            if recvTag == KTY_ARRAY && (gateMask & CG_AS_SLICE) != 0 {
+                let elemA = arrayElemOf(m, callee.ty)
+                let lenA = constInt(inout m, inout c, usizeOf(c), arrayLenOf(m, callee.ty), 0)
+                let slTyA = internSlice(inout m, elemA, callee.placeMut)
+                return valE(
+                    slTyA,
+                    sliceMake(inout m, inout c, callee.v, lenA, elemA, callee.placeMut)
+                )
+            }
+            if recvTag == KTY_ARRAY && (gateMask & CG_LEN) != 0 {
+                return valE(
+                    usizeOf(c),
+                    constInt(
+                    inout m,
+                    inout c,
+                    usizeOf(c),
+                    arrayLenOf(m, callee.ty),
+                    0
+                    )
+                )
+            }
+            if recvTag == KTY_SLICE && (gateMask & CG_LEN) != 0 {
+                return valE(usizeOf(c), sliceLen(inout m, inout c, callee.v))
+            }
+            if recvTag == KTY_SLICE && (gateMask & CG_PTR) != 0 {
+                let pty = internPtr(
+                    inout m,
+                    sliceElemOf(m, callee.ty),
+                    false
+                )
+                return valE(pty, slicePtr(inout m, inout c, callee.v))
+            }
+            // Sprint 36: `.bytes` / `.asBytes` on a u8 slice (incl. `str`)
+            // is the slice value itself.
+            if recvTag == KTY_SLICE && sliceElemOf(m, callee.ty) == u8Of(c) && (gateMask & CG_BYTES) != 0 {
+                return valE(callee.ty, callee.v)
+            }
+        }
+        // Sprint 33: Atomic<T> method intercepts (sys.sync owner) emit
+        // KOP_ATOMIC_* directly; Thread.spawn emits FuncAddr + extern.
+        // Class receivers arrive as Ptr<struct> values, so the owner is
+        // resolved through the pointee when the receiver type is a ptr.
+        // Perf: owner resolution interns a mangled-name segment, so it
+        // only runs for calls whose member name is an Atomic method
+        // name (the overwhelming majority of method calls skip it).
+        const atomicish = (gateMask & CG_ATOMIC) != 0
+        let recvTyA: u32 = callee.ty
+        if recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_PTR {
+            recvTyA = pointeeOf(m, recvTyA)
+        }
+        if atomicish && recvTyA != NO_TY && isAggregateKir(m, recvTyA) {
+            const ownerA = ownerItemOfStructTy(inout m, inout c, recvTyA, inout interner)
+            if ownerA != NO_ITEM && ownerA.toUsize() < c.module.items.len {
+                const ownerItemA = c.module.items[ownerA.toUsize()]
+                if ownerItemA.nameSym == interner.intern("Atomic") && ownerItemA.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[ownerItemA.modIdx.toUsize()].modSym), "sys.sync") {
+                    return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+                }
+            }
+        }
+        // Sprint 34: SIMD method intercepts (sys.simd owner). The
+        // receiver KIR type is KTY_SIMD itself, so the tag check plus
+        // the member-name prefilter is the whole gate.
+        const simdish = (gateMask & CG_SIMD) != 0
+        if simdish && c.module.simdItem != NO_ITEM && (simdKirTyOf(m, callee.ty) != NO_TY || isSimdAppTy(c, callee.placeId) || (callee.sym != 0 && findTypeItem(c, callee.sym) == c.module.simdItem) || (callee.sym != 0 && bindFind(c, callee.sym) != NO_SLOT && simdKirTyOf(m, elemTy(c, bindFind(c, callee.sym))) != NO_TY)) {
+            return lowerSimdMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+        }
+        // Sprint 36: `str`/`Str` builtin method intercepts. The KIR
+        // receiver type is a u8 slice for both, so the tag + element
+        // check plus the member-name prefilter is the whole gate.
+        const strish = (gateMask & CG_STR) != 0
+        if strish && recvTyA != NO_TY && typeTagOf(m, recvTyA) == KTY_SLICE && sliceElemOf(m, recvTyA) == u8Of(c) {
+            return lowerStrMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+        }
+        // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams
+        // the interpolation into the receiver (zero allocation) instead
+        // of materializing a String argument first.
+        const sinkish = (gateMask & CG_SINK) != 0 && argListId != NO_NODE
+        if sinkish {
+            let aIds = List<u32>.new()
+            defer {
+                (move aIds).free()
+            }
+            simdArgIds(mv, argListId, inout aIds)
+            if aIds.len() > 0 && mv.nodes[aIds.asSlice()[0].toUsize()].kind == NodeKind.FmtStringExpr {
+                let wPtr = if callee.ptr != NO_VAL { callee.ptr } else { callee.v }
+                // Only stream when the receiver's writeBytes resolves
+                // (directly or via its mono instance — Sprint 37
+                // Faz 0.2); otherwise fall through to the general
+                // call path.
+                let wNode = c.types.pool.get(callee.placeId)
+                let wbItem = methodItemOf(c, wNode.data, interner.intern("writeBytes"))
+                if wPtr != NO_VAL && callee.placeId != TY_NONE && wNode.data != NO_ITEM && wbItem != NO_ITEM {
+                    lowerFmtStringNode(inout m, inout c, inout interner, aIds.asSlice()[0], wPtr, callee.placeId, mv, hook)
+                    return valE(voidOf(c), c.types.voidVal)
+                }
+            }
+        }
+        // Sprint 37: @derive(Json) writeJson/toJson intercepts.
+        const jsonish = (gateMask & CG_JSON) != 0
+        if jsonish && callee.placeId != TY_NONE {
+            let ownJ = deriveOwnerOf(c, callee.placeId)
+            if ownJ != NO_ITEM && ownJ.toUsize() < c.module.items.len && (c.module.items[ownJ.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
+                let recvP = if callee.ptr != NO_VAL { callee.ptr } else { callee.v }
+                if strEq(interner.resolve(callee.member), "writeJson") && argListId != NO_NODE {
+                    let aIds3 = List<u32>.new()
+                    defer {
+                        (move aIds3).free()
+                    }
+                    simdArgIds(mv, argListId, inout aIds3)
+                    if aIds3.len() > 0 {
+                        let sinkE = hook.expr(inout m, inout c, inout interner, aIds3.asSlice()[0], NO_TY, true, mv, inout hook)
+                        let wPtr3 = if sinkE.ptr != NO_VAL { sinkE.ptr } else { sinkE.v }
+                        let wTy3: u32 = sinkE.placeId
+                        if wTy3 == TY_NONE {
+                            wTy3 = semaTyOfKir(inout m, inout c, sinkE.ty)
+                        }
+                        let sinkOwn3 = deriveOwnerOf(c, wTy3)
+                        let wbLam3 = deriveSinkMethodLam(inout m, inout c, inout interner, sinkOwn3, interner.intern("writeBytes"), wTy3)
+                        lowerDeriveWriteJson(inout m, inout c, inout interner, recvP, ownJ, wPtr3, wTy3, wbLam3, 0)
+                        return valE(voidOf(c), c.types.voidVal)
+                    }
+                }
+                if strEq(interner.resolve(callee.member), "toJson") {
+                    let jsItem: u32 = NO_ITEM
+                    let jsSym = interner.intern("JsonSink")
+                    for ji in 0..c.module.items.len {
+                        let jit = c.module.items[ji]
+                        if jit.nameSym == jsSym && (jit.kind == HirItemKind.Class || jit.kind == HirItemKind.LinearClass) {
+                            jsItem = ji.toU32()
+                            break
+                        }
+                    }
+                    if jsItem != NO_ITEM {
+                        let newItemJ = methodItemOf(c, jsItem, interner.intern("new"))
+                        let intoItemJ = methodItemOf(c, jsItem, interner.intern("intoString"))
+                        if newItemJ != NO_ITEM && intoItemJ != NO_ITEM {
+                            let jsStruct = structTyOf(inout m, inout c, jsItem)
+                            let jsSlot = stackSlot(inout m, inout c, jsStruct)
+                            let jsSema = c.types.pool.intern(namedTy(.Aggregate, jsItem))
+                            let nv = List<u32>.new()
+                            defer {
+                                (move nv).free()
+                            }
+                            nv.push(jsSlot)
+                            nv.push(c.flow.state)
+                            let nnj = callRet(inout m, inout c, lambdaOf(c, newItemJ), nv, voidOf(c))
+                            c.flow.state = valOf(inout m, nnj, 1)
+                            let wbLamJ = deriveSinkMethodLam(inout m, inout c, inout interner, jsItem, interner.intern("writeBytes"), jsSema)
+                            lowerDeriveWriteJson(inout m, inout c, inout interner, recvP, ownJ, jsSlot, jsSema, wbLamJ, 0)
+                            let strItemJ = findTypeItem(c, interner.intern("String"))
+                            let strKirJ: u32 = NO_TY
+                            if strItemJ != NO_ITEM {
+                                strKirJ = valueTyKir(inout m, inout c, c.types.pool.intern(namedTy(.Aggregate, strItemJ)), 0)
+                            }
+                            let strStructJ = structTyOf(inout m, inout c, strItemJ)
+                            let sretSlotJ = stackSlot(inout m, inout c, strStructJ)
+                            let jsRecvTy = internPtr(inout m, structTyOf(inout m, inout c, jsItem), true)
+                            let jsRecv = if valueType(m, jsSlot) != jsRecvTy {
+                                castPtr(inout m, inout c, jsSlot, jsRecvTy)
+                            } else {
+                                jsSlot
+                            }
+                            let iv = List<u32>.new()
+                            defer {
+                                (move iv).free()
+                            }
+                            iv.push(sretSlotJ)
+                            iv.push(jsRecv)
+                            iv.push(c.flow.state)
+                            let nin = callRet(inout m, inout c, lambdaOf(c, intoItemJ), iv, voidOf(c))
+                            c.flow.state = valOf(inout m, nin, 1)
+                            return placeE(strKirJ, sretSlotJ, sretSlotJ, strStructJ, true)
+                        }
+                    }
+                }
+            }
+        }
+        // Sprint 37: @derive(Json) fromJson/fromJsonReader intercepts.
+        const jsonReadish = (gateMask & CG_JSON_READ) != 0
+        if jsonReadish {
+            let ownR0 = deriveOwnerOf(c, callee.placeId)
+            let ownR = if ownR0 != NO_ITEM {
+                ownR0
+            } else if callee.sym != 0 {
+                findTypeItem(c, callee.sym)
+            } else {
+                NO_ITEM
+            }
+            if ownR == NO_ITEM && callee.sym != 0 {
+                ownR = findTypeItem(c, callee.sym)
+            }
+            if ownR != NO_ITEM && ownR.toUsize() < c.module.items.len && (c.module.items[ownR.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
+                let readerItemR: u32 = NO_ITEM
+                let readerSymR = interner.intern("JsonReader")
+                for ri2 in 0..c.module.items.len {
+                    let rit2 = c.module.items[ri2]
+                    if rit2.nameSym == readerSymR && (rit2.kind == HirItemKind.Class || rit2.kind == HirItemKind.LinearClass) {
+                        readerItemR = ri2.toU32()
+                        break
+                    }
+                }
+                if readerItemR != NO_ITEM {
+                    if c.defers.errTy == NO_TY {
+                        let jeSymR = interner.intern("JsonErr")
+                        for ji2 in 0..c.module.items.len {
+                            let jit2 = c.module.items[ji2]
+                            if jit2.nameSym == jeSymR && jit2.kind == HirItemKind.Enum {
+                                let jeKirR = valueTyKir(inout m, inout c, c.types.pool.intern(namedTy(TyKind.Enum, ji2.toU32())), 0)
+                                if jeKirR != NO_TY {
+                                    c.defers.errTy = jeKirR
+                                }
+                                break
+                            }
+                        }
+                    }
+                    ensureErrSlots(inout m, inout c)
+                    let readerPtrR: u32 = NO_VAL
+                    if strEq(interner.resolve(callee.member), "fromJson") && argListId != NO_NODE {
+                        let aIds4 = List<u32>.new()
+                        defer {
+                            (move aIds4).free()
+                        }
+                        simdArgIds(mv, argListId, inout aIds4)
+                        if aIds4.len() > 0 {
+                            let srcE = hook.expr(inout m, inout c, inout interner, aIds4.asSlice()[0], NO_TY, true, mv, inout hook)
+                            let srcValR = if srcE.ptr != NO_VAL {
+                                memLoad(inout m, inout c, srcE.ptr, srcE.ty)
+                            } else {
+                                srcE.v
+                            }
+                            let fromStrItem = methodItemOf(c, readerItemR, interner.intern("fromStr"))
+                            let readerStructR = structTyOf(inout m, inout c, readerItemR)
+                            let rSlot = stackSlot(inout m, inout c, readerStructR)
+                            if fromStrItem != NO_ITEM {
+                                let tmpSlotR = stackSlot(inout m, inout c, readerStructR)
+                                let rv = List<u32>.new()
+                                defer {
+                                    (move rv).free()
+                                }
+                                rv.push(tmpSlotR)
+                                rv.push(srcValR)
+                                rv.push(c.flow.state)
+                                let nr = callRet(inout m, inout c, lambdaOf(c, fromStrItem), rv, voidOf(c))
+                                c.flow.state = valOf(inout m, nr, 1)
+                                copyAggregate(inout m, inout c, rSlot, tmpSlotR, readerStructR)
+                            }
+                            readerPtrR = rSlot
+                        }
+                    } else if argListId != NO_NODE {
+                        let aIds5 = List<u32>.new()
+                        defer {
+                            (move aIds5).free()
+                        }
+                        simdArgIds(mv, argListId, inout aIds5)
+                        if aIds5.len() > 0 {
+                            let rdrE = hook.expr(inout m, inout c, inout interner, aIds5.asSlice()[0], NO_TY, true, mv, inout hook)
+                            readerPtrR = if rdrE.ptr != NO_VAL { rdrE.ptr } else { rdrE.v }
+                        }
+                    }
+                    if readerPtrR != NO_VAL {
+                        let aggTyR = structTyOf(inout m, inout c, ownR)
+                        let resultSlotR = stackSlot(inout m, inout c, aggTyR)
+                        deriveZeroFields(inout m, inout c, inout interner, resultSlotR, ownR)
+                        lowerDeriveFromJsonInto(inout m, inout c, inout interner, resultSlotR, ownR, readerPtrR, readerItemR, 0)
+                        let errKirR = c.defers.errTy
+                        if errKirR == NO_TY {
+                            return valE(aggTyR, resultSlotR)
+                        }
+                        let okTyR = internPtr(inout m, aggTyR, true)
+                        let resTyR = resultTy(inout m, okTyR, errKirR)
+                        let isErrR = loadSlotIdx(inout m, inout c, c.defers.errFlag)
+                        let stR = c.flow.state
+                        let scopeR = bindScope(c)
+                        let errRegR = beginStateRegion(inout m, inout c)
+                        let evR = loadSlotIdx(inout m, inout c, c.defers.errVal)
+                        let errResR = resultErr(inout m, inout c, evR, resTyR)
+                        setResults2(inout m, errRegR, errResR, c.flow.state)
+                        bindRestore(inout c, scopeR)
+                        endRegion(inout c)
+                        c.flow.state = stR
+                        let okRegR = beginStateRegion(inout m, inout c)
+                        let okResR = resultOk(inout m, inout c, resultSlotR, resTyR)
+                        setResults2(inout m, okRegR, okResR, c.flow.state)
+                        bindRestore(inout c, scopeR)
+                        endRegion(inout c)
+                        c.flow.state = stR
+                        let gR = gammaTy(inout m, inout c, isErrR, stR, errRegR, okRegR, resTyR)
+                        c.flow.state = valOf(inout m, gR, 1)
+                        return placeE(resTyR, valOf(inout m, gR, 0), resultSlotR, aggTyR, true)
+                    }
+                }
+            }
+        }
+        if callee.sym != 0 && callee.member == c.symbols.spawnSym {
+            const tItem = findTypeItem(c, callee.sym)
+            if tItem != NO_ITEM && tItem.toUsize() < c.module.items.len {
+                const tIt = c.module.items[tItem.toUsize()]
+                if tIt.nameSym == interner.intern("Thread") && tIt.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[tIt.modIdx.toUsize()].modSym), "sys.sync") {
+                    return lowerThreadSpawnNode(inout m, inout c, inout interner, argListId, want, mv, hook)
+                }
+            }
+        }
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const aliasMod = moduleAliasTarget(c, callee.sym)
+            if aliasMod >= 0 {
+                const hit = findModuleFunc(c, aliasMod.toU32(), callee.member)
+                if hit != NO_ITEM {
+                    return finishItemCallNode(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        hit,
+                        NONE_MONO,
+                        callee,
+                        argListId,
+                        want, mv, false, hook)
+                }
+            }
+        }
+        let owner = NO_ITEM
+        if callee.v == NO_VAL && callee.sym != 0 {
+            const en = findTypeItem(c, callee.sym)
+            if en != NO_ITEM && itemKindOf(c, en) == 2 && enumVariantTag(
+                c,
+                en,
+                callee.member
+            ) != 0xFFFFFFFF {
+                return lowerVariantConstructNode(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    en,
+                    callee.member,
+                    argListId, mv, hook)
+            }
+        }
+        let ownerMono = NONE_MONO
+        if callee.v == NO_VAL && callee.sym != 0 {
+            owner = findTypeItem(c, callee.sym)
+            if owner != NO_ITEM && c.module.items[owner.toUsize()].genericCount > 0 {
+                if callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    let gargs = List<TyId>.withCapacity(4)
+                    defer (move gargs).free()
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        callee.lo.toUsize(),
+                        callee.hi.toUsize(),
+                        inout interner,
+                        inout gargs, mv)
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        gargs.asSlice(),
+                        inout interner
+                    )
+                } else if c.types.activeSubst.len() > 0 {
+                    const active = c.types.activeSubst.asSlice()
+                    ownerMono = ensureMonoType(
+                        inout m,
+                        inout c,
+                        owner,
+                        active,
+                        inout interner
+                    )
+                }
+            }
+        } else if callee.ty != NO_TY {
+            ownerMono = c.types.mono.findTypeByKir(callee.ty)
+            if ownerMono != NONE_MONO {
+                owner = c.types.mono.types.asSlice()[ownerMono.toUsize()].baseItemIdx
+            } else {
+                owner = structOwner(m, c, callee.ty)
+                if owner == NO_ITEM {
+                    let pt2 = pointeeOf(m, callee.ty)
+                    if pt2 != NO_TY && pt2 != callee.ty {
+                        owner = structOwner(m, c, pt2)
+                    }
+                }
+            }
+        }
+        // Sprint 41: TaskScope.spawn intercepts like Thread.spawn —
+        // the entry ident becomes a FuncAddr, the thread is spawned
+        // raw, and the handle is registered on the scope through its
+        // __pushHandle method so joinAll/cancel can reach it.
+        if callee.member != 0 && callee.member == c.symbols.spawnSym && owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("TaskScope") && c.module.items[owner.toUsize()].modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[c.module.items[owner.toUsize()].modIdx.toUsize()].modSym), "sys.sync") {
+            return lowerScopeSpawnNode(inout m, inout c, inout interner, callee, owner, argListId, mv, hook)
+        }
+        // Sprint 47: `diag.warn` / `diag.warnOnce` on the `diag` pseudo-module
+        // (no method item exists, so intercept before the NO_ITEM fallback).
+        if callee.sym != 0 && callee.sym == c.symbols.diagSym {
+            const memName = interner.resolve(callee.member)
+            if strEq(memName, "warn") || strEq(memName, "warnOnce") {
+                emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv, hook)
+                return valE(voidOf(c), c.types.voidVal)
+            }
+        }
+        const mitem = methodItemOf(c, owner, callee.member)
+        if mitem == NO_ITEM {
+            return valE(want, zeroOf(inout m, inout c, want))
+        }
+        let monoMIdx = NONE_MONO
+        if ownerMono != NONE_MONO {
+            const me = c.types.mono.types.asSlice()[ownerMono.toUsize()]
+            const flat = c.types.mono.monoArgs.asSlice()
+            const ast = me.argStart.toUsize()
+            const aen = ast + me.argCount.toUsize()
+            monoMIdx = ensureMonoMethod(
+                inout m,
+                inout c,
+                mitem,
+                ownerMono,
+                flat[ast..aen],
+                inout interner
+            )
+        }
+        if (c.module.items[mitem.toUsize()].fnFlags & FN_INIT) != 0 {
+            return lowerInitCall(
+                inout m,
+                inout c,
+                inout interner,
+                mitem,
+                monoMIdx,
+                argListId,
+                want, mv, hook)
+        }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == c.symbols.polyListSym && callee.member == c.symbols.clearSym {
+            const recvP = if callee.ptr != NO_VAL {
+                callee.ptr
+            } else {
+                callee.v
+            }
+            const stPL = pointeeOf(m, valueType(m, recvP))
+            const monoPL = c.types.mono.findTypeByKir(stPL)
+            if recvP != NO_VAL && monoPL != NONE_MONO {
+                const itemTyPL = c.types.mono.types.asSlice()[monoPL.toUsize()].concreteTyId
+                emitPolyListDropElements(inout m, inout c, inout interner, recvP, itemTyPL, 0)
+            }
+            return valE(voidOf(c), c.types.voidVal)
+        }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].kind == HirItemKind.Interface {
+            return finishPolyCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, owner, mv, hook)
+        }
+        let slotIdxV = c.module.items[mitem.toUsize()].vtableSlotIdx
+        if slotIdxV != NO_ITEM && owner != NO_ITEM && owner.toUsize() < c.module.items.len {
+            let oMods = c.module.items[owner.toUsize()].classMods
+            if (oMods & MOD_OPEN) != 0 || (oMods & MOD_SEALED) != 0 {
+                if needsVptrHeader(c, owner) && kirStructHasHeader(inout m, inout c, owner) {
+                    return finishVirtualCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, slotIdxV, owner, mv, hook)
+                }
+            }
+        }
+        return finishItemCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            mitem,
+            monoMIdx,
+            callee,
+            argListId,
+            want, mv, false, hook)
+    }
+    if callee.sym != 0 && callee.member == 0 {
+        const ti = findTypeItem(c, callee.sym)
+        if ti != NO_ITEM && isUnitItem(c, ti) {
+            return lowerUnitConstructNode(
+                inout m,
+                inout c,
+                inout interner,
+                ti,
+                argListId, mv, hook)
+        }
+        if ti != NO_ITEM && (c.module.items[ti.toUsize()].kind == HirItemKind.Class || c.module.items[ti.toUsize()].kind == HirItemKind.LinearClass) {
+            const initItem = methodItemOf(c, ti, interner.intern("__init"))
+            if initItem != NO_ITEM {
+                let monoMIdx2 = NONE_MONO
+                if c.module.items[ti.toUsize()].genericCount > 0 && callee.lit == LIT_NONE && callee.hi > callee.lo {
+                    let gargs2 = List<TyId>.withCapacity(4)
+                    defer (move gargs2).free()
+                    parseTypeArgsFromToks(
+                        inout m,
+                        inout c,
+                        callee.lo.toUsize(),
+                        callee.hi.toUsize(),
+                        inout interner,
+                        inout gargs2, mv)
+                    const _defOkCtor = fillGenericDefaults(inout c, ti, inout gargs2)
+                    const ownerMono2 = ensureMonoType(
+                        inout m,
+                        inout c,
+                        ti,
+                        gargs2.asSlice(),
+                        inout interner
+                    )
+                    if ownerMono2 != NONE_MONO {
+                        monoMIdx2 = ensureMonoMethod(
+                            inout m,
+                            inout c,
+                            initItem,
+                            ownerMono2,
+                            gargs2.asSlice(),
+                            inout interner
+                        )
+                    }
+                }
+                return lowerInitCall(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    initItem,
+                    monoMIdx2,
+                    argListId,
+                    want, mv, hook)
+            }
+        }
+    }
+    if callee.sym != 0 {
+        const intr = lowerIntrinsicCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            callee,
+            argListId,
+            want, mv, hook)
+        if intr.ty != NO_TY || intr.v != NO_VAL {
+            return intr
+        }
+    }
+    if callee.sym != 0 && callee.member == 0 && callee.placeId != TY_NONE && callee.placeId.toUsize() < c.types.pool.nodes.len() {
+        let pn = c.types.pool.get(callee.placeId)
+        if pn.kind == TyKind.Closure {
+            return lowerDirectClosureCall(inout m, inout c, inout interner, pn.data, callee, argListId, want, mv, hook)
+        }
+    }
+    if callee.sym != 0 && callee.member == 0 && c.poly.hofActive && c.slots.curItem.toUsize() < c.module.items.len {
+        let curIt = c.module.items[c.slots.curItem.toUsize()]
+        for pj2 in 0..curIt.paramCount {
+            if c.module.sparams[curIt.paramStart + pj2].nameSym == callee.sym {
+                for hi in 0..c.poly.hofParamIdx.len() {
+                    if c.poly.hofParamIdx.asSlice()[hi] == pj2.toU32() {
+                        return lowerHofParamCall(inout m, inout c, inout interner, hi, callee, argListId, want, mv, hook)
+                    }
+                }
+            }
+        }
+    }
+    let item = NO_ITEM
+    if callee.sym != 0 {
+        if callee.sym == c.symbols.consumeSym {
+            if argListId != NO_NODE {
+                let argId = firstChildOf(mv.nodes, argListId)
+                while argId != NO_NODE {
+                    const _ = hook.expr(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        argValueOf(mv.nodes, argId),
+                        NO_TY,
+                        true, mv, inout hook)
+                    argId = nextSiblingOf(mv.nodes, argId)
+                }
+            }
+            return badE()
+        }
+        item = findFuncItem(c, callee.sym)
+    }
+    if item == NO_ITEM {
+        // Sprint 44: trap builtins recognized by name when no user
+        // item resolves (assert/assertMsg/panic/expectEq).
+        if callee.sym != 0 {
+            let tname = interner.resolve(callee.sym)
+            if strEq(tname, "assert") || strEq(tname, "assertMsg") || strEq(tname, "panic") || strEq(tname, "expectEq") || strEq(tname, "dbg") {
+                return lowerTrapBuiltin(inout m, inout c, inout interner, tname, argListId, want, mv, hook)
+            }
+        }
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    let freeMonoMIdx = NONE_MONO
+    if c.module.items[item.toUsize()].genericCount > 0 {
+        freeMonoMIdx = resolveFreeMonoCall(
+            inout m,
+            inout c,
+            item,
+            callee,
+            inout interner, mv)
+    }
+    return finishItemCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        freeMonoMIdx,
+        callee,
+        argListId,
+        want, mv, false, hook)
+}
+
+export func lowerOptChainNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    const node = mv.nodes[nodeId.toUsize()]
+    const kind = node.kind
+    const baseId = firstChildOf(mv.nodes, nodeId)
+    if baseId == NO_NODE {
+        return badE()
+    }
+    let base = hook.expr(
+        inout m,
+        inout c,
+        inout interner,
+        baseId,
+        NO_TY,
+        true, mv, inout hook)
+    if base.ty == NO_TY || typeTagOf(m, base.ty) != KTY_OPTION || base.v == NO_VAL {
+        return badE()
+    }
+    const inner = optInnerOf(m, base.ty)
+    const isSome = optionIsSome(inout m, inout c, base.v)
+    const st0 = c.flow.state
+    const scope = bindScope(c)
+    const thenReg = beginStateRegion(inout m, inout c)
+    let unwrapped = optionUnwrap(inout m, inout c, base.v)
+    let innerE = valE(inner, unwrapped)
+    if isAggregateKir(m, inner) {
+        innerE = placeE(inner, unwrapped, unwrapped, inner, true)
+    } else if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
+        // Option<Ptr<Agg>> shape (aggregate options travel as payload
+        // pointers): dereference to the aggregate place for field access.
+        let pointee = pointeeOf(m, inner)
+        innerE = placeE(pointee, unwrapped, unwrapped, pointee, true)
+    }
+    let resTy: u32 = NO_TY
+    let thenV: u32 = NO_VAL
+    if kind == NodeKind.OptFieldExpr {
+        let mSymF = optMemberSymKir(mv, nodeId, baseId)
+        let fe = optFieldAccess(inout m, inout c, inout interner, innerE, mSymF, mv)
+        resTy = fe.ty
+        thenV = fe.v
+    } else if kind == NodeKind.OptCallExpr {
+        let mSymC = optMemberSymKir(mv, nodeId, baseId)
+        let callee = withMember(innerE, mSymC)
+        let argListId = nextSiblingOf(mv.nodes, baseId)
+        let res = lowerCallNode(
+            inout m,
+            inout c,
+            inout interner,
+            callee,
+            argListId,
+            NO_TY, mv, hook)
+        resTy = res.ty
+        thenV = res.v
+    } else {
+        let idxId = nextSiblingOf(mv.nodes, baseId)
+        let tagI = typeTagOf(m, inner)
+        if (tagI == KTY_SLICE || tagI == KTY_ARRAY) && idxId != NO_NODE {
+            let utI = usizeOf(c)
+            let elemI = if tagI == KTY_SLICE {
+                sliceElemOf(m, inner)
+            } else {
+                arrayElemOf(m, inner)
+            }
+            let mutI = if tagI == KTY_SLICE {
+                sliceIsMut(m, inner)
+            } else {
+                innerE.placeMut
+            }
+            let baseLenI = if tagI == KTY_SLICE {
+                sliceLen(inout m, inout c, innerE.v)
+            } else {
+                constInt(inout m, inout c, utI, arrayLenOf(m, inner), 0)
+            }
+            let basePtrI = if tagI == KTY_SLICE {
+                slicePtr(inout m, inout c, innerE.v)
+            } else {
+                innerE.v
+            }
+            let idxE = hook.expr(
+                inout m,
+                inout c,
+                inout interner,
+                idxId,
+                utI,
+                true, mv, inout hook)
+            let idxV = coerce(inout m, inout c, idxE, utI)
+            let outBoundsI = cmpOp(inout m, inout c, KOP_CMP_SGE, idxV, baseLenI)
+            emitTrapIf2Call(inout m, inout c, inout interner, mv, idxId, outBoundsI, TRAP_BOUNDS)
+            boundsCheck(inout m, inout c, idxV, baseLenI)
+            let ep = elemPtr(inout m, inout c, basePtrI, idxV, mutI)
+            resTy = elemI
+            if isAggregateKir(m, elemI) || typeTagOf(m, elemI) == KTY_ARRAY {
+                thenV = ep
+            } else {
+                thenV = memLoad(inout m, inout c, ep, elemI)
+            }
+        }
+    }
+    if resTy == NO_TY {
+        resTy = i32Of(c)
+        if thenV == NO_VAL {
+            thenV = constInt(inout m, inout c, resTy, 0, 0)
+        }
+    }
+    let flat = typeTagOf(m, resTy) == KTY_OPTION
+    let outTy: u32 = if flat {
+        resTy
+    } else {
+        internOption(inout m, resTy)
+    }
+    let someV: u32 = if flat {
+        thenV
+    } else {
+        optionSome(inout m, inout c, thenV, resTy)
+    }
+    setResults2(inout m, thenReg, someV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    let noneV: u32 = if flat {
+        optionNone(inout m, inout c, optInnerOf(m, outTy))
+    } else {
+        optionNone(inout m, inout c, resTy)
+    }
+    setResults2(inout m, elseReg, noneV, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    ownedStateDegradeAll(inout c)
+    let g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, outTy)
+    c.flow.state = valOf(inout m, g, 1)
+    return valE(outTy, valOf(inout m, g, 0))
+}
+
+export func lowerQualCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    nodeId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    let node = mv.nodes[nodeId.toUsize()]
+    let qsym: u32 = 0
+    if node.firstTok < mv.toks.len {
+        qsym = mv.toks[node.firstTok].sym
+    }
+    let member: u32 = 0
+    let ti = node.firstTok
+    while ti < node.firstTok + node.tokCount && ti < mv.toks.len {
+        if tokIs(mv.src, mv.toks, ti, "::") {
+            let ni = ti + 1
+            while ni < mv.toks.len && (mv.toks[ni].kind == TokKind.Whitespace || mv.toks[ni].kind == TokKind.Newline || mv.toks[ni].kind == TokKind.LineComment || mv.toks[ni].kind == TokKind.DocComment || mv.toks[ni].kind == TokKind.BlockComment) {
+                ni += 1
+            }
+            if ni < mv.toks.len {
+                member = mv.toks[ni].sym
+            }
+            break
+        }
+        ti += 1
+    }
+    let argListId = findChildKind(mv.nodes, nodeId, NodeKind.ArgList)
+    let owner: u32 = NO_ITEM
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len {
+        owner = c.module.items[c.slots.curItem.toUsize()].ownerItemIdx
+    }
+    let mixin: u32 = NO_ITEM
+    if owner != NO_ITEM && qsym != 0 {
+        mixin = findTypeItem(c, qsym)
+    }
+    let synth: u32 = NO_ITEM
+    if mixin != NO_ITEM && member != 0 {
+        for i in 0..c.itemInfo.mixinImplOwner.len {
+            if c.itemInfo.mixinImplOwner[i] == owner && i < c.itemInfo.mixinImplMixin.len && c.itemInfo.mixinImplMixin[i] == mixin && i < c.itemInfo.mixinImplMethodSym.len && c.itemInfo.mixinImplMethodSym[i] == member && i < c.itemInfo.mixinImplItem.len {
+                synth = c.itemInfo.mixinImplItem[i]
+            }
+        }
+    }
+    if synth == NO_ITEM || synth.toUsize() >= c.module.items.len {
+        return badE()
+    }
+    let thisSym = interner.intern("this")
+    let slot = bindFind(c, thisSym)
+    if slot == NO_SLOT {
+        return badE()
+    }
+    let thisE = slotEVal(inout m, inout c, slot, thisSym)
+    let callee = withMember(thisE, c.module.items[synth.toUsize()].nameSym)
+    return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+}

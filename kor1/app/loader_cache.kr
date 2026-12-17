@@ -1,0 +1,824 @@
+@profile(.native)
+module app.loader_cache
+
+import sys.rt {
+    Str,
+    ENV_VALUE_CAP,
+    blake3Digest,
+    cpuCount,
+    envCopy,
+    envIsSet,
+    kor_rt_trap_at,
+    kor_rt_write_stderr,
+    nowMs,
+    print,
+    println,
+    printI32
+}
+import sys.fs {
+    ByteBuf,
+    fileExists,
+    isDir,
+    listKrFiles,
+    makeDirs,
+    readFile,
+    writeFile
+}
+import sys.sync { Atomic, Ordering, Thread }
+import std.list { List }
+import std.interner { Interner }
+import std.map { SymMap }
+import std.string { String }
+import std.str { StrBuf, startsWith, strEq }
+import std.path { join, normalize }
+import hir.lower { lowerToHir }
+import hir.types { HirItemKind }
+import ws.manifest { WsManifest, parseWorkspace, globMatch }
+import ws.pkg { PkgManifest, parsePackage }
+import sema.model { SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TyKind }
+import sema.scan_extra { ingestModule, ingestModulePre, scanCallTokens }
+import sema.check_top { checkWorkspace }
+import sema.body { checkLockRankCalls, checkModuleBodies }
+import sema.effects {
+    runFxGates,
+    fxCaptureModuleDecls,
+    fxCaptureModuleBodies,
+    fxComputeInferred,
+    pkgCeilEffOf,
+    pkgCeilPropOf,
+    FXF_TRUSTED,
+    effNameOfBit
+}
+import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
+import sema.diag {
+    DiagKind,
+    SemaDiag,
+    diagCode,
+    diagMessage
+}
+import query.db { FileId, QueryDb }
+import syntax.kind {
+    NodeKind,
+    SyntaxNode,
+    TokKind,
+    Token
+}
+import syntax.parser { parseFileInto }
+import syntax.tree { verifyLosslessTokens }
+import query.cache {
+    KriCache,
+    KriFileRec,
+    kriDecode,
+    kriEncode,
+    kriFindFile,
+    kriHashEq,
+    kriSrcHash
+}
+import kir.types { KirModule }
+import kir.ctx { ModView }
+import kir.lower_body { beginWorkspaceKir, finishWorkspaceKir, hasUnloweredMonoMethods }
+import kir.lower_meta {
+    lowerWorkspaceModule,
+    lowerWorkspaceMonoModule,
+    moduleHasUnloweredMono,
+    trackWorkspaceMetaConsts
+}
+import kir.encode_extra { encodeKbc3 }
+import kir.opt { optimizeKirModule }
+import kir.opt_release { releaseOptimizeKirModule }
+import bind.kabi { buildKabiModel }
+import bind.thunk { genThunkSource, kabiModelHasExports }
+import app.audit { auditExecute }
+import app.loader_db {
+    writeKriCache,
+    checkReservedNamespaces,
+    overlayIsEmpty,
+    kor1Now,
+    overlayText,
+    loadKriCache,
+    overlayNormEq,
+    overlayFind,
+    workspaceSigOf,
+    writeTimingLine,
+    emptyKriCache,
+    kor1TimingOn
+}
+import app.loader {
+    TEST_EFF_ALLOC,
+    PKG_QUOTE_BYTE,
+    checkDbBodies,
+    attachPkgCeils,
+    OverlaySet,
+    canonTrapPathSym,
+    KBC_ALLOW_ALL_CAPS,
+    appendTimingI64,
+    PKG_TAB_BYTE,
+    buildPkgGraph,
+    PKG_SPACE_BYTE,
+    PKG_EQ_BYTE,
+    readIfExists
+}
+import app.loader_emit {
+    checkWithOverlays,
+    isWorkspaceEntry,
+    dirOf,
+    findWorkspaceRoot,
+    loadManifest,
+    manifestHashOf
+}
+import app.loader_pkg { printDiagLines, loadWorkspaceIntoDbParallel }
+
+export func emitWorkspaceBytesOverlaid(inPath: Str, overlays: OverlaySet): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let timing = kor1TimingOn()
+    let t0 = kor1Now(timing)
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let rootBuf = StrBuf.new()
+    defer {
+        (move rootBuf).free()
+    }
+    const hasWs = findWorkspaceRoot(inPath, inout rootBuf)
+    const root = rootBuf.asStr()
+    const entryDir = dirOf(inPath)
+    let ws = loadManifest(root, inout interner)
+    defer {
+        (move ws).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let diags = List<SemaDiag>.withCapacity(8)
+    defer {
+        (move diags).free()
+    }
+    let pkgGraphE = buildPkgGraph(root, inout interner, inout diags)
+    defer {
+        (move pkgGraphE).free()
+    }
+    attachPkgCeils(inout ws, pkgGraphE)
+    const entry = readIfExists(inPath)
+    defer {
+        (move entry).free()
+    }
+    const resolveImports = isWorkspaceEntry(inPath, hasWs)
+    let kriCacheE = if overlayIsEmpty(overlays) {
+        loadKriCache(root)
+    } else {
+        emptyKriCache()
+    }
+    defer {
+        (move kriCacheE.manifestHash).free()
+        (move kriCacheE.workspaceSigHash).free()
+        (move kriCacheE.files).free()
+    }
+    let manifestHashE = if hasWs {
+        manifestHashOf(root)
+    } else {
+        List<u8>.new()
+    }
+    defer {
+        (move manifestHashE).free()
+    }
+    // Emit always BFS-loads whatever imports exist on disk (missing ones are
+    // skipped silently), so generic stdlib instantiations (List<T> mono)
+    // resolve even for single-file entries. Diagnostic strictness below keeps
+    // the historical resolveImports policy for checkWorkspace.
+    const ovIdxE = overlayFind(overlays, inPath)
+    const entrySrcE: Str = if ovIdxE >= 0 {
+        overlayText(overlays, ovIdxE)
+    } else {
+        entry.asSlice()
+    }
+    let parseFailed = loadWorkspaceIntoDbParallel(
+        inPath,
+        entrySrcE,
+        root,
+        entryDir,
+        true,
+        pkgGraphE.srcRoots.asSlice(),
+        pkgGraphE.names.asSlice(),
+        inout prog,
+        inout db,
+        inout interner,
+        inout diags,
+        kriCacheE,
+        overlays
+    )
+    let t1 = kor1Now(timing)
+    let fxms: i64 = 0
+    let wsms: i64 = 0
+    let bodyMs: i64 = 0
+    if !parseFailed {
+        // Sprint 56 Faz 0: reserved std.*/sys.* namespace lock (E0572) must
+        // gate emit/build/run too, not just check/audit.
+        checkReservedNamespaces(prog, db, root, entryDir, inout ws, inout interner, inout diags)
+        let tFx0 = kor1Now(timing)
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModuleDecls(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            fxCaptureModuleBodies(
+                inout prog,
+                db.srcSlice(fid),
+                db.tokSlice(fid),
+                db.nodeSlice(fid),
+                slot.modIdx,
+                inout interner,
+                inout diags
+            )
+        }
+        let tFx1 = kor1Now(timing)
+        fxms = tFx1 - tFx0
+        const semaDiags = checkWorkspace(
+            inout prog,
+            ws,
+            hasWs,
+            resolveImports,
+            inout interner
+        )
+        defer {
+            (move semaDiags).free()
+        }
+        for i in 0..semaDiags.len() {
+            diags.push(semaDiags.asSlice()[i])
+        }
+        wsms = kor1Now(timing) - tFx1
+    }
+    let sigHashE = if hasWs && !parseFailed {
+        workspaceSigOf(db, manifestHashE.asSlice())
+    } else {
+        List<u8>.new()
+    }
+    defer {
+        (move sigHashE).free()
+    }
+    if !parseFailed && diags.len() == 0 {
+        let tB0 = kor1Now(timing)
+        checkDbBodies(inout prog, db, inout interner, inout diags)
+        bodyMs = kor1Now(timing) - tB0
+    }
+    if !parseFailed {
+        writeKriCache(root, db, manifestHashE.asSlice(), sigHashE.asSlice(), diags.len() == 0, kriCacheE, inout interner)
+    }
+    let t2 = kor1Now(timing)
+    if parseFailed || diags.len() > 0 {
+        printDiagLines(inout interner, diags, "KOR1_EMIT_DIAG")
+        println("KOR1_EMIT_FAIL")
+        return List<u8>.new()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    // Sprint 44: file paths per module for trap diagnostics.
+    ctx.c.trap.modPaths.clear()
+    for mpi in 0..ctx.c.module.mods.len {
+        ctx.c.trap.modPaths.push(0)
+    }
+    for mfi in 0..db.fileCount() {
+        const mfid = FileId { raw: mfi.toU32() }
+        const mslot = db.slotAt(mfid)
+        if mslot.modIdx != 0xFFFFFFFF && mslot.modIdx.toUsize() < ctx.c.trap.modPaths.len() {
+            const msym = canonTrapPathSym(inout interner, db.pathSlice(mfid), root)
+            const _mset = ctx.c.trap.modPaths.set(mslot.modIdx.toUsize(), msym)
+        }
+    }
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == 0xFFFFFFFF {
+            continue
+        }
+        trackWorkspaceMetaConsts(
+            inout ctx,
+            ModView {
+                src: db.srcSlice(fid),
+                toks: db.tokSlice(fid),
+                nodes: db.nodeSlice(fid)
+            },
+            prog,
+            slot.modIdx
+        )
+    }
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        if slot.modIdx == 0xFFFFFFFF {
+            continue
+        }
+        lowerWorkspaceModule(
+            inout ctx,
+            ModView {
+                src: db.srcSlice(fid),
+                toks: db.tokSlice(fid),
+                nodes: db.nodeSlice(fid)
+            },
+            prog,
+            slot.modIdx,
+            inout interner
+        )
+    }
+    while hasUnloweredMonoMethods(inout ctx) {
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            if slot.modIdx == 0xFFFFFFFF {
+                continue
+            }
+            if moduleHasUnloweredMono(inout ctx, slot.modIdx) {
+                lowerWorkspaceMonoModule(
+                    inout ctx,
+                    ModView {
+                        src: db.srcSlice(fid),
+                        toks: db.tokSlice(fid),
+                        nodes: db.nodeSlice(fid)
+                    },
+                    prog,
+                    slot.modIdx,
+                    inout interner
+                )
+            }
+        }
+    }
+    // finishWorkspaceKir consumes ctx by move; Stage-0's defer check re-scans every
+    // linear local at each defer, so a second defer after the move would flag the
+    // now-Moved ctx. Fold kirMod + bytes cleanup into a single defer after ctx.
+    let kirMod: KirModule = finishWorkspaceKir(move ctx)
+    let t3 = kor1Now(timing)
+    let finalOpt: KirModule = optimizeKirModule(inout kirMod, inout interner)
+    if envIsSet("KOR_RELEASE") {
+        releaseOptimizeKirModule(inout finalOpt, inout interner)
+        const relOut: KirModule = optimizeKirModule(inout finalOpt, inout interner)
+        finalOpt = relOut
+    }
+    const optKir: KirModule = finalOpt
+    let t4 = kor1Now(timing)
+    const bytes = encodeKbc3(optKir, interner, KBC_ALLOW_ALL_CAPS)
+    if timing {
+        let t5 = nowMs()
+        let timingLine = String.new()
+        timingLine.appendBytes("[kor1-timing] load_lex_parse=")
+        appendTimingI64(inout timingLine, db.timingParseMs)
+        timingLine.appendBytes("ms hir_ingest=")
+        appendTimingI64(inout timingLine, db.timingHirMs)
+        timingLine.appendBytes("ms [lower=")
+        appendTimingI64(inout timingLine, db.timingLowerMs)
+        timingLine.appendBytes(" ingest=")
+        appendTimingI64(inout timingLine, db.timingIngestModMs)
+        timingLine.appendBytes(" reg=")
+        appendTimingI64(inout timingLine, db.timingRegisterMs)
+        timingLine.appendBytes("]")
+        timingLine.appendBytes("ms sema=")
+        appendTimingI64(inout timingLine, t2 - t1)
+        timingLine.appendBytes("ms kir_emit=")
+        appendTimingI64(inout timingLine, t3 - t2)
+        timingLine.appendBytes("ms opt=")
+        appendTimingI64(inout timingLine, t4 - t3)
+        timingLine.appendBytes("ms encode=")
+        appendTimingI64(inout timingLine, t5 - t4)
+        timingLine.appendBytes("ms total=")
+        appendTimingI64(inout timingLine, t5 - t0)
+        timingLine.appendBytes("ms [fx=")
+        appendTimingI64(inout timingLine, fxms)
+        timingLine.appendBytes(" ws=")
+        appendTimingI64(inout timingLine, wsms)
+        timingLine.appendBytes(" bodies=")
+        appendTimingI64(inout timingLine, bodyMs)
+        timingLine.appendBytes("]\n")
+        writeTimingLine(timingLine.asStr())
+    }
+    return move bytes
+}
+
+export func newOverlaySet(): OverlaySet {
+    return OverlaySet {
+        data: List<u8>.new(),
+        pathOff: List<u32>.new(),
+        pathLen: List<u32>.new(),
+        textOff: List<u32>.new(),
+        textLen: List<u32>.new()
+    }
+}
+
+// Full-workspace KBC3 emit: BFS-load the entry module plus every transitively
+// imported module into one QueryDb (each file read and parsed exactly once),
+// prove the workspace (parse + sema + bodies) clean, then fold all modules
+// into one KirModule via the three-step kir.lower workspace API over db
+// slices. No file is ever re-read or re-parsed after Pass 1.
+export func emitWorkspaceBytes(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let emptyOverlays = newOverlaySet()
+    defer {
+        (move emptyOverlays).free()
+    }
+    return emitWorkspaceBytesOverlaid(inPath, emptyOverlays)
+}
+
+export func overlaySetText(inout o: OverlaySet, path: Str, text: Str) ! Alloc {
+    const po = o.data.len().toU32()
+    for i in 0..path.len {
+        o.data.push(path[i])
+    }
+    const to = o.data.len().toU32()
+    for i in 0..text.len {
+        o.data.push(text[i])
+    }
+    o.pathOff.push(po)
+    o.pathLen.push(path.len.toU32())
+    o.textOff.push(to)
+    o.textLen.push(text.len.toU32())
+}
+// Sprint 43: library emit. Pass 1 checks the workspace and builds
+// the canonical KabiModel (the same one `kor1 bind` renders); the
+// thunk source synthesized from it (bind.thunk) is appended to the
+// entry module text and pass 2 runs the ordinary overlay pipeline
+// over the combined source, so `__kabi_export__` lambdas lower and
+// optimize exactly like hand-written code (opt.kr roots them).
+// A program with no @kabi surface fails with
+// KOR1_EMIT_LIB_NO_EXPORTS instead of silently emitting an empty
+// library.
+export func emitWorkspaceBytesLib(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let diags = checkWithOverlays(inPath, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() > 0 {
+        println("KOR1_EMIT_FAIL")
+        return List<u8>.new()
+    }
+    let ctx = beginWorkspaceKir(prog, 0, inout interner)
+    let model = buildKabiModel(inout prog, inout ctx, inout interner, false)
+    defer {
+        (move model).free()
+    }
+    let hasExports: bool = kabiModelHasExports(model)
+    let thunkSrc = genThunkSource(model, inout prog, inout ctx, inout interner)
+    defer {
+        (move thunkSrc).free()
+    }
+    (move ctx).free()
+    if !hasExports {
+        println("KOR1_EMIT_LIB_NO_EXPORTS")
+        return List<u8>.new()
+    }
+    let entryBuf = readIfExists(inPath)
+    defer {
+        (move entryBuf).free()
+    }
+    let combined = String.new()
+    combined.appendBytes(entryBuf.asSlice())
+    combined.appendBytes(thunkSrc.asStr())
+    let libOverlays = newOverlaySet()
+    defer {
+        (move libOverlays).free()
+    }
+    overlaySetText(inout libOverlays, inPath, combined.asStr())
+    (move combined).free()
+    return emitWorkspaceBytesOverlaid(inPath, libOverlays)
+}
+
+export func testIsFallible(prog: SemaProgram, itemIdx: u32): bool {
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN {
+        return prog.pool.get(it.errTy).kind == TyKind.Enum
+    }
+    return (it.transEff & TEST_EFF_ALLOC) != 0
+}
+
+export func testErrArms(prog: SemaProgram, interner: Interner, itemIdx: u32): String ! Alloc {
+    let out = String.new()
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    let done: bool = false
+    if it.errTy != TY_NONE && it.errTy != TY_UNKNOWN {
+        let enode = prog.pool.get(it.errTy)
+        if enode.kind == TyKind.Enum && enode.data.toUsize() < prog.items.len() {
+            let eit = prog.items.asSlice()[enode.data.toUsize()]
+            let fend = if eit.fieldStart + eit.fieldCount > prog.fields.len() {
+                prog.fields.len()
+            } else {
+                eit.fieldStart + eit.fieldCount
+            }
+            let f: usize = eit.fieldStart
+            while f < fend {
+                let fld = prog.fields.asSlice()[f]
+                if fld.nameSym != 0 {
+                    out.appendBytes("            .")
+                    out.appendBytes(interner.resolve(fld.nameSym))
+                    out.appendBytes(" => {\n                kp_threw = true\n            }\n")
+                    done = true
+                }
+                f += 1
+            }
+        }
+    }
+    if !done && (it.transEff & TEST_EFF_ALLOC) != 0 {
+        out.appendBytes("            .Alloc => {\n                kp_threw = true\n            }\n")
+        done = true
+    }
+    return move out
+}
+
+export func genTestHarnessSource(prog: SemaProgram, interner: Interner): String ! Alloc {
+    let out = String.new()
+    out.appendBytes("// <auto-generated by kor1 emit --test - DO NOT EDIT>\n")
+    out.appendBytes("raw extern \"C\" func kor_rt_env_get(namePtr: u8 ro*, nameLen: usize, outPtr: u8 ro*, outCap: usize): i32\n")
+    out.appendBytes("raw extern \"C\" func kor_rt_now_ms(): i64\n")
+    out.appendBytes("export raw extern \"C\" func kor_test_write_stdout(ptr: u8 ro*, len: usize) ! Io\n")
+    out.appendBytes("\n")
+    out.appendBytes("func __kor_test_print(s: str) ! Io {\n    raw {\n        kor_test_write_stdout(s.ptr, s.len)\n    }\n}\n\n")
+    out.appendBytes("func __kor_test_print_i64(v: i64) ! Io {\n    if v < 0 {\n        __kor_test_print(\"-\")\n        __kor_test_print_i64(-v)\n        return\n    }\n    if v >= 10 {\n        __kor_test_print_i64(v / 10)\n    }\n    let digit: i64 = v % 10\n    raw {\n        kor_test_write_stdout(ptrAdd(\"0123456789\".ptr, digit), 1)\n    }\n}\n\n")
+    out.appendBytes("func __kor_test_match(name: str, filt: str): bool {\n    if filt.len == 0 {\n        return true\n    }\n    if filt.len > name.len {\n        return false\n    }\n    for start in 0..(name.len - filt.len + 1) {\n        let matched: bool = true\n        for j in 0..filt.len {\n            if name.bytes[start + j] != filt.bytes[j] {\n                matched = false\n            }\n        }\n        if matched {\n            return true\n        }\n    }\n    return false\n}\n\n")
+    out.appendBytes("func __kor_test_env_copy(name: str, out: u8[]): i32 {\n    return raw {\n        kor_rt_env_get(name.ptr, name.len, out.ptr, out.len)\n    }\n}\n\n")
+    out.appendBytes("func __kor_test_main(): i32 ! Alloc + Io + Fs + Thread {\n")
+    out.appendBytes("    let kp_fbuf: u8[128] = [0; 128]\n")
+    out.appendBytes("    let kp_fn = __kor_test_env_copy(\"KOR_TEST_FILTER\", kp_fbuf)\n")
+    out.appendBytes("    let kp_filt: str = \"\"\n    if kp_fn > 0 {\n        kp_filt = kp_fbuf[0..kp_fn.toUsize()]\n    }\n")
+    out.appendBytes("    let kp_passed: i32 = 0\n    let kp_failed: i32 = 0\n    let kp_filtered: i32 = 0\n")
+    // Sprint 55: deterministic (module, name) order is applied by the
+    // kor.test.v1 JSON emitter in the Rust runner; the harness itself
+    // walks modules in load order and tests in registration order.
+    for mi in 0..prog.modules.len() {
+        for ti in 0..prog.testItems.len() {
+            let itemIdx: u32 = prog.testItems.asSlice()[ti]
+            if itemIdx.toUsize() >= prog.items.len() {
+                continue
+            }
+            let it = prog.items.asSlice()[itemIdx.toUsize()]
+            if it.modIdx.toUsize() != mi {
+                continue
+            }
+            let nm = interner.resolve(it.nameSym)
+            let modNm = interner.resolve(prog.modules.asSlice()[it.modIdx.toUsize()].modSym)
+            out.appendBytes("    if __kor_test_match(\"")
+            out.appendBytes(nm)
+            out.appendBytes("\", kp_filt) {\n")
+            out.appendBytes("        let kp_t0 = raw {\n            kor_rt_now_ms()\n        }\n")
+            if testIsFallible(prog, itemIdx) {
+                let arms = testErrArms(prog, interner, itemIdx)
+                out.appendBytes("        let kp_threw: bool = false\n")
+                out.appendBytes("        ")
+                out.appendBytes(nm)
+                out.appendBytes("() catch (e) => switch e {\n")
+                out.appendBytes(arms.asStr())
+                out.appendBytes("        }\n")
+                (move arms).free()
+                out.appendBytes("        let kp_t1 = raw {\n            kor_rt_now_ms()\n        }\n")
+                out.appendBytes("        if kp_threw {\n            __kor_test_print(\"test ")
+                out.appendBytes(nm)
+                out.appendBytes(" ... FAILED (threw error)\\n\")\n            __kor_test_print(\"KOR_TEST_RESULT ")
+                out.appendBytes(modNm)
+                out.appendBytes(" ")
+                out.appendBytes(nm)
+                out.appendBytes(" fail\\n\")\n            kp_failed += 1\n        } else {\n            __kor_test_print(\"test ")
+                out.appendBytes(nm)
+                out.appendBytes(" ... ok (\")\n            __kor_test_print_i64(kp_t1 - kp_t0)\n            __kor_test_print(\"ms)\\n\")\n            __kor_test_print(\"KOR_TEST_RESULT ")
+                out.appendBytes(modNm)
+                out.appendBytes(" ")
+                out.appendBytes(nm)
+                out.appendBytes(" pass\\n\")\n            kp_passed += 1\n        }\n")
+            } else {
+                out.appendBytes("        ")
+                out.appendBytes(nm)
+                out.appendBytes("()\n")
+                out.appendBytes("        let kp_t1 = raw {\n            kor_rt_now_ms()\n        }\n")
+                out.appendBytes("        __kor_test_print(\"test ")
+                out.appendBytes(nm)
+                out.appendBytes(" ... ok (\")\n        __kor_test_print_i64(kp_t1 - kp_t0)\n        __kor_test_print(\"ms)\\n\")\n        __kor_test_print(\"KOR_TEST_RESULT ")
+                out.appendBytes(modNm)
+                out.appendBytes(" ")
+                out.appendBytes(nm)
+                out.appendBytes(" pass\\n\")\n        kp_passed += 1\n")
+            }
+            out.appendBytes("    } else {\n        kp_filtered += 1\n    }\n")
+        }
+    }
+    out.appendBytes("    __kor_test_print(\"test result: \")\n")
+    out.appendBytes("    if kp_failed == 0 {\n        __kor_test_print(\"ok. \")\n    } else {\n        __kor_test_print(\"FAILED. \")\n    }\n")
+    out.appendBytes("    __kor_test_print_i64(kp_passed.toI64())\n    __kor_test_print(\" passed; \")\n    __kor_test_print_i64(kp_failed.toI64())\n    __kor_test_print(\" failed; \")\n    __kor_test_print_i64(kp_filtered.toI64())\n    __kor_test_print(\" filtered\\n\")\n")
+    out.appendBytes("    if kp_failed == 0 {\n        return 0\n    }\n    return 1\n}\n")
+    return move out
+}
+
+export func emitWorkspaceBytesTest(inPath: Str): List<u8> ! Alloc + Fs + Io + Thread {
+    if !fileExists(inPath) {
+        println("KOR1_EMIT_ENTRY_MISSING")
+        return List<u8>.new()
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    let diags = checkWithOverlays(inPath, overlays, inout prog, inout db, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() > 0 {
+        println("KOR1_EMIT_FAIL")
+        return List<u8>.new()
+    }
+    if prog.testItems.len() == 0 {
+        println("KOR1_EMIT_TEST_NO_TESTS")
+        return List<u8>.new()
+    }
+    let harnessSrc = genTestHarnessSource(prog, interner)
+    defer {
+        (move harnessSrc).free()
+    }
+    let entryBuf = readIfExists(inPath)
+    defer {
+        (move entryBuf).free()
+    }
+    let combined = String.new()
+    combined.appendBytes(entryBuf.asSlice())
+    combined.appendBytes(harnessSrc.asStr())
+    let testOverlays = newOverlaySet()
+    defer {
+        (move testOverlays).free()
+    }
+    overlaySetText(inout testOverlays, inPath, combined.asStr())
+    (move combined).free()
+    return emitWorkspaceBytesOverlaid(inPath, testOverlays)
+}
+
+// The file-writing face of the same pipeline: emit the KBC3 image in memory,
+// then persist it. `kor1 emit` keeps its historical status line.
+export func emitWorkspaceFile(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {
+    const bytes = emitWorkspaceBytes(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
+}
+
+export func emitWorkspaceFileLib(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {
+    const bytes = emitWorkspaceBytesLib(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
+}
+
+export func emitWorkspaceFileTest(inPath: Str, outPath: Str): i32 ! Alloc + Fs + Io + Thread {
+    const bytes = emitWorkspaceBytesTest(inPath)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() == 0 {
+        return 1
+    }
+    if !writeFile(outPath, bytes.asSlice()) {
+        println("KOR1_EMIT_FAIL")
+        return 1
+    }
+    print("KOR1_EMIT_OK ")
+    printI32(bytes.len().toI32())
+    println("")
+    return 0
+}
+
+// Drops every entry for `path` (didClose). Rebuilds the arena from
+// the surviving entries; overlay sets are LSP-session sized.
+export func overlayRemove(inout o: OverlaySet, path: Str) ! Alloc {
+    let keepData = List<u8>.new()
+    defer {
+        (move keepData).free()
+    }
+    let keepPathOff = List<u32>.new()
+    let keepPathLen = List<u32>.new()
+    let keepTextOff = List<u32>.new()
+    let keepTextLen = List<u32>.new()
+    defer {
+        (move keepPathOff).free()
+        (move keepPathLen).free()
+        (move keepTextOff).free()
+        (move keepTextLen).free()
+    }
+    let i: usize = 0
+    while i < o.pathOff.len() {
+        const po = o.pathOff.asSlice()[i].toUsize()
+        const pl = o.pathLen.asSlice()[i].toUsize()
+        let stored: Str = o.data.asSlice()[po..po + pl]
+        if !overlayNormEq(stored, path) {
+            const npo = keepData.len().toU32()
+            for k in 0..pl {
+                keepData.push(o.data.asSlice()[po + k])
+            }
+            const nto = keepData.len().toU32()
+            const to = o.textOff.asSlice()[i].toUsize()
+            const tl = o.textLen.asSlice()[i].toUsize()
+            for k in 0..tl {
+                keepData.push(o.data.asSlice()[to + k])
+            }
+            keepPathOff.push(npo)
+            keepPathLen.push(pl.toU32())
+            keepTextOff.push(nto)
+            keepTextLen.push(tl.toU32())
+        }
+        i += 1
+    }
+    o.data.clear()
+    o.pathOff.clear()
+    o.pathLen.clear()
+    o.textOff.clear()
+    o.textLen.clear()
+    for k in 0..keepData.len() {
+        o.data.push(keepData.asSlice()[k])
+    }
+    for k in 0..keepPathOff.len() {
+        o.pathOff.push(keepPathOff.asSlice()[k])
+        o.pathLen.push(keepPathLen.asSlice()[k])
+        o.textOff.push(keepTextOff.asSlice()[k])
+        o.textLen.push(keepTextLen.asSlice()[k])
+    }
+}
+
+export func pkgUnquote(v: Str): Str {
+    if v.len >= 2 && v[0] == PKG_QUOTE_BYTE && v[v.len - 1] == PKG_QUOTE_BYTE {
+        return v[1..v.len - 1]
+    }
+    return v
+}
+
+export func pkgLockLineKey(line: Str, key: Str): bool {
+    if !startsWith(line, key) {
+        return false
+    }
+    let i = key.len
+    while i < line.len && (line[i] == PKG_SPACE_BYTE || line[i] == PKG_TAB_BYTE) {
+        i += 1
+    }
+    return i < line.len && line[i] == PKG_EQ_BYTE
+}

@@ -1,0 +1,835 @@
+@profile(.native)
+module sema.check_types
+
+import hir.types {
+    BF_MSB,
+    FN_INIT,
+    FN_OVERRIDE,
+    FN_VIRTUAL,
+    HirItemKind,
+    ISO_LOCK_SYM,
+    LAYOUT_BITFIELD,
+    LAYOUT_PACKED,
+    MOD_FINAL,
+    MOD_ISOLATED,
+    MOD_OPEN,
+    MOD_PINNED,
+    MOD_SEALED,
+    Visibility
+}
+import sema.diag { DiagKind, SemaDiag }
+import sema.effects {
+    EFF_ALLOC,
+    ceilingBit,
+    checkPkgCeilings,
+    FXF_HAS_USES,
+    FXF_PURE
+}
+import sema.model {
+    ArenaSpan,
+    CallSite,
+    GENK_ERROR,
+    GENK_EFFECTS,
+    GEN_NEVER_SPEC,
+    GEN_NO_DEFAULT,
+    buildProgramIndices,
+    genDefaultMaskAt,
+    genKindAt,
+    hashPairU32,
+    ModMeta,
+    NONE_ITEM,
+    ParamMode,
+    NO_SPEC,
+    SemaImport,
+    SemaItem,
+    SemaProgram,
+    TypeRefSpec,
+    countPendingAliases,
+    fieldWithTy,
+    fieldWithBits,
+    findLocalTopItem,
+    findMethodOf,
+    findTopItem,
+    findTypeItem,
+    firstContainedTypeRef,
+    importedTargetHasType,
+    isContainerKind,
+    isSubclassOf,
+    itemWithAliasTy,
+    itemWithErrTy,
+    itemWithFieldSpan,
+    itemWithLayout,
+    itemWithOwnerBody,
+    itemWithProj,
+    itemWithRetTy,
+    itemWithTransEff,
+    lookupGenericParamIdx,
+    modSymOfItem,
+    ownerSpanOf,
+    paramWithTy,
+    resolveBaseTy,
+    selectorOrigOf,
+    selectorsContain,
+    specAt
+}
+import sema.scan_spec { pushTypeSpec }
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    TY_BOOL,
+    TY_I16,
+    TY_I32,
+    TY_I64,
+    TY_I8,
+    TY_NONE,
+    TY_U16,
+    TY_U32,
+    TY_U64,
+    TY_U8,
+    TY_UNKNOWN,
+    TY_VOID,
+    TyId,
+    TyKind,
+    constArg,
+    isFloatKind,
+    isIntKind,
+    namedTy,
+    primitiveTyId,
+    tyCompatible,
+    wrappedTy
+}
+import std.interner { Interner }
+import std.list { List }
+import std.map { SymMap }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind { SyntaxNode, Token, TokKind }
+import syntax.parser_core { skipTrivia }
+import ws.manifest { WsManifest, globMatch }
+import sema.check { backingWidthOf, bitfieldWidthOf, bitfieldAccessTy }
+
+// Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
+// type spec; resolve them to a width, an offset and the smallest standard
+// access type here, once every signature is a TyId.
+export func checkLayouts(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.layoutKind != LAYOUT_BITFIELD {
+            continue
+        }
+        let backingName = if it.bfBackingSpec != NO_SPEC && it.bfBackingSpec != 0 {
+            interner.resolve(it.bfBackingSpec)
+        } else {
+            "u32"
+        }
+        let bw = backingWidthOf(backingName)
+        if bw == 0 {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                    tokLen: 0,
+                })
+            continue
+        }
+        let backingTy = primitiveTyId(backingName)
+        let _ = prog.items.set(
+            i,
+            itemWithLayout(it, it.layoutKind, it.cacheAligned, it.bfFlags, it.bfBackingSpec, if backingTy == TY_NONE {
+                TY_U32
+            } else {
+                backingTy
+            })
+        )
+        it = prog.items.asSlice()[i]
+        let acc: u32 = 0
+        let bad = false
+        let fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            let fld = prog.fields.asSlice()[f]
+            let spec = specAt(prog, fld.specIdx)
+            let signed = false
+            let w = bitfieldWidthOf(interner.resolve(spec.baseSym), spec, inout signed)
+            if w == 0 || w > 64 {
+                bad = true
+                continue
+            }
+            let access = if strEq(interner.resolve(spec.baseSym), "bool") {
+                TY_BOOL
+            } else {
+                bitfieldAccessTy(signed, w)
+            }
+            let offset: u32 = 0
+            if (it.bfFlags & BF_MSB) != 0 {
+                acc += w
+                offset = bw - acc
+            } else {
+                offset = acc
+                acc += w
+            }
+            if acc > bw {
+                bad = true
+            }
+            let _ = prog.fields.set(f, fieldWithBits(fld, access, w.toU8(), offset.toU8(), signed))
+        }
+        if bad {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .TypeMismatch,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                    tokLen: 0,
+                })
+        }
+    }
+}
+
+// Declaration-time linearity: an RAII class may not hide a linear state
+// machine in a field, because automatic drop would consume it silently.
+export func isLinearDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        const idx = n.data.toUsize()
+        if idx >= prog.items.len() {
+            return false
+        }
+        const it = prog.items.asSlice()[idx]
+        if it.kind == HirItemKind.LinearClass {
+            return true
+        }
+        if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class {
+            return false
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            if isLinearDecl(prog, prog.fields.asSlice()[f].tyId, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return isLinearDecl(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+export func isViewDecl(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        const idx = n.data.toUsize()
+        return idx < prog.items.len() && prog.items.asSlice()[idx].kind == HirItemKind.ViewStruct
+    }
+    if n.kind == .Option {
+        return isViewDecl(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+// A view reached directly is a legal parameter; a view nested in a generic
+// argument (List<SlicePair>) is an ownership escape.
+export func viewInGenericArg(prog: SemaProgram, ty: TyId, depth: u32): bool {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .GenericApp {
+        const argc = prog.pool.genericArgCount(ty)
+        for i in 0..argc {
+            const arg = prog.pool.genericArgAt(ty, i)
+            if isViewDecl(prog, arg, 0) || viewInGenericArg(prog, arg, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array || n.kind == .Ptr || n.kind == .Slice {
+        return viewInGenericArg(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+export func ownedViewDiag(prog: SemaProgram, it: SemaItem, kind: DiagKind, subject: u32): SemaDiag {
+    return SemaDiag { msgSym: 0,
+        kind: kind,
+        modSym: prog.modules.asSlice()[it.modIdx.toUsize()].modSym,
+        subjectSym: subject,
+        tokStart: it.tokStart
+        tokLen: 0,
+    }
+}
+
+export func hasDestroyLikeDecl(prog: SemaProgram, itemIdx: u32, destroySym: u32): bool {
+    // Sprint 48 perf: O(1) method bucket lookup (findMethodOf falls back
+    // to a linear scan only when the index has not been built).
+    return findMethodOf(prog, itemIdx, destroySym) != NONE_ITEM
+}
+
+export func needsDropDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32, destroySym: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[idx]
+    if it.kind == HirItemKind.Class {
+        if hasDestroyLikeDecl(prog, itemIdx, destroySym) {
+            return true
+        }
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            if needsDropDeclSubst(prog, prog.fields.asSlice()[f].tyId, subst, depth + 1, destroySym) {
+                return true
+            }
+        }
+        return false
+    }
+    if it.kind == HirItemKind.SealedStruct {
+        const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..end {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym == 0 && needsDropDeclSubst(prog, fld.tyId, subst, depth + 1, destroySym) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+export func needsDropDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32, destroySym: u32): bool ! Alloc {
+    if depth > 8 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return needsDropDeclSubst(prog, subst[idx], subst, depth + 1, destroySym)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return needsDropDeclSubst(prog, n.inner, subst, depth + 1, destroySym)
+    }
+    if n.kind == .GenericApp {
+        const count = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(prog.pool.genericArgAt(ty, i))
+        }
+        return needsDropDeclItem(prog, n.data, sub2.asSlice(), depth + 1, destroySym)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return needsDropDeclItem(prog, n.data, subst, depth + 1, destroySym)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return needsDropDeclItem(prog, n.data, subst, depth + 1, destroySym)
+}
+
+export func needsDropDecl(prog: SemaProgram, ty: TyId, depth: u32, destroySym: u32): bool ! Alloc {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return needsDropDeclSubst(prog, ty, empty.asSlice(), depth, destroySym)
+}
+
+export func isPinnedDeclItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[idx]
+    if (it.classMods & MOD_PINNED) != 0 {
+        return true
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+        return false
+    }
+    const end = if it.fieldStart + it.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..end {
+        if isPinnedDeclSubst(prog, prog.fields.asSlice()[f].tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+export func isPinnedDeclSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if depth > 16 || ty == TY_NONE {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isPinnedDeclSubst(prog, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return isPinnedDeclSubst(prog, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = prog.pool.genericArgCount(ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(prog.pool.genericArgAt(ty, i))
+        }
+        return isPinnedDeclItem(prog, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < prog.items.len() && prog.items.asSlice()[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return isPinnedDeclItem(prog, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return isPinnedDeclItem(prog, n.data, subst, depth + 1)
+}
+
+// Address-stable transitivity (decl-time twin of bctx.isPinnedTy): pinned
+// when the item carries MOD_PINNED or any field is pinned (GenericApp args
+// substituted). Ptr/Slice break the chain.
+export func isPinnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool ! Alloc {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return isPinnedDeclSubst(prog, ty, empty.asSlice(), depth)
+}
+
+export func checkOwnedAndView(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc {
+    const destroySym = interner.intern("__destroy")
+    const items = prog.items.asSlice()
+    // Sprint 48 perf: one pass over the items counts owned `__destroy`
+    // methods instead of rescanning every item for every owner.
+    let destroyCounts = List<u32>.withCapacity(items.len)
+    defer {
+        (move destroyCounts).free()
+    }
+    for i in 0..items.len {
+        destroyCounts.push(0)
+    }
+    for m in 0..items.len {
+        const mit0 = items[m]
+        if mit0.kind == .Func && mit0.nameSym == destroySym && mit0.ownerItemIdx != NONE_ITEM && mit0.ownerItemIdx.toUsize() < items.len {
+            const ow = mit0.ownerItemIdx.toUsize()
+            const cnt = destroyCounts.asSlice()[ow] + 1
+            const _ = destroyCounts.set(ow, cnt)
+        }
+    }
+    for idx in 0..items.len {
+        const it = items[idx]
+        const fend = if it.fieldStart + it.fieldCount > prog.fields.len() {
+            prog.fields.len()
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        const destroyCount: u32 = destroyCounts.asSlice()[idx]
+        if destroyCount > 1 {
+            diags.push(ownedViewDiag(prog, it, .DuplicateSymbol, destroySym))
+        }
+        if destroyCount >= 1 && (it.kind == .Struct || it.kind == .ViewStruct || it.kind == .LinearClass || it.kind == .Interface) {
+            diags.push(ownedViewDiag(prog, it, .DestroyOnValueStruct, destroySym))
+        }
+        let raiiClass = it.kind == .Class && destroyCount >= 1
+        if it.kind == .Class && !raiiClass {
+            for f in it.fieldStart..fend {
+                if needsDropDecl(prog, prog.fields.asSlice()[f].tyId, 0, destroySym) {
+                    raiiClass = true
+                    break
+                }
+            }
+        }
+        if raiiClass {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isLinearDecl(prog, fld.tyId, 0) {
+                    diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
+                }
+            }
+        }
+        if it.kind == .ViewStruct {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isLinearDecl(prog, fld.tyId, 0) || needsDropDecl(prog, fld.tyId, 0, destroySym) {
+                    diags.push(ownedViewDiag(prog, it, .LinearLeak, fld.nameSym))
+                }
+            }
+        }
+        if it.kind == .Struct || it.kind == .ViewStruct || it.kind == .SealedStruct || it.kind == .LinearClass || (it.kind == .Class && (it.classMods & MOD_PINNED) == 0) {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isPinnedDecl(prog, fld.tyId, 0) {
+                    diags.push(ownedViewDiag(prog, it, .PinnedFieldInUnpinned, fld.nameSym))
+                }
+            }
+        }
+        if it.kind == .Func && (it.fnFlags & FN_INIT) != 0 && it.ownerItemIdx != NONE_ITEM {
+            const oidx2 = it.ownerItemIdx.toUsize()
+            if oidx2 < items.len {
+                const okind = items[oidx2].kind
+                if okind == .Struct || okind == .ViewStruct || okind == .SealedStruct {
+                    diags.push(ownedViewDiag(prog, it, .TypeMismatch, it.nameSym))
+                }
+            }
+        }
+        if it.kind == .Func && (it.fnFlags & FN_INIT) == 0 && isPinnedDecl(prog, it.retTy, 0) {
+            diags.push(ownedViewDiag(prog, it, .MoveOfPinnedClass, it.nameSym))
+        }
+        if it.kind == .Struct || it.kind == .Class || it.kind == .LinearClass {
+            for f in it.fieldStart..fend {
+                const fld = prog.fields.asSlice()[f]
+                if isViewDecl(prog, fld.tyId, 0) || viewInGenericArg(
+                    prog,
+                    fld.tyId,
+                    0
+                ) {
+                    diags.push(ownedViewDiag(prog, it, .SliceEscape, fld.nameSym))
+                }
+            }
+        }
+        if it.kind == .Func {
+            if isViewDecl(prog, it.retTy, 0) || viewInGenericArg(prog, it.retTy, 0) {
+                diags.push(ownedViewDiag(prog, it, .SliceEscape, it.nameSym))
+            }
+        }
+    }
+}
+
+// Defaulted parameters must be `in` and trail every required parameter:
+// once a default appears, every later parameter needs one too.
+export func checkParamRules(inout prog: SemaProgram, inout interner: Interner, inout diags: List<SemaDiag>) ! Alloc {
+    for i in 0..prog.items.len() {
+        let it = prog.items.asSlice()[i]
+        if it.kind != HirItemKind.Func && it.kind != HirItemKind.ExternFunc {
+            continue
+        }
+        let pend = if it.paramStart + it.paramCount > prog.params.len() {
+            prog.params.len()
+        } else {
+            it.paramStart + it.paramCount
+        }
+        let seenDefault = false
+        for j in it.paramStart..pend {
+            let p = prog.params.asSlice()[j]
+            if p.hasDefault {
+                if p.defaultNameSym == 0 {
+                    let buf = StrBuf.new()
+                    buf.pushStr(interner.resolve(it.nameSym))
+                    buf.pushStr("__def__")
+                    buf.pushStr(interner.resolve(p.nameSym))
+                    let dn = interner.intern(buf.asStr())
+                    (move buf).free()
+                    let p2 = prog.params.asSlice()[j]
+                    p2.defaultNameSym = dn
+                    let _ = prog.params.set(j, p2)
+                }
+                if p.mode != ParamMode.In {
+                    diags.push(SemaDiag { msgSym: 0,
+                            kind: .TypeMismatch,
+                            modSym: modSymOfItem(prog, it),
+                            subjectSym: p.nameSym,
+                            tokStart: it.tokStart
+                            tokLen: 0,
+                        })
+                }
+                seenDefault = true
+            } else if seenDefault {
+                diags.push(SemaDiag { msgSym: 0,
+                        kind: .TypeMismatch,
+                        modSym: modSymOfItem(prog, it),
+                        subjectSym: p.nameSym,
+                        tokStart: it.tokStart
+                        tokLen: 0,
+                    })
+            }
+        }
+    }
+}
+
+// A module compiled for the GPU profile cannot declare allocation effects.
+export func checkProfiles(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    const items = prog.items.asSlice()
+    const mods = prog.modules.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        const mIdx = it.modIdx.toUsize()
+        if mIdx >= mods.len {
+            continue
+        }
+        if (mods[mIdx].profileMask & 2) == 0 {
+            continue
+        }
+        if (it.declaredEff & EFF_ALLOC) != 0 {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ProfileEffectForbidden,
+                    modSym: mods[mIdx].modSym,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                    tokLen: 0,
+                })
+        }
+    }
+}
+
+// Sprint 34: SIMD spec validation (G0205). A Simd<T, W> spec is
+// checked against the 128-bit pairing table; `auto` width is legal
+// only as a register value (never inside a struct/class field, a
+// slice/array element, or a List). Invalid element/lane pairings
+// are rejected in every context.
+export func simdIsGenParam(prog: SemaProgram, itemIdx: u32, sym: u32): bool {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    let it = prog.items.asSlice()[itemIdx.toUsize()]
+    for gi in 0..it.genericCount {
+        let gp = it.genericStart + gi
+        if gp < prog.genericParams.len() && prog.genericParams.asSlice()[gp] == sym {
+            return true
+        }
+    }
+    // Methods of a generic class carry their parameters on the owner.
+    if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+        let ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+        for gi in 0..ow.genericCount {
+            let gp = ow.genericStart + gi
+            if gp < prog.genericParams.len() && prog.genericParams.asSlice()[gp] == sym {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func simdSpecIsBad(prog: SemaProgram, inout interner: Interner, specIdx: u32, inAggregate: bool, itemIdx: u32): bool ! Alloc {
+    if specIdx.toUsize() >= prog.typeSpecs.len() {
+        return false
+    }
+    let spec = prog.typeSpecs.asSlice()[specIdx.toUsize()]
+    let bad = false
+    // Heap containers make their element an aggregate context.
+    let innerAgg = inAggregate || spec.hasSlice || spec.hasArray
+    if spec.baseSym == interner.intern("Simd") {
+        if spec.argCount < 2 {
+            return true
+        }
+        let elemIdx = prog.typeArgSpecs.asSlice()[spec.argStart]
+        let laneIdx = prog.typeArgSpecs.asSlice()[spec.argStart + 1]
+        if elemIdx.toUsize() >= prog.typeSpecs.len() || laneIdx.toUsize() >= prog.typeSpecs.len() {
+            return true
+        }
+        let elemSpec = prog.typeSpecs.asSlice()[elemIdx.toUsize()]
+        let laneSpec = prog.typeSpecs.asSlice()[laneIdx.toUsize()]
+        // Definition-site specs (Simd<T, W> itself): generic params
+        // are validated by their instantiations, not here.
+        if simdIsGenParam(prog, itemIdx, elemSpec.baseSym) || simdIsGenParam(prog, itemIdx, laneSpec.baseSym) {
+            return bad
+        }
+        let elemName = interner.resolve(elemSpec.baseSym)
+        let natural: u32 = if strEq(elemName, "i8") || strEq(elemName, "u8") {
+            16
+        } else if strEq(elemName, "i16") || strEq(elemName, "u16") {
+            8
+        } else if strEq(elemName, "i32") || strEq(elemName, "u32") || strEq(elemName, "f32") {
+            4
+        } else if strEq(elemName, "i64") || strEq(elemName, "u64") || strEq(elemName, "f64") {
+            2
+        } else {
+            0
+        }
+        if natural == 0 {
+            return true
+        }
+        if laneSpec.isConstArg {
+            if laneSpec.constVal != natural {
+                return true
+            }
+        } else if strEq(interner.resolve(laneSpec.baseSym), "auto") {
+            if innerAgg {
+                return true
+            }
+        } else {
+            return true
+        }
+        return bad
+    }
+    // Recurse into generic arguments (List<Simd<...>> and friends):
+    // a container argument is always an aggregate context.
+    for ai in 0..spec.argCount {
+        let childIdx = prog.typeArgSpecs.asSlice()[spec.argStart + ai]
+        if simdSpecIsBad(prog, inout interner, childIdx, true, itemIdx) {
+            bad = true
+        }
+    }
+    return bad
+}
+
+export func checkSimdSpecs(inout prog: SemaProgram, inout interner: Interner, inout diags: List<SemaDiag>) ! Alloc {
+    // Only validate when sys.simd is part of this program at all.
+    let simdSym = interner.intern("Simd")
+    let simdModSym = interner.intern("sys.simd")
+    let simdLoaded = false
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.nameSym == simdSym && it.modIdx.toUsize() < prog.modules.len() && prog.modules.asSlice()[it.modIdx.toUsize()].modSym == simdModSym {
+            simdLoaded = true
+            break
+        }
+    }
+    if !simdLoaded {
+        return
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        let modSymV: u32 = 0
+        if it.modIdx.toUsize() < prog.modules.len() {
+            modSymV = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
+        }
+        // Fields: aggregate context.
+        if it.fieldCount > 0 && it.fieldStart.toUsize() < prog.fields.len() {
+            for fi in 0..it.fieldCount {
+                let fIdx = (it.fieldStart + fi).toUsize()
+                if fIdx < prog.fields.len() {
+                    let fld = prog.fields.asSlice()[fIdx]
+                    if fld.specIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, fld.specIdx, true, i.toU32()) {
+                        diags.push(SemaDiag { msgSym: 0,
+                                kind: .ScalableSimdNonRegister,
+                                modSym: modSymV,
+                                subjectSym: it.nameSym,
+                                tokStart: it.tokStart
+                                tokLen: 0,
+                            })
+                    }
+                }
+            }
+        }
+        // Params and return: register context at the top level.
+        if it.paramCount > 0 && it.paramStart.toUsize() < prog.params.len() {
+            for pi in 0..it.paramCount {
+                let pIdx = (it.paramStart + pi).toUsize()
+                if pIdx < prog.params.len() {
+                    let prm = prog.params.asSlice()[pIdx]
+                    if prm.specIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, prm.specIdx, false, i.toU32()) {
+                        diags.push(SemaDiag { msgSym: 0,
+                                kind: .ScalableSimdNonRegister,
+                                modSym: modSymV,
+                                subjectSym: it.nameSym,
+                                tokStart: it.tokStart
+                                tokLen: 0,
+                            })
+                    }
+                }
+            }
+        }
+        if it.retSpecIdx != 0xFFFFFFFF && simdSpecIsBad(prog, inout interner, it.retSpecIdx, false, i.toU32()) {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .ScalableSimdNonRegister,
+                    modSym: modSymV,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart
+                    tokLen: 0,
+                })
+        }
+    }
+}
+
+// Sprint 44: `@test` signature validation — no parameters and a
+// void return (fallible void is fine); anything else is E0110.
+export func checkTestItems(prog: SemaProgram, inout diags: List<SemaDiag>) ! Alloc {
+    for ti in 0..prog.testItems.len() {
+        let itemIdx = prog.testItems.asSlice()[ti]
+        if itemIdx.toUsize() >= prog.items.len() {
+            continue
+        }
+        let it = prog.items.asSlice()[itemIdx.toUsize()]
+        let bad: bool = it.paramCount > 0 || (it.retTy != TY_VOID && it.retTy != TY_NONE)
+        if bad {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: .MalformedAttribute,
+                    modSym: modSymOfItem(prog, it),
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0,
+                })
+        }
+    }
+}
+
+export func viewGroupIndexOf(prog: SemaProgram, ownerIdx: u32, nameSym: u32): u32 {
+    let owners = prog.vgOwner.asSlice()
+    let names = prog.vgNameSym.asSlice()
+    for gi in 0..owners.len {
+        if owners[gi] == ownerIdx && gi < names.len && names[gi] == nameSym {
+            return gi.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+export func viewFieldIndexOf(prog: SemaProgram, ownerIdx: u32, nameSym: u32): i32 {
+    if ownerIdx.toUsize() >= prog.items.len() {
+        return -1
+    }
+    let oit = prog.items.asSlice()[ownerIdx.toUsize()]
+    let fend = if oit.fieldStart + oit.fieldCount > prog.fields.len() {
+        prog.fields.len()
+    } else {
+        oit.fieldStart + oit.fieldCount
+    }
+    let idx: i32 = 0
+    for f in oit.fieldStart..fend {
+        if prog.fields.asSlice()[f].nameSym == nameSym {
+            return idx
+        }
+        idx += 1
+    }
+    return -1
+}

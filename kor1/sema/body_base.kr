@@ -1,0 +1,954 @@
+@profile(.native)
+module sema.body_base
+
+import std.map { SymMap }
+import hir.types {
+    FN_DESTROY,
+    FN_INIT,
+    FN_ITER,
+    FN_OVERRIDE,
+    FN_PROP_GET,
+    FN_PROP_YIELD,
+    FN_VIRTUAL,
+    HirItemKind,
+    LAYOUT_PACKED,
+    MOD_ISOLATED,
+    MOD_OPEN,
+    MOD_SEALED,
+    MOD_THIN,
+    Visibility
+}
+import sema.effects {
+    PROP_UNBOUNDED,
+    EFF_ALLOC,
+    EFF_FIBER,
+    EFF_IO,
+    EFF_MAIN_THREAD,
+    effectBit,
+    fxCaptureModule,
+    fxClosureBodyBits,
+    fxComputeInferred,
+    fxPolyImplForbidMessage,
+    newMaskToOld,
+    oldMaskToNew,
+    channelOfName,
+    familyOfChannel,
+    lowestEffBit,
+    effNameOfBit,
+    propMaskOf,
+    providedOfHandlerSym,
+    CH_ALLOC,
+    CH_NONE,
+    FXF_HAS_USES,
+    FXF_PURE
+}
+import sema.bctx {
+    BCtx,
+    DEF_DEFER,
+    DEF_ERR,
+    DEF_NORMAL,
+    DYN_IDX_CODE,
+    EInfo,
+    LocalVar,
+    NO_IDX_CODE,
+    NO_ITEM,
+    OwnState,
+    Provenance,
+    SP_BOOL,
+    SP_STR,
+    SP_VARIANT,
+    SP_WILD,
+    SRes,
+    WithScope,
+    aggregateOf,
+    arrayLitCount,
+    bindLocal,
+    allInitFieldsReady,
+    andInitState,
+    fieldSpan,
+    findMethodOf,
+    intLitValue,
+    internTy,
+    isLinearTy,
+    poolGet,
+    refreshPool
+}
+import sema.bctx_types {
+    bindLocalRaw,
+    blankE,
+    boolE,
+    captureModeForTy,
+    boundIfaceOf,
+    castTy,
+    checkFmtSpecForTy,
+    checkScopeExit,
+    checkUnitOperands,
+    compat,
+    condOk,
+    copyInitState,
+    constIndexValue,
+    countTypeArgs,
+    distinctCount,
+    divRes,
+    elemTy,
+    emitByte,
+    emitTok,
+    emptyPat,
+    enumVariantIndexOf,
+    enumVariantPayloadCount,
+    enumVariantPayloadTy,
+    modSym,
+    isArrayTy,
+    isCmpOp,
+    isVague,
+    kindOf,
+    litE,
+    paramSpan,
+    typeImplements
+}
+import sema.bctx_walk {
+    recordCapture,
+    upgradeCapture,
+    parseFmtSpec,
+    patBindContainsText,
+    projectionAllows,
+    recordViewDeps,
+    requireLive,
+    requireMutable,
+    restoreInitState,
+    restoreStates,
+    scanPattern,
+    scanProjection,
+    selectorsContain,
+    setupSignature,
+    snapshotStates,
+    strLike,
+    tempOf,
+    thisFieldIndexOf,
+    unitItemOfTy
+}
+import sema.bctx_preds {
+    enumVariantTotal,
+    fieldTyByName,
+    isContainerKind,
+    findAnyTopItem,
+    findLocal,
+    findNamed,
+    inferBodySubst,
+    intBitWidth,
+    isAssignOp,
+    isCheckedArith,
+    isFloatKindOf,
+    isIndexable,
+    isIntKindOf,
+    isLogicOp,
+    isMoveOnlyTy,
+    isMutexTy,
+    isSimdTy,
+    isNumLike,
+    isPinnedTy,
+    isPtrTy,
+    isRangeOp,
+    isRawPtrOp,
+    isSliceable,
+    isSlicey,
+    isTrivialScalarCopy,
+    isViewTy,
+    literalAssignOk,
+    localCopy,
+    noDiv,
+    nodeEnd,
+    noteConsume,
+    ownerItemOf,
+    syncOwnerIs
+}
+import sema.diag { DiagKind, SemaDiag }
+import sema.check_top { resolveTypeRefNode }
+import sema.check_extra { resolveTypeRefSpec }
+import sema.scan_spec { pushTypeSpec }
+import sema.derive { DERIVE_JSON }
+import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
+    GENK_EFFECTS,
+    GEN_NO_DEFAULT,
+    SemaProgram,
+    boundIfaceOfItem,
+    findTypeItem,
+    isSubclassOf
+}
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    POLY_INLINE_MAX_ALIGN,
+    TY_BOOL,
+    TY_FLOATLIT,
+    TY_I32,
+    TY_INTLIT,
+    TY_NONE,
+    TY_STR,
+    TY_U8,
+    TY_UNKNOWN,
+    TY_USIZE,
+    TY_VOID,
+    TyId,
+    TyKind,
+    isNumericKind,
+    namedTy,
+    plainTy,
+    unifyBranchTypes,
+    wrappedTy
+}
+import sema.units { isAffineUnit }
+import std.interner { Interner }
+import std.string { String }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind {
+    TokKind,
+    Token,
+    SyntaxNode,
+    NodeKind,
+    NO_NODE
+}
+import syntax.parser_core {
+    prevSig,
+    skipInline,
+    skipTrivia,
+    tokIs,
+    tokText
+}
+import syntax.ast { argNameSymOf, argValueOf }
+import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
+import sema.body_hook { ExprWalkHook }
+
+export struct CallInoutArg {
+    sym: u32
+    member: u32
+    idxCode: u32
+}
+
+export struct CallValArg {
+    sym: u32
+    member: u32
+    bare: u8
+    ty: TyId
+}
+
+export meta const REGION_ESCAPE_SCAN_LIMIT: u32 = 64
+
+export func alignUpSema(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+
+export func appendDecU32ToSb(inout sb: StrBuf, value: u32) ! Alloc {
+    if value == 0 {
+        sb.pushByte(b'0')
+        return
+    }
+    let buf: u8[16] = [b'\0'; 16]
+    let n: usize = 0
+    let v = value
+    while v > 0 {
+        buf[n] = b'0' + (v % 10).toU8()
+        n += 1
+        v = v / 10
+    }
+    for i in 0..n {
+        sb.pushByte(buf[n - 1 - i])
+    }
+}
+
+export func applyBinary(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    lhs: EInfo,
+    op: Str,
+    at: usize,
+    rhs: EInfo
+): EInfo ! Alloc {
+    if isAssignOp(op) {
+        checkAssignment(inout prog, inout interner, inout c, lhs, rhs, at)
+        return blankE()
+    }
+    if isCmpOp(op) {
+        // Sprint 45: String <-> str cross equality is legal (content
+        // compare through the String view); ordering stays rejected
+        // by the TY_STR rule below.
+        let crossStr: bool = (strEq(op, "==") || strEq(op, "!=")) && ((lhs.ty == TY_STR && isStringClassTy(c, rhs.ty, inout interner)) || (rhs.ty == TY_STR && isStringClassTy(c, lhs.ty, inout interner)))
+        if !crossStr && !isVague(c, lhs.ty) && !isVague(c, rhs.ty) && !compat(
+            inout prog,
+            c,
+            lhs.ty,
+            rhs.ty
+        ) && !compat(inout prog, c, rhs.ty, lhs.ty) {
+            emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        }
+        // Sprint 36: `str` supports equality only, never ordering.
+        if (lhs.ty == TY_STR || rhs.ty == TY_STR) && !strEq(op, "==") && !strEq(op, "!=") {
+            emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        }
+        return boolE()
+    }
+    if isLogicOp(op) {
+        if !condOk(c, lhs.ty) {
+            emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        }
+        if !condOk(c, rhs.ty) {
+            emitTok(inout c, .TypeMismatch, rhs.sym, at)
+        }
+        return boolE()
+    }
+    if isRangeOp(op) {
+        return litE(TY_UNKNOWN)
+    }
+    if isCheckedArith(op) {
+        const inner = unifyBranchTypes(prog.pool, lhs.ty, rhs.ty)
+        return litE(internTy(
+            inout prog,
+            inout c,
+            wrappedTy(.Option, inner, 0, false)
+            ))
+    }
+    const bitwise = strEq(op, "&") || strEq(op, "|") || strEq(op, "^") || strEq(
+        op,
+        "<<"
+    ) || strEq(op, ">>")
+    if bitwise && (isFloatKindOf(c, lhs.ty) || isFloatKindOf(c, rhs.ty) || lhs.ty == TY_FLOATLIT || rhs.ty == TY_FLOATLIT) {
+        emitTok(inout c, .TypeMismatch, lhs.sym, at)
+        return litE(TY_I32)
+    }
+    if !isVague(c, lhs.ty) && !isVague(c, rhs.ty) && lhs.ty != rhs.ty && lhs.ty != TY_INTLIT && rhs.ty != TY_INTLIT && lhs.ty != TY_FLOATLIT && rhs.ty != TY_FLOATLIT && isIntKindOf(
+        c,
+        lhs.ty
+    ) && isIntKindOf(c, rhs.ty) {
+        emitTok(inout c, .ImplicitNumericConv, lhs.sym, at)
+    }
+    if strEq(op, "??") && !isVague(c, lhs.ty) && kindOf(c, lhs.ty) != .Option {
+        emitTok(inout c, .ExpectedOptional, lhs.sym, at)
+    }
+    const lu = unitItemOfTy(c, lhs.ty)
+    const ru = unitItemOfTy(c, rhs.ty)
+    if lu != NO_ITEM || ru != NO_ITEM {
+        if isCmpOp(op) || strEq(op, "+") || strEq(op, "-") {
+            checkUnitOperands(inout prog, inout c, lu, ru, lhs, rhs, at, op)
+        } else if strEq(op, "*") || strEq(op, "/") {
+            if (lu != NO_ITEM && isAffineUnit(prog.pool, lu)) || (ru != NO_ITEM && isAffineUnit(
+                prog.pool,
+                ru
+                )) {
+                emitTok(inout c, .InvalidAffineUnitOp, lhs.sym, at)
+            }
+        }
+    }
+    if strEq(op, "catch") || strEq(op, "??") {
+        // Both unwrap their left operand (Option<T> / Result<T, _>) and fall
+        // back to the right operand, so the result is the payload type.
+        const inner = elemTy(c, lhs.ty)
+        if inner != TY_UNKNOWN {
+            return litE(inner)
+        }
+        return litE(unifyBranchTypes(prog.pool, lhs.ty, rhs.ty))
+    }
+    // Sprint 34: SIMD arithmetic/bitwise operands are legal values;
+    // kir lowers them to KOP_SIMD_BINARY.
+    if isSimdTy(c, lhs.ty) && isSimdTy(c, rhs.ty) {
+        return litE(lhs.ty)
+    }
+    if !isVague(c, lhs.ty) && !isVague(c, rhs.ty) && !isNumLike(c, lhs.ty) && !isNumLike(
+        c,
+        rhs.ty
+    ) {
+        emitTok(inout c, .TypeMismatch, lhs.sym, at)
+    }
+    return litE(unifyBranchTypes(prog.pool, lhs.ty, rhs.ty))
+}
+
+export func bindPatFieldName(
+    inout c: BCtx,
+    sym: u32,
+    ty: TyId,
+    swMode: u32,
+    prov: Provenance,
+    tokStart: usize
+) ! Alloc {
+    if sym == 0 {
+        return
+    }
+    c.patBinds.push(sym)
+    if swMode == 1 {
+        bindLocalRaw(inout c, sym, ty, true, false, false, prov, tokStart)
+    } else if swMode == 2 {
+        bindLocal(inout c, sym, ty, false, prov, tokStart)
+    }
+}
+
+export func bindingNameTok(c: BCtx, nodeId: u32): usize {
+    // First identifier after the leading keyword (`const`/`for`) in the span.
+    const n = c.nodes[nodeId.toUsize()]
+    const stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    let seenKw = false
+    while i < stop && i < c.toks.len {
+        const t = c.toks[i]
+        if !seenKw && t.kind == TokKind.Keyword {
+            seenKw = true
+        } else if seenKw && t.kind == TokKind.Ident {
+            return i
+        }
+        i += 1
+    }
+    return stop
+}
+export func checkAssignment(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    lhs: EInfo,
+    rhs: EInfo,
+    at: usize
+) ! Alloc {
+    if lhs.sym == 0 && lhs.member == 0 {
+        return
+    }
+    if lhs.owner != NO_ITEM && lhs.member != 0 {
+        if findPropItem(c, lhs.owner, lhs.member, FN_PROP_GET) != NO_ITEM && findPropItem(c, lhs.owner, lhs.member, FN_PROP_YIELD) == NO_ITEM {
+            emitTok(inout c, .TypeMismatch, lhs.member, at)
+            return
+        }
+    }
+    // Pinned assignment ban: only a fresh emplace into a not-yet-initialized
+    // pinned field of `this` inside its own init may write a pinned value.
+    if isPinnedTy(c, lhs.ty) {
+        let pinOk = false
+        if c.inInit && lhs.sym == c.thisSym && rhs.isFreshInit && lhs.member != 0 {
+            const pfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
+            if pfIdx != NO_ITEM && pfIdx.toUsize() < c.initFieldState.len() && c.initFieldState.asSlice()[pfIdx.toUsize()] == 0 {
+                pinOk = true
+            }
+        }
+        if !pinOk {
+            emitTok(inout c, .MoveOfPinnedClass, lhs.sym, at)
+        }
+    }
+    // Two-phase init: a direct this.f assignment completes the field.
+    if c.inInit && lhs.sym == c.thisSym && lhs.member != 0 && !lhs.bare {
+        const mfIdx = thisFieldIndexOf(c, c.initOwnerItem, lhs.member)
+        if mfIdx != NO_ITEM && mfIdx.toUsize() < c.initFieldState.len() {
+            const _ = c.initFieldState.set(mfIdx.toUsize(), 1)
+        }
+    }
+    if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && lhs.sym == c.thisSym && lhs.member != 0 && !lhs.bare {
+        let curIt = c.items[c.itemIdx.toUsize()]
+        if curIt.hasProj {
+            let bit = projFieldBit(c, curIt.ownerItemIdx, lhs.member)
+            if bit != 0 && (curIt.projWriteMask & bit) == 0 {
+                emitTok(inout c, .OverlappingViewAccess, lhs.member, at)
+            }
+        }
+    }
+    if lhs.bare || !rootIsMutPtr(c, lhs.sym) {
+        requireMutable(inout c, lhs.sym, at)
+    }
+    requireLive(inout c, lhs.sym, at)
+    if lhs.ty != TY_NONE && !isVague(c, lhs.ty) && !compat(
+        inout prog,
+        c,
+        lhs.ty,
+        rhs.ty
+    ) && !literalAssignOk(c, lhs.ty, rhs.ty) {
+        emitTok(inout c, .TypeMismatch, lhs.sym, at)
+    }
+    if lhs.ty != TY_NONE && !isVague(c, lhs.ty) {
+        checkPolyForbidAt(inout prog, inout interner, inout c, lhs.ty, rhs.ty, at)
+        checkPolyCoerceAt(inout prog, inout interner, inout c, lhs.ty, rhs.ty, at)
+    }
+    if !lhs.bare {
+        // Field overwrite: replacing a still-live linear field drops its value.
+        if lhs.owner != NO_ITEM && lhs.member != 0 && !rhs.moved && lhs.sym != 0 {
+            const oidx = lhs.owner.toUsize()
+            if oidx < c.items.len {
+                const fty = fieldTyByName(c, lhs.owner, lhs.member)
+                if fty != TY_UNKNOWN && isLinearTy(c, fty) {
+                    const slot = findLocal(c, lhs.sym)
+                    if slot < c.localTop && c.locals.asSlice()[slot].state == .Live {
+                        emitTok(inout c, .LinearLeak, lhs.sym, at)
+                    }
+                }
+            }
+        }
+        return
+    }
+    const idx = findLocal(c, lhs.sym)
+    if idx >= c.localTop {
+        return
+    }
+    const v = c.locals.asSlice()[idx] // Storing over a live linear binding drops the value it still owns.
+    if v.isLinear && v.state == .Live && !rhs.moved {
+        emitByte(inout c, .LinearLeak, v.sym, v.tokStart)
+    }
+    // Once a literal-typed binding receives a concrete value, remember that
+    // concrete type so later uses (calls, returns) check against it.
+    const nextTy = if (v.tyId == TY_INTLIT || v.tyId == TY_FLOATLIT) && rhs.ty != TY_INTLIT && rhs.ty != TY_FLOATLIT && isNumericKind(kindOf(
+        c,
+        rhs.ty
+        )) {
+        rhs.ty
+    } else {
+        v.tyId
+    }
+    const _ = c.locals.set(idx, localCopy(v, .Live, nextTy))
+}
+
+// Sprint 51: covariant `Err`/`E` poly coercion. The interface's kind
+// arguments are positive (return/effect position), so a concrete
+// implementation or narrower poly whose error/effect set is a subset of the
+// target's coerces without an adapter.
+export func checkPolyCoerceAt(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    targetTy: TyId,
+    actualTy: TyId,
+    at: usize
+) ! Alloc {
+    if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
+        return
+    }
+    const tgt = poolGet(c, targetTy)
+    const ifaceItem = tgt.data
+    if tgt.inlineCap > 0 {
+        const ak0 = kindOf(c, actualTy)
+        if ak0 == .Aggregate || ak0 == .GenericApp {
+            const concrete0 = poolGet(c, actualTy).data
+            if concrete0.toUsize() < prog.items.len() {
+                if isPinnedTy(c, actualTy) {
+                    emitTok(inout c, .MoveOfPinnedClass, concrete0, at)
+                }
+                const sz = naturalSizeOf(c, actualTy, 0)
+                const al = naturalAlignOf(c, actualTy, 0)
+                if sz > tgt.inlineCap || al > POLY_INLINE_MAX_ALIGN {
+                    emitPolyInlineCapDiag(
+                        inout interner,
+                        inout c,
+                        concrete0,
+                        sz,
+                        al,
+                        tgt.inlineCap,
+                        at
+                    )
+                    return
+                }
+            }
+        }
+    }
+    const inner = tgt.inner
+    if inner == TY_NONE || kindOf(c, inner) != .GenericApp {
+        return
+    }
+    const cnt = prog.pool.genericArgCount(inner)
+    if cnt < 2 {
+        return
+    }
+    const tgtErr = prog.pool.genericArgAt(inner, 0)
+    const tgtFx = prog.pool.genericArgAt(inner, 1)
+    const tgtHasFx = kindOf(c, tgtFx) == .ConstIntArg
+    const tgtMask = fxArgMaskOf(c, tgtFx)
+    const ak = kindOf(c, actualTy)
+    if ak == .Poly {
+        const actInner = poolGet(c, actualTy).inner
+        if actInner == TY_NONE || kindOf(c, actInner) != .GenericApp {
+            return
+        }
+        const acnt = prog.pool.genericArgCount(actInner)
+        if acnt < 2 {
+            return
+        }
+        const actErr = prog.pool.genericArgAt(actInner, 0)
+        if !errKindSubset(c, actErr, tgtErr) {
+            emitTok(inout c, .TypeMismatch, 0, at)
+            return
+        }
+        if tgtHasFx {
+            const actFx = prog.pool.genericArgAt(actInner, 1)
+            const actMask = fxArgMaskOf(c, actFx)
+            if (actMask & ~tgtMask) != 0 {
+                emitTok(inout c, .TypeMismatch, 0, at)
+            }
+        }
+        return
+    }
+    if ak != .Aggregate && ak != .GenericApp {
+        return
+    }
+    const concrete = poolGet(c, actualTy).data
+    if concrete.toUsize() >= prog.items.len() {
+        return
+    }
+    let inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    for mi in 0..prog.items.len() {
+        const im = prog.items.asSlice()[mi]
+        if im.ownerItemIdx != ifaceItem || im.kind != HirItemKind.Func {
+            continue
+        }
+        const cmIdx = findMethodOf(c, concrete, im.nameSym)
+        if cmIdx == NO_ITEM || cmIdx.toUsize() >= prog.items.len() {
+            continue
+        }
+        const cm = prog.items.asSlice()[cmIdx.toUsize()]
+        if !errKindSubset(c, cm.errTy, tgtErr) {
+            emitTok(inout c, .TypeMismatch, cm.nameSym, at)
+            return
+        }
+        if tgtHasFx {
+            let bits: u64 = cm.fxUses | oldMaskToNew(cm.declaredEff)
+            if cmIdx.toUsize() < inferred.len() {
+                bits = bits | inferred.asSlice()[cmIdx.toUsize()]
+            }
+            if (bits & ~tgtMask) != 0 {
+                emitTok(inout c, .TypeMismatch, cm.nameSym, at)
+                return
+            }
+        }
+    }
+}
+export func checkPolyForbidAt(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    targetTy: TyId,
+    actualTy: TyId,
+    at: usize
+) ! Alloc {
+    if targetTy == TY_NONE || actualTy == TY_NONE || kindOf(c, targetTy) != TyKind.Poly {
+        return
+    }
+    const ak = kindOf(c, actualTy)
+    if ak != TyKind.Aggregate && ak != TyKind.GenericApp {
+        return
+    }
+    const forbProp = prog.polyForbidsPropOf(targetTy)
+    const forbMask = prog.polyForbidsMaskOf(targetTy)
+    if forbProp == 0 && forbMask == 0 {
+        return
+    }
+    if !compat(inout prog, c, targetTy, actualTy) {
+        return
+    }
+    const ifaceItem = poolGet(c, targetTy).data
+    const concreteItem = poolGet(c, actualTy).data
+    const msg = fxPolyImplForbidMessage(
+        inout prog,
+        concreteItem,
+        ifaceItem,
+        forbMask,
+        forbProp,
+        inout interner
+    )
+    if msg == 0 {
+        return
+    }
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    const d = SemaDiag {
+        msgSym: msg,
+        kind: .EffectPropertyForbidden,
+        modSym: modSym(c),
+        subjectSym: 0,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+export func emitPolyInlineCapDiag(
+    inout interner: Interner,
+    inout c: BCtx,
+    concreteItem: u32,
+    size: u32,
+    align: u32,
+    cap: u32,
+    at: usize
+) ! Alloc {
+    let sb = StrBuf.new()
+    sb.pushStr("type '")
+    sb.pushStr(interner.resolve(c.items[concreteItem.toUsize()].nameSym))
+    if align > POLY_INLINE_MAX_ALIGN {
+        sb.pushStr("' alignment (")
+        appendDecU32ToSb(inout sb, align)
+        sb.pushStr(" B) exceeds inline alignment (")
+        appendDecU32ToSb(inout sb, POLY_INLINE_MAX_ALIGN)
+        sb.pushStr(" B)")
+    } else {
+        sb.pushStr("' (")
+        appendDecU32ToSb(inout sb, size)
+        sb.pushStr(" B) exceeds inline capacity (")
+        appendDecU32ToSb(inout sb, cap)
+        sb.pushStr(" B)")
+    }
+    const msgSym = interner.intern(sb.asStr())
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    const d = SemaDiag {
+        msgSym: msgSym,
+        kind: .PolyInlineCapacityExceeded,
+        modSym: modSym(c),
+        subjectSym: c.items[concreteItem.toUsize()].nameSym,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+export func errKindSubset(c: BCtx, actual: TyId, target: TyId): bool {
+    if actual == TY_NONE || actual == TY_VOID {
+        return true
+    }
+    if target == TY_NONE || target == TY_VOID {
+        return false
+    }
+    if kindOf(c, target) == .TypeParam || kindOf(c, target) == .Unknown || kindOf(c, actual) == .TypeParam {
+        return true
+    }
+    return actual == target
+}
+
+export func findPropItem(c: BCtx, owner: u32, nameSym: u32, flag: u8): u32 {
+    let idxs = c.propItemIdxs.asSlice()
+    for j in 0..idxs.len {
+        let i = idxs[j]
+        let it = c.items[i.toUsize()]
+        if it.ownerItemIdx == owner && it.nameSym == nameSym && (it.fnFlags & flag) != 0 {
+            return i
+        }
+    }
+    return NO_ITEM
+}
+
+export func fxArgMaskOf(c: BCtx, ty: TyId): u64 {
+    if kindOf(c, ty) != .ConstIntArg {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    return (n.data & 0x7FFFFFFF).toU64()
+}
+
+// Sprint 45: std.string.String aggregate recognition for the
+// zero-copy cross equality with `str`.
+export func isStringClassTy(c: BCtx, ty: TyId, inout interner: Interner): bool ! Alloc {
+    if ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    let node = c.pool.get(ty)
+    if node.kind != TyKind.Aggregate {
+        return false
+    }
+    let idx = node.data.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    let owner = c.items[idx]
+    if owner.nameSym != interner.intern("String") {
+        return false
+    }
+    let midx = owner.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return false
+    }
+    return strEq(interner.resolve(c.mods[midx].modSym), "std.string")
+}
+export func naturalAlignOf(c: BCtx, ty: TyId, depth: u32): u32 {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return 1
+    }
+    let n = poolGet(c, ty)
+    if n.kind == TyKind.Bool || n.kind == TyKind.I8 || n.kind == TyKind.U8 {
+        return 1
+    }
+    if n.kind == TyKind.I16 || n.kind == TyKind.U16 {
+        return 2
+    }
+    if n.kind == TyKind.I32 || n.kind == TyKind.U32 || n.kind == TyKind.F32 {
+        return 4
+    }
+    if n.kind == TyKind.I64 || n.kind == TyKind.U64 || n.kind == TyKind.F64 || n.kind == TyKind.Isize || n.kind == TyKind.Usize || n.kind == TyKind.Ptr || n.kind == TyKind.Slice {
+        return 8
+    }
+    if n.kind == TyKind.Option {
+        return naturalAlignOf(c, n.inner, depth + 1)
+    }
+    if n.kind == TyKind.Array {
+        return if n.data == 0 {
+            1
+        } else {
+            naturalAlignOf(c, n.inner, depth + 1)
+        }
+    }
+    if n.kind == TyKind.Aggregate || n.kind == TyKind.GenericApp || n.kind == TyKind.Enum {
+        let owner = n.data
+        if owner.toUsize() >= c.items.len {
+            return 1
+        }
+        let oit = c.items[owner.toUsize()]
+        if oit.layoutKind == LAYOUT_PACKED {
+            return 1
+        }
+        let fend = fieldSpan(c, oit)
+        let best: u32 = 1
+        for f in oit.fieldStart..fend {
+            let a = naturalAlignOf(c, c.fields[f].tyId, depth + 1)
+            if a > best {
+                best = a
+            }
+        }
+        return best
+    }
+    return 1
+}
+
+export func naturalSizeOf(c: BCtx, ty: TyId, depth: u32): u32 {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return 0
+    }
+    const n = poolGet(c, ty)
+    if n.kind == TyKind.Bool || n.kind == TyKind.I8 || n.kind == TyKind.U8 {
+        return 1
+    }
+    if n.kind == TyKind.I16 || n.kind == TyKind.U16 {
+        return 2
+    }
+    if n.kind == TyKind.I32 || n.kind == TyKind.U32 || n.kind == TyKind.F32 {
+        return 4
+    }
+    if n.kind == TyKind.I64 || n.kind == TyKind.U64 || n.kind == TyKind.F64 || n.kind == TyKind.Isize || n.kind == TyKind.Usize || n.kind == TyKind.Ptr {
+        return 8
+    }
+    if n.kind == TyKind.Slice || n.kind == TyKind.Str {
+        return 16
+    }
+    if n.kind == TyKind.Option {
+        const a = naturalAlignOf(c, n.inner, depth + 1)
+        const inner = naturalSizeOf(c, n.inner, depth + 1)
+        const payload = alignUpSema(1, a)
+        return alignUpSema(payload + inner, a)
+    }
+    if n.kind == TyKind.Array {
+        if (n.data & ARRAY_LEN_PARAM) != 0 {
+            return 0
+        }
+        return naturalSizeOf(c, n.inner, depth + 1) * n.data
+    }
+    if n.kind == TyKind.Aggregate || n.kind == TyKind.GenericApp || n.kind == TyKind.Enum || n.kind == TyKind.Poly {
+        if n.kind == TyKind.Poly {
+            if n.inlineCap == 0 {
+                return 16
+            }
+            return alignUpSema(n.inlineCap, POLY_INLINE_MAX_ALIGN) + 8
+        }
+        const owner = n.data
+        if owner.toUsize() >= c.items.len {
+            return 0
+        }
+        const oit = c.items[owner.toUsize()]
+        if oit.layoutKind == LAYOUT_PACKED {
+            const fendP = fieldSpan(c, oit)
+            let offP: u32 = 0
+            for f in oit.fieldStart..fendP {
+                offP += naturalSizeOf(c, c.fields[f].tyId, depth + 1)
+            }
+            return offP
+        }
+        let offset: u32 = 0
+        let maxAlign: u32 = 1
+        if (oit.kind == HirItemKind.Class || oit.kind == HirItemKind.LinearClass) && needsVptrHeaderSema(c, owner) {
+            offset = POLY_INLINE_MAX_ALIGN
+            maxAlign = POLY_INLINE_MAX_ALIGN
+        }
+        const fend = fieldSpan(c, oit)
+        for f in oit.fieldStart..fend {
+            const ft = c.fields[f].tyId
+            const fa = naturalAlignOf(c, ft, depth + 1)
+            const fs = naturalSizeOf(c, ft, depth + 1)
+            offset = alignUpSema(offset, fa) + fs
+            if fa > maxAlign {
+                maxAlign = fa
+            }
+        }
+        if oit.explicitAlign > maxAlign {
+            maxAlign = oit.explicitAlign
+        }
+        return alignUpSema(offset, maxAlign)
+    }
+    return 0
+}
+
+export func needsVptrHeaderSema(c: BCtx, itemIdx: u32): bool {
+    let cur = itemIdx
+    let hops: usize = 0
+    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+        const it = c.items[cur.toUsize()]
+        if (it.classMods & MOD_THIN) != 0 || it.vtableSlotCount != 0 {
+            return true
+        }
+        cur = it.superItemIdx
+        hops += 1
+    }
+    return false
+}
+export func projFieldBit(c: BCtx, ownerIdx: u32, member: u32): u64 {
+    if ownerIdx == NO_ITEM || member == 0 {
+        return 0
+    }
+    let fidx = thisFieldIndexOf(c, ownerIdx, member)
+    if fidx == NO_ITEM || fidx >= 64 {
+        return 0
+    }
+    return 1.toU64() << fidx.toU64()
+}
+
+export func rootIsMutPtr(c: BCtx, sym: u32): bool {
+    if sym == 0 {
+        return false
+    }
+    let slot = findLocal(c, sym)
+    if slot >= c.localTop {
+        return false
+    }
+    let n = poolGet(c, c.locals.asSlice()[slot].tyId)
+    return n.kind == TyKind.Ptr && n.isMut
+}

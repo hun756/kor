@@ -1,0 +1,235 @@
+@profile(.native)
+module app.loader_top
+
+import sys.rt {
+    Str,
+    ENV_VALUE_CAP,
+    blake3Digest,
+    cpuCount,
+    envCopy,
+    envIsSet,
+    kor_rt_trap_at,
+    kor_rt_write_stderr,
+    nowMs,
+    print,
+    println,
+    printI32
+}
+import sys.fs {
+    ByteBuf,
+    fileExists,
+    isDir,
+    listKrFiles,
+    makeDirs,
+    readFile,
+    writeFile
+}
+import sys.sync { Atomic, Ordering, Thread }
+import std.list { List }
+import std.interner { Interner }
+import std.map { SymMap }
+import std.string { String }
+import std.str { StrBuf, startsWith, strEq }
+import std.path { join, normalize }
+import hir.lower { lowerToHir }
+import hir.types { HirItemKind }
+import ws.manifest { WsManifest, parseWorkspace, globMatch }
+import ws.pkg { PkgManifest, parsePackage }
+import sema.model { SemaProgram }
+import sema.ty { TY_NONE, TY_UNKNOWN, TyKind }
+import sema.scan_extra { ingestModule, ingestModulePre, scanCallTokens }
+import sema.check_top { checkWorkspace }
+import sema.body { checkLockRankCalls, checkModuleBodies }
+import sema.effects {
+    runFxGates,
+    fxCaptureModuleDecls,
+    fxCaptureModuleBodies,
+    fxComputeInferred,
+    pkgCeilEffOf,
+    pkgCeilPropOf,
+    FXF_TRUSTED,
+    effNameOfBit
+}
+import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
+import sema.diag {
+    DiagKind,
+    SemaDiag,
+    diagCode,
+    diagMessage
+}
+import query.db { FileId, QueryDb }
+import syntax.kind {
+    NodeKind,
+    SyntaxNode,
+    TokKind,
+    Token
+}
+import syntax.parser { parseFileInto }
+import syntax.tree { verifyLosslessTokens }
+import query.cache {
+    KriCache,
+    KriFileRec,
+    kriDecode,
+    kriEncode,
+    kriFindFile,
+    kriHashEq,
+    kriSrcHash
+}
+import kir.types { KirModule }
+import kir.ctx { ModView }
+import kir.lower_body { beginWorkspaceKir, finishWorkspaceKir, hasUnloweredMonoMethods }
+import kir.lower_meta {
+    lowerWorkspaceModule,
+    lowerWorkspaceMonoModule,
+    moduleHasUnloweredMono,
+    trackWorkspaceMetaConsts
+}
+import kir.encode_extra { encodeKbc3 }
+import kir.opt { optimizeKirModule }
+import kir.opt_release { releaseOptimizeKirModule }
+import bind.kabi { buildKabiModel }
+import bind.thunk { genThunkSource, kabiModelHasExports }
+import app.audit { auditExecute }
+import app.loader {
+    pkgPathIn,
+    buildPkgGraph,
+    PKG_DIAG_CAP,
+    PKG_LIST_MIN_CAP,
+    readIfExists
+}
+import app.loader_emit { checkWithOverlays }
+import app.loader_extra {
+    runPkgLock,
+    pkgFindByName,
+    pkgCeilingsText,
+    pkgSourceBlake3,
+    pkgEffectsText,
+    pkgParseLock,
+    pkgEntryPathFor
+}
+import app.loader_cache { newOverlaySet }
+
+export func runPkgVerify(dir: Str): i32 ! Alloc + Fs + Io {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    const rootNorm = normalize(dir)
+    const rootDir = rootNorm.asStr()
+    let lockPath = StrBuf.new()
+    defer {
+        (move lockPath).free()
+    }
+    pkgPathIn(rootDir, "kor.lock", inout lockPath)
+    if !fileExists(lockPath.asStr()) {
+        println("KOR1_PKG_VERIFY_MISSING")
+        return 1
+    }
+    const lockBuf = readIfExists(lockPath.asStr())
+    defer {
+        (move lockBuf).free()
+    }
+    let lockNames = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockNames).free()
+    }
+    let lockHashes = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockHashes).free()
+    }
+    let lockCeils = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockCeils).free()
+    }
+    let lockEffs = List<u32>.withCapacity(PKG_LIST_MIN_CAP)
+    defer {
+        (move lockEffs).free()
+    }
+    let diags = List<SemaDiag>.withCapacity(PKG_DIAG_CAP)
+    defer {
+        (move diags).free()
+    }
+    let graph = buildPkgGraph(rootDir, inout interner, inout diags)
+    defer {
+        (move graph).free()
+    }
+    if !graph.present || diags.len() > 0 || graph.errorCount > 0 {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    pkgParseLock(lockBuf.asSlice(), inout lockNames, inout lockHashes, inout lockCeils, inout lockEffs, inout interner)
+    if lockNames.len() != graph.names.len() {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    const entryPath = pkgEntryPathFor(rootDir, inout interner)
+    if !fileExists(entryPath.asStr()) {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let db = QueryDb.new()
+    let overlays = newOverlaySet()
+    defer {
+        (move overlays).free()
+    }
+    const checkDiags = checkWithOverlays(entryPath.asStr(), overlays, inout prog, inout db, inout interner)
+    defer {
+        (move checkDiags).free()
+    }
+    if checkDiags.len() > 0 {
+        println("KOR1_PKG_VERIFY_FAIL")
+        return 1
+    }
+    const inferred = fxComputeInferred(prog)
+    defer {
+        (move inferred).free()
+    }
+    for gi in 0..graph.names.len() {
+        const nameSym = graph.names.asSlice()[gi]
+        const li = pkgFindByName(lockNames, nameSym)
+        if li < 0 {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const lix = li.toUsize()
+        const depDir = interner.resolve(graph.dirs.asSlice()[gi])
+        const freshHex = pkgSourceBlake3(depDir)
+        if !strEq(freshHex.asStr(), interner.resolve(lockHashes.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const freshCeil = pkgCeilingsText(graph, gi, inout interner)
+        if !strEq(freshCeil.asStr(), interner.resolve(lockCeils.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+        const freshEff = pkgEffectsText(prog, inout interner, nameSym, inferred)
+        if !strEq(freshEff.asStr(), interner.resolve(lockEffs.asSlice()[lix])) {
+            println("KOR1_PKG_VERIFY_FAIL")
+            return 1
+        }
+    }
+    println("KOR1_PKG_VERIFY_OK")
+    return 0
+}
+
+export func runPkgArgs(args: Str[]): i32 ! Alloc + Fs + Io {
+    if args.len < 4 {
+        println("KOR1_PKG_USAGE")
+        return 2
+    }
+    const sub = args[2]
+    const dir = args[3]
+    return switch sub {
+        "lock" => runPkgLock(dir)
+        "verify" => runPkgVerify(dir)
+        _ => {
+            println("KOR1_PKG_USAGE")
+            return 2
+        }
+    }
+}

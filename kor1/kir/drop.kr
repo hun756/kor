@@ -2,13 +2,14 @@
 module kir.drop
 
 import hir.types { HirItemKind, ISO_LOCK_SYM, MOD_ISOLATED }
-
 import kir.ctx {
     EVal,
     LCtx,
     NO_ITEM,
     NO_SLOT,
-    NO_VAL,
+    NO_VAL
+}
+import kir.ctx_eval {
     bindFind,
     bindRestore,
     bindScope,
@@ -16,69 +17,68 @@ import kir.ctx {
     enumVariantBase,
     enumVariantFieldCount,
     externSigOf,
+    listPut,
+    scalarOf
+}
+import kir.ctx_types {
     fieldIndexByName,
     fieldTypeAt,
     lambdaOf,
-    listPut,
     loopTop,
-    methodItemOf,
     pointeeOf,
-    scalarOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
     slotAuxOf,
     slotP,
     thisOf,
-    typeTagOf,
     u8Of,
     usizeOf,
     valE,
     valueType,
-    voidOf,
+    voidOf
 }
-
 import kir.emit {
     allocSlotIdx,
+    constBool,
+    internPtr,
+    valOf
+}
+import kir.emit_inst {
     beginStateRegion,
+    castPtr,
+    constInt,
+    endRegion,
+    gammaVoid,
+    optionIsSome,
+    optionUnwrap,
+    setResults2
+}
+import kir.emit_mem {
     binOp,
     boolAnd,
     callExtern,
     callRet,
-    castPtr,
-    cmpOp,
+    cmpOp
+}
+import kir.emit_ops {
     coerce,
-    constBool,
-    constInt,
     elemPtr,
-    endRegion,
+    memStore,
+    slotPtrFor
+}
+import kir.emit_flow {
     fieldPtr,
     fieldPtrRaw,
-    gammaVoid,
     internFnSig,
-    internPtr,
     loadSlotIdx,
-    memLoad,
-    memStore,
-    optionIsSome,
-    optionUnwrap,
-    setResults2,
-    slotPtrFor,
-    storeSlotIdx,
-    thetaState,
-    valOf,
+    memLoad
 }
-
-import kir.mono {
-    NONE_MONO,
-    substTy,
-}
-
-import kir.tymap {
-    applySubst,
-    ensureMonoMethod,
-    ensureMonoType,
-    structTyOf,
-    valueTyKir,
-}
-
+import kir.emit_str { storeSlotIdx, thetaState }
+import kir.mono { NONE_MONO, substTy }
+import kir.tymap { applySubst, structTyOf, valueTyKir }
+import kir.tymap_types { ensureMonoMethod, ensureMonoType }
 import kir.types {
     KCC_C,
     KOP_CMP_EQ,
@@ -88,20 +88,16 @@ import kir.types {
     KOP_SUB_WRAP,
     KTY_U64,
     KirModule,
-    NONE_INDEX,
+    NONE_INDEX
 }
-
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_NONE,
     TyId,
-    namedTy,
+    namedTy
 }
-
 import std.interner { Interner }
-
 import std.list { List }
-
 import std.str { strEq }
 
 // ------------------------------------------------------------------ owned lifecycle
@@ -111,11 +107,11 @@ import std.str { strEq }
 func hasDropLikeKir(c: LCtx, itemIdx: u32, destroySym: u32): bool {
     let cur: u32 = itemIdx
     let hops: usize = 0
-    while cur != NO_ITEM && cur.toUsize() < c.items.len && hops < 64 {
+    while cur != NO_ITEM && cur.toUsize() < c.module.items.len && hops < 64 {
         if methodItemOf(c, cur, destroySym) != NO_ITEM {
             return true
         }
-        cur = c.items[cur.toUsize()].superItemIdx
+        cur = c.module.items[cur.toUsize()].superItemIdx
         hops += 1
     }
     return false
@@ -131,13 +127,13 @@ export func isOwnedTyId(inout m: KirModule, inout c: LCtx, inout interner: Inter
 export func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool ! Alloc {
     // Sprint 56 perf: depth-0 queries outside an active generic substitution
     // are pure in (id, program), so memoize them (tag 0xE0000000 in nameMemo).
-    if depth == 0 && c.activeSubst.len() == 0 && id < 0x20000000 {
+    if depth == 0 && c.types.activeSubst.len() == 0 && id < 0x20000000 {
         const dkey = 0xE0000000 | id
-        if const hit = c.meta.nameMemo.get(dkey) {
+        if const hit = c.caches.nameMemo.get(dkey) {
             return hit == 1
         }
         const r = needsDropTyIdCore(inout m, inout c, inout interner, id, depth)
-        const _dci = c.meta.nameMemo.insert(dkey, if r {
+        const _dci = c.caches.nameMemo.insert(dkey, if r {
                 1
             } else {
                 2
@@ -152,20 +148,20 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
         return false
     }
     const sub = applySubst(inout c, id)
-    const n = c.pool.get(sub)
+    const n = c.types.pool.get(sub)
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const idx = n.data.toUsize()
-        if idx >= c.items.len {
+        if idx >= c.module.items.len {
             return false
         }
-        const it = c.items[idx]
+        const it = c.module.items[idx]
         if it.kind == HirItemKind.Class {
             let destroySym: u32 = 0
-            if const dhit = c.meta.nameMemo.get(0xFFFFFFFF) {
+            if const dhit = c.caches.nameMemo.get(0xFFFFFFFF) {
                 destroySym = dhit
             } else {
                 destroySym = interner.intern("__destroy")
-                const _di = c.meta.nameMemo.insert(0xFFFFFFFF, destroySym)
+                const _di = c.caches.nameMemo.insert(0xFFFFFFFF, destroySym)
             }
             if hasDropLikeKir(c, n.data, destroySym) {
                 return true
@@ -178,18 +174,18 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
                 (move gargs).free()
             }
             if n.kind == .GenericApp {
-                const argc = c.pool.genericArgCount(sub)
+                const argc = c.types.pool.genericArgCount(sub)
                 for gi in 0..argc {
-                    gargs.push(c.pool.genericArgAt(sub, gi))
+                    gargs.push(c.types.pool.genericArgAt(sub, gi))
                 }
             }
-            const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
-                c.sfields.len
+            const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+                c.module.sfields.len
             } else {
                 it.fieldStart + it.fieldCount
             }
             for f in it.fieldStart..fend {
-                const fty = dropFieldTy(inout c, c.sfields[f].tyId, gargs.asSlice())
+                const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
                 if needsDropTyId(inout m, inout c, inout interner, fty, depth + 1) {
                     return true
                 }
@@ -197,13 +193,13 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
             return false
         }
         if it.kind == HirItemKind.SealedStruct {
-            const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
-                c.sfields.len
+            const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+                c.module.sfields.len
             } else {
                 it.fieldStart + it.fieldCount
             }
             for f in it.fieldStart..fend {
-                if c.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.sfields[f].tyId, depth + 1) {
+                if c.module.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
                     return true
                 }
             }
@@ -213,20 +209,20 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
     }
     if n.kind == .Enum {
         const idx = n.data.toUsize()
-        if idx >= c.items.len {
+        if idx >= c.module.items.len {
             return false
         }
-        const it = c.items[idx]
+        const it = c.module.items[idx]
         if it.kind != HirItemKind.SealedStruct {
             return false
         }
-        const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
-            c.sfields.len
+        const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
         } else {
             it.fieldStart + it.fieldCount
         }
         for f in it.fieldStart..fend {
-            if c.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.sfields[f].tyId, depth + 1) {
+            if c.module.sfields[f].nameSym == 0 && needsDropTyId(inout m, inout c, inout interner, c.module.sfields[f].tyId, depth + 1) {
                 return true
             }
         }
@@ -240,12 +236,12 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
     }
     if n.kind == .Closure {
         let cid = n.data.toUsize()
-        if cid < c.clo.cloCapCount.len {
-            let cstart = c.clo.cloCapStart[cid]
-            let ccount = c.clo.cloCapCount[cid]
+        if cid < c.poly.cloCapCount.len {
+            let cstart = c.poly.cloCapStart[cid]
+            let ccount = c.poly.cloCapCount[cid]
             for ci in 0..ccount {
                 let capIdx = cstart + ci
-                if capIdx < c.clo.cloCapTy.len && needsDropTyId(inout m, inout c, inout interner, c.clo.cloCapTy[capIdx], depth + 1) {
+                if capIdx < c.poly.cloCapTy.len && needsDropTyId(inout m, inout c, inout interner, c.poly.cloCapTy[capIdx], depth + 1) {
                     return true
                 }
             }
@@ -364,13 +360,13 @@ func emitIsoMutexFree(
             (move ps).free()
         }
         ps.push(scalarOf(c, KTY_U64))
-        ps.push(c.kState)
+        ps.push(c.types.kState)
         let rs = List<u32>.new()
         defer {
             (move rs).free()
         }
         rs.push(voidOf(c))
-        rs.push(c.kState)
+        rs.push(c.types.kState)
         let sig = internFnSig(inout m, ps, rs)
         idx = m.externIntern(nameSym, sig, KCC_C)
     }
@@ -382,7 +378,7 @@ func emitIsoMutexFree(
         (move args).free()
     }
     args.push(handle)
-    args.push(c.state)
+    args.push(c.flow.state)
     const sig = externSigOf(m, idx)
     const _rv = callExtern(inout m, inout c, idx, args, sig)
 }
@@ -391,7 +387,7 @@ func dropFieldTy(inout c: LCtx, declTy: TyId, subst: TyId[]): TyId ! Alloc {
     if subst.len == 0 {
         return declTy
     }
-    return substTy(declTy, subst, inout c.pool)
+    return substTy(declTy, subst, inout c.types.pool)
 }
 
 func emitDropMethod(
@@ -419,7 +415,7 @@ func emitDropMethod(
         )
     }
     const lam = if mono != NONE_MONO {
-        c.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+        c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
     } else {
         lambdaOf(c, mit)
     }
@@ -431,15 +427,15 @@ func emitDropMethod(
         (move vals).free()
     }
     vals.push(ptr)
-    vals.push(c.state)
+    vals.push(c.flow.state)
     const node = callRet(inout m, inout c, lam, vals, voidOf(c))
-    c.state = valOf(inout m, node, 1)
+    c.flow.state = valOf(inout m, node, 1)
 }
 
 func inlinePolyImplMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
     let any = false
-    for i in 0..c.items.len {
-        const im = c.items[i]
+    for i in 0..c.module.items.len {
+        const im = c.module.items[i]
         if im.ownerItemIdx == ifaceItem && im.kind == HirItemKind.Func {
             any = true
             if methodItemOf(c, concreteItem, im.nameSym) == NO_ITEM {
@@ -464,10 +460,10 @@ export func emitInlinePolyDropFrom(
 ) ! Alloc {
     let cand: u32 = NO_ITEM
     let i = startIdx.toUsize()
-    while i < c.items.len {
-        const it = c.items[i]
+    while i < c.module.items.len {
+        const it = c.module.items[i]
         if (it.kind == HirItemKind.Class || it.kind == HirItemKind.SealedStruct) && inlinePolyImplMatches(c, i.toU32(), ifaceItem) {
-            const cty = c.pool.intern(namedTy(.Aggregate, i.toU32()))
+            const cty = c.types.pool.intern(namedTy(.Aggregate, i.toU32()))
             if needsDropTyId(inout m, inout c, inout interner, cty, depth + 1) {
                 cand = i.toU32()
                 break
@@ -485,10 +481,10 @@ export func emitInlinePolyDropFrom(
         tagVal,
         constInt(inout m, inout c, tagTy, (cand + 1).toU64(), 0)
     )
-    const st0 = c.state
+    const st0 = c.flow.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
-    const ctyThen = c.pool.intern(namedTy(.Aggregate, cand))
+    const ctyThen = c.types.pool.intern(namedTy(.Aggregate, cand))
     const cstruct = structTyOf(inout m, inout c, cand)
     if cstruct != NO_TY {
         const castP = castPtr(inout m, inout c, ptr, internPtr(inout m, cstruct, true))
@@ -497,10 +493,10 @@ export func emitInlinePolyDropFrom(
             memStore(inout m, inout c, tagPtr, constInt(inout m, inout c, tagTy, 0, 0))
         }
     }
-    setResults2(inout m, thenReg, c.voidVal, c.state)
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitInlinePolyDropFrom(
         inout m,
@@ -514,12 +510,12 @@ export func emitInlinePolyDropFrom(
         cand + 1,
         depth
     )
-    setResults2(inout m, elseReg, c.voidVal, c.state)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
-    c.state = valOf(inout m, g, 1)
+    c.flow.state = valOf(inout m, g, 1)
 }
 
 // Sprint 52: drop every element of a contiguous `PolyList<T>` slot array
@@ -538,18 +534,18 @@ export func emitPolyListDropElements(
         return
     }
     const sub = applySubst(inout c, itemTy)
-    const n = c.pool.get(sub)
-    if n.kind != .GenericApp || n.data.toUsize() >= c.items.len {
+    const n = c.types.pool.get(sub)
+    if n.kind != .GenericApp || n.data.toUsize() >= c.module.items.len {
         return
     }
-    if !strEq(interner.resolve(c.items[n.data.toUsize()].nameSym), "PolyList") {
+    if !strEq(interner.resolve(c.module.items[n.data.toUsize()].nameSym), "PolyList") {
         return
     }
-    if c.pool.genericArgCount(sub) < 1 {
+    if c.types.pool.genericArgCount(sub) < 1 {
         return
     }
-    const polyArg = c.pool.genericArgAt(sub, 0)
-    const pn = c.pool.get(polyArg)
+    const polyArg = c.types.pool.genericArgAt(sub, 0)
+    const pn = c.types.pool.get(polyArg)
     if pn.kind != .Poly || pn.inlineCap == 0 {
         return
     }
@@ -579,13 +575,13 @@ export func emitPolyListDropElements(
     }
     const idxSlot = allocSlotIdx(inout m, inout c, 0, ut)
     storeSlotIdx(inout m, inout c, idxSlot, countV)
-    const baseState = c.state
+    const baseState = c.flow.state
     const bodyReg = beginStateRegion(inout m, inout c)
     const idxV = loadSlotIdx(inout m, inout c, idxSlot)
     const zeroU = constInt(inout m, inout c, ut, 0, 0)
     const oneU = constInt(inout m, inout c, ut, 1, 0)
     const cond = cmpOp(inout m, inout c, KOP_CMP_SLT, zeroU, idxV)
-    const st0 = c.state
+    const st0 = c.flow.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
     const idxNext = binOp(inout m, inout c, KOP_SUB_WRAP, idxV, oneU, ut)
@@ -610,21 +606,21 @@ export func emitPolyListDropElements(
             )
         }
     }
-    setResults2(inout m, thenReg, c.voidVal, c.state)
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
-    setResults2(inout m, elseReg, c.voidVal, c.state)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
-    c.state = valOf(inout m, g, 1)
-    setResults2(inout m, bodyReg, c.state, cond)
+    c.flow.state = valOf(inout m, g, 1)
+    setResults2(inout m, bodyReg, c.flow.state, cond)
     endRegion(inout c)
     const th = thetaState(inout m, inout c, baseState, bodyReg, 1)
-    c.state = valOf(inout m, th, 0)
+    c.flow.state = valOf(inout m, th, 0)
     const zeroC = coerce(inout m, inout c, valE(ut, constInt(inout m, inout c, ut, 0, 0)), countFTy)
     memStore(inout m, inout c, countFp, zeroC)
 }
@@ -644,22 +640,22 @@ export func emitDropValue(
         return
     }
     const sub = applySubst(inout c, id)
-    const n = c.pool.get(sub)
+    const n = c.types.pool.get(sub)
     if n.kind == .Closure {
         let cid = n.data.toUsize()
         let envPtrTy = valueTyKir(inout m, inout c, id, 0)
         let envPtr = memLoad(inout m, inout c, ptr, envPtrTy)
-        if cid < c.clo.cloCapCount.len {
-            let cstart = c.clo.cloCapStart[cid]
-            let ccount = c.clo.cloCapCount[cid]
+        if cid < c.poly.cloCapCount.len {
+            let cstart = c.poly.cloCapStart[cid]
+            let ccount = c.poly.cloCapCount[cid]
             let ci = ccount
             while ci > 0 {
                 ci -= 1
                 let capIdx = cstart + ci
-                if capIdx < c.clo.cloCapTy.len {
-                    let capTy = c.clo.cloCapTy[capIdx]
-                    let capMode = if capIdx < c.clo.cloCapMode.len {
-                        c.clo.cloCapMode[capIdx]
+                if capIdx < c.poly.cloCapTy.len {
+                    let capTy = c.poly.cloCapTy[capIdx]
+                    let capMode = if capIdx < c.poly.cloCapMode.len {
+                        c.poly.cloCapMode[capIdx]
                     } else {
                         0
                     }
@@ -697,10 +693,10 @@ export func emitDropValue(
     }
     if n.kind == .Aggregate || n.kind == .GenericApp {
         const item = n.data
-        if item.toUsize() >= c.items.len {
+        if item.toUsize() >= c.module.items.len {
             return
         }
-        if n.kind == .GenericApp && strEq(interner.resolve(c.items[item.toUsize()].nameSym), "PolyList") {
+        if n.kind == .GenericApp && strEq(interner.resolve(c.module.items[item.toUsize()].nameSym), "PolyList") {
             emitPolyListDropElements(inout m, inout c, inout interner, ptr, sub, depth + 1)
         }
         let gargs = List<TyId>.new()
@@ -709,9 +705,9 @@ export func emitDropValue(
         }
         let ownerMono = NONE_MONO
         if n.kind == .GenericApp {
-            const count = c.pool.genericArgCount(sub)
+            const count = c.types.pool.genericArgCount(sub)
             for i in 0..count {
-                gargs.push(c.pool.genericArgAt(sub, i))
+                gargs.push(c.types.pool.genericArgAt(sub, i))
             }
             ownerMono = ensureMonoType(
                 inout m,
@@ -721,7 +717,7 @@ export func emitDropValue(
                 inout interner
             )
         }
-        const itemKind = c.items[item.toUsize()].kind
+        const itemKind = c.module.items[item.toUsize()].kind
         if itemKind == HirItemKind.SealedStruct {
             emitSealedDrop(
                 inout m,
@@ -738,7 +734,7 @@ export func emitDropValue(
         if itemKind == HirItemKind.Class {
             let dItem: u32 = item
             let dHops: usize = 0
-            while dItem != NO_ITEM && dItem.toUsize() < c.items.len && dHops < 64 {
+            while dItem != NO_ITEM && dItem.toUsize() < c.module.items.len && dHops < 64 {
                 let dMono = if dItem == item {
                     ownerMono
                 } else {
@@ -763,21 +759,21 @@ export func emitDropValue(
                     gargs.asSlice(),
                     curPtr
                 )
-                dItem = c.items[dItem.toUsize()].superItemIdx
+                dItem = c.module.items[dItem.toUsize()].superItemIdx
                 dHops += 1
             }
         }
         // Sprint 41: free the hidden actor mutex of an isolated class
         // after the user destroy chain, before field drops.
-        if itemKind == HirItemKind.Class && (c.items[item.toUsize()].classMods & MOD_ISOLATED) != 0 {
-            let isoIt = c.items[item.toUsize()]
-            let isoEnd = if isoIt.fieldStart + isoIt.fieldCount > c.sfields.len {
-                c.sfields.len
+        if itemKind == HirItemKind.Class && (c.module.items[item.toUsize()].classMods & MOD_ISOLATED) != 0 {
+            let isoIt = c.module.items[item.toUsize()]
+            let isoEnd = if isoIt.fieldStart + isoIt.fieldCount > c.module.sfields.len {
+                c.module.sfields.len
             } else {
                 isoIt.fieldStart + isoIt.fieldCount
             }
             for fIso in isoIt.fieldStart..isoEnd {
-                if c.sfields[fIso].nameSym == ISO_LOCK_SYM {
+                if c.module.sfields[fIso].nameSym == ISO_LOCK_SYM {
                     let fpIso = fieldPtr(inout m, inout c, ptr, (fIso - isoIt.fieldStart).toU32(), true)
                     if fpIso != NO_VAL {
                         let hvIso = memLoad(inout m, inout c, fpIso, scalarOf(c, KTY_U64))
@@ -787,16 +783,16 @@ export func emitDropValue(
                 }
             }
         }
-        const it = c.items[item.toUsize()]
-        const fend = if it.fieldStart + it.fieldCount > c.sfields.len {
-            c.sfields.len
+        const it = c.module.items[item.toUsize()]
+        const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
         } else {
             it.fieldStart + it.fieldCount
         }
         let f = fend
         while f > it.fieldStart {
             f -= 1
-            const fdecl = c.sfields[f].tyId
+            const fdecl = c.module.sfields[f].tyId
             const fty = dropFieldTy(inout c, fdecl, gargs.asSlice())
             if isOwnedTyId(inout m, inout c, inout interner, fty) {
                 const fp = fieldPtr(
@@ -813,7 +809,7 @@ export func emitDropValue(
     }
     if n.kind == .Enum {
         const item = n.data
-        if item.toUsize() < c.items.len && c.items[item.toUsize()].kind == HirItemKind.SealedStruct {
+        if item.toUsize() < c.module.items.len && c.module.items[item.toUsize()].kind == HirItemKind.SealedStruct {
             let emptyArgs = List<TyId>.new()
             defer {
                 (move emptyArgs).free()
@@ -845,22 +841,22 @@ export func emitDropValue(
         const optKirTy = valueTyKir(inout m, inout c, id, 0)
         const optVal = memLoad(inout m, inout c, ptr, optKirTy)
         const isSome = optionIsSome(inout m, inout c, optVal)
-        const st0 = c.state
+        const st0 = c.flow.state
         const scope = bindScope(c)
         const thenReg = beginStateRegion(inout m, inout c)
         const payloadPtr = optionUnwrap(inout m, inout c, optVal)
         emitDropValue(inout m, inout c, inout interner, payloadPtr, n.inner, depth + 1, false)
-        setResults2(inout m, thenReg, c.voidVal, c.state)
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
-        c.state = st0
+        c.flow.state = st0
         const elseReg = beginStateRegion(inout m, inout c)
-        setResults2(inout m, elseReg, c.voidVal, c.state)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
         bindRestore(inout c, scope)
         endRegion(inout c)
-        c.state = st0
+        c.flow.state = st0
         const g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
-        c.state = valOf(inout m, g, 1)
+        c.flow.state = valOf(inout m, g, 1)
         return
     }
     if n.kind == .Array {
@@ -937,11 +933,11 @@ func emitSealedFrom(
     args: TyId[],
     depth: u32
 ) ! Alloc {
-    const it = c.items[item.toUsize()]
+    const it = c.module.items[item.toUsize()]
     let seen: u32 = 0
     let found = false
     for f in it.fieldStart..fieldSpanEnd(c, item) {
-        if c.sfields[f].nameSym != 0 {
+        if c.module.sfields[f].nameSym != 0 {
             if seen == vi {
                 found = true
                 break
@@ -986,7 +982,7 @@ func emitSealedFrom(
         tagVal,
         constInt(inout m, inout c, tagTy, vi.toU64(), 0)
     )
-    const st0 = c.state
+    const st0 = c.flow.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
     let rp = count
@@ -1004,10 +1000,10 @@ func emitSealedFrom(
             emitDropValue(inout m, inout c, inout interner, fp, fty, depth + 1, true)
         }
     }
-    setResults2(inout m, thenReg, c.voidVal, c.state)
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
     emitSealedFrom(
         inout m,
@@ -1021,31 +1017,31 @@ func emitSealedFrom(
         args,
         depth
     )
-    setResults2(inout m, elseReg, c.voidVal, c.state)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
-    c.state = valOf(inout m, g, 1)
+    c.flow.state = valOf(inout m, g, 1)
 }
 
 func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
-    const it = c.items[itemIdx.toUsize()]
+    const it = c.module.items[itemIdx.toUsize()]
     const end = it.fieldStart + it.fieldCount
-    return if end > c.sfields.len {
-        c.sfields.len
+    return if end > c.module.sfields.len {
+        c.module.sfields.len
     } else {
         end
     }
 }
 
 func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
-    const it = c.items[itemIdx.toUsize()]
+    const it = c.module.items[itemIdx.toUsize()]
     let seen: u32 = 0
     let inVar = false
     let unnamed: u32 = 0
     for f in it.fieldStart..fieldSpanEnd(c, itemIdx) {
-        const fld = c.sfields[f]
+        const fld = c.module.sfields[f]
         if fld.nameSym != 0 {
             if inVar {
                 break
@@ -1081,7 +1077,7 @@ export func emitConditionalDrop(
     // on the provably-armed fast path.
     let effTy = ty
     const subTy = applySubst(inout c, ty)
-    const tn = c.pool.get(subTy)
+    const tn = c.types.pool.get(subTy)
     let optLocal = false
     if tn.kind == .Option {
         optLocal = true
@@ -1104,7 +1100,7 @@ export func emitConditionalDrop(
         const tagVal = memLoad(inout m, inout c, slotPtrFor(inout m, inout c, slot), boolOf(c))
         on = boolAnd(inout m, inout c, onFlag, tagVal)
     }
-    const st0 = c.state
+    const st0 = c.flow.state
     const scope = bindScope(c)
     const thenReg = beginStateRegion(inout m, inout c)
     let effPtr = slotPtrFor(inout m, inout c, slot)
@@ -1113,17 +1109,17 @@ export func emitConditionalDrop(
         effPtr = memLoad(inout m, inout c, slotAuxOf(c, slot), innerKirTy)
     }
     emitDropValue(inout m, inout c, inout interner, effPtr, effTy, 0, false)
-    setResults2(inout m, thenReg, c.voidVal, c.state)
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const elseReg = beginStateRegion(inout m, inout c)
-    setResults2(inout m, elseReg, c.voidVal, c.state)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
     bindRestore(inout c, scope)
     endRegion(inout c)
-    c.state = st0
+    c.flow.state = st0
     const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
-    c.state = valOf(inout m, g, 1)
+    c.flow.state = valOf(inout m, g, 1)
 }
 
 export func emitOwnedDropsFrom(

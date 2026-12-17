@@ -1,0 +1,607 @@
+@profile(.native)
+module app.selftest_core
+
+import sys.rt {
+    Str,
+    print,
+    println,
+    printI32,
+    blake3Digest,
+    envIsSet
+}
+import sys.fs {
+    ByteBuf,
+    fileExists,
+    FsErr,
+    isDir,
+    listKrFiles,
+    readFile,
+    writeFile
+}
+import sys.backend {
+    JitOutcome,
+    aotBuildKbcBytes,
+    jitRunKbcBytes,
+    verifyKbcBytes
+}
+import std.list { List }
+import std.interner { Interner }
+import std.str { strEq }
+import std.fmt { StrBuf }
+import std.map { SymMap }
+import syntax.kind { NO_NODE, NodeKind }
+import syntax.parser { parseFile }
+import syntax.tree {
+    SyntaxTree,
+    findChildKind,
+    firstChildOf,
+    verifyLossless,
+    verifyTreeInvariants
+}
+import syntax.ast_gen {
+    AstView,
+    BinaryExprAst,
+    FieldExprAst,
+    nodeText,
+    tokText
+}
+import syntax.ast {
+    IdentExprAst,
+    LiteralExprAst,
+    binaryOpTok,
+    isGhostField
+}
+import hir.types { HirItem, HirModule }
+import hir.lower { lowerToHir }
+import ws.manifest { parseWorkspace }
+import sema.diag {
+    DiagKind,
+    DiagSpan,
+    LineCol,
+    SemaDiag,
+    diagCode,
+    diagMessage,
+    inferSpanLen,
+    lineColOf,
+    offsetToLineCol,
+    renderRichDiag
+}
+import sema.model { SemaProgram }
+import sema.scan_extra { ingestModule }
+import sema.check_top { checkWorkspace }
+import sema.body { checkModuleBodies }
+import kir.types { KOP_CALL_INDIRECT, KOP_MEM_COPY, KirModule }
+import kir.lower_meta { lowerProgramToKir }
+import kir.ctx { ModView }
+import kir.encode { B3Cv }
+import kir.encode_ops { b3Hash }
+import kir.encode_kbc { encodeKbc2 }
+import kir.encode_extra { encodeKbc3 }
+import kir.opt { optimizeKirModule }
+import lsp.json {
+    JsonDoc,
+    jArrAt,
+    jArrLen,
+    jGet,
+    jInt,
+    jStr,
+    jsonParse,
+    jsonPushEscapedStr,
+    newJsonDoc
+}
+import lsp.server_extra { runDaemonWorker, runLspStdio }
+import fmt.format { formatSource }
+import app.loader_db { ingestDbFile }
+import app.loader_extra { runAndCheck, runBodyCheckSingle, runAuditCommand }
+import app.loader_top { runPkgArgs }
+import app.loader_cache {
+    emitWorkspaceBytes,
+    emitWorkspaceFile,
+    emitWorkspaceFileLib,
+    emitWorkspaceFileTest
+}
+import bind.run { runBindArgs }
+import app.context { runContextCommand }
+import app.doc { runDocArgs }
+import app.lsp_snapshot { runLspSnapshotArgs }
+import query.db { QueryDb }
+
+// Stage-0 writes an all-ones ceiling into the KBC2 CAP_MANIFEST (`kor ir emit`
+// passes u64::MAX). A pure scalar module carries capMask 0, so verify_module
+// accepts any ceiling; matching u64::MAX keeps kor1 bytes equal to the Rust
+// reference and immune to later capability bits.
+export meta const KBC_ALLOW_ALL_CAPS: u64 = 0xFFFFFFFFFFFFFFFF
+
+export func countDiag(diags: List<SemaDiag>, kind: DiagKind): i32 {
+    const sl = diags.asSlice()
+    let count: i32 = 0
+    for i in 0..sl.len {
+        if sl[i].kind == kind {
+            count += 1
+        }
+    }
+    return count
+}
+
+export func runSemaCase(
+    wsSrc: Str,
+    srcA: Str,
+    srcB: Str,
+    countAll: bool,
+    target: DiagKind,
+    inout interner: Interner
+): i32 ! Alloc {
+    const ws = parseWorkspace(wsSrc, inout interner)
+    defer {
+        (move ws).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    let pending = List<u32>.withCapacity(4)
+    defer {
+        (move pending).free()
+    }
+    let seen = SymMap<u32>.new()
+    defer {
+        (move seen).free()
+    }
+    let parseDiags = List<SemaDiag>.withCapacity(4)
+    defer {
+        (move parseDiags).free()
+    }
+    let db = QueryDb.new()
+    const fidA = db.parseFileInto("<a>", srcA, inout interner)
+    if ingestDbFile(
+        inout prog,
+        inout db,
+        fidA,
+        inout interner,
+        inout pending,
+        inout seen,
+        inout parseDiags
+    ) != 0 {
+        return -1
+    }
+    const fidB = db.parseFileInto("<b>", srcB, inout interner)
+    if ingestDbFile(
+        inout prog,
+        inout db,
+        fidB,
+        inout interner,
+        inout pending,
+        inout seen,
+        inout parseDiags
+    ) != 0 {
+        return -2
+    }
+    const diags = checkWorkspace(inout prog, ws, true, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    return if countAll {
+        diags.len().toI32()
+    } else {
+        countDiag(diags, target)
+    }
+}
+
+export func checkSema(inout interner: Interner): i32 ! Alloc {
+    // 1. Clean 2-module workspace
+    const ok = runSemaCase(
+        "workspace \"t\" {\n    layer core {\n        modules = [\"m.one\", \"m.two\"]\n        allow = []\n        ceilings = [\"-Io\", \"-Fs\"]\n    }\n}\n",
+        "module m.one\nexport func ping(): i32 => 1\n",
+        "module m.two\nimport m.one { ping }\nexport func pong(): i32 => ping()\n",
+        true,
+        .PrivateImport,
+        inout interner
+    )
+    if ok != 0 {
+        return 1
+    }
+    // 2. E0561: importing a private symbol
+    const priv = runSemaCase(
+        "workspace \"t\" {\n    layer core {\n        modules = [\"m.pone\", \"m.ptwo\"]\n        allow = []\n    }\n}\n",
+        "module m.pone\nprivate func secret(): i32 => 7\nexport func open(): i32 => 7\n",
+        "module m.ptwo\nimport m.pone { secret }\nexport func use(): i32 => secret()\n",
+        false,
+        .PrivateImport,
+        inout interner
+    )
+    if priv != 1 {
+        return 2
+    }
+    // 3. E0570: cross-layer import without allow
+    const layer = runSemaCase(
+        "workspace \"t\" {\n    layer a {\n        modules = [\"l.a\"]\n        allow = []\n    }\n    layer b {\n        modules = [\"l.b\"]\n        allow = []\n    }\n}\n",
+        "module l.a\nexport func fa(): i32 => 1\n",
+        "module l.b\nimport l.a { fa }\nexport func fb(): i32 => fa()\n",
+        false,
+        .LayerViolation,
+        inout interner
+    )
+    if layer != 1 {
+        return 3
+    }
+    // 4. E0572: -Io layer reaching an Io extern through `raw { }`
+    const ceil = runSemaCase(
+        "workspace \"t\" {\n    layer give {\n        modules = [\"e.give\"]\n        allow = []\n    }\n    layer take {\n        modules = [\"e.take\"]\n        allow = [\"give\"]\n        ceilings = [\"-Io\"]\n    }\n}\n",
+        "module e.give\nexport raw extern \"C\" func extWrite(p: u8*, n: usize): i32 ! Io\n",
+        "module e.take\nimport e.give { extWrite }\nfunc t2(): i32 => raw { extWrite(0, 0) }\n",
+        false,
+        .CeilingViolation,
+        inout interner
+    )
+    if ceil < 1 {
+        return 4
+    }
+    return 0
+}
+export func bodyDiagTotal(src: Str, inout interner: Interner): i32 ! Alloc {
+    const diags = runBodyCheckSingle(src, inout interner)
+    defer {
+        (move diags).free()
+    }
+    return diags.len().toI32()
+}
+
+export func bodyDiagKind(src: Str, target: DiagKind, inout interner: Interner): i32 ! Alloc {
+    const diags = runBodyCheckSingle(src, inout interner)
+    defer {
+        (move diags).free()
+    }
+    return countDiag(diags, target)
+}
+
+export func checkSemaBodies(inout interner: Interner): i32 ! Alloc {
+    const cleanSrc = "module b1\nexport func add(a: i32, b: i32): i32 {\n    const t = a + b\n    return t\n}\n"
+    const cleanCtl = "module b1\nexport func add(a: i32, b: i32): i32 {\n    let t: bool = a + b\n    return 0\n}\n"
+    const tySrc = "module b2\nexport func f(): i32 {\n    let x: bool = 42\n    return 0\n}\n"
+    const condSrc = "module b3\nexport func f(): i32 {\n    if 1 { return 1 }\n    return 0\n}\n"
+    const immutSrc = "module b4\nexport func f(in x: i32): i32 {\n    x = 2\n    return x\n}\n"
+    const moveSrc = "module b5\nlinear class R {\n    export x: i32\n}\nexport func f(): i32 {\n    let r = R { x: 1 }\n    let a = move r\n    let b = r\n    return 0\n}\n"
+    const leakSrc = "module b6\nlinear class R {\n    export x: i32\n}\nexport func f(): i32 {\n    let r = R { x: 1 }\n    return 0\n}\n"
+    const escapeSrc = "module b7\nexport func f(): i32[] {\n    let a: i32[3] = [1, 2, 3]\n    return a[0..2]\n}\n" // 1. Control for case 2: the same function head with a bad annotation has to
+    //    be flagged, otherwise a silent zero below would prove nothing.
+    if bodyDiagTotal(cleanCtl, inout interner) != 1 {
+        return 1
+    }
+    if bodyDiagKind(cleanCtl, .TypeMismatch, inout interner) != 1 {
+        return 2
+    }
+    // 2. Sound body: the checker stays silent.
+    if bodyDiagTotal(cleanSrc, inout interner) != 0 {
+        return 3
+    }
+    // 3. E0201: a bool binding initialised from an int literal.
+    if bodyDiagTotal(tySrc, inout interner) != 1 {
+        return 4
+    }
+    if bodyDiagKind(tySrc, .TypeMismatch, inout interner) != 1 {
+        return 5
+    }
+    // 4. E0402: `if 1` never reaches a bool.
+    if bodyDiagTotal(condSrc, inout interner) != 1 {
+        return 6
+    }
+    if bodyDiagKind(condSrc, .CondNotBool, inout interner) != 1 {
+        return 7
+    }
+    // 5. E0311: assignment through an `in` parameter.
+    if bodyDiagTotal(immutSrc, inout interner) != 1 {
+        return 8
+    }
+    if bodyDiagKind(immutSrc, .AssignImmutable, inout interner) != 1 {
+        return 9
+    }
+    // 6. E0301: `r` is read again after being moved. The two values built from
+    //    the moved linear binding are themselves unconsumed, so only the target
+    //    kind is counted here.
+    if bodyDiagKind(moveSrc, .ImplicitCopyOfMoveOnly, inout interner) != 1 {
+        return 10
+    }
+    // 7. E0303: a linear value dropped without being consumed.
+    if bodyDiagTotal(leakSrc, inout interner) != 1 {
+        return 11
+    }
+    if bodyDiagKind(leakSrc, .LinearLeak, inout interner) != 1 {
+        return 12
+    }
+    // 8. E0320: a slice of a local array escaping through `return`.
+    if bodyDiagTotal(escapeSrc, inout interner) != 1 {
+        return 13
+    }
+    if bodyDiagKind(escapeSrc, .SliceEscape, inout interner) != 1 {
+        return 14
+    }
+    // 9. E0203: a bare call to a name that resolves to nothing (missing
+    //    import) must be diagnosed, never silently zeroed.
+    const ghostCallSrc = "module b8\nexport func main(): i32 { return ghostHelper(1) }\n"
+    if bodyDiagKind(ghostCallSrc, .UnresolvedImport, inout interner) < 1 {
+        return 15
+    }
+    // 10. E0203: qualified access on an unknown root (`GhostEnum.A` with no
+    //     import) must be diagnosed the same way.
+    const ghostQualSrc = "module b9\nexport func main(): i32 { const x = GhostEnum.A\n    return 0 }\n"
+    if bodyDiagKind(ghostQualSrc, .UnresolvedImport, inout interner) < 1 {
+        return 16
+    }
+    return 0
+}
+// End-to-end proof that kor1 lowers a scalar program to KIR and encodes a valid
+// KBC2 container entirely in memory: no file system, so it runs as part of the
+// self-test. Exercises recursion, switch ranges, for/while, and guard/early
+// return through the real lower + encode pipeline.
+export func checkKirEmit(inout interner: Interner): i32 ! Alloc + Io {
+    const src = "module kirselftest\nfunc fib(n: i32): i32 {\n    if n <= 1 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfunc classify(n: i32): i32 => switch n {\n    -10..=-1 => 1\n    0 => 2\n    1..5 => 3\n    _ => 5\n}\nfunc sumTo(limit: i32): i32 {\n    let acc: i32 = 0\n    for i in 0..=limit {\n        if i == 3 { continue }\n        if i > 8 { break }\n        acc += i\n    }\n    return acc\n}\nfunc loopGuard(x: i32): i32 {\n    if x > 0 {\n        guard x < 50 else { return 25 }\n        let k: i32 = 0\n        while k < x {\n            if k == 4 { return 14 }\n            k += 1\n        }\n        return k\n    }\n    return 0\n}\nexport func main(): i32 {\n    return fib(10) + classify(-4) + sumTo(12) + loopGuard(10)\n}\n"
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    const kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    if kir.lambdas.len() < 2 {
+        return 5
+    }
+    if kir.nodes.len() <= 10 {
+        return 6
+    }
+    const bytes = encodeKbc2(kir, interner, KBC_ALLOW_ALL_CAPS)
+    defer {
+        (move bytes).free()
+    }
+    if bytes.len() <= 16 {
+        return 7
+    }
+    const sl = bytes.asSlice()
+    if sl[0] != b'K' {
+        return 8
+    }
+    if sl[1] != b'B' {
+        return 9
+    }
+    if sl[2] != b'C' {
+        return 10
+    }
+    if sl[3] != b'2' {
+        return 11
+    }
+    // The in-memory image must also survive the real C-ABI verifier, not just
+    // the local header checks above.
+    if verifyKbcBytes(sl) != 0 {
+        return 12
+    }
+    return 0
+}
+
+export func countIndirectCalls(kir: KirModule): u32 {
+    let n: u32 = 0
+    for i in 0..kir.nodes.len() {
+        if kir.nodes.asSlice()[i].op == KOP_CALL_INDIRECT {
+            n += 1
+        }
+    }
+    return n
+}
+
+export func emitSnippetIndirectCount(src: Str, inout interner: Interner, inout outCount: u32): i32 ! Alloc {
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 1
+    }
+    if tree.errorCount > 0 {
+        return 2
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 3
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 4
+    }
+    const kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    outCount = countIndirectCalls(kir)
+    return 0
+}
+
+// Sprint 28B-2: sealed hierarchies devirtualize to direct calls on
+// concretely-typed receivers (0 indirect), while open-class and poly<I>
+// base-typed receivers dispatch through the vtable (>= 1 indirect).
+export func checkSealedDevirtAndVTable(inout interner: Interner): i32 ! Alloc {
+    const srcS = "module sealedself\nsealed class Shape {\n    export virtual func area(): i32 => 0\n}\nfinal class Circle : Shape {\n    r: i32\n    export init(r: i32) { this.r = r }\n    export override func area(): i32 => this.r * this.r\n}\nexport func main(): i32 {\n    let c = Circle(5)\n    return c.area()\n}\n"
+    let sealedCount: u32 = 0
+    let rcS = emitSnippetIndirectCount(srcS, inout interner, inout sealedCount)
+    if rcS != 0 {
+        return 90 + rcS
+    }
+    if sealedCount != 0 {
+        return 91
+    }
+    const srcO = "module openself\nopen class Animal {\n    legs: i32\n    export init(legs: i32) { this.legs = legs }\n    export virtual func sound(): i32 => 1\n}\nfinal class Dog : Animal {\n    export init() { super.init(9) }\n    export override func sound(): i32 => 7\n}\nfunc callIt(a: thin<Animal>): i32 => a.sound()\nexport func main(): i32 { return callIt(Dog()) }\n"
+    let openCount: u32 = 0
+    let rcO = emitSnippetIndirectCount(srcO, inout interner, inout openCount)
+    if rcO != 0 {
+        return 190 + rcO
+    }
+    if openCount == 0 {
+        return 92
+    }
+    const srcP = "module polyself\ninterface I {\n    func ping(): i32\n}\nclass Impl : I {\n    v: i32\n    export init() { this.v = 3 }\n    export func ping(): i32 => this.v\n}\nfunc takeP(p: poly<I>): i32 => p.ping()\nexport func main(): i32 { return takeP(Impl()) }\n"
+    let polyCount: u32 = 0
+    let rcP = emitSnippetIndirectCount(srcP, inout interner, inout polyCount)
+    if rcP != 0 {
+        return 290 + rcP
+    }
+    if polyCount == 0 {
+        return 93
+    }
+    return 0
+}
+
+// Sprint 29: the optimizer must drop the dead function, promote the scalar
+// local out of its stack slot (fewer nodes), and KBC3 output must carry the
+// KBC3 magic while being smaller than KBC2 for the same raw module.
+export func checkOptAndKbc3(inout interner: Interner): i32 ! Alloc + Thread {
+    const src = "module optself\nfunc deadFn(x: i32): i32 => x * 3 + 1\nexport func main(): i32 {\n    let x = 1\n    x = x + 2\n    let unused = 99\n    return x\n}\n"
+    const tree = parseFile(src, inout interner)
+    if !verifyLossless(src, tree) {
+        return 410
+    }
+    if tree.errorCount > 0 {
+        return 411
+    }
+    const hir = lowerToHir(src, tree.tokens.asSlice(), tree.nodes.asSlice(), inout interner)
+    defer {
+        (move hir).free()
+    }
+    let prog = SemaProgram.new()
+    defer {
+        (move prog).free()
+    }
+    ingestModule(inout prog, src, tree.tokens.asSlice(), tree.nodes.asSlice(), hir)
+    const ws = parseWorkspace("", inout interner)
+    defer {
+        (move ws).free()
+    }
+    let diags = checkWorkspace(inout prog, ws, false, true, inout interner)
+    defer {
+        (move diags).free()
+    }
+    if diags.len() != 0 {
+        return 412
+    }
+    checkModuleBodies(
+        src,
+        tree.tokens.asSlice(),
+        tree.nodes.asSlice(),
+        inout prog,
+        0,
+        inout interner,
+        inout diags)
+    if diags.len() != 0 {
+        return 413
+    }
+    let kir: KirModule = lowerProgramToKir(
+        ModView {
+            src: src,
+            toks: tree.tokens.asSlice(),
+            nodes: tree.nodes.asSlice()
+        },
+        prog,
+        0,
+        inout interner)
+    defer {
+        (move kir).free()
+    }
+    let rawLambdas = kir.lambdaCount()
+    let rawNodes = kir.nodeCount()
+    const bytes2 = encodeKbc2(kir, interner, 0xFFFFFFFFFFFFFFFF)
+    defer {
+        (move bytes2).free()
+    }
+    const opt: KirModule = optimizeKirModule(inout kir, inout interner)
+    defer {
+        (move opt).free()
+    }
+    if opt.lambdaCount() >= rawLambdas {
+        return 414
+    }
+    if opt.nodeCount() >= rawNodes {
+        return 415
+    }
+    const bytes3 = encodeKbc3(opt, interner, 0xFFFFFFFFFFFFFFFF)
+    defer {
+        (move bytes3).free()
+    }
+    if bytes3.len() < 4 {
+        return 416
+    }
+    let b3 = bytes3.asSlice()
+    if b3[0].toU32() != 0x4B || b3[1].toU32() != 0x42 || b3[2].toU32() != 0x43 || b3[3].toU32() != 0x33 {
+        return 417
+    }
+    if bytes3.len() >= bytes2.len() {
+        return 418
+    }
+    return 0
+}

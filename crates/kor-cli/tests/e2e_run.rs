@@ -1489,7 +1489,10 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // since ws.pkg (kor.pkg manifest parser) joined the ws layer in
     // Sprint 53; 72 since syntax.doc and app.doc/app.lsp_snapshot joined
     // for v0.0.9 kor doc + LSP v2.
-    assert_eq!(ws_tokens.get(2), Some(&"72"), "{ws_stdout}");
+    // 159 after the Sprint 57 monolith split (v0.1.2): the kir/ctrl,
+    // sema/body, parser, opt, emit, loader, LSP, ctx and main modules were
+    // split into focused files, all listed in kor.ws.
+    assert_eq!(ws_tokens.get(2), Some(&"159"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1643,8 +1646,9 @@ fn checks_workspaces_with_kor1_sema() {
     // std.path for canonical POSIX paths in Sprint 50; app.main itself
     // is one of the loaded set; 66 since app.loader imports ws.pkg for
     // kor.pkg manifests in Sprint 53; 69 since syntax.doc and
-    // app.doc/app.lsp_snapshot joined for v0.0.9 kor doc + LSP v2.)
-    assert_eq!(tokens.get(1), Some(&"69"), "{stdout}");
+    // app.doc/app.lsp_snapshot joined for v0.0.9 kor doc + LSP v2;
+    // 156 after the Sprint 57 v0.1.2 monolith split into focused modules.)
+    assert_eq!(tokens.get(1), Some(&"156"), "{stdout}");
     assert!(
         tokens
             .get(2)

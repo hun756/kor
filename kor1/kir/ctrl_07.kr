@@ -1,0 +1,850 @@
+@profile(.native)
+module kir.ctrl_07
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    GEN_DEFAULT_MISSING,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_types {
+    genDefaultArgOf,
+    findFuncItem,
+    findTypeItem,
+    itemIsStatic,
+    itemKindOf,
+    lambdaOf,
+    lambdaSigOf,
+    structOwner,
+    typeTagOf
+}
+import kir.ctx_eval {
+    badE,
+    bindFind,
+    bindRestore,
+    bindScope,
+    boolOf,
+    deferMark,
+    deferPop,
+    deferPushLockVal,
+    externSigOf,
+    scalarOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    paramCountOf,
+    placeE,
+    retOf,
+    sigResult,
+    slotDeclOf,
+    sretOf,
+    thisOf,
+    valE,
+    voidOf
+}
+import kir.emit { internPtr, valOf }
+import kir.emit_ops { memStore }
+import kir.emit_flow { fieldPtr, gammaTy, memLoad }
+import kir.emit_inst {
+    beginStateRegion,
+    endRegion,
+    internOption,
+    optionNone,
+    optionSome,
+    setResults2,
+    zeroOf
+}
+import kir.emit_mem { callExtern, callRet, emitTailCall }
+import kir.emit_str { stackSlot }
+import kir.mono { NONE_MONO, substTy }
+import kir.tymap { applySubst, structTyOf }
+import kir.tymap_types { ensureMonoFreeFunc, ensureMonoMethod, ensureMonoType }
+import kir.tymap_generics { fillGenericDefaults }
+import kir.tymap_mono { parseTypeArgsFromToks }
+import kir.types {
+    KTY_PTR,
+    KTY_RESULT,
+    KTY_SLICE,
+    KTY_U64,
+    KirModule
+}
+import sema.ty { TY_NONE, TyId, TyKind }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.ast { argNameSymOf, argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import hir.types {
+    FN_DESTROY,
+    FN_INIT,
+    FN_PROP_YIELD,
+    HirItemKind,
+    ISO_LOCK_SYM,
+    MOD_ISOLATED,
+    Visibility
+}
+import kir.ctrl_01 { becomeCleanupAll, buildLensChainTyKir, emitSyncMutexCall }
+import kir.ctrl_02 {
+    cloIdOfNode,
+    lensCurKey,
+    lookupLensBinding,
+    paramSemaTyForCall
+}
+import kir.ctrl_03 { collectArgsCountedNode, isSigTok }
+import kir.ctrl_05 { emitDefers, emitFxDiagCall }
+import kir.ctrl_06 {
+    emitMutexNewVal,
+    ensureSpecializedHof,
+    fieldNameSym,
+    inferPatternSubst
+}
+import kir.lower_hook { LowerHook }
+
+export func finishItemCallNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, tailMode: bool, inout hook: poly<LowerHook>): EVal ! Alloc {
+    // Sprint 46: diag.warn / diag.warnOnce builtins (member calls on
+    // the `diag` pseudo-module); lowered straight to the ring sink.
+    if callee.member != 0 && callee.sym != 0 && strEq(interner.resolve(callee.sym), "diag") {
+        let memName = interner.resolve(callee.member)
+        if strEq(memName, "warn") || strEq(memName, "warnOnce") {
+            emitFxDiagCall(inout m, inout c, inout interner, argListId, false, mv, hook)
+            return valE(voidOf(c), c.types.voidVal)
+        }
+    }
+    const isExt = itemKindOf(c, item) == 4
+    let wantLambda = lambdaOf(c, item)
+    let sretStruct = sretOf(c, item)
+    let itemThisTy = thisOf(c, item)
+    if monoMIdx != NONE_MONO {
+        const mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+        wantLambda = mm.kirFuncIdx
+        sretStruct = mm.kirSretTy
+        itemThisTy = mm.kirThisTy
+    }
+    const sretSlot = if tailMode && sretStruct != NO_TY && c.flow.sretVal != NO_VAL {
+        // Tail call: write the callee's aggregate result straight into the
+        // caller's sret slot — zero copies, the frame is reused.
+        c.flow.sretVal
+    } else if sretStruct != NO_TY {
+        stackSlot(inout m, inout c, sretStruct)
+    } else {
+        NO_VAL
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretSlot != NO_VAL {
+        vals.push(sretSlot)
+    }
+    if callee.member != 0 && !itemIsStatic(c, item) && itemThisTy != NO_TY {
+        const recv = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_PTR {
+            callee.v
+        } else if callee.ptr != NO_VAL {
+            callee.ptr
+        } else {
+            callee.v
+        }
+        vals.push(recv)
+    }
+    let argCount: usize = 0
+    let argTys = List<u32>.new()
+    defer {
+        (move argTys).free()
+    }
+    let specLam: u32 = NO_VAL
+    let bindParamsL = List<u32>.new()
+    defer {
+        (move bindParamsL).free()
+    }
+    let bindKindsL = List<u32>.new()
+    defer {
+        (move bindKindsL).free()
+    }
+    let bindTargetsL = List<u32>.new()
+    defer {
+        (move bindTargetsL).free()
+    }
+    if argListId != NO_NODE && item.toUsize() < c.module.items.len {
+        let pTotal = paramCountOf(c, item)
+        if pTotal != 0xFFFFFFFF && pTotal > 0 {
+            // Sprint 56 perf: the FnType argument binding scan allocates a
+            // mapNode and walks the args on every call; skip it unless a
+            // parameter can resolve to FnType.
+            let maybeFnParam = false
+            if const fnMemo = c.caches.fnParamMemo.get(item) {
+                maybeFnParam = fnMemo == 1
+            } else {
+                let checkParamTy = c.module.items[item.toUsize()]
+                let checkEnd = if checkParamTy.paramStart + pTotal > c.module.sparams.len {
+                    c.module.sparams.len
+                } else {
+                    checkParamTy.paramStart + pTotal
+                }
+                for cf in checkParamTy.paramStart..checkEnd {
+                    let rawKind = c.types.pool.get(c.module.sparams[cf].tyId).kind
+                    if rawKind == TyKind.FnType || rawKind == TyKind.TypeParam {
+                        maybeFnParam = true
+                        break
+                    }
+                }
+                const _fpm = c.caches.fnParamMemo.insert(item, if maybeFnParam {
+                        1
+                    } else {
+                        2
+                    })
+            }
+            if maybeFnParam {
+                let mapNode = List<u32>.new()
+                defer {
+                    (move mapNode).free()
+                }
+                for mj in 0..pTotal {
+                    mapNode.push(NO_NODE)
+                }
+                let ac0 = firstChildOf(mv.nodes, argListId)
+                let curA = ac0
+                let posC: usize = 0
+                while curA != NO_NODE {
+                    let nmA = argNameSymOf(mv.src, mv.toks, mv.nodes, curA)
+                    let vA = argValueOf(mv.nodes, curA)
+                    if nmA != 0 {
+                        for pj3 in 0..pTotal {
+                            if c.module.sparams[c.module.items[item.toUsize()].paramStart + pj3].nameSym == nmA {
+                                let _ = mapNode.set(pj3, vA)
+                            }
+                        }
+                    } else if posC < pTotal {
+                        let _ = mapNode.set(posC, vA)
+                    }
+                    posC += 1
+                    curA = nextSiblingOf(mv.nodes, curA)
+                }
+                for pj in 0..pTotal {
+                    let ptyS = paramSemaTyForCall(inout c, item, monoMIdx, pj)
+                    if ptyS == TY_NONE || c.types.pool.get(ptyS).kind != TyKind.FnType {
+                        continue
+                    }
+                    let vId = mapNode.asSlice()[pj]
+                    if vId == NO_NODE {
+                        continue
+                    }
+                    let curV = vId
+                    loop {
+                        if curV.toUsize() < mv.nodes.len && mv.nodes[curV.toUsize()].kind == NodeKind.ParenExpr {
+                            let innerV = firstChildOf(mv.nodes, curV)
+                            if innerV == NO_NODE {
+                                break
+                            }
+                            curV = innerV
+                            continue
+                        }
+                        break
+                    }
+                    if curV.toUsize() >= mv.nodes.len {
+                        continue
+                    }
+                    let cKind = mv.nodes[curV.toUsize()].kind
+                    if cKind == NodeKind.ClosureExpr {
+                        let cid = cloIdOfNode(c, curV)
+                        if cid != 0xFFFFFFFF {
+                            bindParamsL.push(pj.toU32())
+                            bindKindsL.push(0)
+                            bindTargetsL.push(cid)
+                        }
+                    } else if cKind == NodeKind.IdentExpr {
+                        let symA = mv.toks[mv.nodes[curV.toUsize()].firstTok].sym
+                        let fitem = findFuncItem(c, symA)
+                        if fitem != NO_ITEM {
+                            bindParamsL.push(pj.toU32())
+                            bindKindsL.push(1)
+                            bindTargetsL.push(fitem)
+                        } else {
+                            let slotA = bindFind(c, symA)
+                            if slotA != NO_SLOT {
+                                let declA = slotDeclOf(c, slotA)
+                                if declA != TY_NONE && declA.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(declA).kind == TyKind.Closure {
+                                    bindParamsL.push(pj.toU32())
+                                    bindKindsL.push(0)
+                                    bindTargetsL.push(c.types.pool.get(declA).data)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if bindParamsL.len() > 0 {
+        let savedSubst = List<TyId>.withCapacity(c.types.activeSubst.len())
+        defer (move savedSubst).free()
+        for si0 in 0..c.types.activeSubst.len() {
+            savedSubst.push(c.types.activeSubst.asSlice()[si0])
+        }
+        let savedGen = List<u32>.withCapacity(c.types.activeGenSyms.len())
+        defer (move savedGen).free()
+        for si1 in 0..c.types.activeGenSyms.len() {
+            savedGen.push(c.types.activeGenSyms.asSlice()[si1])
+        }
+        c.types.activeSubst.clear()
+        if monoMIdx != NONE_MONO && monoMIdx.toUsize() < c.types.mono.methods.len() {
+            const meS = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+            const flatS = c.types.mono.monoArgs.asSlice()
+            for sai in 0..meS.argCount {
+                c.types.activeSubst.push(flatS[meS.argStart + sai])
+            }
+        }
+        c.types.activeGenSyms.clear()
+        if item.toUsize() < c.module.items.len {
+            const itS = c.module.items[item.toUsize()]
+            const gparamsS = c.types.genParamsCopy.asSlice()
+            if itS.ownerItemIdx != NO_ITEM && itS.ownerItemIdx.toUsize() < c.module.items.len {
+                const ownerS = c.module.items[itS.ownerItemIdx.toUsize()]
+                for giS in 0..ownerS.genericCount {
+                    if ownerS.genericStart + giS < gparamsS.len {
+                        c.types.activeGenSyms.push(gparamsS[ownerS.genericStart + giS])
+                    }
+                }
+            }
+            for giS2 in 0..itS.genericCount {
+                if itS.genericStart + giS2 < gparamsS.len {
+                    c.types.activeGenSyms.push(gparamsS[itS.genericStart + giS2])
+                }
+            }
+        }
+        specLam = ensureSpecializedHof(inout m, inout c, inout interner, item, monoMIdx, bindParamsL, bindKindsL, bindTargetsL)
+        c.types.activeSubst.clear()
+        for si2 in 0..savedSubst.len() {
+            c.types.activeSubst.push(savedSubst.asSlice()[si2])
+        }
+        c.types.activeGenSyms.clear()
+        for si3 in 0..savedGen.len() {
+            c.types.activeGenSyms.push(savedGen.asSlice()[si3])
+        }
+    }
+    collectArgsCountedNode(
+        inout m,
+        inout c,
+        inout interner,
+        item,
+        monoMIdx,
+        argListId,
+        inout vals,
+        inout argTys,
+        inout argCount, mv, hook)
+    if wantLambda == NO_VAL && c.types.activeSubst.len() == 0 && item.toUsize() < c.module.items.len {
+        const genItem = c.module.items[item.toUsize()]
+        if genItem.genericCount > 0 && genItem.ownerItemIdx == NO_ITEM {
+            const genCount = genItem.genericCount
+            let subst = List<TyId>.withCapacity(genCount)
+            defer {
+                (move subst).free()
+            }
+            let set = List<bool>.withCapacity(genCount)
+            defer {
+                (move set).free()
+            }
+            for i in 0..genCount {
+                subst.push(TY_NONE)
+                set.push(false)
+            }
+            const pend = if genItem.paramStart + genItem.paramCount > c.module.sparams.len {
+                c.module.sparams.len
+            } else {
+                genItem.paramStart + genItem.paramCount
+            }
+            for j in genItem.paramStart..pend {
+                const aIdx = j - genItem.paramStart
+                if aIdx >= argTys.len() {
+                    break
+                }
+                const pat = c.module.sparams[j].tyId
+                const act = argTys.asSlice()[aIdx]
+                inferPatternSubst(inout c, pat, act, inout subst, inout set)
+            }
+            let complete = true
+            for i in 0..genCount {
+                if !set.asSlice()[i] {
+                    const dv = genDefaultArgOf(c, item, i)
+                    if dv != GEN_DEFAULT_MISSING {
+                        let dsub = dv
+                        if dsub != TY_NONE && subst.len() > 0 {
+                            let prior = List<TyId>.withCapacity(i)
+                            defer {
+                                (move prior).free()
+                            }
+                            for pi in 0..i {
+                                prior.push(subst.asSlice()[pi])
+                            }
+                            dsub = substTy(dsub, prior.asSlice(), inout c.types.pool)
+                        }
+                        let _ = subst.set(i, dsub)
+                    } else {
+                        complete = false
+                    }
+                }
+            }
+            if complete {
+                const mono = ensureMonoFreeFunc(
+                    inout m,
+                    inout c,
+                    item,
+                    subst.asSlice(),
+                    inout interner
+                )
+                if mono != NONE_MONO {
+                    wantLambda = c.types.mono.methods.asSlice()[mono.toUsize()].kirFuncIdx
+                }
+            }
+        }
+    }
+    if specLam != NO_VAL {
+        wantLambda = specLam
+    }
+    if wantLambda == NO_VAL || argCount != paramCountOf(c, item) {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if isExt {
+        const esig = externSigOf(m, wantLambda)
+        const eret = sigResult(inout m, esig, 0)
+        vals.push(c.flow.state)
+        const rv = callExtern(inout m, inout c, wantLambda, vals, esig)
+        if eret == voidOf(c) || eret == NO_TY {
+            return valE(voidOf(c), c.types.voidVal)
+        }
+        return valE(eret, rv)
+    }
+    const lamSig = lambdaSigOf(inout m, wantLambda)
+    let retTy = sigResult(inout m, lamSig, 0)
+    if retTy == NO_TY {
+        retTy = retOf(c, item)
+    }
+    if retTy == NO_TY {
+        return valE(want, zeroOf(inout m, inout c, want))
+    }
+    if tailMode {
+        becomeCleanupAll(inout m, inout c, inout interner, mv, hook)
+        vals.push(c.flow.state)
+        const tn = emitTailCall(inout m, inout c, wantLambda, vals, retTy)
+        c.flow.state = valOf(inout m, tn, 1)
+        // No retFlag store: the tail call never falls through.
+        c.flow.mayReturn = true
+        return badE()
+    }
+    vals.push(c.flow.state)
+    const n = callRet(inout m, inout c, wantLambda, vals, retTy)
+    c.flow.state = valOf(inout m, n, 1)
+    if sretSlot != NO_VAL {
+        if retTy == boolOf(c) {
+            const flag = valOf(inout m, n, 0)
+            const ptrTy = internPtr(inout m, sretStruct, true)
+            const optTy = internOption(inout m, ptrTy)
+            const st0 = c.flow.state
+            const scope = bindScope(c)
+            const thenReg = beginStateRegion(inout m, inout c)
+            const someV = optionSome(inout m, inout c, sretSlot, ptrTy)
+            setResults2(inout m, thenReg, someV, c.flow.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.flow.state = st0
+            const elseReg = beginStateRegion(inout m, inout c)
+            const noneV = optionNone(inout m, inout c, ptrTy)
+            setResults2(inout m, elseReg, noneV, c.flow.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.flow.state = st0
+            const g = gammaTy(
+                inout m,
+                inout c,
+                flag,
+                st0,
+                thenReg,
+                elseReg,
+                optTy
+            )
+            c.flow.state = valOf(inout m, g, 1)
+            return valE(optTy, valOf(inout m, g, 0))
+        }
+        if typeTagOf(m, retTy) == KTY_RESULT {
+            return placeE(
+                retTy,
+                valOf(inout m, n, 0),
+                sretSlot,
+                sretStruct,
+                true
+            )
+        }
+        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
+    }
+    if retTy == voidOf(c) || retTy == NO_TY {
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    let out = valE(retTy, valOf(inout m, n, 0))
+    const declRet = c.module.items[item.toUsize()].retTy
+    out.placeId = applySubst(inout c, declRet)
+    return out
+}
+
+export func lastSigTokOf(mv: ModView, nodeId: u32): usize {
+    const n = mv.nodes[nodeId.toUsize()]
+    let i = n.firstTok + n.tokCount
+    let last = n.firstTok
+    while i > n.firstTok {
+        i -= 1
+        if isSigTok(mv.toks[i].kind) {
+            last = i
+            break
+        }
+    }
+    return last
+}
+
+// Resolves an init call buried under try/catch wrappers for emplace
+// pre-allocation: peels TryExpr/CatchExpr to the CallExpr, then resolves the
+// owner, init item, monomorphization and destination Kir struct type.
+export func initCallInfo(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    exprId: u32, mv: ModView,
+    inout itemOut: u32, inout monoOut: u32, inout structTyOut: u32
+) ! Alloc {
+    itemOut = NO_ITEM
+    monoOut = NONE_MONO
+    structTyOut = NO_TY
+    let callId = exprId
+    let peelSteps = 0
+    while peelSteps < 16 {
+        const k = mv.nodes[callId.toUsize()].kind
+        if k == NodeKind.TryExpr || k == NodeKind.CatchExpr {
+            const ch = firstChildOf(mv.nodes, callId)
+            if ch == NO_NODE {
+                return
+            }
+            callId = ch
+            peelSteps += 1
+            continue
+        }
+        break
+    }
+    if mv.nodes[callId.toUsize()].kind != NodeKind.CallExpr {
+        return
+    }
+    const calleeId = firstChildOf(mv.nodes, callId)
+    if calleeId == NO_NODE {
+        return
+    }
+    const ck = mv.nodes[calleeId.toUsize()].kind
+    let typeSym: u32 = 0
+    let memberSym: u32 = 0
+    let talId = NO_NODE
+    if ck == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId == NO_NODE {
+            return
+        }
+        memberSym = fieldNameSym(mv, calleeId, baseId)
+        if mv.nodes[baseId.toUsize()].kind == NodeKind.TypeInstExpr {
+            const innerId = firstChildOf(mv.nodes, baseId)
+            if innerId == NO_NODE {
+                return
+            }
+            typeSym = mv.toks[mv.nodes[innerId.toUsize()].firstTok].sym
+            talId = nextSiblingOf(mv.nodes, innerId)
+        } else {
+            typeSym = mv.toks[mv.nodes[baseId.toUsize()].firstTok].sym
+        }
+    } else if ck == NodeKind.TypeInstExpr {
+        const innerId = firstChildOf(mv.nodes, calleeId)
+        if innerId == NO_NODE {
+            return
+        }
+        if mv.nodes[innerId.toUsize()].kind == NodeKind.FieldExpr {
+            const fBaseId = firstChildOf(mv.nodes, innerId)
+            if fBaseId == NO_NODE {
+                return
+            }
+            memberSym = fieldNameSym(mv, innerId, fBaseId)
+            typeSym = mv.toks[mv.nodes[fBaseId.toUsize()].firstTok].sym
+        } else {
+            typeSym = mv.toks[mv.nodes[innerId.toUsize()].firstTok].sym
+        }
+        talId = nextSiblingOf(mv.nodes, innerId)
+    } else if ck == NodeKind.IdentExpr {
+        typeSym = mv.toks[mv.nodes[calleeId.toUsize()].firstTok].sym
+    } else {
+        return
+    }
+    if typeSym == 0 {
+        return
+    }
+    const owner = findTypeItem(c, typeSym)
+    if owner == NO_ITEM {
+        return
+    }
+    const okind = c.module.items[owner.toUsize()].kind
+    if okind != HirItemKind.Class && okind != HirItemKind.LinearClass {
+        return
+    }
+    let item = NO_ITEM
+    if memberSym == 0 {
+        item = methodItemOf(c, owner, interner.intern("__init"))
+    } else {
+        const cand = methodItemOf(c, owner, memberSym)
+        if cand != NO_ITEM && (c.module.items[cand.toUsize()].fnFlags & FN_INIT) != 0 {
+            item = cand
+        }
+    }
+    if item == NO_ITEM {
+        return
+    }
+    itemOut = item
+    if c.module.items[owner.toUsize()].genericCount > 0 && talId != NO_NODE {
+        const tal = mv.nodes[talId.toUsize()]
+        let gargs = List<TyId>.withCapacity(4)
+        defer {
+            (move gargs).free()
+        }
+        parseTypeArgsFromToks(
+            inout m,
+            inout c,
+            (tal.firstTok + 1).toUsize(),
+            lastSigTokOf(mv, talId),
+            inout interner,
+            inout gargs, mv)
+        const _defOkInit = fillGenericDefaults(inout c, owner, inout gargs)
+        const ownerMono = ensureMonoType(
+            inout m,
+            inout c,
+            owner,
+            gargs.asSlice(),
+            inout interner
+        )
+        if ownerMono != NONE_MONO {
+            monoOut = ensureMonoMethod(
+                inout m,
+                inout c,
+                item,
+                ownerMono,
+                gargs.asSlice(),
+                inout interner
+            )
+            structTyOut = c.types.mono.types.asSlice()[ownerMono.toUsize()].kirStructTy
+        }
+        return
+    }
+    structTyOut = structTyOf(inout m, inout c, owner)
+}
+
+export func isListOwnerName(name: Str): bool => switch name {
+    "List" => true
+    "UnmanagedList" => true
+    "PolyList" => true
+    _ => false
+}
+
+// ------------------------------------------------------------------ calls and casts
+// Byte-wise match for the slice-from-pointer intrinsic name, so the kir
+// sources themselves never spell a raw pointer-slice call.
+export func isPtrSliceName(name: Str): bool =>
+name.len == 8 && name[0] == b'p' && name[1] == b't' && name[2] == b'r' && name[3] == b'S' && name[4] == b'l' && name[5] == b'i' && name[6] == b'c' && name[7] == b'e'
+
+// Sprint 41 (RFC-0007 S2.3.3): hidden actor-lock field index of an
+// isolated class (the trailing ISO_LOCK_SYM sentinel field sema
+// appends), or NO_ITEM when the class is not isolated.
+export func isoLockFieldIndexOf(c: LCtx, ownerItem: u32): u32 {
+    if ownerItem == NO_ITEM || ownerItem.toUsize() >= c.module.items.len {
+        return NO_ITEM
+    }
+    let it = c.module.items[ownerItem.toUsize()]
+    let fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+        c.module.sfields.len
+    } else {
+        it.fieldStart + it.fieldCount
+    }
+    for f in it.fieldStart..fend {
+        if c.module.sfields[f].nameSym == ISO_LOCK_SYM {
+            return (f - it.fieldStart).toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+// Sprint 41: at function-body entry for isolated-class methods.
+// FN_INIT creates the actor mutex; every non-static export method
+// (inout included) locks it and rides the defer stack so all exits
+// (return, throw, fallthrough via isoLockExitImpl) unlock exactly once.
+// Returns the defer mark to hand to isoLockExitImpl, or 0xFFFFFFFF when
+// the function must not lock (non-isolated owner, private helper,
+// static, destroy/init, prop-yield inline).
+export func isoLockEnterImpl(inout m: KirModule, inout c: LCtx, inout interner: Interner, thisPtrVal: u32): u32 ! Alloc {
+    const noLock: u32 = 0xFFFFFFFF
+    const curItem = c.slots.curItem
+    if curItem == NO_ITEM || curItem.toUsize() >= c.module.items.len || thisPtrVal == NO_VAL {
+        return noLock
+    }
+    let it = c.module.items[curItem.toUsize()]
+    let owner = it.ownerItemIdx
+    if owner == NO_ITEM || owner.toUsize() >= c.module.items.len || it.isStatic {
+        return noLock
+    }
+    if (c.module.items[owner.toUsize()].classMods & MOD_ISOLATED) == 0 {
+        return noLock
+    }
+    if (it.fnFlags & FN_PROP_YIELD) != 0 || (it.fnFlags & FN_DESTROY) != 0 {
+        return noLock
+    }
+    let fIdx = isoLockFieldIndexOf(c, owner)
+    if fIdx == NO_ITEM {
+        return noLock
+    }
+    let fp = fieldPtr(inout m, inout c, thisPtrVal, fIdx, true)
+    if fp == NO_VAL {
+        return noLock
+    }
+    if (it.fnFlags & FN_INIT) != 0 {
+        let hv = emitMutexNewVal(inout m, inout c, inout interner)
+        if hv != NO_VAL {
+            memStore(inout m, inout c, fp, hv)
+        }
+        return noLock
+    }
+    if it.vis != Visibility.Export {
+        return noLock
+    }
+    let handle = memLoad(inout m, inout c, fp, scalarOf(c, KTY_U64))
+    if handle == NO_VAL {
+        return noLock
+    }
+    let dmark = deferMark(c)
+    emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_lock", handle)
+    deferPushLockVal(inout c, handle)
+    return dmark
+}
+
+export func isoLockExitImpl(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
+    if dmark == 0xFFFFFFFF {
+        return
+    }
+    if c.defers.deferCount > dmark {
+        emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
+        deferPop(inout c, dmark)
+    }
+}
+
+// Sprint 38: implicit str -> String conversion for struct-literal
+// and field-default stores (the slice SSA is not a String struct
+// pointer, so copyAggregate on it fails verification). Returns a
+// fresh String slot holding the converted value, or NO_VAL.
+export func kirStringFromSlice(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sliceVal: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    let strItem = findTypeItem(c, interner.intern("String"))
+    if strItem == NO_ITEM {
+        return NO_VAL
+    }
+    let fromItem = methodItemOf(c, strItem, interner.intern("fromStr"))
+    if fromItem == NO_ITEM {
+        return NO_VAL
+    }
+    let lam = lambdaOf(c, fromItem)
+    if lam == NO_VAL {
+        return NO_VAL
+    }
+    let slotS = stackSlot(inout m, inout c, wantTy)
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(slotS)
+    vals.push(sliceVal)
+    vals.push(c.flow.state)
+    let nn = callRet(inout m, inout c, lam, vals, voidOf(c))
+    c.flow.state = valOf(inout m, nn, 1)
+    return slotS
+}
+
+// Aggregate-source adaptation shared by struct-literal and
+// field-default stores: a str slice flowing into a String field
+// is materialized through String.fromStr; anything else passes
+// through unchanged.
+export func kirAggregateSourceImpl(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    srcVal: u32,
+    srcTy: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    if srcTy == wantTy || srcTy == NO_TY || wantTy == NO_TY {
+        return srcVal
+    }
+    if typeTagOf(m, srcTy) == KTY_SLICE {
+        let ow = structOwner(m, c, wantTy)
+        if ow != NO_ITEM && ow.toUsize() < c.module.items.len && c.module.items[ow.toUsize()].nameSym == interner.intern("String") {
+            let r = kirStringFromSlice(inout m, inout c, inout interner, srcVal, wantTy)
+            if r != NO_VAL {
+                return r
+            }
+        }
+    }
+    return srcVal
+}
+
+export func labelSymOfNodeKir(mv: ModView, nodeId: u32): u32 {
+    // A loop's label is its first significant token; a break's label is the
+    // second (after the keyword). Scanning deeper would find labels that
+    // belong to nested loops or breaks inside the span.
+    const n = mv.nodes[nodeId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok
+    let seen: u32 = 0
+    while i < stop && i < mv.toks.len && seen < 2 {
+        let tk = mv.toks[i].kind
+        if tk != TokKind.Whitespace && tk != TokKind.Newline && tk != TokKind.LineComment && tk != TokKind.DocComment && tk != TokKind.BlockComment {
+            if tk == TokKind.Label {
+                return mv.toks[i].sym
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+export func lensChainTyOfNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    lensId: u32, mv: ModView
+): u32 ! Alloc {
+    let lk = mv.nodes[lensId.toUsize()].kind
+    if lk == NodeKind.LensExpr {
+        return buildLensChainTyKir(inout c, lensId, mv)
+    }
+    if lk == NodeKind.IdentExpr {
+        let tk = mv.toks[mv.nodes[lensId.toUsize()].firstTok]
+        let byMono = lookupLensBinding(c, lensCurKey(c), tk.sym)
+        if byMono != TY_NONE {
+            return byMono
+        }
+        return lookupLensBinding(c, c.slots.curItem, tk.sym)
+    }
+    return TY_NONE
+}

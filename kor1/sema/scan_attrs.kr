@@ -1,0 +1,753 @@
+@profile(.native)
+module sema.scan_attrs
+
+import hir.types {
+    BF_BIG_ENDIAN,
+    BF_MSB,
+    FN_PROP_GET,
+    FN_PROP_YIELD,
+    FN_HINT_ALWAYS,
+    FN_HINT_NEVER,
+    FN_HINT_COLD,
+    HirItemKind,
+    HirModule,
+    LAYOUT_BITFIELD,
+    LAYOUT_C,
+    LAYOUT_OPTIMAL,
+    ISO_LOCK_SYM,
+    LAYOUT_PACKED,
+    MOD_ISOLATED,
+    Visibility
+}
+import sema.diag { SemaDiag }
+import sema.ty {
+    POLY_LIST_DEFAULT_INLINE,
+    TY_NONE,
+    TY_U64,
+    TY_UNKNOWN,
+    TY_VOID
+}
+import sema.effects {
+    EFF_NONE,
+    effectBit,
+    EFF_ALLOC_HEAP,
+    EFF_ALLOC_FRAME,
+    EFF_FS_READ,
+    EFF_FS_WRITE,
+    EFF_NET_CONNECT,
+    EFF_NET_LISTEN,
+    EFF_IO_CONSOLE,
+    NEFF_CLOCK,
+    NEFF_RAND,
+    EFF_ENV,
+    EFF_SPAWN,
+    EFF_SUSPEND,
+    EFF_FOREIGN,
+    EFF_DIAG,
+    PROP_BLOCKING,
+    PROP_UNBOUNDED,
+    PROP_NONDETERMINISTIC,
+    PROP_OBSERVABILITY
+}
+import sema.model {
+    GENK_TYPE,
+    GENK_ERROR,
+    GENK_EFFECTS,
+    GEN_NEVER_SPEC,
+    GEN_NO_DEFAULT,
+    ArenaSpan,
+    CallSite,
+    FuncScan,
+    ModMeta,
+    NONE_ITEM,
+    NO_SPEC,
+    ParamMode,
+    SemaField,
+    SemaImport,
+    SemaItem,
+    SemaParam,
+    SemaProgram,
+    TypeRefSpec,
+    emptySpan,
+    findUnitItemByName,
+    isContainerKind
+}
+import sema.units { addDim, addScaledDims, addUnit }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind {
+    NO_NODE,
+    NodeKind,
+    SyntaxNode,
+    TokKind,
+    Token
+}
+import syntax.parser_core { skipTrivia }
+import syntax.tree {
+    findChildKind,
+    firstChildOf,
+    nextSiblingOf,
+    nodeEnd
+}
+import sema.scan {
+    isTypeTok,
+    tokText,
+    matchAngle,
+    isTrivia,
+    nextSig,
+    tokIs,
+    delimDelta,
+    matchDelim
+}
+import sema.scan_types { typeSpanEnd, scanGenericSpan }
+import sema.scan_decl { consumeTypeHead, skipGenericArgs, findKeyword }
+import sema.scan_meta { findTopLevel, findRetColon }
+import sema.scan_spec { pushTypeSpec }
+
+export func scanAliasSpec(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    const eq = findTopLevel(src, toks, from, stop, "=")
+    if eq >= stop {
+        return NO_SPEC
+    }
+    const tyFrom = nextSig(toks, eq + 1)
+    const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+    if tyTo <= tyFrom {
+        return NO_SPEC
+    }
+    return pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+}
+
+// `unit Meter: f64` and `affine unit Position delta Meter: f64` carry their
+// backing scalar after the last top-level `:`. Derived units
+// (`unit Speed = Meter / Second`) have no backing of their own; kir defaults
+// those to f64, matching Stage-0's build_unit_table.
+export func scanUnitBacking(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): u32 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let colon = stop
+    let depth: i32 = 0
+    for i in from..stop {
+        const d = delimDelta(src, toks, i)
+        if d > 0 {
+            depth += d
+            continue
+        }
+        if d < 0 {
+            if depth > 0 {
+                depth += d
+            }
+            continue
+        }
+        if depth == 0 && tokIs(src, toks, i, ":") {
+            colon = i
+        }
+    }
+    if colon >= stop {
+        return NO_SPEC
+    }
+    const tyFrom = nextSig(toks, colon + 1)
+    if tyFrom >= stop {
+        return NO_SPEC
+    }
+    const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+    if tyTo <= tyFrom {
+        return NO_SPEC
+    }
+    return pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+}
+
+export func scanProjections(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let depth: i32 = 0
+    let seenFunc = false
+    let i: usize = from
+    while i < stop {
+        if !seenFunc && (tokIs(src, toks, i, "func") || tokIs(src, toks, i, "init")) {
+            seenFunc = true
+            i += 1
+            continue
+        }
+        if seenFunc && depth == 0 && tokIs(src, toks, i, "(") {
+            break
+        }
+        if !seenFunc {
+            let kind: u32 = if tokIs(src, toks, i, "inout") {
+                0
+            } else if tokIs(src, toks, i, "in") {
+                1
+            } else if tokIs(src, toks, i, "on") {
+                2
+            } else {
+                0xFFFFFFFF
+            }
+            if kind != 0xFFFFFFFF {
+                let ob = nextSig(toks, i + 1)
+                if ob < stop && tokIs(src, toks, ob, "(") {
+                    let cb = matchDelim(src, toks, ob, stop, "(", ")")
+                    let cend = if cb < toks.len {
+                        cb
+                    } else {
+                        stop
+                    }
+                    let j0 = nextSig(toks, ob + 1)
+                    let j = j0
+                    while j < cend {
+                        if isTypeTok(toks[j]) {
+                            let nx = nextSig(toks, j + 1)
+                            if ! (nx < cend && tokIs(src, toks, nx, ".")) {
+                                prog.projItem.push(itemIdx)
+                                prog.projNameSym.push(toks[j].sym)
+                                prog.projKind.push(kind)
+                            }
+                        }
+                        j += 1
+                    }
+                    i = cend + 1
+                    continue
+                }
+            }
+        }
+        depth += delimDelta(src, toks, i)
+        i += 1
+    }
+}
+
+export func scanParams(
+    src: Str,
+    toks: Token[],
+    open: usize,
+    close: usize,
+    inout prog: SemaProgram
+) ! Alloc {
+    let i = open + 1
+    while i < close {
+        if isTrivia(toks[i].kind) {
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ",") {
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ")") {
+            break
+        }
+        let mode: ParamMode = .In
+        // Sprint 37: compile-time `meta` lens parameters are ordinary
+        // parameters typed by their FieldLens type.
+        if tokIs(src, toks, i, "meta") {
+            i += 1
+        }
+        if tokIs(src, toks, i, "inout") {
+            mode = .Inout
+            i += 1
+        } else if tokIs(src, toks, i, "move") {
+            mode = .Move
+            i += 1
+        } else if tokIs(src, toks, i, "in") {
+            i += 1
+        }
+        const nameIdx = nextSig(toks, i)
+        if nameIdx >= close || !isTypeTok(toks[nameIdx]) {
+            break
+        }
+        const nameSym = toks[nameIdx].sym
+        const colon = nextSig(toks, nameIdx + 1)
+        if colon >= close || !tokIs(src, toks, colon, ":") {
+            break
+        }
+        const tyFrom = nextSig(toks, colon + 1)
+        const tyTo = typeSpanEnd(src, toks, tyFrom, close)
+        const specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+        prog.params.push(SemaParam { nameSym, mode, tyId: TY_NONE, specIdx, hasDefault: false, defaultExprNode: 0xFFFFFFFF, defaultExprModIdx: 0, defaultNameSym: 0 })
+        let afterTy = nextSig(toks, tyTo)
+        if afterTy < close && tokIs(src, toks, afterTy, "=") {
+            let j0 = nextSig(toks, afterTy + 1)
+            let depth: i32 = 0
+            let j = j0
+            while j < close {
+                const d = delimDelta(src, toks, j)
+                if d != 0 {
+                    depth += d
+                    j += 1
+                    continue
+                }
+                if depth == 0 && (tokIs(src, toks, j, ",") || tokIs(src, toks, j, ")")) {
+                    break
+                }
+                j += 1
+            }
+            i = j
+        } else {
+            i = if tyTo > i {
+                tyTo
+            } else {
+                i + 1
+            }
+        }
+    }
+}
+
+// Reads one FuncDecl/ExternFuncDecl signature straight from the token stream: the
+// receiver mode, its generic parameters, every parameter and the return TypeRef.
+export func scanFuncSig(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    inout prog: SemaProgram
+): FuncScan ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let mode: ParamMode = .In
+    let isStatic = false
+    let genSpan = emptySpan()
+    let paramSpan = emptySpan()
+    let retSpecIdx = NO_SPEC
+    let errSpecIdx = NO_SPEC
+    let funcIdx = findKeyword(src, toks, from, stop, "func")
+    let isInit = false
+    if funcIdx >= stop {
+        const initIdx = findKeyword(src, toks, from, stop, "init")
+        if initIdx < stop {
+            isInit = true
+            funcIdx = initIdx
+            mode = .Inout
+        }
+    }
+    if funcIdx < stop {
+        let k = from
+        while k < funcIdx {
+            if tokIs(src, toks, k, "static") {
+                isStatic = true
+            } else if tokIs(src, toks, k, "inout") {
+                mode = .Inout
+            } else if tokIs(src, toks, k, "move") {
+                mode = .Move
+            }
+            k += 1
+        }
+        let cursor = funcIdx + 1
+        const nameIdx = nextSig(toks, cursor)
+        if nameIdx < stop && isTypeTok(toks[nameIdx]) {
+            cursor = nameIdx + 1
+        }
+        genSpan = scanGenericSpan(src, toks, cursor, stop, inout prog)
+        const afterGen = nextSig(toks, cursor)
+        if afterGen < stop && tokIs(src, toks, afterGen, "<") {
+            const gt = matchAngle(src, toks, afterGen, stop)
+            if gt < toks.len {
+                cursor = gt + 1
+            }
+        }
+        const open = nextSig(toks, cursor)
+        if open < stop && tokIs(src, toks, open, "(") {
+            const close = matchDelim(src, toks, open, stop, "(", ")")
+            const pEnd = if close < toks.len {
+                close
+            } else {
+                stop
+            }
+            const pStart = prog.params.len()
+            scanParams(src, toks, open, pEnd, inout prog)
+            paramSpan = ArenaSpan {
+                start: pStart,
+                count: prog.params.len() - pStart
+            }
+            if paramSpan.count > 0 {
+            }
+            cursor = pEnd + 1
+        }
+        const colon = findRetColon(src, toks, cursor, stop)
+        if colon < stop {
+            const tyFrom = nextSig(toks, colon + 1)
+            const tyTo = typeSpanEnd(src, toks, tyFrom, stop)
+            if tyTo > tyFrom {
+                retSpecIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+            }
+        }
+        const bang = findTopLevel(src, toks, cursor, stop, "!")
+        if bang < stop {
+            let ei = bang + 1
+            while ei < stop {
+                if isTrivia(toks[ei].kind) || tokIs(src, toks, ei, "+") {
+                    ei += 1
+                    continue
+                }
+                if tokIs(src, toks, ei, "{") || tokIs(src, toks, ei, "=>") || tokIs(src, toks, ei, "uses") || tokIs(src, toks, ei, "forbids") || toks[ei].kind == .Newline {
+                    break
+                }
+                const eFrom = ei
+                let eTo = eFrom
+                while eTo < stop && !tokIs(src, toks, eTo, "+") && !tokIs(
+                    src,
+                    toks,
+                    eTo,
+                    "{"
+                ) && !tokIs(src, toks, eTo, "=>") && !tokIs(src, toks, eTo, "uses") && !tokIs(src, toks, eTo, "forbids") && toks[eTo].kind != .Newline {
+                    eTo += 1
+                }
+                let eTrim = eTo
+                while eTrim > eFrom && isTrivia(toks[eTrim - 1].kind) {
+                    eTrim -= 1
+                }
+                if eTrim <= eFrom {
+                    ei += 1
+                    continue
+                }
+                if eTrim == eFrom + 1 && effectBit(tokText(src, toks[eFrom])) != EFF_NONE {
+                    ei = eTo
+                    continue
+                }
+                errSpecIdx = pushTypeSpec(src, toks, eFrom, eTrim, inout prog)
+                break
+            }
+        }
+    }
+    return FuncScan {
+        recvMode: mode,
+        isStatic,
+        generics: genSpan,
+        params: paramSpan,
+        retSpecIdx,
+        errSpecIdx
+    }
+}
+
+// Sealed-struct cases share the enum field encoding: one named field per
+// variant (Export, TY_UNKNOWN) followed by one unnamed field per payload,
+// so every enumVariant* helper works for both via isAdtKind. Only direct
+// `case` members at brace depth 1 are variants; methods/destroy/fields are
+// scanned elsewhere (or ignored here).
+export func scanSealedCases(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    inout prog: SemaProgram
+): ArenaSpan ! Alloc {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return emptySpan()
+    }
+    const close = matchDelim(src, toks, bodyStart, toks.len, "{", "}")
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    const start = prog.fields.len()
+    let i = bodyStart + 1
+    let depth: i32 = 1
+    while i < stop {
+        if isTrivia(toks[i].kind) {
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "}") {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "case") {
+            let p = nextSig(toks, i + 1)
+            if p < stop && toks[p].kind == .Ident {
+                prog.fields.push(SemaField {
+                        nameSym: toks[p].sym,
+                        vis: Visibility.Export,
+                        tyId: TY_UNKNOWN,
+                        specIdx: NO_SPEC,
+                        hasDefault: false,
+                        defaultExprNode: 0,
+                        defaultExprModIdx: 0,
+                        defaultNameSym: 0,
+                        bitWidth: 0,
+                        bitOffset: 0,
+                        bitSigned: false
+                    })
+                p += 1
+                let probe = nextSig(toks, p)
+                if probe < stop && tokIs(src, toks, probe, "(") {
+                    const pclose = matchDelim(src, toks, probe, stop, "(", ")")
+                    let q = probe + 1
+                    while q < pclose {
+                        q = nextSig(toks, q)
+                        if q >= pclose {
+                            break
+                        }
+                        if toks[q].kind == .Ident {
+                            let afterN = nextSig(toks, q + 1)
+                            if afterN < pclose && tokIs(src, toks, afterN, ":") {
+                                q = nextSig(toks, afterN + 1)
+                                if q >= pclose {
+                                    break
+                                }
+                            }
+                        }
+                        const tyTo = typeSpanEnd(src, toks, q, pclose)
+                        if tyTo <= q {
+                            q += 1
+                            continue
+                        }
+                        const specIdx = pushTypeSpec(src, toks, q, tyTo, inout prog)
+                        prog.fields.push(SemaField {
+                                nameSym: 0,
+                                vis: Visibility.Export,
+                                tyId: TY_NONE,
+                                specIdx,
+                                hasDefault: false,
+                                defaultExprNode: 0,
+                                defaultExprModIdx: 0,
+                                defaultNameSym: 0,
+                                bitWidth: 0,
+                                bitOffset: 0,
+                                bitSigned: false
+                            })
+                        q = tyTo
+                        let after = nextSig(toks, q)
+                        if after < pclose && tokIs(src, toks, after, ",") {
+                            q = after + 1
+                        } else {
+                            q = pclose
+                        }
+                    }
+                    i = if pclose < stop {
+                        pclose + 1
+                    } else {
+                        stop
+                    }
+                    continue
+                }
+                i = probe
+                continue
+            }
+        }
+        i += 1
+    }
+    return ArenaSpan { start, count: prog.fields.len() - start }
+}
+
+export func scanUsesRequires(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    let end = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let depth: i32 = 0
+    let i = from
+    while i < end {
+        const text = tokText(src, toks[i])
+        if strEq(text, "<") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if strEq(text, ">") || strEq(text, ">>") {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 0 && strEq(text, "uses") {
+            i += 1
+            let need = true
+            while i < end {
+                let at = nextSig(toks, i)
+                if at >= end {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "implements") || tokIs(src, toks, at, "{") {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, ",") {
+                    need = true
+                    i = at + 1
+                    continue
+                }
+                if need {
+                    let sym = consumeTypeHead(src, toks, inout i, end)
+                    if sym != 0 {
+                        prog.usesOwner.push(itemIdx)
+                        prog.usesTargetSym.push(sym)
+                    }
+                    need = false
+                    continue
+                }
+                i = at + 1
+            }
+            continue
+        }
+        if depth == 0 && strEq(text, "requires") {
+            i += 1
+            let need = true
+            while i < end {
+                let at = nextSig(toks, i)
+                if at >= end {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "{") {
+                    i = at
+                    break
+                }
+                if tokIs(src, toks, at, "+") || tokIs(src, toks, at, ",") {
+                    need = true
+                    i = at + 1
+                    continue
+                }
+                if need {
+                    let sym = consumeTypeHead(src, toks, inout i, end)
+                    if sym != 0 {
+                        prog.reqOwner.push(itemIdx)
+                        prog.reqIfaceSym.push(sym)
+                    }
+                    need = false
+                    continue
+                }
+                i = at + 1
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+// The profile bits a module declares through any `@profile(...)` attribute.
+export func profileMaskOf(src: Str, toks: Token[]): u32 {
+    let mask: u32 = 0
+    let i: usize = 0
+    while i < toks.len {
+        const t = toks[i]
+        if t.kind == .Punct && t.len == 1 && src[t.start] == b'@' {
+            let pk = i + 1
+            skipTrivia(toks, inout pk)
+            if pk < toks.len && tokIs(src, toks, pk, "profile") {
+                let po = pk + 1
+                skipTrivia(toks, inout po)
+                if po < toks.len && tokIs(src, toks, po, "(") {
+                    const pc = matchDelim(src, toks, po, toks.len, "(", ")")
+                    for q in po..pc {
+                        if tokIs(src, toks, q, "gpu") {
+                            mask = mask | 2
+                        } else if tokIs(src, toks, q, "wasm") {
+                            mask = mask | 4
+                        } else if tokIs(src, toks, q, "freestanding") {
+                            mask = mask | 8
+                        } else if tokIs(src, toks, q, "native") {
+                            mask = mask | 1
+                        }
+                    }
+                    i = pc
+                }
+            }
+        }
+        i += 1
+    }
+    return mask
+}
+
+// Declared conformances of one container: `struct S: A, B {` records (S, A)
+// and (S, B). Generic parameter bounds are skipped by jumping over `<...>`.
+export func scanConformances(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    itemIdx: u32,
+    inout prog: SemaProgram
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let i = from
+    let mode: u32 = 0
+    let need = false
+    while i < stop {
+        if tokIs(src, toks, i, "<") {
+            i = skipGenericArgs(src, toks, i)
+            continue
+        }
+        if tokIs(src, toks, i, "uses") {
+            mode = 3
+            need = false
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "implements") {
+            mode = 2
+            need = true
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, ":") && mode == 0 {
+            mode = 1
+            need = true
+            i += 1
+            continue
+        }
+        if (mode == 1 || mode == 2) && (tokIs(src, toks, i, "+") || tokIs(src, toks, i, ",")) {
+            need = true
+            i += 1
+            continue
+        }
+        if (mode == 1 || mode == 2) && need && isTypeTok(toks[i]) {
+            let sym = consumeTypeHead(src, toks, inout i, stop)
+            if sym != 0 {
+                prog.conformOwner.push(itemIdx)
+                prog.conformIface.push(sym)
+            }
+            need = false
+            continue
+        }
+        i += 1
+    }
+}

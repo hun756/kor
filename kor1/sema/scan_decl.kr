@@ -1,0 +1,833 @@
+@profile(.native)
+module sema.scan_decl
+
+import hir.types {
+    BF_BIG_ENDIAN,
+    BF_MSB,
+    FN_PROP_GET,
+    FN_PROP_YIELD,
+    FN_HINT_ALWAYS,
+    FN_HINT_NEVER,
+    FN_HINT_COLD,
+    HirItemKind,
+    HirModule,
+    LAYOUT_BITFIELD,
+    LAYOUT_C,
+    LAYOUT_OPTIMAL,
+    ISO_LOCK_SYM,
+    LAYOUT_PACKED,
+    MOD_ISOLATED,
+    Visibility
+}
+import sema.diag { SemaDiag }
+import sema.ty {
+    POLY_LIST_DEFAULT_INLINE,
+    TY_NONE,
+    TY_U64,
+    TY_UNKNOWN,
+    TY_VOID
+}
+import sema.effects {
+    EFF_NONE,
+    effectBit,
+    EFF_ALLOC_HEAP,
+    EFF_ALLOC_FRAME,
+    EFF_FS_READ,
+    EFF_FS_WRITE,
+    EFF_NET_CONNECT,
+    EFF_NET_LISTEN,
+    EFF_IO_CONSOLE,
+    NEFF_CLOCK,
+    NEFF_RAND,
+    EFF_ENV,
+    EFF_SPAWN,
+    EFF_SUSPEND,
+    EFF_FOREIGN,
+    EFF_DIAG,
+    PROP_BLOCKING,
+    PROP_UNBOUNDED,
+    PROP_NONDETERMINISTIC,
+    PROP_OBSERVABILITY
+}
+import sema.model {
+    GENK_TYPE,
+    GENK_ERROR,
+    GENK_EFFECTS,
+    GEN_NEVER_SPEC,
+    GEN_NO_DEFAULT,
+    ArenaSpan,
+    CallSite,
+    FuncScan,
+    ModMeta,
+    NONE_ITEM,
+    NO_SPEC,
+    ParamMode,
+    SemaField,
+    SemaImport,
+    SemaItem,
+    SemaParam,
+    SemaProgram,
+    TypeRefSpec,
+    emptySpan,
+    findUnitItemByName,
+    isContainerKind
+}
+import sema.units { addDim, addScaledDims, addUnit }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind {
+    NO_NODE,
+    NodeKind,
+    SyntaxNode,
+    TokKind,
+    Token
+}
+import syntax.parser_core { skipTrivia }
+import syntax.tree {
+    findChildKind,
+    firstChildOf,
+    nextSiblingOf,
+    nodeEnd
+}
+import sema.scan {
+    isTypeTok,
+    MetaEval,
+    isTrivia,
+    intLitU32,
+    nextSig,
+    tokIs,
+    delimDelta,
+    matchDelim
+}
+import sema.scan_spec { pushTypeSpec }
+
+// Sprint 47: effect atom mask for the effect-list defaults of
+// `E: effects = { ... }` kind parameters. Returns 0 for unknown names.
+export func genEffAtomMask(src: Str, toks: Token[], idx: usize): u64 {
+    if tokIs(src, toks, idx, "Alloc") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Heap") {
+                return EFF_ALLOC_HEAP
+            }
+            if tokIs(src, toks, m, "Frame") {
+                return EFF_ALLOC_FRAME
+            }
+        }
+        return EFF_ALLOC_HEAP | EFF_ALLOC_FRAME
+    }
+    if tokIs(src, toks, idx, "Fs") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Read") {
+                return EFF_FS_READ
+            }
+            if tokIs(src, toks, m, "Write") {
+                return EFF_FS_WRITE
+            }
+        }
+        return EFF_FS_READ | EFF_FS_WRITE
+    }
+    if tokIs(src, toks, idx, "Net") {
+        let d = idx + 1
+        skipTrivia(toks, inout d)
+        if d < toks.len && tokIs(src, toks, d, ".") {
+            let m = d + 1
+            skipTrivia(toks, inout m)
+            if tokIs(src, toks, m, "Connect") {
+                return EFF_NET_CONNECT
+            }
+            if tokIs(src, toks, m, "Listen") {
+                return EFF_NET_LISTEN
+            }
+        }
+        return EFF_NET_CONNECT | EFF_NET_LISTEN
+    }
+    if tokIs(src, toks, idx, "Io") {
+        return EFF_IO_CONSOLE
+    }
+    if tokIs(src, toks, idx, "Clock") {
+        return NEFF_CLOCK
+    }
+    if tokIs(src, toks, idx, "Rand") {
+        return NEFF_RAND
+    }
+    if tokIs(src, toks, idx, "Env") {
+        return EFF_ENV
+    }
+    if tokIs(src, toks, idx, "Spawn") || tokIs(src, toks, idx, "Thread") {
+        return EFF_SPAWN
+    }
+    if tokIs(src, toks, idx, "Suspend") || tokIs(src, toks, idx, "Fiber") {
+        return EFF_SUSPEND
+    }
+    if tokIs(src, toks, idx, "Foreign") {
+        return EFF_FOREIGN
+    }
+    if tokIs(src, toks, idx, "Diag") {
+        return EFF_DIAG
+    }
+    return 0
+}
+
+export func collectGenerics(
+    src: Str,
+    toks: Token[],
+    open: usize,
+    close: usize,
+    inout prog: SemaProgram
+) ! Alloc {
+    let i = open + 1
+    while i < close {
+        let q = i
+        skipTrivia(toks, inout q)
+        if q >= close {
+            break
+        }
+        if tokIs(src, toks, q, ",") {
+            i = q + 1
+            continue
+        }
+        let segEnd = q
+        let depth: i32 = 0
+        let brace: i32 = 0
+        while segEnd < close {
+            if tokIs(src, toks, segEnd, "{") {
+                brace += 1
+            } else if tokIs(src, toks, segEnd, "}") {
+                brace -= 1
+            } else if brace == 0 {
+                const d = delimDelta(src, toks, segEnd)
+                if d != 0 {
+                    depth += d
+                }
+            }
+            if depth == 0 && brace == 0 && tokIs(src, toks, segEnd, ",") {
+                break
+            }
+            segEnd += 1
+        }
+        if tokIs(src, toks, q, "meta") {
+            // `meta N: usize` or `meta const N: usize`: the parameter
+            // name is the first Ident after `meta` (skipping `const`).
+            let ni = q + 1
+            while ni < segEnd && toks[ni].kind != .Ident {
+                ni += 1
+            }
+            if ni < segEnd {
+                prog.genericParams.push(toks[ni].sym)
+                prog.genKind.push(GENK_TYPE)
+                prog.genDefaultSpec.push(GEN_NO_DEFAULT)
+                prog.genDefaultMask.push(0)
+                prog.genDefaultTy.push(0)
+            }
+        } else if toks[q].kind == .Ident {
+            prog.genericParams.push(toks[q].sym)
+            let k: u8 = GENK_TYPE
+            let dspec: u32 = GEN_NO_DEFAULT
+            let dmask: u64 = 0
+            let j = q + 1
+            let bd: i32 = 0
+            let hasColon = false
+            let hasEq = false
+            while j < segEnd {
+                if tokIs(src, toks, j, "{") {
+                    bd += 1
+                } else if tokIs(src, toks, j, "}") {
+                    bd -= 1
+                } else if bd == 0 && !hasColon && tokIs(src, toks, j, ":") {
+                    hasColon = true
+                    let kt = j + 1
+                    skipTrivia(toks, inout kt)
+                    if tokIs(src, toks, kt, "error") {
+                        k = GENK_ERROR
+                    } else if tokIs(src, toks, kt, "effects") {
+                        k = GENK_EFFECTS
+                    }
+                } else if bd == 0 && (hasColon || k == GENK_TYPE) && !hasEq && tokIs(src, toks, j, "=") {
+                    hasEq = true
+                    let dt = j + 1
+                    skipTrivia(toks, inout dt)
+                    if k == GENK_TYPE {
+                        if dt < segEnd {
+                            let de = segEnd
+                            while de > dt && isTrivia(toks[de - 1].kind) {
+                                de -= 1
+                            }
+                            if de > dt {
+                                dspec = pushTypeSpec(src, toks, dt, de, inout prog)
+                            }
+                        }
+                    } else if k == GENK_ERROR {
+                        if tokIs(src, toks, dt, "never") {
+                            dspec = GEN_NEVER_SPEC
+                        } else if dt < segEnd {
+                            let de = segEnd
+                            while de > dt && isTrivia(toks[de - 1].kind) {
+                                de -= 1
+                            }
+                            dspec = pushTypeSpec(src, toks, dt, de, inout prog)
+                        }
+                    } else if k == GENK_EFFECTS {
+                        let di = dt
+                        if di < segEnd && tokIs(src, toks, di, "{") {
+                            di += 1
+                            let m: u64 = 0
+                            while di < segEnd {
+                                skipTrivia(toks, inout di)
+                                if di >= segEnd {
+                                    break
+                                }
+                                if tokIs(src, toks, di, "}") {
+                                    di += 1
+                                    break
+                                }
+                                if tokIs(src, toks, di, ",") {
+                                    di += 1
+                                    continue
+                                }
+                                if toks[di].kind == .Ident || toks[di].kind == .Keyword {
+                                    m = m | genEffAtomMask(src, toks, di)
+                                    di += 1
+                                    loop {
+                                        let d2 = di
+                                        skipTrivia(toks, inout d2)
+                                        if d2 < segEnd && tokIs(src, toks, d2, ".") {
+                                            let e2 = d2 + 1
+                                            skipTrivia(toks, inout e2)
+                                            if e2 < segEnd && (toks[e2].kind == .Ident || toks[e2].kind == .Keyword) {
+                                                di = e2 + 1
+                                                continue
+                                            }
+                                        }
+                                        break
+                                    }
+                                } else {
+                                    di += 1
+                                }
+                            }
+                            dmask = m
+                        }
+                    }
+                }
+                j += 1
+            }
+            prog.genKind.push(k)
+            prog.genDefaultSpec.push(dspec)
+            prog.genDefaultMask.push(dmask)
+            prog.genDefaultTy.push(0)
+        }
+        i = segEnd
+        if i < close && tokIs(src, toks, i, ",") {
+            i += 1
+        }
+    }
+}
+
+export func skipGenericArgs(src: Str, toks: Token[], openAngle: usize): usize {
+    let depth: i32 = 1
+    let k = openAngle + 1
+    while k < toks.len && depth > 0 {
+        const t = toks[k]
+        if t.kind == .Punct && t.len == 1 {
+            const c = src[t.start]
+            if c == b'<' {
+                depth += 1
+            } else if c == b'>' {
+                depth -= 1
+            }
+        }
+        k += 1
+    }
+    return k
+}
+
+export func consumeTypeHead(src: Str, toks: Token[], inout i: usize, stop: usize): u32 {
+    let end = if stop > toks.len {
+        toks.len
+    } else {
+        stop
+    }
+    let j = nextSig(toks, i)
+    if j >= end || !isTypeTok(toks[j]) {
+        i = j
+        return 0
+    }
+    let last: u32 = toks[j].sym
+    j = nextSig(toks, j + 1)
+    loop {
+        if j < end && tokIs(src, toks, j, ".") {
+            let seg = nextSig(toks, j + 1)
+            if seg < end && isTypeTok(toks[seg]) {
+                last = toks[seg].sym
+                j = nextSig(toks, seg + 1)
+                continue
+            }
+        }
+        break
+    }
+    if j < end && tokIs(src, toks, j, "<") {
+        j = skipGenericArgs(src, toks, j)
+    }
+    loop {
+        let k = nextSig(toks, j)
+        if k >= end {
+            j = k
+            break
+        }
+        if tokIs(src, toks, k, "?") || tokIs(src, toks, k, "*") || tokIs(src, toks, k, "*?") {
+            j = k + 1
+            continue
+        }
+        if tokIs(src, toks, k, "[") {
+            let close = matchDelim(src, toks, k, end, "[", "]")
+            if close >= toks.len {
+                j = k
+                break
+            }
+            j = close + 1
+            continue
+        }
+        if tokIs(src, toks, k, "ro") {
+            let star = nextSig(toks, k + 1)
+            if star < end && (tokIs(src, toks, star, "*") || tokIs(src, toks, star, "*?")) {
+                j = star + 1
+                continue
+            }
+        }
+        break
+    }
+    i = j
+    return last
+}
+
+export func containerKeyword(k: HirItemKind): Str => switch k {
+    .Struct => "struct"
+    .Class => "class"
+    .LinearClass => "class"
+    .ViewStruct => "struct"
+    .Mixin => "mixin"
+    _ => ""
+}
+
+export func metaVisitingContains(vis: u32[], sym: u32): bool {
+    for i in 0..vis.len {
+        if vis[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+// Sprint 49: folds the integer initializer of a `meta const` with
+// bitwise/arithmetic precedence (| ^ & shifts + - * / % unary minus).
+// References resolve against previously evaluated meta consts, then the
+// current module's declarations (recursively, with a visiting set so
+// cyclic definitions report E0261 instead of overflowing the stack).
+export func metaLocalDeclIdx(syms: u32[], sym: u32): usize {
+    for i in 0..syms.len {
+        if syms[i] == sym {
+            return i
+        }
+    }
+    return syms.len
+}
+
+export func evalMetaShift(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaAdd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "<<") || tokIs(src, toks, pos, ">>") {
+            const isLeft = tokIs(src, toks, pos, "<<")
+            pos += 1
+            const r = evalMetaAdd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            if r < 0 || r >= 64 {
+                st.evalErr = true
+                v = 0
+            } else if isLeft {
+                v = v << r
+            } else {
+                v = v >> r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaBitAnd(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaShift(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "&") {
+            pos += 1
+            const r = evalMetaShift(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v & r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaBitXor(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaBitAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "^") {
+            pos += 1
+            const r = evalMetaBitAnd(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v ^ r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaBitOr(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaBitXor(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "|") {
+            pos += 1
+            const r = evalMetaBitXor(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v | r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaExprSpan(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let eq = from
+    while eq < stop && !tokIs(src, toks, eq, "=") {
+        eq += 1
+    }
+    if eq >= stop {
+        return 0
+    }
+    let pos = eq + 1
+    skipTrivia(toks, inout pos)
+    return evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+}
+
+export func evalMetaUnary(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    skipTrivia(toks, inout pos)
+    if pos >= stop {
+        return 0
+    }
+    if tokIs(src, toks, pos, "-") {
+        pos += 1
+        return -evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    }
+    if tokIs(src, toks, pos, "(") {
+        pos += 1
+        const v = evalMetaBitOr(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+        skipTrivia(toks, inout pos)
+        if pos < stop && tokIs(src, toks, pos, ")") {
+            pos += 1
+        }
+        return v
+    }
+    if toks[pos].kind == .IntLit {
+        const v = intLitU32(src, toks, pos)
+        pos += 1
+        return v.toI64()
+    }
+    if toks[pos].kind == .Ident || toks[pos].kind == .Keyword {
+        const sym = toks[pos].sym
+        pos += 1
+        const syms = prog.metaSyms.asSlice()
+        const vals = prog.metaVals.asSlice()
+        for i in 0..syms.len {
+            if syms[i] == sym {
+                return vals[i]
+            }
+        }
+        const localAt = metaLocalDeclIdx(modSyms, sym)
+        if localAt < modSyms.len {
+            if metaVisitingContains(visiting.asSlice(), sym) {
+                st.evalErr = true
+                return 0
+            }
+            visiting.push(sym)
+            const lv = evalMetaExprSpan(
+                prog,
+                src,
+                toks,
+                modStarts[localAt],
+                modEnds[localAt],
+                modSyms,
+                modStarts,
+                modEnds,
+                inout visiting,
+                inout st
+            )
+            visiting.truncate(visiting.len() - 1)
+            return lv
+        }
+        st.ok = false
+        return 0
+    }
+    pos += 1
+    st.ok = false
+    return 0
+}
+
+export func evalMetaMul(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "*") {
+            pos += 1
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v *% r
+            continue
+        }
+        if tokIs(src, toks, pos, "/") || tokIs(src, toks, pos, "%") {
+            const isDiv = tokIs(src, toks, pos, "/")
+            pos += 1
+            const r = evalMetaUnary(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            if r == 0 {
+                st.divZero = true
+                v = 0
+            } else if isDiv {
+                v = v / r
+            } else {
+                v = v % r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaAdd(
+    prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[],
+    inout visiting: List<u32>,
+    inout st: MetaEval
+): i64 ! Alloc {
+    let v = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+    loop {
+        skipTrivia(toks, inout pos)
+        if pos >= stop {
+            break
+        }
+        if tokIs(src, toks, pos, "+") {
+            pos += 1
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v +% r
+            continue
+        }
+        if tokIs(src, toks, pos, "-") {
+            pos += 1
+            const r = evalMetaMul(prog, src, toks, inout pos, stop, modSyms, modStarts, modEnds, inout visiting, inout st)
+            v = v -% r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalMetaConst(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    from: usize,
+    to: usize,
+    nameSym: u32,
+    modSym: u32,
+    modSyms: List<u32>,
+    modStarts: List<usize>,
+    modEnds: List<usize>
+) ! Alloc {
+    const stop = if to > toks.len {
+        toks.len
+    } else {
+        to
+    }
+    let eq = from
+    while eq < stop && !tokIs(src, toks, eq, "=") {
+        eq += 1
+    }
+    if eq >= stop {
+        return
+    }
+    let visiting = List<u32>.new()
+    defer {
+        (move visiting).free()
+    }
+    visiting.push(nameSym)
+    let st = MetaEval { ok: true, divZero: false, evalErr: false }
+    const v = evalMetaExprSpan(
+        prog,
+        src,
+        toks,
+        from,
+        stop,
+        modSyms.asSlice(),
+        modStarts.asSlice(),
+        modEnds.asSlice(),
+        inout visiting,
+        inout st
+    )
+    if !st.ok {
+        prog.deferred.push(SemaDiag { msgSym: 0,
+                kind: .NonConstantMetaExpr,
+                modSym,
+                subjectSym: nameSym,
+                tokStart: from
+                tokLen: 0,
+            })
+    } else if st.divZero || st.evalErr {
+        prog.deferred.push(SemaDiag { msgSym: 0,
+                kind: .MetaConstEvalError,
+                modSym,
+                subjectSym: nameSym,
+                tokStart: from
+                tokLen: 0,
+            })
+    } else {
+        prog.metaSyms.push(nameSym)
+        prog.metaVals.push(v)
+    }
+}
+
+export func findKeyword(src: Str, toks: Token[], from: usize, to: usize, lit: Str): usize {
+    let i = from
+    while i < to {
+        if !isTrivia(toks[i].kind) && tokIs(src, toks, i, lit) {
+            return i
+        }
+        i += 1
+    }
+    return to
+}
+
+export func isFuncSigEnd(src: Str, toks: Token[], i: usize): bool {
+    if toks[i].kind == .Newline {
+        return true
+    }
+    if tokIs(src, toks, i, "!") {
+        return true
+    }
+    if tokIs(src, toks, i, "{") {
+        return true
+    }
+    return tokIs(src, toks, i, "=>")
+}

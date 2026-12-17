@@ -1,0 +1,827 @@
+@profile(.native)
+module kir.ctrl_06
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    badE,
+    boolOf,
+    externSigOf,
+    RS_OPTION_SRET,
+    RS_SRET,
+    scalarOf
+}
+import kir.ctx_types { i32Of, pointeeOf }
+import kir.ctx_lookup {
+    u8Of,
+    usizeOf,
+    valE,
+    voidOf
+}
+import kir.drop { emitOwnedDropsFrom }
+import kir.emit {
+    addLambda,
+    allocSlotIdx,
+    constBool,
+    internPtr,
+    nullPtr,
+    valOf
+}
+import kir.emit_ops { allocKirSlot, beginRegion }
+import kir.emit_flow {
+    emitTrap,
+    initSlotFalse,
+    internFnSig,
+    internResult,
+    rodataAddr,
+    rodataDelta,
+    rodataDeltaBytes
+}
+import kir.emit_inst {
+    allocVal,
+    beginStateRegion,
+    constInt,
+    endRegion,
+    gammaVoid,
+    setResults2
+}
+import kir.emit_mem { binOp, callExtern }
+import kir.emit_str { slotStoreE, storeSlotIdx }
+import kir.mono { NONE_MONO }
+import kir.tymap {
+    applySubst,
+    envStructTyOf,
+    structTyOf,
+    valueTyKir
+}
+import kir.tymap_types { declInner, paramTyKir, returnShape }
+import kir.types {
+    KOP_CMP_EQ,
+    KTY_U32,
+    KTY_U64,
+    KirModule
+}
+import sema.ty {
+    TY_ERROR,
+    TY_NONE,
+    TY_UNKNOWN,
+    TY_VOID,
+    TyId
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str, StrBuf }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import hir.types { FN_PROP_YIELD }
+import kir.ctrl_00 { HOF_KEY_MIX, TRAP_COL_MASK, TRAP_LINE_SHIFT }
+import kir.ctrl_01 { bytesOfStr, syncExternIdx }
+import kir.ctrl_05 { emitDefers }
+import kir.ctrl_03 { isSigTok }
+import kir.lower_hook { LowerHook }
+
+export func emitMutexNewVal(inout m: KirModule, inout c: LCtx, inout interner: Interner): u32 ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    const idx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_mutex_new", scalarOf(c, KTY_U64), ps)
+    if idx == NONE_INDEX {
+        return NO_VAL
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    return callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Sprint 45: line starts are indexed once per module (cached in
+// LCtxMeta) and binary-searched — the Sprint 44 linear scan made
+// trap-heavy modules quadratic in file size.
+export func trapLineColPacked(mv: ModView, inout c: LCtx, nodeId: u32): u64 ! Alloc {
+    if nodeId == NO_NODE || nodeId.toUsize() >= mv.nodes.len {
+        return 0
+    }
+    const node = mv.nodes[nodeId.toUsize()]
+    if node.firstTok >= mv.toks.len {
+        return 0
+    }
+    const start = mv.toks[node.firstTok].start
+    if c.trap.trapLineMod != c.module.modIdx {
+        c.trap.trapLineMod = c.module.modIdx
+        c.trap.trapLineStarts.clear()
+        c.trap.trapLineStarts.push(0)
+        let i: usize = 0
+        while i < mv.src.len {
+            if mv.src[i] == b'\n' {
+                c.trap.trapLineStarts.push((i + 1).toU64())
+            }
+            i += 1
+        }
+    }
+    let lo: usize = 0
+    let hi: usize = c.trap.trapLineStarts.len()
+    while lo + 1 < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if c.trap.trapLineStarts.asSlice()[mid] <= start.toU64() {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    const line: u64 = (lo + 1).toU64()
+    const col: u64 = start.toU64() - c.trap.trapLineStarts.asSlice()[lo] + 1
+    return (line << TRAP_LINE_SHIFT.toU64()) | col
+}
+
+export func trapExternIdx(inout m: KirModule, inout c: LCtx, inout interner: Interner, name: Str, withCond: bool): u32 ! Alloc {
+    let nameSym = interner.intern(name)
+    let found = m.externFind(nameSym)
+    if found != NONE_INDEX {
+        return found
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    if withCond {
+        ps.push(boolOf(c))
+    }
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(internPtr(inout m, u8Of(c), false))
+    ps.push(usizeOf(c))
+    ps.push(c.types.kState)
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    rs.push(voidOf(c))
+    rs.push(c.types.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    return m.externIntern(nameSym, sig, KCC_C)
+}
+
+// Sprint 45: trap guards exist for USER programs. The kor1
+// compiler's own modules (app/bind/hir/kir/query/sema/syntax/ws/
+// sys/lsp/fmt) skip them — their index sites dominate the seed
+// size, and the backend bounds trap still reports their fn name.
+export func trapSegEq(name: Str, segEnd: usize, lit: Str): bool {
+    if lit.len != segEnd {
+        return false
+    }
+    for j in 0..segEnd {
+        if name.bytes[j] != lit.bytes[j] {
+            return false
+        }
+    }
+    return true
+}
+
+export func trapGuardWanted(c: LCtx, interner: Interner): bool {
+    if c.module.modIdx.toUsize() >= c.module.mods.len {
+        return true
+    }
+    let mname = interner.resolve(c.module.mods[c.module.modIdx.toUsize()].modSym)
+    let segEnd: usize = mname.len
+    for i in 0..mname.len {
+        if mname.bytes[i] == b'.' && segEnd == mname.len {
+            segEnd = i
+        }
+    }
+    if trapSegEq(mname, segEnd, "app") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "bind") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "hir") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "kir") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "query") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "sema") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "syntax") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "ws") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "sys") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "lsp") {
+        return false
+    }
+    if trapSegEq(mname, segEnd, "fmt") {
+        return false
+    }
+    return true
+}
+
+export func emitTrapCommon(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32,
+    condVal: u32
+) ! Alloc {
+    if !trapGuardWanted(c, interner) {
+        return
+    }
+    let withCond: bool = condVal != NO_VAL
+    let idx: u32 = trapExternIdx(inout m, inout c, inout interner, if withCond {
+            "kor_rt_trap_if"
+        } else {
+            "kor_rt_trap_at"
+        }, withCond)
+    if idx == NONE_INDEX {
+        return
+    }
+    let u32Ty = scalarOf(c, KTY_U32)
+    let ut = usizeOf(c)
+    let filePtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let fileLen: u32 = constInt(inout m, inout c, ut, 0, 0)
+    if c.module.modIdx.toUsize() < c.trap.modPaths.len() {
+        let psym = c.trap.modPaths.asSlice()[c.module.modIdx.toUsize()]
+        if psym != 0 {
+            let ftext = interner.resolve(psym)
+            let didx = rodataDelta(inout m, inout interner, ftext)
+            if didx != NO_VAL {
+                filePtr = rodataAddr(inout m, inout c, didx)
+                fileLen = constInt(inout m, inout c, ut, ftext.len.toU64(), 0)
+            }
+        }
+    }
+    let fnPtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let fnLen: u32 = constInt(inout m, inout c, ut, 0, 0)
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len {
+        let nsym = c.module.items[c.slots.curItem.toUsize()].nameSym
+        if nsym != 0 {
+            let ntext = interner.resolve(nsym)
+            // Key the delta with a control-byte prefix: a bare fn-name
+            // delta would collide with the function's own symbol.
+            let kb = StrBuf.new()
+            defer {
+                (move kb).free()
+            }
+            kb.pushByte(1)
+            kb.pushStr(ntext)
+            let didx2 = rodataDeltaBytes(inout m, inout interner, kb.asStr(), bytesOfStr(ntext))
+            if didx2 != NO_VAL {
+                fnPtr = rodataAddr(inout m, inout c, didx2)
+                fnLen = constInt(inout m, inout c, ut, ntext.len.toU64(), 0)
+            }
+        }
+    }
+    let packed = trapLineColPacked(mv, inout c, nodeId)
+    let line = ((packed >> TRAP_LINE_SHIFT.toU64()) & TRAP_COL_MASK).toU32()
+    let col = (packed & TRAP_COL_MASK).toU32()
+    let useMsgPtr: u32 = if msgPtr != NO_VAL {
+        msgPtr
+    } else {
+        nullPtr(inout m, inout c, u8Of(c), false)
+    }
+    let useMsgLen: u32 = if msgLen != NO_VAL {
+        msgLen
+    } else {
+        constInt(inout m, inout c, ut, 0, 0)
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    if withCond {
+        args.push(condVal)
+    }
+    args.push(constInt(inout m, inout c, u32Ty, code.toU64(), 0))
+    args.push(filePtr)
+    args.push(fileLen)
+    args.push(constInt(inout m, inout c, u32Ty, line.toU64(), 0))
+    args.push(constInt(inout m, inout c, u32Ty, col.toU64(), 0))
+    args.push(fnPtr)
+    args.push(fnLen)
+    args.push(useMsgPtr)
+    args.push(useMsgLen)
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+export func emitTrapAtCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32
+) ! Alloc {
+    emitTrapCommon(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen, NO_VAL)
+}
+
+// Sprint 45: compact conditional trap — one cold call carrying a
+// combined `file\0fn` loc blob instead of the gamma guard.
+export func emitTrapIf2Call(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    failCond: u32,
+    code: u32
+) ! Alloc {
+    if !trapGuardWanted(c, interner) {
+        return
+    }
+    let nameSym = interner.intern("kor_rt_trap_if2")
+    let found = m.externFind(nameSym)
+    let idx: u32 = found
+    if idx == NONE_INDEX {
+        let ps = List<u32>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.push(boolOf(c))
+        ps.push(usizeOf(c))
+        ps.push(internPtr(inout m, u8Of(c), false))
+        ps.push(c.types.kState)
+        let rs = List<u32>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.push(voidOf(c))
+        rs.push(c.types.kState)
+        let sig0 = internFnSig(inout m, ps, rs)
+        idx = m.externIntern(nameSym, sig0, KCC_C)
+    }
+    if idx == NONE_INDEX {
+        return
+    }
+    let ftext: Str = ""
+    if c.module.modIdx.toUsize() < c.trap.modPaths.len() {
+        let psym = c.trap.modPaths.asSlice()[c.module.modIdx.toUsize()]
+        if psym != 0 {
+            ftext = interner.resolve(psym)
+        }
+    }
+    let ntext: Str = ""
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len {
+        let nsym = c.module.items[c.slots.curItem.toUsize()].nameSym
+        if nsym != 0 {
+            ntext = interner.resolve(nsym)
+        }
+    }
+    let locBytes = bytesOfStr(ftext)
+    defer {
+        (move locBytes).free()
+    }
+    locBytes.push(0)
+    for bi in 0..ntext.len {
+        locBytes.push(ntext.bytes[bi])
+    }
+    let kb = StrBuf.new()
+    defer {
+        (move kb).free()
+    }
+    kb.pushByte(2)
+    kb.pushStr(ftext)
+    kb.pushByte(3)
+    kb.pushStr(ntext)
+    let didx = rodataDeltaBytes(inout m, inout interner, kb.asStr(), locBytes)
+    let u32Ty = scalarOf(c, KTY_U32)
+    let ut = usizeOf(c)
+    let locPtr: u32 = if didx != NO_VAL {
+        rodataAddr(inout m, inout c, didx)
+    } else {
+        nullPtr(inout m, inout c, u8Of(c), false)
+    }
+    let packed = trapLineColPacked(mv, inout c, nodeId)
+    let line = ((packed >> TRAP_LINE_SHIFT.toU64()) & TRAP_COL_MASK).toU32()
+    let col = (packed & TRAP_COL_MASK).toU32()
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    // Sprint 45: code/locLen/line/col pack into one const
+    // (code<<56 | locLen<<48 | line<<24 | col).
+    let packedAll: u64 = (code.toU64() << 56) | (locBytes.len().toU64() << 48) | (line.toU64() << 24) | col.toU64()
+    args.push(failCond)
+    args.push(constInt(inout m, inout c, ut, packedAll, 0))
+    args.push(locPtr)
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+// Sprint 45: single cold conditional-trap call replacing the gamma
+// guard — the runtime prints and exits only when `failCond` holds.
+export func emitTrapIfCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    mv: ModView,
+    nodeId: u32,
+    failCond: u32,
+    code: u32,
+    msgPtr: u32,
+    msgLen: u32
+) ! Alloc {
+    emitTrapCommon(inout m, inout c, inout interner, mv, nodeId, code, msgPtr, msgLen, failCond)
+}
+
+export func emitTrapIfEq(inout m: KirModule, inout c: LCtx, a: u32, b: u32) ! Alloc {
+    const cond = binOp(inout m, inout c, KOP_CMP_EQ, a, b, boolOf(c))
+    const st0 = c.flow.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    const _t = emitTrap(inout m, inout c, 1)
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const n = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
+    c.flow.state = valOf(inout m, n, 1)
+}
+
+export func retFlag(c: LCtx): u32 => c.flow.retFlag
+// ------------------------------------------------------------------ early-return machinery
+export func ensureRetFlagImpl(inout m: KirModule, inout c: LCtx) ! Alloc {
+    if c.flow.retFlag != NO_SLOT {
+        return
+    }
+    c.flow.retFlag = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+    initSlotFalse(inout m, inout c, retFlag(c))
+}
+
+export func fnRet(c: LCtx): u32 => c.flow.fnRetTy
+
+export func ensureRetValue(inout m: KirModule, inout c: LCtx) ! Alloc {
+    if c.flow.retVal != NO_SLOT {
+        return
+    }
+    if c.flow.fnRetTy == NO_TY || c.flow.fnRetTy == voidOf(c) {
+        return
+    }
+    c.flow.retVal = allocKirSlot(inout m, inout c, 0, fnRet(c))
+}
+
+export func specKeyOf(item: u32, bindParams: List<u32>, bindKinds: List<u32>, bindTargets: List<u32>): u32 {
+    let key = item *% 2654435761
+    for i in 0..bindParams.len() {
+        let h = key ^ (bindParams.asSlice()[i] *% 97 + bindKinds.asSlice()[i] *% 193 + bindTargets.asSlice()[i] *% 389)
+        key = (h *% 2654435761) ^ (h >> 13)
+    }
+    return key
+}
+
+export func ensureSpecializedHof(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    bindParams: List<u32>,
+    bindKinds: List<u32>,
+    bindTargets: List<u32>
+): u32 ! Alloc {
+    const monoStore: u32 = if monoMIdx == NONE_MONO {
+        0
+    } else {
+        monoMIdx + 1
+    }
+    let key = specKeyOf(item, bindParams, bindKinds, bindTargets) ^ (monoMIdx *% HOF_KEY_MIX)
+    for si in 0..c.poly.specCallee.len() {
+        if c.poly.specCallee.asSlice()[si] == item && (c.poly.specKey.asSlice()[si] & 0x7FFFFFFF) == (key & 0x7FFFFFFF) && si < c.poly.specDone.len() && c.poly.specDone.asSlice()[si] == monoStore {
+            return c.poly.specLambda.asSlice()[si]
+        }
+    }
+    let idx = item.toUsize()
+    if idx >= c.module.items.len {
+        return NO_VAL
+    }
+    let it = c.module.items[idx]
+    let shape = returnShape(c, it.retTy)
+    let sretStruct = NO_TY
+    let retTy = NO_TY
+    if shape == RS_SRET {
+        let inner = valueTyKir(inout m, inout c, it.retTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        let innerTy = declInner(inout c, it.retTy)
+        let inner = valueTyKir(inout m, inout c, innerTy, 0)
+        sretStruct = pointeeOf(m, inner)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retTy = boolOf(c)
+    } else if shape == RS_VALUE {
+        retTy = valueTyKir(inout m, inout c, it.retTy, 0)
+        if retTy == NO_TY {
+            return NO_VAL
+        }
+    } else {
+        return NO_VAL
+    }
+    let errTy = NO_TY
+    const subErrSema = applySubst(inout c, it.errTy)
+    if subErrSema != TY_NONE && subErrSema != TY_VOID {
+        errTy = valueTyKir(inout m, inout c, subErrSema, 0)
+    }
+    if errTy != NO_TY {
+        retTy = internResult(inout m, retTy, errTy)
+    }
+    let thisTy = NO_TY
+    if it.ownerItemIdx != NO_ITEM && !it.isStatic {
+        let ownerStruct = structTyOf(inout m, inout c, it.ownerItemIdx)
+        if ownerStruct == NO_TY {
+            return NO_VAL
+        }
+        thisTy = internPtr(inout m, ownerStruct, it.recvMode != .In)
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    if sretStruct != NO_TY {
+        let sp = internPtr(inout m, sretStruct, true)
+        ps.push(sp)
+        vals.push(allocVal(inout m, sp))
+    }
+    if thisTy != NO_TY {
+        ps.push(thisTy)
+        vals.push(allocVal(inout m, thisTy))
+    }
+    let pend = if it.paramStart + it.paramCount > c.module.sparams.len {
+        c.module.sparams.len
+    } else {
+        it.paramStart + it.paramCount
+    }
+    for j in it.paramStart..pend {
+        let p = c.module.sparams[j]
+        let pj = (j - it.paramStart).toU32()
+        let bindAt: i32 = -1
+        for bi in 0..bindParams.len() {
+            if bindParams.asSlice()[bi] == pj {
+                bindAt = bi.toI32()
+            }
+        }
+        let t = if bindAt >= 0 {
+            if bindKinds.asSlice()[bindAt.toUsize()] == 0 {
+                internPtr(inout m, envStructTyOf(inout m, inout c, bindTargets.asSlice()[bindAt.toUsize()]), true)
+            } else {
+                i32Of(c)
+            }
+        } else {
+            paramTyKir(inout m, inout c, p.tyId, p.mode)
+        }
+        if t == NO_TY {
+            return NO_VAL
+        }
+        ps.push(t)
+        vals.push(allocVal(inout m, t))
+    }
+    ps.push(c.types.kState)
+    vals.push(allocVal(inout m, c.types.kState))
+    rs.push(retTy)
+    rs.push(c.types.kState)
+    let sig = internFnSig(inout m, ps, rs)
+    let root = beginRegion(inout m, inout c, vals)
+    endRegion(inout c)
+    let specIdx = c.poly.specCallee.len().toU32()
+    let buf = StrBuf.new()
+    defer {
+        (move buf).free()
+    }
+    buf.pushStr(interner.resolve(it.nameSym))
+    buf.pushStr("__spec")
+    let sid = specIdx
+    let sdone = false
+    if sid == 0 {
+        buf.pushByte(48)
+    }
+    while !sdone && sid > 0 {
+        let dig = sid % 10
+        let ch: u8 = dig.toU8()
+        buf.pushByte(ch + 48)
+        sid = sid / 10
+        if sid == 0 {
+            sdone = true
+        }
+    }
+    let sname = interner.intern(buf.asStr())
+    let lam = addLambda(inout m, sname, sig, root)
+    c.poly.specCallee.push(item)
+    c.poly.specKey.push(key & 0x7FFFFFFF)
+    c.poly.specLambda.push(lam)
+    c.poly.specBindStart.push(c.poly.specBindParam.len())
+    c.poly.specBindCount.push(bindParams.len())
+    c.poly.specDone.push(monoStore)
+    for bi in 0..bindParams.len() {
+        c.poly.specBindParam.push(bindParams.asSlice()[bi])
+        c.poly.specBindKind.push(bindKinds.asSlice()[bi])
+        c.poly.specBindTarget.push(bindTargets.asSlice()[bi])
+    }
+    return lam
+}
+
+export func escapeFlagsNode(mv: ModView, nodeId: u32): u32 {
+    let flags: u32 = 0
+    const k = mv.nodes[nodeId.toUsize()].kind
+    if k == NodeKind.ReturnStmt || k == NodeKind.ThrowStmt || k == NodeKind.TryExpr {
+        flags = flags | 1
+    } else if k == NodeKind.BreakStmt {
+        flags = flags | 2
+    } else if k == NodeKind.ContinueStmt {
+        flags = flags | 4
+    }
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        flags = flags | escapeFlagsNode(mv, child)
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return flags
+}
+
+// Lowers a whole function body from its Block or ArrowBody child node.
+
+// True when the subtree rooted at nodeId contains a ReturnStmt, ThrowStmt
+// or TryExpr -- the node-level replacement for the old token scan.
+export func escapeScanNodeImpl(mv: ModView, nodeId: u32): bool {
+    const k = mv.nodes[nodeId.toUsize()].kind
+    if k == NodeKind.ReturnStmt || k == NodeKind.ThrowStmt || k == NodeKind.TryExpr {
+        return true
+    }
+    let child = firstChildOf(mv.nodes, nodeId)
+    while child != NO_NODE {
+        if escapeScanNodeImpl(mv, child) {
+            return true
+        }
+        child = nextSiblingOf(mv.nodes, child)
+    }
+    return false
+}
+
+export func retVal(c: LCtx): u32 => c.flow.retVal // ------------------------------------------------------------------ entry points
+
+export func exitCbWithSig(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sigVal: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
+    c.flow.mayReturn = true
+    emitDefers(inout m, inout c, inout interner, 0, false, mv, hook)
+    if c.owned.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    ensureRetFlagImpl(inout m, inout c)
+    ensureRetValue(inout m, inout c)
+    if c.flow.retVal != NO_SLOT {
+        slotStoreE(inout m, inout c, retVal(c), valE(i32Of(c), sigVal))
+    }
+    storeSlotIdx(inout m, inout c, retFlag(c), constBool(inout m, inout c, true))
+    return badE()
+}
+
+export func fieldNameSym(mv: ModView, fieldId: u32, baseId: u32): u32 {
+    const bn = mv.nodes[baseId.toUsize()]
+    const fnn = mv.nodes[fieldId.toUsize()]
+    let i = bn.firstTok + bn.tokCount
+    let stop = fnn.firstTok + fnn.tokCount
+    while i < stop && i < mv.toks.len && !isSigTok(mv.toks[i].kind) {
+        i += 1
+    }
+    // i is the `.` token; the member name is the next significant token.
+    i += 1
+    while i < stop && i < mv.toks.len && !isSigTok(mv.toks[i].kind) {
+        i += 1
+    }
+    if i < stop && i < mv.toks.len {
+        return mv.toks[i].sym
+    }
+    return 0
+}
+
+export func findPropYieldItemKir(inout c: LCtx, owner: u32, nameSym: u32): u32 ! Alloc {
+    if !c.caches.propYieldReady {
+        for i in 0..c.module.items.len {
+            if (c.module.items[i].fnFlags & FN_PROP_YIELD) != 0 {
+                c.caches.propYieldIdxs.push(i.toU32())
+            }
+        }
+        c.caches.propYieldReady = true
+    }
+    let idxs = c.caches.propYieldIdxs.asSlice()
+    for j in 0..idxs.len {
+        let i = idxs[j]
+        let it = c.module.items[i.toUsize()]
+        if it.ownerItemIdx == owner && it.nameSym == nameSym {
+            return i
+        }
+    }
+    return NO_ITEM
+}
+
+// Sprint 41: the sys.sync TaskScope item (scope allocations and the
+// s.spawn intercept both resolve it by scan, since the using module
+// may mention `scope (s)` without importing TaskScope by that name).
+export func findTaskScopeItemKir(c: LCtx, inout interner: Interner): u32 ! Alloc {
+    let want = interner.intern("TaskScope")
+    let wantMod = interner.intern("sys.sync")
+    for ji in 0..c.module.items.len {
+        const cand = c.module.items[ji]
+        if cand.nameSym == want && cand.modIdx.toUsize() < c.module.mods.len && c.module.mods[cand.modIdx.toUsize()].modSym == wantMod {
+            return ji.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+// Recovers a free generic function's type arguments from the concrete types of
+// its call arguments, so `doubleArea(r)` instantiates like `doubleArea<Rect>(r)`.
+export func inferPatternSubst(
+    inout c: LCtx,
+    pattern: TyId,
+    actual: TyId,
+    inout subst: List<TyId>,
+    inout set: List<bool>
+) ! Alloc {
+    if pattern == TY_NONE || pattern == TY_UNKNOWN || pattern == TY_ERROR {
+        return
+    }
+    if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+        return
+    }
+    const pn = c.types.pool.get(pattern)
+    if pn.kind == .TypeParam {
+        const idx = pn.data.toUsize()
+        if idx < subst.len() && !set.asSlice()[idx] {
+            const _ = subst.set(idx, actual)
+            const _ = set.set(idx, true)
+        }
+        return
+    }
+    const an = c.types.pool.get(actual)
+    if pn.kind == .Ptr || pn.kind == .Slice || pn.kind == .Option {
+        inferPatternSubst(inout c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind == .Array {
+        inferPatternSubst(inout c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind == .GenericApp && an.kind == .GenericApp && pn.data == an.data {
+        const pc = c.types.pool.genericArgCount(pattern)
+        const ac = c.types.pool.genericArgCount(actual)
+        const n = if pc < ac {
+            pc
+        } else {
+            ac
+        }
+        for i in 0..n {
+            const pa = c.types.pool.genericArgAt(pattern, i)
+            const aa = c.types.pool.genericArgAt(actual, i)
+            inferPatternSubst(inout c, pa, aa, inout subst, inout set)
+        }
+    }
+}

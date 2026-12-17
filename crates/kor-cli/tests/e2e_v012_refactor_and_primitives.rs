@@ -223,12 +223,11 @@ fn run_wasm_fixture(name: &str, dir: &Path) {
     let wasm = dir.join(format!("{name}.wasm"));
     let src_s = src.to_string_lossy().into_owned();
     let wasm_s = wasm.to_string_lossy().into_owned();
-    let (code, stdout, stderr) =
-        run_kor(&["build", "--target", "wasm32", &src_s, "-o", &wasm_s], &root);
-    assert_eq!(
-        code, 0,
-        "{name}: wasm32 build failed: {stdout} {stderr}"
+    let (code, stdout, stderr) = run_kor(
+        &["build", "--target", "wasm32", &src_s, "-o", &wasm_s],
+        &root,
     );
+    assert_eq!(code, 0, "{name}: wasm32 build failed: {stdout} {stderr}");
     let driver = dir.join("driver.js");
     write(&driver, MAIN_DRIVER_JS);
     let out = Command::new("node")
@@ -242,7 +241,11 @@ fn run_wasm_fixture(name: &str, dir: &Path) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(out.status.code(), Some(0), "{name}: node wasm32 failed: {text}");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{name}: node wasm32 failed: {text}"
+    );
     assert!(
         text.contains("ok main() === 42"),
         "{name}: unexpected wasm32 output: {text}"
@@ -281,7 +284,12 @@ fn needs_drop_and_drop_in_place_work_native_and_wasm32() {
     assert_ne!(pod_source, without_drop, "POD fixture drop blocks changed");
     let no_drop_src = dir.join("pod_no_drop.kr");
     write(&no_drop_src, &without_drop);
-    let no_drop_bytes = emit_to(&no_drop_src, &dir.join("pod_no_drop.kbc"), &kor1_root(), false);
+    let no_drop_bytes = emit_to(
+        &no_drop_src,
+        &dir.join("pod_no_drop.kbc"),
+        &kor1_root(),
+        false,
+    );
     let no_drop_omega = decode_verified(&no_drop_bytes);
     assert_eq!(
         pod_omega.nodes.len(),

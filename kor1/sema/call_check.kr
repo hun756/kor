@@ -1,0 +1,1030 @@
+@profile(.native)
+module sema.call_check
+
+import std.map { SymMap }
+import hir.types {
+    FN_DESTROY,
+    FN_INIT,
+    FN_ITER,
+    FN_OVERRIDE,
+    FN_PROP_GET,
+    FN_PROP_YIELD,
+    FN_VIRTUAL,
+    HirItemKind,
+    LAYOUT_PACKED,
+    MOD_ISOLATED,
+    MOD_OPEN,
+    MOD_SEALED,
+    MOD_THIN,
+    Visibility
+}
+import sema.effects {
+    PROP_UNBOUNDED,
+    EFF_ALLOC,
+    EFF_FIBER,
+    EFF_IO,
+    EFF_MAIN_THREAD,
+    effectBit,
+    fxCaptureModule,
+    fxClosureBodyBits,
+    fxComputeInferred,
+    fxPolyImplForbidMessage,
+    newMaskToOld,
+    oldMaskToNew,
+    channelOfName,
+    familyOfChannel,
+    lowestEffBit,
+    effNameOfBit,
+    propMaskOf,
+    providedOfHandlerSym,
+    CH_ALLOC,
+    CH_NONE,
+    FXF_HAS_USES,
+    FXF_PURE
+}
+import sema.bctx {
+    BCtx,
+    DEF_DEFER,
+    DEF_ERR,
+    DEF_NORMAL,
+    DYN_IDX_CODE,
+    EInfo,
+    LocalVar,
+    NO_IDX_CODE,
+    NO_ITEM,
+    OwnState,
+    Provenance,
+    SP_BOOL,
+    SP_STR,
+    SP_VARIANT,
+    SP_WILD,
+    SRes,
+    WithScope,
+    aggregateOf,
+    arrayLitCount,
+    bindLocal,
+    allInitFieldsReady,
+    andInitState,
+    fieldSpan,
+    findMethodOf,
+    intLitValue,
+    internTy,
+    isLinearTy,
+    poolGet,
+    refreshPool
+}
+import sema.bctx_types {
+    bindLocalRaw,
+    blankE,
+    boolE,
+    captureModeForTy,
+    boundIfaceOf,
+    castTy,
+    checkFmtSpecForTy,
+    checkScopeExit,
+    checkUnitOperands,
+    compat,
+    condOk,
+    copyInitState,
+    constIndexValue,
+    countTypeArgs,
+    distinctCount,
+    divRes,
+    elemTy,
+    emitByte,
+    emitTok,
+    emptyPat,
+    enumVariantIndexOf,
+    enumVariantPayloadCount,
+    enumVariantPayloadTy,
+    modSym,
+    isArrayTy,
+    isCmpOp,
+    isVague,
+    kindOf,
+    litE,
+    paramSpan,
+    typeImplements
+}
+import sema.bctx_walk {
+    recordCapture,
+    upgradeCapture,
+    parseFmtSpec,
+    patBindContainsText,
+    projectionAllows,
+    recordViewDeps,
+    requireLive,
+    requireMutable,
+    restoreInitState,
+    restoreStates,
+    scanPattern,
+    scanProjection,
+    selectorsContain,
+    setupSignature,
+    snapshotStates,
+    strLike,
+    tempOf,
+    thisFieldIndexOf,
+    unitItemOfTy
+}
+import sema.bctx_preds {
+    enumVariantTotal,
+    fieldTyByName,
+    isContainerKind,
+    findAnyTopItem,
+    findLocal,
+    findNamed,
+    inferBodySubst,
+    intBitWidth,
+    isAssignOp,
+    isCheckedArith,
+    isFloatKindOf,
+    isIndexable,
+    isIntKindOf,
+    isLogicOp,
+    isMoveOnlyTy,
+    isMutexTy,
+    isSimdTy,
+    isNumLike,
+    isPinnedTy,
+    isPtrTy,
+    isRangeOp,
+    isRawPtrOp,
+    isSliceable,
+    isSlicey,
+    isTrivialScalarCopy,
+    isViewTy,
+    literalAssignOk,
+    localCopy,
+    noDiv,
+    nodeEnd,
+    noteConsume,
+    ownerItemOf,
+    syncOwnerIs
+}
+import sema.diag { DiagKind, SemaDiag }
+import sema.check_top { resolveTypeRefNode }
+import sema.check_extra { resolveTypeRefSpec }
+import sema.scan_spec { pushTypeSpec }
+import sema.derive { DERIVE_JSON }
+import sema.model {
+    CAP_MOVE,
+    CAP_REF_IN,
+    CAP_REF_INOUT,
+    GENK_EFFECTS,
+    GEN_NO_DEFAULT,
+    SemaProgram,
+    boundIfaceOfItem,
+    findTypeItem,
+    isSubclassOf
+}
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    POLY_INLINE_MAX_ALIGN,
+    TY_BOOL,
+    TY_FLOATLIT,
+    TY_I32,
+    TY_INTLIT,
+    TY_NONE,
+    TY_STR,
+    TY_U8,
+    TY_UNKNOWN,
+    TY_USIZE,
+    TY_VOID,
+    TyId,
+    TyKind,
+    isNumericKind,
+    namedTy,
+    plainTy,
+    unifyBranchTypes,
+    wrappedTy
+}
+import sema.units { isAffineUnit }
+import std.interner { Interner }
+import std.string { String }
+import std.list { List }
+import std.str { Str, StrBuf, strEq }
+import syntax.kind {
+    TokKind,
+    Token,
+    SyntaxNode,
+    NodeKind,
+    NO_NODE
+}
+import syntax.parser_core {
+    prevSig,
+    skipInline,
+    skipTrivia,
+    tokIs,
+    tokText
+}
+import syntax.ast { argNameSymOf, argValueOf }
+import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
+import sema.body_hook { ExprWalkHook }
+import sema.body_base {
+    CallInoutArg,
+    CallValArg,
+    checkPolyCoerceAt,
+    checkPolyForbidAt,
+    projFieldBit
+}
+import sema.effect_audit {
+    checkCallArg,
+    checkClosureAgainstFnTy,
+    checkFnSigCompat,
+    exprRootsSym,
+    firstSigTok
+}
+import sema.body_ops {
+    finishCall,
+    fmtWriterSupports,
+    isPackedUnalignedInfo,
+    lookupLensBindSema
+}
+import sema.body_expr {
+    recordLensBindSema,
+    resolveCallee,
+    spanHeadHasMutex,
+    syncChecksAtCall,
+    walkFmtStringNode
+}
+
+export func walkBecomeNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    inout hook: poly<ExprWalkHook>): SRes ! Alloc {
+    const node = c.nodes[stmtId.toUsize()]
+    const kwIdx = node.firstTok
+    let badCtx = c.deferMode != DEF_NORMAL || c.inInit
+    if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+        let fl = c.items[c.itemIdx.toUsize()].fnFlags
+        if (fl & FN_ITER) != 0 || (fl & FN_DESTROY) != 0 {
+            badCtx = true
+        }
+    }
+    if badCtx {
+        emitTok(inout c, .BecomeEscapesFrame, 0, kwIdx)
+    }
+    let callId = firstChildOf(c.nodes, stmtId)
+    if callId == NO_NODE {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        return divRes()
+    }
+    let ck = c.nodes[callId.toUsize()].kind
+    if ck != NodeKind.CallExpr && ck != NodeKind.QualCallExpr {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        const _ = hook.walk(inout prog, inout interner, inout c, callId, inout hook)
+        return divRes()
+    }
+    if ck == NodeKind.QualCallExpr {
+        const _ = hook.walk(inout prog, inout interner, inout c, callId, inout hook)
+        return divRes()
+    }
+    let calleeId = firstChildOf(c.nodes, callId)
+    if calleeId == NO_NODE {
+        emitTok(inout c, .BecomeTargetNotCall, 0, kwIdx)
+        return divRes()
+    }
+    let argListId = findChildKind(c.nodes, callId, NodeKind.ArgList)
+    // E0532: an `inout` argument naming a bare local would dangle once this
+    // frame is replaced by the tail call.
+    if argListId != NO_NODE {
+        let argId = firstChildOf(c.nodes, argListId)
+        while argId != NO_NODE {
+            let aNode = c.nodes[argId.toUsize()]
+            let aStart = aNode.firstTok
+            if tokIs(c.src, c.toks, aStart, "inout") {
+                let ni = aStart + 1
+                let nt = firstSigTok(c, ni, nodeEnd(aNode))
+                if nt < c.toks.len && c.toks[nt].kind == TokKind.Ident {
+                    let slot = findLocal(c, c.toks[nt].sym)
+                    if slot < c.localTop {
+                        emitTok(inout c, .BecomeEscapesFrame, c.toks[nt].sym, aStart)
+                    }
+                }
+            }
+            argId = nextSiblingOf(c.nodes, argId)
+        }
+    }
+    let callee = hook.walk(inout prog, inout interner, inout c, calleeId, inout hook)
+    let at = if argListId != NO_NODE {
+        c.nodes[argListId.toUsize()].firstTok
+    } else {
+        node.firstTok
+    }
+    let itemIdx = resolveCallee(c, callee)
+    if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+        let it = c.items[itemIdx.toUsize()]
+        let subj = if callee.member != 0 {
+            callee.member
+        } else {
+            callee.sym
+        }
+        if c.fnRetTy != TY_UNKNOWN && it.retTy != TY_UNKNOWN && it.retTy != TY_NONE && !compat(inout prog, c, c.fnRetTy, it.retTy) {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        } else if c.fnRetTy != TY_UNKNOWN && it.retTy != TY_UNKNOWN && it.retTy != TY_NONE && !compat(inout prog, c, it.retTy, c.fnRetTy) {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+        if it.errTy != TY_NONE && c.fnErrTy != TY_NONE && it.errTy != c.fnErrTy {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        } else if it.errTy != TY_NONE && c.fnErrTy == TY_NONE {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+        if (it.declaredEff & ~c.fnDeclaredEff) != 0 {
+            emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
+        }
+    }
+    const _res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, at, hook)
+    return divRes()
+}
+
+export func walkCallNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    callee: EInfo,
+    argListId: u32,
+    at: usize,
+    inout hook: poly<ExprWalkHook>): EInfo ! Alloc {
+    let itemIdx = resolveCallee(c, callee)
+    if callee.sym != 0 && callee.member == 0 && kindOf(c, callee.ty) == TyKind.Closure {
+        let cidL = poolGet(c, callee.ty).data
+        if cidL.toUsize() < prog.cloIsLinear.len() && prog.cloIsLinear.asSlice()[cidL.toUsize()] {
+            let alreadyCalled = false
+            for cs in 0..c.cloCalled.len() {
+                if c.cloCalled.asSlice()[cs] == callee.sym {
+                    alreadyCalled = true
+                }
+            }
+            if alreadyCalled {
+                emitTok(inout c, .LinearClosureCalledTwice, callee.sym, at)
+            } else {
+                c.cloCalled.push(callee.sym)
+            }
+        }
+    }
+    if callee.typeName != NO_ITEM && callee.typeName.toUsize() < c.items.len {
+        let initItem = NO_ITEM
+        if callee.member == 0 {
+            initItem = findMethodOf(c, callee.typeName, c.initSym)
+        } else {
+            const cand = findMethodOf(c, callee.typeName, callee.member)
+            if cand != NO_ITEM && (c.items[cand.toUsize()].fnFlags & FN_INIT) != 0 {
+                initItem = cand
+            }
+        }
+        if initItem != NO_ITEM {
+            itemIdx = initItem
+        }
+    }
+    const calleeName = if callee.member != 0 {
+        interner.resolve(callee.member)
+    } else if callee.sym != 0 {
+        interner.resolve(callee.sym)
+    } else {
+        ""
+    }
+    // Sprint 55 (Yasa 7): dbg(...) stays effect-free for pure functions; the
+    // forbids { Observability } rejection lives in fxWalkBody (sema.effects),
+    // keeping this hot call walk free of extra branches.
+    let orderingMissing = syncChecksAtCall(inout prog, inout interner, inout c, callee, itemIdx, argListId, at)
+    // Sprint 56 perf: one struct list instead of four parallel lists for
+    // value arguments, and one for inout arguments (each List.new heap-alloc
+    // on first push; calls dominate body-check time).
+    let inoutArgs = List<CallInoutArg>.new()
+    defer {
+        (move inoutArgs).free()
+    }
+    const nameSymCg = if callee.member != 0 {
+        callee.member
+    } else {
+        callee.sym
+    }
+    const isFmtTo = nameSymCg == c.fmtToSym
+    const isFmtPrint = nameSymCg == c.printlnSym || nameSymCg == c.printSym
+    // Sprint 36: `sink.write($"...")` / `sink.append($"...")` streams the
+    // interpolation into the receiver (zero allocation) instead of
+    // materializing a String argument.
+    const sinkName = nameSymCg == c.writeSym || nameSymCg == c.appendSym || nameSymCg == c.writeFmtSym
+    let sinkOwnerOk = false
+    if sinkName && callee.owner != NO_ITEM {
+        if findMethodOf(c, callee.owner, c.writeBytesSym) != NO_ITEM {
+            sinkOwnerOk = true
+        } else if findMethodOf(c, callee.owner, interner.intern("writeStr")) != NO_ITEM {
+            sinkOwnerOk = true
+        }
+    }
+    const isSinkCall = sinkName && sinkOwnerOk
+    let fmtWriter = blankE()
+    let valArgs = List<CallValArg>.new()
+    defer {
+        (move valArgs).free()
+    }
+    if itemIdx != NO_ITEM && c.items[itemIdx.toUsize()].recvMode == .Inout && callee.sym != 0 {
+        upgradeCapture(inout c, callee.sym)
+        inoutArgs.push(CallInoutArg {
+                sym: callee.sym,
+                member: if callee.member != 0 && !c.items[itemIdx.toUsize()].isStatic {
+                    0
+                } else {
+                    callee.member
+                },
+                idxCode: NO_IDX_CODE
+            })
+    }
+    let argc: usize = 0
+    if argListId != NO_NODE {
+        // Sprint 56 perf: positional-only calls (the overwhelming majority)
+        // need neither a parameter-map nor a duplicate-filled list; scan once
+        // for a named argument and only build the maps when one exists. The
+        // emitted diagnostic order is unchanged (named calls take the old
+        // mapping pass before walking arguments).
+        let mapParam = List<i32>.new()
+        defer {
+            (move mapParam).free()
+        }
+        let filledParams = List<u32>.new()
+        defer {
+            (move filledParams).free()
+        }
+        let hasNamed = false
+        if itemIdx != NO_ITEM {
+            let scanChild: u32 = firstChildOf(c.nodes, argListId)
+            while scanChild != NO_NODE {
+                if argNameSymOf(c.src, c.toks, c.nodes, scanChild) != 0 {
+                    hasNamed = true
+                    break
+                }
+                scanChild = nextSiblingOf(c.nodes, scanChild)
+            }
+        }
+        if hasNamed {
+            let seenNamed = false
+            let posCounter: usize = 0
+            let argChild0: u32 = firstChildOf(c.nodes, argListId)
+            while argChild0 != NO_NODE {
+                let aId0 = argChild0
+                argChild0 = nextSiblingOf(c.nodes, argChild0)
+                let callItem0 = c.items[itemIdx.toUsize()]
+                let nm = argNameSymOf(c.src, c.toks, c.nodes, aId0)
+                if nm != 0 {
+                    seenNamed = true
+                    let foundP: i32 = -1
+                    for pj in 0..callItem0.paramCount {
+                        if c.params[callItem0.paramStart + pj].nameSym == nm {
+                            foundP = pj.toI32()
+                        }
+                    }
+                    if foundP < 0 {
+                        emitTok(inout c, .UnresolvedImport, nm, c.nodes[aId0.toUsize()].firstTok)
+                        mapParam.push(-1)
+                    } else {
+                        let dupP = false
+                        for fi in 0..filledParams.len() {
+                            if filledParams.asSlice()[fi] == foundP.toU32() {
+                                dupP = true
+                            }
+                        }
+                        if dupP {
+                            emitTok(inout c, .TypeMismatch, nm, c.nodes[aId0.toUsize()].firstTok)
+                            mapParam.push(-1)
+                        } else {
+                            filledParams.push(foundP.toU32())
+                            mapParam.push(foundP)
+                        }
+                    }
+                } else {
+                    if seenNamed {
+                        emitTok(
+                            inout c,
+                            .TypeMismatch,
+                            if callee.member != 0 {
+                                callee.member
+                            } else {
+                                callee.sym
+                            },
+                            c.nodes[aId0.toUsize()].firstTok
+                        )
+                    }
+                    if posCounter < callItem0.paramCount {
+                        let dupP2 = false
+                        for fi in 0..filledParams.len() {
+                            if filledParams.asSlice()[fi] == posCounter.toU32() {
+                                dupP2 = true
+                            }
+                        }
+                        if dupP2 {
+                            mapParam.push(-1)
+                        } else {
+                            filledParams.push(posCounter.toU32())
+                            mapParam.push(posCounter.toI32())
+                        }
+                    } else {
+                        mapParam.push(-1)
+                    }
+                    posCounter += 1
+                }
+            }
+        }
+        let ai: usize = 0
+        let argChild: u32 = firstChildOf(c.nodes, argListId)
+        while argChild != NO_NODE {
+            const argListChild = argChild
+            argChild = nextSiblingOf(c.nodes, argChild)
+            const argId = argValueOf(c.nodes, argListChild)
+            const argNode = c.nodes[argId.toUsize()]
+            const argStart = argNode.firstTok
+            const isFmtArg = ((isFmtTo && argc == 1) || (isFmtPrint && argc == 0) || (isSinkCall && argc == 0)) && argNode.kind == NodeKind.FmtStringExpr
+            let mappedP: i32 = -1
+            if itemIdx != NO_ITEM {
+                if hasNamed {
+                    if ai < mapParam.len() {
+                        mappedP = mapParam.asSlice()[ai]
+                    }
+                } else {
+                    const callItemM = c.items[itemIdx.toUsize()]
+                    if ai < callItemM.paramCount {
+                        mappedP = ai.toI32()
+                    }
+                }
+            }
+            let arg = blankE()
+            if isFmtArg {
+                const _ = walkFmtStringNode(inout prog, inout interner, inout c, argId, hook)
+                if isFmtPrint && (EFF_IO & ~c.fnDeclaredEff) != 0 {
+                    emitTok(inout c, .UnhandledEffect, callee.sym, at)
+                }
+                if isFmtTo && !fmtWriterSupports(c, fmtWriter) {
+                    emitTok(inout c, .TypeMismatch, callee.sym, at)
+                }
+            } else {
+                const savedExp = c.expectedFnTy
+                if argNode.kind == NodeKind.ClosureExpr && mappedP >= 0 && itemIdx != NO_ITEM {
+                    const callItem0 = c.items[itemIdx.toUsize()]
+                    let pidx0 = callItem0.paramStart + mappedP.toUsize()
+                    if pidx0 < paramSpan(c, callItem0) {
+                        let pty0 = c.params[pidx0].tyId
+                        if kindOf(c, pty0) == TyKind.FnType {
+                            c.expectedFnTy = pty0
+                        }
+                    }
+                }
+                arg = hook.walk(inout prog, inout interner, inout c, argId, inout hook)
+                c.expectedFnTy = savedExp
+                // Sprint 37: record meta lens bindings from call sites
+                // so kir lowering resolves chains in callee bodies
+                // regardless of body-lowering order.
+                if mappedP >= 0 && itemIdx != NO_ITEM {
+                    let pidx1 = c.items[itemIdx.toUsize()].paramStart + mappedP.toUsize()
+                    if pidx1 < c.params.len() {
+                        let pty1 = c.params[pidx1].tyId
+                        if kindOf(c, pty1) == .FieldLens {
+                            let chainTy1: TyId = TY_NONE
+                            if kindOf(c, arg.ty) == .FieldLens && prog.pool.lensChainLen(arg.ty) > 0 {
+                                chainTy1 = arg.ty
+                            } else if arg.sym != 0 {
+                                chainTy1 = lookupLensBindSema(prog, c.itemIdx, arg.sym)
+                            }
+                            if chainTy1 != TY_NONE {
+                                recordLensBindSema(inout prog, itemIdx, c.params[pidx1].nameSym, chainTy1)
+                            }
+                        }
+                    }
+                }
+            }
+            if isFmtTo && argc == 0 {
+                fmtWriter = arg
+            }
+            if !isFmtArg && argc == 0 && isRawPtrOp(calleeName) && !isVague(
+                c,
+                arg.ty
+            ) && kindOf(c, arg.ty) != .Ptr && !strEq(calleeName, "ptrFromAddr") && !strEq(calleeName, "ptrAddrOf") {
+                emitTok(inout c, .InvalidPointerOp, arg.sym, at)
+            }
+            if !isFmtArg && argc == 0 && strEq(calleeName, "ptrWrite") && kindOf(
+                c,
+                arg.ty
+            ) == .Ptr && !poolGet(c, arg.ty).isMut {
+                emitTok(inout c, .InvalidPointerOp, arg.sym, at)
+            }
+            if !isFmtArg {
+                if itemIdx == NO_ITEM {
+                    if callee.member == 0 && kindOf(c, callee.ty) == TyKind.FnType {
+                        const fsigA = prog.pool.fnSigOf(callee.ty)
+                        if argc.toUsize() < fsigA.paramCount.toUsize() {
+                            const fpty = prog.pool.fnParamAt(callee.ty, argc)
+                            if !isVague(c, fpty) && !isVague(c, arg.ty) && !compat(inout prog, c, fpty, arg.ty) {
+                                emitTok(inout c, .TypeMismatch, arg.sym, at)
+                            }
+                        } else {
+                            emitTok(inout c, .TypeMismatch, arg.sym, at)
+                        }
+                    } else {
+                        checkCallArg(inout prog, inout interner, inout c, itemIdx, argc, arg, at)
+                    }
+                } else if mappedP >= 0 {
+                    const callItemC = c.items[itemIdx.toUsize()]
+                    let pidxC = callItemC.paramStart + mappedP.toUsize()
+                    let ptyC: TyId = TY_NONE
+                    if pidxC < paramSpan(c, callItemC) {
+                        ptyC = c.params[pidxC].tyId
+                    }
+                    if kindOf(c, ptyC) == TyKind.FnType && argNode.kind == NodeKind.ClosureExpr {
+                        // Bidirectionally checked against the expected FnType during the walk.
+                    } else if kindOf(c, ptyC) == TyKind.FnType && kindOf(c, arg.ty) == TyKind.Closure {
+                        const cid = poolGet(c, arg.ty).data
+                        if cid.toUsize() < prog.cloParamTy.len() {
+                            let tmpTys = List<TyId>.new()
+                            defer {
+                                (move tmpTys).free()
+                            }
+                            let cstart = prog.cloParamStart.asSlice()[cid.toUsize()]
+                            let ccount = prog.cloParamCount.asSlice()[cid.toUsize()]
+                            for qi in 0..ccount {
+                                tmpTys.push(prog.cloParamTy.asSlice()[cstart + qi])
+                            }
+                            let cloRetC = prog.cloRetTy.asSlice()[cid.toUsize()]
+                            let cloEffC = prog.cloEffMask.asSlice()[cid.toUsize()]
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys.asSlice(), cloRetC, cloEffC, at, arg.sym)
+                        }
+                        checkClosureAgainstFnTy(inout prog, inout interner, inout c, ptyC, cid, at, arg.sym)
+                    } else if kindOf(c, ptyC) == TyKind.FnType && arg.sym != 0 && arg.member == 0 && arg.typeName == NO_ITEM {
+                        let fitem = findAnyTopItem(c, arg.sym)
+                        if fitem != NO_ITEM && c.items[fitem.toUsize()].kind == HirItemKind.Func {
+                            let fit = c.items[fitem.toUsize()]
+                            let tmpTys2 = List<TyId>.new()
+                            defer {
+                                (move tmpTys2).free()
+                            }
+                            for qi in 0..fit.paramCount {
+                                tmpTys2.push(c.params[fit.paramStart + qi].tyId)
+                            }
+                            let fitRet = fit.retTy
+                            let fitEff = fit.declaredEff
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitRet, fitEff, at, arg.sym)
+                        } else {
+                            checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                        }
+                    } else {
+                        checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
+                    }
+                }
+            }
+            let isInoutArg = tokIs(c.src, c.toks, argStart, "inout")
+            let isPtrArg = false
+            if itemIdx != NO_ITEM {
+                const callItem = c.items[itemIdx.toUsize()]
+                const pidx = callItem.paramStart + if mappedP >= 0 {
+                    mappedP.toUsize()
+                } else {
+                    argc
+                }
+                if pidx < paramSpan(c, callItem) && c.params[pidx].mode == .Inout {
+                    isInoutArg = true
+                }
+                if pidx < paramSpan(c, callItem) && kindOf(c, c.params[pidx].tyId) == TyKind.Ptr {
+                    isPtrArg = true
+                }
+            }
+            if (isInoutArg || isPtrArg) && argNode.kind != NodeKind.UnaryExpr && isPackedUnalignedInfo(c, arg) {
+                emitTok(inout c, .UnalignedPackedBorrow, arg.member, argStart)
+            }
+            if isInoutArg && itemIdx != NO_ITEM && callee.sym != 0 && arg.sym == callee.sym && arg.member != 0 {
+                let calleeIt9 = c.items[itemIdx.toUsize()]
+                if calleeIt9.hasProj && calleeIt9.ownerItemIdx != NO_ITEM {
+                    let bit9 = projFieldBit(c, calleeIt9.ownerItemIdx, arg.member)
+                    if bit9 != 0 && (calleeIt9.projWriteMask & bit9) == 0 {
+                        emitTok(inout c, .OverlappingViewAccess, arg.member, argStart)
+                    }
+                }
+            }
+            if isInoutArg {
+                upgradeCapture(inout c, arg.sym)
+                let idxCode: u32 = NO_IDX_CODE
+                const argStop = nodeEnd(argNode)
+                for t in argStart..argStop {
+                    if tokIs(c.src, c.toks, t, "[") {
+                        let q = t + 1
+                        skipTrivia(c.toks, inout q)
+                        let close = q + 1
+                        skipTrivia(c.toks, inout close)
+                        if q < argStop && c.toks[q].kind == TokKind.IntLit && close < argStop && tokIs(
+                            c.src,
+                            c.toks,
+                            close,
+                            "]"
+                        ) {
+                            idxCode = intLitValue(c, q).toU32()
+                        } else {
+                            idxCode = DYN_IDX_CODE
+                        }
+                    }
+                }
+                inoutArgs.push(CallInoutArg {
+                        sym: arg.sym,
+                        member: arg.member,
+                        idxCode: idxCode
+                    })
+            } else {
+                valArgs.push(CallValArg {
+                        sym: arg.sym,
+                        member: arg.member,
+                        bare: if arg.bare {
+                            1
+                        } else {
+                            0
+                        },
+                        ty: arg.ty
+                    })
+            }
+            argc += 1
+            ai += 1
+        }
+        if itemIdx != NO_ITEM {
+            let callItem9 = c.items[itemIdx.toUsize()]
+            for pj in 0..callItem9.paramCount {
+                let filled9 = false
+                if hasNamed {
+                    for fi in 0..filledParams.len() {
+                        if filledParams.asSlice()[fi] == pj.toU32() {
+                            filled9 = true
+                        }
+                    }
+                } else if pj < argc {
+                    filled9 = true
+                }
+                if !filled9 && !c.params[callItem9.paramStart + pj].hasDefault {
+                    // Sprint 33: a missing trailing Ordering argument is
+                    // reported once as E0618 (syncChecksAtCall), not as a
+                    // generic missing-parameter E0201 on top of it.
+                    if ! (orderingMissing && pj + 1 == callItem9.paramCount) {
+                        emitTok(inout c, .TypeMismatch, callItem9.nameSym, at)
+                    }
+                }
+            }
+        }
+    }
+    let exclusivityBad = false
+    for i in 0..inoutArgs.len() {
+        for j in 0..i {
+            const iaI = inoutArgs.asSlice()[i]
+            const iaJ = inoutArgs.asSlice()[j]
+            const ri = iaI.sym
+            const rj = iaJ.sym
+            if ri != 0 && ri == rj {
+                const mi = iaI.member
+                const mj = iaJ.member
+                const ii = iaI.idxCode
+                const ij = iaJ.idxCode
+                if (mi == 0 && ii == NO_IDX_CODE) || (mj == 0 && ij == NO_IDX_CODE) {
+                    exclusivityBad = true
+                } else if ii == DYN_IDX_CODE || ij == DYN_IDX_CODE {
+                    exclusivityBad = true
+                } else if ii != NO_IDX_CODE && ij != NO_IDX_CODE {
+                    if ii == ij {
+                        exclusivityBad = true
+                    }
+                } else if mi == mj {
+                    exclusivityBad = true
+                }
+            }
+        }
+    }
+    if exclusivityBad {
+        emitTok(
+            inout c,
+            .ExclusivityViolation,
+            if callee.member != 0 {
+                callee.member
+            } else {
+                callee.sym
+            },
+            at
+        )
+    }
+    for v in 0..valArgs.len() {
+        const va = valArgs.asSlice()[v]
+        for r in 0..inoutArgs.len() {
+            const ia = inoutArgs.asSlice()[r]
+            const root = ia.sym
+            if root == 0 {
+                continue
+            }
+            const trivial = isTrivialScalarCopy(c, va.ty)
+            let bad = false
+            if va.sym == root {
+                const vmem = va.member
+                if va.bare == 1 && vmem == 0 {
+                    bad = true
+                } else if !trivial && ! (ia.member != 0 && vmem != 0 && ia.member != vmem) {
+                    bad = true
+                }
+            }
+            if bad {
+                emitTok(
+                    inout c,
+                    .ExclusivityViolation,
+                    if callee.member != 0 {
+                        callee.member
+                    } else {
+                        callee.sym
+                    },
+                    at
+                )
+            }
+        }
+    }
+    return finishCall(
+        inout prog,
+        inout interner,
+        inout c,
+        callee,
+        itemIdx,
+        argc,
+        at
+    )
+}
+
+export func walkVarNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    inout hook: poly<ExprWalkHook>): SRes ! Alloc {
+    const node = c.nodes[stmtId.toUsize()]
+    const kwIdx = node.firstTok
+    const isLet = tokIs(c.src, c.toks, kwIdx, "let")
+    const nameTok = firstSigTok(c, kwIdx + 1, node.firstTok + node.tokCount)
+    if nameTok >= c.toks.len {
+        return noDiv()
+    }
+    const nameSym = c.toks[nameTok].sym
+    let annTy = TY_NONE
+    const typeRefId = findChildKind(c.nodes, stmtId, NodeKind.TypeRef)
+    let annSpecIdx: u32 = 0xFFFFFFFF
+    if typeRefId != NO_NODE {
+        annTy = resolveTypeRefNode(
+            inout prog,
+            c.src,
+            c.toks,
+            c.nodes,
+            typeRefId.toUsize(),
+            c.itemIdx,
+            inout interner)
+        refreshPool(inout prog, inout c)
+        // Sprint 33: remember the annotation spec so lock walks can
+        // re-resolve the declared type (scan-time TyIds for imported
+        // generic apps are often TY_UNKNOWN at this point). Gated to
+        // Mutex-headed annotations (see spanHeadHasMutex).
+        const tnA = c.nodes[typeRefId.toUsize()]
+        if spanHeadHasMutex(c, tnA.firstTok, tnA.firstTok + tnA.tokCount) {
+            annSpecIdx = pushTypeSpec(c.src, c.toks, tnA.firstTok, tnA.firstTok + tnA.tokCount, inout prog)
+            refreshPool(inout prog, inout c)
+        }
+    }
+    let initTy = TY_UNKNOWN
+    let initProv: Provenance = .Global
+    let initId: u32 = NO_NODE
+    let initRootSym: u32 = 0
+    let first = firstChildOf(c.nodes, stmtId)
+    if first != NO_NODE && c.nodes[first.toUsize()].kind != NodeKind.TypeRef {
+        initId = first
+    } else if first != NO_NODE {
+        initId = nextSiblingOf(c.nodes, first)
+    }
+    if initId != NO_NODE {
+        if annTy == TY_NONE && tokIs(c.src, c.toks, c.nodes[initId.toUsize()].firstTok, ".") {
+            emitTok(inout c, .TypeMismatch, nameSym, c.nodes[initId.toUsize()].firstTok)
+        }
+        const savedExpV = c.expectedFnTy
+        if kindOf(c, annTy) == TyKind.FnType {
+            c.expectedFnTy = annTy
+        }
+        const init = hook.walk(inout prog, inout interner, inout c, initId, inout hook)
+        c.expectedFnTy = savedExpV
+        initTy = init.ty
+        initProv = init.prov
+        initRootSym = init.sym
+        if isPinnedTy(c, init.ty) && !init.isFreshInit {
+            emitTok(inout c, .MoveOfPinnedClass, nameSym, kwIdx)
+        }
+        if init.fallible {
+            emitTok(inout c, .UnhandledErrorCall, nameSym, kwIdx)
+        }
+        if isArrayTy(c, annTy) && c.nodes[initId.toUsize()].kind == NodeKind.ArrayLitExpr {
+            const ann = poolGet(c, annTy)
+            if (ann.data & ARRAY_LEN_PARAM) == 0 {
+                const count = arrayLitCount(c, c.nodes[initId.toUsize()].firstTok)
+                if count != ann.data.toU64() {
+                    emitTok(inout c, .ArrayLenMismatch, nameSym, kwIdx)
+                }
+            }
+        }
+        let sliceBadV: bool = false
+        if kindOf(c, annTy) == .Aggregate && kindOf(c, initTy) == .Aggregate {
+            let eItV = poolGet(c, annTy).data
+            let aItV = poolGet(c, initTy).data
+            if eItV != aItV && eItV.toUsize() < c.items.len && aItV.toUsize() < c.items.len {
+                let eItmV = c.items[eItV.toUsize()]
+                let aItmV = c.items[aItV.toUsize()]
+                if eItmV.kind == aItmV.kind && (eItmV.kind == HirItemKind.Class || eItmV.kind == HirItemKind.LinearClass) && isSubclassOf(prog, aItV, eItV) {
+                    sliceBadV = true
+                }
+            }
+        }
+        if annTy != TY_NONE && annTy != TY_UNKNOWN && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
+            // Bidirectionally checked against the annotated FnType during the walk.
+            const cidV = poolGet(c, initTy).data
+            checkClosureAgainstFnTy(inout prog, inout interner, inout c, annTy, cidV, kwIdx, nameSym)
+        } else if kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.FnType {
+            // Identical FnType ids are compatible; differing sigs are not.
+            if annTy != initTy {
+                emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
+            }
+        } else if sliceBadV {
+            emitTok(inout c, .ImplicitCopyOfMoveOnly, nameSym, kwIdx)
+        } else if annTy != TY_NONE && annTy != TY_UNKNOWN && !compat(
+            inout prog,
+            c,
+            annTy,
+            initTy
+        ) {
+            emitTok(inout c, .TypeMismatch, nameSym, kwIdx)
+        }
+        if annTy != TY_NONE && initTy != TY_NONE {
+            checkPolyForbidAt(inout prog, inout interner, inout c, annTy, initTy, kwIdx)
+            checkPolyCoerceAt(inout prog, inout interner, inout c, annTy, initTy, kwIdx)
+        }
+    }
+    // Sprint 33: inferred locals initialized from a TypeInstExpr call
+    // (`let m = Mutex<i64, rank: 10>.new(0)`) also record their spec so
+    // lock walks can resolve the application type later.
+    if annSpecIdx == 0xFFFFFFFF && initId != NO_NODE && c.nodes[initId.toUsize()].kind == NodeKind.CallExpr {
+        let calleeId = firstChildOf(c.nodes, initId)
+        if calleeId != NO_NODE && c.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+            calleeId = firstChildOf(c.nodes, calleeId)
+        }
+        if calleeId != NO_NODE && c.nodes[calleeId.toUsize()].kind == NodeKind.TypeInstExpr {
+            const tnI = c.nodes[calleeId.toUsize()]
+            if spanHeadHasMutex(c, tnI.firstTok, tnI.firstTok + tnI.tokCount) {
+                annSpecIdx = pushTypeSpec(c.src, c.toks, tnI.firstTok, tnI.firstTok + tnI.tokCount, inout prog)
+                refreshPool(inout prog, inout c)
+            }
+        }
+    }
+    const declared = if annTy != TY_NONE && kindOf(c, annTy) == TyKind.FnType && kindOf(c, initTy) == TyKind.Closure {
+        initTy
+    } else if annTy != TY_NONE {
+        annTy
+    } else {
+        initTy
+    }
+    const ty = if declared == TY_NONE {
+        TY_UNKNOWN
+    } else {
+        declared
+    }
+    if isArrayTy(c, ty) {
+        initProv = .Local
+    }
+    const nameByte = c.toks[nameTok].start
+    bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
+    // Sprint 47: propagate the with-alloc region taint through locals so
+    // `let s = arena.allocStr(...)` cannot be returned either.
+    if c.withStack.len() > 0 && (kindOf(c, ty) == .Ptr || kindOf(c, ty) == .Slice || kindOf(c, ty) == .Str || strLike(c, ty)) {
+        let tainted = false
+        for wi in 0..c.withStack.len() {
+            const scT = c.withStack.asSlice()[wi]
+            if scT.channel == CH_ALLOC {
+                if initRootSym != 0 && (initRootSym == scT.bindSym || initRootSym == scT.handlerSym) {
+                    tainted = true
+                }
+                if exprRootsSym(c, initId, scT.bindSym) || exprRootsSym(c, initId, scT.handlerSym) {
+                    tainted = true
+                }
+                for ri in 0..c.regionSyms.len() {
+                    if ri >= scT.regionBase && initRootSym != 0 && c.regionSyms.asSlice()[ri] == initRootSym {
+                        tainted = true
+                    }
+                }
+            }
+        }
+        if tainted {
+            c.regionSyms.push(nameSym)
+        }
+    }
+    if annSpecIdx != 0xFFFFFFFF {
+        const atIdx = findLocal(c, nameSym)
+        if atIdx < c.locals.len() {
+            let lv = c.locals.asSlice()[atIdx]
+            lv.specIdx = annSpecIdx
+            const _ = c.locals.set(atIdx, lv)
+        }
+    }
+    if initId != NO_NODE && (isViewTy(c, ty) || kindOf(c, ty) == .Slice || kindOf(c, ty) == .Ptr) {
+        recordViewDeps(inout c, nameSym, c.nodes[initId.toUsize()].firstTok, nodeEnd(c.nodes[initId.toUsize()]))
+    }
+    return noDiv()
+}
