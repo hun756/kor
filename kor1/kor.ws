@@ -34,7 +34,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {
-        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower", "kir.opt", "kir.ctx_lookup", "kir.ctx_types", "kir.ctx_eval", "kir.ctx_meta", "kir.emit_types", "kir.emit_low", "kir.emit_str", "kir.emit_flow", "kir.emit_ops", "kir.emit_mem", "kir.emit_inst", "kir.tymap_extra", "kir.tymap_mono", "kir.tymap_generics", "kir.tymap_types", "kir.lower_meta", "kir.lower_decl", "kir.lower_body", "kir.opt_release", "kir.opt_bce", "kir.opt_helpers", "kir.opt_workers", "kir.encode_extra", "kir.encode_kbc", "kir.encode_ops", "kir.lower_hook"]
+        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower", "kir.opt", "kir.ctx_lookup", "kir.ctx_types", "kir.ctx_eval", "kir.ctx_meta", "kir.emit_types", "kir.emit_low", "kir.emit_str", "kir.emit_flow", "kir.emit_ops", "kir.emit_mem", "kir.emit_inst", "kir.tymap_extra", "kir.tymap_mono", "kir.tymap_generics", "kir.tymap_types", "kir.lower_meta", "kir.lower_decl", "kir.lower_body", "kir.opt_release", "kir.opt_bce", "kir.opt_helpers", "kir.opt_workers", "kir.encode_extra", "kir.encode_kbc", "kir.encode_ops", "kir.lower_hook", "kir.ctrl_00"]
         allow = ["std", "syntax", "hir", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }
