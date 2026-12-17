@@ -1,0 +1,680 @@
+@profile(.native)
+module sema.scan_extra
+
+import hir.types {
+    MOD_HINT_ALWAYS,
+    MOD_HINT_NOINLINE,
+    FN_HINT_ALWAYS,
+    FN_HINT_NEVER,
+    FN_HINT_COLD,
+    HirModule,
+    ISO_LOCK_SYM,
+    MOD_ISOLATED,
+    Visibility
+}
+import sema.ty {
+    TY_NONE,
+    TY_U64,
+    TY_UNKNOWN,
+    TY_VOID
+}
+import sema.model {
+    CallSite,
+    ModMeta,
+    NONE_ITEM,
+    NO_SPEC,
+    ParamMode,
+    SemaField,
+    SemaImport,
+    SemaItem,
+    SemaProgram,
+    emptySpan,
+    isContainerKind
+}
+import std.list { List }
+import std.str { Str }
+import syntax.kind {
+    NO_NODE,
+    NodeKind,
+    SyntaxNode,
+    Token
+}
+import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
+import sema.scan {
+    evalMetaConst,
+    containerKeyword,
+    scanInterfaceMethods,
+    scanCalls,
+    scanEnumVariants,
+    recordBounds,
+    scanGenericSpan,
+    scanContainerFields,
+    scanDeclGenerics,
+    validateGenericDefaultOrder,
+    scanExtendHeader,
+    scanAliasSpec,
+    scanFuncSig,
+    scanSealedCases,
+    scanUsesRequires,
+    scanProjections,
+    profileMaskOf,
+    scanConformances,
+    scanUnitBacking,
+    scanViewGroups,
+    scanFuncHints,
+    prevSig,
+    recordUnitDecl,
+    scanProps,
+    scanLayoutAttrs,
+    nextSig,
+    tokIs
+}
+
+
+export func ingestModulePre(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    hir: HirModule,
+    hasPre: bool,
+    preTok: u32[],
+    preQual: u32[]
+) ! Alloc {
+    const modIdx = prog.modules.len().toU32()
+    const _ = prog.modBySym.insert(hir.moduleSym, modIdx)
+    const importBase = prog.imports.len()
+    const hirImps = hir.imports.asSlice()
+    const hirSels = hir.importSelectors.asSlice()
+    const hirSelAliases = hir.importSelectorAliases.asSlice()
+    for i in 0..hirImps.len {
+        const imp = hirImps[i]
+        const selStart = prog.selectors.len()
+        for s in 0..imp.selCount {
+            prog.selectors.push(hirSels[imp.selStart + s])
+            const alias = if imp.selStart + s < hirSelAliases.len {
+                hirSelAliases[imp.selStart + s]
+            } else {
+                0
+            }
+            prog.selectorAliases.push(alias)
+        }
+        prog.imports.push(SemaImport {
+                fromModIdx: modIdx,
+                targetModSym: imp.modulePathSym,
+                targetModIdx: -1,
+                aliasSym: imp.aliasSym,
+                selStart,
+                selCount: imp.selCount,
+                tokStart: 0
+            })
+    }
+    const itemBase = prog.items.len()
+    const hirItems = hir.items.asSlice()
+    // Sprint 49: collect the module's meta const declarations so forward
+    // references and cyclic definitions resolve deterministically.
+    let metaSyms = List<u32>.new()
+    defer {
+        (move metaSyms).free()
+    }
+    let metaStarts = List<usize>.new()
+    defer {
+        (move metaStarts).free()
+    }
+    let metaEnds = List<usize>.new()
+    defer {
+        (move metaEnds).free()
+    }
+    for mk in 0..hirItems.len {
+        const mit = hirItems[mk]
+        if mit.kind == .MetaConst {
+            metaSyms.push(mit.nameSym)
+            metaStarts.push(mit.sigStartTok)
+            metaEnds.push(mit.sigEndTok)
+        }
+    }
+    for k in 0..hirItems.len {
+        const it = hirItems[k]
+        const ownerItemIdx = if it.ownerIdx != NONE_ITEM {
+            (itemBase + it.ownerIdx.toUsize()).toU32()
+        } else {
+            NONE_ITEM
+        }
+        const tokStart = if it.sigStartTok < toks.len {
+            toks[it.sigStartTok].start
+        } else {
+            0
+        }
+        let recvMode: ParamMode = .In
+        let isStatic = false
+        let genSpan = emptySpan()
+        let paramSpan = emptySpan()
+        let fieldSpan = emptySpan()
+        let retSpecIdx = NO_SPEC
+        let errSpecIdx = NO_SPEC
+        let aliasSpecIdx = NO_SPEC
+        let retTy = TY_VOID
+        let errTy = TY_NONE
+        let aliasTy = TY_VOID
+        let layoutKind: u8 = it.layoutKind
+        let cacheAligned: bool = it.cacheAligned
+        let explicitAlign: u32 = 0
+        let bfFlags: u8 = it.bfFlags
+        let bfBackingSpec: u32 = it.bfBackingSpec
+        let bfBackingTy: TyId = TY_NONE
+        let hasBody = false
+        let fnHints: u8 = if it.kind == .Func || it.kind == .ExternFunc {
+            scanFuncHints(src, toks, it.sigStartTok)
+        } else {
+            0
+        }
+        let hintMods: u8 = 0
+        if (fnHints & FN_HINT_ALWAYS) != 0 {
+            hintMods = hintMods | MOD_HINT_ALWAYS
+        }
+        if (fnHints & (FN_HINT_NEVER | FN_HINT_COLD)) != 0 {
+            hintMods = hintMods | MOD_HINT_NOINLINE
+        }
+        if it.kind == .Func && it.bodyStartTok < toks.len {
+            let bt = nextSig(toks, it.bodyStartTok)
+            if bt < toks.len && tokIs(src, toks, bt, "{") {
+                hasBody = true
+            } else {
+                let pv = prevSig(toks, it.bodyStartTok)
+                if pv < toks.len && tokIs(src, toks, pv, "=>") {
+                    hasBody = true
+                }
+            }
+        }
+        if it.kind == .Func || it.kind == .ExternFunc {
+            if it.sigStartTok < toks.len && tokIs(src, toks, it.sigStartTok, "destroy") {
+                recvMode = .Inout
+            } else {
+                const sig = scanFuncSig(
+                    src,
+                    toks,
+                    it.sigStartTok,
+                    it.sigEndTok,
+                    inout prog
+                )
+                recvMode = sig.recvMode
+                isStatic = sig.isStatic
+                genSpan = sig.generics
+                paramSpan = sig.params
+                retSpecIdx = sig.retSpecIdx
+                errSpecIdx = sig.errSpecIdx
+                retTy = if retSpecIdx == NO_SPEC {
+                    TY_VOID
+                } else {
+                    TY_NONE
+                }
+            }
+            if paramSpan.count > 0 && it.cstNodeId != NO_NODE && it.cstNodeId.toUsize() < nodes.len {
+                let plId = findChildKind(nodes, it.cstNodeId, NodeKind.ParamList)
+                if plId != NO_NODE {
+                    let pChild0 = firstChildOf(nodes, plId)
+                    let pi0: usize = 0
+                    let pc = pChild0
+                    while pc != NO_NODE && pi0 < paramSpan.count {
+                        let pn = nodes[pc.toUsize()]
+                        if pn.kind == NodeKind.Param {
+                            let eqTok: usize = pn.firstTok + pn.tokCount
+                            let ti = pn.firstTok
+                            while ti < pn.firstTok + pn.tokCount && ti < toks.len {
+                                if tokIs(src, toks, ti, "=") {
+                                    eqTok = ti
+                                    break
+                                }
+                                ti += 1
+                            }
+                            if eqTok < pn.firstTok + pn.tokCount {
+                                let ec0 = firstChildOf(nodes, pc)
+                                let ec = ec0
+                                while ec != NO_NODE && nodes[ec.toUsize()].firstTok <= eqTok {
+                                    ec = nextSiblingOf(nodes, ec)
+                                }
+                                if ec != NO_NODE {
+                                    let pidx0 = paramSpan.start + pi0
+                                    let prm = prog.params.asSlice()[pidx0]
+                                    prm.hasDefault = true
+                                    prm.defaultExprNode = ec
+                                    prm.defaultExprModIdx = modIdx
+                                    let _ = prog.params.set(pidx0, prm)
+                                }
+                            }
+                            pi0 += 1
+                        }
+                        pc = nextSiblingOf(nodes, pc)
+                    }
+                }
+            }
+            scanProjections(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if it.kind == .TypeAlias {
+            genSpan = scanGenericSpan(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                inout prog
+            )
+            aliasSpecIdx = scanAliasSpec(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                inout prog
+            )
+            aliasTy = if aliasSpecIdx == NO_SPEC {
+                TY_UNKNOWN
+            } else {
+                TY_NONE
+            }
+        } else if it.kind == .Unit {
+            recordUnitDecl(src, toks, it.sigStartTok, it.sigEndTok, inout prog)
+            aliasSpecIdx = scanUnitBacking(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                inout prog
+            )
+            aliasTy = if aliasSpecIdx == NO_SPEC {
+                TY_UNKNOWN
+            } else {
+                TY_NONE
+            }
+        } else if it.kind == .SealedStruct {
+            genSpan = scanDeclGenerics(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                "struct",
+                inout prog
+            )
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
+            fieldSpan = scanSealedCases(src, toks, it.bodyStartTok, inout prog)
+            scanConformances(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if isContainerKind(it.kind) {
+            genSpan = scanDeclGenerics(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                containerKeyword(it.kind),
+                inout prog
+            )
+            scanLayoutAttrs(src, toks, it.sigStartTok, inout layoutKind, inout cacheAligned, inout bfFlags, inout bfBackingSpec, inout explicitAlign, inout prog, hir.moduleSym)
+            fieldSpan = scanContainerFields(src, toks, nodes, it.cstNodeId, it.bodyStartTok, inout prog)
+            for fi in fieldSpan.start..(fieldSpan.start + fieldSpan.count) {
+                let fld0 = prog.fields.asSlice()[fi]
+                fld0.defaultExprModIdx = modIdx
+                let _ = prog.fields.set(fi, fld0)
+            }
+            // Sprint 41 (RFC-0007 S2.3.3): every isolated class gains a
+            // hidden trailing u64 field carrying its actor mutex handle
+            // (kir creates it in init/struct-literal lowering, locks it
+            // around every export method, frees it in the drop). The
+            // ISO_LOCK_SYM sentinel keeps it unnameable from source.
+            if (it.classMods & MOD_ISOLATED) != 0 {
+                prog.fields.push(SemaField {
+                        nameSym: ISO_LOCK_SYM,
+                        vis: Visibility.Private,
+                        tyId: TY_U64,
+                        specIdx: NO_SPEC,
+                        hasDefault: false,
+                        defaultExprNode: 0,
+                        defaultExprModIdx: 0,
+                        defaultNameSym: 0,
+                        bitWidth: 0,
+                        bitOffset: 0,
+                        bitSigned: false
+                    })
+                fieldSpan.count += 1
+            }
+            scanViewGroups(
+                src,
+                toks,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                modIdx,
+                inout prog
+            )
+            scanConformances(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+            scanUsesRequires(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if it.kind == .Extend {
+            scanExtendHeader(
+                src,
+                toks,
+                it.sigStartTok,
+                it.bodyStartTok,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        } else if it.kind == .Interface {
+            genSpan = scanDeclGenerics(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                "interface",
+                inout prog
+            )
+            fieldSpan = scanInterfaceMethods(
+                src,
+                toks,
+                it.bodyStartTok,
+                inout prog
+            )
+        } else if it.kind == .Enum {
+            genSpan = scanDeclGenerics(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                "enum",
+                inout prog
+            )
+            fieldSpan = scanEnumVariants(src, toks, it.bodyStartTok, inout prog)
+        }
+        if it.kind == .Func {
+            recordBounds(
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                genSpan,
+                ownerItemIdx,
+                prog.items.len().toU32(),
+                inout prog
+            )
+        }
+        prog.items.push(SemaItem {
+                modIdx,
+                kind: it.kind,
+                vis: it.vis,
+                nameSym: it.nameSym,
+                ownerItemIdx,
+                declaredEff: it.effects,
+                transEff: it.effects,
+                fxUses: 0,
+                fxForbids: 0,
+                fxForbidsProp: 0,
+                fxFlags: 0,
+                tokStart,
+                recvMode,
+                isStatic,
+                retTy,
+                paramStart: paramSpan.start,
+                paramCount: paramSpan.count,
+                fieldStart: fieldSpan.start,
+                fieldCount: fieldSpan.count,
+                aliasTy,
+                retSpecIdx,
+                aliasSpecIdx,
+                errTy,
+                errSpecIdx,
+                genericStart: genSpan.start,
+                genericCount: genSpan.count,
+                cstNodeId: it.cstNodeId,
+                classMods: it.classMods | hintMods,
+                fnFlags: it.fnFlags,
+                layoutKind,
+                cacheAligned,
+                explicitAlign,
+                bfFlags,
+                bfBackingSpec,
+                bfBackingTy,
+                bodyModIdx: modIdx,
+                hasBody,
+                hasProj: false,
+                projReadMask: 0,
+                projWriteMask: 0,
+                superItemIdx: 0xFFFFFFFF,
+                ownFieldStart: fieldSpan.start.toU32(),
+                ownFieldCount: fieldSpan.count.toU32(),
+                vtableSlotCount: 0,
+                vtableSlotIdx: 0xFFFFFFFF
+            })
+        if genSpan.count > 0 {
+            validateGenericDefaultOrder(inout prog, genSpan, hir.moduleSym, it.nameSym, tokStart)
+        }
+        if isContainerKind(it.kind) {
+            scanProps(src, toks, nodes, it.cstNodeId, prog.items.len().toU32() - 1, modIdx, inout prog)
+        }
+        if it.kind == .Func || it.kind == .ExternFunc {
+            const callerIdx = prog.items.len().toU32() - 1
+            if hasPre {
+                const fromRaw = if it.bodyStartTok > toks.len {
+                    toks.len
+                } else {
+                    it.bodyStartTok
+                }
+                const stopRaw = if it.bodyEndTok > toks.len {
+                    toks.len
+                } else {
+                    it.bodyEndTok
+                }
+                if fromRaw < stopRaw {
+                    const fromU = fromRaw.toU32()
+                    const stopU = stopRaw.toU32()
+                    let lo: usize = 0
+                    let hi = preTok.len
+                    while lo < hi {
+                        const mid = (lo + hi) / 2
+                        if preTok[mid] < fromU {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    let ci = lo
+                    while ci < preTok.len && preTok[ci] < stopU {
+                        const tokIdx = preTok[ci].toUsize()
+                        if tokIdx < toks.len {
+                            const ct = toks[tokIdx]
+                            let qsym: u32 = 0
+                            if ci < preQual.len && preQual[ci] != NO_NODE && preQual[ci].toUsize() < toks.len {
+                                qsym = toks[preQual[ci].toUsize()].sym
+                            }
+                            prog.calls.push(CallSite {
+                                    callerItemIdx: callerIdx,
+                                    qualifierSym: qsym,
+                                    calleeSym: ct.sym,
+                                    tokStart: ct.start
+                                })
+                        }
+                        ci += 1
+                    }
+                }
+            } else {
+                scanCalls(
+                    src,
+                    toks,
+                    callerIdx,
+                    it.bodyStartTok,
+                    it.bodyEndTok,
+                    inout prog.calls
+                )
+            }
+        }
+        if it.kind == .MetaConst {
+            evalMetaConst(
+                inout prog,
+                src,
+                toks,
+                it.sigStartTok,
+                it.sigEndTok,
+                it.nameSym,
+                hir.moduleSym,
+                metaSyms,
+                metaStarts,
+                metaEnds
+            )
+        }
+    }
+    prog.modules.push(ModMeta {
+            modSym: hir.moduleSym,
+            layerIdx: -1,
+            itemStart: itemBase,
+            itemCount: prog.items.len() - itemBase,
+            importStart: importBase,
+            importCount: hirImps.len,
+            duplicateCount: hir.duplicateCount,
+            profileMask: profileMaskOf(src, toks)
+        })
+}
+
+// Borrows `hir` read-only — caller retains ownership and frees via `defer`.
+export func ingestModule(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    hir: HirModule
+) ! Alloc {
+    let none = List<u32>.new()
+    defer {
+        (move none).free()
+    }
+    ingestModulePre(inout prog, src, toks, nodes, hir, false, none.asSlice(), none.asSlice())
+}
+
+export func scanQualifierTokBefore(src: Str, toks: Token[], identIdx: usize): u32 {
+    const dot = prevSig(toks, identIdx)
+    if !tokIs(src, toks, dot, ".") {
+        return NO_NODE
+    }
+    const lhs = prevSig(toks, dot)
+    if lhs >= toks.len {
+        return NO_NODE
+    }
+    if toks[lhs].kind == .Ident {
+        return lhs.toU32()
+    }
+    if tokIs(src, toks, lhs, ">") {
+        let depth: i32 = 1
+        let r = lhs
+        while r > 0 && depth > 0 {
+            r -= 1
+            const rt = toks[r]
+            if rt.kind == .Punct && rt.len == 1 && src[rt.start] == b'>' {
+                depth += 1
+            } else if rt.kind == .Punct && rt.len == 1 && src[rt.start] == b'<' {
+                depth -= 1
+            }
+        }
+        const before = prevSig(toks, r)
+        if before < toks.len && toks[before].kind == .Ident {
+            return before.toU32()
+        }
+    }
+    return NO_NODE
+}
+
+// Sprint 50: whole-file call candidate scan for parallel parse workers.
+// Records (callee token index, qualifier token index or NO_NODE); the main
+// thread filters by each function body range after symbol replay.
+export func scanCallTokens(
+    src: Str,
+    toks: Token[],
+    inout outTok: List<u32>,
+    inout outQual: List<u32>
+) ! Alloc {
+    // Sprint 50: precompute matching > offsets for every single-char < in one
+    // pass; the naive skipGenericArgs scan from each comparison operator was
+    // quadratic on expression-heavy bodies.
+    let matchAfter = List<u32>.new()
+    matchAfter.fillBytes(toks.len, 0)
+    defer {
+        (move matchAfter).free()
+    }
+    let angleStack = List<u32>.new()
+    defer {
+        (move angleStack).free()
+    }
+    for k in 0..toks.len {
+        const kt = toks[k]
+        if kt.kind == .Punct && kt.len == 1 {
+            const kc = src[kt.start]
+            if kc == b'<' {
+                angleStack.push(k.toU32())
+            } else if kc == b'>' && angleStack.len() > 0 {
+                const top = angleStack.len() - 1
+                const openIdx = angleStack.asSlice()[top].toUsize()
+                const _ = matchAfter.set(openIdx, (k + 1).toU32())
+                angleStack.truncate(top)
+            }
+        }
+    }
+    for i in 0..toks.len {
+        const t = toks[i]
+        if t.kind != .Ident {
+            continue
+        }
+        let next = i + 1
+        while next < toks.len {
+            const nk = toks[next].kind
+            if nk != .Whitespace && nk != .Newline && nk != .LineComment && nk != .DocComment && nk != .BlockComment {
+                break
+            }
+            next += 1
+        }
+        if next >= toks.len {
+            continue
+        }
+        let tn = toks[next]
+        let isCall = tn.kind == .Punct && tn.len == 1 && src[tn.start] == b'('
+        if !isCall && tn.kind == .Punct && tn.len == 1 && src[tn.start] == b'<' {
+            const matched = matchAfter.asSlice()[next]
+            let after = if matched == 0 {
+                toks.len
+            } else {
+                matched.toUsize()
+            }
+            while after < toks.len {
+                const ak = toks[after].kind
+                if ak != .Whitespace && ak != .Newline && ak != .LineComment && ak != .DocComment && ak != .BlockComment {
+                    break
+                }
+                after += 1
+            }
+            if after < toks.len {
+                tn = toks[after]
+                isCall = tn.kind == .Punct && tn.len == 1 && src[tn.start] == b'('
+            }
+        }
+        if isCall {
+            outTok.push(i.toU32())
+            outQual.push(scanQualifierTokBefore(src, toks, i))
+        }
+    }
+}
