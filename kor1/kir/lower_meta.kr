@@ -1,0 +1,711 @@
+@profile(.native)
+module kir.lower_meta
+
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { findChildKind }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
+import hir.types { HirItemKind }
+import sema.model { ParamMode, SemaProgram }
+import sema.ty { TyId, TY_NONE }
+import kir.mono { MonoMethodEntry }
+import kir.ctx_eval {
+    D_SLICE,
+    RS_OPTION_SRET,
+    SK_AGGREGATE,
+    SK_SCALAR,
+    badE,
+    bindAliasSlot,
+    bindPush,
+    cloLambdaOf,
+    scalarOf
+}
+import kir.ctx {
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL,
+    attachProgram,
+    newCtx
+}
+import kir.ctx_types {
+    i32Of,
+    lambdaOf,
+    lambdaSigOf,
+    pointeeOf
+}
+import kir.ctx_lookup {
+    metaFind,
+    metaTrack,
+    primTag,
+    resetFrame,
+    resultErrTy,
+    resultOkTy,
+    scalarDecl,
+    sigResult,
+    sretOf,
+    thisOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.drop { emitOwnedDropsFrom, isOwnedTyId, ownedPush }
+import kir.emit { internPtr }
+import kir.emit_ops { allocDeclSlot, assembleRegions, coerce }
+import kir.emit_inst { copyAggregate, endRegion, setResults2 }
+import kir.emit_flow { ensureErrSlots, initTypes }
+import kir.emit_str { slotStoreE }
+import kir.tymap_types {
+    allocVarSlot,
+    declIsAggLike,
+    paramTyKir,
+    returnShape
+}
+import kir.tymap {
+    applySubst,
+    declKind,
+    envStructTyOf,
+    valueTyKir
+}
+import kir.ctrl { lowerFuncBodyNode, selectEarlyReturn }
+import kir.types { KirModule }
+import kir.lower {
+    lowerOneFunction,
+    lowerDefaultGetterBody,
+    lowerFieldDefaultGetterBody,
+    lowerPendingIter,
+    lowerFunctionBodyWithPlan,
+    PROFILE_NATIVE,
+    KirEmitCtx,
+    registerSyntheticSignatures,
+    paramEnd,
+    seedGenericTypes,
+    errTyFor,
+    registerModuleSignatures,
+    registerClosureSignatures,
+    lowerClosureBody,
+    evalKirMetaOr,
+    funcNodeForItem,
+    omegaNameSym,
+    itemByName,
+    selectResultExit,
+    registerFieldDefaultGetters
+}
+
+
+export func lowerSpecBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    specIdx: u32, mv: ModView) ! Alloc {
+    let sidx = specIdx.toUsize()
+    if sidx >= c.poly.specLambda.len() {
+        return
+    }
+    if sidx < c.poly.specKey.len() && (c.poly.specKey.asSlice()[sidx] & 0x80000000) != 0 {
+        return
+    }
+    let itemIdx = c.poly.specCallee.asSlice()[sidx]
+    let lam = c.poly.specLambda.asSlice()[sidx]
+    if lam != NO_VAL && lam.toUsize() < m.lambdas.len() {
+        let root0 = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+        if root0.toUsize() < m.regions.len() && m.regions.asSlice()[root0.toUsize()].resultCount > 0 {
+            return
+        }
+    }
+    let idx = itemIdx.toUsize()
+    if idx >= c.module.items.len || lam == NO_VAL {
+        return
+    }
+    let it = c.module.items[idx]
+    let savedSubstS = List<TyId>.withCapacity(c.types.activeSubst.len())
+    defer (move savedSubstS).free()
+    for ssi in 0..c.types.activeSubst.len() {
+        savedSubstS.push(c.types.activeSubst.asSlice()[ssi])
+    }
+    let savedGenS = List<u32>.withCapacity(c.types.activeGenSyms.len())
+    defer (move savedGenS).free()
+    for sgi in 0..c.types.activeGenSyms.len() {
+        savedGenS.push(c.types.activeGenSyms.asSlice()[sgi])
+    }
+    c.types.activeSubst.clear()
+    c.types.activeGenSyms.clear()
+    const specRaw = if sidx < c.poly.specDone.len() {
+        c.poly.specDone.asSlice()[sidx]
+    } else {
+        0
+    }
+    if specRaw > 0 {
+        const specMono = specRaw - 1
+        if specMono.toUsize() < c.types.mono.methods.len() {
+            const meS = c.types.mono.methods.asSlice()[specMono.toUsize()]
+            const flatS = c.types.mono.monoArgs.asSlice()
+            for sai in 0..meS.argCount {
+                c.types.activeSubst.push(flatS[meS.argStart + sai])
+            }
+        }
+    }
+    const gparamsS = c.types.genParamsCopy.asSlice()
+    if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.module.items.len {
+        const ownerS = c.module.items[it.ownerItemIdx.toUsize()]
+        for giS in 0..ownerS.genericCount {
+            if ownerS.genericStart + giS < gparamsS.len {
+                c.types.activeGenSyms.push(gparamsS[ownerS.genericStart + giS])
+            }
+        }
+    }
+    for giS2 in 0..it.genericCount {
+        if it.genericStart + giS2 < gparamsS.len {
+            c.types.activeGenSyms.push(gparamsS[it.genericStart + giS2])
+        }
+    }
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let errTy = resultErrTy(m, retTy)
+    if errTy == NO_TY {
+        errTy = errTyFor(inout m, inout c, itemIdx)
+    }
+    let bodyRetTy = if errTy != NO_TY {
+        resultOkTy(m, retTy)
+    } else {
+        retTy
+    }
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    resetFrame(inout c, root, stateParam, bodyRetTy, c.flow.endTok)
+    c.slots.curItem = itemIdx
+    c.init.fnOptSret = returnShape(c, applySubst(inout c, it.retTy)) == RS_OPTION_SRET
+    c.defers.errTy = errTy
+    if errTy != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let savedHofActive = c.poly.hofActive
+    let savedHofLen = c.poly.hofParamIdx.len()
+    c.poly.hofActive = true
+    let off: u32 = 0
+    let sretStruct = sretOf(c, itemIdx)
+    if sretStruct != NO_TY {
+        const vals0 = m.regionParams.asSlice()
+        c.flow.sretVal = vals0[(rrec.paramStart + off).toUsize()]
+        off += 1
+    }
+    let thisTy = thisOf(c, itemIdx)
+    if thisTy != NO_TY {
+        const vals1 = m.regionParams.asSlice()
+        let pv = vals1[(rrec.paramStart + off).toUsize()]
+        let selfSym = interner.intern("this")
+        let selfTy = pointeeOf(inout m, thisTy)
+        let slot0 = bindAliasSlot(inout c, selfSym, selfTy, thisTy, pv, TY_NONE, SK_AGGREGATE)
+        bindPush(inout c, selfSym, slot0)
+        off += 1
+    }
+    let pend = paramEnd(c, idx)
+    let bStart = c.poly.specBindStart.asSlice()[sidx]
+    let bCount = c.poly.specBindCount.asSlice()[sidx]
+    for j in it.paramStart..pend {
+        let p = c.module.sparams[j]
+        let pj = (j - it.paramStart).toU32()
+        let pv2 = m.regionParams.asSlice()[(rrec.paramStart + off + pj).toUsize()]
+        let bindAt: i32 = -1
+        for bi in 0..bCount {
+            if c.poly.specBindParam.asSlice()[bStart + bi] == pj {
+                bindAt = bi.toI32()
+            }
+        }
+        if bindAt >= 0 {
+            let bIdx = bStart + bindAt.toUsize()
+            let bKind = c.poly.specBindKind.asSlice()[bIdx]
+            let bTarget = c.poly.specBindTarget.asSlice()[bIdx]
+            let slot = if bKind == 0 {
+                let envTyB = envStructTyOf(inout m, inout c, bTarget)
+                bindAliasSlot(inout c, p.nameSym, envTyB, internPtr(inout m, envTyB, true), pv2, p.tyId, SK_AGGREGATE)
+            } else {
+                let slotF = allocDeclSlot(inout m, inout c, p.nameSym, scalarDecl(i32Of(c), p.tyId))
+                slotStoreE(inout m, inout c, slotF, valE(i32Of(c), pv2))
+                slotF
+            }
+            bindPush(inout c, p.nameSym, slot)
+            let targetLam = if bKind == 0 {
+                cloLambdaOf(c, bTarget)
+            } else {
+                lambdaOf(c, bTarget)
+            }
+            c.poly.hofParamIdx.push(pj)
+            c.poly.hofKind.push(bKind)
+            c.poly.hofTargetLam.push(targetLam)
+            c.poly.hofEnvSlot.push(slot)
+        } else {
+            let pty = applySubst(inout c, p.tyId)
+            let kind = declKind(c, pty)
+            let value = valueTyKir(inout m, inout c, pty, 0)
+            let paramTy = paramTyKir(inout m, inout c, pty, p.mode)
+            let isAgg = declIsAggLike(c, pty)
+            let moveOwnedAgg = p.mode == ParamMode.Move && isAgg && isOwnedTyId(inout m, inout c, inout interner, pty)
+            if value != NO_TY && paramTy != NO_TY && kind != D_SLICE && (isAgg || p.mode == ParamMode.Inout) && !moveOwnedAgg {
+                let stored = if isAgg {
+                    pointeeOf(inout m, value)
+                } else {
+                    value
+                }
+                let slot2 = bindAliasSlot(
+                    inout c,
+                    p.nameSym,
+                    stored,
+                    paramTy,
+                    pv2,
+                    pty,
+                    if isAgg {
+                        SK_AGGREGATE
+                    } else {
+                        SK_SCALAR
+                    }
+                )
+                bindPush(inout c, p.nameSym, slot2)
+            } else if value != NO_TY {
+                let slot3 = allocVarSlot(inout m, inout c, p.nameSym, pty)
+                if slot3 != NO_SLOT {
+                    let again = m.regionParams.asSlice()
+                    let v2 = again[(rrec.paramStart + off + pj).toUsize()]
+                    slotStoreE(inout m, inout c, slot3, valE(value, v2))
+                    bindPush(inout c, p.nameSym, slot3)
+                    if p.mode == ParamMode.Move && isOwnedTyId(inout m, inout c, inout interner, pty) {
+                        ownedPush(inout m, inout c, slot3, pty)
+                    }
+                }
+            }
+        }
+    }
+    let tail: EVal = badE()
+    let nodeIdx = funcNodeForItem(c, itemIdx, mv)
+    if nodeIdx < mv.nodes.len {
+        const bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
+        if bodyId != NO_NODE {
+            tail = lowerFuncBodyNode(inout m, inout c, inout interner, bodyId, false, mv)
+        } else {
+            const arrowId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.ArrowBody)
+            if arrowId != NO_NODE {
+                tail = lowerFuncBodyNode(inout m, inout c, inout interner, arrowId, true, mv)
+            }
+        }
+    }
+    let finalVal = c.types.voidVal
+    if c.flow.sretVal != NO_VAL && !c.init.fnOptSret && tail.v != NO_VAL && tail.v != c.flow.sretVal {
+        const sret = c.flow.sretVal
+        const dstTy = pointeeOf(inout m, valueType(m, sret))
+        if dstTy != NO_TY {
+            copyAggregate(inout m, inout c, sret, tail.v, dstTy)
+        }
+    }
+    if errTy != NO_TY {
+        const okV = if bodyRetTy != NO_TY && bodyRetTy != voidOf(c) {
+            selectEarlyReturn(inout m, inout c, tail)
+        } else {
+            c.types.voidVal
+        }
+        finalVal = selectResultExit(inout m, inout c, inout interner, okV, retTy)
+    } else if retTy != NO_TY && retTy != voidOf(c) {
+        finalVal = coerce(
+            inout m,
+            inout c,
+            valE(retTy, selectEarlyReturn(inout m, inout c, tail)),
+            retTy
+        )
+    }
+    if c.owned.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    c.poly.hofParamIdx.truncate(savedHofLen)
+    c.poly.hofKind.truncate(savedHofLen)
+    c.poly.hofTargetLam.truncate(savedHofLen)
+    c.poly.hofEnvSlot.truncate(savedHofLen)
+    c.poly.hofActive = savedHofActive
+    if sidx < c.poly.specKey.len() {
+        let _ = c.poly.specKey.set(sidx, c.poly.specKey.asSlice()[sidx] | 0x80000000)
+    }
+    setResults2(inout m, root, finalVal, c.flow.state)
+    endRegion(inout c)
+    c.types.activeSubst.clear()
+    for ssi2 in 0..savedSubstS.len() {
+        c.types.activeSubst.push(savedSubstS.asSlice()[ssi2])
+    }
+    c.types.activeGenSyms.clear()
+    for sgi2 in 0..savedGenS.len() {
+        c.types.activeGenSyms.push(savedGenS.asSlice()[sgi2])
+    }
+}
+
+export func lowerPendingSpecs(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    modIdx: u32, mv: ModView) ! Alloc {
+    let si: usize = 0
+    let nSpec = c.poly.specCallee.len()
+    while si < nSpec {
+        let callee = c.poly.specCallee.asSlice()[si]
+        if callee.toUsize() < c.module.items.len && c.module.items[callee.toUsize()].bodyModIdx == modIdx {
+            lowerSpecBody(inout m, inout c, inout interner, si.toU32(), mv)
+        }
+        si += 1
+        nSpec = c.poly.specCallee.len()
+    }
+}
+
+export func lowerModuleFunctions(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    modIdx: u32, mv: ModView) ! Alloc {
+    const mods = c.module.mods
+    const idx = modIdx.toUsize()
+    if idx >= mods.len {
+        return
+    }
+    for i in 0..c.module.items.len {
+        if c.module.items[i].bodyModIdx != modIdx {
+            continue
+        }
+        if i >= c.itemInfo.itemLambda.len() {
+            continue
+        }
+        if c.itemInfo.itemLambda.asSlice()[i] == NO_VAL {
+            continue
+        }
+        if c.itemInfo.itemSig.asSlice()[i] == NO_TY {
+            continue
+        }
+        lowerOneFunction(inout m, inout c, inout interner, i.toU32(), mv)
+    }
+    let loweredParamGetters = List<u32>.new()
+    defer {
+        (move loweredParamGetters).free()
+    }
+    for i in 0..c.module.items.len {
+        let it3 = c.module.items[i]
+        if it3.kind != HirItemKind.Func || it3.bodyModIdx != modIdx {
+            continue
+        }
+        let pend3 = if it3.paramStart + it3.paramCount > c.module.sparams.len {
+            c.module.sparams.len
+        } else {
+            it3.paramStart + it3.paramCount
+        }
+        for pj in it3.paramStart..pend3 {
+            let prm2 = c.module.sparams[pj]
+            if prm2.hasDefault && prm2.defaultExprNode != NO_NODE && prm2.defaultExprModIdx == modIdx && pj < c.itemInfo.paramDefaultLambda.len() && c.itemInfo.paramDefaultLambda.asSlice()[pj] != NO_VAL {
+                let plam = c.itemInfo.paramDefaultLambda.asSlice()[pj]
+                let pseen = false
+                for li in 0..loweredParamGetters.len() {
+                    if loweredParamGetters.asSlice()[li] == plam {
+                        pseen = true
+                    }
+                }
+                if !pseen {
+                    loweredParamGetters.push(plam)
+                    lowerDefaultGetterBody(inout m, inout c, inout interner, i.toU32(), pj.toU32(), mv)
+                }
+            }
+        }
+    }
+    let loweredFieldGetters = List<u32>.new()
+    defer {
+        (move loweredFieldGetters).free()
+    }
+    for i in 0..c.module.items.len {
+        let it4 = c.module.items[i]
+        let k4 = it4.kind
+        if k4 == HirItemKind.Struct || k4 == HirItemKind.Class || k4 == HirItemKind.LinearClass || k4 == HirItemKind.ViewStruct || k4 == HirItemKind.SealedStruct || k4 == HirItemKind.Mixin {
+            let fend4 = if it4.fieldStart + it4.fieldCount > c.module.sfields.len {
+                c.module.sfields.len
+            } else {
+                it4.fieldStart + it4.fieldCount
+            }
+            for fj in it4.fieldStart..fend4 {
+                let fld4 = c.module.sfields[fj]
+                if fld4.hasDefault && fld4.defaultExprModIdx == modIdx && fld4.defaultExprModIdx != it4.modIdx && fj < c.itemInfo.fieldDefaultLambda.len() && c.itemInfo.fieldDefaultLambda.asSlice()[fj] != NO_VAL {
+                    let lam4 = c.itemInfo.fieldDefaultLambda.asSlice()[fj]
+                    let seen4 = false
+                    for li in 0..loweredFieldGetters.len() {
+                        if loweredFieldGetters.asSlice()[li] == lam4 {
+                            seen4 = true
+                        }
+                    }
+                    if !seen4 {
+                        loweredFieldGetters.push(lam4)
+                        lowerFieldDefaultGetterBody(inout m, inout c, inout interner, i.toU32(), fj.toU32(), mv)
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0..c.poly.cloModIdx.len {
+        if c.poly.cloModIdx[ci] == modIdx {
+            lowerClosureBody(inout m, inout c, inout interner, ci.toU32(), mv)
+        }
+    }
+    lowerPendingSpecs(inout m, inout c, inout interner, modIdx, mv)
+    lowerPendingIter(inout m, inout c, inout interner, modIdx, mv)
+}
+
+export func lowerOneMonoMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    monoMIdx: u32, mv: ModView) ! Alloc {
+    const idx = monoMIdx.toUsize()
+    if idx >= c.types.mono.methods.len() {
+        return
+    }
+    const e = c.types.mono.methods.asSlice()[idx]
+    if !e.lowered && c.types.mono.unloweredCount > 0 {
+        c.types.mono.unloweredCount -= 1
+    }
+    const _ = c.types.mono.methods.set(
+        idx,
+        MonoMethodEntry {
+            methodItemIdx: e.methodItemIdx,
+            ownerMonoIdx: e.ownerMonoIdx,
+            argStart: e.argStart,
+            argCount: e.argCount,
+            kirFuncIdx: e.kirFuncIdx,
+            kirSigTy: e.kirSigTy,
+            kirRetTy: e.kirRetTy,
+            kirSretTy: e.kirSretTy,
+            kirThisTy: e.kirThisTy,
+            optSret: e.optSret,
+            lowered: true
+        }
+    )
+    c.types.activeSubst.clear()
+    const flat = c.types.mono.monoArgs.asSlice()
+    for ai in 0..e.argCount {
+        c.types.activeSubst.push(flat[e.argStart + ai])
+    }
+    c.types.activeGenSyms.clear()
+    const it = c.module.items[e.methodItemIdx.toUsize()]
+    const gparams = c.types.genParamsCopy.asSlice()
+    if it.ownerItemIdx != NO_ITEM {
+        const owner = c.module.items[it.ownerItemIdx.toUsize()]
+        for gi in 0..owner.genericCount {
+            if owner.genericStart + gi < gparams.len {
+                c.types.activeGenSyms.push(gparams[owner.genericStart + gi])
+            }
+        }
+    }
+    for gi in 0..it.genericCount {
+        if it.genericStart + gi < gparams.len {
+            c.types.activeGenSyms.push(gparams[it.genericStart + gi])
+        }
+    }
+    c.types.mono.curMonoIdx = monoMIdx
+    lowerFunctionBodyWithPlan(
+        inout m,
+        inout c,
+        inout interner,
+        e.methodItemIdx,
+        e.kirFuncIdx,
+        e.kirRetTy,
+        e.kirSretTy,
+        e.kirThisTy,
+        e.optSret, mv)
+    c.types.mono.curMonoIdx = 0xFFFFFFFF
+    c.types.activeSubst.clear()
+    c.types.activeGenSyms.clear()
+}
+
+// ------------------------------------------------------------------ bodies
+export func lowerModuleMonoMethods(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    modIdx: u32, mv: ModView) ! Alloc {
+    // Sprint 56 perf: resume from this module's cursor instead of rescanning
+    // every mono method entry on each wave/module.
+    while c.caches.monoCursor.len() < c.module.mods.len {
+        c.caches.monoCursor.push(0)
+    }
+    let i: usize = 0
+    if modIdx.toUsize() < c.caches.monoCursor.len() {
+        i = c.caches.monoCursor.asSlice()[modIdx.toUsize()].toUsize()
+    }
+    while i < c.types.mono.methods.len() {
+        const e = c.types.mono.methods.asSlice()[i]
+        if !e.lowered {
+            const idx = e.methodItemIdx.toUsize()
+            if idx < c.module.items.len && c.module.items[idx].bodyModIdx == modIdx {
+                lowerOneMonoMethod(inout m, inout c, inout interner, i.toU32(), mv)
+            }
+        }
+        i += 1
+    }
+    if modIdx.toUsize() < c.caches.monoCursor.len() {
+        const _mc = c.caches.monoCursor.set(modIdx.toUsize(), i.toU32())
+    }
+}
+
+// ------------------------------------------------------------------ meta const folding
+// `meta const NAME: T = <int literal>` has no lambda and no KIR node: it only ever
+// contributes a folded constant that kir.ctrl substitutes at the use site. The scan
+// runs while the module's CST is attached, because registration itself never reads
+// a token.
+export func trackMetaConsts(inout c: LCtx, mv: ModView) ! Alloc {
+    const toks = mv.toks
+    if toks.len == 0 {
+        return
+    }
+    let i: usize = 0
+    while i < toks.len {
+        const tk = toks[i]
+        if tk.len != 4 || mv.src[tk.start] != b'm' || mv.src[tk.start + 1] != b'e' || mv.src[tk.start + 2] != b't' || mv.src[tk.start + 3] != b'a' {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        skipTrivia(toks, inout j)
+        if j < toks.len && tokIs(mv.src, toks, j, "const") {
+            j += 1
+            skipTrivia(toks, inout j)
+        }
+        if j >= toks.len {
+            break
+        }
+        const nameSym = toks[j].sym
+        j += 1
+        skipTrivia(toks, inout j)
+        let ty = NO_TY
+        if j < toks.len && tokIs(mv.src, toks, j, ":") {
+            j += 1
+            skipTrivia(toks, inout j)
+            if j < toks.len {
+                const tag = primTag(tokText(mv.src, toks[j]))
+                if tag != NO_TY {
+                    ty = scalarOf(c, tag)
+                }
+                j += 1
+            }
+        }
+        skipTrivia(toks, inout j)
+        if j >= toks.len || !tokIs(mv.src, toks, j, "=") {
+            i += 1
+            continue
+        }
+        j += 1
+        skipTrivia(toks, inout j)
+        if j >= toks.len {
+            i += 1
+            continue
+        }
+        const exprStart = j
+        let ok = true
+        const lo = evalKirMetaOr(c, mv, inout j, inout ok)
+        if ok && nameSym != 0 && metaFind(c, nameSym) == NO_SLOT {
+            metaTrack(inout c, nameSym, itemByName(c, nameSym), lo, 0, ty)
+        }
+        i = if j > exprStart {
+            j
+        } else {
+            exprStart + 1
+        }
+    }
+}
+
+// Single-module entry point, unchanged in behaviour: the module is its own entry
+// module, so the prefix is empty and every lambda keeps its bare name.
+export func lowerProgramToKir(
+    mv: ModView,
+    prog: SemaProgram,
+    modIdx: u32,
+    inout interner: Interner
+): KirModule ! Alloc {
+    if modIdx.toUsize() >= prog.modules.len() {
+        return KirModule.new()
+    }
+    let m = KirModule.new()
+    let c = newCtx(modIdx, prog.items.len(), 0)
+    m.profileMask = PROFILE_NATIVE
+    m.nameSym = omegaNameSym(inout interner)
+    attachProgram(inout c, prog, modIdx)
+    initTypes(inout m, inout c)
+    seedGenericTypes(inout m, inout c, inout interner)
+    registerModuleSignatures(inout m, inout c, modIdx, modIdx, inout interner)
+    registerSyntheticSignatures(inout m, inout c, modIdx, inout interner)
+    registerFieldDefaultGetters(inout m, inout c, inout interner)
+    registerClosureSignatures(inout m, inout c, inout interner)
+    c.flow.endTok = mv.toks.len
+    trackMetaConsts(inout c, mv)
+    lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)
+    while c.types.mono.hasUnloweredMethods() {
+        lowerModuleMonoMethods(inout m, inout c, inout interner, modIdx, mv)
+    }
+    assembleRegions(inout m, inout c)
+    return move m
+}
+
+// Pass 3b. Lowers the free functions declared in `modIdx`, using that module's
+// own source and CST. Any module may be lowered in any order and exactly once.
+export func lowerWorkspaceModule(
+    inout ctx: KirEmitCtx,
+    mv: ModView,
+    prog: SemaProgram,
+    modIdx: u32,
+    inout interner: Interner
+) ! Alloc {
+    attachProgram(inout ctx.c, prog, modIdx)
+    if modIdx.toUsize() < ctx.c.module.mods.len {
+        ctx.c.flow.endTok = mv.toks.len
+        lowerModuleFunctions(inout ctx.m, inout ctx.c, inout interner, modIdx, mv)
+    }
+}
+
+export func lowerWorkspaceMonoModule(
+    inout ctx: KirEmitCtx,
+    mv: ModView,
+    prog: SemaProgram,
+    modIdx: u32,
+    inout interner: Interner
+) ! Alloc {
+    attachProgram(inout ctx.c, prog, modIdx)
+    if modIdx.toUsize() < ctx.c.module.mods.len {
+        ctx.c.flow.endTok = mv.toks.len
+        lowerModuleMonoMethods(inout ctx.m, inout ctx.c, inout interner, modIdx, mv)
+    }
+}
+
+export func moduleHasUnloweredMono(inout ctx: KirEmitCtx, modIdx: u32): bool {
+    const entries = ctx.c.types.mono.methods.asSlice()
+    let start: usize = 0
+    if modIdx.toUsize() < ctx.c.caches.monoCursor.len() {
+        start = ctx.c.caches.monoCursor.asSlice()[modIdx.toUsize()].toUsize()
+    }
+    let i = start
+    while i < entries.len {
+        const e = entries[i]
+        if !e.lowered {
+            const idx = e.methodItemIdx.toUsize()
+            if idx < ctx.c.module.items.len && ctx.c.module.items[idx].bodyModIdx == modIdx {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Pass 3b-pre. Pre-scans `meta const` declarations across all workspace modules
+// so imported constants (e.g. `TY_NONE` from `sema.ty`) resolve regardless of BFS order.
+export func trackWorkspaceMetaConsts(
+    inout ctx: KirEmitCtx,
+    mv: ModView,
+    prog: SemaProgram,
+    modIdx: u32
+) ! Alloc {
+    attachProgram(inout ctx.c, prog, modIdx)
+    if modIdx.toUsize() < ctx.c.module.mods.len {
+        ctx.c.flow.endTok = mv.toks.len
+        trackMetaConsts(inout ctx.c, mv)
+    }
+}
