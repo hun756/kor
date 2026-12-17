@@ -48,7 +48,7 @@ workspace "kor1" {
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {
-        modules = ["lsp.json", "lsp.server", "lsp.server_extra"]
+        modules = ["lsp.json", "lsp.server", "lsp.server_extra", "lsp.server_state"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "app"]
     }
 }
