@@ -1,0 +1,809 @@
+@profile(.native)
+module kir.lower_body
+
+import std.str { strEq }
+import std.interner { Interner }
+import syntax.kind { NodeKind, TokKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { skipTrivia, tokIs }
+import hir.types { HirItemKind }
+import sema.model {
+    CAP_MOVE,
+    CAP_VAL,
+    ParamMode,
+    SemaProgram
+}
+import sema.ty { TY_NONE, TY_VOID, namedTy }
+import kir.ctx_eval {
+    D_SLICE,
+    RS_OPTION_SRET,
+    RS_SRET,
+    SK_AGGREGATE,
+    SK_SCALAR,
+    badE,
+    bindAliasSlot,
+    bindPush,
+    bindRestore,
+    bindScope,
+    cloEnvTyOf,
+    cloLambdaOf
+}
+import kir.ctx {
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL,
+    attachProgram,
+    newCtx
+}
+import kir.ctx_types {
+    isAggregateKir,
+    fieldTypeAt,
+    lambdaSigOf,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    metaFind,
+    metaLoAt,
+    methodItemOf,
+    resetFrame,
+    resultOkTy,
+    sigResult,
+    thisOf,
+    tokMagnitude,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.drop {
+    emitDropValue,
+    emitOwnedDropsFrom,
+    isOwnedTyId,
+    ownedPush
+}
+import kir.emit { internPtr, valOf }
+import kir.emit_ops { assembleRegions, coerce }
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    copyAggregate,
+    endRegion,
+    gammaVoid,
+    resultErr,
+    setResults2
+}
+import kir.emit_flow {
+    ensureErrSlots,
+    fieldPtr,
+    gammaTy,
+    initTypes,
+    loadSlotIdx,
+    memLoad,
+    resultOk
+}
+import kir.emit_str { slotStoreE }
+import kir.tymap_types {
+    allocVarSlot,
+    declInner,
+    declIsAggLike,
+    paramTyKir,
+    returnShape
+}
+import kir.tymap {
+    applySubst,
+    declKind,
+    fieldTyKir,
+    valueTyKir
+}
+import kir.ctrl {
+    escapeScanNode,
+    lowerExprNode,
+    lowerFuncBodyNode,
+    selectEarlyReturn
+}
+import kir.types { KTY_ARRAY, KirModule }
+import kir.lower {
+    PROFILE_NATIVE,
+    KirEmitCtx,
+    registerSyntheticSignatures,
+    declareFieldDefaultGetter,
+    paramEnd,
+    seedGenericTypes,
+    registerModuleSignatures,
+    registerClosureSignatures
+}
+
+
+export func registerFieldDefaultGetters(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner
+) ! Alloc {
+    for oi in 0..c.module.items.len {
+        let it = c.module.items[oi]
+        let k = it.kind
+        if k != HirItemKind.Struct && k != HirItemKind.Class && k != HirItemKind.LinearClass && k != HirItemKind.ViewStruct && k != HirItemKind.SealedStruct && k != HirItemKind.Mixin {
+            continue
+        }
+        let fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for fj in it.fieldStart..fend {
+            let fld = c.module.sfields[fj]
+            if fld.hasDefault && fld.defaultExprModIdx != it.modIdx && fj < c.itemInfo.fieldDefaultLambda.len() && c.itemInfo.fieldDefaultLambda.asSlice()[fj] == NO_VAL {
+                let existing: u32 = NO_VAL
+                for ei in 0..c.itemInfo.fieldDefaultLambda.len() {
+                    let elam = c.itemInfo.fieldDefaultLambda.asSlice()[ei]
+                    if existing == NO_VAL && elam != NO_VAL && ei < c.module.sfields.len {
+                        let ef = c.module.sfields[ei]
+                        if ef.hasDefault && ef.defaultNameSym == fld.defaultNameSym && ef.defaultExprModIdx == fld.defaultExprModIdx && ef.defaultExprNode == fld.defaultExprNode && ef.tyId == fld.tyId {
+                            existing = elam
+                        }
+                    }
+                }
+                let glam = if existing != NO_VAL {
+                    existing
+                } else {
+                    declareFieldDefaultGetter(inout m, inout c, inout interner, oi.toU32(), fld.defaultNameSym, fld.tyId)
+                }
+                if glam != NO_VAL {
+                    let _ = c.itemInfo.fieldDefaultLambda.set(fj, glam)
+                }
+            }
+        }
+    }
+}
+
+export func registerWorkspace(
+    inout m: KirModule,
+    inout c: LCtx,
+    entryModIdx: u32,
+    inout interner: Interner
+) ! Alloc {
+    seedGenericTypes(inout m, inout c, inout interner)
+    const mods = c.module.mods
+    for mi in 0..mods.len {
+        registerModuleSignatures(
+            inout m,
+            inout c,
+            mi.toU32(),
+            entryModIdx,
+            inout interner
+        )
+    }
+    registerSyntheticSignatures(inout m, inout c, entryModIdx, inout interner)
+    registerFieldDefaultGetters(inout m, inout c, inout interner)
+    registerClosureSignatures(inout m, inout c, inout interner)
+}
+
+// constants these paths need stay inline at their use sites.
+// crates/kor-cli/src/lower/mod.rs:170 builds the workspace builder as
+// `KirBuilder::new("program")` and never renames it, so the Omega name is a
+// constant, not the entry module's path.
+export func omegaNameSym(inout interner: Interner): u32 ! Alloc {
+    return interner.intern("program")
+}
+// Pass 3a. Registers every module's items into one KirModule before any body is
+// lowered, so forward, mutual and cross-module recursion all resolve against an
+// already-known lambda id. Reads SemaItem data only — no token is touched, which
+// is why the CST views stay empty until a pass-3b call attaches them.
+export func beginWorkspaceKir(
+    prog: SemaProgram,
+    entryModIdx: u32,
+    inout interner: Interner
+): KirEmitCtx ! Alloc {
+    let m = KirModule.new()
+    let c = newCtx(entryModIdx, prog.items.len(), 0)
+    // Sprint 56 perf: pre-size the append-hot lists from the item count so
+    // lowering never reallocates (growth copies dominated small modules).
+    m.nodes.reserve(prog.items.len() * 256)
+    m.values.reserve(prog.items.len() * 256)
+    m.nodeOperands.reserve(prog.items.len() * 512)
+    m.nodeResults.reserve(prog.items.len() * 256)
+    m.regions.reserve(prog.items.len() * 64)
+    m.regionParams.reserve(prog.items.len() * 128)
+    m.regionNodes.reserve(prog.items.len() * 256)
+    m.regionResults.reserve(prog.items.len() * 128)
+    m.subRegions.reserve(prog.items.len() * 64)
+    m.lambdas.reserve(prog.items.len() * 2)
+    c.regions.pairReg.reserve(prog.items.len() * 256)
+    c.regions.pairNode.reserve(prog.items.len() * 256)
+    c.regions.pairFrag.reserve(prog.items.len() * 256)
+    m.profileMask = PROFILE_NATIVE
+    m.nameSym = omegaNameSym(inout interner)
+    attachProgram(inout c, prog, entryModIdx)
+    // Sprint 34: cache the sys.simd.Simd item index for tymap (the
+    // value/field type mappers have no interner to resolve names).
+    for ii in 0..c.module.items.len {
+        const cand = c.module.items[ii]
+        if cand.nameSym == interner.intern("Simd") && cand.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[cand.modIdx.toUsize()].modSym), "sys.simd") {
+            c.module.simdItem = ii.toU32()
+            break
+        }
+    }
+    initTypes(inout m, inout c)
+    registerWorkspace(inout m, inout c, entryModIdx, inout interner)
+    return KirEmitCtx { m: move m, c: move c, entryModIdx: entryModIdx }
+}
+
+// Stage-0's parameter binding (mod.rs:1124-1137): a slice is decomposed into two
+// component slots, an aggregate-like or `inout` parameter *aliases* the incoming
+// pointer, and everything else copies into a fresh StackSlot. `pStart` already
+// skips the hidden sret/receiver parameters.
+export func bindParams(inout m: KirModule, inout c: LCtx, inout interner: Interner, idx: usize, pStart: u32) ! Alloc {
+    const it = c.module.items[idx]
+    const pend = paramEnd(c, idx)
+    let k: usize = 0
+    for j in it.paramStart..pend {
+        const p = c.module.sparams[j]
+        const pty = applySubst(inout c, p.tyId)
+        const kind = declKind(c, pty)
+        const value = valueTyKir(inout m, inout c, pty, 0)
+        const paramTy = paramTyKir(inout m, inout c, pty, p.mode)
+        const vals = m.regionParams.asSlice()
+        const pv = vals[(pStart + k.toU32()).toUsize()]
+        const isAgg = declIsAggLike(c, pty)
+        let slot = NO_SLOT
+        // An owned aggregate arriving by `move` is copied into a fresh slot
+        // instead of aliasing the incoming pointer: the parameter type is
+        // ptr.ro (paramTyKir keeps `move` read-only), and the scope-exit drop
+        // calls drop() through an exclusive pointer, which the verifier
+        // refuses to coerce from ptr.ro. Ownership was transferred at the
+        // call site (its drop flag is already off), so the copy is the sole
+        // owner for the rest of the body.
+        const moveOwnedAgg = p.mode == ParamMode.Move && isAgg && isOwnedTyId(inout m, inout c, inout interner, pty)
+        if value != NO_TY && paramTy != NO_TY && kind != D_SLICE && (isAgg || p.mode == ParamMode.Inout) && !moveOwnedAgg {
+            // The aliased slot stores the inline aggregate for a struct parameter
+            // and the plain value for an `inout` scalar; in both cases the region
+            // parameter itself is the address.
+            const stored = if isAgg {
+                pointeeOf(inout m, value)
+            } else {
+                value
+            }
+            slot = bindAliasSlot(
+                inout c,
+                p.nameSym,
+                stored,
+                paramTy,
+                pv,
+                pty,
+                if isAgg {
+                    SK_AGGREGATE
+                } else if typeTagOf(m, stored) == KTY_ARRAY {
+                    SK_ARRAY
+                } else {
+                    SK_SCALAR
+                }
+            )
+        } else if value != NO_TY {
+            slot = allocVarSlot(inout m, inout c, p.nameSym, pty)
+            if slot != NO_SLOT {
+                // Re-read the parameter window: opening the root region may have
+                // moved the backing buffer.
+                const again = m.regionParams.asSlice()
+                const v2 = again[(pStart + k.toU32()).toUsize()]
+                slotStoreE(inout m, inout c, slot, valE(value, v2))
+            }
+        }
+        if slot != NO_SLOT {
+            bindPush(inout c, p.nameSym, slot)
+            if p.mode == ParamMode.Move && isOwnedTyId(inout m, inout c, inout interner, pty) {
+                ownedPush(inout m, inout c, slot, pty)
+            }
+        }
+        k += 1
+    }
+}
+// A scan of the function's CST subtree. Any return/throw/try forces the
+// retFlag slot to exist (initialized false) before the first statement, so
+// the flag is initialised exactly once on the unconditional path. Functions
+// without one never allocate the slot: statements are gated only by the
+// mayReturn/mayBreak/mayContinue compile-time tracking in kir.ctrl.
+export func bodyNeedsEscape(c: LCtx, nodeIdx: usize, mv: ModView): bool ! Alloc {
+    if nodeIdx >= mv.nodes.len {
+        return false
+    }
+    return escapeScanNode(mv, nodeIdx.toU32())
+}
+
+export func evalKirMetaShift(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaAdd(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "<<") || tokIs(mv.src, mv.toks, pos, ">>") {
+            const isLeft = tokIs(mv.src, mv.toks, pos, "<<")
+            pos += 1
+            const r = evalKirMetaAdd(inout c, mv, inout pos, inout ok)
+            if r >= 64 {
+                ok = false
+                v = 0
+            } else if isLeft {
+                v = v << r
+            } else {
+                v = v >> r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalKirMetaAnd(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaShift(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "&") {
+            pos += 1
+            const r = evalKirMetaShift(inout c, mv, inout pos, inout ok)
+            v = v & r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalKirMetaXor(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaAnd(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "^") {
+            pos += 1
+            const r = evalKirMetaAnd(inout c, mv, inout pos, inout ok)
+            v = v ^ r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+// Sprint 49: folds meta const expressions for the KIR constant table
+// (bitwise/shift/arithmetic precedence over literals and earlier meta
+// consts), mirroring the sema.scan evaluator.
+export func evalKirMetaOr(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaXor(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "|") {
+            pos += 1
+            const r = evalKirMetaXor(inout c, mv, inout pos, inout ok)
+            v = v | r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalKirMetaUnary(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    skipTrivia(mv.toks, inout pos)
+    if pos >= mv.toks.len {
+        ok = false
+        return 0
+    }
+    if tokIs(mv.src, mv.toks, pos, "-") {
+        pos += 1
+        const v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+        return 0 -% v
+    }
+    if tokIs(mv.src, mv.toks, pos, "(") {
+        pos += 1
+        const v = evalKirMetaOr(inout c, mv, inout pos, inout ok)
+        skipTrivia(mv.toks, inout pos)
+        if pos < mv.toks.len && tokIs(mv.src, mv.toks, pos, ")") {
+            pos += 1
+        } else {
+            ok = false
+        }
+        return v
+    }
+    if mv.toks[pos].kind == TokKind.IntLit {
+        const v = tokMagnitude(c, pos, mv)
+        pos += 1
+        return v
+    }
+    if mv.toks[pos].kind == TokKind.Ident || mv.toks[pos].kind == TokKind.Keyword {
+        const sym = mv.toks[pos].sym
+        pos += 1
+        const slot = metaFind(c, sym)
+        if slot != NO_SLOT {
+            return metaLoAt(c, slot)
+        }
+        ok = false
+        return 0
+    }
+    pos += 1
+    ok = false
+    return 0
+}
+
+export func evalKirMetaMul(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "*") {
+            pos += 1
+            const r = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+            v = v *% r
+            continue
+        }
+        if tokIs(mv.src, mv.toks, pos, "/") || tokIs(mv.src, mv.toks, pos, "%") {
+            const isDiv = tokIs(mv.src, mv.toks, pos, "/")
+            pos += 1
+            const r = evalKirMetaUnary(inout c, mv, inout pos, inout ok)
+            if r == 0 {
+                ok = false
+                v = 0
+            } else if isDiv {
+                v = v / r
+            } else {
+                v = v % r
+            }
+            continue
+        }
+        break
+    }
+    return v
+}
+
+export func evalKirMetaAdd(inout c: LCtx, mv: ModView, inout pos: usize, inout ok: bool): u64 ! Alloc {
+    let v = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+    loop {
+        skipTrivia(mv.toks, inout pos)
+        if pos >= mv.toks.len {
+            break
+        }
+        if tokIs(mv.src, mv.toks, pos, "+") {
+            pos += 1
+            const r = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+            v = v +% r
+            continue
+        }
+        if tokIs(mv.src, mv.toks, pos, "-") {
+            pos += 1
+            const r = evalKirMetaMul(inout c, mv, inout pos, inout ok)
+            v = v -% r
+            continue
+        }
+        break
+    }
+    return v
+}
+
+// Assembles the deferred region writes, releases the scratch context and hands
+// back the completed module.
+export func finishWorkspaceKir(move ctx: KirEmitCtx): KirModule ! Alloc {
+    let owned = move ctx
+    assembleRegions(inout owned.m, inout owned.c)
+    return (move owned).releaseModule()
+}
+
+// ------------------------------------------------------------------ CST lookup
+// HIR lowering records each declaration's CST node index on the item itself
+// (`cstNodeId`, copied verbatim into SemaItem), so the function node for an
+// item is a direct O(1) lookup -- no name scans over the module's CST.
+export func funcNodeForItem(c: LCtx, itemIdx: u32, mv: ModView): usize ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.module.items.len {
+        return mv.nodes.len
+    }
+    const nid = c.module.items[idx].cstNodeId
+    if nid == NO_NODE {
+        return mv.nodes.len
+    }
+    const ni = nid.toUsize()
+    if ni >= mv.nodes.len {
+        return mv.nodes.len
+    }
+    return ni
+}
+
+export func hasUnloweredMonoMethods(inout ctx: KirEmitCtx): bool => ctx.c.types.mono.hasUnloweredMethods()
+
+export func itemByName(c: LCtx, nameSym: u32): u32 {
+    const items = c.module.items
+    for i in 0..items.len {
+        if items[i].nameSym == nameSym && items[i].kind == HirItemKind.MetaConst {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+export func selectResultExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, okVal: u32, resTy: u32): u32 ! Alloc {
+    if c.defers.errFlag == NO_SLOT {
+        return resultOk(inout m, inout c, okVal, resTy)
+    }
+    const ef = c.defers.errFlag
+    const isErr = loadSlotIdx(inout m, inout c, ef)
+    const st0 = c.flow.state
+    const thenReg = beginStateRegion(inout m, inout c)
+    if c.init.inInitFunc && c.defers.errTy != NO_TY {
+        // Partial-throw rollback: destroy only the fields already completed,
+        // LIFO, each under its flag gamma. The class's own destroy never runs.
+        let ri = c.init.initFieldFlag.len()
+        while ri > 0 {
+            ri -= 1
+            const rflag = c.init.initFieldFlag.asSlice()[ri]
+            if rflag != NO_SLOT {
+                const rfp = fieldPtr(inout m, inout c, c.init.initThisPtr, ri.toU32(), true)
+                const ron = loadSlotIdx(inout m, inout c, rflag)
+                const rst0 = c.flow.state
+                const rscope = bindScope(c)
+                const rThen = beginStateRegion(inout m, inout c)
+                const rty = c.init.initFieldTy.asSlice()[ri]
+                emitDropValue(inout m, inout c, inout interner, rfp, rty, 0, false)
+                setResults2(inout m, rThen, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, rscope)
+                endRegion(inout c)
+                c.flow.state = rst0
+                const rElse = beginStateRegion(inout m, inout c)
+                setResults2(inout m, rElse, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, rscope)
+                endRegion(inout c)
+                c.flow.state = rst0
+                const rg = gammaVoid(inout m, inout c, ron, rst0, rThen, rElse)
+                c.flow.state = valOf(inout m, rg, 1)
+            }
+        }
+        // Sprint 31 §1.2: after the derived class's own completed fields,
+        // drop the completed Base subobject (Base.__destroy chain + Base
+        // RAII fields) when super.init succeeded. The derived __destroy
+        // never runs: the derived object was never fully constructed.
+        if c.init.initSuperDoneSlot != NO_SLOT && c.init.initOwnerItem != NO_ITEM && c.init.initOwnerItem.toUsize() < c.module.items.len {
+            const supItemR = c.module.items[c.init.initOwnerItem.toUsize()].superItemIdx
+            if supItemR != NO_ITEM && supItemR.toUsize() < c.module.items.len {
+                const sdOn = loadSlotIdx(inout m, inout c, c.init.initSuperDoneSlot)
+                const sdSt0 = c.flow.state
+                const sdScope = bindScope(c)
+                const sdThen = beginStateRegion(inout m, inout c)
+                const baseInitR = methodItemOf(c, supItemR, interner.intern("__init"))
+                let basePtrR = c.init.initThisPtr
+                if baseInitR != NO_ITEM {
+                    let baseThisR = thisOf(c, baseInitR)
+                    if baseThisR != NO_TY {
+                        basePtrR = castPtr(inout m, inout c, c.init.initThisPtr, baseThisR)
+                    }
+                }
+                const baseTyR = c.types.pool.intern(namedTy(.Aggregate, supItemR))
+                emitDropValue(inout m, inout c, inout interner, basePtrR, baseTyR, 0, false)
+                setResults2(inout m, sdThen, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, sdScope)
+                endRegion(inout c)
+                c.flow.state = sdSt0
+                const sdElse = beginStateRegion(inout m, inout c)
+                setResults2(inout m, sdElse, c.types.voidVal, c.flow.state)
+                bindRestore(inout c, sdScope)
+                endRegion(inout c)
+                c.flow.state = sdSt0
+                const sdG = gammaVoid(inout m, inout c, sdOn, sdSt0, sdThen, sdElse)
+                c.flow.state = valOf(inout m, sdG, 1)
+            }
+        }
+    }
+    const evSlot = c.defers.errVal
+    const ev = loadSlotIdx(inout m, inout c, evSlot)
+    const errRes = resultErr(inout m, inout c, ev, resTy)
+    setResults2(inout m, thenReg, errRes, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const elseReg = beginStateRegion(inout m, inout c)
+    const okRes = resultOk(inout m, inout c, okVal, resTy)
+    setResults2(inout m, elseReg, okRes, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = st0
+    const n = gammaTy(inout m, inout c, isErr, st0, thenReg, elseReg, resTy)
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func lowerClosureBody(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    cloId: u32, mv: ModView) ! Alloc {
+    let idx = cloId.toUsize()
+    if idx >= c.poly.cloRetTy.len || idx >= c.poly.cloNodeId.len {
+        return
+    }
+    let lam = cloLambdaOf(c, cloId)
+    if lam == NO_VAL {
+        return
+    }
+    let retSema = c.poly.cloRetTy[idx]
+    let sig = lambdaSigOf(inout m, lam)
+    let root = m.lambdas.asSlice()[lam.toUsize()].rootRegion
+    let rrec = m.regions.asSlice()[root.toUsize()]
+    let stateParam = m.regionParams.asSlice()[(rrec.paramStart + rrec.paramCount - 1).toUsize()]
+    let retTyFinal = sigResult(inout m, sig, 0)
+    let errSema = if idx < c.poly.cloErrTy.len {
+        c.poly.cloErrTy[idx]
+    } else {
+        TY_NONE
+    }
+    let errKir = if errSema != TY_NONE && errSema != TY_VOID {
+        valueTyKir(inout m, inout c, errSema, 0)
+    } else {
+        NO_TY
+    }
+    let bodyRetTy = if errKir != NO_TY {
+        resultOkTy(m, retTyFinal)
+    } else {
+        retTyFinal
+    }
+    resetFrame(inout c, root, stateParam, bodyRetTy, c.flow.endTok)
+    c.slots.curItem = c.poly.cloOwnerFuncItem[idx]
+    c.defers.errTy = errKir
+    if errKir != NO_TY {
+        ensureErrSlots(inout m, inout c)
+    }
+    let shape = returnShape(c, retSema)
+    c.init.fnOptSret = shape == RS_OPTION_SRET
+    let paramKir = valueTyKir(inout m, inout c, retSema, 0)
+    let sretVal = NO_VAL
+    let sretStruct = NO_TY
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        sretVal = m.regionParams.asSlice()[rrec.paramStart.toUsize()]
+        if shape == RS_SRET {
+            sretStruct = pointeeOf(m, paramKir)
+        } else {
+            let innerTy2 = declInner(inout c, retSema)
+            sretStruct = pointeeOf(m, valueTyKir(inout m, inout c, innerTy2, 0))
+        }
+    }
+    c.flow.sretVal = sretVal
+    let off: u32 = if sretVal != NO_VAL {
+        1
+    } else {
+        0
+    }
+    let envTy = cloEnvTyOf(c, cloId)
+    let envPtrVal = m.regionParams.asSlice()[(rrec.paramStart + off).toUsize()]
+    off += 1
+    let capStart = c.poly.cloCapStart[idx]
+    let capCount = c.poly.cloCapCount[idx]
+    for ci in 0..capCount {
+        let capIdx = capStart + ci
+        let sym = c.poly.cloCapSym[capIdx]
+        let capTy = c.poly.cloCapTy[capIdx]
+        let mode = c.poly.cloCapMode[capIdx]
+        let base = fieldTyKir(inout m, inout c, capTy, 0)
+        let fp = fieldPtr(inout m, inout c, envPtrVal, ci.toU32(), true)
+        let kind: u32 = if isAggregateKir(m, base) {
+            SK_AGGREGATE
+        } else {
+            SK_SCALAR
+        }
+        if mode == CAP_VAL || mode == CAP_MOVE {
+            const ptrTy = internPtr(inout m, base, true)
+            let slot = bindAliasSlot(inout c, sym, base, ptrTy, fp, capTy, kind)
+            bindPush(inout c, sym, slot)
+        } else {
+            let fTy = fieldTypeAt(m, envTy, ci.toU32())
+            let loaded = memLoad(inout m, inout c, fp, fTy)
+            let slot2 = bindAliasSlot(inout c, sym, base, fTy, loaded, capTy, kind)
+            bindPush(inout c, sym, slot2)
+        }
+    }
+    let pStart = c.poly.cloParamStart[idx]
+    let pCount = c.poly.cloParamCount[idx]
+    for pj in 0..pCount {
+        let pty = c.poly.cloParamTy[pStart + pj]
+        let modeRaw = c.poly.cloParamMode[pStart + pj]
+        let nameSym = c.poly.cloParamNameSym[pStart + pj]
+        let pv = m.regionParams.asSlice()[(rrec.paramStart + off + pj.toU32()).toUsize()]
+        if modeRaw == 1 {
+            let value = valueTyKir(inout m, inout c, pty, 0)
+            let paramTy = paramTyKir(inout m, inout c, pty, .Inout)
+            let isAgg = declIsAggLike(c, pty)
+            let stored = if isAgg {
+                pointeeOf(inout m, value)
+            } else {
+                value
+            }
+            let slot3 = bindAliasSlot(
+                inout c,
+                nameSym,
+                stored,
+                paramTy,
+                pv,
+                pty,
+                if isAgg {
+                    SK_AGGREGATE
+                } else {
+                    SK_SCALAR
+                }
+            )
+            bindPush(inout c, nameSym, slot3)
+        } else {
+            let slot4 = allocVarSlot(inout m, inout c, nameSym, pty)
+            if slot4 != NO_SLOT {
+                let again = m.regionParams.asSlice()
+                let v2 = again[(rrec.paramStart + off + pj.toU32()).toUsize()]
+                let value2 = valueTyKir(inout m, inout c, pty, 0)
+                slotStoreE(inout m, inout c, slot4, valE(value2, v2))
+                bindPush(inout c, nameSym, slot4)
+                if modeRaw == 2 && isOwnedTyId(inout m, inout c, inout interner, pty) {
+                    ownedPush(inout m, inout c, slot4, pty)
+                }
+            }
+        }
+    }
+    let nodeId = c.poly.cloNodeId[idx]
+    let mutBlock: u32 = NO_NODE
+    let mutExpr: u32 = NO_NODE
+    if nodeId.toUsize() < mv.nodes.len {
+        let child = firstChildOf(mv.nodes, nodeId)
+        let cur = child
+        while cur != NO_NODE {
+            let ck = mv.nodes[cur.toUsize()].kind
+            if ck == NodeKind.Block {
+                mutBlock = cur
+            } else if ck != NodeKind.ClosureParamList && ck != NodeKind.ReturnType && ck != NodeKind.EffectClause {
+                mutExpr = cur
+            }
+            cur = nextSiblingOf(mv.nodes, cur)
+        }
+    }
+    let tail: EVal = if mutBlock != NO_NODE {
+        lowerFuncBodyNode(inout m, inout c, inout interner, mutBlock, false, mv)
+    } else if mutExpr != NO_NODE {
+        lowerExprNode(inout m, inout c, inout interner, mutExpr, paramKir, true, mv)
+    } else {
+        badE()
+    }
+    let finalVal = c.types.voidVal
+    if c.flow.sretVal != NO_VAL && !c.init.fnOptSret && tail.v != NO_VAL && tail.v != c.flow.sretVal {
+        const sret = c.flow.sretVal
+        const dstTy = pointeeOf(inout m, valueType(m, sret))
+        if dstTy != NO_TY {
+            copyAggregate(inout m, inout c, sret, tail.v, dstTy)
+        }
+    }
+    if errKir != NO_TY {
+        const okV = if bodyRetTy != NO_TY && bodyRetTy != voidOf(c) {
+            selectEarlyReturn(inout m, inout c, tail)
+        } else {
+            c.types.voidVal
+        }
+        finalVal = selectResultExit(inout m, inout c, inout interner, okV, retTyFinal)
+    } else if retTyFinal != NO_TY && retTyFinal != voidOf(c) {
+        if mutBlock == NO_NODE {
+            finalVal = coerce(inout m, inout c, tail, bodyRetTy)
+        } else {
+            finalVal = coerce(
+                inout m,
+                inout c,
+                valE(retTyFinal, selectEarlyReturn(inout m, inout c, tail)),
+                retTyFinal
+            )
+        }
+    }
+    if c.owned.ownedCount > 0 {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
+    }
+    setResults2(inout m, root, finalVal, c.flow.state)
+    endRegion(inout c)
+}
