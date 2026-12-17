@@ -9,7 +9,7 @@ workspace "kor1" {
         ceilings = ["-Io"]
     }
     layer syntax {
-        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast_gen", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser", "syntax.doc", "syntax.parse_hook", "syntax.expr_00", "syntax.expr_01", "syntax.expr_02", "syntax.expr_03", "syntax.expr_04"]
+        modules = ["syntax.kind", "syntax.lexer", "syntax.tree", "syntax.builder", "syntax.ast", "syntax.parser_core", "syntax.parser_types", "syntax.parser_expr", "syntax.parser_decl", "syntax.parser", "syntax.doc", "syntax.ast_gen", "syntax.parse_hook", "syntax.expr_00", "syntax.expr_01", "syntax.expr_02", "syntax.expr_03", "syntax.expr_04"]
         allow = ["std"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -24,7 +24,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.scan", "sema.check", "sema.bctx", "sema.body", "sema.derive", "sema.scan_extra", "sema.scan_attrs", "sema.scan_types", "sema.scan_meta", "sema.scan_decl", "sema.scan_spec", "sema.check_top", "sema.check_extra", "sema.check_impl", "sema.check_inherit", "sema.check_types", "sema.bctx_walk", "sema.bctx_preds", "sema.bctx_types", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_expr", "sema.body_ops", "sema.body_walk", "sema.call_check", "sema.body_stmt", "sema.body_closure"]
+        modules = ["sema.diag", "sema.effects", "sema.ty", "sema.units", "sema.model", "sema.body", "sema.derive", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_ops", "sema.body_expr", "sema.call_check", "sema.body_walk", "sema.body_stmt", "sema.body_closure", "sema.scan", "sema.scan_spec", "sema.scan_decl", "sema.scan_meta", "sema.scan_types", "sema.scan_attrs", "sema.scan_extra", "sema.check", "sema.check_types", "sema.check_inherit", "sema.check_impl", "sema.check_extra", "sema.check_top", "sema.bctx", "sema.bctx_types", "sema.bctx_preds", "sema.bctx_walk"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -34,7 +34,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer kir {
-        modules = ["kir.types", "kir.layout", "kir.mono", "kir.encode", "kir.ctx", "kir.emit", "kir.tymap", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.lower", "kir.opt", "kir.ctx_lookup", "kir.ctx_types", "kir.ctx_eval", "kir.ctx_meta", "kir.emit_types", "kir.emit_low", "kir.emit_str", "kir.emit_flow", "kir.emit_ops", "kir.emit_mem", "kir.emit_inst", "kir.tymap_extra", "kir.tymap_mono", "kir.tymap_generics", "kir.tymap_types", "kir.lower_meta", "kir.lower_decl", "kir.lower_body", "kir.opt_release", "kir.opt_bce", "kir.opt_helpers", "kir.opt_workers", "kir.encode_extra", "kir.encode_kbc", "kir.encode_ops", "kir.lower_hook", "kir.ctrl_00", "kir.ctrl_01", "kir.ctrl_02", "kir.ctrl_03", "kir.ctrl_04", "kir.ctrl_05", "kir.ctrl_06", "kir.ctrl_07", "kir.ctrl_08", "kir.ctrl_09", "kir.ctrl_10", "kir.ctrl_11", "kir.ctrl_12", "kir.ctrl_13", "kir.ctrl_14", "kir.ctrl_15", "kir.ctrl_16", "kir.interp_lower", "kir.poly_dispatch", "kir.call_lower"]
+        modules = ["kir.types", "kir.layout", "kir.mono", "kir.ctx", "kir.drop", "kir.fmt", "kir.pat", "kir.ctrl", "kir.opt", "kir.opt_helpers", "kir.opt_workers", "kir.opt_release", "kir.opt_bce", "kir.emit", "kir.emit_inst", "kir.emit_ops", "kir.emit_mem", "kir.emit_flow", "kir.emit_str", "kir.emit_low", "kir.emit_types", "kir.encode", "kir.encode_ops", "kir.encode_kbc", "kir.encode_extra", "kir.tymap", "kir.tymap_types", "kir.tymap_generics", "kir.tymap_mono", "kir.tymap_extra", "kir.lower", "kir.lower_body", "kir.lower_decl", "kir.lower_meta", "kir.lower_hook", "kir.poly_dispatch", "kir.call_lower", "kir.interp_lower", "kir.ctrl_00", "kir.ctrl_01", "kir.ctrl_02", "kir.ctrl_03", "kir.ctrl_04", "kir.ctrl_05", "kir.ctrl_06", "kir.ctrl_07", "kir.ctrl_08", "kir.ctrl_09", "kir.ctrl_10", "kir.ctrl_11", "kir.ctrl_12", "kir.ctrl_13", "kir.ctrl_14", "kir.ctrl_15", "kir.ctrl_16", "kir.ctx_eval", "kir.ctx_types", "kir.ctx_lookup", "kir.ctx_meta"]
         allow = ["std", "syntax", "hir", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }
@@ -44,11 +44,11 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer app {
-        modules = ["app.loader", "app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run", "app.loader_top", "app.loader_extra", "app.loader_cache", "app.loader_pkg", "app.loader_emit", "app.loader_db", "app.selftest_core", "app.selftest_misc"]
+        modules = ["app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run", "app.loader", "app.loader_db", "app.loader_emit", "app.loader_pkg", "app.loader_cache", "app.loader_extra", "app.loader_top", "app.selftest_core", "app.selftest_misc"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {
-        modules = ["lsp.json", "lsp.server", "lsp.server_extra", "lsp.server_state", "lsp.server_rpc", "lsp.server_doc"]
+        modules = ["lsp.json", "lsp.server", "lsp.server_doc", "lsp.server_rpc", "lsp.server_state", "lsp.server_extra"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "app"]
     }
 }
