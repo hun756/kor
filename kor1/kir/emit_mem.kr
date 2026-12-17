@@ -1,0 +1,739 @@
+@profile(.native)
+module kir.emit_mem
+
+import kir.ctx {
+    FRAG_HOIST,
+    LCtx,
+    ModView,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval { boolOf, clampId }
+import kir.ctx_types { typeTagOf }
+import kir.ctx_lookup { sigResult, usizeOf }
+import syntax.parser_core { skipTrivia, tokIs }
+import syntax.kind { TokKind }
+import kir.types {
+    KOP_BIT_NOT,
+    KOP_BOUNDS_CHECK,
+    KOP_CALL,
+    KOP_CMP_EQ,
+    KOP_BIT_AND,
+    KOP_BIT_OR,
+    KOP_EXTERN_CALL,
+    KOP_CALL_INDIRECT,
+    KOP_TAIL_CALL,
+    KOP_PTR_IS_NULL,
+    KOP_SHL_EXACT,
+    KOP_SHR_EXACT,
+    KOP_THETA,
+    KTY_U16,
+    KTY_U32,
+    KTY_U64,
+    KirModule,
+    KirNodeRec,
+    KirValueRec
+}
+import std.list { List }
+import kir.emit {
+    constInt,
+    operandOf,
+    internOption,
+    emit2,
+    constBool,
+    emit1,
+    valOf,
+    emitN
+}
+
+// ------------------------------------------------------------------ operator emission
+export func binOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.types.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, ty), 0)
+}
+
+export func bitNotOp(inout m: KirModule, inout c: LCtx, a: u32, ty: u32): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.types.voidVal
+    }
+    return valOf(
+        inout m,
+        emit1(
+        inout m,
+        inout c,
+        KOP_BIT_NOT,
+        operandOf(inout m, inout c, a, ty),
+        ty
+        ),
+        0
+    )
+}
+
+// ------------------------------------------------------------------ boolean combinators
+// Bool lowers to an I8 at codegen time, so Stage-0's idiom of comparing a
+// wrapping sum against false is reused verbatim: a + b == 0 iff neither operand
+// is set, which yields NOT, AND and OR without a branch.
+export func boolNot(inout m: KirModule, inout c: LCtx, a: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const av = operandOf(inout m, inout c, a, bt)
+    const f = constBool(inout m, inout c, false)
+    return valOf(inout m, emit2(inout m, inout c, KOP_CMP_EQ, av, f, bt), 0)
+}
+
+export func boolAnd(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const notA = boolNot(inout m, inout c, a)
+    const notB = boolNot(inout m, inout c, b)
+    const f = constBool(inout m, inout c, false)
+    const sum = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_ADD_WRAP, notA, notB, bt),
+        0
+    )
+    return valOf(inout m, emit2(inout m, inout c, KOP_CMP_EQ, sum, f, bt), 0)
+}
+
+export func boolAndNot(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc => boolAnd(
+    inout m,
+    inout c,
+    a,
+    boolNot(inout m, inout c, b)
+) // ------------------------------------------------------------------ slots and memory
+
+export func boolOr(inout m: KirModule, inout c: LCtx, a: u32, b: u32): u32 ! Alloc => boolNot(
+    inout m,
+    inout c,
+    boolAnd(
+    inout m,
+    inout c,
+    boolNot(inout m, inout c, a),
+    boolNot(inout m, inout c, b)
+    )
+)
+
+export func boundsCheck(inout m: KirModule, inout c: LCtx, index: u32, len: u32) ! Alloc {
+    const ut = usizeOf(c)
+    const iv = operandOf(inout m, inout c, index, ut)
+    const lv = operandOf(inout m, inout c, len, ut)
+    const _ = emit2(inout m, inout c, KOP_BOUNDS_CHECK, iv, lv, NO_TY)
+}
+
+// ------------------------------------------------------------------ externs
+// ExternCall stores the callee index in v1 as an immediate and keeps only the
+// argument values in list1, which is what verify/ops_call.rs:472 counts for
+// arity. Results must be the callee signature's row, state token included.
+export func callExtern(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    sig: u32
+): u32 ! Alloc {
+    const r0 = sigResult(inout m, sig, 0)
+    const l1s = m.nodeOperands.count.toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    let ei: usize = 0
+    while ei < sl.len {
+        const ev = clampId(sl[ei])
+        if m.nodeOperands.count == m.nodeOperands.cap {
+            m.nodeOperands.push(ev)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeOperands.ptr, m.nodeOperands.count), ev)
+            }
+            m.nodeOperands.count += 1
+        }
+        ei += 1
+    }
+    const n = emitN(
+        inout m,
+        inout c,
+        KOP_EXTERN_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r0,
+        c.types.kState
+    )
+    c.flow.state = valOf(inout m, n, 1)
+    return valOf(inout m, n, 0)
+}
+
+export func emitCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.count.toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    let ei: usize = 0
+    while ei < sl.len {
+        const ev = clampId(sl[ei])
+        if m.nodeOperands.count == m.nodeOperands.cap {
+            m.nodeOperands.push(ev)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeOperands.ptr, m.nodeOperands.count), ev)
+            }
+            m.nodeOperands.count += 1
+        }
+        ei += 1
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
+
+export func callRet(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    retTy: u32
+): u32 ! Alloc {
+    return emitCall(inout m, inout c, callee, args, retTy, c.types.kState)
+}
+
+// Checked arithmetic keeps T operands but yields Option<T>; a failed operation
+// is `none` instead of trapping (KOP_*_CHECKED, verifier ops_arith.rs).
+export func checkedOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.types.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    const optTy = internOption(inout m, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, optTy), 0)
+}
+
+export func cmpOp(inout m: KirModule, inout c: LCtx, op: u32, a: u32, b: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    if a == NO_VAL || b == NO_VAL {
+        return constBool(inout m, inout c, false)
+    }
+    return valOf(inout m, emit2(inout m, inout c, op, a, b, bt), 0)
+}
+
+// Sprint 31 §4.2: token scan deciding whether a `const` local's uses stay
+// inside its declaration segment. Returns true (unsafe for direct SSA) when
+// the name is read inside a nested block (depth > decl), after a segment
+// breaker keyword (if/while/for/switch/return/throw/catch/... create
+// Gamma/Theta segments whose joins cannot reference pre-segment values), or
+// anywhere the scan cannot prove safety. A same-name redeclaration stops
+// the scan: later uses bind to the new declaration.
+export func constEscapesBlock(mv: ModView, stmtId: u32, nameSym: u32): bool {
+    const node = mv.nodes[stmtId.toUsize()]
+    let ti = node.firstTok
+    let foundName: bool = false
+    while ti < mv.toks.len {
+        let tk = mv.toks[ti]
+        if tk.kind == TokKind.Ident && tk.sym == nameSym {
+            foundName = true
+            ti += 1
+            break
+        }
+        ti += 1
+    }
+    if !foundName {
+        return true
+    }
+    let depth: i32 = 0
+    let seenBreaker: bool = false
+    let prevDot: bool = false
+    while ti < mv.toks.len {
+        let t = mv.toks[ti]
+        if t.kind == TokKind.Whitespace || t.kind == TokKind.Newline || t.kind == TokKind.LineComment || t.kind == TokKind.DocComment || t.kind == TokKind.BlockComment {
+            ti += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, ti, "{") {
+            depth += 1
+            prevDot = false
+            ti += 1
+            continue
+        }
+        if tokIs(mv.src, mv.toks, ti, "}") {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            prevDot = false
+            ti += 1
+            continue
+        }
+        if depth == 0 && (tokIs(mv.src, mv.toks, ti, "let") || tokIs(mv.src, mv.toks, ti, "const")) {
+            let nx = ti + 1
+            skipTrivia(mv.toks, inout nx)
+            if nx < mv.toks.len && mv.toks[nx].kind == TokKind.Ident && mv.toks[nx].sym == nameSym {
+                return false
+            }
+        }
+        if depth == 0 && (tokIs(mv.src, mv.toks, ti, "if") || tokIs(mv.src, mv.toks, ti, "while") || tokIs(mv.src, mv.toks, ti, "for") || tokIs(mv.src, mv.toks, ti, "switch") || tokIs(mv.src, mv.toks, ti, "return") || tokIs(mv.src, mv.toks, ti, "throw") || tokIs(mv.src, mv.toks, ti, "break") || tokIs(mv.src, mv.toks, ti, "continue") || tokIs(mv.src, mv.toks, ti, "defer") || tokIs(mv.src, mv.toks, ti, "errdefer") || tokIs(mv.src, mv.toks, ti, "okdefer") || tokIs(mv.src, mv.toks, ti, "catch") || tokIs(mv.src, mv.toks, ti, "try") || tokIs(mv.src, mv.toks, ti, "func") || tokIs(mv.src, mv.toks, ti, "loop") || tokIs(mv.src, mv.toks, ti, "become") || tokIs(mv.src, mv.toks, ti, "guard") || tokIs(mv.src, mv.toks, ti, "&&") || tokIs(mv.src, mv.toks, ti, "||") || tokIs(mv.src, mv.toks, ti, "?.")) {
+            seenBreaker = true
+        }
+        if t.kind == TokKind.Ident && t.sym == nameSym && !prevDot {
+            if depth > 0 || seenBreaker {
+                return true
+            }
+        }
+        prevDot = tokIs(mv.src, mv.toks, ti, ".")
+        ti += 1
+    }
+    return false
+}
+
+export func emit12(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const nodeIdx = m.nodes.count.toU32()
+    const resStart = clampId(m.nodeResults.count.toU32())
+    let resCount: u32 = 0
+    if r1 != NO_TY {
+        const vIdx = m.values.count.toU32()
+        const vr = KirValueRec { ty: r1, producer: nodeIdx }
+        if m.values.count == m.values.cap {
+            m.values.push(vr)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.values.ptr, m.values.count), vr)
+            }
+            m.values.count += 1
+        }
+        if m.nodeResults.count == m.nodeResults.cap {
+            m.nodeResults.push(vIdx)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeResults.ptr, m.nodeResults.count), vIdx)
+            }
+            m.nodeResults.count += 1
+        }
+        resCount = 1
+    }
+    if r2 != NO_TY {
+        const vIdx = m.values.count.toU32()
+        const vr = KirValueRec { ty: r2, producer: nodeIdx }
+        if m.values.count == m.values.cap {
+            m.values.push(vr)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.values.ptr, m.values.count), vr)
+            }
+            m.values.count += 1
+        }
+        if m.nodeResults.count == m.nodeResults.cap {
+            m.nodeResults.push(vIdx)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeResults.ptr, m.nodeResults.count), vIdx)
+            }
+            m.nodeResults.count += 1
+        }
+        resCount = 2
+    }
+    const rec = KirNodeRec {
+        op: op,
+        v1: a,
+        v2: b,
+        v3: NO_VAL,
+        v4: NO_VAL,
+        imm1: 0,
+        imm2: 0,
+        imm3: 0,
+        flag: false,
+        lo: 0,
+        hi: 0,
+        list1Start: 0,
+        list1Count: 0,
+        list2Start: 0,
+        list2Count: 0,
+        resultStart: resStart,
+        resultCount: resCount
+    }
+    if m.nodes.count == m.nodes.cap {
+        m.nodes.push(rec)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(m.nodes.ptr, m.nodes.count), rec)
+        }
+        m.nodes.count += 1
+    }
+    let reg = c.flow.rootRegion
+    if c.regions.rtop > 0 {
+        reg = c.regions.regionStk.asSlice()[(c.regions.rtop - 1).toUsize()]
+    }
+    if c.flow.hoist == FRAG_HOIST {
+        reg = c.flow.rootRegion
+    }
+    if c.regions.pairReg.count == c.regions.pairReg.cap {
+        c.regions.pairReg.push(reg)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.pairReg.ptr, c.regions.pairReg.count), reg)
+        }
+        c.regions.pairReg.count += 1
+    }
+    if c.regions.pairNode.count == c.regions.pairNode.cap {
+        c.regions.pairNode.push(nodeIdx)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.pairNode.ptr, c.regions.pairNode.count), nodeIdx)
+        }
+        c.regions.pairNode.count += 1
+    }
+    if c.regions.pairFrag.count == c.regions.pairFrag.cap {
+        c.regions.pairFrag.push(c.flow.hoist)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(c.regions.pairFrag.ptr, c.regions.pairFrag.count), c.flow.hoist)
+        }
+        c.regions.pairFrag.count += 1
+    }
+    const rp = c.regions.regCount.ptr
+    const at = reg.toUsize()
+    raw {
+        const p0 = ptrAdd(rp, at)
+        ptrWrite(p0, ptrRead(p0) + 1)
+    }
+    return nodeIdx
+}
+
+export func shiftOp(
+    inout m: KirModule,
+    inout c: LCtx,
+    op: u32,
+    a: u32,
+    b: u32,
+    ty: u32
+): u32 ! Alloc {
+    if ty == NO_TY {
+        return c.types.voidVal
+    }
+    const av = operandOf(inout m, inout c, a, ty)
+    const bv = operandOf(inout m, inout c, b, ty)
+    return valOf(inout m, emit2(inout m, inout c, op, av, bv, ty), 0)
+}
+
+export func emitBswap(inout m: KirModule, inout c: LCtx, v: u32, ty: u32): u32 ! Alloc {
+    let tag = typeTagOf(m, ty)
+    let ff = constInt(inout m, inout c, ty, 0xFF, 0)
+    if tag == KTY_U16 {
+        let lo = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let hi = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let moved = shiftOp(inout m, inout c, KOP_SHL_EXACT, lo, constInt(inout m, inout c, ty, 8, 0), ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, moved, hi, ty)
+    }
+    if tag == KTY_U32 {
+        let b0 = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let b1 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let b2 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 16, 0), ty),
+            ff,
+            ty
+        )
+        let b3 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 24, 0), ty),
+            ff,
+            ty
+        )
+        let r0 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b0, constInt(inout m, inout c, ty, 24, 0), ty)
+        let r1 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b1, constInt(inout m, inout c, ty, 16, 0), ty)
+        let r2 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b2, constInt(inout m, inout c, ty, 8, 0), ty)
+        let r01 = binOp(inout m, inout c, KOP_BIT_OR, r0, r1, ty)
+        let r012 = binOp(inout m, inout c, KOP_BIT_OR, r01, r2, ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, r012, b3, ty)
+    }
+    if tag == KTY_U64 {
+        let b0 = binOp(inout m, inout c, KOP_BIT_AND, v, ff, ty)
+        let b1 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 8, 0), ty),
+            ff,
+            ty
+        )
+        let b2 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 16, 0), ty),
+            ff,
+            ty
+        )
+        let b3 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 24, 0), ty),
+            ff,
+            ty
+        )
+        let b4 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 32, 0), ty),
+            ff,
+            ty
+        )
+        let b5 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 40, 0), ty),
+            ff,
+            ty
+        )
+        let b6 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 48, 0), ty),
+            ff,
+            ty
+        )
+        let b7 = binOp(
+            inout m,
+            inout c,
+            KOP_BIT_AND,
+            shiftOp(inout m, inout c, KOP_SHR_EXACT, v, constInt(inout m, inout c, ty, 56, 0), ty),
+            ff,
+            ty
+        )
+        let r0 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b0, constInt(inout m, inout c, ty, 56, 0), ty)
+        let r1 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b1, constInt(inout m, inout c, ty, 48, 0), ty)
+        let r2 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b2, constInt(inout m, inout c, ty, 40, 0), ty)
+        let r3 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b3, constInt(inout m, inout c, ty, 32, 0), ty)
+        let r4 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b4, constInt(inout m, inout c, ty, 24, 0), ty)
+        let r5 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b5, constInt(inout m, inout c, ty, 16, 0), ty)
+        let r6 = shiftOp(inout m, inout c, KOP_SHL_EXACT, b6, constInt(inout m, inout c, ty, 8, 0), ty)
+        let acc = binOp(inout m, inout c, KOP_BIT_OR, r0, r1, ty)
+        let acc2 = binOp(inout m, inout c, KOP_BIT_OR, acc, r2, ty)
+        let acc3 = binOp(inout m, inout c, KOP_BIT_OR, acc2, r3, ty)
+        let acc4 = binOp(inout m, inout c, KOP_BIT_OR, acc3, r4, ty)
+        let acc5 = binOp(inout m, inout c, KOP_BIT_OR, acc4, r5, ty)
+        let acc6 = binOp(inout m, inout c, KOP_BIT_OR, acc5, r6, ty)
+        return binOp(inout m, inout c, KOP_BIT_OR, acc6, b7, ty)
+    }
+    return v
+}
+
+export func emitCallIndirect(
+    inout m: KirModule,
+    inout c: LCtx,
+    sig: u32,
+    fnPtr: u32,
+    args: List<u32>,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.count.toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    let ei: usize = 0
+    while ei < sl.len {
+        const ev = clampId(sl[ei])
+        if m.nodeOperands.count == m.nodeOperands.cap {
+            m.nodeOperands.push(ev)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeOperands.ptr, m.nodeOperands.count), ev)
+            }
+            m.nodeOperands.count += 1
+        }
+        ei += 1
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_CALL_INDIRECT,
+        sig,
+        fnPtr,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
+
+export func emitPtrIsNull(inout m: KirModule, inout c: LCtx, p: u32): u32 ! Alloc {
+    const bt = boolOf(c)
+    const n = emit1(inout m, inout c, KOP_PTR_IS_NULL, p, bt)
+    return valOf(inout m, n, 0)
+}
+
+export func emitTailCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    callee: u32,
+    args: List<u32>,
+    retTy: u32
+): u32 ! Alloc {
+    const l1s = m.nodeOperands.count.toU32()
+    const l1c = args.len().toU32()
+    const sl = args.asSlice()
+    let ei: usize = 0
+    while ei < sl.len {
+        const ev = clampId(sl[ei])
+        if m.nodeOperands.count == m.nodeOperands.cap {
+            m.nodeOperands.push(ev)
+        } else {
+            raw {
+                ptrWrite(ptrAdd(m.nodeOperands.ptr, m.nodeOperands.count), ev)
+            }
+            m.nodeOperands.count += 1
+        }
+        ei += 1
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_TAIL_CALL,
+        callee,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        0,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        l1c,
+        0,
+        0,
+        retTy,
+        c.types.kState
+    )
+}
+
+export func emitTheta(
+    inout m: KirModule,
+    inout c: LCtx,
+    init0: u32,
+    body: u32,
+    contIdx: u32,
+    r1: u32,
+    r2: u32
+): u32 ! Alloc {
+    c.flow.gammaSeq += 1
+    const l1s = m.nodeOperands.count.toU32()
+    if m.nodeOperands.count == m.nodeOperands.cap {
+        m.nodeOperands.push(init0)
+    } else {
+        raw {
+            ptrWrite(ptrAdd(m.nodeOperands.ptr, m.nodeOperands.count), init0)
+        }
+        m.nodeOperands.count += 1
+    }
+    return emitN(
+        inout m,
+        inout c,
+        KOP_THETA,
+        body,
+        NO_VAL,
+        NO_VAL,
+        NO_VAL,
+        contIdx,
+        0,
+        0,
+        false,
+        0,
+        0,
+        l1s,
+        1,
+        0,
+        0,
+        r1,
+        r2
+    )
+}
