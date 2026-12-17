@@ -1,0 +1,737 @@
+@profile(.native)
+module kir.ctrl_03
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    badE,
+    bindRestore,
+    bindScope,
+    boolOf,
+    RS_OPTION_SRET,
+    RS_SRET,
+    scalarOf
+}
+import kir.ctx_types {
+    i32Of,
+    i64Of,
+    isAggregateKir,
+    lambdaOf,
+    lambdaSigOf,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    methodItemOf,
+    paramCountOf,
+    paramIsInout,
+    paramIsMove,
+    placeEId,
+    sigResult,
+    u8Of,
+    valE,
+    valueType
+}
+import kir.drop { ownedDisarmSym }
+import kir.emit { constBool, emit2, valOf }
+import kir.emit_ops { coerce }
+import kir.emit_flow {
+    ensureErrSlots,
+    fieldPtr,
+    loadSlotIdx,
+    memLoad
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    endRegion,
+    gammaVoid,
+    setResults2
+}
+import kir.emit_mem { callRet }
+import kir.emit_str { stackSlot, storeSlotIdx }
+import kir.mono { NONE_MONO }
+import kir.tymap { structTyOf, valueTyKir }
+import kir.tymap_types {
+    declInner,
+    ensureMonoMethod,
+    ensureMonoType,
+    returnShape
+}
+import kir.tymap_generics { enumItemOfTy }
+import kir.tymap_extra { semaTyOfKir }
+import kir.types {
+    KOP_INT_CAST,
+    KTY_ARRAY,
+    KTY_PTR,
+    KTY_SLICE,
+    KTY_U64,
+    KirModule
+}
+import sema.derive { JSON_SKIP_IF_NULL }
+import sema.ty { TY_NONE, TyKind }
+import std.interner { Interner }
+import std.list { List }
+import std.str { Str }
+import syntax.ast { argNameSymOf, argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import hir.types { Visibility }
+import kir.ctrl_00 { CallArgSlot, fieldIndexOfStructTy, storePolyFat }
+import kir.ctrl_01 { buildLensChainTyKir }
+import kir.ctrl_02 {
+    defaultValueForParam,
+    lensBindKeyOf,
+    lensCurKey,
+    lookupLensBinding,
+    noteDefaultCallErr,
+    paramSemaTyForCall,
+    paramValueTyForCall,
+    recordLensBinding
+}
+import kir.lower_hook { LowerHook }
+
+
+export func collectArgsCountedNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32,
+    monoMIdx: u32,
+    argListId: u32,
+    inout vals: List<u32>,
+    inout argTys: List<u32>,
+    inout argCount: usize, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
+    let itemIdx = item.toUsize()
+    if itemIdx >= c.module.items.len {
+        return
+    }
+    let it = c.module.items[itemIdx]
+    let paramTotal = paramCountOf(c, item)
+    let pCount: usize = if paramTotal == 0xFFFFFFFF {
+        0
+    } else {
+        paramTotal
+    }
+    if pCount == 0 {
+        argCount = 0
+        return
+    }
+    // Sprint 56 perf: positional-only calls need no arg/provided/mapping
+    // lists. Detect a named argument first; the common path builds one slot
+    // list and walks the argument siblings directly in source order.
+    let hasNamedArg = false
+    if argListId != NO_NODE {
+        let scanArg = firstChildOf(mv.nodes, argListId)
+        while scanArg != NO_NODE {
+            if argNameSymOf(mv.src, mv.toks, mv.nodes, scanArg) != 0 {
+                hasNamedArg = true
+                break
+            }
+            scanArg = nextSiblingOf(mv.nodes, scanArg)
+        }
+    }
+    if !hasNamedArg {
+        let slots = List<CallArgSlot>.withCapacity(pCount)
+        defer {
+            (move slots).free()
+        }
+        for sj in 0..pCount {
+            slots.push(CallArgSlot {
+                    hintTy: NO_TY,
+                    hintSema: TY_NONE,
+                    filled: 0,
+                    val: badE()
+                })
+        }
+        if argListId != NO_NODE {
+            let argChild = firstChildOf(mv.nodes, argListId)
+            let ai: usize = 0
+            while argChild != NO_NODE {
+                if ai < pCount {
+                    const argNodeId = argValueOf(mv.nodes, argChild)
+                    let pj = ai
+                    let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, pj)
+                    let hintSema = paramSemaTyForCall(inout c, item, monoMIdx, pj)
+                    let declParamTy = c.module.sparams[it.paramStart + pj].tyId
+                    let argKind2 = mv.nodes[argNodeId.toUsize()].kind
+                    let slot = slots.asSlice()[pj]
+                    slot.filled = 1
+                    slot.hintTy = hintTy
+                    slot.hintSema = hintSema
+                    if c.types.pool.get(declParamTy).kind == TyKind.FieldLens || argKind2 == NodeKind.LensExpr {
+                        let chainTy2: u32 = TY_NONE
+                        if argKind2 == NodeKind.LensExpr {
+                            chainTy2 = buildLensChainTyKir(inout c, argNodeId, mv)
+                        } else if argKind2 == NodeKind.IdentExpr {
+                            let tk2 = mv.toks[mv.nodes[argNodeId.toUsize()].firstTok]
+                            chainTy2 = lookupLensBinding(c, lensCurKey(c), tk2.sym)
+                            if chainTy2 == TY_NONE {
+                                chainTy2 = lookupLensBinding(c, c.slots.curItem, tk2.sym)
+                            }
+                        }
+                        if chainTy2 != TY_NONE {
+                            recordLensBinding(
+                                inout c,
+                                lensBindKeyOf(c, item, monoMIdx),
+                                c.module.sparams[it.paramStart + pj].nameSym,
+                                chainTy2)
+                        }
+                        slot.val = valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0))
+                        const _s1 = slots.set(pj, slot)
+                    } else {
+                        let savedHint = c.flow.declHint
+                        if enumItemOfTy(c, hintSema) != NO_ITEM {
+                            c.flow.declHint = hintSema
+                        }
+                        let a = hook.expr(
+                            inout m,
+                            inout c,
+                            inout interner,
+                            argNodeId,
+                            hintTy,
+                            true, mv, inout hook)
+                        c.flow.declHint = savedHint
+                        slot.val = a
+                        const _s2 = slots.set(pj, slot)
+                        if paramIsMove(c, item, pj) {
+                            ownedDisarmSym(inout m, inout c, a.sym)
+                        }
+                    }
+                }
+                ai += 1
+                argChild = nextSiblingOf(mv.nodes, argChild)
+            }
+        }
+        for j in 0..pCount {
+            let slotJ = slots.asSlice()[j]
+            let filledJ = slotJ.filled != 0
+            let hintTy: u32 = if filledJ {
+                slotJ.hintTy
+            } else {
+                paramValueTyForCall(inout m, inout c, item, monoMIdx, j)
+            }
+            if filledJ {
+                let a = slotJ.val
+                let hintSemaJ = slotJ.hintSema
+                if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == TyKind.FnType {
+                    argTys.push(hintSemaJ)
+                    if a.v != NO_VAL {
+                        vals.push(a.v)
+                    } else {
+                        vals.push(constInt(inout m, inout c, i32Of(c), 0, 0))
+                    }
+                } else if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == .Poly {
+                    argTys.push(hintSemaJ)
+                    let fatTy2 = pointeeOf(m, hintTy)
+                    if typeTagOf(m, hintTy) != KTY_PTR {
+                        fatTy2 = hintTy
+                    }
+                    let fatSlot = stackSlot(inout m, inout c, fatTy2)
+                    let dstPlace2 = placeEId(fatTy2, fatSlot, fatSlot, fatTy2, true, hintSemaJ)
+                    storePolyFat(inout m, inout c, inout interner, dstPlace2, a)
+                    vals.push(fatSlot)
+                } else if paramIsInout(c, item, j) && a.ptr != NO_VAL && !isAggregateKir(
+                    m,
+                    hintTy
+                ) && typeTagOf(m, hintTy) != KTY_SLICE {
+                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                    let pushedPtr = a.ptr
+                    if valueType(m, pushedPtr) != hintTy && typeTagOf(m, hintTy) == KTY_PTR {
+                        let casted3 = castPtr(inout m, inout c, pushedPtr, hintTy)
+                        if casted3 != NO_VAL {
+                            pushedPtr = casted3
+                        }
+                    }
+                    vals.push(pushedPtr)
+                } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                    vals.push(a.v)
+                } else {
+                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                    vals.push(coerce(inout m, inout c, a, hintTy))
+                }
+            } else {
+                argTys.push(paramSemaTyForCall(inout c, item, monoMIdx, j))
+                let da = defaultValueForParam(
+                    inout m,
+                    inout c,
+                    inout interner,
+                    item,
+                    monoMIdx,
+                    j,
+                    hintTy, mv, hook)
+                if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                    vals.push(da.v)
+                } else {
+                    vals.push(coerce(inout m, inout c, da, hintTy))
+                }
+            }
+        }
+        argCount = pCount
+        return
+    }
+    let providedArgs = List<u32>.new()
+    defer {
+        (move providedArgs).free()
+    }
+    let providedVals = List<u32>.new()
+    defer {
+        (move providedVals).free()
+    }
+    if argListId != NO_NODE {
+        let a0 = firstChildOf(mv.nodes, argListId)
+        let ac = a0
+        while ac != NO_NODE {
+            providedArgs.push(ac)
+            providedVals.push(argValueOf(mv.nodes, ac))
+            ac = nextSiblingOf(mv.nodes, ac)
+        }
+    }
+    let slotNode = List<u32>.new()
+    defer {
+        (move slotNode).free()
+    }
+    let slotFilled = List<u8>.new()
+    defer {
+        (move slotFilled).free()
+    }
+    let slotHintTy = List<u32>.new()
+    defer {
+        (move slotHintTy).free()
+    }
+    let slotHintSema = List<u32>.new()
+    defer {
+        (move slotHintSema).free()
+    }
+    for j in 0..pCount {
+        slotNode.push(NO_NODE)
+        slotFilled.push(0)
+        slotHintTy.push(NO_TY)
+        slotHintSema.push(TY_NONE)
+    }
+    let slotParam = List<i32>.new()
+    defer {
+        (move slotParam).free()
+    }
+    let seenNamed = false
+    let posCounter: usize = 0
+    for ai in 0..providedArgs.len() {
+        let aChild = providedArgs.asSlice()[ai]
+        let nm = argNameSymOf(mv.src, mv.toks, mv.nodes, aChild)
+        if nm != 0 {
+            seenNamed = true
+            let foundP: i32 = -1
+            for pj in 0..pCount {
+                if c.module.sparams[it.paramStart + pj].nameSym == nm {
+                    foundP = pj.toI32()
+                }
+            }
+            if foundP >= 0 && slotFilled.asSlice()[foundP.toUsize()] == 0 {
+                let _ = slotFilled.set(foundP.toUsize(), 1)
+                let _ = slotNode.set(foundP.toUsize(), providedVals.asSlice()[ai])
+                slotParam.push(foundP)
+            } else {
+                slotParam.push(-1)
+            }
+        } else {
+            if posCounter < pCount && slotFilled.asSlice()[posCounter] == 0 {
+                let _ = slotFilled.set(posCounter, 1)
+                let _ = slotNode.set(posCounter, providedVals.asSlice()[ai])
+                slotParam.push(posCounter.toI32())
+            } else {
+                slotParam.push(-1)
+            }
+            posCounter += 1
+        }
+    }
+    let slotVals = List<EVal>.new()
+    defer {
+        (move slotVals).free()
+    }
+    for j in 0..pCount {
+        slotVals.push(badE())
+    }
+    for ai in 0..providedVals.len() {
+        let pj = slotParam.asSlice()[ai]
+        if pj < 0 {
+            continue
+        }
+        // Sprint 37: meta/lens parameters carry no runtime value; the
+        // chain is bound from the argument expression (or forwarded
+        // from the enclosing binding) and a dummy i64 is pushed.
+        let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, pj.toUsize())
+        let hintSema = paramSemaTyForCall(inout c, item, monoMIdx, pj.toUsize())
+        const _sht = slotHintTy.set(pj.toUsize(), hintTy)
+        const _shs = slotHintSema.set(pj.toUsize(), hintSema)
+        let declParamTy = c.module.sparams[it.paramStart + pj.toUsize()].tyId
+        let argNode2 = providedVals.asSlice()[ai]
+        let argKind2 = mv.nodes[argNode2.toUsize()].kind
+        if c.types.pool.get(declParamTy).kind == TyKind.FieldLens || argKind2 == NodeKind.LensExpr {
+            let chainTy2: u32 = TY_NONE
+            if argKind2 == NodeKind.LensExpr {
+                chainTy2 = buildLensChainTyKir(inout c, argNode2, mv)
+            } else if argKind2 == NodeKind.IdentExpr {
+                let tk2 = mv.toks[mv.nodes[argNode2.toUsize()].firstTok]
+                chainTy2 = lookupLensBinding(c, lensCurKey(c), tk2.sym)
+                if chainTy2 == TY_NONE {
+                    chainTy2 = lookupLensBinding(c, c.slots.curItem, tk2.sym)
+                }
+            }
+            if chainTy2 != TY_NONE {
+                recordLensBinding(
+                    inout c,
+                    lensBindKeyOf(c, item, monoMIdx),
+                    c.module.sparams[it.paramStart + pj.toUsize()].nameSym,
+                    chainTy2)
+            }
+            let _ = slotVals.set(pj.toUsize(), valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0)))
+            continue
+        }
+        let savedHint = c.flow.declHint
+        if enumItemOfTy(c, hintSema) != NO_ITEM {
+            c.flow.declHint = hintSema
+        }
+        let a = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            providedVals.asSlice()[ai],
+            hintTy,
+            true, mv, inout hook)
+        c.flow.declHint = savedHint
+        let _ = slotVals.set(pj.toUsize(), a)
+        if paramIsMove(c, item, pj.toUsize()) {
+            ownedDisarmSym(inout m, inout c, a.sym)
+        }
+    }
+    for j in 0..pCount {
+        let filledJ = slotFilled.asSlice()[j] != 0
+        let hintTy: u32 = if filledJ {
+            slotHintTy.asSlice()[j]
+        } else {
+            paramValueTyForCall(inout m, inout c, item, monoMIdx, j)
+        }
+        if filledJ {
+            let a = slotVals.asSlice()[j]
+            let hintSemaJ = slotHintSema.asSlice()[j]
+            if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == TyKind.FnType {
+                argTys.push(hintSemaJ)
+                if a.v != NO_VAL {
+                    vals.push(a.v)
+                } else {
+                    vals.push(constInt(inout m, inout c, i32Of(c), 0, 0))
+                }
+            } else if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == .Poly {
+                argTys.push(hintSemaJ)
+                let fatTy2 = pointeeOf(m, hintTy)
+                if typeTagOf(m, hintTy) != KTY_PTR {
+                    fatTy2 = hintTy
+                }
+                let fatSlot = stackSlot(inout m, inout c, fatTy2)
+                let dstPlace2 = placeEId(fatTy2, fatSlot, fatSlot, fatTy2, true, hintSemaJ)
+                storePolyFat(inout m, inout c, inout interner, dstPlace2, a)
+                vals.push(fatSlot)
+            } else if paramIsInout(c, item, j) && a.ptr != NO_VAL && !isAggregateKir(
+                m,
+                hintTy
+            ) && typeTagOf(m, hintTy) != KTY_SLICE {
+                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                let pushedPtr = a.ptr
+                if valueType(m, pushedPtr) != hintTy && typeTagOf(m, hintTy) == KTY_PTR {
+                    let casted3 = castPtr(inout m, inout c, pushedPtr, hintTy)
+                    if casted3 != NO_VAL {
+                        pushedPtr = casted3
+                    }
+                }
+                vals.push(pushedPtr)
+            } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                vals.push(a.v)
+            } else {
+                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                vals.push(coerce(inout m, inout c, a, hintTy))
+            }
+        } else {
+            argTys.push(paramSemaTyForCall(inout c, item, monoMIdx, j))
+            let da = defaultValueForParam(
+                inout m,
+                inout c,
+                inout interner,
+                item,
+                monoMIdx,
+                j,
+                hintTy, mv, hook)
+            if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
+                vals.push(da.v)
+            } else {
+                vals.push(coerce(inout m, inout c, da, hintTy))
+            }
+        }
+    }
+    argCount = pCount
+}
+
+export func isSigTok(k: TokKind): bool =>
+k != TokKind.Whitespace && k != TokKind.Newline && k != TokKind.LineComment && k != TokKind.DocComment && k != TokKind.BlockComment
+
+export func constBindingName(mv: ModView, bindId: u32): u32 {
+    const n = mv.nodes[bindId.toUsize()]
+    let stop = n.firstTok + n.tokCount
+    let i = n.firstTok + 1
+    while i < stop && i < mv.toks.len {
+        if isSigTok(mv.toks[i].kind) {
+            return mv.toks[i].sym
+        }
+        i += 1
+    }
+    return 0
+}
+
+// True when the subtree rooted at nodeId contains a TryExpr (used to gate
+// the errFlag drop-flag lock in lowerVarNode).
+export func containsTryNode(mv: ModView, nodeId: u32): bool {
+    if nodeId == NO_NODE {
+        return false
+    }
+    if mv.nodes[nodeId.toUsize()].kind == NodeKind.TryExpr {
+        return true
+    }
+    let ch = firstChildOf(mv.nodes, nodeId)
+    while ch != NO_NODE {
+        if containsTryNode(mv, ch) {
+            return true
+        }
+        ch = nextSiblingOf(mv.nodes, ch)
+    }
+    return false
+}
+
+export func deriveAnySkipNull(c: LCtx, owner: u32): bool {
+    let it = c.module.items[owner.toUsize()]
+    let fi: usize = 0
+    while fi < it.fieldCount {
+        let fld = c.module.sfields[it.fieldStart + fi]
+        if fld.vis == Visibility.Export && (fld.jsonFlags & JSON_SKIP_IF_NULL) != 0 {
+            return true
+        }
+        fi += 1
+    }
+    return false
+}
+
+export func deriveCastTo(
+    inout m: KirModule,
+    inout c: LCtx,
+    v: u32,
+    wantTy: u32
+): u32 ! Alloc {
+    if wantTy == NO_TY || valueType(m, v) == wantTy {
+        return v
+    }
+    return valOf(inout m, emit2(inout m, inout c, KOP_INT_CAST, v, wantTy, wantTy), 0)
+}
+
+// Sprint 37: @derive(Json) on-demand deserialization. Parses
+// directly through std.json.JsonReader (no DOM), with duplicate-key
+// rejection (unless lastWins) and missing-field checks reported
+// through the caller's errFlag/errVal slots.
+export func deriveErrNow(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
+    ensureErrSlots(inout m, inout c)
+    if c.defers.errFlag == NO_SLOT {
+        return constBool(inout m, inout c, false)
+    }
+    return loadSlotIdx(inout m, inout c, c.defers.errFlag)
+}
+
+export func deriveFrameBytes(
+    inout interner: Interner,
+    inout bytes: List<u8>,
+    prefix: Str,
+    keySym: u32
+) ! Alloc {
+    for i in 0..prefix.len {
+        bytes.push(prefix[i])
+    }
+    let key = interner.resolve(keySym)
+    for i in 0..key.len {
+        bytes.push(key[i])
+    }
+    bytes.push(b'"')
+    bytes.push(b':')
+}
+
+// Sprint 38: latched reader reads (readF64) surface their error
+// through the reader's failed/err fields instead of the errFlag
+// slot; copy them into the caller's slots when latched.
+export func deriveLatchCheck(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    readerPtr: u32,
+    readerItem: u32
+) ! Alloc {
+    ensureErrSlots(inout m, inout c)
+    if c.defers.errFlag == NO_SLOT {
+        return
+    }
+    let rTy = structTyOf(inout m, inout c, readerItem)
+    let fIdx = fieldIndexOfStructTy(inout m, inout c, rTy, interner.intern("failed"), inout interner)
+    let eIdx = fieldIndexOfStructTy(inout m, inout c, rTy, interner.intern("err"), inout interner)
+    if fIdx == 0xFFFFFFFF || eIdx == 0xFFFFFFFF {
+        return
+    }
+    let failed = memLoad(inout m, inout c, fieldPtr(inout m, inout c, readerPtr, fIdx, true), boolOf(c))
+    let st0 = c.flow.state
+    let scope = bindScope(c)
+    let thenReg = beginStateRegion(inout m, inout c)
+    storeSlotIdx(inout m, inout c, c.defers.errFlag, constBool(inout m, inout c, true))
+    if c.defers.errVal != NO_SLOT {
+        let ety = c.defers.errTy
+        let ev = memLoad(inout m, inout c, fieldPtr(inout m, inout c, readerPtr, eIdx, true), ety)
+        storeSlotIdx(inout m, inout c, c.defers.errVal, deriveCastTo(inout m, inout c, ev, ety))
+    }
+    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    let elseReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope)
+    endRegion(inout c)
+    c.flow.state = st0
+    let g = gammaVoid(inout m, inout c, failed, st0, thenReg, elseReg)
+    c.flow.state = valOf(inout m, g, 1)
+}
+
+// Sprint 37: @derive(Json) serialization. Framing is fused into
+// constant writeBytes calls for static fields; skipIfNull fields
+// gate on a runtime emitted flag. Values dispatch by field type.
+export func deriveOwnerOf(c: LCtx, semaTy: u32): u32 {
+    if semaTy == TY_NONE {
+        return NO_ITEM
+    }
+    let n = c.types.pool.get(semaTy)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        return n.data
+    }
+    return NO_ITEM
+}
+
+export func deriveReaderCall0(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    readerItem: u32,
+    readerPtr: u32,
+    nameSym: u32
+): u32 ! Alloc {
+    let mit = methodItemOf(c, readerItem, nameSym)
+    if mit == NO_ITEM {
+        return constInt(inout m, inout c, i64Of(c), 0, 0)
+    }
+    let lam = lambdaOf(c, mit)
+    if lam == NO_VAL {
+        return constInt(inout m, inout c, i64Of(c), 0, 0)
+    }
+    let sig = lambdaSigOf(inout m, lam)
+    let retTy = sigResult(inout m, sig, 0)
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    let retSema = c.module.items[mit.toUsize()].retTy
+    let shape = returnShape(c, retSema)
+    let sretSlotR: u32 = NO_VAL
+    if shape == RS_SRET || shape == RS_OPTION_SRET {
+        let sretStruct = if shape == RS_SRET {
+            pointeeOf(m, valueTyKir(inout m, inout c, retSema, 0))
+        } else {
+            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, retSema), 0))
+        }
+        if sretStruct != NO_TY {
+            sretSlotR = stackSlot(inout m, inout c, sretStruct)
+            vals.push(sretSlotR)
+        }
+    }
+    vals.push(readerPtr)
+    vals.push(c.flow.state)
+    let nn = callRet(inout m, inout c, lam, vals, retTy)
+    c.flow.state = valOf(inout m, nn, 1)
+    let unwrappedR = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, nn, 0))
+    if sretSlotR != NO_VAL {
+        return sretSlotR
+    }
+    return unwrappedR
+}
+
+export func deriveSinkMethodLam(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    owner: u32,
+    nameSym: u32,
+    wTy: u32
+): u32 ! Alloc {
+    let wb = methodItemOf(c, owner, nameSym)
+    if wb == NO_ITEM {
+        return NO_VAL
+    }
+    let lam = lambdaOf(c, wb)
+    if lam != NO_VAL {
+        return lam
+    }
+    let margc = c.types.pool.genericArgCount(wTy)
+    if margc == 0 {
+        return NO_VAL
+    }
+    let margs = List<u32>.new()
+    defer {
+        (move margs).free()
+    }
+    let mai: usize = 0
+    while mai < margc {
+        margs.push(c.types.pool.genericArgAt(wTy, mai))
+        mai += 1
+    }
+    let omono = ensureMonoType(inout m, inout c, owner, margs.asSlice(), inout interner)
+    if omono == NONE_MONO {
+        return NO_VAL
+    }
+    let mm = ensureMonoMethod(inout m, inout c, wb, omono, margs.asSlice(), inout interner)
+    if mm == NONE_MONO {
+        return NO_VAL
+    }
+    return c.types.mono.methods.asSlice()[mm.toUsize()].kirFuncIdx
+}
+
+export func u64Of2(c: LCtx): u32 => scalarOf(c, KTY_U64)
+
+export func deriveRaiseErr(
+    inout m: KirModule,
+    inout c: LCtx,
+    variantIdx: u32
+) ! Alloc {
+    ensureErrSlots(inout m, inout c)
+    if c.defers.errFlag == NO_SLOT {
+        return
+    }
+    storeSlotIdx(inout m, inout c, c.defers.errFlag, constBool(inout m, inout c, true))
+    if c.defers.errVal != NO_SLOT {
+        let ety = c.defers.errTy
+        let ev = deriveCastTo(
+            inout m,
+            inout c,
+            constInt(inout m, inout c, u8Of(c), variantIdx.toU64(), 0),
+            ety)
+        storeSlotIdx(inout m, inout c, c.defers.errVal, ev)
+    }
+}
