@@ -1,7 +1,7 @@
 @profile(.native)
 module kir.drop
 
-import hir.types { HirItemKind, ISO_LOCK_SYM, MOD_ISOLATED }
+import hir.types { HirItemKind, ISO_LOCK_SYM, MOD_ISOLATED, MOD_PINNED }
 import kir.ctx {
     EVal,
     LCtx,
@@ -244,6 +244,178 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
                 if capIdx < c.poly.cloCapTy.len && needsDropTyId(inout m, inout c, inout interner, c.poly.cloCapTy[capIdx], depth + 1) {
                     return true
                 }
+            }
+        }
+        return false
+    }
+    return false
+}
+
+// Sprint 59: compile-time shape predicates mirroring sema's
+// isPinnedTy/isLinearTy (bctx) and the decl twins in check_types.
+// Pinned: MOD_PINNED on the item, or any field recursively pinned.
+// Linear: LinearClass items, or any field recursively linear.
+export func isPinnedTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    if depth == 0 && c.types.activeSubst.len() == 0 && id < 0x20000000 {
+        const dkey = 0xB0000000 | id
+        if const hit = c.caches.nameMemo.get(dkey) {
+            return hit == 1
+        }
+        const r = isPinnedTyIdCore(inout m, inout c, inout interner, id, depth)
+        const _dci = c.caches.nameMemo.insert(dkey, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return isPinnedTyIdCore(inout m, inout c, inout interner, id, depth)
+}
+
+func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    if id == TY_NONE || depth >= 16 {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array || n.kind == .Slice || n.kind == .Ptr {
+        return isPinnedTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Poly {
+        return isPinnedTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Closure {
+        let cid = n.data.toUsize()
+        if cid < c.poly.cloCapCount.len {
+            let cstart = c.poly.cloCapStart[cid]
+            let ccount = c.poly.cloCapCount[cid]
+            for ci in 0..ccount {
+                let capIdx = cstart + ci
+                if capIdx < c.poly.cloCapTy.len && isPinnedTyId(inout m, inout c, inout interner, c.poly.cloCapTy[capIdx], depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx >= c.module.items.len {
+            return false
+        }
+        const it = c.module.items[idx]
+        if (it.classMods & MOD_PINNED) != 0 {
+            return true
+        }
+        let gargs = List<TyId>.new()
+        defer {
+            (move gargs).free()
+        }
+        if n.kind == .GenericApp {
+            const argc = c.types.pool.genericArgCount(sub)
+            for gi in 0..argc {
+                gargs.push(c.types.pool.genericArgAt(sub, gi))
+            }
+        }
+        let fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+                continue
+            }
+            const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
+            if isPinnedTyId(inout m, inout c, inout interner, fty, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+export func isLinearTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    if depth == 0 && c.types.activeSubst.len() == 0 && id < 0x20000000 {
+        const dkey = 0xA0000000 | id
+        if const hit = c.caches.nameMemo.get(dkey) {
+            return hit == 1
+        }
+        const r = isLinearTyIdCore(inout m, inout c, inout interner, id, depth)
+        const _dci = c.caches.nameMemo.insert(dkey, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return isLinearTyIdCore(inout m, inout c, inout interner, id, depth)
+}
+
+func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    if id == TY_NONE || depth >= 16 {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array || n.kind == .Slice || n.kind == .Ptr {
+        return isLinearTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Poly {
+        return isLinearTyId(inout m, inout c, inout interner, n.inner, depth + 1)
+    }
+    if n.kind == .Closure {
+        let cid = n.data.toUsize()
+        if cid < c.poly.cloCapCount.len {
+            let cstart = c.poly.cloCapStart[cid]
+            let ccount = c.poly.cloCapCount[cid]
+            for ci in 0..ccount {
+                let capIdx = cstart + ci
+                if capIdx < c.poly.cloCapTy.len && isLinearTyId(inout m, inout c, inout interner, c.poly.cloCapTy[capIdx], depth + 1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx >= c.module.items.len {
+            return false
+        }
+        const it = c.module.items[idx]
+        if it.kind == HirItemKind.LinearClass {
+            return true
+        }
+        let gargs = List<TyId>.new()
+        defer {
+            (move gargs).free()
+        }
+        if n.kind == .GenericApp {
+            const argc = c.types.pool.genericArgCount(sub)
+            for gi in 0..argc {
+                gargs.push(c.types.pool.genericArgAt(sub, gi))
+            }
+        }
+        let fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        for f in it.fieldStart..fend {
+            if n.kind == .Enum && c.module.sfields[f].nameSym != 0 {
+                continue
+            }
+            const fty = dropFieldTy(inout c, c.module.sfields[f].tyId, gargs.asSlice())
+            if isLinearTyId(inout m, inout c, inout interner, fty, depth + 1) {
+                return true
             }
         }
         return false
