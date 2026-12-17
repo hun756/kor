@@ -35,8 +35,6 @@ import kir.ctx_eval {
     enumVariantTag,
     f32BitsFromF64,
     f32Of,
-    RS_OPTION_SRET,
-    RS_SRET,
     scalarOf
 }
 import kir.ctx_types {
@@ -55,7 +53,6 @@ import kir.ctx_types {
     isUnitItem,
     itemKindOf,
     lambdaOf,
-    lambdaSigOf,
     loopBrkAt,
     loopContAt,
     loopLabelDepth,
@@ -79,16 +76,12 @@ import kir.ctx_lookup {
     negHi,
     negLo,
     optInnerOf,
-    paramCountOf,
     placeE,
     placeEId,
     ptrIsMut,
     resultOkTy,
-    sigResult,
     sliceElemOf,
     sliceIsMut,
-    sretOf,
-    thisOf,
     tokByte,
     tokMagnitude,
     u8Of,
@@ -109,7 +102,6 @@ import kir.drop {
     ownedStateSnapshot
 }
 import kir.emit {
-    allocSlotIdx,
     constBool,
     internPtr,
     internSlice,
@@ -142,26 +134,15 @@ import kir.emit_mem {
     boolNot,
     boundsCheck,
     callRet,
-    cmpOp,
-    emitCallIndirect
+    cmpOp
 }
-import kir.emit_ops {
-    slotPtrFor,
-    atomicFence,
-    coerce,
-    elemPtr,
-    memStore
-}
+import kir.emit_ops { atomicFence, coerce, elemPtr }
 import kir.emit_flow {
     emitTrap,
     ensureErrSlots,
     fieldPtr,
-    fieldPtrRaw,
-    headerPtr,
     fnegOp,
     gammaTy,
-    internFnSig,
-    internResult,
     loadSlotIdx,
     memLoad,
     memLoadUnaligned,
@@ -179,33 +160,18 @@ import kir.emit_str {
     stackSlot,
     storeSlotIdx
 }
-import kir.mono { NONE_MONO, substTy }
+import kir.mono { NONE_MONO }
 import kir.tymap {
-    applySubst,
-    ifaceStructTyOf,
     fieldTyKir,
     isSimdAppTy,
     structTyOf,
     valueTyKir
 }
-import kir.tymap_types {
-    declInner,
-    ensureMonoMethod,
-    ensureMonoType,
-    paramTyKir,
-    returnShape
-}
-import kir.tymap_generics {
-    enumItemOfTy,
-    kirStructHasHeader,
-    ifaceMethodIndex,
-    polySlotCanonErr,
-    fillGenericDefaults
-}
-import kir.tymap_mono { polyVTableStructTyOf, parseTypeArgsFromToks, semaFieldTyOf }
-import kir.tymap_extra { vtableStructTyOf, semaTyOfKir }
+import kir.tymap_types { ensureMonoMethod, ensureMonoType }
+import kir.tymap_generics { enumItemOfTy, kirStructHasHeader, fillGenericDefaults }
+import kir.tymap_mono { parseTypeArgsFromToks, semaFieldTyOf }
+import kir.tymap_extra { semaTyOfKir }
 import kir.types {
-    KOP_CMP_EQ,
     KOP_CMP_NE,
     KOP_CMP_SGE,
     KOP_SUB_WRAP,
@@ -215,13 +181,11 @@ import kir.types {
     KTY_RESULT,
     KTY_SIMD,
     KTY_SLICE,
-    KTY_U64,
     KirModule
 }
 import sema.derive { DERIVE_JSON }
 import sema.ty {
     TY_NONE,
-    TY_VOID,
     TyId,
     TyKind,
     namedTy
@@ -269,7 +233,7 @@ import kir.ctrl_01 {
     binaryOpOf
 }
 import kir.ctrl_02 { catchBindSymOf, callGateMask }
-import kir.ctrl_03 { deriveOwnerOf, collectArgsCountedNode, deriveSinkMethodLam }
+import kir.ctrl_03 { deriveOwnerOf, deriveSinkMethodLam }
 import kir.ctrl_04 { lowerDeriveFromJsonInto }
 import kir.ctrl_05 {
     emitFxDiagCall,
@@ -371,6 +335,7 @@ import kir.interp_lower {
     lowerFmtStringNode,
     lowerPrintFmtNode
 }
+import kir.poly_dispatch { finishVirtualCallNode, finishPolyCallNode }
 
 // ------------------------------------------------------------------ node entry
 // Bounded token fallback for constructs not yet converted: lowers one CST
@@ -2502,728 +2467,6 @@ func lowerCallNode(
         callee,
         argListId,
         want, mv, false, hook)
-}
-
-// Poly<I> dispatch: load the fat pointer's data/vtable words, load the
-// interface slot, indirect-call through the interface declaration
-// signature with the data pointer as receiver.
-// Signature for an interface declaration method, which registration
-// intentionally skips (no lambda plan). Mirrors declareItemSignature's
-// parameter/result row construction for the poly dispatch call site.
-func polySubstTy(inout c: LCtx, ty: TyId, polyTy: TyId): TyId ! Alloc {
-    let out = applySubst(inout c, ty)
-    if polyTy == TY_NONE || polyTy.toUsize() >= c.types.pool.nodes.len() {
-        return out
-    }
-    const pn = c.types.pool.get(polyTy)
-    if pn.kind != .Poly {
-        return out
-    }
-    const inner = pn.inner
-    if inner == TY_NONE || inner.toUsize() >= c.types.pool.nodes.len() || c.types.pool.get(inner).kind != .GenericApp {
-        return out
-    }
-    const cnt = c.types.pool.genericArgCount(inner)
-    if cnt == 0 {
-        return out
-    }
-    let args = List<TyId>.withCapacity(cnt)
-    defer {
-        (move args).free()
-    }
-    for ai in 0..cnt {
-        args.push(c.types.pool.genericArgAt(inner, ai))
-    }
-    return substTy(out, args.asSlice(), inout c.types.pool)
-}
-
-func buildIfaceDeclSig(inout m: KirModule, inout c: LCtx, item: u32, thisTy: u32, polyTy: TyId, inout sretStruct: u32): u32 ! Alloc {
-    let it = c.module.items[item.toUsize()]
-    const retSema = polySubstTy(inout c, it.retTy, polyTy)
-    const errSema = polySubstTy(inout c, it.errTy, polyTy)
-    let errKir = NO_TY
-    if polySlotCanonErr(c, item) {
-        errKir = u8Of(c)
-    } else if errSema != TY_NONE && errSema != TY_VOID {
-        errKir = valueTyKir(inout m, inout c, errSema, 0)
-    }
-    let shape = returnShape(c, retSema)
-    let retKir = NO_TY
-    if shape == RS_SRET {
-        let inner = valueTyKir(inout m, inout c, retSema, 0)
-        sretStruct = pointeeOf(m, inner)
-        if sretStruct == NO_TY {
-            return NO_TY
-        }
-        retKir = voidOf(c)
-    } else if shape == RS_OPTION_SRET {
-        let innerTy = declInner(inout c, retSema)
-        let inner = valueTyKir(inout m, inout c, innerTy, 0)
-        sretStruct = pointeeOf(m, inner)
-        if sretStruct == NO_TY {
-            return NO_TY
-        }
-        retKir = boolOf(c)
-    } else if shape == RS_VALUE {
-        retKir = valueTyKir(inout m, inout c, retSema, 0)
-        if retKir == NO_TY {
-            return NO_TY
-        }
-    } else {
-        return NO_TY
-    }
-    if errKir != NO_TY {
-        retKir = internResult(inout m, retKir, errKir)
-    }
-    if thisTy == NO_TY {
-        return NO_TY
-    }
-    let ps = List<u32>.new()
-    defer {
-        (move ps).free()
-    }
-    let rs = List<u32>.new()
-    defer {
-        (move rs).free()
-    }
-    if sretStruct != NO_TY {
-        ps.push(internPtr(inout m, sretStruct, true))
-    }
-    ps.push(thisTy)
-    let pEnd2 = it.paramStart + it.paramCount
-    let pLim = if pEnd2 > c.module.sparams.len {
-        c.module.sparams.len
-    } else {
-        pEnd2
-    }
-    for pj in it.paramStart..pLim {
-        let prm = c.module.sparams[pj]
-        const ptySub = polySubstTy(inout c, prm.tyId, polyTy)
-        let pt = paramTyKir(inout m, inout c, ptySub, prm.mode)
-        if pt == NO_TY {
-            return NO_TY
-        }
-        ps.push(pt)
-    }
-    ps.push(c.types.kState)
-    rs.push(retKir)
-    rs.push(c.types.kState)
-    return internFnSig(inout m, ps, rs)
-}
-
-func inlinePolyCandMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
-    let any = false
-    for i in 0..c.module.items.len {
-        const im = c.module.items[i]
-        if im.ownerItemIdx == ifaceItem && im.kind == HirItemKind.Func {
-            any = true
-            if methodItemOf(c, concreteItem, im.nameSym) == NO_ITEM {
-                return false
-            }
-        }
-    }
-    return any
-}
-
-func emitInlinePolyDispatchFrom(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    recvPtr: u32,
-    tagVal: u32,
-    tagTy: u32,
-    item: u32,
-    owner: u32,
-    polyTy: TyId,
-    retTy: u32,
-    sretSlot: u32,
-    resultSlot: u32,
-    argVals: List<u32>,
-    startIdx: u32,
-    mv: ModView
-) ! Alloc {
-    let cand: u32 = NO_ITEM
-    let cm: u32 = NO_ITEM
-    let i = startIdx.toUsize()
-    const methName = c.module.items[item.toUsize()].nameSym
-    while i < c.module.items.len {
-        const it = c.module.items[i]
-        if (it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass || it.kind == HirItemKind.Struct || it.kind == HirItemKind.SealedStruct) && inlinePolyCandMatches(c, i.toU32(), owner) {
-            const mItem = methodItemOf(c, i.toU32(), methName)
-            if mItem != NO_ITEM && lambdaOf(c, mItem) != NO_VAL {
-                cand = i.toU32()
-                cm = mItem
-                break
-            }
-        }
-        i += 1
-    }
-    if cand == NO_ITEM {
-        return
-    }
-    const cond = cmpOp(
-        inout m,
-        inout c,
-        KOP_CMP_EQ,
-        tagVal,
-        constInt(inout m, inout c, tagTy, (cand + 1).toU64(), 0)
-    )
-    const st0 = c.flow.state
-    const scope = bindScope(c)
-    const thenReg = beginStateRegion(inout m, inout c)
-    let thisTy = thisOf(c, cm)
-    if thisTy == NO_TY {
-        const cs = structTyOf(inout m, inout c, cand)
-        if cs != NO_TY {
-            thisTy = internPtr(inout m, cs, true)
-        }
-    }
-    let recvCast = recvPtr
-    if thisTy != NO_TY {
-        const casted = castPtr(inout m, inout c, recvPtr, thisTy)
-        if casted != NO_VAL {
-            recvCast = casted
-        }
-    }
-    let callVals = List<u32>.new()
-    defer {
-        (move callVals).free()
-    }
-    if sretSlot != NO_VAL {
-        callVals.push(sretSlot)
-    }
-    callVals.push(recvCast)
-    for ai in 0..argVals.len() {
-        callVals.push(argVals.asSlice()[ai])
-    }
-    callVals.push(c.flow.state)
-    const lam = lambdaOf(c, cm)
-    let callRetTy = sigResult(inout m, lambdaSigOf(inout m, lam), 0)
-    if sretSlot != NO_VAL {
-        callRetTy = voidOf(c)
-    }
-    const node = callRet(inout m, inout c, lam, callVals, callRetTy)
-    c.flow.state = valOf(inout m, node, 1)
-    if resultSlot != NO_VAL {
-        memStore(inout m, inout c, resultSlot, valOf(inout m, node, 0))
-    }
-    setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.flow.state = st0
-    const elseReg = beginStateRegion(inout m, inout c)
-    emitInlinePolyDispatchFrom(
-        inout m,
-        inout c,
-        inout interner,
-        recvPtr,
-        tagVal,
-        tagTy,
-        item,
-        owner,
-        polyTy,
-        retTy,
-        sretSlot,
-        resultSlot,
-        argVals,
-        cand + 1,
-        mv
-    )
-    setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
-    bindRestore(inout c, scope)
-    endRegion(inout c)
-    c.flow.state = st0
-    const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
-    c.flow.state = valOf(inout m, g, 1)
-}
-
-func finishInlinePolyCallNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    item: u32,
-    monoMIdx: u32,
-    callee: EVal,
-    argListId: u32,
-    want: u32,
-    owner: u32,
-    polyTy: TyId,
-    mv: ModView,
-    inout hook: poly<LowerHook>): EVal ! Alloc {
-    let argVals = List<u32>.new()
-    defer {
-        (move argVals).free()
-    }
-    let argTys = List<u32>.new()
-    defer {
-        (move argTys).free()
-    }
-    let argCount: usize = 0
-    collectArgsCountedNode(
-        inout m,
-        inout c,
-        inout interner,
-        item,
-        monoMIdx,
-        argListId,
-        inout argVals,
-        inout argTys,
-        inout argCount,
-        mv
-    , hook)
-    if argCount != paramCountOf(c, item) {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    const recvPtr = if callee.ptr != NO_VAL {
-        callee.ptr
-    } else {
-        callee.v
-    }
-    if recvPtr == NO_VAL {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    const tagTy = scalarOf(c, KTY_U64)
-    const tagPtr = fieldPtrRaw(inout m, inout c, recvPtr, 1, true)
-    if tagPtr == NO_VAL {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    const tagVal = memLoad(inout m, inout c, tagPtr, tagTy)
-    const it = c.module.items[item.toUsize()]
-    const retSema = polySubstTy(inout c, it.retTy, polyTy)
-    const errSema = polySubstTy(inout c, it.errTy, polyTy)
-    let errKir = NO_TY
-    if polySlotCanonErr(c, item) {
-        errKir = u8Of(c)
-    } else if errSema != TY_NONE && errSema != TY_VOID {
-        errKir = valueTyKir(inout m, inout c, errSema, 0)
-    }
-    const shape = returnShape(c, retSema)
-    let sretStruct = NO_TY
-    let retTy = NO_TY
-    if shape == RS_SRET {
-        const inner = valueTyKir(inout m, inout c, retSema, 0)
-        sretStruct = pointeeOf(m, inner)
-        if sretStruct == NO_TY {
-            return valE(want, zeroOf(inout m, inout c, want))
-        }
-        retTy = voidOf(c)
-    } else if shape == RS_OPTION_SRET {
-        const innerTy = declInner(inout c, retSema)
-        const inner = valueTyKir(inout m, inout c, innerTy, 0)
-        sretStruct = pointeeOf(m, inner)
-        if sretStruct == NO_TY {
-            return valE(want, zeroOf(inout m, inout c, want))
-        }
-        retTy = boolOf(c)
-    } else if shape == RS_VALUE {
-        retTy = valueTyKir(inout m, inout c, retSema, 0)
-        if retTy == NO_TY {
-            return valE(want, zeroOf(inout m, inout c, want))
-        }
-    } else {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    if errKir != NO_TY {
-        retTy = internResult(inout m, retTy, errKir)
-    }
-    const sretSlot = if sretStruct != NO_TY {
-        stackSlot(inout m, inout c, sretStruct)
-    } else {
-        NO_VAL
-    }
-    let resultSlot = NO_VAL
-    if sretStruct == NO_TY && retTy != voidOf(c) {
-        const rslot = allocSlotIdx(inout m, inout c, 0, retTy)
-        if rslot != NO_SLOT {
-            resultSlot = slotPtrFor(inout m, inout c, rslot)
-            if resultSlot != NO_VAL {
-                memStore(inout m, inout c, resultSlot, zeroOf(inout m, inout c, retTy))
-            }
-        }
-    }
-    emitInlinePolyDispatchFrom(
-        inout m,
-        inout c,
-        inout interner,
-        recvPtr,
-        tagVal,
-        tagTy,
-        item,
-        owner,
-        polyTy,
-        retTy,
-        sretSlot,
-        resultSlot,
-        argVals,
-        0,
-        mv
-    )
-    if sretSlot != NO_VAL {
-        if typeTagOf(m, retTy) == KTY_RESULT {
-            return placeE(retTy, sretSlot, sretSlot, sretStruct, true)
-        }
-        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
-    }
-    if polySlotCanonErr(c, item) {
-        if errSema == TY_NONE || errSema == TY_VOID {
-            const okTyF = resultOkTy(m, retTy)
-            if okTyF == voidOf(c) {
-                return valE(voidOf(c), c.types.voidVal)
-            }
-            const okValF = resultUnwrapOk(
-                inout m,
-                inout c,
-                memLoad(inout m, inout c, resultSlot, retTy)
-            )
-            let outU = valE(okTyF, okValF)
-            outU.placeId = retSema
-            return outU
-        }
-    }
-    if retTy == voidOf(c) {
-        return valE(voidOf(c), c.types.voidVal)
-    }
-    if resultSlot == NO_VAL {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    let out = valE(retTy, memLoad(inout m, inout c, resultSlot, retTy))
-    out.placeId = retSema
-    return out
-}
-
-func finishPolyCallNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    item: u32,
-    monoMIdx: u32,
-    callee: EVal,
-    argListId: u32,
-    want: u32,
-    owner: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    if callee.placeId != TY_NONE && callee.placeId.toUsize() < c.types.pool.nodes.len() {
-        const pinl = c.types.pool.get(callee.placeId)
-        if pinl.kind == .Poly && pinl.inlineCap > 0 {
-            return finishInlinePolyCallNode(
-                inout m,
-                inout c,
-                inout interner,
-                item,
-                monoMIdx,
-                callee,
-                argListId,
-                want,
-                owner,
-                callee.placeId,
-                mv
-            , hook)
-        }
-    }
-    let wantLambda = lambdaOf(c, item)
-    let sretStruct = sretOf(c, item)
-    let itemThisTy = thisOf(c, item)
-    if monoMIdx != NONE_MONO {
-        let mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
-        wantLambda = mm.kirFuncIdx
-        sretStruct = mm.kirSretTy
-        itemThisTy = mm.kirThisTy
-    }
-    if itemThisTy == NO_TY {
-        let ownerStruct2 = ifaceStructTyOf(inout m, inout c, owner)
-        if ownerStruct2 != NO_TY {
-            itemThisTy = internPtr(inout m, ownerStruct2, c.module.items[item.toUsize()].recvMode != .In)
-        }
-    }
-    let sig = NO_TY
-    if wantLambda != NO_VAL {
-        sig = lambdaSigOf(inout m, wantLambda)
-    }
-    const polyTy = if callee.placeId != TY_NONE && callee.placeId.toUsize() < c.types.pool.nodes.len() && c.types.pool.get(callee.placeId).kind == .Poly {
-        callee.placeId
-    } else {
-        TY_NONE
-    }
-    if sig == NO_TY {
-        sig = buildIfaceDeclSig(inout m, inout c, item, itemThisTy, polyTy, inout sretStruct)
-    }
-    if sig == NO_TY || itemThisTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let fatPtr = if callee.ptr != NO_VAL {
-        callee.ptr
-    } else {
-        callee.v
-    }
-    if fatPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let fatTy = pointeeOf(m, valueType(m, fatPtr))
-    let dataTyF = fieldTypeAt(m, fatTy, 0)
-    let vtTyF = fieldTypeAt(m, fatTy, 1)
-    let slotIdxP = ifaceMethodIndex(c, owner, item)
-    if dataTyF == NO_TY || vtTyF == NO_TY || slotIdxP == NO_ITEM {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let vtStructTy = polyVTableStructTyOf(inout m, inout c, inout interner, owner)
-    let fnPtrTy = fieldTypeAt(m, vtStructTy, 3 + slotIdxP)
-    if vtStructTy == NO_TY || fnPtrTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let dataPtr = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 0, true), dataTyF)
-    let recv = castPtr(inout m, inout c, dataPtr, itemThisTy)
-    if recv == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let sretSlot = if sretStruct != NO_TY {
-        stackSlot(inout m, inout c, sretStruct)
-    } else {
-        NO_VAL
-    }
-    let vtVal = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 1, true), vtTyF)
-    let vtCasted = castPtr(inout m, inout c, vtVal, internPtr(inout m, vtStructTy, false))
-    if vtCasted == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let slotPtr = fieldPtrRaw(inout m, inout c, vtCasted, 3 + slotIdxP, false)
-    if slotPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let fnPtr = memLoad(inout m, inout c, slotPtr, fnPtrTy)
-    let vals = List<u32>.new()
-    defer {
-        (move vals).free()
-    }
-    if sretSlot != NO_VAL {
-        vals.push(sretSlot)
-    }
-    vals.push(recv)
-    let argCount: usize = 0
-    let argTys = List<u32>.new()
-    defer {
-        (move argTys).free()
-    }
-    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv, hook)
-    if argCount != paramCountOf(c, item) {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    let retTy = sigResult(inout m, sig, 0)
-    if retTy == NO_TY {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    vals.push(c.flow.state)
-    let n = emitCallIndirect(inout m, inout c, sig, fnPtr, vals, retTy, c.types.kState)
-    c.flow.state = valOf(inout m, n, 1)
-    if sretSlot != NO_VAL {
-        if retTy == boolOf(c) {
-            let flag = valOf(inout m, n, 0)
-            let ptrTy = internPtr(inout m, sretStruct, true)
-            let optTy = internOption(inout m, ptrTy)
-            let st0 = c.flow.state
-            let scope = bindScope(c)
-            let thenReg = beginStateRegion(inout m, inout c)
-            let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
-            setResults2(inout m, thenReg, someV, c.flow.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.flow.state = st0
-            let elseReg = beginStateRegion(inout m, inout c)
-            let noneV = optionNone(inout m, inout c, ptrTy)
-            setResults2(inout m, elseReg, noneV, c.flow.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.flow.state = st0
-            let g = gammaTy(
-                inout m,
-                inout c,
-                flag,
-                st0,
-                thenReg,
-                elseReg,
-                optTy
-            )
-            c.flow.state = valOf(inout m, g, 1)
-            return valE(optTy, valOf(inout m, g, 0))
-        }
-        if typeTagOf(m, retTy) == KTY_RESULT {
-            return placeE(
-                retTy,
-                valOf(inout m, n, 0),
-                sretSlot,
-                sretStruct,
-                true
-            )
-        }
-        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
-    }
-    if polySlotCanonErr(c, item) {
-        const semErrF = if polyTy != TY_NONE {
-            polySubstTy(inout c, c.module.items[item.toUsize()].errTy, polyTy)
-        } else {
-            TY_NONE
-        }
-        if semErrF == TY_NONE || semErrF == TY_VOID {
-            const okTyF = resultOkTy(m, retTy)
-            if okTyF == voidOf(c) {
-                return valE(voidOf(c), c.types.voidVal)
-            }
-            const okValF = resultUnwrapOk(inout m, inout c, valOf(inout m, n, 0))
-            let outU = valE(okTyF, okValF)
-            outU.placeId = polySubstTy(inout c, c.module.items[item.toUsize()].retTy, polyTy)
-            return outU
-        }
-    }
-    if retTy == voidOf(c) {
-        return valE(voidOf(c), c.types.voidVal)
-    }
-    let out = valE(retTy, valOf(inout m, n, 0))
-    let declRet = c.module.items[item.toUsize()].retTy
-    out.placeId = polySubstTy(inout c, declRet, polyTy)
-    return out
-}
-
-func finishVirtualCallNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    item: u32,
-    monoMIdx: u32,
-    callee: EVal,
-    argListId: u32,
-    want: u32,
-    slotIdx: u32,
-    owner: u32, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    let wantLambda = lambdaOf(c, item)
-    let sretStruct = sretOf(c, item)
-    let itemThisTy = thisOf(c, item)
-    if monoMIdx != NONE_MONO {
-        let mm = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
-        wantLambda = mm.kirFuncIdx
-        sretStruct = mm.kirSretTy
-        itemThisTy = mm.kirThisTy
-    }
-    if wantLambda == NO_VAL || itemThisTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let sig = lambdaSigOf(inout m, wantLambda)
-    if sig == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let recv0 = if callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_PTR {
-        callee.v
-    } else if callee.ptr != NO_VAL {
-        callee.ptr
-    } else {
-        callee.v
-    }
-    if recv0 == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let vtStructTy = vtableStructTyOf(inout m, inout c, inout interner, owner)
-    let ownerStructTy = pointeeOf(m, itemThisTy)
-    if vtStructTy == NO_TY || ownerStructTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let hdrTy = fieldTypeAt(m, ownerStructTy, 0)
-    let fnPtrTy = fieldTypeAt(m, vtStructTy, 3 + slotIdx)
-    if hdrTy == NO_TY || fnPtrTy == NO_TY {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let recv = castPtr(inout m, inout c, recv0, itemThisTy)
-    if recv == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let sretSlot = if sretStruct != NO_TY {
-        stackSlot(inout m, inout c, sretStruct)
-    } else {
-        NO_VAL
-    }
-    let hp = headerPtr(inout m, inout c, recv)
-    if hp == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let vtVal = memLoad(inout m, inout c, hp, hdrTy)
-    let vtCasted = castPtr(inout m, inout c, vtVal, internPtr(inout m, vtStructTy, false))
-    if vtCasted == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let slotPtr = fieldPtrRaw(inout m, inout c, vtCasted, 3 + slotIdx, false)
-    if slotPtr == NO_VAL {
-        return finishItemCallNode(inout m, inout c, inout interner, item, monoMIdx, callee, argListId, want, mv, false, hook)
-    }
-    let fnPtr = memLoad(inout m, inout c, slotPtr, fnPtrTy)
-    let vals = List<u32>.new()
-    defer {
-        (move vals).free()
-    }
-    if sretSlot != NO_VAL {
-        vals.push(sretSlot)
-    }
-    vals.push(recv)
-    let argCount: usize = 0
-    let argTys = List<u32>.new()
-    defer {
-        (move argTys).free()
-    }
-    collectArgsCountedNode(inout m, inout c, inout interner, item, monoMIdx, argListId, inout vals, inout argTys, inout argCount, mv, hook)
-    if argCount != paramCountOf(c, item) {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    let retTy = sigResult(inout m, sig, 0)
-    if retTy == NO_TY {
-        return valE(want, zeroOf(inout m, inout c, want))
-    }
-    vals.push(c.flow.state)
-    let n = emitCallIndirect(inout m, inout c, sig, fnPtr, vals, retTy, c.types.kState)
-    c.flow.state = valOf(inout m, n, 1)
-    if sretSlot != NO_VAL {
-        if retTy == boolOf(c) {
-            let flag = valOf(inout m, n, 0)
-            let ptrTy = internPtr(inout m, sretStruct, true)
-            let optTy = internOption(inout m, ptrTy)
-            let st0 = c.flow.state
-            let scope = bindScope(c)
-            let thenReg = beginStateRegion(inout m, inout c)
-            let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
-            setResults2(inout m, thenReg, someV, c.flow.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.flow.state = st0
-            let elseReg = beginStateRegion(inout m, inout c)
-            let noneV = optionNone(inout m, inout c, ptrTy)
-            setResults2(inout m, elseReg, noneV, c.flow.state)
-            bindRestore(inout c, scope)
-            endRegion(inout c)
-            c.flow.state = st0
-            let g = gammaTy(
-                inout m,
-                inout c,
-                flag,
-                st0,
-                thenReg,
-                elseReg,
-                optTy
-            )
-            c.flow.state = valOf(inout m, g, 1)
-            return valE(optTy, valOf(inout m, g, 0))
-        }
-        if typeTagOf(m, retTy) == KTY_RESULT {
-            return placeE(
-                retTy,
-                valOf(inout m, n, 0),
-                sretSlot,
-                sretStruct,
-                true
-            )
-        }
-        return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
-    }
-    if retTy == voidOf(c) {
-        return valE(voidOf(c), c.types.voidVal)
-    }
-    let out = valE(retTy, valOf(inout m, n, 0))
-    let declRet = c.module.items[item.toUsize()].retTy
-    out.placeId = applySubst(inout c, declRet)
-    return out
 }
 
 export func callFieldDefaultGetter(
