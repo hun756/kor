@@ -1,0 +1,783 @@
+@profile(.native)
+module sema.bctx_preds
+
+import hir.types { HirItemKind, MOD_PINNED }
+import sema.model { hashPairU32 }
+import sema.ty {
+    TY_ERROR,
+    TY_FLOATLIT,
+    TY_INTLIT,
+    TY_NONE,
+    TY_UNKNOWN,
+    TyId,
+    TyKind,
+    isFloatKind,
+    isIntKind,
+    isNumericKind
+}
+import std.list { List }
+import std.str { Str, strEq }
+import syntax.kind { SyntaxNode, Token }
+import sema.bctx {
+    modSym,
+    enumHasPayload,
+    isVague,
+    isUnitTy,
+    kindOf,
+    BCtx,
+    appArgCount,
+    fieldSpan,
+    NO_ITEM,
+    LocalVar,
+    OwnState,
+    emptyTyArgs,
+    poolGet,
+    DEF_ERR,
+    DEF_DEFER,
+    appArgAt,
+    SRes,
+    isLinearTy
+}
+
+
+export func enumVariantTotal(c: BCtx, enumItem: u32): u32 {
+    if enumItem.toUsize() >= c.items.len {
+        return 0
+    }
+    const it = c.items[enumItem.toUsize()]
+    const end = fieldSpan(c, it)
+    let n: u32 = 0
+    for j in it.fieldStart..end {
+        if c.fields[j].nameSym != 0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+export func expandViewGroupNames(
+    inout c: BCtx,
+    owner: u32,
+    nameSym: u32,
+    inout out: List<u32>,
+    inout seen: List<u32>
+) ! Alloc {
+    let gi: u32 = NO_ITEM
+    for i in 0..c.vgOwner.len {
+        if c.vgOwner[i] == owner && i < c.vgNameSym.len && c.vgNameSym[i] == nameSym {
+            gi = i.toU32()
+        }
+    }
+    if gi == NO_ITEM {
+        let dup = false
+        for oi in 0..out.len() {
+            if out.asSlice()[oi] == nameSym {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(nameSym)
+        }
+        return
+    }
+    for si in 0..seen.len() {
+        if seen.asSlice()[si] == gi {
+            return
+        }
+    }
+    seen.push(gi)
+    let st = c.vgItemStart[gi.toUsize()]
+    let cnt = c.vgItemCount[gi.toUsize()]
+    for ei in st..(st + cnt) {
+        expandViewGroupNames(inout c, owner, c.vgEntrySym[ei], inout out, inout seen)
+    }
+}
+
+export func fieldTyByName(c: BCtx, itemIdx: u32, nameSym: u32): TyId {
+    if itemIdx.toUsize() >= c.items.len {
+        return TY_UNKNOWN
+    }
+    const it = c.items[itemIdx.toUsize()]
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if c.fields[f].nameSym == nameSym {
+            return c.fields[f].tyId
+        }
+    }
+    return TY_UNKNOWN
+}
+
+export func findAnyTopItem(c: BCtx, nameSym: u32): u32 {
+    if nameSym == 0 {
+        return NO_ITEM
+    }
+    if c.topBuckets.len > 0 {
+        let cur = c.topBuckets[(hashPairU32(c.modIdx, nameSym) & c.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.items[cur.toUsize()]
+            if it.modIdx == c.modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym {
+                return cur
+            }
+            cur = c.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.mods[midx]
+    const end = if mm.itemStart + mm.itemCount > c.items.len {
+        c.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    for i in mm.itemStart..end {
+        const it = c.items[i]
+        if it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NO_ITEM
+}
+
+export func isFuncItemKind(k: HirItemKind): bool => k == HirItemKind.Func || k == HirItemKind.ExternFunc
+
+export func isTypeItemKind(k: HirItemKind): bool => switch k {
+    .Struct,
+    .Class,
+    .LinearClass,
+    .ViewStruct,
+    HirItemKind.Enum,
+    .Interface,
+    .TypeAlias,
+    .Unit,
+    .Mixin,
+    .SealedStruct => true
+    _ => false
+}
+
+export func findItemIn(
+    c: BCtx,
+    modIdx: u32,
+    nameSym: u32,
+    wantType: bool
+): u32 {
+    if c.topBuckets.len > 0 {
+        let cur = c.topBuckets[(hashPairU32(modIdx, nameSym) & c.topMask).toUsize()]
+        while cur != NO_ITEM {
+            const it = c.items[cur.toUsize()]
+            if it.modIdx == modIdx && it.ownerItemIdx == NO_ITEM && it.nameSym == nameSym {
+                if wantType {
+                    if isTypeItemKind(it.kind) {
+                        return cur
+                    }
+                } else if isFuncItemKind(it.kind) {
+                    return cur
+                }
+            }
+            cur = c.topNext[cur.toUsize()]
+        }
+        return NO_ITEM
+    }
+    const midx = modIdx.toUsize()
+    if midx >= c.mods.len {
+        return NO_ITEM
+    }
+    const mm = c.mods[midx]
+    const start = mm.itemStart
+    const end = if mm.itemStart + mm.itemCount > c.items.len {
+        c.items.len
+    } else {
+        mm.itemStart + mm.itemCount
+    }
+    for i in start..end {
+        const it = c.items[i]
+        if it.ownerItemIdx != NO_ITEM {
+            continue
+        }
+        if it.nameSym != nameSym {
+            continue
+        }
+        if wantType {
+            if !isTypeItemKind(it.kind) {
+                continue
+            }
+        } else if !isFuncItemKind(it.kind) {
+            continue
+        }
+        return i.toU32()
+    }
+    return NO_ITEM
+}
+
+export func findLocal(c: BCtx, sym: u32): usize {
+    if sym == 0 {
+        return c.localTop
+    }
+    const locals = c.locals.asSlice()
+    if const hint = c.localIdx.get(sym) {
+        if hint >= 1 && hint <= c.localTop.toU32() {
+            const hi = (hint - 1).toUsize()
+            if hi < locals.len && locals[hi].sym == sym {
+                return hi
+            }
+        }
+        let i = c.localTop
+        while i > 0 {
+            i -= 1
+            if locals[i].sym == sym {
+                return i
+            }
+        }
+        return c.localTop
+    }
+    return c.localTop
+}
+
+// A bare name resolves inside the module first, then through import selectors.
+export func findNamed(inout c: BCtx, nameSym: u32, wantType: bool): u32 ! Alloc {
+    if nameSym == 0 {
+        return NO_ITEM
+    }
+    const midx = c.modIdx.toUsize()
+    if midx >= c.mods.len {
+        return NO_ITEM
+    }
+    const cacheOk = nameSym < 0x80000000
+    const cacheKey = (nameSym << 1) | (if wantType {
+            1
+        } else {
+            0
+        })
+    if cacheOk {
+        if const hit = c.findCache.get(cacheKey) {
+            return hit
+        }
+    }
+    let res: u32 = NO_ITEM
+    const mm = c.mods[midx]
+    const local = findItemIn(c, c.modIdx, nameSym, wantType)
+    if local != NO_ITEM {
+        res = local
+    } else {
+        const iend = if mm.importStart + mm.importCount > c.imports.len {
+            c.imports.len
+        } else {
+            mm.importStart + mm.importCount
+        }
+        let i = mm.importStart
+        while i < iend {
+            const imp = c.imports[i]
+            if imp.targetModIdx >= 0 {
+                let orig: u32 = 0
+                let matched = false
+                const send = if imp.selStart + imp.selCount > c.selectors.len {
+                    c.selectors.len
+                } else {
+                    imp.selStart + imp.selCount
+                }
+                let si = imp.selStart
+                while si < send {
+                    if !matched && (c.selectors[si] == nameSym || (nameSym != 0 && si < c.selectorAliases.len && c.selectorAliases[si] == nameSym)) {
+                        matched = true
+                        orig = c.selectors[si]
+                    }
+                    si += 1
+                }
+                if matched {
+                    const lookup = if orig != 0 {
+                        orig
+                    } else {
+                        nameSym
+                    }
+                    const hit = findItemIn(
+                        c,
+                        imp.targetModIdx.toU32(),
+                        lookup,
+                        wantType
+                    )
+                    if hit != NO_ITEM {
+                        res = hit
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if cacheOk {
+        const _fc = c.findCache.insert(cacheKey, res)
+    }
+    return res
+}
+
+export func fmtSpecText(src: Str, toks: Token[], idx: usize): Str {
+    if idx >= toks.len {
+        return ""
+    }
+    const t = toks[idx]
+    let from = t.start
+    let to = t.start + t.len
+    if from < to && src[from] == b':' {
+        from += 1
+    }
+    while from < to && src[to - 1] == b'}' {
+        to -= 1
+    }
+    return src[from..to]
+}
+
+// Index of a generic parameter spelling in the current item's parameter list.
+export func genericIndex(c: BCtx, sym: u32): i32 {
+    if c.itemIdx.toUsize() >= c.items.len {
+        return -1
+    }
+    const it = c.items[c.itemIdx.toUsize()]
+    for i in 0..it.genericCount {
+        if it.genericStart + i < c.genParams.len && c.genParams[it.genericStart + i] == sym {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+// Structural unifier for a generic literal's field type against the value it
+// was initialised with.
+export func inferBodySubst(
+    c: BCtx,
+    pattern: TyId,
+    actual: TyId,
+    inout subst: List<TyId>,
+    inout set: List<bool>
+) ! Alloc {
+    if pattern == TY_NONE || pattern == TY_UNKNOWN || pattern == TY_ERROR {
+        return
+    }
+    if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+        return
+    }
+    const pn = poolGet(c, pattern)
+    if pn.kind == .TypeParam {
+        const idx = pn.data.toUsize()
+        if idx < subst.len() && !set.asSlice()[idx] {
+            const _ = subst.set(idx, actual)
+            const _ = set.set(idx, true)
+        }
+        return
+    }
+    const an = poolGet(c, actual)
+    if pn.kind == .Ptr || pn.kind == .Slice || pn.kind == .Option || pn.kind == .Array {
+        inferBodySubst(c, pn.inner, an.inner, inout subst, inout set)
+        return
+    }
+    if pn.kind == .GenericApp && an.kind == .GenericApp && pn.data == an.data {
+        const pc = appArgCount(c, pattern)
+        const ac = appArgCount(c, actual)
+        const n = if pc < ac {
+            pc
+        } else {
+            ac
+        }
+        for i in 0..n {
+            const pa = appArgAt(c, pattern, i)
+            const aa = appArgAt(c, actual, i)
+            inferBodySubst(c, pa, aa, inout subst, inout set)
+        }
+    }
+}
+
+export func intBitWidth(c: BCtx, ty: TyId): u32 => switch kindOf(c, ty) {
+    .I8,
+    .U8 => 8
+    .I16,
+    .U16 => 16
+    .I32,
+    .U32 => 32
+    .I64,
+    .U64,
+    .Isize,
+    .Usize => 64
+    _ => 0
+}
+
+export func isAsciiDigitByte(c: u8): bool => c >= b'0' && c <= b'9'
+
+export func isAssignOp(op: Str): bool => switch op {
+    "=" => true
+    "+=" => true
+    "-=" => true
+    "*=" => true
+    "/=" => true
+    "%=" => true
+    "&=" => true
+    "|=" => true
+    "^=" => true
+    "<<=" => true
+    ">>=" => true
+    _ => false
+}
+
+export func syncOwnerIs(c: BCtx, owner: u32, nameSym: u32, modSym: u32): bool {
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+        return false
+    }
+    const it = c.items[owner.toUsize()]
+    if it.nameSym != nameSym {
+        return false
+    }
+    if it.modIdx.toUsize() >= c.mods.len {
+        return false
+    }
+    return c.mods[it.modIdx.toUsize()].modSym == modSym
+}
+
+export func ownerItemOf(c: BCtx, ty: TyId): u32 {
+    if isVague(c, ty) {
+        return NO_ITEM
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .Aggregate || n.kind == TyKind.Enum || n.kind == .GenericApp || n.kind == .Poly {
+        return n.data
+    }
+    return NO_ITEM
+}
+
+export func isAtomicTy(c: BCtx, ty: TyId): bool => syncOwnerIs(c, ownerItemOf(c, ty), c.atomicSym, c.atomicModSym)
+
+export func isCheckedArith(op: Str): bool => strEq(op, "+?") || strEq(op, "-?") || strEq(
+    op,
+    "*?"
+) || strEq(op, "/?")
+
+export func isContainerKind(k: HirItemKind): bool => switch k {
+    .Struct,
+    .Class,
+    .LinearClass,
+    .ViewStruct,
+    .SealedStruct,
+    .Mixin => true
+    _ => false
+}
+
+export func isFloatKindOf(c: BCtx, ty: TyId): bool => isFloatKind(kindOf(c, ty))
+
+// Sprint 32C (Faz 0.1) receiver rule, mirrored in kir/ctrl.kr
+// `lowerIndexSliceNode`: `std.list.List<T>` is indexable (and sliceable)
+// through its slice view — same BoundsCheck + ElemPtr path as `T[]`.
+// Stage-0 sema indexes only Array/Slice (E0212 NotIndexable otherwise);
+// kor1 additionally accepts List because its own stdlib code and user
+// code written against kor1 have always spelled `xs[i]`, and the kir
+// lowering now implements it for real instead of zeroing. Every other
+// aggregate still fails E0212 here.
+export func isListTy(c: BCtx, ty: TyId): bool {
+    const owner = ownerItemOf(c, ty)
+    if owner == NO_ITEM || owner.toUsize() >= c.items.len {
+        return false
+    }
+    const it = c.items[owner.toUsize()]
+    if it.nameSym != c.listSym {
+        return false
+    }
+    if it.modIdx.toUsize() >= c.mods.len {
+        return false
+    }
+    return c.mods[it.modIdx.toUsize()].modSym == c.listModSym
+}
+
+export func isIndexable(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    return k == .Slice || k == .Array || k == .Ptr || isListTy(c, ty)
+}
+
+export func isIntKindOf(c: BCtx, ty: TyId): bool => isIntKind(kindOf(c, ty))
+
+export func isLogicOp(op: Str): bool => strEq(op, "&&") || strEq(op, "||") // Checked arithmetic yields Option<T> (a failed operation is `none`).
+
+// A value whose bits cannot simply be duplicated: linear resources, and class
+// values (reference-owning, move-only). Plain structs of copyable fields are not.
+export func isMoveOnlyTy(inout c: BCtx, ty: TyId): bool ! Alloc {
+    if isLinearTy(c, ty) {
+        return true
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        const idx = n.data.toUsize()
+        if idx < c.items.len {
+            const k = c.items[idx].kind
+            if k == HirItemKind.Class || k == HirItemKind.LinearClass {
+                return true
+            }
+            if k == HirItemKind.SealedStruct {
+                const it = c.items[idx]
+                const end = fieldSpan(c, it)
+                for f in it.fieldStart..end {
+                    if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if n.kind == .Enum {
+        const idx = n.data.toUsize()
+        if idx < c.items.len && c.items[idx].kind == HirItemKind.SealedStruct {
+            const it = c.items[idx]
+            const end = fieldSpan(c, it)
+            for f in it.fieldStart..end {
+                if c.fields[f].nameSym == 0 && isMoveOnlyTy(inout c, c.fields[f].tyId) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+export func isMutexTy(c: BCtx, ty: TyId): bool => syncOwnerIs(c, ownerItemOf(c, ty), c.mutexSym, c.mutexModSym)
+
+export func isNumLike(c: BCtx, ty: TyId): bool {
+    if ty == TY_INTLIT || ty == TY_FLOATLIT {
+        return true
+    }
+    const k = kindOf(c, ty)
+    return isNumericKind(k) || k == .Ptr
+}
+
+export func isPinnedTySubst(c: BCtx, ty: TyId, subst: TyId[], depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth > 16 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            return isPinnedTySubst(c, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return isPinnedTySubst(c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const count = appArgCount(c, ty)
+        let sub2 = List<TyId>.withCapacity(count)
+        defer {
+            (move sub2).free()
+        }
+        for i in 0..count {
+            sub2.push(appArgAt(c, ty, i))
+        }
+        return isPinnedItem(c, n.data, sub2.asSlice(), depth + 1)
+    }
+    if n.kind == .Enum {
+        if n.data.toUsize() < c.items.len && c.items[n.data.toUsize()].kind == HirItemKind.SealedStruct {
+            return isPinnedItem(c, n.data, subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind != .Aggregate {
+        return false
+    }
+    return isPinnedItem(c, n.data, subst, depth + 1)
+}
+
+export func isPinnedItem(c: BCtx, itemIdx: u32, subst: TyId[], depth: u32): bool ! Alloc {
+    const idx = itemIdx.toUsize()
+    if idx >= c.items.len {
+        return false
+    }
+    const it = c.items[idx]
+    if (it.classMods & MOD_PINNED) != 0 {
+        return true
+    }
+    if it.kind != HirItemKind.Struct && it.kind != HirItemKind.Class && it.kind != HirItemKind.LinearClass && it.kind != HirItemKind.SealedStruct {
+        return false
+    }
+    const end = fieldSpan(c, it)
+    for f in it.fieldStart..end {
+        if isPinnedTySubst(c, c.fields[f].tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+// Address-stable (pinned) transitivity, mirroring needsDropTySubst: a type
+// is pinned when its item carries MOD_PINNED or any field is pinned.
+// Ptr/Slice do not propagate pinning.
+export func isPinnedTy(inout c: BCtx, ty: TyId): bool ! Alloc {
+    if ty < 0x20000000 && poolGet(c, ty).kind != .Closure {
+        const key = (ty << 3) | 2
+        if const hit = c.tyMemo.get(key) {
+            return hit == 1
+        }
+        const r = isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+        const _ins = c.tyMemo.insert(key, if r {
+                1
+            } else {
+                2
+            })
+        return r
+    }
+    return isPinnedTySubst(c, ty, emptyTyArgs(), 0)
+}
+
+export func isPtrTy(c: BCtx, ty: TyId): bool => kindOf(c, ty) == .Ptr // `tyCompatible` refuses Array-for-Array because the element length is not part
+
+export func isRangeOp(text: Str): bool => strEq(text, "..") || strEq(text, "..=") // ------------------------------------------------------------------ name lookup
+
+// Raw-only pointer intrinsics: calling one outside a raw block is E0510.
+export func isRawPtrOp(name: Str): bool => switch name {
+    "ptrNull" => true
+    "ptrIsNull" => true
+    "ptrCast" => true
+    "ptrAdd" => true
+    "ptrRead" => true
+    "ptrWrite" => true
+    "ptrSlice" => true
+    "ptrFromAddr" => true
+    "ptrAddrOf" => true
+    "dropInPlace" => true
+    _ => false
+}
+
+export func isSimdTy(c: BCtx, ty: TyId): bool => syncOwnerIs(c, ownerItemOf(c, ty), c.simdSym, c.simdModSym)
+
+export func isSliceable(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    return k == .Slice || k == .Array || isListTy(c, ty)
+}
+
+export func isSlicey(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    return k == .Slice || k == .Array
+}
+
+// The exact two-phase carve-out: a scalar (or payload-free enum, or unit) value
+// can be read into a register before an `inout` lock begins.
+export func isTrivialScalarCopy(c: BCtx, ty: TyId): bool {
+    const k = kindOf(c, ty)
+    if k == .Bool || k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize || k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize || k == .F32 || k == .F64 {
+        return true
+    }
+    if k == TyKind.Enum {
+        return !enumHasPayload(c, poolGet(c, ty).data)
+    }
+    if k == .Aggregate {
+        return isUnitTy(c, ty)
+    }
+    return false
+}
+
+// A `view struct` borrows its slice/pointer fields from locals and may only
+
+// travel downward through parameters.
+export func isViewTySub(c: BCtx, ty: TyId, depth: u32): bool ! Alloc {
+    if ty == TY_NONE || depth >= 8 {
+        return false
+    }
+    const n = poolGet(c, ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp {
+        const idx = n.data.toUsize()
+        return idx < c.items.len && c.items[idx].kind == HirItemKind.ViewStruct
+    }
+    if n.kind == .Option {
+        return isViewTySub(c, n.inner, depth + 1)
+    }
+    return false
+}
+
+export func isViewTy(c: BCtx, ty: TyId): bool ! Alloc => isViewTySub(c, ty, 0)
+
+// A numeric literal adopts the concrete type it is assigned to; the reverse
+// direction (concrete value into a still-literal variable) is what makes
+// `let n = 0` then `n += arr[i]` well typed.
+export func literalAssignOk(c: BCtx, lhs: TyId, rhs: TyId): bool {
+    if lhs == TY_INTLIT || lhs == TY_FLOATLIT {
+        return isNumericKind(kindOf(c, rhs))
+    }
+    if rhs == TY_INTLIT || rhs == TY_FLOATLIT {
+        return isNumericKind(kindOf(c, lhs))
+    }
+    return false
+}
+
+export func localCopy(v: LocalVar, state: OwnState, tyId: TyId): LocalVar => LocalVar {
+    sym: v.sym,
+    tyId: tyId,
+    mutable: v.mutable,
+    isLinear: v.isLinear,
+    isOwned: v.isOwned,
+    state: state,
+    prov: v.prov,
+    scopeDepth: v.scopeDepth,
+    tokStart: v.tokStart,
+    specIdx: v.specIdx
+}
+
+export func markViewDangling(inout c: BCtx, ownerSym: u32, depth: u32) {
+    if depth >= 8 {
+        return
+    }
+    for i in 0..c.provDep.len() {
+        if c.provOwner.asSlice()[i] != ownerSym {
+            continue
+        }
+        const dep = c.provDep.asSlice()[i]
+        const di = findLocal(c, dep)
+        if di < c.localTop {
+            const v = c.locals.asSlice()[di]
+            if v.state == .Live {
+                const _ = c.locals.set(di, localCopy(v, .Dangling, v.tyId))
+            }
+        }
+        markViewDangling(inout c, dep, depth + 1)
+    }
+}
+
+export func noDiv(): SRes => SRes { ty: TY_NONE, diverges: false }
+
+export func nodeEnd(n: SyntaxNode): usize => n.firstTok + n.tokCount
+
+export func viewHasEdges(c: BCtx, sym: u32): bool {
+    for i in 0..c.provDep.len() {
+        if c.provDep.asSlice()[i] == sym {
+            return true
+        }
+    }
+    return false
+}
+
+// Consuming a binding inside `defer`/`okdefer` only retires it at scope exit, and
+// inside `errdefer` not at all on the normal path.
+export func noteConsume(inout c: BCtx, idx: usize) {
+    if idx >= c.localTop {
+        return
+    }
+    if c.deferMode == DEF_ERR {
+        return
+    }
+    const v = c.locals.asSlice()[idx]
+    if c.deferMode == DEF_DEFER {
+        if v.state != .Live {
+            return
+        }
+        const _ = c.locals.set(idx, localCopy(v, .DeferredConsume, v.tyId))
+        return
+    }
+    const _ = c.locals.set(idx, localCopy(v, .Moved, v.tyId)) // A slice or pointer derived from a local owner dies with it. Only
+    // Local-provenance slice/pointer locals are views; arrays and owned values
+    // are independent storage.
+    for i in 0..c.localTop {
+        const w = c.locals.asSlice()[i]
+        if w.prov != .Local || w.state != .Live {
+            continue
+        }
+        const k = kindOf(c, w.tyId)
+        if (k == .Slice || k == .Ptr) && !viewHasEdges(c, w.sym) {
+            const _ = c.locals.set(i, localCopy(w, .Dangling, w.tyId))
+        }
+    }
+    markViewDangling(inout c, v.sym, 0)
+}
