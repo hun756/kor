@@ -3,14 +3,9 @@ module app.loader
 
 import sys.rt {
     Str,
-    ENV_VALUE_CAP,
-    cpuCount,
-    envCopy,
     envIsSet,
     kor_rt_write_stderr,
-    nowMs,
-    print,
-    println
+    nowMs
 }
 import sys.fs {
     ByteBuf,
@@ -20,7 +15,7 @@ import sys.fs {
     readFile,
     writeFile
 }
-import sys.sync { Atomic, Ordering, Thread }
+import sys.sync { Atomic }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
@@ -31,7 +26,7 @@ import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, parseWorkspace, globMatch }
 import ws.pkg { PkgManifest, parsePackage }
 import sema.model { SemaProgram }
-import sema.scan_extra { ingestModulePre, scanCallTokens }
+import sema.scan_extra { ingestModulePre }
 import sema.check_top { checkWorkspace }
 import sema.body { checkLockRankCalls, checkModuleBodies }
 import sema.effects {
@@ -42,21 +37,9 @@ import sema.effects {
     pkgCeilPropOf
 }
 import sema.derive { registerDerivesForModule, registerKabiForModule, registerTestForModule }
-import sema.diag {
-    DiagKind,
-    SemaDiag,
-    diagCode,
-    diagMessage
-}
+import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
-import syntax.kind {
-    NodeKind,
-    SyntaxNode,
-    TokKind,
-    Token
-}
-import syntax.parser { parseFileInto }
-import syntax.tree { verifyLosslessTokens }
+import syntax.kind { NodeKind, SyntaxNode, Token }
 import query.cache {
     KriCache,
     KriFileRec,
@@ -232,7 +215,7 @@ export func findWorkspaceRoot(entryPath: Str, inout root: StrBuf): bool ! Alloc 
     return false
 }
 
-func buildRelPath(modPath: Str, inout rel: StrBuf) ! Alloc {
+export func buildRelPath(modPath: Str, inout rel: StrBuf) ! Alloc {
     for i in 0..modPath.len {
         const c = modPath[i]
         rel.pushByte(if c == b'.' {
@@ -283,32 +266,7 @@ export func ingestDbFile(
     )
 }
 
-func ingestDbFilePre(
-    inout prog: SemaProgram,
-    inout db: QueryDb,
-    fid: FileId,
-    inout interner: Interner,
-    inout pending: List<u32>,
-    inout seen: SymMap<u32>,
-    inout diags: List<SemaDiag>,
-    preTok: u32[],
-    preQual: u32[]
-): i32 ! Alloc {
-    return ingestDbFileCore(
-        inout prog,
-        inout db,
-        fid,
-        inout interner,
-        inout pending,
-        inout seen,
-        inout diags,
-        true,
-        preTok,
-        preQual
-    )
-}
-
-func ingestDbFileCore(
+export func ingestDbFileCore(
     inout prog: SemaProgram,
     inout db: QueryDb,
     fid: FileId,
@@ -579,7 +537,7 @@ func loadCandidate(
     )
 }
 
-func tryLoadModule(
+export func tryLoadModule(
     wsRoot: Str,
     entryDir: Str,
     modPath: Str,
@@ -771,7 +729,7 @@ export func loadManifest(root: Str, inout interner: Interner): WsManifest ! Allo
 // and ingests the slots in exactly that order, so SymIds and all downstream
 // ids stay bit-identical to JOBS=1.
 
-struct ParseJob {
+export struct ParseJob {
     export pathStart: usize
     export pathLen: usize
 }
@@ -803,152 +761,10 @@ export class ParseShared {
     }
 }
 
-meta const PARSE_JOBS_MAX: u32 = 16
-meta const PARSE_JOBS_ENV_MAX: u32 = 16
+export meta const PARSE_JOBS_MAX: u32 = 16
+export meta const PARSE_JOBS_ENV_MAX: u32 = 16
 
-func parseJobsOf(work: usize): u32 ! Alloc {
-    if work < 2 {
-        return 1
-    }
-    let autoJobs: u32 = cpuCount()
-    if autoJobs > PARSE_JOBS_MAX {
-        autoJobs = PARSE_JOBS_MAX
-    }
-    if autoJobs == 0 {
-        autoJobs = 1
-    }
-    let buf = List<u8>.withCapacity(ENV_VALUE_CAP)
-    defer {
-        (move buf).free()
-    }
-    buf.fillBytes(ENV_VALUE_CAP, 0)
-    let n = envCopy("KOR1_JOBS", buf.asSlice())
-    if n <= 0 {
-        return autoJobs
-    }
-    const digits = buf.asSlice()
-    const total = n.toUsize()
-    let v: u32 = 0
-    let i: usize = 0
-    while i < total {
-        const ch = digits[i]
-        if ch < b'0' || ch > b'9' {
-            return autoJobs
-        }
-        v = v * 10 + (ch - b'0').toU32()
-        i += 1
-    }
-    if v == 0 {
-        return 1
-    }
-    if v > PARSE_JOBS_ENV_MAX {
-        return PARSE_JOBS_ENV_MAX
-    }
-    return v
-}
-
-func parseJobAt(inout s: ParseShared, idx: u32) ! Alloc + Fs {
-    const paths = s.paths
-    const jobs = s.jobs
-    let slots = s.slots
-    const job = jobs.asSlice()[idx.toUsize()]
-    const path = paths.asSlice()[job.pathStart..job.pathStart + job.pathLen]
-    const data = readIfExists(path)
-    const src = data.asSlice()
-    let localInterner = Interner.new()
-    let tokens = List<Token>.withCapacity(256)
-    let nodes = List<SyntaxNode>.withCapacity(64)
-    let diagCodes = List<u32>.withCapacity(4)
-    let diagStarts = List<u32>.withCapacity(4)
-    const ec = parseFileInto(
-        src,
-        inout localInterner,
-        inout tokens,
-        inout nodes,
-        inout diagCodes,
-        inout diagStarts
-    )
-    const ok = verifyLosslessTokens(src, tokens.asSlice())
-    let symData = List<u8>.withCapacity(256)
-    let symStart = List<u32>.withCapacity(64)
-    let symLen = List<u32>.withCapacity(64)
-    const scount = localInterner.entryCount()
-    for si in 0..scount {
-        const st = localInterner.entryAt(si)
-        symStart.push(symData.len().toU32())
-        symLen.push(st.len.toU32())
-        symData.appendSlice(st)
-    }
-    let source = List<u8>.withCapacity(src.len)
-    source.appendSlice(src)
-    let callTok = List<u32>.new()
-    let callQual = List<u32>.new()
-    scanCallTokens(src, tokens.asSlice(), inout callTok, inout callQual)
-    (move localInterner).free()
-    (move data).free()
-    const _ = slots.set(idx.toUsize(), ParsedOut {
-            tokens: move tokens,
-            nodes: move nodes,
-            errorCount: ec,
-            losslessOk: ok,
-            diagCodes: move diagCodes,
-            diagStarts: move diagStarts,
-            symData: move symData,
-            symStart: move symStart,
-            symLen: move symLen,
-            source: move source,
-            callTok: move callTok,
-            callQual: move callQual
-        })
-}
-
-func parseWorker(inout s: ParseShared) ! Thread + Alloc + Fs {
-    loop {
-        const idx = s.next.fetchAdd(1, Ordering.Relaxed)
-        if idx >= s.count {
-            break
-        }
-        parseJobAt(inout s, idx)
-    }
-}
-
-func spawnParseWorkers(inout s: ParseShared, n: u32) ! Thread + Alloc {
-    if n == 0 {
-        return
-    }
-    let h = Thread.spawn(parseWorker, s)
-    spawnParseWorkers(inout s, n - 1)
-    const _ = (move h).join()
-}
-
-func replayFileSyms(
-    inout toks: List<Token>,
-    symData: u8[],
-    symStart: u32[],
-    symLen: u32[],
-    inout interner: Interner
-) ! Alloc {
-    let localGlobals = List<u32>.withCapacity(symStart.len)
-    defer {
-        (move localGlobals).free()
-    }
-    for si in 0..symStart.len {
-        const st = symStart[si].toUsize()
-        const ln = symLen[si].toUsize()
-        localGlobals.push(interner.intern(symData[st..st + ln]))
-    }
-    for ti in 0..toks.len() {
-        let tk = toks.asSlice()[ti]
-        if tk.kind == TokKind.Ident || tk.kind == TokKind.Keyword || tk.kind == TokKind.Label || tk.kind == TokKind.FmtStrStart || tk.kind == TokKind.FmtStrMid || tk.kind == TokKind.FmtStrEnd || tk.kind == TokKind.FmtSpecTok {
-            if tk.sym.toUsize() < localGlobals.len() {
-                tk.sym = localGlobals.asSlice()[tk.sym.toUsize()]
-                const _ = toks.set(ti, tk)
-            }
-        }
-    }
-}
-
-func recordCandidateJob(
+export func recordCandidateJob(
     root: Str,
     rel: Str,
     suffix: Str,
@@ -976,81 +792,6 @@ func recordCandidateJob(
     }
     jobs.push(ParseJob { pathStart: start, pathLen: ps.len })
     return 0
-}
-
-func collectModuleJob(
-    wsRoot: Str,
-    entryDir: Str,
-    modPath: Str,
-    depRoots: u32[],
-    depNames: u32[],
-    inout interner: Interner,
-    inout jobs: List<ParseJob>,
-    inout paths: List<u8>
-): i32 ! Alloc + Fs {
-    let rel = StrBuf.new()
-    defer {
-        (move rel).free()
-    }
-    buildRelPath(modPath, inout rel)
-    const relStr = rel.asStr()
-    const r1 = recordCandidateJob(wsRoot, relStr, ".kr", inout jobs, inout paths)
-    if r1 != -1 {
-        return r1
-    }
-    if entryDir.len > 0 && !strEq(entryDir, wsRoot) {
-        const r2 = recordCandidateJob(entryDir, relStr, ".kr", inout jobs, inout paths)
-        if r2 != -1 {
-            return r2
-        }
-    }
-    for di in 0..depRoots.len {
-        const droot = interner.resolve(depRoots[di])
-        const rd = recordCandidateJob(droot, relStr, ".kr", inout jobs, inout paths)
-        if rd != -1 {
-            return rd
-        }
-        if di < depNames.len {
-            const pname = interner.resolve(depNames[di])
-            if startsWith(modPath, pname) && modPath.len > pname.len && modPath[pname.len] == PKG_SEP_BYTE {
-                let rel2 = StrBuf.new()
-                defer {
-                    (move rel2).free()
-                }
-                buildRelPath(modPath[pname.len + 1..modPath.len], inout rel2)
-                const rs = recordCandidateJob(droot, rel2.asStr(), ".kr", inout jobs, inout paths)
-                if rs != -1 {
-                    return rs
-                }
-            }
-        }
-    }
-    let anc = entryDir
-    loop {
-        if anc.len == 0 {
-            break
-        }
-        let ancRoot = StrBuf.new()
-        defer {
-            (move ancRoot).free()
-        }
-        ancRoot.pushStr(anc)
-        ancRoot.pushStr("/kor1")
-        const ra = recordCandidateJob(ancRoot.asStr(), relStr, ".kr", inout jobs, inout paths)
-        if ra != -1 {
-            return ra
-        }
-        let parent = dirOf(anc)
-        if parent.len == 0 || strEq(parent, anc) {
-            break
-        }
-        anc = parent
-    }
-    const r3 = recordCandidateJob("kor1", relStr, ".kr", inout jobs, inout paths)
-    if r3 != -1 {
-        return r3
-    }
-    return recordCandidateJob(wsRoot, relStr, "/mod.kr", inout jobs, inout paths)
 }
 
 // The single BFS loader behind every entry point: entry file first, then
@@ -1116,193 +857,6 @@ export func loadWorkspaceIntoDb(
             if code == 1 || code == 2 {
                 parseFailed = true
             }
-        }
-    }
-    return parseFailed
-}
-
-// Sprint 50: emit-path loader that parses each BFS wave in parallel and
-// replays symbols/ingests in fixed pending-queue order. Falls back to the
-// sequential loop when warm Q1 cache or overlays are active.
-export func loadWorkspaceIntoDbParallel(
-    entryPath: Str,
-    entrySrc: Str,
-    root: Str,
-    entryDir: Str,
-    resolveImports: bool,
-    depRoots: u32[],
-    depNames: u32[],
-    inout prog: SemaProgram,
-    inout db: QueryDb,
-    inout interner: Interner,
-    inout diags: List<SemaDiag>,
-    cache: KriCache,
-    overlays: OverlaySet
-): bool ! Alloc + Fs + Thread {
-    let pending = List<u32>.withCapacity(8)
-    defer {
-        (move pending).free()
-    }
-    let seen = SymMap<u32>.new()
-    defer {
-        (move seen).free()
-    }
-    let parseFailed = false
-    if ingestCandidateDb(
-        inout prog,
-        inout db,
-        entrySrc,
-        entryPath,
-        inout interner,
-        inout pending,
-        inout seen,
-        inout diags,
-        cache
-    ) != 0 {
-        parseFailed = true
-    }
-    if resolveImports {
-        const parallelOn = !cache.ok && overlayIsEmpty(overlays)
-        let qi: usize = 0
-        while qi < pending.len() {
-            if !parallelOn {
-                const modPath = interner.resolve(pending.asSlice()[qi])
-                qi += 1
-                const code = tryLoadModule(
-                    root,
-                    entryDir,
-                    modPath,
-                    depRoots,
-                    depNames,
-                    inout prog,
-                    inout db,
-                    inout interner,
-                    inout pending,
-                    inout seen,
-                    inout diags,
-                    cache,
-                    overlays
-                )
-                if code == 1 || code == 2 {
-                    parseFailed = true
-                }
-                continue
-            }
-            const waveEnd = pending.len()
-            let jobs = List<ParseJob>.new()
-            let paths = List<u8>.new()
-            let wi = qi
-            while wi < waveEnd {
-                const modPath = interner.resolve(pending.asSlice()[wi])
-                const _found = collectModuleJob(root, entryDir, modPath, depRoots, depNames, inout interner, inout jobs, inout paths)
-                wi += 1
-            }
-            qi = waveEnd
-            const jobCount = jobs.len()
-            if jobCount == 0 {
-                (move jobs).free()
-                (move paths).free()
-                continue
-            }
-            let slots = List<ParsedOut>.withCapacity(jobCount)
-            for k in 0..jobCount {
-                slots.push(ParsedOut {
-                        tokens: List<Token>.new(),
-                        nodes: List<SyntaxNode>.new(),
-                        errorCount: 0,
-                        losslessOk: false,
-                        diagCodes: List<u32>.new(),
-                        diagStarts: List<u32>.new(),
-                        symData: List<u8>.new(),
-                        symStart: List<u32>.new(),
-                        symLen: List<u32>.new(),
-                        source: List<u8>.new(),
-                        callTok: List<u32>.new(),
-                        callQual: List<u32>.new()
-                    })
-            }
-            let timing = kor1TimingOn()
-            let tWave0 = kor1Now(timing)
-            const jobsN = parseJobsOf(jobCount)
-            let shared = ParseShared {
-                paths: paths,
-                jobs: jobs,
-                slots: slots,
-                next: Atomic<u32>.new(0),
-                count: jobCount.toU32()
-            }
-            if jobsN <= 1 {
-                for k in 0..jobCount {
-                    parseJobAt(inout shared, k.toU32())
-                }
-            } else {
-                spawnParseWorkers(inout shared, jobsN)
-            }
-            (move shared).detach()
-            if timing {
-                db.timingParseMs += nowMs() - tWave0
-            }
-            for k in 0..jobCount {
-                const job = jobs.asSlice()[k]
-                const path = paths.asSlice()[job.pathStart..job.pathStart + job.pathLen]
-                let source = slots.asSlice()[k].source
-                const src = source.asSlice()
-                let tokens = slots.asSlice()[k].tokens
-                let nodes = slots.asSlice()[k].nodes
-                let diagCodes = slots.asSlice()[k].diagCodes
-                let diagStarts = slots.asSlice()[k].diagStarts
-                let symData = slots.asSlice()[k].symData
-                let symStart = slots.asSlice()[k].symStart
-                let symLen = slots.asSlice()[k].symLen
-                let callTok = slots.asSlice()[k].callTok
-                let callQual = slots.asSlice()[k].callQual
-                const tReplay0 = kor1Now(timing)
-                replayFileSyms(inout tokens, symData.asSlice(), symStart.asSlice(), symLen.asSlice(), inout interner)
-                const fid = db.completeParsedFile(
-                    path,
-                    src,
-                    tokens.asSlice(),
-                    nodes.asSlice(),
-                    diagCodes.asSlice(),
-                    diagStarts.asSlice(),
-                    slots.asSlice()[k].errorCount,
-                    slots.asSlice()[k].losslessOk
-                )
-                if timing {
-                    db.timingParseMs += nowMs() - tReplay0
-                }
-                const tIngest0 = kor1Now(timing)
-                const code = ingestDbFilePre(
-                    inout prog,
-                    inout db,
-                    fid,
-                    inout interner,
-                    inout pending,
-                    inout seen,
-                    inout diags,
-                    callTok.asSlice(),
-                    callQual.asSlice()
-                )
-                if timing {
-                    db.timingHirMs += nowMs() - tIngest0
-                }
-                if code == 1 || code == 2 {
-                    parseFailed = true
-                }
-                (move nodes).free()
-                (move diagCodes).free()
-                (move diagStarts).free()
-                (move symData).free()
-                (move symStart).free()
-                (move symLen).free()
-                (move callTok).free()
-                (move callQual).free()
-                (move source).free()
-                (move tokens).free()
-            }
-            (move jobs).free()
-            (move paths).free()
-            (move slots).free()
         }
     }
     return parseFailed
@@ -1993,21 +1547,6 @@ export func attachPkgCeils(inout ws: WsManifest, graph: PkgGraph) ! Alloc {
         ws.pkgNames.push(graph.names.asSlice()[i])
         ws.pkgCeilEff.push(graph.ceilEffs.asSlice()[i])
         ws.pkgCeilProp.push(graph.ceilProps.asSlice()[i])
-    }
-}
-
-export func printDiagLines(inout interner: Interner, diags: List<SemaDiag>, tag: Str) ! Io {
-    for i in 0..diags.len() {
-        const d = diags.asSlice()[i]
-        print(tag)
-        print(" ")
-        print(diagCode(d.kind))
-        print(" ")
-        if d.msgSym != 0 {
-            println(interner.resolve(d.msgSym))
-        } else {
-            println(diagMessage(d.kind))
-        }
     }
 }
 

@@ -44,7 +44,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer app {
-        modules = ["app.loader", "app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run", "app.loader_top", "app.loader_extra", "app.loader_cache"]
+        modules = ["app.loader", "app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run", "app.loader_top", "app.loader_extra", "app.loader_cache", "app.loader_pkg"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {
