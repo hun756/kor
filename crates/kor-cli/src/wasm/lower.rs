@@ -325,7 +325,7 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_free" | "kor_kabi_free" | "kor_wasm_free" => ExternKind::Free,
         "kor_rt_realloc" => ExternKind::Realloc,
         "kor_rt_memset" => ExternKind::Memset,
-        "kor_rt_memcpy" => ExternKind::Memcpy,
+        "kor_rt_memcpy" | "kor_rt_memmove" => ExternKind::Memcpy,
         "kor_rt_memzero" => ExternKind::Memzero,
         "kor_rt_memeq" => ExternKind::Memeq,
         "kor_rt_trap_at" => ExternKind::TrapAt,

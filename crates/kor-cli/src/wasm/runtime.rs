@@ -338,6 +338,8 @@ fn memset_body() -> Vec<u8> {
     function_body(&[], &c)
 }
 
+// memory.copy is specified with memmove semantics, so it backs both
+// kor_rt_memcpy and kor_rt_memmove (overlapping ranges copy direction-safely).
 fn memcpy_body() -> Vec<u8> {
     let mut c: Vec<u8> = Vec::new();
     for p in 0..3 {

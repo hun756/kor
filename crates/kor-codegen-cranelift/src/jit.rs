@@ -116,6 +116,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         kor_rt_write_stdout as *const () as *const u8,
     );
     builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
+    builder.symbol("kor_rt_memmove", kor_rt_memmove as *const () as *const u8);
     builder.symbol(
         "kor_rt_write_stderr",
         kor_rt_write_stderr as *const () as *const u8,
@@ -705,6 +706,15 @@ unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
     }
     // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
     unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
+}
+
+unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
+    if dst.is_null() || src.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
+    // ptr::copy matches memmove and handles overlap direction-safely.
+    unsafe { std::ptr::copy(src, dst, len) };
 }
 
 unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
@@ -1932,6 +1942,16 @@ pub unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
     }
     // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
     unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
+    if dst.is_null() || src.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
+    // ptr::copy matches memmove and handles overlap direction-safely.
+    unsafe { std::ptr::copy(src, dst, len) };
 }
 
 #[no_mangle]
