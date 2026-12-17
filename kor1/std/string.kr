@@ -1,9 +1,10 @@
-@profile(.native)
+@profile(.portable)
 module std.string
 
-import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
+import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free, kor_rt_memmove }
 import std.str { Str, strEq }
 import std.fmt { Writer }
+import std.alloc { AllocErr, ISIZE_MAX, trapAllocErr }
 
 // Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
 // bytes [0..16] hold short content inline; when the string outgrows the
@@ -102,17 +103,26 @@ export class String {
         if need <= this.cap {
             return
         }
+        if need.toUsize() > ISIZE_MAX {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         let newCap = if this.cap < HEAP_MIN_CAP { HEAP_MIN_CAP } else { this.cap * 2 }
+        if newCap < this.cap {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         while newCap < need {
             newCap *= 2
+            if newCap < need / 2 {
+                trapAllocErr(AllocErr.CapacityOverflow)
+            }
         }
         if this.cap <= SSO_CAP {
             let rawNew = raw {
                 kor_rt_alloc(newCap.toUsize(), PTR_ALIGN)
             }
-            for i in 0..this.len.toUsize() {
+            if this.len > 0 {
                 raw {
-                    ptrWrite(ptrAdd(rawNew, i), this.buf[i])
+                    kor_rt_memmove(rawNew, ptrCast<u8>(this.buf[0..16].ptr), this.len.toUsize())
                 }
             }
             this.storeHeapPtr(rawNew)
@@ -143,13 +153,67 @@ export class String {
     }
 
     export inout func appendBytes(s: Str) uses { Alloc.Heap } {
+        if s.len == 0 {
+            return
+        }
         let need = this.len + s.len.toU32()
+        if need < this.len {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         if need > this.cap {
             this.growTo(need)
         }
-        for i in 0..s.len {
-            this.appendByte(s[i])
+        let dst: u8* = this.bytesPtr()
+        let base: usize = this.len.toUsize()
+        raw {
+            kor_rt_memmove(ptrAdd(dst, base), s.ptr, s.len)
         }
+        this.len = need
+    }
+
+    export inout func reserveExact(need: usize) uses { Alloc.Heap } {
+        if need > 0xFFFFFFFF {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        if need > this.cap.toUsize() {
+            this.growTo(need.toU32())
+        }
+    }
+
+    export inout func shrinkToFit() uses { Alloc.Heap } {
+        if this.cap <= SSO_CAP {
+            return
+        }
+        if this.len <= SSO_CAP {
+            let hp = this.heapPtr()
+            let n: usize = this.len.toUsize()
+            if n > 0 {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(this.buf[0..16].ptr), hp, n)
+                }
+            }
+            raw {
+                kor_rt_free(hp, this.cap.toUsize(), PTR_ALIGN)
+            }
+            this.cap = SSO_CAP
+            return
+        }
+        if this.cap <= this.len {
+            return
+        }
+        let hp = this.heapPtr()
+        let moved = raw {
+            kor_rt_realloc(hp, this.cap.toUsize(), this.len.toUsize(), PTR_ALIGN)
+        }
+        this.storeHeapPtr(moved)
+        this.cap = this.len
+    }
+
+    func bytesPtr(): u8* {
+        if this.cap <= SSO_CAP {
+            return raw { ptrCast<u8>(this.buf[0..16].ptr) }
+        }
+        return this.heapPtr()
     }
 
     export inout func writeBytes(bytes: u8[]) uses { Alloc.Heap } {
