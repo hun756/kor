@@ -163,7 +163,7 @@ import kir.drop {
     ownedStateSet,
     ownedStateSnapshot
 }
-import kir.emit_types { stringSliceView, tryConstSsaSlot, strTrim }
+import kir.emit_types { tryConstSsaSlot, strTrim }
 import kir.emit {
     addLambda,
     allocSlotIdx,
@@ -206,7 +206,6 @@ import kir.emit_mem {
     boundsCheck,
     callExtern,
     callRet,
-    checkedOp,
     cmpOp,
     emitBswap,
     emitCallIndirect,
@@ -295,7 +294,6 @@ import kir.emit_low {
 import kir.mono { NONE_MONO, substTy }
 import kir.pat {
     Arm,
-    NO_OP,
     Pat,
     bindVariantPayloads,
     collectPatternsNode,
@@ -348,7 +346,6 @@ import kir.types {
     KOP_CMP_EQ,
     KOP_CMP_NE,
     KOP_CMP_SGE,
-    KOP_CMP_SGT,
     KOP_CMP_SLE,
     KOP_CMP_SLT,
     KOP_INT_CAST,
@@ -375,7 +372,6 @@ import kir.types {
     KirModule
 }
 import sema.derive {
-    DERIVE_EQ,
     DERIVE_JSON,
     JSON_DUP_LAST_WINS,
     JSON_SKIP,
@@ -423,50 +419,46 @@ import hir.types {
 }
 import kir.lower_hook { LowerHook }
 import kir.ctrl_00 {
-    deriveEqFields,
     ownerItemOfStructTy,
     bitfieldMask,
     isCmpOp,
     CG_SINK,
     CG_JSON,
     CallArgSlot,
-    isAssignOp,
-    farithId,
-    lowerAssign,
     CG_PTR,
     CG_TRUNC,
     CG_UNWRAP,
     CG_AS_SLICE,
     TRAP_LINE_SHIFT,
-    arithId,
     storeBitfieldValueImpl,
     storePolyFat,
     activeGenIndex,
     fieldIndexOfStructTy,
-    checkedArithId,
     CG_SIMD,
     CG_JSON_READ,
     CG_ATOMIC,
     CG_STR,
     TRAP_COL_MASK,
-    shiftId,
     CG_BYTES,
     HOF_KEY_MIX,
-    fcmpId,
-    CG_LEN,
-    unifyOperands
+    CG_LEN
+}
+import kir.ctrl_01 {
+    becomeCleanupAll,
+    applyBinary,
+    arraySemiTokOf,
+    syncExternIdx,
+    simdValueOf,
+    bindAtSymbols,
+    callFieldDefaultGetterImpl,
+    bytesOfStr,
+    binaryOpOf,
+    armBodyNode,
+    emitSyncMutexCall,
+    callScopeMethod,
+    buildLensChainTyKir
 }
 
-
-func cmpId(op: Str): u32 ! Alloc => switch op {
-    "==" => KOP_CMP_EQ
-    "!=" => KOP_CMP_NE
-    "<" => KOP_CMP_SLT
-    "<=" => KOP_CMP_SLE
-    ">" => KOP_CMP_SGT
-    ">=" => KOP_CMP_SGE
-    _ => NO_OP
-}
 
 // End of a switch arm body, found without lowering it: a brace run, or everything
 // up to the newline / closing brace at bracket depth zero.
@@ -681,191 +673,6 @@ func operandHint(lhs: EVal): u32 ! Alloc {
     return NO_TY
 }
 
-export func applyBinary(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    lhs: EVal,
-    op: Str,
-    rhs: EVal
-): EVal ! Alloc {
-    if isAssignOp(op) {
-        lowerAssign(inout m, inout c, inout interner, lhs, op, rhs)
-        return badE()
-    }
-    // Sprint 34: SIMD arithmetic/bitwise on KTY_SIMD operands.
-    if lhs.ty != NO_TY && typeTagOf(m, lhs.ty) == KTY_SIMD {
-        let code: u32 = if strEq(op, "+") {
-            0
-        } else if strEq(op, "-") {
-            1
-        } else if strEq(op, "*") {
-            2
-        } else if strEq(op, "/") {
-            3
-        } else if strEq(op, "&") {
-            6
-        } else if strEq(op, "|") {
-            7
-        } else if strEq(op, "^") {
-            8
-        } else {
-            0xFFFFFFFF
-        }
-        if code != 0xFFFFFFFF && rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_SIMD {
-            let a = simdValueOf(inout m, inout c, lhs, lhs.ty)
-            let b = simdValueOf(inout m, inout c, rhs, lhs.ty)
-            return valE(lhs.ty, simdBinary(inout m, inout c, a, b, code, lhs.ty))
-        }
-    }
-    // An operand pair with no agreed type would leave the emitter without a
-    // result type, and Stage-0 has no "unknown" port: fall back to i32 so the
-    // operation is still well-typed IR.
-    let ty = unifyOperands(lhs, rhs)
-    if ty == NO_TY {
-        ty = i32Of(c)
-    }
-    // Sprint 37: @derive(Eq) structural equality on aggregates.
-    if (strEq(op, "==") || strEq(op, "!=")) && lhs.ty != NO_TY {
-        let aggTy0 = if typeTagOf(m, lhs.ty) == KTY_PTR {
-            pointeeOf(m, lhs.ty)
-        } else {
-            lhs.ty
-        }
-        if aggTy0 != NO_TY && isAggregateKir(m, aggTy0) {
-            let own0 = ownerItemOfStructTy(inout m, inout c, aggTy0, inout interner)
-            if own0 != NO_ITEM && own0.toUsize() < c.module.items.len && (c.module.items[own0.toUsize()].deriveFlags & DERIVE_EQ) != 0 {
-                let pa = if lhs.ptr != NO_VAL { lhs.ptr } else { lhs.v }
-                let pb = if rhs.ptr != NO_VAL { rhs.ptr } else { rhs.v }
-                let eq0 = deriveEqFields(inout m, inout c, inout interner, pa, pb, own0, 0)
-                let res0 = if strEq(op, "!=") {
-                    boolNot(inout m, inout c, eq0)
-                } else {
-                    eq0
-                }
-                return valE(boolOf(c), res0)
-            }
-        }
-    }
-    // Sprint 45: String <-> str cross equality by content through
-    // the String.asStr() view (zero-copy for SSO and heap alike).
-    if (strEq(op, "==") || strEq(op, "!=")) && lhs.ty != NO_TY && rhs.ty != NO_TY {
-        let lSliceX: bool = typeTagOf(m, lhs.ty) == KTY_SLICE && sliceElemOf(m, lhs.ty) == u8Of(c)
-        let rSliceX: bool = typeTagOf(m, rhs.ty) == KTY_SLICE && sliceElemOf(m, rhs.ty) == u8Of(c)
-        if lSliceX && !rSliceX {
-            let sownL = ownerItemOfStructTy(inout m, inout c, rhs.ty, inout interner)
-            if sownL != NO_ITEM && sownL.toUsize() < c.module.items.len && c.module.items[sownL.toUsize()].nameSym == interner.intern("String") {
-                let srecvL = if rhs.ptr != NO_VAL {
-                    rhs.ptr
-                } else {
-                    rhs.v
-                }
-                let sviewL = stringSliceView(inout m, inout c, srecvL)
-                let eqL = strSliceEq(inout m, inout c, sviewL, lhs.v)
-                let resL = if strEq(op, "!=") {
-                    boolNot(inout m, inout c, eqL)
-                } else {
-                    eqL
-                }
-                return valE(boolOf(c), resL)
-            }
-        }
-        if rSliceX && !lSliceX {
-            let sownR = ownerItemOfStructTy(inout m, inout c, lhs.ty, inout interner)
-            if sownR != NO_ITEM && sownR.toUsize() < c.module.items.len && c.module.items[sownR.toUsize()].nameSym == interner.intern("String") {
-                let srecvR = if lhs.ptr != NO_VAL {
-                    lhs.ptr
-                } else {
-                    lhs.v
-                }
-                let sviewR = stringSliceView(inout m, inout c, srecvR)
-                let eqR = strSliceEq(inout m, inout c, sviewR, rhs.v)
-                let resR = if strEq(op, "!=") {
-                    boolNot(inout m, inout c, eqR)
-                } else {
-                    eqR
-                }
-                return valE(boolOf(c), resR)
-            }
-        }
-    }
-    if (strEq(op, "==") || strEq(op, "!=")) && lhs.ty != NO_TY && typeTagOf(
-        m,
-        lhs.ty
-    ) == KTY_SLICE && sliceElemOf(m, lhs.ty) == u8Of(c) {
-        let eq = strSliceEq(inout m, inout c, lhs.v, rhs.v)
-        if strEq(op, "!=") {
-            eq = boolNot(inout m, inout c, eq)
-        }
-        return valE(boolOf(c), eq)
-    }
-    // `opt == null` / `opt != null` is a presence test, not a scalar compare:
-    // the backend rejects an option value as a scalar operand.
-    if isCmpOp(op) && lhs.ty != NO_TY && typeTagOf(m, lhs.ty) == KTY_OPTION && rhs.lit == LIT_NONE {
-        const some = optionIsSome(inout m, inout c, lhs.v)
-        const res = if strEq(op, "==") {
-            boolNot(inout m, inout c, some)
-        } else {
-            some
-        }
-        return valE(boolOf(c), res)
-    }
-    if isCmpOp(op) && rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_OPTION && lhs.lit == LIT_NONE {
-        const some = optionIsSome(inout m, inout c, rhs.v)
-        const res = if strEq(op, "==") {
-            boolNot(inout m, inout c, some)
-        } else {
-            some
-        }
-        return valE(boolOf(c), res)
-    }
-    if isFloatTy(inout m, ty) {
-        if isCmpOp(op) {
-            const fo = fcmpId(op)
-            if fo != NO_OP {
-                const a = coerce(inout m, inout c, lhs, ty)
-                const b = coerce(inout m, inout c, rhs, ty)
-                return valE(boolOf(c), cmpOp(inout m, inout c, fo, a, b))
-            }
-        }
-        const fa = farithId(op)
-        if fa != NO_OP {
-            const a = coerce(inout m, inout c, lhs, ty)
-            const b = coerce(inout m, inout c, rhs, ty)
-            return valE(ty, binOp(inout m, inout c, fa, a, b, ty))
-        }
-    }
-    if isCmpOp(op) {
-        const co = cmpId(op)
-        if co == NO_OP {
-            return valE(ty, coerce(inout m, inout c, lhs, ty))
-        }
-        const a = coerce(inout m, inout c, lhs, ty)
-        const b = coerce(inout m, inout c, rhs, ty)
-        return valE(boolOf(c), cmpOp(inout m, inout c, co, a, b))
-    }
-    const so = shiftId(op)
-    if so != NO_OP {
-        const a = coerce(inout m, inout c, lhs, ty)
-        const sh = coerce(inout m, inout c, rhs, ty)
-        return valE(ty, shiftOp(inout m, inout c, so, a, sh, ty))
-    }
-    const ck = checkedArithId(op)
-    if ck != NO_OP {
-        const a = coerce(inout m, inout c, lhs, ty)
-        const b = coerce(inout m, inout c, rhs, ty)
-        const optTy = internOption(inout m, ty)
-        return valE(optTy, checkedOp(inout m, inout c, ck, a, b, ty))
-    }
-    const ao = arithId(op)
-    if ao == NO_OP {
-        return valE(ty, coerce(inout m, inout c, lhs, ty))
-    }
-    const a = coerce(inout m, inout c, lhs, ty)
-    const b = coerce(inout m, inout c, rhs, ty)
-    return valE(ty, binOp(inout m, inout c, ao, a, b, ty))
-}
-
 func loadBitfieldValue(
     inout m: KirModule,
     inout c: LCtx,
@@ -970,43 +777,6 @@ func runCondition(inout m: KirModule, inout c: LCtx): u32 ! Alloc {
     return run
 }
 
-// Sprint 41: direct no-arg void method call on a TaskScope place
-// (cancel/joinAll from structured-scope cleanup). Mono is not needed:
-// TaskScope is a plain sys.sync class reached through its item.
-func callScopeMethod(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    ownerItem: u32,
-    scopePtr: u32,
-    name: Str
-) ! Alloc {
-    if ownerItem == NO_ITEM || scopePtr == NO_VAL {
-        return
-    }
-    let mit = methodItemOf(c, ownerItem, interner.intern(name))
-    if mit == NO_ITEM {
-        return
-    }
-    let lam = lambdaOf(c, mit)
-    if lam == NO_VAL {
-        return
-    }
-    let vals = List<u32>.new()
-    defer {
-        (move vals).free()
-    }
-    vals.push(scopePtr)
-    vals.push(c.flow.state)
-    // joinAll returns the joined count (i32); cancel returns void.
-    let retTyS: u32 = voidOf(c)
-    if strEq(name, "joinAll") {
-        retTyS = i32Of(c)
-    }
-    const node = callRet(inout m, inout c, lam, vals, retTyS)
-    c.flow.state = valOf(inout m, node, 1)
-}
-
 func emitDefers(
     inout m: KirModule,
     inout c: LCtx,
@@ -1073,69 +843,6 @@ func emitDefers(
         if bindScopeD != 0xFFFFFFFF {
             bindRestore(inout c, bindScopeD)
         }
-    }
-}
-
-// `become` cleanup: every registered defer/errdefer/okdefer body runs LIFO
-// (unconditionally — the frame is replaced by the tail call), then all live
-// owned RAII locals are dropped. Arguments were already evaluated into SSA
-// values by the caller, so cleanup cannot clobber them.
-func becomeCleanupAll(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
-    let i = c.defers.deferCount
-    while i > 0 {
-        i -= 1
-        let kind = deferKindAt(c, i)
-        let dnode = deferNodeAt(c, i)
-        const lockValB = deferLockHandleAt(c, i)
-        if lockValB != NO_VAL {
-            emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockValB)
-            continue
-        }
-        const scopePtrB = deferScopeAt(c, i)
-        if scopePtrB != NO_VAL {
-            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrB, "joinAll")
-            continue
-        }
-        if dnode == NO_NODE {
-            continue
-        }
-        let bindScopeB: u32 = 0xFFFFFFFF
-        if kind == 1 {
-            let bindSymB = deferBindAt(c, i)
-            if bindSymB != 0 && c.defers.errTy != NO_TY {
-                ensureErrSlots(inout m, inout c)
-                if c.defers.errVal != NO_SLOT {
-                    bindScopeB = bindScope(c)
-                    bindPush(inout c, bindSymB, c.defers.errVal)
-                }
-            }
-        }
-        if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
-            const _ = hook.block(
-                inout m,
-                inout c,
-                inout interner,
-                dnode,
-                NO_TY,
-                false, mv, inout hook)
-        } else {
-            const _ = hook.stmt(
-                inout m,
-                inout c,
-                inout interner,
-                dnode,
-                NO_TY,
-                false, mv, inout hook)
-        }
-        if bindScopeB != 0xFFFFFFFF {
-            bindRestore(inout c, bindScopeB)
-        }
-    }
-    if c.owned.ownedCount > 0 {
-        emitOwnedDropsFrom(inout m, inout c, inout interner, 0)
     }
 }
 
@@ -1262,54 +969,6 @@ func loopContinue(inout m: KirModule, inout c: LCtx, brk: u32, keep: u32): u32 !
         next = boolAndNot(inout m, inout c, next, returned)
     }
     return next
-}
-
-// ------------------------------------------------------------------ switch
-
-func bindAtSymbols(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    scrut: EVal,
-    pats: List<Pat>,
-    arm: Arm,
-    swMode: u32
-) ! Alloc {
-    const sl = pats.asSlice()
-    for k in 0..arm.patCount.toUsize() {
-        const p = sl[arm.patStart.toUsize() + k]
-        if p.bindSym == 0 {
-            continue
-        }
-        if swMode == 1 && scrut.ptr != NO_VAL {
-            const ptrTy = valueType(m, scrut.ptr)
-            const kind = if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
-                SK_AGGREGATE
-            } else {
-                SK_SCALAR
-            }
-            const slot = bindAliasSlot(
-                inout c,
-                p.bindSym,
-                scrut.ty,
-                ptrTy,
-                scrut.ptr,
-                semaTyOfKir(inout m, inout c, scrut.ty),
-                kind
-            )
-            bindPush(inout c, p.bindSym, slot)
-        } else if isAggregateKir(m, scrut.ty) || typeTagOf(m, scrut.ty) == KTY_ARRAY {
-            const slot = allocKirSlot(inout m, inout c, p.bindSym, scrut.ty)
-            if scrut.v != NO_VAL {
-                copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slot), scrut.v, scrut.ty)
-            }
-            bindPush(inout c, p.bindSym, slot)
-        } else {
-            const slot = allocKirSlot(inout m, inout c, p.bindSym, scrut.ty)
-            slotStoreE(inout m, inout c, slot, valE(scrut.ty, scrut.v))
-            bindPush(inout c, p.bindSym, slot)
-        }
-    }
 }
 
 // Right-nested Gamma chain: arm i runs when one of its patterns matches,
@@ -3394,20 +3053,6 @@ func dotVariantResolve(c: LCtx, mv: ModView, nodeId: u32, inout outItem: u32, in
     }
 }
 
-func binaryOpOf(mv: ModView, leftId: u32, rightId: u32): Str {
-    const ln = mv.nodes[leftId.toUsize()]
-    const rn = mv.nodes[rightId.toUsize()]
-    let i = ln.firstTok + ln.tokCount
-    while i < rn.firstTok && i < mv.toks.len {
-        const t = mv.toks[i]
-        if t.kind != TokKind.Whitespace && t.kind != TokKind.Newline && t.kind != TokKind.LineComment && t.kind != TokKind.DocComment && t.kind != TokKind.BlockComment {
-            return tokText(mv.src, t)
-        }
-        i += 1
-    }
-    return ""
-}
-
 func lowerLogicNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -4671,37 +4316,6 @@ func syncModIdxOf(c: LCtx, inout interner: Interner): u32 ! Alloc {
     return NO_ITEM
 }
 
-func syncExternIdx(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    name: Str,
-    retTy: u32,
-    paramTys: List<u32>
-): u32 ! Alloc {
-    const nameSym = interner.intern(name)
-    const found = m.externFind(nameSym)
-    if found != NONE_INDEX {
-        return found
-    }
-    let ps = List<u32>.new()
-    defer {
-        (move ps).free()
-    }
-    for i in 0..paramTys.len() {
-        ps.push(paramTys.asSlice()[i])
-    }
-    ps.push(c.types.kState)
-    let rs = List<u32>.new()
-    defer {
-        (move rs).free()
-    }
-    rs.push(retTy)
-    rs.push(c.types.kState)
-    const sig = internFnSig(inout m, ps, rs)
-    return m.externIntern(nameSym, sig, KCC_C)
-}
-
 // Sprint 41 (RFC-0007 S2.3.3): hidden actor-lock field index of an
 // isolated class (the trailing ISO_LOCK_SYM sentinel field sema
 // appends), or NO_ITEM when the class is not isolated.
@@ -4801,32 +4415,6 @@ export func isoLockExitImpl(inout m: KirModule, inout c: LCtx, inout interner: I
         emitDefers(inout m, inout c, inout interner, dmark, false, mv, hook)
         deferPop(inout c, dmark)
     }
-}
-
-func emitSyncMutexCall(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    name: Str,
-    handle: u32
-) ! Alloc {
-    let ps = List<u32>.new()
-    defer {
-        (move ps).free()
-    }
-    ps.push(scalarOf(c, KTY_U64))
-    const idx = syncExternIdx(inout m, inout c, inout interner, name, voidOf(c), ps)
-    if idx == NONE_INDEX {
-        return
-    }
-    let args = List<u32>.new()
-    defer {
-        (move args).free()
-    }
-    args.push(handle)
-    args.push(c.flow.state)
-    const sig = externSigOf(m, idx)
-    const _rv = callExtern(inout m, inout c, idx, args, sig)
 }
 
 // Sprint 47: TLS KorContext push/pop. The channel is a compile-time
@@ -5062,16 +4650,6 @@ func simdStaticTyOf(inout m: KirModule, inout c: LCtx, callee: EVal, mv: ModView
         lanes
     }
     return internSimdTy(inout m, scalarOf(c, elemTag), useLanes)
-}
-
-func simdValueOf(inout m: KirModule, inout c: LCtx, e: EVal, ty: u32): u32 ! Alloc {
-    if e.v != NO_VAL {
-        return e.v
-    }
-    if e.ptr != NO_VAL {
-        return memLoad(inout m, inout c, e.ptr, ty)
-    }
-    return NO_VAL
 }
 
 func simdUnsignedElemTag(tag: u32): u32 {
@@ -6377,86 +5955,6 @@ func lookupLensBinding(c: LCtx, key: u32, sym: u32): u32 {
         }
     }
     return TY_NONE
-}
-
-func buildLensChainTyKir(
-    inout c: LCtx,
-    nodeId: u32, mv: ModView
-): u32 ! Alloc {
-    let node = mv.nodes[nodeId.toUsize()]
-    let stop = node.firstTok + node.tokCount
-    let rootSym: u32 = 0
-    let fieldSyms = List<u32>.new()
-    defer {
-        (move fieldSyms).free()
-    }
-    let p: usize = node.firstTok
-    while p < stop && p < mv.toks.len {
-        let tk = mv.toks[p]
-        if tk.kind == .Ident || tk.kind == .Keyword {
-            if rootSym == 0 {
-                rootSym = tk.sym
-            } else {
-                fieldSyms.push(tk.sym)
-            }
-        }
-        p += 1
-    }
-    if rootSym == 0 || fieldSyms.len() == 0 {
-        return TY_NONE
-    }
-    let rootItem = findTypeItem(c, rootSym)
-    if rootItem == NO_ITEM {
-        return TY_NONE
-    }
-    let stepItems = List<u32>.new()
-    defer {
-        (move stepItems).free()
-    }
-    let stepFields = List<u32>.new()
-    defer {
-        (move stepFields).free()
-    }
-    let cur0 = rootItem
-    let curItem = cur0
-    let leaf: u32 = TY_NONE
-    let si: usize = 0
-    while si < fieldSyms.len() {
-        let owner = c.module.items[curItem.toUsize()]
-        let fend = if owner.fieldStart + owner.fieldCount > c.module.sfields.len {
-            c.module.sfields.len
-        } else {
-            owner.fieldStart + owner.fieldCount
-        }
-        let found: u32 = 0xFFFFFFFF
-        let fj = owner.fieldStart
-        while fj < fend {
-            if c.module.sfields.asSlice()[fj].nameSym == fieldSyms.asSlice()[si] {
-                found = fj.toU32()
-                break
-            }
-            fj += 1
-        }
-        if found == 0xFFFFFFFF {
-            return TY_NONE
-        }
-        stepItems.push(curItem)
-        stepFields.push(found - owner.fieldStart.toU32())
-        leaf = c.module.sfields.asSlice()[found.toUsize()].tyId
-        if si + 1 < fieldSyms.len() {
-            let ft = c.types.pool.get(applySubst(inout c, leaf))
-            if ft.kind == .Aggregate || ft.kind == .GenericApp {
-                curItem = ft.data
-            } else {
-                return TY_NONE
-            }
-        }
-        si += 1
-    }
-    if leaf == TY_NONE {
-        return TY_NONE
-    }
-    return c.types.pool.internFieldLens(leaf, stepItems.asSlice(), stepFields.asSlice())
 }
 
 func lensChainTyOfNode(
@@ -7850,14 +7348,6 @@ func lowerDeriveFromJsonInto(
     c.flow.state = stH
     let gH = gammaVoid(inout m, inout c, boolNot(inout m, inout c, errNowH), stH, copyReg, noCopyReg)
     c.flow.state = valOf(inout m, gH, 1)
-}
-
-func bytesOfStr(s: Str): List<u8> ! Alloc {
-    let out = List<u8>.new()
-    for i in 0..s.len {
-        out.push(s[i])
-    }
-    return out
 }
 
 // Sprint 45: line starts are indexed once per module (cached in
@@ -10837,71 +10327,6 @@ func finishItemCallNode(
     return out
 }
 
-export func callFieldDefaultGetterImpl(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    lam: u32,
-    tyId: TyId
-): EVal ! Alloc {
-    if lam == NO_VAL {
-        return badE()
-    }
-    let sig = lambdaSigOf(inout m, lam)
-    let retTy = sigResult(inout m, sig, 0)
-    let shape = returnShape(c, tyId)
-    if shape == RS_SRET || shape == RS_OPTION_SRET {
-        let sretStruct = if shape == RS_SRET {
-            pointeeOf(m, valueTyKir(inout m, inout c, tyId, 0))
-        } else {
-            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, tyId), 0))
-        }
-        if sretStruct == NO_TY {
-            return badE()
-        }
-        let sretSlot = stackSlot(inout m, inout c, sretStruct)
-        let gvals = List<u32>.new()
-        defer {
-            (move gvals).free()
-        }
-        gvals.push(sretSlot)
-        gvals.push(c.flow.state)
-        let n = callRet(inout m, inout c, lam, gvals, retTy)
-        c.flow.state = valOf(inout m, n, 1)
-        let resVal = valOf(inout m, n, 0)
-        if shape == RS_SRET {
-            return placeE(sretStruct, sretSlot, sretSlot, sretStruct, true)
-        }
-        let ptrTy = internPtr(inout m, sretStruct, true)
-        let optTy = internOption(inout m, ptrTy)
-        let st0 = c.flow.state
-        let scope = bindScope(c)
-        let thenReg = beginStateRegion(inout m, inout c)
-        let someV = optionSome(inout m, inout c, sretSlot, ptrTy)
-        setResults2(inout m, thenReg, someV, c.flow.state)
-        bindRestore(inout c, scope)
-        endRegion(inout c)
-        c.flow.state = st0
-        let elseReg = beginStateRegion(inout m, inout c)
-        let noneV = optionNone(inout m, inout c, ptrTy)
-        setResults2(inout m, elseReg, noneV, c.flow.state)
-        bindRestore(inout c, scope)
-        endRegion(inout c)
-        c.flow.state = st0
-        let g = gammaTy(inout m, inout c, resVal, st0, thenReg, elseReg, optTy)
-        c.flow.state = valOf(inout m, g, 1)
-        return valE(optTy, valOf(inout m, g, 0))
-    }
-    let gvals2 = List<u32>.new()
-    defer {
-        (move gvals2).free()
-    }
-    gvals2.push(c.flow.state)
-    let n2 = callRet(inout m, inout c, lam, gvals2, retTy)
-    c.flow.state = valOf(inout m, n2, 1)
-    return valE(retTy, valOf(inout m, n2, 0))
-}
-
 func noteDefaultCallErr(
     inout m: KirModule,
     inout c: LCtx,
@@ -13447,25 +12872,6 @@ func lowerThrowNode(
     return badE()
 }
 
-func arraySemiTokOf(mv: ModView, nodeId: u32): usize {
-    const n = mv.nodes[nodeId.toUsize()]
-    let stop = n.firstTok + n.tokCount
-    let depth: i32 = 0
-    let i = n.firstTok
-    while i < stop && i < mv.toks.len {
-        const txt = tokText(mv.src, mv.toks[i])
-        if strEq(txt, "[") || strEq(txt, "(") || strEq(txt, "{") {
-            depth += 1
-        } else if strEq(txt, "]") || strEq(txt, ")") || strEq(txt, "}") {
-            depth -= 1
-        } else if depth == 1 && strEq(txt, ";") {
-            return i
-        }
-        i += 1
-    }
-    return stop
-}
-
 func lowerArrayLitNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -14039,50 +13445,6 @@ func lowerSwitchNode(
         exprPos,
         outTy,
         swMode, mv, hook)
-}
-
-func armBodyNode(
-    inout m: KirModule,
-    inout c: LCtx,
-    inout interner: Interner,
-    bodyId: u32,
-    resTy: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal ! Alloc {
-    const k = mv.nodes[bodyId.toUsize()].kind
-    if k == NodeKind.Block {
-        return hook.block(
-            inout m,
-            inout c,
-            inout interner,
-            bodyId,
-            resTy,
-            exprPos, mv, inout hook)
-    }
-    if k == NodeKind.ReturnStmt || k == NodeKind.BreakStmt || k == NodeKind.ContinueStmt || k == NodeKind.ThrowStmt {
-        return hook.stmt(
-            inout m,
-            inout c,
-            inout interner,
-            bodyId,
-            NO_TY,
-            false, mv, inout hook)
-    }
-    if exprPos {
-        return hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            bodyId,
-            resTy,
-            true, mv, inout hook)
-    }
-    return hook.stmt(
-        inout m,
-        inout c,
-        inout interner,
-        bodyId,
-        NO_TY,
-        false, mv, inout hook)
 }
 
 func lowerVarNode(
