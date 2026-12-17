@@ -2,6 +2,7 @@
 module sema.check_impl
 
 import hir.types {
+    FN_INIT,
     FN_OVERRIDE,
     FN_VIRTUAL,
     HirItemKind,
@@ -10,6 +11,8 @@ import hir.types {
     MOD_PINNED,
     MOD_SEALED
 }
+import sema.bctx { emptyTyArgs }
+import sema.check_types { isLinearDecl, isPinnedDeclSubst, needsDropDeclSubst }
 import sema.diag { SemaDiag }
 import sema.effects { FXF_HAS_USES, FXF_PURE }
 import sema.model {
@@ -744,4 +747,137 @@ export func substGenDefaultTy(
         return prog.pool.internGenericApp(n.data, sub.asSlice())
     }
     return ty
+}
+
+// Sprint 59: staticAssert instantiation evaluation. Assertions are
+// registered during body checks (call_check) as (item, pred, neg,
+// paramIdx, msg) with combined owner+own generic indexing, and
+// concrete instantiations are recorded at GenericApp resolution
+// (kind 0, constructor asserts) and at generic method call sites
+// (kind 1, method asserts). This pass runs after body checks and
+// emits E0201 for every violated concrete instantiation.
+export func evalAssertPred(prog: SemaProgram, pred: u8, ty: TyId, destroySym: u32): bool uses { Alloc.Heap } {
+    if pred == 0 {
+        return needsDropDeclSubst(prog, ty, emptyTyArgs(), 0, destroySym)
+    }
+    if pred == 1 {
+        return isPinnedDeclSubst(prog, ty, emptyTyArgs(), 0)
+    }
+    return isLinearDecl(prog, ty, 0)
+}
+
+export func tyContainsTypeParam(prog: SemaProgram, ty: TyId, depth: u32): bool uses { Alloc.Heap } {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        return true
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        for i in 0..cnt {
+            if tyContainsTypeParam(prog, prog.pool.genericArgAt(ty, i), depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .FnType {
+        const sig = prog.pool.fnSigOf(ty)
+        if tyContainsTypeParam(prog, sig.retTy, depth + 1) {
+            return true
+        }
+        for i in 0..sig.paramCount {
+            if tyContainsTypeParam(prog, prog.pool.fnParamAt(ty, i.toUsize()), depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array || n.kind == .Slice || n.kind == .Ptr || n.kind == .Poly {
+        return tyContainsTypeParam(prog, n.inner, depth + 1)
+    }
+    return false
+}
+
+export func evalStaticAsserts(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if prog.assertItems.len() == 0 {
+        return
+    }
+    let seenAssert = List<u32>.new()
+    defer {
+        (move seenAssert).free()
+    }
+    let seenTy = List<u32>.new()
+    defer {
+        (move seenTy).free()
+    }
+    const destroySymA = interner.intern("__destroy")
+    for ai in 0..prog.assertItems.len() {
+        const aItem = prog.assertItems.asSlice()[ai]
+        if aItem.toUsize() >= prog.items.len() {
+            continue
+        }
+        const aIt = prog.items.asSlice()[aItem.toUsize()]
+        const aOwner = aIt.ownerItemIdx
+        const aIsCtor = (aIt.fnFlags & FN_INIT) != 0
+        const aPred = prog.assertPreds.asSlice()[ai]
+        let aNeg = prog.assertNegs.asSlice()[ai]
+        const aParam = prog.assertParams.asSlice()[ai].toUsize()
+        const aMsg = prog.assertMsgs.asSlice()[ai]
+        for ri in 0..prog.instOwners.len() {
+            const rOwner = prog.instOwners.asSlice()[ri]
+            const rKind = prog.instKinds.asSlice()[ri]
+            let matches = false
+            if rKind == 0 {
+                matches = aIsCtor && aOwner == rOwner
+            } else {
+                matches = rOwner == aItem
+            }
+            if !matches {
+                continue
+            }
+            const aCount = prog.instArgCount.asSlice()[ri]
+            if aParam >= aCount {
+                continue
+            }
+            const tyA = prog.instArgs.asSlice()[prog.instArgStart.asSlice()[ri] + aParam]
+            if tyA == TY_NONE || tyA == TY_UNKNOWN {
+                continue
+            }
+            if tyContainsTypeParam(prog, tyA, 0) {
+                continue
+            }
+            let dup = false
+            for si in 0..seenAssert.len() {
+                if seenAssert.asSlice()[si] == ai.toU32() && seenTy.asSlice()[si] == tyA {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            seenAssert.push(ai.toU32())
+            seenTy.push(tyA)
+            let v = evalAssertPred(prog, aPred, tyA, destroySymA)
+            if aNeg {
+                v = !v
+            }
+            if !v {
+                diags.push(SemaDiag {
+                        msgSym: aMsg,
+                        kind: .TypeMismatch,
+                        modSym: prog.modules.asSlice()[aIt.modIdx.toUsize()].modSym,
+                        subjectSym: aIt.nameSym,
+                        tokStart: 0,
+                        tokLen: 0
+                    })
+            }
+        }
+    }
 }

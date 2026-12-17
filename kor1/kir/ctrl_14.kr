@@ -11,6 +11,7 @@ import kir.ctx {
     NO_VAL
 }
 import kir.ctx_eval {
+    arrayElemOf,
     badE,
     bindFind,
     bindRestore,
@@ -22,6 +23,7 @@ import kir.ctx_types {
     fieldDefaultLambdaOf,
     fieldIndexByName,
     findTypeItem,
+    i64Of,
     isAggregateKir,
     pointeeOf,
     structOwner,
@@ -33,6 +35,7 @@ import kir.ctx_lookup {
     methodItemOf,
     needsVptrHeader,
     placeE,
+    placeEId,
     thisOf,
     usizeOf,
     valE,
@@ -94,7 +97,7 @@ import kir.pat {
     bindVariantPayloads,
     patternCond
 }
-import kir.tymap { simdAppKir, isSimdAppTy }
+import kir.tymap { simdAppKir, isSimdAppTy, isUninitAppTy, uninitAppKir }
 import kir.tymap_types { ensureMonoType }
 import kir.tymap_generics {
     enumItemOfTy,
@@ -103,9 +106,10 @@ import kir.tymap_generics {
     itemTyKir,
     fillGenericDefaults
 }
-import kir.tymap_mono { parseTypeArgsFromToks, semaFieldTyOf }
+import kir.tymap_mono { parseTypeArgsFromToks, semaFieldTyOf, semaTyFromToks, typeArgFromToks }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
 import kir.types { KOP_ADD_WRAP, KTY_ARRAY, KirModule }
-import sema.ty { TyId }
+import sema.ty { TY_NONE, TyId }
 import std.interner { Interner }
 import std.list { List }
 import std.str { strEq }
@@ -416,9 +420,25 @@ export func lowerStructLitNode(
         return badE()
     }
     const sym = mv.toks[node.firstTok].sym
-    const ti = findTypeItem(c, sym)
+    let ti = findTypeItem(c, sym)
     if ti == NO_ITEM {
-        return badE()
+        // Sprint 59: a literal typed by a generic parameter name
+        // (`A {}`) resolves through the active substitution.
+        const genSymsLit = c.types.activeGenSyms.asSlice()
+        const substsLit = c.types.activeSubst.asSlice()
+        for giLit in 0..genSymsLit.len {
+            if genSymsLit[giLit] == sym && giLit < substsLit.len {
+                const subLit = substsLit[giLit]
+                const nLit = c.types.pool.get(subLit)
+                if nLit.kind == .Aggregate || nLit.kind == .GenericApp {
+                    ti = nLit.data
+                }
+                break
+            }
+        }
+        if ti == NO_ITEM {
+            return badE()
+        }
     }
     let structTy = NO_TY
     let gStart: usize = 0
@@ -894,4 +914,173 @@ export func switchChain(
         return placeE(resTy, valOf(inout m, n, 0), valOf(inout m, n, 0), resTy, true)
     }
     return valE(resTy, valOf(inout m, n, 0))
+}
+
+// Sprint 59: std.slice.UninitArray<T, N> intercepts. The value is a
+// plain KTY_ARRAY slot (see tymap uninitAppKir): `new()` allocates
+// the slot without any zero-initialization stores, and `basePtr()`
+// returns the slot address as T*.
+export func lowerUninitMethodNode(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    let mname: Str = ""
+    if callee.member != 0 {
+        mname = interner.resolve(callee.member)
+    }
+    let calleeNodeU2: u32 = NO_VAL
+    // Sprint 59: static type-qualified calls (`UninitArray<T, N>.new()`)
+    // arrive with member==0 in the callee EVal; recover the member
+    // name and callee node from the CST by matching the arg list.
+    for niU2 in 0..mv.nodes.len {
+        if mv.nodes[niU2].kind == NodeKind.CallExpr {
+            let fcU2 = firstChildOf(mv.nodes, niU2.toU32())
+            if fcU2 != NO_NODE && nextSiblingOf(mv.nodes, fcU2) == argListId {
+                calleeNodeU2 = fcU2
+            }
+        }
+    }
+    if calleeNodeU2 != NO_VAL {
+        const cnU2 = mv.nodes[calleeNodeU2.toUsize()]
+        let endU2 = cnU2.firstTok + cnU2.tokCount
+        let scanU2 = cnU2.firstTok
+        while scanU2 < endU2 && scanU2 < mv.toks.len {
+            if tokIs(mv.src, mv.toks, scanU2, ".") {
+                let afterU2: usize = scanU2 + 1
+                skipTrivia(mv.toks, inout afterU2)
+                if afterU2 < endU2 && afterU2 < mv.toks.len {
+                    mname = tokText(mv.src, mv.toks[afterU2])
+                }
+            }
+            scanU2 += 1
+        }
+    }
+    let appSema: TyId = TY_NONE
+    if callee.placeId != TY_NONE && c.types.pool.get(callee.placeId).kind == .GenericApp {
+        const ownerA = c.types.pool.get(callee.placeId).data
+        if ownerA.toUsize() < c.module.items.len && strEq(interner.resolve(c.module.items[ownerA.toUsize()].nameSym), "UninitArray") {
+            appSema = callee.placeId
+        }
+    }
+    if strEq(mname, "new") {
+        let arrTy: u32 = NO_TY
+        let appKeep: TyId = appSema
+        if appSema != TY_NONE {
+            arrTy = uninitAppKir(inout m, inout c, appSema)
+        }
+        if arrTy == NO_TY && argListId != NO_NODE {
+            // Locate the callee node and parse its type arguments
+            // from the token stream (callee.lo/hi are unreliable for
+            // static type-qualified calls).
+            let calleeNodeU: u32 = NO_VAL
+            for niU in 0..mv.nodes.len {
+                if mv.nodes[niU].kind == NodeKind.CallExpr {
+                    let fcU = firstChildOf(mv.nodes, niU.toU32())
+                    if fcU != NO_NODE && nextSiblingOf(mv.nodes, fcU) == argListId {
+                        calleeNodeU = fcU
+                    }
+                }
+            }
+            let ownerIdxU: u32 = NO_ITEM
+            for iiU in 0..c.module.items.len {
+                const candU = c.module.items[iiU]
+                if candU.nameSym == interner.intern("UninitArray") && candU.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[candU.modIdx.toUsize()].modSym), "std.slice") {
+                    ownerIdxU = iiU.toU32()
+                    break
+                }
+            }
+            if calleeNodeU != NO_VAL && ownerIdxU != NO_ITEM {
+                const cnU = mv.nodes[calleeNodeU.toUsize()]
+                let ltU: usize = cnU.firstTok + cnU.tokCount
+                let scanU = cnU.firstTok
+                while scanU < cnU.firstTok + cnU.tokCount && scanU < mv.toks.len {
+                    if tokIs(mv.src, mv.toks, scanU, "<") {
+                        ltU = scanU
+                        break
+                    }
+                    scanU += 1
+                }
+                if ltU < cnU.firstTok + cnU.tokCount {
+                    let argsL = List<TyId>.new()
+                    defer {
+                        (move argsL).free()
+                    }
+                    let segStart: usize = ltU + 1
+                    let segEnd: usize = mv.toks.len
+                    let depthA: i32 = 1
+                    let iA: usize = segStart
+                    while iA < mv.toks.len {
+                        if tokIs(mv.src, mv.toks, iA, "<") {
+                            depthA += 1
+                        } else if tokIs(mv.src, mv.toks, iA, ">>") {
+                            depthA -= 2
+                        } else if tokIs(mv.src, mv.toks, iA, ">") {
+                            depthA -= 1
+                        }
+                        if depthA == 0 {
+                            segEnd = iA
+                            break
+                        }
+                        if depthA == 1 && tokIs(mv.src, mv.toks, iA, ",") {
+                            if segStart < iA {
+                                argsL.push(typeArgFromToks(inout m, inout c, segStart, iA, inout interner, mv))
+                            }
+                            segStart = iA + 1
+                        }
+                        iA += 1
+                    }
+                    if segStart < segEnd && segEnd <= mv.toks.len {
+                        argsL.push(typeArgFromToks(inout m, inout c, segStart, segEnd, inout interner, mv))
+                    }
+                    if argsL.len() >= 2 {
+                        let appTy = c.types.pool.internGenericApp(ownerIdxU, argsL.asSlice())
+                        appKeep = appTy
+                        arrTy = uninitAppKir(inout m, inout c, appTy)
+                    }
+                }
+            }
+        }
+        if arrTy == NO_TY {
+            arrTy = want
+        }
+        if arrTy == NO_TY {
+            return badE()
+        }
+        let slot = stackSlot(inout m, inout c, arrTy)
+        if appKeep != TY_NONE {
+            return placeEId(arrTy, slot, slot, arrTy, true, appKeep)
+        }
+        return placeE(arrTy, slot, slot, arrTy, true)
+    }
+    if strEq(mname, "basePtr") {
+        let recvPtr = if callee.ptr != NO_VAL {
+            callee.ptr
+        } else {
+            callee.v
+        }
+        if recvPtr == NO_VAL {
+            return badE()
+        }
+        let arrTy2: u32 = NO_TY
+        if appSema != TY_NONE {
+            arrTy2 = uninitAppKir(inout m, inout c, appSema)
+        }
+        if arrTy2 == NO_TY {
+            arrTy2 = callee.placeTy
+        }
+        if arrTy2 == NO_TY || typeTagOf(m, arrTy2) != KTY_ARRAY {
+            return badE()
+        }
+        let elemKir = arrayElemOf(m, arrTy2)
+        if elemKir == NO_TY {
+            return badE()
+        }
+        let dstTy = internPtr(inout m, elemKir, true)
+        let casted = castPtr(inout m, inout c, recvPtr, dstTy)
+        return valE(dstTy, casted)
+    }
+    return badE()
 }

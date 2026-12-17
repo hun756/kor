@@ -21,6 +21,7 @@ import kir.ctx_eval {
     castTag,
     elemTy,
     enumVariantTag,
+    RS_VALUE,
     scalarOf
 }
 import kir.ctx_types {
@@ -57,6 +58,7 @@ import kir.emit_ops { atomicFence, coerce, elemPtr }
 import kir.emit_flow {
     ensureErrSlots,
     gammaTy,
+    internFnSig,
     loadSlotIdx,
     memLoad,
     resultOk,
@@ -85,12 +87,13 @@ import kir.emit_mem {
     boolNot,
     boundsCheck,
     callRet,
-    cmpOp
+    cmpOp,
+    emitCallIndirect
 }
 import kir.emit_str { slotEVal, stackSlot }
 import kir.mono { NONE_MONO }
-import kir.tymap { isSimdAppTy, structTyOf, valueTyKir }
-import kir.tymap_types { ensureMonoMethod, ensureMonoType }
+import kir.tymap { applySubst, isSimdAppTy, isUninitAppTy, structTyOf, valueTyKir }
+import kir.tymap_types { ensureMonoMethod, ensureMonoType, returnShape }
 import kir.tymap_generics { kirStructHasHeader, fillGenericDefaults }
 import kir.tymap_extra { semaTyOfKir }
 import kir.tymap_mono { parseTypeArgsFromToks }
@@ -150,7 +153,7 @@ import kir.interp_lower { lowerFmtStringNode, lowerStrMethodNode }
 import kir.ctrl_11 { lowerHofParamCall }
 import kir.ctrl_12 { lowerInitCall, lowerIntrinsicCallNode }
 import kir.ctrl_13 { lowerScopeSpawnNode, simdArgIds, simdKirTyOf }
-import kir.ctrl_14 { lowerSimdMethodNode, lowerSuperCallNode }
+import kir.ctrl_14 { lowerSimdMethodNode, lowerSuperCallNode, lowerUninitMethodNode }
 import kir.ctrl_15 {
     lowerThreadSpawnNode,
     lowerTrapBuiltin,
@@ -165,6 +168,93 @@ import kir.ctrl_16 {
 }
 import kir.lower_hook { LowerHook }
 
+// Sprint 59: fn-typed parameter callees in mono bodies (no spec
+// interception) call through the fn pointer with CallIndirect.
+export func lowerFnParamIndirectCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    if callee.placeId == TY_NONE || callee.v == NO_VAL {
+        return badE()
+    }
+    const fnTy = applySubst(inout c, callee.placeId)
+    if fnTy == TY_NONE || c.types.pool.get(fnTy).kind != TyKind.FnType {
+        return badE()
+    }
+    const fsig = c.types.pool.fnSigOf(fnTy)
+    let retKir = voidOf(c)
+    if fsig.retTy != TY_NONE && fsig.retTy != TY_VOID {
+        if returnShape(c, fsig.retTy) != RS_VALUE {
+            return badE()
+        }
+        retKir = valueTyKir(inout m, inout c, fsig.retTy, 0)
+        if retKir == NO_TY {
+            return badE()
+        }
+    }
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    let rs = List<u32>.new()
+    defer {
+        (move rs).free()
+    }
+    let paramTys = List<u32>.new()
+    defer {
+        (move paramTys).free()
+    }
+    let pCount = c.types.pool.fnParamCount(fnTy)
+    for pi in 0..pCount {
+        const pk = valueTyKir(inout m, inout c, c.types.pool.fnParamAt(fnTy, pi), 0)
+        if pk == NO_TY {
+            return badE()
+        }
+        paramTys.push(pk)
+        ps.push(pk)
+    }
+    ps.push(c.types.kState)
+    rs.push(retKir)
+    rs.push(c.types.kState)
+    let aIds = List<u32>.new()
+    defer {
+        (move aIds).free()
+    }
+    if argListId != NO_NODE {
+        simdArgIds(mv, argListId, inout aIds)
+    }
+    if aIds.len() != pCount {
+        return badE()
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    for ai in 0..pCount {
+        let av = hook.expr(
+            inout m,
+            inout c,
+            inout interner,
+            aIds.asSlice()[ai],
+            paramTys.asSlice()[ai],
+            true, mv, inout hook)
+        vals.push(coerce(inout m, inout c, av, paramTys.asSlice()[ai]))
+    }
+    vals.push(c.flow.state)
+    let sig = internFnSig(inout m, ps, rs)
+    let n = emitCallIndirect(inout m, inout c, sig, callee.v, vals, retKir, c.types.kState)
+    c.flow.state = valOf(inout m, n, 1)
+    if retKir == voidOf(c) {
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    let out = valE(retKir, valOf(inout m, n, 0))
+    out.placeId = fsig.retTy
+    return out
+}
+
 export func lowerCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -172,6 +262,9 @@ export func lowerCallNode(
     callee: EVal,
     argListId: u32,
     want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    if (callee.placeId != TY_NONE && c.types.pool.get(callee.placeId).kind == .GenericApp && c.types.pool.get(callee.placeId).data.toUsize() < c.module.items.len && strEq(interner.resolve(c.module.items[c.types.pool.get(callee.placeId).data.toUsize()].nameSym), "UninitArray")) || (callee.sym != 0 && strEq(interner.resolve(callee.sym), "UninitArray")) {
+        return lowerUninitMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+    }
     // Sprint 33: sys.sync atomicFence free function -> KOP_ATOMIC_FENCE.
     if c.symbols.atomicFenceSym == 0xFFFFFFFF {
         c.symbols.atomicFenceSym = interner.intern("atomicFence")
@@ -325,6 +418,12 @@ export func lowerCallNode(
                     return lowerAtomicMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
                 }
             }
+        }
+        // Sprint 59: UninitArray intercepts (std.slice owner). The
+        // receiver of `basePtr()` arrives as a plain KTY_ARRAY value
+        // (placeId may be TY_NONE), so key on the member name too.
+        if isUninitAppTy(c, callee.placeId) || (callee.sym != 0 && strEq(interner.resolve(callee.sym), "UninitArray")) || (callee.ty != NO_TY && typeTagOf(m, callee.ty) == KTY_ARRAY && strEq(interner.resolve(callee.member), "basePtr")) {
+            return lowerUninitMethodNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
         }
         // Sprint 34: SIMD method intercepts (sys.simd owner). The
         // receiver KIR type is KTY_SIMD itself, so the tag check plus
@@ -835,6 +934,13 @@ export func lowerCallNode(
         item = findFuncItem(c, callee.sym)
     }
     if item == NO_ITEM {
+        // Sprint 59: fn-typed parameter callees call indirectly.
+        if callee.placeId != TY_NONE && callee.v != NO_VAL {
+            let indRes = lowerFnParamIndirectCall(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+            if indRes.ty != NO_TY || indRes.v != NO_VAL {
+                return indRes
+            }
+        }
         // Sprint 44: trap builtins recognized by name when no user
         // item resolves (assert/assertMsg/panic/expectEq).
         if callee.sym != 0 {

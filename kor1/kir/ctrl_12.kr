@@ -58,6 +58,8 @@ import kir.ctx_lookup {
 import kir.drop {
     emitDropValue,
     emitOwnedFlagInitFalse,
+    isLinearTyId,
+    isPinnedTyId,
     needsDropTyId,
     ownedStateJoinSnap,
     ownedStateRestorePrefix,
@@ -586,13 +588,13 @@ export func lowerIntrinsicCallNode(
     argListId: u32,
     want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
     const name = interner.resolve(callee.sym)
-    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd') {
+    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd' && name[0] != b'i') {
         return badE()
     }
     let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
         name,
         "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace")
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "ptrDangling") || strEq(name, "staticAssert")
     if !isIntrin {
         return badE()
     }
@@ -670,6 +672,50 @@ export func lowerIntrinsicCallNode(
             nd = needsDropTyId(inout m, inout c, inout interner, styN, 0)
         }
         return valE(boolOf(c), constBool(inout m, inout c, nd))
+    }
+    if strEq(name, "isPinned") || strEq(name, "isLinear") {
+        const gtFrom2 = callee.lo.toUsize()
+        const gtStop2 = callee.hi.toUsize()
+        const styP = if gtStop2 > gtFrom2 {
+            semaTyFromToks(inout m, inout c, gtFrom2, gtStop2, inout interner, mv)
+        } else {
+            TY_NONE
+        }
+        let pv = false
+        if styP != TY_NONE && styP != TY_UNKNOWN {
+            pv = if strEq(name, "isPinned") {
+                isPinnedTyId(inout m, inout c, inout interner, styP, 0)
+            } else {
+                isLinearTyId(inout m, inout c, inout interner, styP, 0)
+            }
+        }
+        return valE(boolOf(c), constBool(inout m, inout c, pv))
+    }
+    if strEq(name, "staticAssert") {
+        // Sema evaluates the condition at compile time (concrete or
+        // instantiated); a surviving call here had a true condition.
+        return valE(voidOf(c), c.types.voidVal)
+    }
+    if strEq(name, "ptrDangling") {
+        const dstPt2 = if genTy != NO_TY {
+            genTy
+        } else if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            pointeeOf(m, want)
+        } else {
+            u8Of(c)
+        }
+        const isMut2 = if want != NO_TY && typeTagOf(m, want) == KTY_PTR {
+            ptrIsMut(m, want)
+        } else {
+            true
+        }
+        const alD = kirTypeAlignOf(m, dstPt2)
+        const addrD = constInt(inout m, inout c, usizeOf(c), alD, 0)
+        const nullU8D = nullPtr(inout m, inout c, u8Of(c), true)
+        const baseD = elemPtr(inout m, inout c, nullU8D, addrD, true)
+        const dstPtrTyD = internPtr(inout m, dstPt2, isMut2)
+        const castedD = castPtr(inout m, inout c, baseD, dstPtrTyD)
+        return valE(dstPtrTyD, castedD)
     }
     if strEq(name, "ptrFromAddr") {
         const addrRaw = if sl.len >= 1 {

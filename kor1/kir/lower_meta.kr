@@ -3,6 +3,7 @@ module kir.lower_meta
 
 import std.list { List }
 import std.interner { Interner }
+import std.str { strEq }
 import syntax.kind { NodeKind, NO_NODE }
 import syntax.tree { findChildKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
@@ -70,7 +71,7 @@ import kir.tymap {
     envStructTyOf,
     valueTyKir
 }
-import kir.ctrl { lowerFuncBodyNode, selectEarlyReturn }
+import kir.ctrl { ensureRetFlag, lowerFuncBodyNode, selectEarlyReturn }
 import kir.types { KirModule }
 import kir.lower_decl {
     lowerOneFunction,
@@ -90,6 +91,7 @@ import kir.lower {
     registerClosureSignatures
 }
 import kir.lower_body {
+    bodyNeedsEscape,
     lowerClosureBody,
     evalKirMetaOr,
     funcNodeForItem,
@@ -141,10 +143,12 @@ export func lowerSpecBody(
     } else {
         0
     }
+    let specThisTyS: u32 = NO_TY
     if specRaw > 0 {
         const specMono = specRaw - 1
         if specMono.toUsize() < c.types.mono.methods.len() {
             const meS = c.types.mono.methods.asSlice()[specMono.toUsize()]
+            specThisTyS = meS.kirThisTy
             const flatS = c.types.mono.monoArgs.asSlice()
             for sai in 0..meS.argCount {
                 c.types.activeSubst.push(flatS[meS.argStart + sai])
@@ -197,6 +201,11 @@ export func lowerSpecBody(
         off += 1
     }
     let thisTy = thisOf(c, itemIdx)
+    // Sprint 59: generic-owner methods register no concrete itemThis;
+    // the mono entry carries the receiver type the spec sig was built with.
+    if thisTy == NO_TY {
+        thisTy = specThisTyS
+    }
     if thisTy != NO_TY {
         const vals1 = m.regionParams.asSlice()
         let pv = vals1[(rrec.paramStart + off).toUsize()]
@@ -227,8 +236,11 @@ export func lowerSpecBody(
                 let envTyB = envStructTyOf(inout m, inout c, bTarget)
                 bindAliasSlot(inout c, p.nameSym, envTyB, internPtr(inout m, envTyB, true), pv2, p.tyId, SK_AGGREGATE)
             } else {
-                let slotF = allocDeclSlot(inout m, inout c, p.nameSym, scalarDecl(i32Of(c), p.tyId))
-                slotStoreE(inout m, inout c, slotF, valE(i32Of(c), pv2))
+                // Sprint 59: bound named-fn slot holds the real FnType
+                // pointer (callers pass FuncAddr; see ctrl_03).
+                let fnPtrTy = valueTyKir(inout m, inout c, applySubst(inout c, p.tyId), 0)
+                let slotF = allocDeclSlot(inout m, inout c, p.nameSym, scalarDecl(fnPtrTy, p.tyId))
+                slotStoreE(inout m, inout c, slotF, valE(fnPtrTy, pv2))
                 slotF
             }
             bindPush(inout c, p.nameSym, slot)
@@ -284,6 +296,12 @@ export func lowerSpecBody(
     }
     let tail: EVal = badE()
     let nodeIdx = funcNodeForItem(c, itemIdx, mv)
+    // Sprint 59: mirror lowerFunctionBodyWithPlan — pre-initialize the
+    // early-return flag on the unconditional path so guard loads in
+    // spec bodies never read an uninitialized slot.
+    if nodeIdx < mv.nodes.len && bodyNeedsEscape(c, nodeIdx, mv) {
+        ensureRetFlag(inout m, inout c)
+    }
     if nodeIdx < mv.nodes.len {
         const bodyId = findChildKind(mv.nodes, nodeIdx.toU32(), NodeKind.Block)
         if bodyId != NO_NODE {
@@ -638,6 +656,21 @@ export func lowerProgramToKir(
     registerSyntheticSignatures(inout m, inout c, modIdx, inout interner)
     registerFieldDefaultGetters(inout m, inout c, inout interner)
     registerClosureSignatures(inout m, inout c, inout interner)
+    // Sprint 59: single-module path also needs the builtin-type items.
+    for ii in 0..c.module.items.len {
+        const cand = c.module.items[ii]
+        if cand.nameSym == interner.intern("Simd") && cand.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[cand.modIdx.toUsize()].modSym), "sys.simd") {
+            c.module.simdItem = ii.toU32()
+            break
+        }
+    }
+    for ii in 0..c.module.items.len {
+        const cand = c.module.items[ii]
+        if cand.nameSym == interner.intern("UninitArray") && cand.modIdx.toUsize() < c.module.mods.len && strEq(interner.resolve(c.module.mods[cand.modIdx.toUsize()].modSym), "std.slice") {
+            c.module.uninitItem = ii.toU32()
+            break
+        }
+    }
     c.flow.endTok = mv.toks.len
     trackMetaConsts(inout c, mv)
     lowerModuleFunctions(inout m, inout c, inout interner, modIdx, mv)

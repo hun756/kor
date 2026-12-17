@@ -19,6 +19,7 @@ import sema.bctx {
     SRes,
     arrayLitCount,
     bindLocal,
+    emptyTyArgs,
     findMethodOf,
     intLitValue,
     poolGet,
@@ -46,14 +47,19 @@ import sema.bctx_preds {
     nodeEnd
 }
 import sema.check_top { resolveTypeRefNode }
+import sema.scan { tokText }
 import sema.scan_spec { pushTypeSpec }
-import sema.model { SemaProgram, isSubclassOf }
+import sema.check_impl { evalAssertPred, tyContainsTypeParam }
+import sema.model { SemaProgram, findTypeItem, isSubclassOf, resolveBaseTy }
+import sema.check_types { isLinearDecl, isPinnedDeclSubst, needsDropDeclSubst }
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_NONE,
     TY_UNKNOWN,
+    TY_VOID,
     TyId,
-    TyKind
+    TyKind,
+    wrappedTy
 }
 import std.interner { Interner }
 import std.list { List }
@@ -182,6 +188,279 @@ export func walkBecomeNode(
     return divRes()
 }
 
+// Sprint 59: staticAssert(cond, msg) registration and concrete
+// evaluation. Conditions built from needsDrop/isPinned/isLinear
+// over generic parameters are registered on the enclosing item and
+// evaluated per concrete instantiation (evalStaticAsserts); fully
+// concrete conditions are decided right here.
+func assertParamIdxOf(inout prog: SemaProgram, inout c: BCtx, sym: u32): i32 uses { Alloc.Heap } {
+    if c.itemIdx.toUsize() >= prog.items.len() {
+        return -1
+    }
+    const it = prog.items.asSlice()[c.itemIdx.toUsize()]
+    let ownerCount: usize = 0
+    if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+        const ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+        ownerCount = ow.genericCount
+        for q in 0..ow.genericCount {
+            if prog.genericParams.asSlice()[ow.genericStart + q] == sym {
+                return q.toI32()
+            }
+        }
+    }
+    for q in 0..it.genericCount {
+        if prog.genericParams.asSlice()[it.genericStart + q] == sym {
+            return (ownerCount + q).toI32()
+        }
+    }
+    return -1
+}
+
+func resolveAssertTyCursor(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    inout pos: List<usize>,
+    inout carry: List<usize>,
+    stop: usize
+): TyId uses { Alloc.Heap } {
+    let p: usize = pos.asSlice()[0]
+    skipTrivia(c.toks, inout p)
+    if p >= stop || p >= c.toks.len {
+        let _ = pos.set(0, p)
+        return TY_NONE
+    }
+    const tk = c.toks[p]
+    if tk.kind != .Ident && tk.kind != .Keyword {
+        let _ = pos.set(0, p + 1)
+        return TY_UNKNOWN
+    }
+    const symA = tk.sym
+    p += 1
+    let q: usize = p
+    skipTrivia(c.toks, inout q)
+    const hasLt = q < stop && tokIs(c.src, c.toks, q, "<")
+    const pIdx = assertParamIdxOf(inout prog, inout c, symA)
+    if pIdx >= 0 {
+        let _ = pos.set(0, p)
+        if hasLt {
+            let depthA: i32 = 0
+            let s2: usize = q
+            while s2 < stop && s2 < c.toks.len {
+                if tokIs(c.src, c.toks, s2, "<") {
+                    depthA += 1
+                } else if tokIs(c.src, c.toks, s2, ">>") {
+                    depthA -= 2
+                } else if tokIs(c.src, c.toks, s2, ">") {
+                    depthA -= 1
+                }
+                s2 += 1
+                if depthA <= 0 {
+                    break
+                }
+            }
+            let _ = pos.set(0, s2)
+        }
+        return prog.pool.intern(wrappedTy(.TypeParam, TY_NONE, pIdx.toU32(), false))
+    }
+    let itemIdxA = findTypeItem(prog, c.modIdx, symA)
+    if itemIdxA == NO_ITEM {
+        let _ = pos.set(0, p)
+        return TY_UNKNOWN
+    }
+    if !hasLt {
+        let _ = pos.set(0, p)
+        return resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
+    }
+    let _ = pos.set(0, q + 1)
+    let argsA = List<TyId>.new()
+    defer {
+        (move argsA).free()
+    }
+    while true {
+        if carry.asSlice()[0] > 0 {
+            let _ = carry.set(0, carry.asSlice()[0] - 1)
+            break
+        }
+        let pp: usize = pos.asSlice()[0]
+        skipTrivia(c.toks, inout pp)
+        if pp >= stop || pp >= c.toks.len {
+            let _ = pos.set(0, pp)
+            break
+        }
+        if tokIs(c.src, c.toks, pp, ">") {
+            let _ = pos.set(0, pp + 1)
+            break
+        }
+        if tokIs(c.src, c.toks, pp, ">>") {
+            let _ = pos.set(0, pp + 1)
+            let _ = carry.set(0, carry.asSlice()[0] + 1)
+            break
+        }
+        const aty = resolveAssertTyCursor(inout prog, inout interner, inout c, inout pos, inout carry, stop)
+        argsA.push(aty)
+        if carry.asSlice()[0] > 0 {
+            let _ = carry.set(0, carry.asSlice()[0] - 1)
+            break
+        }
+        let pc2: usize = pos.asSlice()[0]
+        skipTrivia(c.toks, inout pc2)
+        if tokIs(c.src, c.toks, pc2, ",") {
+            let _ = pos.set(0, pc2 + 1)
+            continue
+        }
+        if tokIs(c.src, c.toks, pc2, ">") {
+            let _ = pos.set(0, pc2 + 1)
+            break
+        }
+        if tokIs(c.src, c.toks, pc2, ">>") {
+            let _ = pos.set(0, pc2 + 1)
+            let _ = carry.set(0, carry.asSlice()[0] + 1)
+            break
+        }
+        let _ = pos.set(0, pc2)
+        break
+    }
+    if argsA.len() == 0 {
+        return resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
+    }
+    return prog.pool.internGenericApp(itemIdxA, argsA.asSlice())
+}
+
+func parseAssertCond(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    nodeId: u32,
+    negated: bool,
+    msgSym: u32,
+    at: usize
+) uses { Alloc.Heap } {
+    if nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return
+    }
+    const nd = c.nodes[nodeId.toUsize()]
+    if nd.kind == NodeKind.ParenExpr {
+        const innerId = firstChildOf(c.nodes, nodeId)
+        if innerId != NO_NODE {
+            parseAssertCond(inout prog, inout interner, inout c, innerId, negated, msgSym, at)
+        }
+        return
+    }
+    if nd.kind == NodeKind.UnaryExpr && tokIs(c.src, c.toks, nd.firstTok, "!") {
+        const operandId = firstChildOf(c.nodes, nodeId)
+        if operandId != NO_NODE {
+            parseAssertCond(inout prog, inout interner, inout c, operandId,!negated, msgSym, at)
+        }
+        return
+    }
+    if nd.kind == NodeKind.BinaryExpr {
+        const lhsId = firstChildOf(c.nodes, nodeId)
+        if lhsId == NO_NODE {
+            return
+        }
+        const rhsId = nextSiblingOf(c.nodes, lhsId)
+        if rhsId == NO_NODE {
+            return
+        }
+        let oi: usize = c.nodes[lhsId.toUsize()].firstTok + c.nodes[lhsId.toUsize()].tokCount
+        let isAnd = false
+        while oi < c.nodes[rhsId.toUsize()].firstTok && oi < c.toks.len {
+            if tokIs(c.src, c.toks, oi, "&&") {
+                isAnd = true
+            }
+            oi += 1
+        }
+        if isAnd {
+            parseAssertCond(inout prog, inout interner, inout c, lhsId, negated, msgSym, at)
+            parseAssertCond(inout prog, inout interner, inout c, rhsId, negated, msgSym, at)
+        }
+        return
+    }
+    if nd.kind == NodeKind.CallExpr {
+        const calleeId = firstChildOf(c.nodes, nodeId)
+        if calleeId == NO_NODE {
+            return
+        }
+        const cn = c.nodes[calleeId.toUsize()]
+        if cn.firstTok >= c.toks.len {
+            return
+        }
+        const nameSymA = c.toks[cn.firstTok].sym
+        const nmA = interner.resolve(nameSymA)
+        let predA: u32 = 0xFFFFFFFF
+        if strEq(nmA, "needsDrop") {
+            predA = 0
+        } else if strEq(nmA, "isPinned") {
+            predA = 1
+        } else if strEq(nmA, "isLinear") {
+            predA = 2
+        }
+        if predA == 0xFFFFFFFF {
+            return
+        }
+        const cEnd = cn.firstTok + cn.tokCount
+        let ltA: usize = cEnd
+        let scanA = cn.firstTok
+        while scanA < cEnd && scanA < c.toks.len {
+            if tokIs(c.src, c.toks, scanA, "<") {
+                ltA = scanA
+                break
+            }
+            scanA += 1
+        }
+        if ltA >= cEnd {
+            return
+        }
+        let posL = List<usize>.withCapacity(1)
+        defer {
+            (move posL).free()
+        }
+        posL.push(ltA + 1)
+        let carryL = List<usize>.withCapacity(1)
+        defer {
+            (move carryL).free()
+        }
+        carryL.push(0)
+        const tyA = resolveAssertTyCursor(inout prog, inout interner, inout c, inout posL, inout carryL, cEnd)
+        if tyA == TY_NONE || tyA == TY_UNKNOWN {
+            return
+        }
+        const pnA = prog.pool.get(tyA)
+        if pnA.kind == .TypeParam {
+            prog.assertItems.push(c.itemIdx)
+            prog.assertPreds.push(predA.toU8())
+            prog.assertNegs.push(negated)
+            prog.assertParams.push(pnA.data)
+            prog.assertMsgs.push(msgSym)
+            return
+        }
+        if tyContainsTypeParam(prog, tyA, 0) {
+            return
+        }
+        let vA = evalAssertPred(prog, predA.toU8(), tyA, c.destroySym)
+        if negated {
+            vA = !vA
+        }
+        if !vA {
+            emitTok(inout c, .TypeMismatch, nameSymA, at)
+        }
+        return
+    }
+    if nd.kind == NodeKind.IdentExpr || nd.kind == NodeKind.LiteralExpr {
+        if tokIs(c.src, c.toks, nd.firstTok, "true") {
+            if negated {
+                emitTok(inout c, .TypeMismatch, msgSym, at)
+            }
+        } else if tokIs(c.src, c.toks, nd.firstTok, "false") {
+            if !negated {
+                emitTok(inout c, .TypeMismatch, msgSym, at)
+            }
+        }
+        return
+    }
+}
+
 export func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -231,6 +510,164 @@ export func walkCallNode(
     // Sprint 55 (Yasa 7): dbg(...) stays effect-free for pure functions; the
     // forbids { Observability } rejection lives in fxWalkBody (sema.effects),
     // keeping this hot call walk free of extra branches.
+    // Sprint 59: staticAssert(cond, msg) — walk args for side
+    // diagnostics, then register/evaluate the condition.
+    if callee.member == 0 && calleeName == "staticAssert" {
+        let condNodeId: u32 = NO_NODE
+        let msgSymA: u32 = callee.sym
+        let aIdxSA: usize = 0
+        if argListId != NO_NODE {
+            let curSA = firstChildOf(c.nodes, argListId)
+            while curSA != NO_NODE {
+                let vSA = argValueOf(c.nodes, curSA)
+                if aIdxSA == 0 {
+                    condNodeId = vSA
+                }
+                if aIdxSA == 1 && vSA.toUsize() < c.nodes.len {
+                    const mnSA = c.nodes[vSA.toUsize()]
+                    if mnSA.tokCount > 0 && mnSA.firstTok < c.toks.len {
+                        msgSymA = interner.intern(tokText(c.src, c.toks[mnSA.firstTok]))
+                    }
+                }
+                if vSA != NO_NODE {
+                    let _discard = hook.walk(inout prog, inout interner, inout c, vSA, inout hook)
+                }
+                aIdxSA += 1
+                curSA = nextSiblingOf(c.nodes, curSA)
+            }
+        }
+        if condNodeId != NO_NODE {
+            parseAssertCond(inout prog, inout interner, inout c, condNodeId, false, msgSymA, at)
+        }
+        let rSA = blankE()
+        rSA.ty = TY_VOID
+        return rSA
+    }
+    // Sprint 59: record concrete free-generic instantiations for
+    // the staticAssert post-pass (explicit type arguments only).
+    // Sprint 59 fix: record unconditionally — the callee's module
+    // may not have been body-walked yet (entry module first), so
+    // gating on already-registered asserts misses cross-module
+    // instantiations; evalStaticAsserts filters by owner anyway.
+    if callee.member == 0 && itemIdx != NO_ITEM && prog.items.asSlice()[itemIdx.toUsize()].genericCount > 0 && prog.items.asSlice()[itemIdx.toUsize()].ownerItemIdx == NO_ITEM {
+        if argListId != NO_NODE {
+            let calleeNodeF: u32 = NO_NODE
+            for niF in 0..c.nodes.len {
+                if c.nodes[niF].kind == NodeKind.CallExpr {
+                    const fcF = firstChildOf(c.nodes, niF.toU32())
+                    if fcF != NO_NODE && nextSiblingOf(c.nodes, fcF) == argListId {
+                        calleeNodeF = fcF
+                    }
+                }
+            }
+            if calleeNodeF != NO_NODE {
+                const cnF = c.nodes[calleeNodeF.toUsize()]
+                const cEndF = cnF.firstTok + cnF.tokCount
+                let ltF: usize = cEndF
+                let scanF = cnF.firstTok
+                while scanF < cEndF && scanF < c.toks.len {
+                    if tokIs(c.src, c.toks, scanF, "<") {
+                        ltF = scanF
+                        break
+                    }
+                    scanF += 1
+                }
+                if ltF < cEndF {
+                    let posF = List<usize>.withCapacity(1)
+                    defer {
+                        (move posF).free()
+                    }
+                    posF.push(ltF + 1)
+                    let carryF = List<usize>.withCapacity(1)
+                    defer {
+                        (move carryF).free()
+                    }
+                    carryF.push(0)
+                    let argsF = List<TyId>.new()
+                    defer {
+                        (move argsF).free()
+                    }
+                    while true {
+                        if carryF.asSlice()[0] > 0 {
+                            let _ = carryF.set(0, carryF.asSlice()[0] - 1)
+                            break
+                        }
+                        let ppF: usize = posF.asSlice()[0]
+                        skipTrivia(c.toks, inout ppF)
+                        if ppF >= cEndF || ppF >= c.toks.len {
+                            let _ = posF.set(0, ppF)
+                            break
+                        }
+                        if tokIs(c.src, c.toks, ppF, ">") {
+                            let _ = posF.set(0, ppF + 1)
+                            break
+                        }
+                        if tokIs(c.src, c.toks, ppF, ">>") {
+                            let _ = posF.set(0, ppF + 1)
+                            let _ = carryF.set(0, carryF.asSlice()[0] + 1)
+                            break
+                        }
+                        const atyF = resolveAssertTyCursor(inout prog, inout interner, inout c, inout posF, inout carryF, cEndF)
+                        argsF.push(atyF)
+                        if carryF.asSlice()[0] > 0 {
+                            let _ = carryF.set(0, carryF.asSlice()[0] - 1)
+                            break
+                        }
+                        let pcF: usize = posF.asSlice()[0]
+                        skipTrivia(c.toks, inout pcF)
+                        if tokIs(c.src, c.toks, pcF, ",") {
+                            let _ = posF.set(0, pcF + 1)
+                            continue
+                        }
+                        if tokIs(c.src, c.toks, pcF, ">") {
+                            let _ = posF.set(0, pcF + 1)
+                            break
+                        }
+                        if tokIs(c.src, c.toks, pcF, ">>") {
+                            let _ = posF.set(0, pcF + 1)
+                            let _ = carryF.set(0, carryF.asSlice()[0] + 1)
+                            break
+                        }
+                        let _ = posF.set(0, pcF)
+                        break
+                    }
+                    if argsF.len() > 0 {
+                        prog.instOwners.push(itemIdx)
+                        prog.instKinds.push(1)
+                        prog.instArgStart.push(prog.instArgs.len())
+                        prog.instArgCount.push(argsF.len())
+                        for giF in 0..argsF.len() {
+                            prog.instArgs.push(argsF.asSlice()[giF])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sprint 59: record concrete method instantiations for
+    // staticAssert post-pass evaluation (unconditional; see the
+    // free-function site above for the ordering rationale). The
+    // receiver GenericApp comes from the receiver local slot:
+    // `callee.ty` carries the method signature, not the receiver.
+    if callee.member != 0 && itemIdx != NO_ITEM {
+        let recvTyM = callee.ty
+        if callee.sym != 0 {
+            const slotM = findLocal(c, callee.sym)
+            if slotM >= 0 && slotM < c.localTop {
+                recvTyM = c.locals.asSlice()[slotM].tyId
+            }
+        }
+        if recvTyM != TY_NONE && kindOf(c, recvTyM) == .GenericApp {
+            const argcM = prog.pool.genericArgCount(recvTyM)
+            prog.instOwners.push(itemIdx)
+            prog.instKinds.push(1)
+            prog.instArgStart.push(prog.instArgs.len())
+            prog.instArgCount.push(argcM)
+            for giM in 0..argcM {
+                prog.instArgs.push(prog.pool.genericArgAt(recvTyM, giM))
+            }
+        }
+    }
     let orderingMissing = syncChecksAtCall(inout prog, inout interner, inout c, callee, itemIdx, argListId, at)
     // Sprint 56 perf: one struct list instead of four parallel lists for
     // value arguments, and one for inout arguments (each List.new heap-alloc
