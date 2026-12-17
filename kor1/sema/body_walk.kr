@@ -1,0 +1,307 @@
+@profile(.native)
+module sema.body_walk
+
+import hir.types { FN_ITER, HirItemKind }
+import sema.effects { CH_ALLOC }
+import sema.bctx {
+    BCtx,
+    DEF_NORMAL,
+    EInfo,
+    NO_ITEM,
+    Provenance,
+    SP_VARIANT,
+    SRes,
+    allInitFieldsReady,
+    isLinearTy,
+    poolGet
+}
+import sema.bctx_types {
+    blankE,
+    compat,
+    emitTok,
+    emptyPat,
+    enumVariantIndexOf,
+    enumVariantPayloadTy,
+    isVague,
+    kindOf
+}
+import sema.bctx_walk { scanPattern, strLike }
+import sema.bctx_preds {
+    fieldTyByName,
+    findLocal,
+    isMoveOnlyTy,
+    isPinnedTy,
+    isPtrTy,
+    isSlicey,
+    nodeEnd,
+    noteConsume
+}
+import sema.model { SemaProgram, isSubclassOf }
+import sema.ty {
+    TY_NONE,
+    TY_UNKNOWN,
+    TY_VOID,
+    TyId,
+    TyKind
+}
+import std.interner { Interner }
+import std.list { List }
+import std.str { strEq }
+import syntax.kind { NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import sema.body_hook { ExprWalkHook }
+import sema.body_base { bindPatFieldName, checkPolyCoerceAt, checkPolyForbidAt }
+import sema.effect_audit { exprRootsSym, firstSigTok }
+import sema.body_expr { structItemOfTy }
+
+
+export func walkReturnNode(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    stmtId: u32,
+    inout hook: poly<ExprWalkHook>): SRes ! Alloc {
+    const kwIdx = c.nodes[stmtId.toUsize()].firstTok
+    if c.deferMode != DEF_NORMAL {
+        emitTok(inout c, .ControlFlowEscapesDefer, 0, kwIdx)
+    }
+    const exprId = firstChildOf(c.nodes, stmtId)
+    let hasVal = false
+    if c.inInit && !allInitFieldsReady(c) {
+        emitTok(inout c, .UseBeforeInitComplete, 0, kwIdx)
+    }
+    if exprId != NO_NODE {
+        hasVal = true
+        if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].fnFlags & FN_ITER) != 0 {
+            emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        }
+        const v = hook.walk(inout prog, inout interner, inout c, exprId, inout hook)
+        if c.fnRetTy != TY_NONE && kindOf(c, c.fnRetTy) == TyKind.Poly {
+            checkPolyForbidAt(inout prog, inout interner, inout c, c.fnRetTy, v.ty, kwIdx)
+            checkPolyCoerceAt(inout prog, inout interner, inout c, c.fnRetTy, v.ty, kwIdx)
+        }
+        // Sprint 47: a pointer/slice/str tied to the enclosing with-alloc
+        // arena cannot escape the block (E0365); copy into an outer
+        // allocator instead.
+        if c.withStack.len() > 0 && (kindOf(c, v.ty) == .Ptr || kindOf(c, v.ty) == .Slice || kindOf(c, v.ty) == .Str || strLike(c, v.ty)) {
+            let esc = false
+            for wi in 0..c.withStack.len() {
+                const scE = c.withStack.asSlice()[wi]
+                if scE.channel == CH_ALLOC {
+                    if v.sym == scE.bindSym || v.sym == scE.handlerSym {
+                        esc = true
+                    }
+                    if exprRootsSym(c, exprId, scE.bindSym) || exprRootsSym(c, exprId, scE.handlerSym) {
+                        esc = true
+                    }
+                    for ri in 0..c.regionSyms.len() {
+                        if ri >= scE.regionBase && c.regionSyms.asSlice()[ri] == v.sym {
+                            esc = true
+                        }
+                    }
+                }
+            }
+            if esc {
+                emitTok(inout c, .RegionEscapeViolation, v.sym, kwIdx)
+            }
+        }
+        if c.fnRetTy == TY_UNKNOWN {
+            c.fnRetTy = v.ty
+        }
+        if kindOf(c, v.ty) == TyKind.Closure {
+            // Sprint 51: a closure value carries its captured environment in
+            // the defining frame's stack storage, so returning it escapes the
+            // scope (E0315) even when captures were copied by value.
+            emitTok(inout c, .ScopedClosureEscape, v.sym, kwIdx)
+        }
+        if isPinnedTy(c, v.ty) {
+            emitTok(inout c, .MoveOfPinnedClass, v.sym, kwIdx)
+        }
+        if v.fallible {
+            emitTok(inout c, .UnhandledErrorCall, 0, kwIdx)
+        }
+        if c.fnRetTy != TY_VOID {
+            let sliceBadR: bool = false
+            if kindOf(c, c.fnRetTy) == .Aggregate && kindOf(c, v.ty) == .Aggregate {
+                let eItR = poolGet(c, c.fnRetTy).data
+                let aItR = poolGet(c, v.ty).data
+                if eItR != aItR && eItR.toUsize() < c.items.len && aItR.toUsize() < c.items.len {
+                    let eItmR = c.items[eItR.toUsize()]
+                    let aItmR = c.items[aItR.toUsize()]
+                    if eItmR.kind == aItmR.kind && (eItmR.kind == HirItemKind.Class || eItmR.kind == HirItemKind.LinearClass) && isSubclassOf(prog, aItR, eItR) {
+                        sliceBadR = true
+                    }
+                }
+            }
+            if kindOf(c, c.fnRetTy) == TyKind.FnType && kindOf(c, v.ty) == TyKind.Closure {
+                // Scoped-escape check above is the only diagnostic for this shape.
+            } else if sliceBadR {
+                emitTok(inout c, .ImplicitCopyOfMoveOnly, 0, kwIdx)
+            } else if !compat(inout prog, c, c.fnRetTy, v.ty) {
+                emitTok(inout c, .TypeMismatch, 0, kwIdx)
+            }
+            const valueTy = isSlicey(c, v.ty) || isPtrTy(c, v.ty) || strLike(c, v.ty)
+            if valueTy && v.prov == .Local && !isVague(c, c.fnRetTy) {
+                emitTok(inout c, .SliceEscape, 0, kwIdx)
+            }
+        }
+        if v.bare {
+            const slot = findLocal(c, v.sym)
+            let skipConsume = false
+            if c.capCloId != 0xFFFFFFFF && c.capBarrier >= 0 && slot.toI32() < c.capBarrier {
+                skipConsume = true
+            }
+            if !skipConsume {
+                noteConsume(inout c, slot)
+            }
+        }
+    }
+    if !hasVal && c.fnRetTy != TY_VOID && c.fnRetTy != TY_UNKNOWN {
+        let iterBareOk = false
+        if c.capCloId == 0xFFFFFFFF && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len && (c.items[c.itemIdx.toUsize()].fnFlags & FN_ITER) != 0 {
+            iterBareOk = true
+        }
+        if !iterBareOk {
+            emitTok(inout c, .TypeMismatch, 0, kwIdx)
+        }
+    }
+    return SRes { ty: TY_NONE, diverges: true }
+}
+
+export func walkStructPatNode(
+    inout c: BCtx,
+    inout interner: Interner,
+    patId: u32,
+    itemIdx: u32,
+    swMode: u32,
+    scrutMoved: bool,
+    prov: Provenance,
+    atTok: usize
+): bool ! Alloc {
+    let allCover = true
+    let fieldId = firstChildOf(c.nodes, patId)
+    while fieldId != NO_NODE {
+        let fk = c.nodes[fieldId.toUsize()].kind
+        if fk == NodeKind.StructPatField {
+            let fnode = c.nodes[fieldId.toUsize()]
+            let nameTok = firstSigTok(c, fnode.firstTok, nodeEnd(fnode))
+            let nameSym: u32 = 0
+            if nameTok < c.toks.len {
+                nameSym = c.toks[nameTok].sym
+            }
+            let fTy = fieldTyByName(c, itemIdx, nameSym)
+            if fTy == TY_UNKNOWN && itemIdx != NO_ITEM && nameSym != 0 {
+                emitTok(inout c, .TypeMismatch, nameSym, nameTok)
+            }
+            let subId = firstChildOf(c.nodes, fieldId)
+            let cov = walkStructPatSub(inout c, inout interner, subId, nameSym, fTy, swMode, scrutMoved, prov, atTok)
+            if !cov {
+                allCover = false
+            }
+        }
+        fieldId = nextSiblingOf(c.nodes, fieldId)
+    }
+    return allCover
+}
+
+export func walkStructPatSub(
+    inout c: BCtx,
+    inout interner: Interner,
+    subId: u32,
+    fieldSym: u32,
+    fTy: TyId,
+    swMode: u32,
+    scrutMoved: bool,
+    prov: Provenance,
+    atTok: usize
+): bool ! Alloc {
+    if subId == NO_NODE {
+        bindPatFieldName(inout c, fieldSym, fTy, swMode, prov, c.toks[atTok].start)
+        return true
+    }
+    let sk = c.nodes[subId.toUsize()].kind
+    if sk == NodeKind.WildcardPattern {
+        return true
+    }
+    if sk == NodeKind.IdentPattern {
+        let nt = firstSigTok(c, c.nodes[subId.toUsize()].firstTok, nodeEnd(c.nodes[subId.toUsize()]))
+        if nt < c.toks.len {
+            let sym2 = c.toks[nt].sym
+            if !strEq(interner.resolve(sym2), "_") {
+                bindPatFieldName(inout c, sym2, fTy, swMode, prov, c.toks[nt].start)
+            }
+        }
+        return true
+    }
+    if sk == NodeKind.BindingPattern {
+        let nt2 = firstSigTok(c, c.nodes[subId.toUsize()].firstTok, nodeEnd(c.nodes[subId.toUsize()]))
+        if nt2 < c.toks.len {
+            bindPatFieldName(inout c, c.toks[nt2].sym, fTy, swMode, prov, c.toks[nt2].start)
+        }
+        let innerId = firstChildOf(c.nodes, subId)
+        if innerId != NO_NODE {
+            return walkStructPatSub(inout c, inout interner, innerId, fieldSym, fTy, swMode, scrutMoved, prov, atTok)
+        }
+        return true
+    }
+    if sk == NodeKind.StructPattern {
+        let nestedItem = structItemOfTy(c, fTy)
+        return walkStructPatNode(inout c, inout interner, subId, nestedItem, swMode, scrutMoved, prov, atTok)
+    }
+    if sk == NodeKind.VariantPattern {
+        let binds2 = List<u32>.new()
+        defer {
+            (move binds2).free()
+        }
+        let ps2 = emptyPat()
+        let savedEnd2 = c.endTok
+        c.endTok = nodeEnd(c.nodes[subId.toUsize()])
+        let ppos2 = c.nodes[subId.toUsize()].firstTok
+        scanPattern(inout c, inout ppos2, inout ps2, inout binds2)
+        c.endTok = savedEnd2
+        if ps2.kind == SP_VARIANT {
+            let enumItem2 = structItemOfTy(c, fTy)
+            if enumItem2 != NO_ITEM {
+                let vi2 = enumVariantIndexOf(c, enumItem2, ps2.variantSym)
+                if vi2 != NO_ITEM {
+                    for bi in 0..ps2.bindCount.toUsize() {
+                        let at2 = ps2.bindStart.toUsize() + bi
+                        if at2 >= binds2.len() {
+                            break
+                        }
+                        let bindSym2 = binds2.asSlice()[at2]
+                        let discarded2 = strEq(interner.resolve(bindSym2), "_")
+                        let fldTy2 = enumVariantPayloadTy(c, enumItem2, vi2, bi.toU32())
+                        if fldTy2 == TY_NONE || fldTy2 == TY_UNKNOWN {
+                            continue
+                        }
+                        if discarded2 && isLinearTy(c, fldTy2) {
+                            emitTok(inout c, .LinearLeak, bindSym2, atTok)
+                        }
+                        if !discarded2 && !scrutMoved && isMoveOnlyTy(c, fldTy2) {
+                            emitTok(inout c, .ImplicitCopyOfMoveOnly, bindSym2, atTok)
+                        }
+                        if !discarded2 {
+                            bindPatFieldName(inout c, bindSym2, fldTy2, swMode, prov, c.toks[atTok].start)
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    return false
+}
+
+export func walkWithBindingExpr(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    bindId: u32,
+    inout hook: poly<ExprWalkHook>): EInfo ! Alloc {
+    const exprId = firstChildOf(c.nodes, bindId)
+    if exprId == NO_NODE {
+        return blankE()
+    }
+    return hook.walk(inout prog, inout interner, inout c, exprId, inout hook)
+}
