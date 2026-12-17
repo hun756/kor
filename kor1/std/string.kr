@@ -1,9 +1,10 @@
-@profile(.native)
+@profile(.portable)
 module std.string
 
 import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
 import std.str { Str, strEq }
 import std.fmt { Writer }
+import std.alloc { AllocErr, ISIZE_MAX, trapAllocErr }
 
 // Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
 // bytes [0..16] hold short content inline; when the string outgrows the
@@ -27,7 +28,7 @@ export class String {
         return String { buf: [0; 16], len: 0, cap: SSO_CAP }
     }
 
-    export static func withCapacity(cap: u32): String ! Alloc {
+    export static func withCapacity(cap: u32): String uses { Alloc.Heap } {
         let out = String.new()
         if cap > SSO_CAP {
             out.growTo(cap)
@@ -35,7 +36,7 @@ export class String {
         return out
     }
 
-    export static func fromStr(s: Str): String ! Alloc {
+    export static func fromStr(s: Str): String uses { Alloc.Heap } {
         let out = String.new()
         out.appendBytes(s)
         return out
@@ -98,12 +99,21 @@ export class String {
         this.len = 0
     }
 
-    inout func growTo(need: u32) ! Alloc {
+    inout func growTo(need: u32) uses { Alloc.Heap } {
         if need <= this.cap {
             return
         }
+        if need.toUsize() > ISIZE_MAX {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         let newCap = if this.cap < HEAP_MIN_CAP { HEAP_MIN_CAP } else { this.cap * 2 }
+        if newCap < this.cap {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         while newCap < need {
+            if newCap > 0xFFFFFFFF / 2 {
+                trapAllocErr(AllocErr.CapacityOverflow)
+            }
             newCap *= 2
         }
         if this.cap <= SSO_CAP {
@@ -111,8 +121,9 @@ export class String {
                 kor_rt_alloc(newCap.toUsize(), PTR_ALIGN)
             }
             for i in 0..this.len.toUsize() {
+                let b: u8 = this.buf[i]
                 raw {
-                    ptrWrite(ptrAdd(rawNew, i), this.buf[i])
+                    ptrWrite(ptrAdd(rawNew, i), b)
                 }
             }
             this.storeHeapPtr(rawNew)
@@ -126,7 +137,7 @@ export class String {
         this.cap = newCap
     }
 
-    export inout func appendByte(b: u8) ! Alloc {
+    export inout func appendByte(b: u8) uses { Alloc.Heap } {
         if this.len == this.cap {
             this.growTo(this.len + 1)
         }
@@ -142,8 +153,11 @@ export class String {
         this.len += 1
     }
 
-    export inout func appendBytes(s: Str) ! Alloc {
+    export inout func appendBytes(s: Str) uses { Alloc.Heap } {
         let need = this.len + s.len.toU32()
+        if need < this.len {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
         if need > this.cap {
             this.growTo(need)
         }
@@ -152,7 +166,43 @@ export class String {
         }
     }
 
-    export inout func writeBytes(bytes: u8[]) ! Alloc {
+    export inout func reserveExact(need: usize) uses { Alloc.Heap } {
+        if need > 0xFFFFFFFF {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        if need > this.cap.toUsize() {
+            this.growTo(need.toU32())
+        }
+    }
+
+    export inout func shrinkToFit() uses { Alloc.Heap } {
+        if this.cap <= SSO_CAP {
+            return
+        }
+        if this.len <= SSO_CAP {
+            let hp = this.heapPtr()
+            for i in 0..this.len.toUsize() {
+                let b: u8 = raw { ptrRead(ptrAdd(hp, i)) }
+                this.buf[i] = b
+            }
+            raw {
+                kor_rt_free(hp, this.cap.toUsize(), PTR_ALIGN)
+            }
+            this.cap = SSO_CAP
+            return
+        }
+        if this.cap <= this.len {
+            return
+        }
+        let hp = this.heapPtr()
+        let moved = raw {
+            kor_rt_realloc(hp, this.cap.toUsize(), this.len.toUsize(), PTR_ALIGN)
+        }
+        this.storeHeapPtr(moved)
+        this.cap = this.len
+    }
+
+    export inout func writeBytes(bytes: u8[]) uses { Alloc.Heap } {
         this.appendBytes(bytes)
     }
 

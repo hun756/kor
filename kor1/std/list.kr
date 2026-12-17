@@ -1,202 +1,231 @@
-@profile(.native)
+@profile(.portable)
 module std.list
 
-import sys.rt { kor_rt_alloc, kor_rt_memset, kor_rt_realloc, kor_rt_free }
-import std.arena { Arena }
+import sys.rt { kor_rt_alloc, kor_rt_memset, kor_rt_memmove, kor_rt_free }
+import std.arena { Arena, checkedAlignUp }
+import std.alloc {
+    AllocErr,
+    MemLayout,
+    IAllocator,
+    HeapAlloc,
+    ArenaAlloc,
+    arenaBump,
+    checkedBytes,
+    ISIZE_MAX,
+    calcAmortizedCap,
+    trapAllocErr,
+    trapBounds
+}
+import std.list_sort { sortList, sortListPoly, ICmp }
+
+// Sprint 58 (v0.1.3): production List rebuilt on the shared checked
+// allocator policy (std.alloc). Invariants: an empty or zero-sized
+// element list carries a non-null aligned sentinel pointer (never
+// null), every byte count is proven against the ISIZE_MAX ceiling
+// before it reaches the allocator, hot operations are single-branch
+// always-inline paths, and growth/failure handling lives in cold
+// never-inline helpers. Owning elements are destroyed LIFO through
+// `dropRange` (a compile-time no-op for POD types).
 
 export meta const UNMANAGED_INIT_CAP: usize = 4
 
-export class List<T> {
-    // Sprint 56 perf: exported storage fields let compiler hot paths append
-    // directly after a capacity guard instead of a push() call per node.
+export meta const POLY_LIST_INIT_CAP: usize = 4
+
+// LIFO destruction of `n` elements starting at `ptr`. The
+// `needsDrop<T>()` guard is compile-time: POD element types emit
+// zero instructions here.
+export interface IPred<T> {
+    export func test(v: T): bool
+}
+
+export interface ISame<T> {
+    export func same(a: T, b: T): bool
+}
+
+export func dropRange<T>(ptr: T*, n: usize) {
+    if !needsDrop<T>() {
+        return
+    }
+    let i: usize = n
+    while i > 0 {
+        i -= 1
+        raw {
+            dropInPlace<T>(ptrAdd(ptr, i))
+        }
+    }
+}
+
+// The uninitialised tail of a list: `ptr` is writable spare capacity
+// and `len` its element count. Fill it with raw writes, then publish
+// the written prefix with `List.assumeInitAdvance`.
+export struct UninitSlice<T> {
+    private buf: T*
+    private n: usize
+
+    @inline(.always)
+    export func ptr(): T* => this.buf
+
+    @inline(.always)
+    export func len(): usize => this.n
+}
+
+// Ownership bundle returned by `List.intoRawParts`.
+export struct RawParts<T> {
     export ptr: T*
     export count: usize
     export cap: usize
-    export static func new(): List<T> {
-        const ptr = raw {
-            ptrNull<T>()
+    export alloc: HeapAlloc
+}
+
+// RAII range drain produced by `List.drain`. Yields removed elements
+// from either end; elements not consumed by the time the drain is
+// dropped are destroyed LIFO and the drain buffer is returned to
+// its allocator.
+export class Drain<T> {
+    private buf: T*
+    private cap: usize
+    private front: usize
+    private back: usize
+
+    @inline(.always)
+    export func remaining(): usize => this.back - this.front
+
+    export inout func next(): T? {
+        if this.front >= this.back {
+            return null
         }
-        return List<T> { ptr, count: 0, cap: 0 }
+        const v: T = raw { ptrRead(ptrAdd(this.buf, this.front)) }
+        this.front += 1
+        return v
     }
-    export static func withCapacity(cap: usize): List<T> ! Alloc {
+
+    export inout func nextBack(): T? {
+        if this.front >= this.back {
+            return null
+        }
+        this.back -= 1
+        return raw { ptrRead(ptrAdd(this.buf, this.back)) }
+    }
+
+    destroy {
+        if needsDrop<T>() {
+            let i: usize = this.back
+            while i > this.front {
+                i -= 1
+                raw {
+                    dropInPlace<T>(ptrAdd(this.buf, i))
+                }
+            }
+        }
+        if this.cap > 0 {
+            raw {
+                kor_rt_free(ptrCast<u8>(this.buf), this.cap * sizeOf<T>(), alignOf<T>())
+            }
+        }
+    }
+}
+
+export class List<T> {
+    private ptr: T*
+    private count: usize
+    private cap: usize
+    private alloc: HeapAlloc
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
+
+    export static func new(): List<T> {
+        return List<T> { ptr: List<T>.sentinel(), count: 0, cap: 0, alloc: HeapAlloc {} }
+    }
+
+    export static func tryWithCapacity(cap: usize): List<T> ! AllocErr uses { Alloc.Heap } {
         if cap == 0 {
             return List<T>.new()
         }
-        const rawPtr = raw {
-            kor_rt_alloc(cap * sizeOf<T>(), alignOf<T>())
-        }
-        const ptr = raw {
-            ptrCast<T>(rawPtr)
-        }
-        return List<T> { ptr, count: 0, cap }
+        const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
+        let al = HeapAlloc {}
+        const rawPtr = try al.allocate(layout)
+        const p = raw { ptrCast<T>(rawPtr) }
+        return List<T> { ptr: p, count: 0, cap: cap, alloc: HeapAlloc {} }
     }
+
+    export static func withCapacity(cap: usize): List<T> uses { Alloc.Heap } {
+        if cap == 0 {
+            return List<T>.new()
+        }
+        if sizeOf<T>() > 0 && cap > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        const rawPtr = raw { kor_rt_alloc(cap * sizeOf<T>(), alignOf<T>()) }
+        if raw { ptrIsNull(rawPtr) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const p = raw { ptrCast<T>(rawPtr) }
+        return List<T> { ptr: p, count: 0, cap: cap, alloc: HeapAlloc {} }
+    }
+
+    @inline(.always)
     export func len(): usize => this.count
-    // Sprint 39: bulk-fill the first `n` slots with a byte pattern
-    // (0x00 or 0xFF for integer lists), growing capacity as needed.
-    // Replaces per-element push loops in arena zeroing.
-    export inout func fillBytes(n: usize, byte: u8) ! Alloc {
-        if n > this.cap {
-            let es = sizeOf<T>()
-            let ea = alignOf<T>()
-            let nextPtr = raw {
-                const rawNew = kor_rt_realloc(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * es,
-                    n * es,
-                    ea
-                )
-                ptrCast<T>(rawNew)
-            }
-            this.ptr = nextPtr
-            this.cap = n
-        }
-        if n > 0 {
-            raw {
-                kor_rt_memset(ptrCast<u8>(this.ptr), byte.toI32(), n * sizeOf<T>())
-            }
-        }
-        this.count = n
-    }
-    // Sprint 50: bulk append/copy without a per-element method call.
-    export inout func appendSlice(src: T[]) ! Alloc {
-        const n = src.len
-        if n == 0 {
-            return
-        }
-        const need = this.count + n
-        if need > this.cap {
-            let newCap: usize = if this.cap == 0 {
-                4
-            } else {
-                this.cap
-            }
-            while newCap < need {
-                newCap = newCap * 2
-            }
-            const es = sizeOf<T>()
-            const ea = alignOf<T>()
-            const nextPtr = raw {
-                const rawNew = kor_rt_realloc(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * es,
-                    newCap * es,
-                    ea
-                )
-                ptrCast<T>(rawNew)
-            }
-            this.ptr = nextPtr
-            this.cap = newCap
-        }
-        const base = this.count
-        let i: usize = 0
-        if sizeOf<T>() == 1 && base % 8 == 0 {
-            const full = n - (n % 8)
-            while i < full {
-                const v = raw {
-                    ptrRead(ptrCast<u64>(ptrAdd(src.ptr, i)))
-                }
-                raw {
-                    ptrWrite(ptrCast<u64>(ptrAdd(this.ptr, base + i)), v)
-                }
-                i += 8
-            }
-        }
-        while i < n {
-            raw {
-                ptrWrite(ptrAdd(this.ptr, base + i), src[i])
-            }
-            i += 1
-        }
-        this.count = need
-    }
-    export inout func copyFromSlice(at: usize, src: T[]) ! Alloc {
-        const n = src.len
-        if at + n > this.cap {
-            return
-        }
-        let i: usize = 0
-        if sizeOf<T>() == 1 && at % 8 == 0 {
-            const full = n - (n % 8)
-            while i < full {
-                const v = raw {
-                    ptrRead(ptrCast<u64>(ptrAdd(src.ptr, i)))
-                }
-                raw {
-                    ptrWrite(ptrCast<u64>(ptrAdd(this.ptr, at + i)), v)
-                }
-                i += 8
-            }
-        }
-        while i < n {
-            raw {
-                ptrWrite(ptrAdd(this.ptr, at + i), src[i])
-            }
-            i += 1
-        }
-    }
-    export inout func clear() {
-        this.count = 0
-    }
-    export inout func truncate(count: usize) {
-        if count < this.count {
-            this.count = count
-        }
-    }
-    // Sprint 56: grow capacity to at least n without changing count, so hot
-    // copy loops can push without repeated realloc/memcpy growth.
-    export inout func reserve(n: usize) ! Alloc {
-        if n <= this.cap {
-            return
-        }
-        const es = sizeOf<T>()
-        const ea = alignOf<T>()
-        const nextPtr = raw {
-            const rawNew = kor_rt_realloc(
-                ptrCast<u8>(this.ptr),
-                this.cap * es,
-                n * es,
-                ea
-            )
-            ptrCast<T>(rawNew)
-        }
-        this.ptr = nextPtr
-        this.cap = n
-    }
-    export inout func push(val: T) ! Alloc {
-        if this.count == this.cap {
-            const newCap: usize = if this.cap == 0 {
-                4
-            } else {
-                this.cap * 2
-            }
-            const es = sizeOf<T>()
-            const ea = alignOf<T>()
-            const nextPtr = raw {
-                const rawNew = kor_rt_realloc(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * es,
-                    newCap * es,
-                    ea
-                )
-                ptrCast<T>(rawNew)
-            }
-            this.ptr = nextPtr
-            this.cap = newCap
-        }
-        raw {
-            ptrWrite(ptrAdd(this.ptr, this.count), val)
-        }
-        this.count += 1
-    }
+
+    @inline(.always)
+    export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.count) }
+
+    // Mutable storage pointer for raw kernels that address the
+    // buffer directly (stack arrays, region tables). Prefer
+    // asSlice/spareCapacity at ordinary call sites.
+    @inline(.always)
+    export func bufPtr(): T* => this.ptr
+
+    @inline(.always)
     export func get(idx: usize): T? {
         if idx >= this.count {
             return null
         }
-        return raw {
-            ptrRead(ptrAdd(this.ptr, idx))
-        }
+        return raw { ptrRead(ptrAdd(this.ptr, idx)) }
     }
+
+    @inline(.always)
+    export func first(): T? {
+        if this.count == 0 {
+            return null
+        }
+        return raw { ptrRead(this.ptr) }
+    }
+
+    @inline(.always)
+    export func last(): T? {
+        if this.count == 0 {
+            return null
+        }
+        return raw { ptrRead(ptrAdd(this.ptr, this.count - 1)) }
+    }
+
     export inout func set(idx: usize, val: T): bool {
+        if idx >= this.count {
+            return false
+        }
+        if needsDrop<T>() {
+            raw {
+                dropInPlace<T>(ptrAdd(this.ptr, idx))
+            }
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, idx), val)
+        }
+        return true
+    }
+
+    // Overwrite without destroying the previous occupant. For
+    // seeded-slot initialization where the previous bits are a
+    // shallow placeholder copy, never a real owned value.
+    export inout func writeRaw(idx: usize, val: T): bool {
         if idx >= this.count {
             return false
         }
@@ -205,43 +234,432 @@ export class List<T> {
         }
         return true
     }
-    export func asSlice(): T[] => raw {
-        ptrSlice<T>(this.ptr, this.count)
+
+    export inout func tryGrowExact(newCap: usize) ! AllocErr uses { Alloc.Heap } {
+        if newCap <= this.cap {
+            return
+        }
+        const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
+        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = newCap
     }
-    destroy {
-        // Real free, replacing the gen6 leak bridge. The count<=cap check is
-        // the List invariant every constructor maintains; it also makes a
-        // stale-copy drop (a struct image whose count/cap no longer describe
-        // a live allocation) a no-op instead of a mismatched-layout free.
-        if this.cap > 0 && this.count <= this.cap {
+
+    export inout func tryGrowToNeed(need: usize) ! AllocErr uses { Alloc.Heap } {
+        if need <= this.cap {
+            return
+        }
+        const newCap = try calcAmortizedCap(this.cap, need, sizeOf<T>())
+        this.tryGrowExact(newCap)
+    }
+
+    @cold @inline(.never)
+    export inout func growSlow() uses { Alloc.Heap } {
+        this.tryGrowToNeed(this.count + 1) catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export inout func push(val: T) uses { Alloc.Heap } {
+        if this.count == this.cap {
+            this.growSlow()
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), val)
+        }
+        this.count += 1
+    }
+
+    @inline(.always)
+    export inout func pushMove(move val: T) uses { Alloc.Heap } {
+        if this.count == this.cap {
+            this.growSlow()
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), move val)
+        }
+        this.count += 1
+    }
+
+    export inout func tryPush(val: T) ! AllocErr uses { Alloc.Heap } {
+        this.tryGrowToNeed(this.count + 1)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), val)
+        }
+        this.count += 1
+    }
+
+    export inout func tryPushMove(move val: T) ! AllocErr uses { Alloc.Heap } {
+        this.tryGrowToNeed(this.count + 1)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), move val)
+        }
+        this.count += 1
+    }
+
+    @inline(.always)
+    export inout func pop(): T? {
+        if this.count == 0 {
+            return null
+        }
+        this.count -= 1
+        return raw { ptrRead(ptrAdd(this.ptr, this.count)) }
+    }
+
+    export inout func swapRemove(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        const removed: T = raw { ptrRead(ptrAdd(this.ptr, idx)) }
+        this.count -= 1
+        if idx != this.count {
+            const last: T = raw { ptrRead(ptrAdd(this.ptr, this.count)) }
             raw {
-                kor_rt_free(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * sizeOf<T>(),
-                    alignOf<T>()
-                )
+                ptrWrite(ptrAdd(this.ptr, idx), last)
             }
-            const empty = raw {
-                ptrNull<T>()
+        }
+        return removed
+    }
+
+    export inout func tryReserve(additional: usize) ! AllocErr uses { Alloc.Heap } {
+        if additional > ISIZE_MAX - this.count {
+            throw AllocErr.CapacityOverflow
+        }
+        const need: usize = this.count + additional
+        this.tryGrowToNeed(need)
+    }
+
+    export inout func reserve(additional: usize) uses { Alloc.Heap } {
+        this.tryReserve(additional) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func tryReserveExact(additional: usize) ! AllocErr uses { Alloc.Heap } {
+        if additional > ISIZE_MAX - this.count {
+            throw AllocErr.CapacityOverflow
+        }
+        const need: usize = this.count + additional
+        this.tryGrowExact(need)
+    }
+
+    export inout func reserveExact(additional: usize) uses { Alloc.Heap } {
+        this.tryReserveExact(additional) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func tryShrinkToFit() ! AllocErr uses { Alloc.Heap } {
+        if this.cap <= this.count {
+            return
+        }
+        const newLayout = try checkedBytes(this.count, sizeOf<T>(), alignOf<T>())
+        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = this.count
+    }
+
+    export inout func shrinkToFit() uses { Alloc.Heap } {
+        this.tryShrinkToFit() catch (e) => trapAllocErr(e)
+    }
+
+    export inout func tryShrinkTo(minCap: usize) ! AllocErr uses { Alloc.Heap } {
+        let target: usize = minCap
+        if target < this.count {
+            target = this.count
+        }
+        if this.cap <= target {
+            return
+        }
+        const newLayout = try checkedBytes(target, sizeOf<T>(), alignOf<T>())
+        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = target
+    }
+
+    export inout func shrinkTo(minCap: usize) uses { Alloc.Heap } {
+        this.tryShrinkTo(minCap) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func clear() {
+        dropRange<T>(this.ptr, this.count)
+        this.count = 0
+    }
+
+    export inout func truncate(count: usize) {
+        if count < this.count {
+            dropRange<T>(raw { ptrAdd(this.ptr, count) }, this.count - count)
+            this.count = count
+        }
+    }
+
+    export inout func tryInsert(at: usize, val: T) ! AllocErr uses { Alloc.Heap } {
+        if at > this.count {
+            trapBounds()
+        }
+        this.tryGrowToNeed(this.count + 1)
+        if at < this.count {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, at + 1)), ptrCast<u8>(ptrAdd(this.ptr, at)), (this.count - at) * sizeOf<T>())
             }
-            this.ptr = empty
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, at), val)
+        }
+        this.count += 1
+    }
+
+    export inout func insert(at: usize, val: T) uses { Alloc.Heap } {
+        this.tryInsert(at, val) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func insertMove(at: usize, move val: T) uses { Alloc.Heap } {
+        if at > this.count {
+            trapBounds()
+        }
+        this.tryGrowToNeed(this.count + 1) catch (e) => trapAllocErr(e)
+        if at < this.count {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, at + 1)), ptrCast<u8>(ptrAdd(this.ptr, at)), (this.count - at) * sizeOf<T>())
+            }
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, at), move val)
+        }
+        this.count += 1
+    }
+
+    export inout func removeAt(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        const v: T = raw { ptrRead(ptrAdd(this.ptr, idx)) }
+        this.count -= 1
+        if idx < this.count {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, idx)), ptrCast<u8>(ptrAdd(this.ptr, idx + 1)), (this.count - idx) * sizeOf<T>())
+            }
+        }
+        return v
+    }
+
+    export inout func replace(idx: usize, val: T): T? {
+        if idx >= this.count {
+            return null
+        }
+        const old: T = raw { ptrRead(ptrAdd(this.ptr, idx)) }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, idx), val)
+        }
+        return old
+    }
+
+    export inout func swap(i: usize, j: usize) {
+        if i >= this.count || j >= this.count {
+            trapBounds()
+        }
+        if i == j {
+            return
+        }
+        const a: T = raw { ptrRead(ptrAdd(this.ptr, i)) }
+        const b: T = raw { ptrRead(ptrAdd(this.ptr, j)) }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, i), b)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, j), a)
+        }
+    }
+
+    export inout func reverse() {
+        if this.count < 2 {
+            return
+        }
+        let i: usize = 0
+        let j: usize = this.count - 1
+        while i < j {
+            this.swap(i, j)
+            i += 1
+            j -= 1
+        }
+    }
+
+    export inout func tryAppendSlice(src: T[]) ! AllocErr uses { Alloc.Heap } {
+        const n: usize = src.len
+        if n == 0 {
+            return
+        }
+        this.tryGrowToNeed(this.count + n)
+        raw {
+            kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, this.count)), ptrCast<u8>(src.ptr), n * sizeOf<T>())
+        }
+        this.count += n
+    }
+
+    export inout func appendSlice(src: T[]) uses { Alloc.Heap } {
+        this.tryAppendSlice(src) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func extendFromWithin(start0: usize, end0: usize) uses { Alloc.Heap } {
+        let start: usize = start0
+        if start > this.count {
+            start = this.count
+        }
+        let end: usize = end0
+        if end > this.count {
+            end = this.count
+        }
+        if end <= start {
+            return
+        }
+        const n: usize = end - start
+        this.tryGrowToNeed(this.count + n) catch (e) => trapAllocErr(e)
+        raw {
+            kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, this.count)), ptrCast<u8>(ptrAdd(this.ptr, start)), n * sizeOf<T>())
+        }
+        this.count += n
+    }
+
+    export inout func splitOff(at0: usize): List<T> uses { Alloc.Heap } {
+        let at: usize = at0
+        if at > this.count {
+            at = this.count
+        }
+        const n: usize = this.count - at
+        if n == 0 {
+            this.count = at
+            return List<T>.new()
+        }
+        if sizeOf<T>() > 0 && n > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        const rawBuf = raw { kor_rt_alloc(n * sizeOf<T>(), alignOf<T>()) }
+        if raw { ptrIsNull(rawBuf) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const buf = raw { ptrCast<T>(rawBuf) }
+        raw {
+            kor_rt_memmove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, at)), n * sizeOf<T>())
+        }
+        this.count = at
+        return List<T>.fromRawPartsIn(buf, n, n)
+    }
+
+    export inout func drain(start0: usize, end0: usize): Drain<T> uses { Alloc.Heap } {
+        let start: usize = start0
+        if start > this.count {
+            start = this.count
+        }
+        let end: usize = end0
+        if end > this.count {
+            end = this.count
+        }
+        if end < start {
+            end = start
+        }
+        const n: usize = end - start
+        if n == 0 {
+            return Drain<T> { buf: List<T>.sentinel(), cap: 0, front: 0, back: 0 }
+        }
+        if sizeOf<T>() > 0 && n > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        const rawBuf = raw { kor_rt_alloc(n * sizeOf<T>(), alignOf<T>()) }
+        if raw { ptrIsNull(rawBuf) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const buf = raw { ptrCast<T>(rawBuf) }
+        raw {
+            kor_rt_memmove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, start)), n * sizeOf<T>())
+        }
+        if end < this.count {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, start)), ptrCast<u8>(ptrAdd(this.ptr, end)), (this.count - end) * sizeOf<T>())
+            }
+        }
+        this.count -= n
+        return Drain<T> { buf: buf, cap: n, front: 0, back: n }
+    }
+
+    @inline(.always)
+    export func spareCapacity(): UninitSlice<T> => UninitSlice<T> { buf: raw { ptrAdd(this.ptr, this.count) }, n: this.cap - this.count }
+
+    export inout func assumeInitAdvance(n: usize) {
+        if n > this.cap - this.count {
+            trapBounds()
+        }
+        this.count += n
+    }
+
+    export move func intoRawParts(): RawParts<T> {
+        const parts = RawParts<T> { ptr: this.ptr, count: this.count, cap: this.cap }
+        this.ptr = List<T>.sentinel()
+        this.count = 0
+        this.cap = 0
+        consume(move this)
+        return parts
+    }
+
+    export static func fromRawPartsIn(ptr: T*, count: usize, cap: usize): List<T> => List<T> { ptr: ptr, count: count, cap: cap, alloc: HeapAlloc {} }
+
+    export static func fromRawParts(parts: RawParts<T>): List<T> => List<T> { ptr: parts.ptr, count: parts.count, cap: parts.cap, alloc: HeapAlloc {} }
+
+    // Swap the storage triple with `parts`, returning the previous
+    // triple without destroying it (scoped view installs).
+    export inout func swapRawParts(parts: RawParts<T>): RawParts<T> {
+        const old = RawParts<T> { ptr: this.ptr, count: this.count, cap: this.cap }
+        this.ptr = parts.ptr
+        this.count = parts.count
+        this.cap = parts.cap
+        this.alloc = parts.alloc
+        return old
+    }
+
+    export inout func restoreRawParts(parts: RawParts<T>) {
+        this.ptr = parts.ptr
+        this.count = parts.count
+        this.cap = parts.cap
+        this.alloc = parts.alloc
+    }
+
+    // Bulk-fill the first `n` slots with a byte pattern, growing
+    // capacity as needed. Internal zeroing primitive: slots are
+    // overwritten bit-wise without element destruction.
+    export inout func fillBytes(n: usize, byte: u8) uses { Alloc.Heap } {
+        if n > this.cap {
+            this.tryGrowExact(n) catch (e) => trapAllocErr(e)
+        }
+        if n > 0 {
+            raw {
+                kor_rt_memset(raw { ptrCast<u8>(this.ptr) }, byte.toI32(), n * sizeOf<T>())
+            }
+        }
+        this.count = n
+    }
+
+    export inout func copyFromSlice(at: usize, src: T[]) {
+        const n: usize = src.len
+        if at + n > this.cap {
+            return
+        }
+        if n == 0 {
+            return
+        }
+        raw {
+            kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, at)), src.ptr, n * sizeOf<T>())
+        }
+    }
+
+    destroy {
+        if this.cap > 0 && this.count <= this.cap {
+            dropRange<T>(this.ptr, this.count)
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap)) catch (e) => trapAllocErr(e)
+            this.ptr = List<T>.sentinel()
             this.count = 0
             this.cap = 0
         }
     }
+
     export move func free() {
         if this.cap > 0 {
-            raw {
-                kor_rt_free(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * sizeOf<T>(),
-                    alignOf<T>()
-                )
-            }
-            const empty = raw {
-                ptrNull<T>()
-            }
-            this.ptr = empty
+            dropRange<T>(this.ptr, this.count)
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap)) catch (e) => trapAllocErr(e)
+            this.ptr = List<T>.sentinel()
             this.count = 0
             this.cap = 0
         }
@@ -249,26 +667,176 @@ export class List<T> {
     }
 }
 
-// Sprint 47 (RFC-0003 §own<T, A>): allocator-free list for arena/region
-// storage. Growth is supplied explicitly through `pushIn(inout arena, v)`
-// and never touches the heap allocator, so the class stays usable under
-// `forbids { Unbounded }` and inside `with alloc = arena { ... }`.
-// It has no destroy hook: the arena owns its backing blocks.
+// Callback operations live in free functions rather than generic
+// methods: the seed monomorphiser cannot lower generic fn/poly
+// parameters on methods (E0420/E0203), while free functions have
+// been validated end-to-end (Sprint 57 poly-hook findings).
+export func retainList<T>(inout xs: List<T>, inout pred: poly<IPred<T>>) {
+    let read: usize = 0
+    let write: usize = 0
+    while read < xs.count {
+        if pred.test(raw { ptrRead(ptrAdd(xs.ptr, read)) }) {
+            if write != read {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(ptrAdd(xs.ptr, write)), ptrCast<u8>(ptrAdd(xs.ptr, read)), sizeOf<T>())
+                }
+            }
+            write += 1
+        } else {
+            if needsDrop<T>() {
+                raw {
+                    dropInPlace<T>(ptrAdd(xs.ptr, read))
+                }
+            }
+        }
+        read += 1
+    }
+    xs.count = write
+}
+
+export func dedupList<T>(inout xs: List<T>, inout same: poly<ISame<T>>) {
+    if xs.count < 2 {
+        return
+    }
+    let read: usize = 1
+    let write: usize = 1
+    while read < xs.count {
+        if same.same(raw { ptrRead(ptrAdd(xs.ptr, write - 1)) }, raw { ptrRead(ptrAdd(xs.ptr, read)) }) {
+            if needsDrop<T>() {
+                raw {
+                    dropInPlace<T>(ptrAdd(xs.ptr, read))
+                }
+            }
+        } else {
+            if write != read {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(ptrAdd(xs.ptr, write)), ptrCast<u8>(ptrAdd(xs.ptr, read)), sizeOf<T>())
+                }
+            }
+            write += 1
+        }
+        read += 1
+    }
+    xs.count = write
+}
+
+// Allocator-free list for arena/region storage. Growth is supplied
+// explicitly through `pushIn(inout arena, v)` and never touches the
+// heap allocator. It has no destroy hook: the arena owns its
+// backing blocks (elements are still dropped by `clear`/`truncate`).
 export class UnmanagedList<T> {
     private ptr: T*
     private count: usize
     private cap: usize
+    private alloc: ArenaAlloc
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
 
     export static func new(): UnmanagedList<T> {
-        const p = raw {
-            ptrNull<T>()
-        }
-        return UnmanagedList<T> { ptr: p, count: 0, cap: 0 }
+        return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0 }
     }
 
+    export static func tryWithCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
+        if cap == 0 {
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
+        }
+        const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
+        const rawPtr = try arenaBump(alloc.state, layout)
+        const p = raw { ptrCast<T>(rawPtr) }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
+    }
+
+    export static func withCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> uses { Alloc.Frame } {
+        if cap == 0 {
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
+        }
+        if sizeOf<T>() > 0 && cap > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        if raw { ptrIsNull(alloc.state) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const stCap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 8))) }
+        const stUsed: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 16))) }
+        const alignedOpt = checkedAlignUp(stUsed, alignOf<T>())
+        if alignedOpt == none {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        let aligned: usize = 0
+        if const av = alignedOpt {
+            aligned = av
+        }
+        const byteSize: usize = cap * sizeOf<T>()
+        if aligned > stCap || byteSize > stCap - aligned {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const stNewUsed: usize = aligned + byteSize
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 16)), stNewUsed) }
+        const stPeak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 24))) }
+        if stNewUsed > stPeak {
+            raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 24)), stNewUsed) }
+        }
+        const stBase: u8* = raw { ptrRead(ptrCast<u8*>(alloc.state)) }
+        const rawPtr = raw { ptrAdd(stBase, aligned) }
+        const p = raw { ptrCast<T>(rawPtr) }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
+    }
+
+    @inline(.always)
     export func len(): usize => this.count
 
+    @inline(.always)
+    export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.count) }
+
+    @inline(.always)
+    export func bufPtr(): T* => this.ptr
+
+    // Push through the stored arena allocator (set by
+    // `withCapacityIn` or the first `pushIn`).
+    export inout func tryGrowArena(newCap: usize) ! AllocErr uses { Alloc.Frame } {
+        const newLayout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
+        const np = try this.alloc.reallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap), newLayout)
+        this.ptr = raw { ptrCast<T>(np) }
+        this.cap = newCap
+    }
+
+    export inout func push(val: T) uses { Alloc.Frame } {
+        if this.count == this.cap {
+            const newCap: usize = if this.cap == 0 {
+                UNMANAGED_INIT_CAP
+            } else {
+                this.cap * 2
+            }
+            this.tryGrowArena(newCap) catch (e) => trapAllocErr(e)
+        }
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.count), val)
+        }
+        this.count += 1
+    }
+
+    export inout func clear() {
+        dropRange<T>(this.ptr, this.count)
+        this.count = 0
+    }
+
+    export inout func truncate(count: usize) {
+        if count < this.count {
+            dropRange<T>(raw { ptrAdd(this.ptr, count) }, this.count - count)
+            this.count = count
+        }
+    }
+
     export inout func pushIn(inout arena: Arena, val: T): bool uses { Alloc.Frame } forbids { Unbounded } {
+        this.alloc.state = arena.statePtr()
         if this.count == this.cap {
             const newCap: usize = if this.cap == 0 {
                 UNMANAGED_INIT_CAP
@@ -280,15 +848,10 @@ export class UnmanagedList<T> {
                 return false
             }
             const rawP = opt.unwrap()
-            const newPtr = raw {
-                ptrCast<T>(rawP)
-            }
-            for i in 0..this.count {
-                const oldVal = raw {
-                    ptrRead(ptrAdd(this.ptr, i))
-                }
+            const newPtr = raw { ptrCast<T>(rawP) }
+            if this.count > 0 {
                 raw {
-                    ptrWrite(ptrAdd(newPtr, i), oldVal)
+                    kor_rt_memmove(ptrCast<u8>(newPtr), raw { ptrCast<u8>(this.ptr) }, this.count * sizeOf<T>())
                 }
             }
             this.ptr = newPtr
@@ -305,40 +868,33 @@ export class UnmanagedList<T> {
         if idx >= this.count {
             return null
         }
-        return raw {
-            ptrRead(ptrAdd(this.ptr, idx))
-        }
+        return raw { ptrRead(ptrAdd(this.ptr, idx)) }
     }
 
-    export func asSlice(): T[] => raw {
-        ptrSlice<T>(this.ptr, this.count)
-    }
+    export func asSlice(): T[] => raw { ptrSlice<T>(this.ptr, this.count) }
 }
 
-// Sprint 52 (v0.0.7): contiguous inline poly storage. Slots are packed
-// `[aligned payload | tag_id]` inline poly values laid out back-to-back;
-// `pushIn` grows through an explicit Arena with zero heap allocation, while
-// `push` grows one heap buffer. `for inout node in list` aliases each slot
-// as a poly value, and `destroy` drops elements LIFO through the synthesized
-// per-interface dispatch table.
-export meta const POLY_LIST_INIT_CAP: usize = 4
-
+// Contiguous inline poly storage. Slots are packed inline poly
+// values laid out back-to-back; `pushIn` grows through an explicit
+// Arena, `push` through the heap. `clear` and the destructor drop
+// remaining elements LIFO through the synthesized per-interface
+// dispatch table.
 export class PolyList<T> {
     private ptr: T*
     private count: usize
     private cap: usize
-    private owns: bool
+    private heapBacked: bool
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
 
     export static func new(): PolyList<T> {
-        const p = raw {
-            ptrNull<T>()
-        }
-        return PolyList<T> { ptr: p, count: 0, cap: 0, owns: false }
+        return PolyList<T> { ptr: PolyList<T>.sentinel(), count: 0, cap: 0, heapBacked: false }
     }
 
     export func len(): usize => this.count
 
     export inout func clear() {
+        dropRange<T>(this.ptr, this.count)
         this.count = 0
     }
 
@@ -354,29 +910,20 @@ export class PolyList<T> {
                 return false
             }
             const rawP = opt.unwrap()
-            const newPtr = raw {
-                ptrCast<T>(rawP)
-            }
-            for i in 0..this.count {
-                const oldVal = raw {
-                    ptrRead(ptrAdd(this.ptr, i))
-                }
+            const newPtr = raw { ptrCast<T>(rawP) }
+            if this.count > 0 {
                 raw {
-                    ptrWrite(ptrAdd(newPtr, i), oldVal)
+                    kor_rt_memmove(ptrCast<u8>(newPtr), raw { ptrCast<u8>(this.ptr) }, this.count * sizeOf<T>())
                 }
             }
-            if this.owns && this.cap > 0 {
+            if this.heapBacked && this.cap > 0 {
                 raw {
-                    kor_rt_free(
-                        ptrCast<u8>(this.ptr),
-                        this.cap * sizeOf<T>(),
-                        alignOf<T>()
-                    )
+                    kor_rt_free(raw { ptrCast<u8>(this.ptr) }, this.cap * sizeOf<T>(), alignOf<T>())
                 }
             }
             this.ptr = newPtr
             this.cap = newCap
-            this.owns = false
+            this.heapBacked = false
         }
         raw {
             ptrWrite(ptrAdd(this.ptr, this.count), move item)
@@ -385,39 +932,28 @@ export class PolyList<T> {
         return true
     }
 
-    export inout func push(move item: T) ! Alloc {
+    export inout func push(move item: T) uses { Alloc.Heap } {
         if this.count == this.cap {
             const newCap: usize = if this.cap == 0 {
                 POLY_LIST_INIT_CAP
             } else {
                 this.cap * 2
             }
-            const newRaw = raw {
-                kor_rt_alloc(newCap * sizeOf<T>(), alignOf<T>())
-            }
-            const newPtr = raw {
-                ptrCast<T>(newRaw)
-            }
-            for i in 0..this.count {
-                const oldVal = raw {
-                    ptrRead(ptrAdd(this.ptr, i))
-                }
+            const newRaw = raw { kor_rt_alloc(newCap * sizeOf<T>(), alignOf<T>()) }
+            const newPtr = raw { ptrCast<T>(newRaw) }
+            if this.count > 0 {
                 raw {
-                    ptrWrite(ptrAdd(newPtr, i), oldVal)
+                    kor_rt_memmove(ptrCast<u8>(newPtr), raw { ptrCast<u8>(this.ptr) }, this.count * sizeOf<T>())
                 }
             }
-            if this.owns && this.cap > 0 {
+            if this.heapBacked && this.cap > 0 {
                 raw {
-                    kor_rt_free(
-                        ptrCast<u8>(this.ptr),
-                        this.cap * sizeOf<T>(),
-                        alignOf<T>()
-                    )
+                    kor_rt_free(raw { ptrCast<u8>(this.ptr) }, this.cap * sizeOf<T>(), alignOf<T>())
                 }
             }
             this.ptr = newPtr
             this.cap = newCap
-            this.owns = true
+            this.heapBacked = true
         }
         raw {
             ptrWrite(ptrAdd(this.ptr, this.count), move item)
@@ -426,20 +962,15 @@ export class PolyList<T> {
     }
 
     destroy {
-        if this.owns && this.cap > 0 {
+        dropRange<T>(this.ptr, this.count)
+        if this.heapBacked && this.cap > 0 {
             raw {
-                kor_rt_free(
-                    ptrCast<u8>(this.ptr),
-                    this.cap * sizeOf<T>(),
-                    alignOf<T>()
-                )
+                kor_rt_free(raw { ptrCast<u8>(this.ptr) }, this.cap * sizeOf<T>(), alignOf<T>())
             }
         }
-        this.ptr = raw {
-            ptrNull<T>()
-        }
+        this.ptr = PolyList<T>.sentinel()
         this.count = 0
         this.cap = 0
-        this.owns = false
+        this.heapBacked = false
     }
 }

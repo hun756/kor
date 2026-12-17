@@ -1,0 +1,224 @@
+@profile(.portable)
+module std.alloc
+
+import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free, kor_rt_memmove, kor_rt_trap_at }
+import std.arena { Arena, checkedAlignUp }
+
+// Sprint 58 (v0.1.3): shared zero-cost memory policy for the standard
+// library. Checked layout arithmetic (ISIZE_MAX byte ceiling), the
+// allocator interface every container grows through, and the two
+// production allocators: a zero-sized heap handle and an eight-byte
+// arena handle usable under `forbids { Blocking, Unbounded, Foreign }`.
+
+export enum AllocErr: u8 {
+    OutOfMemory = 1,
+    CapacityOverflow = 2,
+    InvalidLayout = 3
+}
+
+export struct MemLayout {
+    export size: usize
+    export align: usize
+}
+
+export meta const ISIZE_MAX: usize = 0x7FFFFFFFFFFFFFFF
+
+export func emptyLayout(): MemLayout => MemLayout { size: 0, align: 1 }
+
+// Checked byte layout: alignment must be a nonzero power of two and
+// `size <= ISIZE_MAX - (align - 1)` must hold, mirroring the Rust
+// `Layout` invariants so a wrapped byte count can never reach the
+// allocator.
+export func checkedLayout(size: usize, align: usize): MemLayout ! AllocErr {
+    if align == 0 || (align & (align - 1)) != 0 {
+        throw AllocErr.InvalidLayout
+    }
+    if size > ISIZE_MAX - (align - 1) {
+        throw AllocErr.CapacityOverflow
+    }
+    return MemLayout { size: size, align: align }
+}
+
+// Checked element-count -> byte-layout conversion. `cap * elemSize`
+// is proven against the ISIZE_MAX ceiling before any multiplication
+// result is trusted.
+export func checkedBytes(cap: usize, elemSize: usize, align: usize): MemLayout ! AllocErr {
+    if elemSize == 0 {
+        return MemLayout { size: 0, align: align }
+    }
+    if cap > ISIZE_MAX / elemSize {
+        throw AllocErr.CapacityOverflow
+    }
+    const bytes = cap * elemSize
+    if bytes > ISIZE_MAX - (align - 1) {
+        throw AllocErr.CapacityOverflow
+    }
+    return MemLayout { size: bytes, align: align }
+}
+
+// Size-tiered first capacity for a fresh allocation: tiny elements
+// over-allocate (amortized push), large elements start small.
+export func minNonZeroCap(elemSize: usize): usize {
+    if elemSize <= 1 {
+        return 8
+    }
+    if elemSize <= 1024 {
+        return 4
+    }
+    return 1
+}
+
+// Amortized growth target: at least `need`, at least double the
+// current capacity, at least the size-tiered minimum. Overflow of
+// the doubling itself is a CapacityOverflow, never a wrap.
+export func calcAmortizedCap(curCap: usize, need: usize, elemSize: usize): usize ! AllocErr {
+    let target0 = need
+    if curCap > ISIZE_MAX / 2 {
+        throw AllocErr.CapacityOverflow
+    }
+    let doubled: usize = curCap * 2
+    let target1: usize = if doubled > target0 {
+        doubled
+    } else {
+        target0
+    }
+    let floor = minNonZeroCap(elemSize)
+    if target1 < floor {
+        return floor
+    }
+    return target1
+}
+
+@cold @inline(.never)
+export func trapAllocErr(e: AllocErr): never {
+    const code: u32 = if e == AllocErr.CapacityOverflow {
+        4
+    } else {
+        1
+    }
+    raw {
+        kor_rt_trap_at(code, ptrNull<u8>(), 0, 0, 0, ptrNull<u8>(), 0, ptrNull<u8>(), 0)
+    }
+    loop {
+    }
+}
+
+@cold @inline(.never)
+export func trapBounds(): never {
+    raw {
+        kor_rt_trap_at(3, ptrNull<u8>(), 0, 0, 0, ptrNull<u8>(), 0, ptrNull<u8>(), 0)
+    }
+    loop {
+    }
+}
+
+export interface IAllocator<E: effects = {}> {
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses E
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses E
+    export inout func deallocate(ptr: u8*, layout: MemLayout) ! AllocErr uses E
+}
+
+// Zero-sized heap allocator handle: a List carrying it stays exactly
+// 24 bytes (ptr + count + cap).
+export struct HeapAlloc: IAllocator< { Alloc.Heap }> {
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
+        if layout.size == 0 {
+            return raw { ptrFromAddr<u8>(layout.align) }
+        }
+        const p = raw { kor_rt_alloc(layout.size, layout.align) }
+        if raw { ptrIsNull(p) } {
+            throw AllocErr.OutOfMemory
+        }
+        return p
+    }
+
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Heap } {
+        if newLayout.size == 0 {
+            return raw { ptrFromAddr<u8>(newLayout.align) }
+        }
+        if oldLayout.size == 0 {
+            return try this.allocate(newLayout)
+        }
+        const np = raw { kor_rt_realloc(ptr, oldLayout.size, newLayout.size, newLayout.align) }
+        if raw { ptrIsNull(np) } {
+            throw AllocErr.OutOfMemory
+        }
+        return np
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) ! AllocErr uses { Alloc.Heap } {
+        if layout.size > 0 {
+            raw { kor_rt_free(ptr, layout.size, layout.align) }
+        }
+    }
+}
+
+// Eight-byte arena handle: every allocation is a bump into the
+// arena backing block, zero heap traffic, and old blocks are simply
+// abandoned to the arena (reset reclaims them wholesale).
+// Bump allocation through a shared arena state block
+// [base, cap, used, peak]. Free-function form so callers holding
+// the block pointer never copy an allocator handle by value.
+export func arenaBump(state: u8*, layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+    if layout.size == 0 {
+        return raw { ptrFromAddr<u8>(layout.align) }
+    }
+    if raw { ptrIsNull(state) } {
+        throw AllocErr.OutOfMemory
+    }
+    const cap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 8))) }
+    const used: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 16))) }
+    const alignedOpt = checkedAlignUp(used, layout.align)
+    if alignedOpt == none {
+        throw AllocErr.OutOfMemory
+    }
+    let aligned: usize = 0
+    if const av = alignedOpt {
+        aligned = av
+    }
+    if aligned > cap || layout.size > cap - aligned {
+        throw AllocErr.OutOfMemory
+    }
+    const newUsed: usize = aligned + layout.size
+    raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 16)), newUsed) }
+    const peak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(state, 24))) }
+    if newUsed > peak {
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(state, 24)), newUsed) }
+    }
+    const base: u8* = raw { ptrRead(ptrCast<u8*>(state)) }
+    return raw { ptrAdd(base, aligned) }
+}
+
+export struct ArenaAlloc: IAllocator< { Alloc.Frame }> {
+    // Pointer to the arena's shared 32-byte state block
+    // [base, cap, used, peak], allocated by the arena itself at
+    // construction, so bridging from `inout Arena` never allocates.
+    export state: u8*
+
+    export static func from(inout arena: Arena): ArenaAlloc {
+        return ArenaAlloc { state: arena.statePtr() }
+    }
+
+    export inout func allocate(layout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+        return try arenaBump(this.state, layout)
+    }
+
+    export inout func reallocate(ptr: u8*, oldLayout: MemLayout, newLayout: MemLayout): u8* ! AllocErr uses { Alloc.Frame } {
+        if newLayout.size == 0 {
+            return raw { ptrFromAddr<u8>(newLayout.align) }
+        }
+        const np = try this.allocate(newLayout)
+        if oldLayout.size > 0 {
+            const n: usize = if oldLayout.size < newLayout.size {
+                oldLayout.size
+            } else {
+                newLayout.size
+            }
+            raw { kor_rt_memmove(np, ptr, n) }
+        }
+        return np
+    }
+
+    export inout func deallocate(ptr: u8*, layout: MemLayout) ! AllocErr uses { Alloc.Frame } {
+    }
+}

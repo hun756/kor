@@ -1,4 +1,4 @@
-@profile(.native)
+@profile(.portable)
 module std.arena
 
 import sys.rt { kor_rt_alloc, kor_rt_free, kor_rt_ctx_cur }
@@ -13,6 +13,26 @@ import sys.rt { kor_rt_alloc, kor_rt_free, kor_rt_ctx_cur }
 export meta const ARENA_MIN_ALIGN: usize = 8
 export meta const ARENA_BASE_ALIGN: usize = 16
 export meta const ARENA_CH_ALLOC: u32 = 1
+export meta const ARENA_ISIZE_MAX: usize = 0x7FFFFFFFFFFFFFFF
+
+// Sprint 58: overflow-checked alignment bump. Returns `none` when
+// the aligned offset would pass the ISIZE_MAX byte ceiling (or the
+// alignment stride itself wraps), so `allocRaw` can fail soft with
+// `none` instead of wrapping the cursor.
+export func checkedAlignUp(used: usize, align: usize): Option<usize> {
+    let a: usize = arenaPow2Align(align)
+    if a == 0 || (a & (a - 1)) != 0 {
+        return none
+    }
+    if used > ARENA_ISIZE_MAX - (a - 1) {
+        return none
+    }
+    let aligned: usize = (used + a - 1) / a * a
+    if aligned < used || aligned > ARENA_ISIZE_MAX {
+        return none
+    }
+    return aligned
+}
 
 // Sprint 47: handler installed by `with alloc = arena { ... }`.
 export func currentAlloc(): u64 => raw {
@@ -35,8 +55,40 @@ export class Arena {
     private cap: usize
     private used: usize
     private peak: usize
+    // Sprint 58: shared 32-byte state block [base, cap, used, peak]
+    // allocated once at construction. `ArenaAlloc` handles carry
+    // just this pointer (8 B) and bump through the block, so the
+    // bridge from an `inout Arena` is zero-heap. The scalar fields
+    // mirror the block for the plain accessors.
+    private state: u8*
 
-    export static func withCapacity(bytes: usize): Arena ! Alloc {
+    func stateCap(): usize {
+        return raw { ptrRead(ptrCast<usize>(ptrAdd(this.state, 8))) }
+    }
+
+    func stateUsed(): usize {
+        return raw { ptrRead(ptrCast<usize>(ptrAdd(this.state, 16))) }
+    }
+
+    func statePeak(): usize {
+        return raw { ptrRead(ptrCast<usize>(ptrAdd(this.state, 24))) }
+    }
+
+    func setStateUsed(v: usize) {
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(this.state, 16)), v) }
+    }
+
+    func setStatePeak(v: usize) {
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(this.state, 24)), v) }
+    }
+
+    func hasState(): bool {
+        return !raw { ptrIsNull(this.state) }
+    }
+
+    export inout func statePtr(): u8* => this.state
+
+    export static func withCapacity(bytes: usize): Arena uses { Alloc.Heap } {
         let want: usize = if bytes < ARENA_BASE_ALIGN {
             ARENA_BASE_ALIGN
         } else {
@@ -46,17 +98,43 @@ export class Arena {
         let p = raw {
             kor_rt_alloc(cap, ARENA_BASE_ALIGN)
         }
-        return Arena { base: p, cap: cap, used: 0, peak: 0 }
+        let st = raw {
+            kor_rt_alloc(32, 8)
+        }
+        raw { ptrWrite(ptrCast<u8*>(st), p) }
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(st, 8)), cap) }
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(st, 16)), 0) }
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(st, 24)), 0) }
+        return Arena { base: p, cap: cap, used: 0, peak: 0, state: st }
     }
 
     export inout func allocRaw(size: usize, align: usize): Option<u8*> uses { Alloc.Frame } {
-        let a: usize = arenaPow2Align(align)
-        let aligned: usize = (this.used + a - 1) / a * a
+        if size > ARENA_ISIZE_MAX {
+            return none
+        }
+        if this.hasState() {
+            this.cap = this.stateCap()
+            this.used = this.stateUsed()
+            this.peak = this.statePeak()
+            this.base = raw { ptrRead(ptrCast<u8*>(this.state)) }
+        }
+        const alignedOpt = checkedAlignUp(this.used, align)
+        if alignedOpt == none {
+            return none
+        }
+        let aligned: usize = 0
+        if const av = alignedOpt {
+            aligned = av
+        }
         let ok: bool = aligned <= this.cap && size <= this.cap - aligned
         if ok {
             this.used = aligned + size
             if this.used > this.peak {
                 this.peak = this.used
+            }
+            if this.hasState() {
+                this.setStateUsed(this.used)
+                this.setStatePeak(this.peak)
             }
             let p: u8* = raw {
                 ptrAdd(this.base, aligned)
@@ -85,15 +163,33 @@ export class Arena {
 
     export inout func reset() {
         this.used = 0
+        if this.hasState() {
+            this.setStateUsed(0)
+        }
     }
 
-    export func usedBytes(): usize => this.used
+    export func usedBytes(): usize {
+        if this.hasState() {
+            return this.stateUsed()
+        }
+        return this.used
+    }
 
-    export func remainingBytes(): usize => this.cap - this.used
+    export func remainingBytes(): usize => this.capacityBytes() - this.usedBytes()
 
-    export func capacityBytes(): usize => this.cap
+    export func capacityBytes(): usize {
+        if this.hasState() {
+            return this.stateCap()
+        }
+        return this.cap
+    }
 
-    export func peakBytes(): usize => this.peak
+    export func peakBytes(): usize {
+        if this.hasState() {
+            return this.statePeak()
+        }
+        return this.peak
+    }
 
     destroy {
         let np = raw {
@@ -102,6 +198,13 @@ export class Arena {
         if this.base != np {
             raw {
                 kor_rt_free(this.base, this.cap, ARENA_BASE_ALIGN)
+            }
+        }
+        if this.hasState() {
+            let st = this.state
+            this.state = np
+            raw {
+                kor_rt_free(st, 32, 8)
             }
         }
     }
