@@ -1,0 +1,718 @@
+@profile(.native)
+module app.loader_db
+
+import sys.rt {
+    Str,
+    envIsSet,
+    kor_rt_write_stderr,
+    nowMs
+}
+import sys.fs { fileExists, makeDirs, writeFile }
+import std.list { List }
+import std.interner { Interner }
+import std.map { SymMap }
+import std.string { String }
+import std.str { StrBuf, startsWith, strEq }
+import hir.lower { lowerToHir }
+import ws.manifest { WsManifest, globMatch }
+import sema.model { SemaProgram }
+import sema.scan_extra { ingestModulePre }
+import sema.derive { registerKabiForModule, registerTestForModule }
+import sema.diag { DiagKind, SemaDiag }
+import query.db { FileId, QueryDb }
+import syntax.kind { NodeKind, SyntaxNode, Token }
+import query.cache {
+    KriCache,
+    KriFileRec,
+    kriDecode,
+    kriEncode,
+    kriFindFile,
+    kriHashEq,
+    kriSrcHash
+}
+import app.loader { kriCacheActive, OverlaySet, readIfExists }
+
+
+export func writeKriCache(
+    root: Str,
+    db: QueryDb,
+    manifestHash: u8[],
+    sigHash: u8[],
+    cleanAll: bool,
+    existing: KriCache,
+    inout interner: Interner
+) ! Alloc + Fs {
+    if !kriCacheActive(root) {
+        return
+    }
+    // Sprint 32C skip-if-unchanged: the KRI2 payload is multi-MB, so
+    // re-encoding and rewriting it on every warm run would eat the Q1
+    // savings. When the loaded cache already describes this exact db
+    // state (signatures + per-file srcHashes + slot fields), keep it.
+    if existing.ok && kriHashEq(existing.workspaceSigHash.asSlice(), sigHash) && kriHashEq(existing.manifestHash.asSlice(), manifestHash) && existing.files.len() == db.fileCount() {
+        let unchanged: bool = true
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            const slot = db.slotAt(fid)
+            const recIdx = kriFindFile(existing, db.pathSlice(fid))
+            if recIdx < 0 {
+                unchanged = false
+                break
+            }
+            const rec0 = existing.files.asSlice()[recIdx.toUsize()]
+            const sh0 = kriSrcHash(db.srcSlice(fid))
+            let same0 = kriHashEq(rec0.srcHash.asSlice(), sh0.asSlice())
+            (move sh0).free()
+            if !same0 || rec0.itemTreeHash != slot.itemTreeHash || rec0.errorCount != slot.errorCount || rec0.losslessOk != slot.losslessOk || rec0.bodyClean != cleanAll {
+                unchanged = false
+                break
+            }
+        }
+        if unchanged {
+            return
+        }
+    }
+    let files = List<KriFileRec>.new()
+    defer {
+        (move files).free()
+    }
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        const slot = db.slotAt(fid)
+        const sh = kriSrcHash(db.srcSlice(fid))
+        let pathCopy = List<u8>.withCapacity(db.pathSlice(fid).len)
+        for bi in 0..db.pathSlice(fid).len {
+            pathCopy.push(db.pathSlice(fid)[bi])
+        }
+        let toksCopy = List<Token>.withCapacity(db.tokSlice(fid).len)
+        let symIdxCopy = List<u32>.withCapacity(db.tokSlice(fid).len)
+        let symData = StrBuf.new()
+        let symStart = List<u32>.new()
+        let symLen = List<u32>.new()
+        let symToLocal = SymMap<u32>.new()
+        defer {
+            (move symToLocal).free()
+        }
+        for ti in 0..db.tokSlice(fid).len {
+            const tk = db.tokSlice(fid)[ti]
+            toksCopy.push(tk)
+            if tk.sym == 0 {
+                symIdxCopy.push(0)
+            } else if symToLocal.contains(tk.sym) {
+                if const hitVal = symToLocal.get(tk.sym) {
+                    symIdxCopy.push(hitVal)
+                } else {
+                    symIdxCopy.push(0)
+                }
+            } else {
+                const text = interner.resolve(tk.sym)
+                symStart.push(symData.len().toU32())
+                symLen.push(text.len.toU32())
+                symData.pushStr(text)
+                const localIdx = (symStart.len()).toU32()
+                const _ins = symToLocal.insert(tk.sym, localIdx)
+                symIdxCopy.push(localIdx)
+            }
+        }
+        let nodesCopy = List<SyntaxNode>.withCapacity(db.nodeSlice(fid).len)
+        for ni in 0..db.nodeSlice(fid).len {
+            nodesCopy.push(db.nodeSlice(fid)[ni])
+        }
+        let codesCopy = List<u32>.withCapacity(db.diagCodeSlice(fid).len)
+        for ci in 0..db.diagCodeSlice(fid).len {
+            codesCopy.push(db.diagCodeSlice(fid)[ci])
+        }
+        let startsCopy = List<u32>.withCapacity(db.diagStartSlice(fid).len)
+        for si in 0..db.diagStartSlice(fid).len {
+            startsCopy.push(db.diagStartSlice(fid)[si])
+        }
+        files.push(KriFileRec {
+                path: move pathCopy,
+                srcHash: move sh,
+                itemTreeHash: slot.itemTreeHash,
+                errorCount: slot.errorCount,
+                losslessOk: slot.losslessOk,
+                bodyClean: cleanAll,
+                toks: move toksCopy,
+                tokSymIdx: move symIdxCopy,
+                symData: move symData,
+                symStart: move symStart,
+                symLen: move symLen,
+                nodes: move nodesCopy,
+                diagCodes: move codesCopy,
+                diagStarts: move startsCopy
+            })
+    }
+    const bytes = kriEncode(manifestHash, sigHash, files)
+    defer {
+        (move bytes).free()
+    }
+    let dirBuf = StrBuf.new()
+    defer {
+        (move dirBuf).free()
+    }
+    dirBuf.pushStr(root)
+    dirBuf.pushStr("/.kor-cache")
+    if !makeDirs(dirBuf.asStr()) {
+        return
+    }
+    let pathBuf = StrBuf.new()
+    defer {
+        (move pathBuf).free()
+    }
+    pathBuf.pushStr(root)
+    pathBuf.pushStr("/.kor-cache/ws_v2.kri")
+    const _ = writeFile(pathBuf.asStr(), bytes.asSlice())
+}
+
+export func cmpStrBytes(a: Str, b: Str): i32 {
+    let n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    if a.len == b.len {
+        return 0
+    }
+    return if a.len < b.len { -1 } else { 1 }
+}
+
+export func workspaceSigOf(db: QueryDb, manifestHash: u8[]): List<u8> ! Alloc {
+    let order = List<usize>.new()
+    defer {
+        (move order).free()
+    }
+    for fi in 0..db.fileCount() {
+        order.push(fi)
+    }
+    let i: usize = 1
+    while i < order.len() {
+        let key = order.asSlice()[i]
+        let keyPath = db.pathSlice(FileId { raw: key.toU32() })
+        let j: usize = i
+        while j > 0 && cmpStrBytes(db.pathSlice(FileId { raw: order.asSlice()[j - 1].toU32() }), keyPath) > 0 {
+            const prevOrd = order.asSlice()[j - 1]
+            const _ = order.set(j, prevOrd)
+            j -= 1
+        }
+        const _ = order.set(j, key)
+        i += 1
+    }
+    let buf = List<u8>.withCapacity(64)
+    defer {
+        (move buf).free()
+    }
+    for bi in 0..manifestHash.len {
+        buf.push(manifestHash[bi])
+    }
+    for oi in 0..order.len() {
+        const fid = FileId { raw: order.asSlice()[oi].toU32() }
+        const p = db.pathSlice(fid)
+        for bi in 0..p.len {
+            buf.push(p[bi])
+        }
+        let hv = db.slotAt(fid).itemTreeHash
+        for bi in 0..8 {
+            buf.push((hv & 0xFF).toU8())
+            hv = hv >> 8
+        }
+    }
+    return kriSrcHash(buf.asSlice())
+}
+
+export func normalizePlatformPath(path: Str): String ! Alloc {
+    let norm = String.new()
+    for i in 0..path.len {
+        const b = path.bytes[i]
+        if b == b'\\' {
+            norm.appendByte(b'/')
+        } else {
+            norm.appendByte(b)
+        }
+    }
+    return norm
+}
+
+export func isVendoredPlatformSource(
+    path: Str,
+    modName: Str,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    interner: Interner
+): bool ! Alloc + Fs {
+    let norm = normalizePlatformPath(path)
+    defer {
+        (move norm).free()
+    }
+    const np = norm.asStr()
+    if root.len > 0 {
+        let pkgManifest = String.new()
+        defer {
+            (move pkgManifest).free()
+        }
+        pkgManifest.appendBytes(root)
+        pkgManifest.appendBytes("/kor.pkg")
+        if fileExists(pkgManifest.asStr()) {
+            return false
+        }
+        let wsManifest = String.new()
+        defer {
+            (move wsManifest).free()
+        }
+        wsManifest.appendBytes(root)
+        wsManifest.appendBytes("/kor.ws")
+        if fileExists(wsManifest.asStr()) {
+            // Legacy kor.ws workspaces may vendor their platform layers, but
+            // only modules explicitly declared under a sys/std layer.
+            for li in 0..ws.layers.len() {
+                const layer = ws.layers.asSlice()[li]
+                const lname = interner.resolve(layer.nameSym)
+                if !strEq(lname, "sys") && !strEq(lname, "std") {
+                    continue
+                }
+                for mi in 0..layer.modCount {
+                    const patSym = ws.modules.asSlice()[layer.modStart + mi]
+                    if globMatch(interner.resolve(patSym), modName) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+    // Manifest-less legacy corpus fixtures keep their self-contained sys/std
+    // copies beside the entry file at the canonical module path.
+    let rel = String.new()
+    defer {
+        (move rel).free()
+    }
+    for i in 0..modName.len {
+        const b = modName.bytes[i]
+        if b == b'.' {
+            rel.appendByte(b'/')
+        } else {
+            rel.appendByte(b)
+        }
+    }
+    rel.appendBytes(".kr")
+    let expected = normalizePlatformPath(entryDir)
+    defer {
+        (move expected).free()
+    }
+    expected.appendByte(b'/')
+    expected.appendBytes(rel.asStr())
+    return strEq(np, expected.asStr())
+}
+
+// Sprint 56 Faz 0: origin-based platform detection. A module is a built-in
+// platform module iff its source file lives under the shipped kor1/std or
+// kor1/sys roots — never by module-name prefix alone (a user module named
+// std.* must not inherit platform trust).
+export func pathHasSegment(path: Str, needle: Str): bool {
+    if needle.len == 0 || needle.len > path.len {
+        return false
+    }
+    for i in 0..path.len - needle.len + 1 {
+        if startsWith(path.bytes[i..i + needle.len], needle) {
+            return true
+        }
+    }
+    return false
+}
+
+export func isBuiltinPlatformPath(path: Str): bool ! Alloc {
+    // Normalize separators: absolute Windows entries build db paths as
+    // `<backslash-root>/<slash-rel>` so mixed forms must match too.
+    let norm = normalizePlatformPath(path)
+    defer {
+        (move norm).free()
+    }
+    const p = norm.asStr()
+    if startsWith(p, "kor1/std/") || startsWith(p, "kor1/sys/") {
+        return true
+    }
+    return pathHasSegment(p, "/kor1/std/") || pathHasSegment(p, "/kor1/sys/")
+}
+
+export func isBuiltinPlatformModule(
+    db: QueryDb,
+    modIdx: u32,
+    modName: Str,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    interner: Interner
+): bool ! Alloc + Fs {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        if db.slotAt(fid).modIdx == modIdx {
+            const path = db.pathSlice(fid)
+            if isBuiltinPlatformPath(path) {
+                return true
+            }
+            return isVendoredPlatformSource(path, modName, root, entryDir, inout ws, interner)
+        }
+    }
+    return false
+}
+
+// Reserved platform namespaces: user code and third-party kor.pkg
+// dependencies may not declare module std.* / sys.* outside the built-in
+// stdlib roots. Violations are E0572 (SupplyChainCapabilityBreach).
+export func checkReservedNamespaces(
+    prog: SemaProgram,
+    db: QueryDb,
+    root: Str,
+    entryDir: Str,
+    inout ws: WsManifest,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) ! Alloc + Fs {
+    const mods = prog.modules.asSlice()
+    for mi in 0..mods.len() {
+        const mm = mods[mi]
+        let name: Str = interner.resolve(mm.modSym)
+        let prefix: Str = ""
+        if strEq(name, "std") || startsWith(name, "std.") {
+            prefix = "std"
+        } else if strEq(name, "sys") || startsWith(name, "sys.") {
+            prefix = "sys"
+        }
+        if prefix.len == 0 {
+            continue
+        }
+        if isBuiltinPlatformModule(db, mi.toU32(), name, root, entryDir, inout ws, interner) {
+            continue
+        }
+        let tokStart: usize = 0
+        for fi in 0..db.fileCount() {
+            const fid = FileId { raw: fi.toU32() }
+            if db.slotAt(fid).modIdx != mi.toU32() {
+                continue
+            }
+            const nodes0 = db.nodeSlice(fid)
+            const toks0 = db.tokSlice(fid)
+            for ni in 0..nodes0.len {
+                if nodes0[ni].kind == NodeKind.ModuleDecl && nodes0[ni].firstTok < toks0.len {
+                    tokStart = toks0[nodes0[ni].firstTok].start
+                    break
+                }
+            }
+            break
+        }
+        let msg = String.new()
+        msg.appendBytes("reserved platform namespace '")
+        msg.appendBytes(prefix)
+        msg.appendBytes(".*' cannot be declared outside built-in stdlib")
+        let msym = interner.intern(msg.asStr())
+        (move msg).free()
+        diags.push(SemaDiag {
+                msgSym: msym,
+                kind: .CeilingViolation,
+                modSym: mm.modSym,
+                subjectSym: mm.modSym,
+                tokStart: tokStart,
+                tokLen: 0
+            })
+    }
+}
+
+export func overlayNormEq(a: Str, b: Str): bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        const ca = if a[i] == b'\\' {
+            b'/'
+        } else {
+            a[i]
+        }
+        const cb = if b[i] == b'\\' {
+            b'/'
+        } else {
+            b[i]
+        }
+        if ca != cb {
+            return false
+        }
+    }
+    return true
+}
+
+export func overlayFind(o: OverlaySet, path: Str): i32 {
+    let i = o.pathOff.len()
+    while i > 0 {
+        i -= 1
+        const off = o.pathOff.asSlice()[i]
+        const ln = o.pathLen.asSlice()[i]
+        let stored: Str = o.data.asSlice()[off.toUsize()..(off + ln).toUsize()]
+        if overlayNormEq(stored, path) {
+            return i.toI32()
+        }
+    }
+    return -1
+}
+
+export func overlayIsEmpty(o: OverlaySet): bool => o.pathOff.len() == 0
+
+export func writeTimingLine(text: Str) ! Io {
+    raw {
+        kor_rt_write_stderr(text.ptr, text.len)
+    }
+}
+
+export func emptyKriCache(): KriCache {
+    return KriCache {
+        ok: false,
+        manifestHash: List<u8>.new(),
+        workspaceSigHash: List<u8>.new(),
+        files: List<KriFileRec>.new()
+    }
+}
+
+export func loadKriCache(root: Str): KriCache ! Alloc + Fs {
+    if !kriCacheActive(root) {
+        return emptyKriCache()
+    }
+    let pathBuf = StrBuf.new()
+    defer {
+        (move pathBuf).free()
+    }
+    pathBuf.pushStr(root)
+    pathBuf.pushStr("/.kor-cache/ws_v2.kri")
+    const data = readIfExists(pathBuf.asStr())
+    defer {
+        (move data).free()
+    }
+    if data.len() == 0 {
+        return emptyKriCache()
+    }
+    return kriDecode(data.asSlice())
+}
+
+// Numeric syntax code (EXXXX without the E) -> the sema diagnostic kind.
+export func syntaxDiagKind(code: u32): DiagKind => switch code {
+    2 => DiagKind.InvalidToken
+    3 => DiagKind.ForbiddenBidiControl
+    101 => DiagKind.UnexpectedToken
+    102 => DiagKind.UnclosedDelimiter
+    105 => DiagKind.MissingExpression
+    _ => DiagKind.UnexpectedToken
+}
+
+export func kor1Now(on: bool): i64 {
+    if on {
+        return nowMs()
+    }
+    return 0
+}
+
+// Sprint 39: KOR1_TIMING phase accumulation. When the env flag is
+// unset this is a single env probe per file and no clock calls.
+export func kor1TimingOn(): bool => envIsSet("KOR1_TIMING")
+
+export func ingestDbFileCore(
+    inout prog: SemaProgram,
+    inout db: QueryDb,
+    fid: FileId,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>,
+    inout diags: List<SemaDiag>,
+    hasPre: bool,
+    preTok: u32[],
+    preQual: u32[]
+): i32 ! Alloc {
+    const slot = db.slotAt(fid)
+    if !slot.losslessOk {
+        return 2
+    }
+    let timingSub = kor1TimingOn()
+    let tSub0 = kor1Now(timingSub)
+    const hir = lowerToHir(
+        db.srcSlice(fid),
+        db.tokSlice(fid),
+        db.nodeSlice(fid),
+        inout interner)
+    if timingSub {
+        db.timingLowerMs += nowMs() - tSub0
+    }
+    defer {
+        (move hir).free()
+    }
+    if slot.diagLen > 0 {
+        const codes = db.diagCodeSlice(fid)
+        const starts = db.diagStartSlice(fid)
+        for k in 0..codes.len {
+            diags.push(SemaDiag { msgSym: 0,
+                    kind: syntaxDiagKind(codes[k]),
+                    modSym: hir.moduleSym,
+                    subjectSym: 0,
+                    tokStart: if k < starts.len {
+                        starts[k].toUsize()
+                    } else {
+                        0
+                    },
+                    tokLen: 0
+                })
+        }
+        return 1
+    }
+    const _ = seen.insert(hir.moduleSym, 1)
+    const imps = hir.imports.asSlice()
+    for i in 0..imps.len {
+        const target = imps[i].modulePathSym
+        if seen.insert(target, 1) {
+            pending.push(target)
+        }
+    }
+    const before = prog.modules.len()
+    let tSub1 = kor1Now(timingSub)
+    ingestModulePre(inout prog, db.srcSlice(fid), db.tokSlice(fid), db.nodeSlice(fid), hir, hasPre, preTok, preQual)
+    if timingSub {
+        db.timingIngestModMs += nowMs() - tSub1
+    }
+    let tSub2 = kor1Now(timingSub)
+    if prog.modules.len() > before {
+        db.setModIdx(fid, (prog.modules.len() - 1).toU32())
+        // Sprint 42: @kabi registration at ingest so checkWorkspace's
+        // E0592 type validation sees the marked set.
+        registerKabiForModule(
+            inout prog,
+            db.srcSlice(fid),
+            db.tokSlice(fid),
+            db.nodeSlice(fid),
+            (prog.modules.len() - 1).toU32(),
+            hir.moduleSym,
+            inout interner,
+            inout diags
+        )
+        // Sprint 44: @test registration at ingest (validated in
+        // checkWorkspace via checkTestItems).
+        registerTestForModule(
+            inout prog,
+            db.srcSlice(fid),
+            db.tokSlice(fid),
+            db.nodeSlice(fid),
+            (prog.modules.len() - 1).toU32(),
+            hir.moduleSym,
+            inout interner,
+            inout diags
+        )
+        if timingSub {
+            db.timingRegisterMs += nowMs() - tSub2
+        }
+    }
+    return if slot.errorCount > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// Lowers (`lowerToHir`) and ingests one already-parsed db file, queueing its
+// unseen imports. Returns 0 on success, 1 on parse errors, 2 on lossless
+// failure — the slot recorded all three at Q1 time.
+export func ingestDbFile(
+    inout prog: SemaProgram,
+    inout db: QueryDb,
+    fid: FileId,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>,
+    inout diags: List<SemaDiag>
+): i32 ! Alloc {
+    let none = List<u32>.new()
+    defer {
+        (move none).free()
+    }
+    return ingestDbFileCore(
+        inout prog,
+        inout db,
+        fid,
+        inout interner,
+        inout pending,
+        inout seen,
+        inout diags,
+        false,
+        none.asSlice(),
+        none.asSlice()
+    )
+}
+
+// Parses `src` into the db (Q1, exactly once) and ingests it. Sprint
+// 32C: when the KRI2 cache holds this path with a byte-identical
+// srcHash, the file replays from cache (`loadCachedFileInto`, token
+// syms re-interned in order) instead of re-lexing/re-parsing.
+export func ingestCandidateDb(
+    inout prog: SemaProgram,
+    inout db: QueryDb,
+    src: Str,
+    path: Str,
+    inout interner: Interner,
+    inout pending: List<u32>,
+    inout seen: SymMap<u32>,
+    inout diags: List<SemaDiag>,
+    cache: KriCache
+): i32 ! Alloc {
+    let timing = kor1TimingOn()
+    if cache.ok {
+        const recIdx = kriFindFile(cache, path)
+        if recIdx >= 0 {
+            const curHash = kriSrcHash(src)
+            let sameHash = kriHashEq(cache.files.asSlice()[recIdx.toUsize()].srcHash.asSlice(), curHash.asSlice())
+            (move curHash).free()
+            if sameHash {
+                const fidHit = db.loadCachedFileInto(cache.files.asSlice()[recIdx.toUsize()], path, src, inout interner)
+                let tH0 = kor1Now(timing)
+                let rHit = ingestDbFile(
+                    inout prog,
+                    inout db,
+                    fidHit,
+                    inout interner,
+                    inout pending,
+                    inout seen,
+                    inout diags
+                )
+                if timing {
+                    db.timingHirMs += nowMs() - tH0
+                }
+                return rHit
+            }
+        }
+    }
+    let tP0 = kor1Now(timing)
+    const fid = db.parseFileInto(path, src, inout interner)
+    if timing {
+        db.timingParseMs += nowMs() - tP0
+    }
+    let tH1 = kor1Now(timing)
+    let rMiss = ingestDbFile(
+        inout prog,
+        inout db,
+        fid,
+        inout interner,
+        inout pending,
+        inout seen,
+        inout diags
+    )
+    if timing {
+        db.timingHirMs += nowMs() - tH1
+    }
+    return rMiss
+}
+
+export func overlayText(o: OverlaySet, idx: i32): Str {
+    if idx < 0 || idx.toUsize() >= o.textOff.len() {
+        return ""
+    }
+    const off = o.textOff.asSlice()[idx.toUsize()]
+    const ln = o.textLen.asSlice()[idx.toUsize()]
+    return o.data.asSlice()[off.toUsize()..(off + ln).toUsize()]
+}
