@@ -1,0 +1,453 @@
+@profile(.native)
+module sema.effects.mask
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.string { String }
+import std.interner { Interner }
+
+// Internal bit constants for the effect-mask module. The public API in
+// `sema.effects` re-exports the same values under their historical names.
+export meta const FXM_ALLOC_HEAP: u64 = 1
+export meta const FXM_ALLOC_FRAME: u64 = 2
+export meta const FXM_FS_READ: u64 = 4
+export meta const FXM_FS_WRITE: u64 = 8
+export meta const FXM_NET_CONNECT: u64 = 16
+export meta const FXM_NET_LISTEN: u64 = 32
+export meta const FXM_IO_CONSOLE: u64 = 64
+export meta const FXM_CLOCK: u64 = 128
+export meta const FXM_RAND: u64 = 256
+export meta const FXM_ENV: u64 = 512
+export meta const FXM_SPAWN: u64 = 1024
+export meta const FXM_SUSPEND: u64 = 2048
+export meta const FXM_FOREIGN: u64 = 4096
+export meta const FXM_DIAG: u64 = 8192
+
+export meta const FXM_UNTRUSTED: u64 = FXM_FOREIGN | FXM_ALLOC_HEAP | FXM_FS_READ | FXM_FS_WRITE | FXM_NET_CONNECT | FXM_NET_LISTEN | FXM_IO_CONSOLE | FXM_CLOCK | FXM_RAND | FXM_ENV | FXM_SUSPEND
+
+export meta const FXM_LEGACY_ALLOC: u32 = 1
+export meta const FXM_LEGACY_IO: u32 = 2
+export meta const FXM_LEGACY_FS: u32 = 4
+export meta const FXM_LEGACY_NET: u32 = 8
+export meta const FXM_LEGACY_CLOCK: u32 = 16
+export meta const FXM_LEGACY_RAND: u32 = 32
+export meta const FXM_LEGACY_THREAD: u32 = 64
+export meta const FXM_LEGACY_FIBER: u32 = 128
+export meta const FXM_LEGACY_MAIN_THREAD: u32 = 256
+
+export meta const FXM_PROP_BLOCKING: u32 = 1
+export meta const FXM_PROP_UNBOUNDED: u32 = 2
+export meta const FXM_PROP_NONDETERMINISTIC: u32 = 4
+export meta const FXM_PROP_OBSERVABILITY: u32 = 8
+
+export meta const FXM_FXF_PURE: u8 = 1
+export meta const FXM_FXF_HAS_USES: u8 = 2
+export meta const FXM_FXF_TRUSTED: u8 = 4
+export meta const FXM_FXF_PARAM_USES: u8 = 8
+
+export meta const FXM_NO_ITEM: u32 = 0xFFFFFFFF
+
+export enum EffectChannel: u32 {
+    None = 0,
+    Alloc = 1,
+    Fs = 2,
+    Diag = 3,
+    Spawn = 4,
+    Clock = 5,
+    Rand = 6,
+    Net = 7,
+    Io = 8,
+    Env = 9
+}
+
+export struct PropMask {
+    export bits: u32
+
+    export static func of(bits: u32): PropMask => PropMask { bits: bits }
+    export static func none(): PropMask => PropMask { bits: 0 }
+    export func isEmpty(): bool => this.bits == 0
+    export func intersects(other: PropMask): bool => (this.bits & other.bits) != 0
+    export func lowestBit(): PropMask => PropMask { bits: this.bits & (~this.bits +% 1) }
+    export func union(other: PropMask): PropMask => PropMask { bits: this.bits | other.bits }
+}
+
+export struct EffectMask {
+    export bits: u64
+
+    export static func of(bits: u64): EffectMask => EffectMask { bits: bits }
+    export static func none(): EffectMask => EffectMask { bits: 0 }
+    export func isEmpty(): bool => this.bits == 0
+    export func without(strip: EffectMask): EffectMask => EffectMask { bits: this.bits & ~strip.bits }
+    export func union(other: EffectMask): EffectMask => EffectMask { bits: this.bits | other.bits }
+    export func andMask(other: EffectMask): EffectMask => EffectMask { bits: this.bits & other.bits }
+    export func intersects(other: EffectMask): bool => (this.bits & other.bits) != 0
+    export func lowestBit(): EffectMask => EffectMask { bits: this.bits & (~this.bits +% 1) }
+    export func firstForProp(prop: PropMask): EffectMask {
+        return this.andMask(effectsOfProp(prop)).lowestBit()
+    }
+    export func propMask(): PropMask => propsOf(this)
+    export func toLegacy(): LegacyMask => legacyOfEffects(this)
+}
+
+export struct LegacyMask {
+    export bits: u32
+
+    export static func of(bits: u32): LegacyMask => LegacyMask { bits: bits }
+    export static func none(): LegacyMask => LegacyMask { bits: 0 }
+    export func isEmpty(): bool => this.bits == 0
+    export func toV2(): EffectMask {
+        let out: u64 = 0
+        if (this.bits & FXM_LEGACY_ALLOC) != 0 {
+            out |= FXM_ALLOC_HEAP
+        }
+        if (this.bits & FXM_LEGACY_IO) != 0 {
+            out |= FXM_IO_CONSOLE
+        }
+        if (this.bits & FXM_LEGACY_FS) != 0 {
+            out |= FXM_FS_READ | FXM_FS_WRITE
+        }
+        if (this.bits & FXM_LEGACY_NET) != 0 {
+            out |= FXM_NET_CONNECT | FXM_NET_LISTEN
+        }
+        if (this.bits & FXM_LEGACY_CLOCK) != 0 {
+            out |= FXM_CLOCK
+        }
+        if (this.bits & FXM_LEGACY_RAND) != 0 {
+            out |= FXM_RAND
+        }
+        if (this.bits & FXM_LEGACY_THREAD) != 0 {
+            out |= FXM_SPAWN
+        }
+        if (this.bits & FXM_LEGACY_FIBER) != 0 {
+            out |= FXM_SUSPEND
+        }
+        return EffectMask.of(out)
+    }
+}
+
+export struct ParsedFxSet {
+    export eff: EffectMask
+    export props: PropMask
+    export empty: bool
+    export bad: bool
+}
+
+export func emptyParsedFxSet(): ParsedFxSet => ParsedFxSet {
+    eff: EffectMask.none(),
+    props: PropMask.none(),
+    empty: true,
+    bad: false
+}
+
+export func legacyOfEffects(mask: EffectMask): LegacyMask {
+    let out: u32 = 0
+    if (mask.bits & (FXM_ALLOC_HEAP | FXM_ALLOC_FRAME)) != 0 {
+        out |= FXM_LEGACY_ALLOC
+    }
+    if (mask.bits & (FXM_FS_READ | FXM_FS_WRITE)) != 0 {
+        out |= FXM_LEGACY_FS
+    }
+    if (mask.bits & (FXM_NET_CONNECT | FXM_NET_LISTEN)) != 0 {
+        out |= FXM_LEGACY_NET
+    }
+    if (mask.bits & FXM_IO_CONSOLE) != 0 {
+        out |= FXM_LEGACY_IO
+    }
+    if (mask.bits & FXM_CLOCK) != 0 {
+        out |= FXM_LEGACY_CLOCK
+    }
+    if (mask.bits & FXM_RAND) != 0 {
+        out |= FXM_LEGACY_RAND
+    }
+    if (mask.bits & FXM_SPAWN) != 0 {
+        out |= FXM_LEGACY_THREAD
+    }
+    if (mask.bits & FXM_SUSPEND) != 0 {
+        out |= FXM_LEGACY_FIBER
+    }
+    return LegacyMask.of(out)
+}
+
+export func propsOf(mask: EffectMask): PropMask {
+    let props: u32 = 0
+    if (mask.bits & FXM_ALLOC_HEAP) != 0 {
+        props |= FXM_PROP_UNBOUNDED
+    }
+    if (mask.bits & (FXM_FS_READ | FXM_FS_WRITE | FXM_NET_CONNECT | FXM_NET_LISTEN | FXM_IO_CONSOLE)) != 0 {
+        props |= FXM_PROP_BLOCKING
+    }
+    if (mask.bits & (FXM_CLOCK | FXM_RAND | FXM_ENV)) != 0 {
+        props |= FXM_PROP_NONDETERMINISTIC
+    }
+    if (mask.bits & FXM_DIAG) != 0 {
+        props |= FXM_PROP_OBSERVABILITY
+    }
+    return PropMask.of(props)
+}
+
+export func effectsOfProp(prop: PropMask): EffectMask {
+    let bits: u64 = 0
+    if (prop.bits & FXM_PROP_UNBOUNDED) != 0 {
+        bits |= FXM_ALLOC_HEAP
+    }
+    if (prop.bits & FXM_PROP_BLOCKING) != 0 {
+        bits |= FXM_FS_READ | FXM_FS_WRITE | FXM_NET_CONNECT | FXM_NET_LISTEN | FXM_IO_CONSOLE
+    }
+    if (prop.bits & FXM_PROP_NONDETERMINISTIC) != 0 {
+        bits |= FXM_CLOCK | FXM_RAND | FXM_ENV
+    }
+    if (prop.bits & FXM_PROP_OBSERVABILITY) != 0 {
+        bits |= FXM_DIAG
+    }
+    return EffectMask.of(bits)
+}
+
+export func singleName(name: Str): EffectMask => switch name {
+    "Alloc" => EffectMask.of(FXM_ALLOC_HEAP)
+    "Fs" => EffectMask.of(FXM_FS_READ | FXM_FS_WRITE)
+    "Net" => EffectMask.of(FXM_NET_CONNECT | FXM_NET_LISTEN)
+    "Io" => EffectMask.of(FXM_IO_CONSOLE)
+    "Clock" => EffectMask.of(FXM_CLOCK)
+    "Rand" => EffectMask.of(FXM_RAND)
+    "Env" => EffectMask.of(FXM_ENV)
+    "Spawn" => EffectMask.of(FXM_SPAWN)
+    "Thread" => EffectMask.of(FXM_SPAWN)
+    "Suspend" => EffectMask.of(FXM_SUSPEND)
+    "Foreign" => EffectMask.of(FXM_FOREIGN)
+    "Diag" => EffectMask.of(FXM_DIAG)
+    _ => EffectMask.none()
+}
+
+export func effectOfParts(first: Str, second: Str): EffectMask {
+    if second.len == 0 {
+        return singleName(first)
+    }
+    return switch first {
+        "Alloc" => switch second {
+            "Heap" => EffectMask.of(FXM_ALLOC_HEAP)
+            "Frame" => EffectMask.of(FXM_ALLOC_FRAME)
+            _ => EffectMask.none()
+        }
+        "Fs" => switch second {
+            "Read" => EffectMask.of(FXM_FS_READ)
+            "Write" => EffectMask.of(FXM_FS_WRITE)
+            _ => EffectMask.none()
+        }
+        "Net" => switch second {
+            "Connect" => EffectMask.of(FXM_NET_CONNECT)
+            "Listen" => EffectMask.of(FXM_NET_LISTEN)
+            _ => EffectMask.none()
+        }
+        "Io" => switch second {
+            "Console" => EffectMask.of(FXM_IO_CONSOLE)
+            _ => EffectMask.none()
+        }
+        _ => EffectMask.none()
+    }
+}
+
+export func effectByName(name: Str): EffectMask => switch name {
+    "Alloc.Heap" => EffectMask.of(FXM_ALLOC_HEAP)
+    "Alloc" => EffectMask.of(FXM_ALLOC_HEAP)
+    "Alloc.Frame" => EffectMask.of(FXM_ALLOC_FRAME)
+    "Fs.Read" => EffectMask.of(FXM_FS_READ)
+    "Fs.Write" => EffectMask.of(FXM_FS_WRITE)
+    "Fs" => EffectMask.of(FXM_FS_READ | FXM_FS_WRITE)
+    "Net.Connect" => EffectMask.of(FXM_NET_CONNECT)
+    "Net.Listen" => EffectMask.of(FXM_NET_LISTEN)
+    "Net" => EffectMask.of(FXM_NET_CONNECT | FXM_NET_LISTEN)
+    "Io.Console" => EffectMask.of(FXM_IO_CONSOLE)
+    "Io" => EffectMask.of(FXM_IO_CONSOLE)
+    "Clock" => EffectMask.of(FXM_CLOCK)
+    "Rand" => EffectMask.of(FXM_RAND)
+    "Env" => EffectMask.of(FXM_ENV)
+    "Spawn" => EffectMask.of(FXM_SPAWN)
+    "Thread" => EffectMask.of(FXM_SPAWN)
+    "Suspend" => EffectMask.of(FXM_SUSPEND)
+    "Foreign" => EffectMask.of(FXM_FOREIGN)
+    "Diag" => EffectMask.of(FXM_DIAG)
+    _ => EffectMask.none()
+}
+
+export func propByName(name: Str): PropMask => switch name {
+    "Blocking" => PropMask.of(FXM_PROP_BLOCKING)
+    "Unbounded" => PropMask.of(FXM_PROP_UNBOUNDED)
+    "Nondeterministic" => PropMask.of(FXM_PROP_NONDETERMINISTIC)
+    "Observability" => PropMask.of(FXM_PROP_OBSERVABILITY)
+    _ => PropMask.none()
+}
+
+export func effectNameOfBit(bit: EffectMask): Str {
+    if bit.bits == FXM_ALLOC_HEAP {
+        return "Alloc.Heap"
+    }
+    if bit.bits == FXM_ALLOC_FRAME {
+        return "Alloc.Frame"
+    }
+    if bit.bits == FXM_FS_READ {
+        return "Fs.Read"
+    }
+    if bit.bits == FXM_FS_WRITE {
+        return "Fs.Write"
+    }
+    if bit.bits == FXM_NET_CONNECT {
+        return "Net.Connect"
+    }
+    if bit.bits == FXM_NET_LISTEN {
+        return "Net.Listen"
+    }
+    if bit.bits == FXM_IO_CONSOLE {
+        return "Io.Console"
+    }
+    if bit.bits == FXM_CLOCK {
+        return "Clock"
+    }
+    if bit.bits == FXM_RAND {
+        return "Rand"
+    }
+    if bit.bits == FXM_ENV {
+        return "Env"
+    }
+    if bit.bits == FXM_SPAWN {
+        return "Spawn"
+    }
+    if bit.bits == FXM_SUSPEND {
+        return "Suspend"
+    }
+    if bit.bits == FXM_FOREIGN {
+        return "Foreign"
+    }
+    if bit.bits == FXM_DIAG {
+        return "Diag"
+    }
+    return "?"
+}
+
+export func propTextOfBit(bit: PropMask): Str {
+    if bit.bits == FXM_PROP_BLOCKING {
+        return "Blocking"
+    }
+    if bit.bits == FXM_PROP_UNBOUNDED {
+        return "Unbounded"
+    }
+    if bit.bits == FXM_PROP_NONDETERMINISTIC {
+        return "Nondeterministic"
+    }
+    if bit.bits == FXM_PROP_OBSERVABILITY {
+        return "Observability"
+    }
+    return "?"
+}
+
+export func legacyEffectBit(name: Str): u32 => switch name {
+    "Alloc" => FXM_LEGACY_ALLOC
+    "Io" => FXM_LEGACY_IO
+    "Fs" => FXM_LEGACY_FS
+    "Net" => FXM_LEGACY_NET
+    "Clock" => FXM_LEGACY_CLOCK
+    "Rand" => FXM_LEGACY_RAND
+    "Thread" => FXM_LEGACY_THREAD
+    "Fiber" => FXM_LEGACY_FIBER
+    "MainThread" => FXM_LEGACY_MAIN_THREAD
+    _ => 0
+}
+
+export func legacyCeilingBit(name: Str): u32 => switch name {
+    "-Alloc" => FXM_LEGACY_ALLOC
+    "-Io" => FXM_LEGACY_IO
+    "-Fs" => FXM_LEGACY_FS
+    "-Net" => FXM_LEGACY_NET
+    "-Clock" => FXM_LEGACY_CLOCK
+    "-Rand" => FXM_LEGACY_RAND
+    "-Thread" => FXM_LEGACY_THREAD
+    "-Fiber" => FXM_LEGACY_FIBER
+    "-MainThread" => FXM_LEGACY_MAIN_THREAD
+    _ => 0
+}
+
+export func channelOfNameValue(name: Str): EffectChannel => switch name {
+    "alloc" => .Alloc
+    "fs" => .Fs
+    "diag" => .Diag
+    "spawn" => .Spawn
+    "clock" => .Clock
+    "rand" => .Rand
+    "net" => .Net
+    "io" => .Io
+    "env" => .Env
+    _ => .None
+}
+
+export func channelId(ch: EffectChannel): u32 => switch ch {
+    .None => 0
+    .Alloc => 1
+    .Fs => 2
+    .Diag => 3
+    .Spawn => 4
+    .Clock => 5
+    .Rand => 6
+    .Net => 7
+    .Io => 8
+    .Env => 9
+}
+
+export func channelOfId(id: u32): EffectChannel => switch id {
+    1 => .Alloc
+    2 => .Fs
+    3 => .Diag
+    4 => .Spawn
+    5 => .Clock
+    6 => .Rand
+    7 => .Net
+    8 => .Io
+    9 => .Env
+    _ => .None
+}
+
+export func familyOfChannelId(ch: EffectChannel): EffectMask => switch ch {
+    .Alloc => EffectMask.of(FXM_ALLOC_HEAP | FXM_ALLOC_FRAME)
+    .Fs => EffectMask.of(FXM_FS_READ | FXM_FS_WRITE)
+    .Diag => EffectMask.of(FXM_DIAG)
+    .Spawn => EffectMask.of(FXM_SPAWN | FXM_SUSPEND)
+    .Clock => EffectMask.of(FXM_CLOCK)
+    .Rand => EffectMask.of(FXM_RAND)
+    .Net => EffectMask.of(FXM_NET_CONNECT | FXM_NET_LISTEN)
+    .Io => EffectMask.of(FXM_IO_CONSOLE)
+    .Env => EffectMask.of(FXM_ENV)
+    .None => EffectMask.none()
+}
+
+export func handlerProvided(typeName: Str): EffectMask => switch typeName {
+    "Arena" => EffectMask.of(FXM_ALLOC_FRAME)
+    "DirReadOnly" => EffectMask.of(FXM_FS_READ)
+    "DiagCapture" => EffectMask.of(FXM_DIAG)
+    "SimScheduler" => EffectMask.of(FXM_SPAWN)
+    "SimRng" => EffectMask.of(FXM_RAND)
+    _ => EffectMask.none()
+}
+
+export func handlerProvidedSym(inout interner: Interner, sym: u32): EffectMask {
+    if sym == 0 {
+        return EffectMask.none()
+    }
+    return handlerProvided(interner.resolve(sym))
+}
+
+export func appendUsize(inout s: String, v: usize) uses { Alloc.Heap } {
+    if v == 0 {
+        s.appendByte(b'0')
+        return
+    }
+    let digits = List<u8>.new()
+    let base: usize = (b'9' -b'0').toUsize() + 1
+    let n: usize = v
+    while n > 0 {
+        let dig: usize = n % base
+        digits.push(b'0' + dig.toU8())
+        n /= base
+    }
+    const count: usize = digits.len()
+    for di in 0..count {
+        s.appendByte(digits.asSlice()[count - 1 - di])
+    }
+}

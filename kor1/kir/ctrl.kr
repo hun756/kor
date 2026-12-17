@@ -107,6 +107,8 @@ import kir.emit_inst {
 }
 import kir.emit_mem {
     binOp,
+    bitNotMaskHi,
+    bitNotMaskLo,
     bitNotOp,
     boolNot,
     callRet,
@@ -250,7 +252,7 @@ func lowerBlockNodeImpl(
     inout interner: Interner,
     blockId: u32,
     want: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
     const scope = bindScope(c)
     const dmark = deferMark(c)
     const omark = c.owned.ownedCount
@@ -309,7 +311,7 @@ func lowerStmtNodeImpl(
     inout interner: Interner,
     stmtId: u32,
     want: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
     const node = mv.nodes[stmtId.toUsize()]
     const kind = node.kind
     if kind == NodeKind.Block {
@@ -616,7 +618,7 @@ export func lowerExprNodeImpl(
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
+    exprPos: bool, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
     const node = mv.nodes[nodeId.toUsize()]
     const kind = node.kind
     if kind == NodeKind.LiteralExpr {
@@ -1108,20 +1110,43 @@ export func lowerExprNodeImpl(
             let v = simdValueOf(inout m, inout c, rhs, rhs.ty)
             return valE(rhs.ty, simdUnary(inout m, inout c, v, code, rhs.ty))
         }
-        if rhs.lit == LIT_INT {
-            const nlo = negLo(rhs.lo)
-            const nhi = negHi(rhs.lo, rhs.hi)
-            return intLitE(
-                rhs.ty,
-                constInt(inout m, inout c, rhs.ty, nlo, nhi),
-                nlo,
-                nhi
-            )
-        }
-        if rhs.v == NO_VAL || rhs.ty == NO_TY {
-            return valE(want, zeroOf(inout m, inout c, want))
+        if strEq(op, "~") {
+            if rhs.ty != NO_TY && isIntTy(inout m, rhs.ty) {
+                const ml = bitNotMaskLo(m, rhs.ty)
+                const mh = bitNotMaskHi(m, rhs.ty)
+                if rhs.lit == LIT_INT {
+                    const nlo = rhs.lo ^ ml
+                    const nhi = rhs.hi ^ mh
+                    return intLitE(
+                        rhs.ty,
+                        constInt(inout m, inout c, rhs.ty, nlo, nhi),
+                        nlo,
+                        nhi
+                    )
+                }
+                if rhs.v != NO_VAL {
+                    return valE(rhs.ty, bitNotOp(inout m, inout c, rhs.v, rhs.ty))
+                }
+            }
+            if rhs.v == NO_VAL || rhs.ty == NO_TY {
+                return valE(want, zeroOf(inout m, inout c, want))
+            }
+            return valE(rhs.ty, rhs.v)
         }
         if strEq(op, "-") {
+            if rhs.lit == LIT_INT {
+                const nlo = negLo(rhs.lo)
+                const nhi = negHi(rhs.lo, rhs.hi)
+                return intLitE(
+                    rhs.ty,
+                    constInt(inout m, inout c, rhs.ty, nlo, nhi),
+                    nlo,
+                    nhi
+                )
+            }
+            if rhs.v == NO_VAL || rhs.ty == NO_TY {
+                return valE(want, zeroOf(inout m, inout c, want))
+            }
             if isFloatTy(inout m, rhs.ty) {
                 return valE(rhs.ty, fnegOp(inout m, inout c, rhs.v, rhs.ty))
             }
@@ -1130,6 +1155,9 @@ export func lowerExprNodeImpl(
                 rhs.ty,
                 binOp(inout m, inout c, KOP_SUB_WRAP, zero, rhs.v, rhs.ty)
             )
+        }
+        if rhs.v == NO_VAL || rhs.ty == NO_TY {
+            return valE(want, zeroOf(inout m, inout c, want))
         }
         if !isIntTy(inout m, rhs.ty) {
             return valE(rhs.ty, rhs.v)
@@ -1534,7 +1562,7 @@ export func isoLockEnter(inout m: KirModule, inout c: LCtx, inout interner: Inte
     return isoLockEnterImpl(inout m, inout c, inout interner, thisPtrVal)
 }
 
-export func isoLockExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView) uses { Alloc.Heap } {
+export func isoLockExit(inout m: KirModule, inout c: LCtx, inout interner: Interner, dmark: u32, mv: ModView) uses { Alloc.Heap, Env } {
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
     isoLockExitImpl(inout m, inout c, inout interner, dmark, mv, hook)
@@ -1566,7 +1594,7 @@ export func lowerExprNode(
     inout interner: Interner,
     nodeId: u32,
     want: u32,
-    exprPos: bool, mv: ModView): EVal uses { Alloc.Heap } {
+    exprPos: bool, mv: ModView): EVal uses { Alloc.Heap, Env } {
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
     return lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hook)
@@ -1580,7 +1608,7 @@ export func lowerFuncBodyNode(
     inout c: LCtx,
     inout interner: Interner,
     bodyId: u32,
-    isArrow: bool, mv: ModView): EVal uses { Alloc.Heap } {
+    isArrow: bool, mv: ModView): EVal uses { Alloc.Heap, Env } {
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
     return lowerFuncBodyNodeImpl(inout m, inout c, inout interner, bodyId, isArrow, mv, hook)
@@ -1590,7 +1618,7 @@ export func lowerReturnNode(
     inout m: KirModule,
     inout c: LCtx,
     inout interner: Interner,
-    exprId: u32, mv: ModView): EVal uses { Alloc.Heap } {
+    exprId: u32, mv: ModView): EVal uses { Alloc.Heap, Env } {
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
     return lowerReturnNodeImpl(inout m, inout c, inout interner, exprId, mv, hook)
@@ -1620,7 +1648,7 @@ export func storeOptionSret(inout m: KirModule, inout c: LCtx, v: EVal) uses { A
     storeOptionSretImpl(inout m, inout c, v)
 }
 class LowerHookImpl: LowerHook {
-    export func expr(inout m: KirModule, inout c: LCtx, inout interner: Interner, nodeId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap } => lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hookSelf)
-    export func stmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, stmtId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap } => lowerStmtNodeImpl(inout m, inout c, inout interner, stmtId, want, exprPos, mv, hookSelf)
-    export func block(inout m: KirModule, inout c: LCtx, inout interner: Interner, blockId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap } => lowerBlockNodeImpl(inout m, inout c, inout interner, blockId, want, exprPos, mv, hookSelf)
+    export func expr(inout m: KirModule, inout c: LCtx, inout interner: Interner, nodeId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap, Env } => lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hookSelf)
+    export func stmt(inout m: KirModule, inout c: LCtx, inout interner: Interner, stmtId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap, Env } => lowerStmtNodeImpl(inout m, inout c, inout interner, stmtId, want, exprPos, mv, hookSelf)
+    export func block(inout m: KirModule, inout c: LCtx, inout interner: Interner, blockId: u32, want: u32, exprPos: bool, mv: ModView, inout hookSelf: poly<LowerHook>): EVal uses { Alloc.Heap, Env } => lowerBlockNodeImpl(inout m, inout c, inout interner, blockId, want, exprPos, mv, hookSelf)
 }
