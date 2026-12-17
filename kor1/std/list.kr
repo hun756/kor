@@ -15,7 +15,7 @@ import std.alloc {
     trapAllocErr,
     trapBounds
 }
-import std.list_sort { sortList }
+import std.list_sort { sortList, sortListPoly, ICmp }
 
 // Sprint 58 (v0.1.3): production List rebuilt on the shared checked
 // allocator policy (std.alloc). Invariants: an empty or zero-sized
@@ -33,6 +33,14 @@ export meta const POLY_LIST_INIT_CAP: usize = 4
 // LIFO destruction of `n` elements starting at `ptr`. The
 // `needsDrop<T>()` guard is compile-time: POD element types emit
 // zero instructions here.
+export interface IPred<T> {
+    export func test(v: T): bool
+}
+
+export interface ISame<T> {
+    export func same(a: T, b: T): bool
+}
+
 export func dropRange<T>(ptr: T*, n: usize) {
     if !needsDrop<T>() {
         return
@@ -109,7 +117,9 @@ export class Drain<T> {
             }
         }
         if this.cap > 0 {
-            this.alloc.deallocate(raw { ptrCast<u8>(this.buf) }, MemLayout { size: this.cap * sizeOf<T>(), align: alignOf<T>() }) catch (e) => trapAllocErr(e)
+            raw {
+                kor_rt_free(ptrCast<u8>(this.buf), this.cap * sizeOf<T>(), alignOf<T>())
+            }
         }
     }
 }
@@ -509,10 +519,6 @@ export class List<T> {
     }
 
     export inout func drain(start0: usize, end0: usize): Drain<T> uses { Alloc.Heap } {
-        return this.tryDrain(start0, end0) catch (e) => trapAllocErr(e)
-    }
-
-    export inout func tryDrain(start0: usize, end0: usize): Drain<T> ! AllocErr uses { Alloc.Heap } {
         let start: usize = start0
         if start > this.count {
             start = this.count
@@ -528,8 +534,13 @@ export class List<T> {
         if n == 0 {
             return Drain<T> { buf: List<T>.sentinel(), cap: 0, front: 0, back: 0 }
         }
-        const layout = try checkedBytes(n, sizeOf<T>(), alignOf<T>())
-        const rawBuf = try this.alloc.allocate(layout)
+        if sizeOf<T>() > 0 && n > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        const rawBuf = raw { kor_rt_alloc(n * sizeOf<T>(), alignOf<T>()) }
+        if raw { ptrIsNull(rawBuf) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
         const buf = raw { ptrCast<T>(rawBuf) }
         raw {
             kor_rt_memmove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, start)), n * sizeOf<T>())
@@ -541,109 +552,6 @@ export class List<T> {
         }
         this.count -= n
         return Drain<T> { buf: buf, cap: n, front: 0, back: n }
-    }
-
-    export inout func retain(pred: fn(T): bool) {
-        let read: usize = 0
-        let write: usize = 0
-        errdefer {
-            if read > write {
-                raw {
-                    kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, write)), ptrCast<u8>(ptrAdd(this.ptr, read)), (this.count - read) * sizeOf<T>())
-                }
-            }
-            this.count = write + (this.count - read)
-        }
-        while read < this.count {
-            const elem: T = raw { ptrRead(ptrAdd(this.ptr, read)) }
-            if pred(elem) {
-                if write != read {
-                    raw {
-                        ptrWrite(ptrAdd(this.ptr, write), elem)
-                    }
-                }
-                write += 1
-            } else {
-                if needsDrop<T>() {
-                    raw {
-                        dropInPlace<T>(ptrAdd(this.ptr, read))
-                    }
-                }
-            }
-            read += 1
-        }
-        this.count = write
-    }
-
-    export inout func dedupBy(same: fn(T, T): bool) {
-        if this.count < 2 {
-            return
-        }
-        let read: usize = 1
-        let write: usize = 1
-        errdefer {
-            if read > write {
-                raw {
-                    kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, write)), ptrCast<u8>(ptrAdd(this.ptr, read)), (this.count - read) * sizeOf<T>())
-                }
-            }
-            this.count = write + (this.count - read)
-        }
-        while read < this.count {
-            const prev: T = raw { ptrRead(ptrAdd(this.ptr, write - 1)) }
-            const cur: T = raw { ptrRead(ptrAdd(this.ptr, read)) }
-            if same(prev, cur) {
-                if needsDrop<T>() {
-                    raw {
-                        dropInPlace<T>(ptrAdd(this.ptr, read))
-                    }
-                }
-            } else {
-                if write != read {
-                    raw {
-                        ptrWrite(ptrAdd(this.ptr, write), cur)
-                    }
-                }
-                write += 1
-            }
-            read += 1
-        }
-        this.count = write
-    }
-
-    export func partitionPoint(pred: fn(T): bool): usize {
-        let lo: usize = 0
-        let hi: usize = this.count
-        while lo < hi {
-            const mid: usize = lo + (hi - lo) / 2
-            if pred(raw { ptrRead(ptrAdd(this.ptr, mid)) }) {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        return lo
-    }
-
-    export func binarySearchBy(val: T, cmp: fn(T, T): i32): T? {
-        let lo: usize = 0
-        let hi: usize = this.count
-        while lo < hi {
-            const mid: usize = lo + (hi - lo) / 2
-            const c: i32 = cmp(raw { ptrRead(ptrAdd(this.ptr, mid)) }, val)
-            if c < 0 {
-                lo = mid + 1
-            } else if c > 0 {
-                hi = mid
-            } else {
-                return mid
-            }
-        }
-        return none
-    }
-
-    export inout func sortBy(cmp: fn(T, T): i32) {
-        sortList<T>(this.ptr, this.count, cmp)
     }
 
     @inline(.always)
@@ -735,6 +643,59 @@ export class List<T> {
         }
         consume(move this)
     }
+}
+
+// Callback operations live in free functions rather than generic
+// methods: the seed monomorphiser cannot lower generic fn/poly
+// parameters on methods (E0420/E0203), while free functions have
+// been validated end-to-end (Sprint 57 poly-hook findings).
+export func retainList<T>(inout xs: List<T>, inout pred: poly<IPred<T>>) {
+    let read: usize = 0
+    let write: usize = 0
+    while read < xs.count {
+        if pred.test(raw { ptrRead(ptrAdd(xs.ptr, read)) }) {
+            if write != read {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(ptrAdd(xs.ptr, write)), ptrCast<u8>(ptrAdd(xs.ptr, read)), sizeOf<T>())
+                }
+            }
+            write += 1
+        } else {
+            if needsDrop<T>() {
+                raw {
+                    dropInPlace<T>(ptrAdd(xs.ptr, read))
+                }
+            }
+        }
+        read += 1
+    }
+    xs.count = write
+}
+
+export func dedupList<T>(inout xs: List<T>, inout same: poly<ISame<T>>) {
+    if xs.count < 2 {
+        return
+    }
+    let read: usize = 1
+    let write: usize = 1
+    while read < xs.count {
+        if same.same(raw { ptrRead(ptrAdd(xs.ptr, write - 1)) }, raw { ptrRead(ptrAdd(xs.ptr, read)) }) {
+            if needsDrop<T>() {
+                raw {
+                    dropInPlace<T>(ptrAdd(xs.ptr, read))
+                }
+            }
+        } else {
+            if write != read {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(ptrAdd(xs.ptr, write)), ptrCast<u8>(ptrAdd(xs.ptr, read)), sizeOf<T>())
+                }
+            }
+            write += 1
+        }
+        read += 1
+    }
+    xs.count = write
 }
 
 // Allocator-free list for arena/region storage. Growth is supplied
