@@ -2,13 +2,14 @@
 module std.list
 
 import sys.rt { kor_rt_alloc, kor_rt_memset, kor_rt_memmove, kor_rt_free }
-import std.arena { Arena }
+import std.arena { Arena, checkedAlignUp }
 import std.alloc {
     AllocErr,
     MemLayout,
     IAllocator,
     HeapAlloc,
     ArenaAlloc,
+    arenaBump,
     checkedBytes,
     ISIZE_MAX,
     calcAmortizedCap,
@@ -320,10 +321,10 @@ export class List<T> {
     }
 
     export inout func tryReserve(additional: usize) ! AllocErr uses { Alloc.Heap } {
-        const need: usize = this.count + additional
-        if need < this.count {
+        if additional > ISIZE_MAX - this.count {
             throw AllocErr.CapacityOverflow
         }
+        const need: usize = this.count + additional
         this.tryGrowToNeed(need)
     }
 
@@ -332,10 +333,10 @@ export class List<T> {
     }
 
     export inout func tryReserveExact(additional: usize) ! AllocErr uses { Alloc.Heap } {
-        const need: usize = this.count + additional
-        if need < this.count {
+        if additional > ISIZE_MAX - this.count {
             throw AllocErr.CapacityOverflow
         }
+        const need: usize = this.count + additional
         this.tryGrowExact(need)
     }
 
@@ -520,15 +521,23 @@ export class List<T> {
             at = this.count
         }
         const n: usize = this.count - at
-        let result = List<T>.tryWithCapacity(n) catch (e) => trapAllocErr(e)
-        if n > 0 {
-            raw {
-                kor_rt_memmove(ptrCast<u8>(result.ptr), ptrCast<u8>(ptrAdd(this.ptr, at)), n * sizeOf<T>())
-            }
-            result.count = n
+        if n == 0 {
+            this.count = at
+            return List<T>.new()
+        }
+        if sizeOf<T>() > 0 && n > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        const rawBuf = raw { kor_rt_alloc(n * sizeOf<T>(), alignOf<T>()) }
+        if raw { ptrIsNull(rawBuf) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const buf = raw { ptrCast<T>(rawBuf) }
+        raw {
+            kor_rt_memmove(ptrCast<u8>(buf), ptrCast<u8>(ptrAdd(this.ptr, at)), n * sizeOf<T>())
         }
         this.count = at
-        return result
+        return List<T>.fromRawPartsIn(buf, n, n)
     }
 
     export inout func drain(start0: usize, end0: usize): Drain<T> uses { Alloc.Heap } {
@@ -729,18 +738,50 @@ export class UnmanagedList<T> {
         return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0 }
     }
 
-    export static func tryWithCapacityIn(cap: usize, inout alloc: ArenaAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
+    export static func tryWithCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> ! AllocErr uses { Alloc.Frame } {
         if cap == 0 {
-            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: alloc }
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
         }
         const layout = try checkedBytes(cap, sizeOf<T>(), alignOf<T>())
-        const rawPtr = try alloc.allocate(layout)
+        const rawPtr = try arenaBump(alloc.state, layout)
         const p = raw { ptrCast<T>(rawPtr) }
-        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: alloc }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
     }
 
-    export static func withCapacityIn(cap: usize, inout alloc: ArenaAlloc): UnmanagedList<T> uses { Alloc.Frame } {
-        return UnmanagedList<T>.tryWithCapacityIn(cap, inout alloc) catch (e) => trapAllocErr(e)
+    export static func withCapacityIn(cap: usize, alloc: ArenaAlloc): UnmanagedList<T> uses { Alloc.Frame } {
+        if cap == 0 {
+            return UnmanagedList<T> { ptr: UnmanagedList<T>.sentinel(), count: 0, cap: 0, alloc: ArenaAlloc { state: alloc.state } }
+        }
+        if sizeOf<T>() > 0 && cap > ISIZE_MAX / sizeOf<T>() {
+            trapAllocErr(AllocErr.CapacityOverflow)
+        }
+        if raw { ptrIsNull(alloc.state) } {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const stCap: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 8))) }
+        const stUsed: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 16))) }
+        const alignedOpt = checkedAlignUp(stUsed, alignOf<T>())
+        if alignedOpt == none {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        let aligned: usize = 0
+        if const av = alignedOpt {
+            aligned = av
+        }
+        const byteSize: usize = cap * sizeOf<T>()
+        if aligned > stCap || byteSize > stCap - aligned {
+            trapAllocErr(AllocErr.OutOfMemory)
+        }
+        const stNewUsed: usize = aligned + byteSize
+        raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 16)), stNewUsed) }
+        const stPeak: usize = raw { ptrRead(ptrCast<usize>(ptrAdd(alloc.state, 24))) }
+        if stNewUsed > stPeak {
+            raw { ptrWrite(ptrCast<usize>(ptrAdd(alloc.state, 24)), stNewUsed) }
+        }
+        const stBase: u8* = raw { ptrRead(ptrCast<u8*>(alloc.state)) }
+        const rawPtr = raw { ptrAdd(stBase, aligned) }
+        const p = raw { ptrCast<T>(rawPtr) }
+        return UnmanagedList<T> { ptr: p, count: 0, cap: cap, alloc: ArenaAlloc { state: alloc.state } }
     }
 
     @inline(.always)
@@ -795,7 +836,7 @@ export class UnmanagedList<T> {
     }
 
     export inout func pushIn(inout arena: Arena, val: T): bool uses { Alloc.Frame } forbids { Unbounded } {
-        this.alloc = ArenaAlloc { arena: arena }
+        this.alloc.state = arena.statePtr()
         if this.count == this.cap {
             const newCap: usize = if this.cap == 0 {
                 UNMANAGED_INIT_CAP
