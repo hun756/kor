@@ -19,8 +19,9 @@ import kir.ctx_eval {
     boolOf,
     enumIsTagged
 }
-import kir.ctx { LCtx, NO_TY, NO_VAL }
+import kir.ctx { GEN_DEFAULT_MISSING, LCtx, NO_TY, NO_VAL }
 import kir.ctx_types {
+    genDefaultArgOf,
     isAggregateKir,
     isUnitItem,
     pointeeOf,
@@ -227,7 +228,31 @@ export func ensureMonoType(
             return NONE_MONO
         }
     }
-    const existing = c.types.mono.findType(baseItemIdx, args)
+    // Sprint 59: abbreviated applications (`List<i64>` for
+    // `List<i64, HeapAlloc>`) reach here with fewer args than the
+    // item declares via the sema pool path, which does not fill
+    // defaults. Fill them so one canonical mono type exists.
+    // (Inline copy of fillGenericDefaults: importing
+    // kir.tymap_generics here would cycle.)
+    let filledArgs = List<TyId>.withCapacity(args.len + 2)
+    defer {
+        (move filledArgs).free()
+    }
+    for i in 0..args.len {
+        filledArgs.push(args[i])
+    }
+    if baseItemIdx.toUsize() < c.module.items.len {
+        const gcFill = c.module.items[baseItemIdx.toUsize()].genericCount
+        while filledArgs.len() < gcFill {
+            const dvFill = genDefaultArgOf(c, baseItemIdx, filledArgs.len())
+            if dvFill == GEN_DEFAULT_MISSING {
+                break
+            }
+            filledArgs.push(dvFill)
+        }
+    }
+    const fargs = filledArgs.asSlice()
+    const existing = c.types.mono.findType(baseItemIdx, fargs)
     if existing != NONE_MONO {
         return existing
     }
@@ -236,10 +261,10 @@ export func ensureMonoType(
         return NONE_MONO
     }
     const it = c.module.items[itIdx]
-    const concreteTyId = c.types.pool.internGenericApp(baseItemIdx, args)
+    const concreteTyId = c.types.pool.internGenericApp(baseItemIdx, fargs)
     const mangledSym = mangleGenericBaseSym(
         baseItemIdx,
-        args,
+        fargs,
         c.types.pool,
         c.module.mods,
         c.module.items,
@@ -249,20 +274,20 @@ export func ensureMonoType(
     const placedMono = m.types.asSlice()[kirStructTy.toUsize()]
     const _ = m.types.set(kirStructTy.toUsize(), withLayout(placedMono, it.layoutKind.toU32(), it.cacheAligned, it.explicitAlign))
     const argStart = c.types.mono.monoArgs.len()
-    for i in 0..args.len {
-        c.types.mono.monoArgs.push(args[i])
+    for i in 0..fargs.len {
+        c.types.mono.monoArgs.push(fargs[i])
     }
     const monoIdx = c.types.mono.types.len().toU32()
     c.types.mono.types.push(MonoTypeEntry {
             baseItemIdx,
             argStart,
-            argCount: args.len,
+            argCount: fargs.len,
             concreteTyId,
             kirStructTy,
             mangledSym,
             fieldsResolved: false
         })
-    const _mti = c.types.mono.typeIndex.insert(monoContentKey(baseItemIdx, args), monoIdx)
+    const _mti = c.types.mono.typeIndex.insert(monoContentKey(baseItemIdx, fargs), monoIdx)
     const _mki = c.types.mono.kirTypeIndex.insert(kirStructTy, monoIdx)
     let savedSubst = List<TyId>.withCapacity(c.types.activeSubst.len())
     defer (move savedSubst).free()
@@ -271,8 +296,8 @@ export func ensureMonoType(
         savedSubst.push(curSubst[i])
     }
     c.types.activeSubst.clear()
-    for i in 0..args.len {
-        c.types.activeSubst.push(args[i])
+    for i in 0..fargs.len {
+        c.types.activeSubst.push(fargs[i])
     }
     let fields = List<u32>.new()
     defer (move fields).free()
@@ -283,7 +308,7 @@ export func ensureMonoType(
     }
     if it.layoutKind == LAYOUT_BITFIELD {
         const bt = if it.bfBackingTy != TY_NONE {
-            fieldTyKir(inout m, inout c, substTy(it.bfBackingTy, args, inout c.types.pool), 0)
+            fieldTyKir(inout m, inout c, substTy(it.bfBackingTy, fargs, inout c.types.pool), 0)
         } else {
             u32Of(c)
         }
@@ -294,7 +319,7 @@ export func ensureMonoType(
             })
     } else {
         for f in it.fieldStart..fend {
-            const subTy = substTy(c.module.sfields[f].tyId, args, inout c.types.pool)
+            const subTy = substTy(c.module.sfields[f].tyId, fargs, inout c.types.pool)
             ensureMonoForTyId(inout m, inout c, subTy, inout interner)
             fields.push(fieldTyKir(inout m, inout c, subTy, 0))
         }
