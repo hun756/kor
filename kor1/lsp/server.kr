@@ -1,12 +1,7 @@
 @profile(.native)
 module lsp.server
 
-import sys.rt {
-    Str,
-    nowMs,
-    stdinRead,
-    stdoutWriteStr
-}
+import sys.rt { Str, nowMs, stdoutWriteStr }
 import sys.fs { fileExists, writeFile }
 import std.list { List }
 import std.interner { Interner }
@@ -44,7 +39,7 @@ import sema.effects {
     EFF_RAND,
     EFF_THREAD
 }
-import sema.model { ParamMode, SemaItem, SemaProgram }
+import sema.model { ParamMode, SemaProgram }
 import sema.ty {
     TY_NONE,
     TY_VOID,
@@ -70,18 +65,16 @@ import lsp.json {
     jInt,
     jIsArr,
     jKind,
-    jStr,
-    jsonParse,
-    newJsonDoc
+    jStr
 }
 
 // ============================================================================
 // 1. Protocol Constants & Typed Enums
 // ============================================================================
 meta const NO_ITEM: u32 = 0xFFFFFFFF
-meta const READ_CHUNK_BYTES: usize = 4096
-meta const INITIAL_RX_CAP: usize = 8192
-meta const COMPACT_THRESHOLD: usize = 65536
+export meta const READ_CHUNK_BYTES: usize = 4096
+export meta const INITIAL_RX_CAP: usize = 8192
+export meta const COMPACT_THRESHOLD: usize = 65536
 meta const MAX_FRAME_BYTES: i64 = 33554432 // 32 MiB DoS cap
 meta const MAX_TYPE_RENDER_DEPTH: i32 = 6
 meta const MAX_HOVER_FIELDS: u32 = 8
@@ -129,7 +122,7 @@ enum ServerPhase: u8 {
     ShuttingDown
 }
 
-enum LoopAction: u8 {
+export enum LoopAction: u8 {
     Continue,
     Exit
 }
@@ -148,8 +141,6 @@ func rpcErrorCode(err: RpcError): i64 => switch err {
 
 func toLowerAscii(b: u8): u8 => if b >= b'A' && b <= b'Z' { b + 32 } else { b }
 
-func isAsciiSpace(b: u8): bool => b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
-
 func isAsciiAlpha(b: u8): bool => (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
 
 func hexNibble(b: u8): i32 {
@@ -164,8 +155,6 @@ func hexNibble(b: u8): i32 {
     }
     return -1
 }
-
-func hexUpperDigit(n: u8): u8 => if n < 10 { b'0' + n } else { b'A' + (n - 10) }
 
 // Normalizes path separators ('\\' -> '/') and Windows drive letter casing so
 // file:///d:/proj/a.kr matches D:\proj\a.kr reliably.
@@ -235,7 +224,7 @@ func bytesEqAt(s: Str, start: usize, lit: Str): bool {
     return true
 }
 
-func parseContentLengthHeader(line: Str): i64 {
+export func parseContentLengthHeader(line: Str): i64 {
     const colon = findByte(line, b':')
     guard colon > 0 else { return -1 }
 
@@ -413,133 +402,6 @@ func emitFrame(inout tx: JsonSink, payload: Str) ! Alloc + Io {
     tx.writeRaw("\r\n\r\n")
     tx.writeRaw(payload)
     const _ = stdoutWriteStr(tx.asStr())
-}
-
-// ============================================================================
-// 5. Buffered Stdio Transport Reader (In-Place Compaction)
-// ============================================================================
-
-class TransportReader {
-    export rx: List<u8>
-    export pos: usize
-    export chunk: List<u8>
-    export eof: bool
-
-    export static func new(): TransportReader ! Alloc {
-        let chunk = List<u8>.withCapacity(READ_CHUNK_BYTES)
-        for _ in 0..READ_CHUNK_BYTES {
-            chunk.push(0)
-        }
-        return TransportReader {
-            rx: List<u8>.withCapacity(INITIAL_RX_CAP),
-            pos: 0,
-            chunk: move chunk,
-            eof: false
-        }
-    }
-
-    inout func compactInPlace() {
-        const total = this.rx.len()
-        if this.pos >= total {
-            this.rx.clear()
-            this.pos = 0
-            return
-        }
-        const rem = total - this.pos
-        for i in 0..rem {
-            const b = this.rx[this.pos + i]
-            const _ = this.rx.set(i, b)
-        }
-        this.rx.truncate(rem)
-        this.pos = 0
-    }
-
-    inout func fill(): bool ! Alloc + Io {
-        guard !this.eof else { return false }
-        if this.pos >= COMPACT_THRESHOLD {
-            this.compactInPlace()
-        }
-        const n = stdinRead(inout this.chunk.asSlice())
-        if n <= 0 {
-            this.eof = true
-            return false
-        }
-        const count = n.toUsize()
-        for i in 0..count {
-            const cb = this.chunk[i]
-            this.rx.push(cb)
-        }
-        return true
-    }
-
-    inout func nextByte(): i32 ! Alloc + Io {
-        if this.pos >= this.rx.len() {
-            guard this.fill() else { return -1 }
-        }
-        const b = this.rx[this.pos]
-        this.pos += 1
-        return b.toI32()
-    }
-
-    inout func readHeaderLine(inout line: List<u8>): bool ! Alloc + Io {
-        line.clear()
-        while true {
-            const b = this.nextByte()
-            if b < 0 {
-                return line.len() > 0
-            }
-            if b == b'\n'.toI32() {
-                if line.len() > 0 && line[line.len() - 1] == b'\r' {
-                    line.truncate(line.len() - 1)
-                }
-                return true
-            }
-            line.push(b.toU8())
-        }
-    }
-
-    export inout func readFrame(inout body: List<u8>, inout hdrScratch: List<u8>): bool ! Alloc + Io {
-        body.clear()
-        let contentLen: i64 = -1
-
-        while true {
-            guard this.readHeaderLine(inout hdrScratch) else { return false }
-            if hdrScratch.len() == 0 {
-                break
-            }
-            const parsed = parseContentLengthHeader(hdrScratch.asSlice())
-            if parsed == -2 {
-                // Malformed or oversized Content-Length: abort stream safely.
-                return false
-            }
-            if parsed >= 0 {
-                contentLen = parsed
-            }
-        }
-
-        guard contentLen >= 0 else { return false }
-
-        let remaining = contentLen
-        while remaining > 0 {
-            if this.pos >= this.rx.len() {
-                guard this.fill() else { return false }
-            }
-            const avail = this.rx.len() - this.pos
-            const take = if remaining < avail.toI64() { remaining.toUsize() } else { avail }
-            for i in 0..take {
-                body.push(this.rx[this.pos + i])
-            }
-            this.pos += take
-            remaining -= take.toI64()
-        }
-        return true
-    }
-
-    export move func free() {
-        (move this.rx).free()
-        (move this.chunk).free()
-        consume(move this)
-    }
 }
 
 // ============================================================================
@@ -1524,7 +1386,7 @@ export linear class LspServer {
         _ => 1
     }
 
-    inout func sendResult(doc: JsonDoc, idNode: i32, resultJson: Str) ! Alloc + Io {
+    export inout func sendResult(doc: JsonDoc, idNode: i32, resultJson: Str) ! Alloc + Io {
         guard idNode >= 0 else { return }
         // Sprint 38: callers may pass a view into this.scratch
         // itself (handleInitialize builds its result there), so
@@ -1545,7 +1407,7 @@ export linear class LspServer {
         emitFrame(inout this.tx, this.scratch.asStr())
     }
 
-    inout func sendError(doc: JsonDoc, idNode: i32, err: RpcError, message: Str) ! Alloc + Io {
+    export inout func sendError(doc: JsonDoc, idNode: i32, err: RpcError, message: Str) ! Alloc + Io {
         guard idNode >= 0 else { return }
         this.scratch.clear()
         this.scratch.writeRaw("{\"jsonrpc\":\"2.0\",\"id\":")
@@ -1558,7 +1420,7 @@ export linear class LspServer {
         emitFrame(inout this.tx, this.scratch.asStr())
     }
 
-    inout func sendEmptyDiagnosticsForPath(path: Str) ! Alloc + Io {
+    export inout func sendEmptyDiagnosticsForPath(path: Str) ! Alloc + Io {
         this.scratch.clear()
         this.scratch.writeRaw("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
         writeFileUriVal(this.scratch, path)
@@ -1566,7 +1428,7 @@ export linear class LspServer {
         emitFrame(inout this.tx, this.scratch.asStr())
     }
 
-    inout func publishDiagnostics(ws: WorkspaceSnapshot) ! Alloc + Io {
+    export inout func publishDiagnostics(ws: WorkspaceSnapshot) ! Alloc + Io {
         let nextActive = DiagnosticTracker.new()
         defer {
             (move nextActive).free()
@@ -1629,7 +1491,7 @@ export linear class LspServer {
         this.activeDiagFiles.replaceFrom(nextActive)
     }
 
-    inout func rebuildAndPublish(inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+    export inout func rebuildAndPublish(inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
         guard this.entryPath.len() > 0 else { return }
         let fresh = WorkspaceSnapshot.analyze(this.entryPath.asSlice(), this.overlays)
         (move ws.interner).free()
@@ -1649,7 +1511,7 @@ export linear class LspServer {
     // from the opened file (kor.ws or main.kr hit wins; the file
     // itself is the fallback) instead of locking onto the first
     // opened file verbatim.
-    inout func ensureEntry(path: Str) ! Alloc + Fs {
+    export inout func ensureEntry(path: Str) ! Alloc + Fs {
         if this.entryPath.len() == 0 {
             let resolved = resolveEntryPath(path, this.rootPath.asSlice())
             defer {
@@ -1661,7 +1523,7 @@ export linear class LspServer {
         }
     }
 
-    inout func handleInitialize(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Io {
+    export inout func handleInitialize(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Io {
         this.pathScratch.clear()
         const rootUriNode = jGet(doc, params, "rootUri")
         if jKind(doc, rootUriNode) == 3 {
@@ -1690,7 +1552,7 @@ export linear class LspServer {
         this.sendResult(doc, idNode, this.scratch.asStr())
     }
 
-    inout func handleDocumentSync(
+    export inout func handleDocumentSync(
         doc: JsonDoc,
         params: i32,
         text: Str,
@@ -1758,7 +1620,7 @@ export linear class LspServer {
         this.rebuildAndPublish(inout ws)
     }
 
-    inout func handleHover(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+    export inout func handleHover(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
         if !ws.valid {
             this.rebuildAndPublish(inout ws)
         }
@@ -1808,7 +1670,7 @@ export linear class LspServer {
         this.sendResult(doc, idNode, res.asStr())
     }
 
-    inout func handleDefinition(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+    export inout func handleDefinition(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
         if !ws.valid {
             this.rebuildAndPublish(inout ws)
         }
@@ -1862,7 +1724,7 @@ export linear class LspServer {
         this.sendResult(doc, idNode, res.asStr())
     }
 
-    inout func handleDocumentSymbol(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
+    export inout func handleDocumentSymbol(doc: JsonDoc, idNode: i32, params: i32, inout ws: WorkspaceSnapshot) ! Alloc + Fs + Io {
         if !ws.valid {
             this.rebuildAndPublish(inout ws)
         }
@@ -1999,39 +1861,6 @@ export linear class LspServer {
 }
 
 // ============================================================================
-// 10. Public Stdio Entrypoint
-// ============================================================================
-
-export func runLspStdio(): i32 ! Alloc + Fs + Io {
-    let server = LspServer.new()
-    let ws = WorkspaceSnapshot.empty()
-    let reader = TransportReader.new()
-    let frameBody = List<u8>.withCapacity(4096)
-    let hdrScratch = List<u8>.withCapacity(128)
-
-    while reader.readFrame(inout frameBody, inout hdrScratch) {
-        let doc = newJsonDoc()
-        if jsonParse(inout doc, frameBody.asSlice()) {
-            const action = server.dispatch(doc, inout ws)
-            (move doc).free()
-            if action == LoopAction.Exit {
-                break
-            }
-        } else {
-            (move doc).free()
-        }
-    }
-
-    const rc = server.exitCode()
-    (move hdrScratch).free()
-    (move frameBody).free()
-    (move reader).free()
-    (move ws).dispose()
-    (move server).close()
-    return rc
-}
-
-// ============================================================================
 // 11. kord Daemon Worker (Sprint 40 Faz 2.1: persistent warm checker)
 //
 // Same TransportReader/WorkspaceSnapshot/OverlaySet engine as the LSP
@@ -2096,21 +1925,21 @@ export linear class DaemonWorker {
         }
     }
 
-    inout func sendDaemonResult(doc: JsonDoc, idNode: i32) ! Alloc + Io {
+    export inout func sendDaemonResult(doc: JsonDoc, idNode: i32) ! Alloc + Io {
         guard idNode >= 0 else { return }
         this.scratch.writeRaw("}")
         this.scratch.writeByte(b'}')
         emitFrame(inout this.tx, this.scratch.asStr())
     }
 
-    inout func beginResult(doc: JsonDoc, idNode: i32) ! Alloc {
+    export inout func beginResult(doc: JsonDoc, idNode: i32) ! Alloc {
         this.scratch.clear()
         this.scratch.writeRaw("{\"jsonrpc\":\"2.0\",\"id\":")
         writeRpcId(this.scratch, doc, idNode)
         this.scratch.writeRaw(",\"result\":{\"ok\":")
     }
 
-    inout func ensureDaemonEntry(entry: Str) ! Alloc + Fs {
+    export inout func ensureDaemonEntry(entry: Str) ! Alloc + Fs {
         if this.entryPath.len() == 0 {
             let resolved = resolveEntryPath(entry, this.rootPath.asSlice())
             defer {
@@ -2146,7 +1975,7 @@ export linear class DaemonWorker {
         }
     }
 
-    inout func rebuildDaemon() ! Alloc + Fs + Io {
+    export inout func rebuildDaemon() ! Alloc + Fs + Io {
         let fresh = WorkspaceSnapshot.analyze(this.entryPath.asSlice(), this.overlays)
         (move this.ws.interner).free()
         this.ws.interner = move fresh.interner
@@ -2162,7 +1991,7 @@ export linear class DaemonWorker {
 
     // Applies changedFiles overlays; returns false when the caller
     // must fall back to a full analyze.
-    inout func applyChangedCutoff(doc: JsonDoc, params: i32): bool ! Alloc {
+    export inout func applyChangedCutoff(doc: JsonDoc, params: i32): bool ! Alloc {
         const changed = jGet(doc, params, "changedFiles")
         if !jIsArr(doc, changed) {
             return this.ws.valid
@@ -2198,7 +2027,7 @@ export linear class DaemonWorker {
         return allCutoff
     }
 
-    inout func handleDaemonCheck(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io {
+    export inout func handleDaemonCheck(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io {
         const t0 = nowMs()
         const entry = jStr(doc, jGet(doc, params, "entry"))
         this.ensureDaemonEntry(entry)
@@ -2244,7 +2073,7 @@ export linear class DaemonWorker {
         this.sendDaemonResult(doc, idNode)
     }
 
-    inout func handleDaemonEmit(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io + Thread {
+    export inout func handleDaemonEmit(doc: JsonDoc, idNode: i32, params: i32) ! Alloc + Fs + Io + Thread {
         const t0 = nowMs()
         const entry = jStr(doc, jGet(doc, params, "entry"))
         const outKbc = jStr(doc, jGet(doc, params, "outKbc"))
@@ -2277,7 +2106,7 @@ export linear class DaemonWorker {
         this.sendDaemonResult(doc, idNode)
     }
 
-    inout func handleDaemonStatus(doc: JsonDoc, idNode: i32) ! Alloc + Io {
+    export inout func handleDaemonStatus(doc: JsonDoc, idNode: i32) ! Alloc + Io {
         this.beginResult(doc, idNode)
         this.scratch.writeRaw("true,\"uptimeMs\":")
         this.scratch.writeI64(nowMs() - this.startedMs)
@@ -2300,52 +2129,4 @@ export linear class DaemonWorker {
         consume(move this.scratch)
         consume(move this)
     }
-}
-
-export func runDaemonWorker(): i32 ! Alloc + Fs + Io + Thread {
-    let worker = DaemonWorker.new()
-    let reader = TransportReader.new()
-    let frameBody = List<u8>.withCapacity(4096)
-    let hdrScratch = List<u8>.withCapacity(128)
-
-    while reader.readFrame(inout frameBody, inout hdrScratch) {
-        let doc = newJsonDoc()
-        if jsonParse(inout doc, frameBody.asSlice()) {
-            let method = jStr(doc, jGet(doc, 0, "method"))
-            let idNode = jGet(doc, 0, "id")
-            let params = jGet(doc, 0, "params")
-            worker.requests += 1
-            let stop = false
-            switch method {
-                "kord/check" => worker.handleDaemonCheck(doc, idNode, params),
-                "kord/emit" => worker.handleDaemonEmit(doc, idNode, params),
-                "kord/status" => worker.handleDaemonStatus(doc, idNode),
-                "kord/shutdown" => {
-                    worker.beginResult(doc, idNode)
-                    worker.scratch.writeRaw("true")
-                    worker.sendDaemonResult(doc, idNode)
-                    stop = true
-                },
-                _ => {
-                    if idNode >= 0 {
-                        worker.beginResult(doc, idNode)
-                        worker.scratch.writeRaw("false,\"elapsedMs\":0,\"diagnostics\":[]")
-                        worker.sendDaemonResult(doc, idNode)
-                    }
-                }
-            }
-            (move doc).free()
-            if stop {
-                break
-            }
-        } else {
-            (move doc).free()
-        }
-    }
-
-    (move hdrScratch).free()
-    (move frameBody).free()
-    (move reader).free()
-    (move worker).close()
-    return 0
 }
