@@ -1,0 +1,897 @@
+@profile(.native)
+module kir.ctrl_05
+
+import kir.ctx {
+    EVal,
+    LCtx,
+    ModView,
+    NO_ITEM,
+    NO_SLOT,
+    NO_TY,
+    NO_VAL
+}
+import kir.ctx_eval {
+    arrayElemOf,
+    arrayLenOf,
+    bindPush,
+    bindRestore,
+    bindScope,
+    boolOf,
+    deferBindAt,
+    deferEndAt,
+    deferKindAt,
+    deferCtxChannelAt,
+    deferLockHandleAt,
+    deferScopeAt,
+    deferNodeAt,
+    enumVariantTag,
+    externSigOf,
+    scalarOf
+}
+import kir.ctx_types {
+    f64Of,
+    fieldCountOf,
+    fieldTypeAt,
+    findEnumItemWithVariant,
+    i32Of,
+    i64Of,
+    intLitE,
+    isAggregateKir,
+    isIntTy,
+    lambdaOf,
+    pointeeOf,
+    typeTagOf
+}
+import kir.ctx_lookup {
+    semaFieldTypeAt,
+    methodItemOf,
+    optInnerOf,
+    u8Of,
+    usizeOf,
+    valE,
+    valueType,
+    voidOf
+}
+import kir.emit {
+    allocSlotIdx,
+    constBool,
+    emit2,
+    internPtr,
+    internSlice,
+    nullPtr,
+    valOf
+}
+import kir.emit_ops {
+    slotPtrFor,
+    bytePtrAt,
+    coerce,
+    elemPtr,
+    memStore
+}
+import kir.emit_flow {
+    ensureErrSlots,
+    fieldPtr,
+    gammaTy,
+    internFnSig,
+    loadSlotIdx,
+    memLoad
+}
+import kir.emit_inst {
+    beginStateRegion,
+    castPtr,
+    constInt,
+    endRegion,
+    gammaVoid,
+    optionIsSome,
+    optionUnwrap,
+    setResults2,
+    sliceLen,
+    slicePtr,
+    zeroOf
+}
+import kir.emit_mem { boolNot, callExtern, callRet }
+import kir.emit_str { thetaState }
+import kir.tymap { applySubst, structTyOf, valueTyKir }
+import kir.tymap_generics { enumItemOfTy }
+import kir.types {
+    KOP_ADD_EXACT,
+    KOP_CMP_NE,
+    KTY_ARRAY,
+    KTY_OPTION,
+    KTY_PTR,
+    KTY_SLICE,
+    KTY_U32,
+    KirModule
+}
+import sema.derive { DERIVE_JSON, JSON_SKIP, JSON_SKIP_IF_NULL }
+import sema.ty { TY_U8 }
+import std.interner { Interner }
+import std.list { List }
+import syntax.ast { argValueOf }
+import syntax.kind { TokKind, NodeKind, NO_NODE }
+import syntax.tree { firstChildOf, nextSiblingOf }
+import syntax.parser_core { tokIs }
+import kir.fmt { fmtCall, fmtSpecPtr }
+import hir.types { Visibility }
+import kir.ctrl_01 { callScopeMethod, emitSyncMutexCall, syncExternIdx }
+import kir.ctrl_03 {
+    deriveAnySkipNull,
+    deriveFrameBytes,
+    deriveSinkMethodLam,
+    u64Of2
+}
+import kir.ctrl_04 { deriveWriteBytes, deriveWriteStrSlice }
+import kir.ctrl_00 { fieldIndexOfStructTy }
+import kir.lower_hook { LowerHook }
+
+
+export func lowerDeriveWriteJson(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    recvPtr: u32,
+    owner: u32,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32,
+    depth: u32
+) ! Alloc {
+    let it = c.module.items[owner.toUsize()]
+    let aggTy = structTyOf(inout m, inout c, owner)
+    let anySkipNull = deriveAnySkipNull(c, owner)
+    let emittedSlot: u32 = NO_SLOT
+    if anySkipNull {
+        emittedSlot = allocSlotIdx(inout m, inout c, 0, boolOf(c))
+        memStore(inout m, inout c, slotPtrFor(inout m, inout c, emittedSlot), constBool(inout m, inout c, false))
+    }
+    let wroteOpen = false
+    let staticEmitted = false
+    let dynamicSeen = false
+    let fi: usize = 0
+    while fi < it.fieldCount {
+        let fIdx = it.fieldStart + fi
+        let fld = c.module.sfields[fIdx]
+        fi += 1
+        if fld.vis != Visibility.Export {
+            continue
+        }
+        if (fld.jsonFlags & JSON_SKIP) != 0 {
+            continue
+        }
+        let keySym = if fld.jsonNameSym != 0 { fld.jsonNameSym } else { fld.nameSym }
+        let kIdx = fieldIndexOfStructTy(inout m, inout c, aggTy, fld.nameSym, inout interner)
+        if kIdx == 0xFFFFFFFF {
+            continue
+        }
+        let fp = fieldPtr(inout m, inout c, recvPtr, kIdx, true)
+        if (fld.jsonFlags & JSON_SKIP_IF_NULL) != 0 {
+            dynamicSeen = true
+            if !wroteOpen {
+                let openB = List<u8>.new()
+                defer {
+                    (move openB).free()
+                }
+                openB.push(b'{')
+                deriveWriteBytes(inout m, inout c, inout interner, openB, wPtr, wTy, wbLam)
+                wroteOpen = true
+            }
+            let subF = applySubst(inout c, fld.tyId)
+            let optKir = valueTyKir(inout m, inout c, subF, 0)
+            let optVal = memLoad(inout m, inout c, fp, optKir)
+            let isSome = optionIsSome(inout m, inout c, optVal)
+            let innerTyId = c.types.pool.get(subF).inner
+            let st0 = c.flow.state
+            let scope = bindScope(c)
+            let thenReg = beginStateRegion(inout m, inout c)
+            let alreadyEmitted = loadSlotIdx(inout m, inout c, emittedSlot)
+            let stMid = c.flow.state
+            let scope2 = bindScope(c)
+            const commaReg = beginStateRegion(inout m, inout c)
+            let commaB = List<u8>.new()
+            defer {
+                (move commaB).free()
+            }
+            commaB.push(b',')
+            deriveWriteBytes(inout m, inout c, inout interner, commaB, wPtr, wTy, wbLam)
+            setResults2(inout m, commaReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope2)
+            endRegion(inout c)
+            c.flow.state = stMid
+            const noCommaReg = beginStateRegion(inout m, inout c)
+            setResults2(inout m, noCommaReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope2)
+            endRegion(inout c)
+            c.flow.state = stMid
+            let gg = gammaVoid(inout m, inout c, alreadyEmitted, stMid, commaReg, noCommaReg)
+            c.flow.state = valOf(inout m, gg, 1)
+            let fbytes = List<u8>.new()
+            defer {
+                (move fbytes).free()
+            }
+            deriveFrameBytes(inout interner, inout fbytes, "\"", keySym)
+            deriveWriteBytes(inout m, inout c, inout interner, fbytes, wPtr, wTy, wbLam)
+            let unwrapped = optionUnwrap(inout m, inout c, optVal)
+            let innerP = if isAggregateKir(m, pointeeOf(m, optInnerOf(m, optKir))) {
+                unwrapped
+            } else {
+                NO_VAL
+            }
+            deriveWriteValue(inout m, inout c, inout interner, innerP, unwrapped, innerTyId, wPtr, wTy, wbLam, depth + 1)
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, emittedSlot), constBool(inout m, inout c, true))
+            setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.flow.state = st0
+            let elseReg = beginStateRegion(inout m, inout c)
+            setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope)
+            endRegion(inout c)
+            c.flow.state = st0
+            let g = gammaVoid(inout m, inout c, isSome, st0, thenReg, elseReg)
+            c.flow.state = valOf(inout m, g, 1)
+            continue
+        }
+        if !dynamicSeen {
+            let frame = List<u8>.new()
+            defer {
+                (move frame).free()
+            }
+            if staticEmitted {
+                deriveFrameBytes(inout interner, inout frame, ",\"", keySym)
+            } else {
+                deriveFrameBytes(inout interner, inout frame, "{\"", keySym)
+                wroteOpen = true
+            }
+            deriveWriteBytes(inout m, inout c, inout interner, frame, wPtr, wTy, wbLam)
+            staticEmitted = true
+            if emittedSlot != NO_SLOT {
+                memStore(inout m, inout c, slotPtrFor(inout m, inout c, emittedSlot), constBool(inout m, inout c, true))
+            }
+        } else {
+            let alreadyEmitted2 = loadSlotIdx(inout m, inout c, emittedSlot)
+            let st1 = c.flow.state
+            let scope1 = bindScope(c)
+            let thenReg1 = beginStateRegion(inout m, inout c)
+            let commaB2 = List<u8>.new()
+            defer {
+                (move commaB2).free()
+            }
+            commaB2.push(b',')
+            deriveWriteBytes(inout m, inout c, inout interner, commaB2, wPtr, wTy, wbLam)
+            setResults2(inout m, thenReg1, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope1)
+            endRegion(inout c)
+            c.flow.state = st1
+            let elseReg1 = beginStateRegion(inout m, inout c)
+            setResults2(inout m, elseReg1, c.types.voidVal, c.flow.state)
+            bindRestore(inout c, scope1)
+            endRegion(inout c)
+            c.flow.state = st1
+            let g1 = gammaVoid(inout m, inout c, alreadyEmitted2, st1, thenReg1, elseReg1)
+            c.flow.state = valOf(inout m, g1, 1)
+            let fbytes2 = List<u8>.new()
+            defer {
+                (move fbytes2).free()
+            }
+            deriveFrameBytes(inout interner, inout fbytes2, "\"", keySym)
+            deriveWriteBytes(inout m, inout c, inout interner, fbytes2, wPtr, wTy, wbLam)
+            memStore(inout m, inout c, slotPtrFor(inout m, inout c, emittedSlot), constBool(inout m, inout c, true))
+            staticEmitted = true
+        }
+        deriveWriteValue(inout m, inout c, inout interner, fp, NO_VAL, fld.tyId, wPtr, wTy, wbLam, depth + 1)
+    }
+    let closeB = List<u8>.new()
+    defer {
+        (move closeB).free()
+    }
+    if wroteOpen {
+        closeB.push(b'}')
+    } else {
+        closeB.push(b'{')
+        closeB.push(b'}')
+    }
+    deriveWriteBytes(inout m, inout c, inout interner, closeB, wPtr, wTy, wbLam)
+}
+
+export func deriveWriteValue(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    ptr: u32,
+    val: u32,
+    semaTy: u32,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32,
+    depth: u32
+) ! Alloc {
+    if depth > 24 {
+        return
+    }
+    let sub = applySubst(inout c, semaTy)
+    let n = c.types.pool.get(sub)
+    let k = n.kind
+    let loadKir = valueTyKir(inout m, inout c, sub, 0)
+    let loadVal = if val != NO_VAL {
+        val
+    } else if ptr != NO_VAL && k != .Aggregate && k != .GenericApp {
+        memLoad(inout m, inout c, ptr, loadKir)
+    } else {
+        NO_VAL
+    }
+    if k == .Bool {
+        let extras = List<u32>.new()
+        defer {
+            (move extras).free()
+        }
+        extras.push(coerce(inout m, inout c, valE(loadKir, loadVal), boolOf(c)))
+        let sp = fmtSpecPtr(inout m, inout c, inout interner, 0)
+        let _ok = fmtCall(inout m, inout c, inout interner, "writeBool", wPtr, wTy, extras, sp)
+        return
+    }
+    if k == .I8 || k == .I16 || k == .I32 || k == .I64 || k == .Isize || k == .IntLit {
+        let extras = List<u32>.new()
+        defer {
+            (move extras).free()
+        }
+        extras.push(coerce(inout m, inout c, valE(loadKir, loadVal), i64Of(c)))
+        let sp = fmtSpecPtr(inout m, inout c, inout interner, 0)
+        let _ok = fmtCall(inout m, inout c, inout interner, "writeI64", wPtr, wTy, extras, sp)
+        return
+    }
+    if k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize {
+        let extras = List<u32>.new()
+        defer {
+            (move extras).free()
+        }
+        extras.push(coerce(inout m, inout c, valE(loadKir, loadVal), u64Of2(c)))
+        let sp = fmtSpecPtr(inout m, inout c, inout interner, 0)
+        let _ok = fmtCall(inout m, inout c, inout interner, "writeU64", wPtr, wTy, extras, sp)
+        return
+    }
+    if k == .F32 || k == .F64 || k == .FloatLit {
+        let extras = List<u32>.new()
+        defer {
+            (move extras).free()
+        }
+        extras.push(coerce(inout m, inout c, valE(loadKir, loadVal), f64Of(c)))
+        let sp = fmtSpecPtr(inout m, inout c, inout interner, 0)
+        let _ok = fmtCall(inout m, inout c, inout interner, "writeF64", wPtr, wTy, extras, sp)
+        return
+    }
+    if k == .Str || (k == .Slice && n.inner == TY_U8) {
+        deriveWriteStrSlice(inout m, inout c, inout interner, loadVal, wPtr, wTy, wbLam)
+        return
+    }
+    if k == .Option {
+        let optKir = valueTyKir(inout m, inout c, sub, 0)
+        let optVal = if val != NO_VAL {
+            val
+        } else {
+            memLoad(inout m, inout c, ptr, optKir)
+        }
+        let innerSema = optInnerOf(m, optKir)
+        let innerTyId = c.types.pool.get(sub).inner
+        let isSome = optionIsSome(inout m, inout c, optVal)
+        let st0 = c.flow.state
+        let scope = bindScope(c)
+        let thenReg = beginStateRegion(inout m, inout c)
+        let unwrapped = optionUnwrap(inout m, inout c, optVal)
+        let innerPtr = if isAggregateKir(m, pointeeOf(m, innerSema)) {
+            unwrapped
+        } else {
+            NO_VAL
+        }
+        deriveWriteValue(inout m, inout c, inout interner, innerPtr, unwrapped, innerTyId, wPtr, wTy, wbLam, depth + 1)
+        setResults2(inout m, thenReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let elseReg = beginStateRegion(inout m, inout c)
+        let nullBytes = List<u8>.new()
+        defer {
+            (move nullBytes).free()
+        }
+        nullBytes.push(b'n')
+        nullBytes.push(b'u')
+        nullBytes.push(b'l')
+        nullBytes.push(b'l')
+        deriveWriteBytes(inout m, inout c, inout interner, nullBytes, wPtr, wTy, wbLam)
+        setResults2(inout m, elseReg, c.types.voidVal, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        let g = gammaTy(inout m, inout c, isSome, st0, thenReg, elseReg, voidOf(c))
+        c.flow.state = valOf(inout m, g, 1)
+        return
+    }
+    if k == .Aggregate || k == .GenericApp {
+        let owner = n.data
+        let p0 = if ptr != NO_VAL { ptr } else { val }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("String") {
+            let asItem = methodItemOf(c, owner, interner.intern("asStr"))
+            if asItem != NO_ITEM {
+                let lam2 = lambdaOf(c, asItem)
+                if lam2 != NO_VAL {
+                    let sliceTy2 = internSlice(inout m, u8Of(c), false)
+                    let recvTy2 = internPtr(inout m, structTyOf(inout m, inout c, owner), false)
+                    let recvP2 = if valueType(m, p0) != recvTy2 {
+                        castPtr(inout m, inout c, p0, recvTy2)
+                    } else {
+                        p0
+                    }
+                    let vals2 = List<u32>.new()
+                    defer {
+                        (move vals2).free()
+                    }
+                    vals2.push(recvP2)
+                    vals2.push(c.flow.state)
+                    let nn2 = callRet(inout m, inout c, lam2, vals2, sliceTy2)
+                    c.flow.state = valOf(inout m, nn2, 1)
+                    deriveWriteStrSlice(inout m, inout c, inout interner, valOf(inout m, nn2, 0), wPtr, wTy, wbLam)
+                    return
+                }
+            }
+        }
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && (c.module.items[owner.toUsize()].deriveFlags & DERIVE_JSON) != 0 {
+            lowerDeriveWriteJson(inout m, inout c, inout interner, p0, owner, wPtr, wTy, wbLam, depth + 1)
+            return
+        }
+        // List<T>: iterate via asSlice().
+        if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].nameSym == interner.intern("List") {
+            deriveWriteList(inout m, inout c, inout interner, p0, sub, wPtr, wTy, wbLam, depth)
+            return
+        }
+        return
+    }
+    if k == .Slice {
+        deriveWriteSliceLoop(inout m, inout c, inout interner, loadVal, n.inner, wPtr, wTy, wbLam, depth)
+        return
+    }
+}
+
+export func deriveWriteSliceLoop(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    sliceVal: u32,
+    elemTyId: u32,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32,
+    depth: u32
+) ! Alloc {
+    let bt = boolOf(c)
+    let ut = usizeOf(c)
+    let lenS = sliceLen(inout m, inout c, sliceVal)
+    let openB = List<u8>.new()
+    defer {
+        (move openB).free()
+    }
+    openB.push(b'[')
+    deriveWriteBytes(inout m, inout c, inout interner, openB, wPtr, wTy, wbLam)
+    let idxSlot = allocSlotIdx(inout m, inout c, 0, ut)
+    let firstSlot = allocSlotIdx(inout m, inout c, 0, bt)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, idxSlot), constInt(inout m, inout c, ut, 0, 0))
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, firstSlot), constBool(inout m, inout c, true))
+    let ptrS = slicePtr(inout m, inout c, sliceVal)
+    let thSt0 = c.flow.state
+    const bodyReg = beginStateRegion(inout m, inout c)
+    let idx = loadSlotIdx(inout m, inout c, idxSlot)
+    let hasMore = valOf(inout m, emit2(inout m, inout c, KOP_CMP_NE, idx, lenS, bt), 0)
+    let bSt0 = c.flow.state
+    let bScope = bindScope(c)
+    const cmpReg = beginStateRegion(inout m, inout c)
+    let isFirst = loadSlotIdx(inout m, inout c, firstSlot)
+    let stMid = c.flow.state
+    let scope2 = bindScope(c)
+    const commaReg = beginStateRegion(inout m, inout c)
+    let commaB = List<u8>.new()
+    defer {
+        (move commaB).free()
+    }
+    commaB.push(b',')
+    deriveWriteBytes(inout m, inout c, inout interner, commaB, wPtr, wTy, wbLam)
+    setResults2(inout m, commaReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope2)
+    endRegion(inout c)
+    c.flow.state = stMid
+    const noCommaReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, noCommaReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, scope2)
+    endRegion(inout c)
+    c.flow.state = stMid
+    let gg = gammaVoid(inout m, inout c, boolNot(inout m, inout c, isFirst), stMid, commaReg, noCommaReg)
+    c.flow.state = valOf(inout m, gg, 1)
+    let elemP = elemPtr(inout m, inout c, ptrS, idx, false)
+    deriveWriteValue(inout m, inout c, inout interner, elemP, NO_VAL, elemTyId, wPtr, wTy, wbLam, depth + 1)
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, firstSlot), constBool(inout m, inout c, false))
+    let nextIdx = valOf(
+        inout m,
+        emit2(inout m, inout c, KOP_ADD_EXACT, idx, constInt(inout m, inout c, ut, 1, 0), ut),
+        0
+    )
+    memStore(inout m, inout c, slotPtrFor(inout m, inout c, idxSlot), nextIdx)
+    setResults2(inout m, cmpReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    const skipReg = beginStateRegion(inout m, inout c)
+    setResults2(inout m, skipReg, c.types.voidVal, c.flow.state)
+    bindRestore(inout c, bScope)
+    endRegion(inout c)
+    c.flow.state = bSt0
+    let g = gammaVoid(inout m, inout c, hasMore, bSt0, cmpReg, skipReg)
+    c.flow.state = valOf(inout m, g, 1)
+    let idxAfter = loadSlotIdx(inout m, inout c, idxSlot)
+    let moreAfter = valOf(inout m, emit2(inout m, inout c, KOP_CMP_NE, idxAfter, lenS, bt), 0)
+    setResults2(inout m, bodyReg, c.flow.state, moreAfter)
+    endRegion(inout c)
+    c.flow.state = thSt0
+    let th = thetaState(inout m, inout c, thSt0, bodyReg, 1)
+    c.flow.state = valOf(inout m, th, 0)
+    let closeB = List<u8>.new()
+    defer {
+        (move closeB).free()
+    }
+    closeB.push(b']')
+    deriveWriteBytes(inout m, inout c, inout interner, closeB, wPtr, wTy, wbLam)
+}
+
+export func deriveWriteList(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    listPtr: u32,
+    semaTy: u32,
+    wPtr: u32,
+    wTy: u32,
+    wbLam: u32,
+    depth: u32
+) ! Alloc {
+    let owner = c.types.pool.get(semaTy).data
+    let asItem = methodItemOf(c, owner, interner.intern("asSlice"))
+    if asItem == NO_ITEM {
+        return
+    }
+    let elemTyId = c.types.pool.genericArgAt(semaTy, 0)
+    let lam = deriveSinkMethodLam(inout m, inout c, inout interner, owner, interner.intern("asSlice"), semaTy)
+    if lam == NO_VAL {
+        return
+    }
+    let sliceTy2 = internSlice(inout m, valueTyKir(inout m, inout c, elemTyId, 0), false)
+    let listKirW = valueTyKir(inout m, inout c, semaTy, 0)
+    let listStructW = if typeTagOf(m, listKirW) == KTY_PTR {
+        pointeeOf(m, listKirW)
+    } else {
+        listKirW
+    }
+    let listRecvTy = internPtr(inout m, listStructW, false)
+    let listRecv = if valueType(m, listPtr) != listRecvTy {
+        castPtr(inout m, inout c, listPtr, listRecvTy)
+    } else {
+        listPtr
+    }
+    let vals = List<u32>.new()
+    defer {
+        (move vals).free()
+    }
+    vals.push(listRecv)
+    vals.push(c.flow.state)
+    let nn = callRet(inout m, inout c, lam, vals, sliceTy2)
+    c.flow.state = valOf(inout m, nn, 1)
+    deriveWriteSliceLoop(inout m, inout c, inout interner, valOf(inout m, nn, 0), elemTyId, wPtr, wTy, wbLam, depth)
+}
+
+export func deriveZeroPtr(
+    inout m: KirModule,
+    inout c: LCtx,
+    ptr: u32,
+    ty: u32,
+    depth: u32
+) ! Alloc {
+    if depth > 6 || ptr == NO_VAL || ty == NO_TY {
+        return
+    }
+    if typeTagOf(m, ty) == KTY_OPTION {
+        memStore(inout m, inout c, bytePtrAt(inout m, inout c, ptr, 0, boolOf(c)), constBool(inout m, inout c, false))
+        return
+    }
+    if typeTagOf(m, ty) == KTY_ARRAY {
+        let elem = arrayElemOf(m, ty)
+        let n = arrayLenOf(m, ty)
+        let ai: u64 = 0
+        while ai < n {
+            let ep = elemPtr(inout m, inout c, ptr, constInt(inout m, inout c, usizeOf(c), ai, 0), true)
+            deriveZeroPtr(inout m, inout c, ep, elem, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if isAggregateKir(m, ty) {
+        let fc = fieldCountOf(m, ty)
+        let fi: u32 = 0
+        while fi < fc {
+            let fTy = fieldTypeAt(m, ty, fi)
+            let fp = fieldPtr(inout m, inout c, ptr, fi, true)
+            deriveZeroPtr(inout m, inout c, fp, fTy, depth + 1)
+            fi += 1
+        }
+        return
+    }
+    memStore(inout m, inout c, ptr, zeroOf(inout m, inout c, ty))
+}
+
+export func deriveZeroFields(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    resultPtr: u32,
+    owner: u32
+) ! Alloc {
+    let it = c.module.items[owner.toUsize()]
+    let aggTy = structTyOf(inout m, inout c, owner)
+    let fi: usize = 0
+    while fi < it.fieldCount {
+        let fld = c.module.sfields[it.fieldStart + fi]
+        let kIdx = fieldIndexOfStructTy(inout m, inout c, aggTy, fld.nameSym, inout interner)
+        if kIdx != 0xFFFFFFFF {
+            let fTy = semaFieldTypeAt(m, c, aggTy, kIdx)
+            let fp = fieldPtr(inout m, inout c, resultPtr, kIdx, true)
+            deriveZeroPtr(inout m, inout c, fp, fTy, 0)
+        }
+        fi += 1
+    }
+}
+
+export func dotVariantResolve(c: LCtx, mv: ModView, nodeId: u32, inout outItem: u32, inout outSym: u32) ! Alloc {
+    outItem = NO_ITEM
+    outSym = 0
+    const node = mv.nodes[nodeId.toUsize()]
+    let vt = node.firstTok
+    while vt < node.firstTok + node.tokCount && vt < mv.toks.len && !tokIs(mv.src, mv.toks, vt, ".") {
+        vt += 1
+    }
+    vt += 1
+    while vt < node.firstTok + node.tokCount && vt < mv.toks.len && (mv.toks[vt].kind == TokKind.Whitespace || mv.toks[vt].kind == TokKind.Newline || mv.toks[vt].kind == TokKind.LineComment || mv.toks[vt].kind == TokKind.DocComment || mv.toks[vt].kind == TokKind.BlockComment) {
+        vt += 1
+    }
+    if vt >= node.firstTok + node.tokCount || vt >= mv.toks.len {
+        return
+    }
+    outSym = mv.toks[vt].sym
+    const hinted = enumItemOfTy(c, c.flow.declHint)
+    if hinted != NO_ITEM && enumVariantTag(c, hinted, outSym) != 0xFFFFFFFF {
+        outItem = hinted
+    } else {
+        outItem = findEnumItemWithVariant(c, outSym)
+    }
+}
+
+// Sprint 47: TLS KorContext push/pop. The channel is a compile-time
+// constant (KCH_*), the handle is the handler value (diag captures hand
+// over their inner u64 id from `handle()`).
+export func emitCtxPop(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    channel: u32
+) ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(scalarOf(c, KTY_U32))
+    const idx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_ctx_pop", voidOf(c), ps)
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(constInt(inout m, inout c, scalarOf(c, KTY_U32), channel.toU64(), 0))
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+export func emitCtxPush(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    channel: u32,
+    handle: u32
+) ! Alloc {
+    let ps = List<u32>.new()
+    defer {
+        (move ps).free()
+    }
+    ps.push(scalarOf(c, KTY_U32))
+    ps.push(internPtr(inout m, u8Of(c), true))
+    const idx = syncExternIdx(inout m, inout c, inout interner, "kor_rt_ctx_push_ptr", scalarOf(c, KTY_U32), ps)
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(constInt(inout m, inout c, scalarOf(c, KTY_U32), channel.toU64(), 0))
+    args.push(handle)
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+
+export func emitDefers(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    fromMark: u32,
+    runErr: bool, mv: ModView, inout hook: poly<LowerHook>) ! Alloc {
+    let i = c.defers.deferCount
+    while i > fromMark {
+        i -= 1
+        const kind = deferKindAt(c, i)
+        if (kind == 1 && !runErr) || (kind == 2 && runErr) {
+            continue
+        }
+        const dnode = deferNodeAt(c, i)
+        const lockVal = deferLockHandleAt(c, i)
+        if lockVal != NO_VAL {
+            emitSyncMutexCall(inout m, inout c, inout interner, "kor_rt_mutex_unlock", lockVal)
+            continue
+        }
+        const scopePtrD = deferScopeAt(c, i)
+        if scopePtrD != NO_VAL {
+            if runErr {
+                callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "cancel")
+            }
+            callScopeMethod(inout m, inout c, inout interner, deferEndAt(c, i).toU32(), scopePtrD, "joinAll")
+            continue
+        }
+        const ctxChD = deferCtxChannelAt(c, i)
+        if ctxChD != 0xFFFFFFFF {
+            emitCtxPop(inout m, inout c, inout interner, ctxChD)
+            continue
+        }
+        if dnode == NO_NODE {
+            continue
+        }
+        let bindScopeD: u32 = 0xFFFFFFFF
+        if kind == 1 {
+            let bindSymE = deferBindAt(c, i)
+            if bindSymE != 0 && c.defers.errTy != NO_TY {
+                ensureErrSlots(inout m, inout c)
+                if c.defers.errVal != NO_SLOT {
+                    bindScopeD = bindScope(c)
+                    bindPush(inout c, bindSymE, c.defers.errVal)
+                }
+            }
+        }
+        if mv.nodes[dnode.toUsize()].kind == NodeKind.Block {
+            const _ = hook.block(
+                inout m,
+                inout c,
+                inout interner,
+                dnode,
+                NO_TY,
+                false, mv, inout hook)
+        } else {
+            const _ = hook.stmt(
+                inout m,
+                inout c,
+                inout interner,
+                dnode,
+                NO_TY,
+                false, mv, inout hook)
+        }
+        if bindScopeD != 0xFFFFFFFF {
+            bindRestore(inout c, bindScopeD)
+        }
+    }
+}
+
+// Sprint 46: emits one kor_rt_diag_emit / kor_rt_dbg_emit extern call
+// for the diag.warn* / dbg builtins. Args: (text: str, value) where the
+// value defaults to zero when omitted (diag.warn) and is i64 for dbg,
+// f64 for diag.warnOnce.
+export func emitFxDiagCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    argListId: u32,
+    isDbg: bool,
+    mv: ModView,
+    inout hook: poly<LowerHook>) ! Alloc {
+    let a0 = if argListId != NO_NODE {
+        firstChildOf(mv.nodes, argListId)
+    } else {
+        NO_NODE
+    }
+    let a0v = if a0 != NO_NODE {
+        argValueOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1 = if a0 != NO_NODE {
+        nextSiblingOf(mv.nodes, a0)
+    } else {
+        NO_NODE
+    }
+    let a1v = if a1 != NO_NODE {
+        argValueOf(mv.nodes, a1)
+    } else {
+        NO_NODE
+    }
+    let ptrTy = internPtr(inout m, u8Of(c), false)
+    let msgPtr: u32 = nullPtr(inout m, inout c, u8Of(c), false)
+    let msgLen: u32 = zeroOf(inout m, inout c, usizeOf(c))
+    if a0v != NO_NODE {
+        let me = hook.expr(inout m, inout c, inout interner, a0v, NO_TY, true, mv, inout hook)
+        if me.v != NO_VAL && typeTagOf(m, me.ty) == KTY_SLICE {
+            msgPtr = slicePtr(inout m, inout c, me.v)
+            msgLen = sliceLen(inout m, inout c, me.v)
+        }
+    }
+    let valTy: u32 = if isDbg {
+        i64Of(c)
+    } else {
+        f64Of(c)
+    }
+    let valV: u32 = zeroOf(inout m, inout c, valTy)
+    if a1v != NO_NODE {
+        let ve = hook.expr(inout m, inout c, inout interner, a1v, valTy, true, mv, inout hook)
+        let vc = coerce(inout m, inout c, ve, valTy)
+        valV = vc.v
+    }
+    let nameSym = interner.intern(if isDbg {
+            "kor_rt_dbg_emit"
+        } else {
+            "kor_rt_diag_emit"
+        })
+    let found = m.externFind(nameSym)
+    let idx: u32 = found
+    if idx == NONE_INDEX {
+        let ps = List<u32>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.push(ptrTy)
+        ps.push(usizeOf(c))
+        ps.push(valTy)
+        ps.push(c.types.kState)
+        let rs = List<u32>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.push(voidOf(c))
+        rs.push(c.types.kState)
+        let sig0 = internFnSig(inout m, ps, rs)
+        idx = m.externIntern(nameSym, sig0, KCC_C)
+    }
+    if idx == NONE_INDEX {
+        return
+    }
+    let args = List<u32>.new()
+    defer {
+        (move args).free()
+    }
+    args.push(msgPtr)
+    args.push(msgLen)
+    args.push(valV)
+    args.push(c.flow.state)
+    const sig = externSigOf(m, idx)
+    const _rv = callExtern(inout m, inout c, idx, args, sig)
+}
+// End of a switch arm body, found without lowering it: a brace run, or everything
+// up to the newline / closing brace at bracket depth zero.
+// ------------------------------------------------------------------ int literals
+export func emitIntLit(inout m: KirModule, inout c: LCtx, lo: u64, hi: u64, want: u32): EVal ! Alloc {
+    let ty = want
+    if ty == NO_TY || !isIntTy(inout m, ty) {
+        ty = i32Of(c)
+    }
+    return intLitE(ty, constInt(inout m, inout c, ty, lo, hi), lo, hi)
+}
