@@ -1,0 +1,385 @@
+@profile(.portable)
+module std.slice
+
+import sys.rt { kor_rt_memmove }
+import sys.simd { Simd }
+
+// Sprint 59: universal slice algorithms (pattern-defeating quicksort,
+// rotation, hand-rolled raw swaps) plus the compiler-mapped
+// UninitArray<T, N> buffer. UninitArray values map straight to
+// KTY_ARRAY in kir lowering (see kir.tymap uninitAppKir): `new()`
+// allocates the slot with no initialization stores and `basePtr()`
+// returns the slot address; the bodies below are sema fallbacks.
+export struct UninitArray<T, N> {
+    private buf: T[N]
+
+    export static func new(): UninitArray<T, N> uses { Alloc.Heap } => UninitArray<T, N> { buf: [0; N] }
+
+    export inout func basePtr(): T* => raw { ptrCast<T>(ptrAddrOf(inout this.buf)) }
+}
+
+meta const INSERTION_SORT_THRESHOLD: usize = 24
+meta const NINTHER_THRESHOLD: usize = 128
+meta const PARTIAL_INSERTION_LIMIT: usize = 8
+
+// -----------------------------------------------------------------------------
+// 0. Ownership-safe raw swap, reversal & 3-reversal rotation
+//    `UninitArray<T, 1>` + memmove: 0 double-drop for Owned/inline-poly T.
+// -----------------------------------------------------------------------------
+
+@inline(.always)
+export func swapRaw<T>(base: T*, a: usize, b: usize) {
+    staticAssert(!isPinned<T>(), "swapRaw requires movable (non-pinned) T")
+    let elemSize = sizeOf<T>()
+    if elemSize == 0 || a == b {
+        return
+    }
+    let tmp = UninitArray<T, 1>.new()
+    let pa = raw { ptrCast<u8>(ptrAdd(base, a)) }
+    let pb = raw { ptrCast<u8>(ptrAdd(base, b)) }
+    let pt = raw { ptrCast<u8>(tmp.basePtr()) }
+    raw {
+        kor_rt_memmove(pt, pa, elemSize)
+        kor_rt_memmove(pa, pb, elemSize)
+        kor_rt_memmove(pb, pt, elemSize)
+    }
+}
+
+export func reverseRange<T>(base: T*, start: usize, end: usize) {
+    staticAssert(!isPinned<T>(), "reverseRange requires movable (non-pinned) T")
+    if end <= start || (end - start) < 2 {
+        return
+    }
+    let lo = start
+    let hi = end - 1
+    while lo < hi {
+        swapRaw<T>(base, lo, hi)
+        lo += 1
+        hi -= 1
+    }
+}
+
+export func reverseRaw<T>(base: T*, count: usize) {
+    reverseRange<T>(base, 0, count)
+}
+
+/// 3-reversal O(n), 0-heap left rotation (`[mid..count)` comes first).
+export func rotateLeftRaw<T>(base: T*, count: usize, mid: usize) {
+    staticAssert(!isPinned<T>(), "rotateLeftRaw requires movable (non-pinned) T")
+    if count < 2 || mid == 0 || mid >= count {
+        return
+    }
+    reverseRange<T>(base, 0, mid)
+    reverseRange<T>(base, mid, count)
+    reverseRange<T>(base, 0, count)
+}
+
+// -----------------------------------------------------------------------------
+// 1. Overflow-free binary search & portable SIMD128 byte scan
+// -----------------------------------------------------------------------------
+
+/// First index where `pred` transitions from true to false — O(log n).
+export func partitionPoint<T>(s: T[], pred: fn(T): bool): usize {
+    let lo: usize = 0
+    let size = s.len
+    while size > 0 {
+        let half = size >> 1
+        let mid = lo + half
+        if pred(raw { ptrRead(ptrAdd(s.ptr, mid)) }) {
+            lo = mid + 1
+            size -= half + 1
+        } else {
+            size = half
+        }
+    }
+    return lo
+}
+
+/// `cmp(elem) < 0` => elem too small, `== 0` => hit, `> 0` => elem too big.
+export func binarySearchBy<T>(s: T[], cmp: fn(T): i32): usize? {
+    let lo: usize = 0
+    let size = s.len
+    while size > 0 {
+        let half = size >> 1
+        let mid = lo + half
+        let ord = cmp(raw { ptrRead(ptrAdd(s.ptr, mid)) })
+        if ord == 0 {
+            return mid
+        } else if ord < 0 {
+            lo = mid + 1
+            size -= half + 1
+        } else {
+            size = half
+        }
+    }
+    return null
+}
+
+/// Portable 16-lane SIMD128 byte scan (x86_64 + wasm32 0xFD bit-exact).
+export pure func indexOfByte(haystack: u8[], needle: u8): usize? forbids { Blocking, Unbounded, Foreign } {
+    let n = haystack.len
+    let i: usize = 0
+    let vNeedle = Simd<u8, 16>.splat(needle)
+    while i + 16 <= n {
+        let chunk = Simd<u8, 16>.load(haystack, i)
+        let mask = chunk.cmpEq(vNeedle).bitmask()
+        if mask != 0 {
+            return i + trailingZerosU32(mask)
+        }
+        i += 16
+    }
+    while i < n {
+        if haystack[i] == needle {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+pure func trailingZerosU32(x: u32): usize {
+    let v = x
+    let c: usize = 0
+    while v != 0 && (v & 1) == 0 {
+        v = v >> 1
+        c += 1
+    }
+    return c
+}
+
+// -----------------------------------------------------------------------------
+// 2. Orson Peters pattern-defeating quicksort (`pdqSortRaw`)
+//    - Sorted / nearly-sorted input: O(n) (partialInsertionSort)
+//    - Equal / adversarial anti-qsort input: guaranteed O(n log n) (heapSort)
+//    - Memory: 0 heap, stack depth <= 64
+// -----------------------------------------------------------------------------
+
+export func pdqSortRaw<T>(base: T*, count: usize, cmp: fn(T, T): i32) {
+    staticAssert(!isPinned<T>(), "pdqSortRaw requires movable (non-pinned) T")
+    // NOTE: no `sizeOf<T>() == 0` guard — inside this spec-lowered body
+    // the substitution is not always available and sizeOf can read 0.
+    // A zero-sized T sorts trivially: every swap is a 0-byte memmove.
+    if count < 2 {
+        return
+    }
+    let limit = floorLog2(count) + 1
+    pdqRecurse<T>(base, count, cmp, limit, true)
+}
+
+pure func floorLog2(n: usize): usize {
+    let v = n
+    let log: usize = 0
+    while v > 1 {
+        v = v >> 1
+        log += 1
+    }
+    return log
+}
+
+func insertOne<T>(
+    base: T*,
+    idx: usize,
+    cmp: fn(T, T): i32,
+    limited: bool,
+    inout moves: usize
+): bool {
+    if cmp(raw { ptrRead(ptrAdd(base, idx)) }, raw { ptrRead(ptrAdd(base, idx - 1)) }) >= 0 {
+        return true
+    }
+    let elemSize = sizeOf<T>()
+    let keyBuf = UninitArray<T, 1>.new()
+    let keyPtr = keyBuf.basePtr()
+    raw { kor_rt_memmove(ptrCast<u8>(keyPtr), ptrCast<u8>(ptrAdd(base, idx)), elemSize) }
+
+    let hole = idx
+    defer {
+        raw { kor_rt_memmove(ptrCast<u8>(ptrAdd(base, hole)), ptrCast<u8>(keyPtr), elemSize) }
+    }
+
+    while hole > 0 && cmp(raw { ptrRead(keyPtr) }, raw { ptrRead(ptrAdd(base, hole - 1)) }) < 0 {
+        if limited && moves >= PARTIAL_INSERTION_LIMIT {
+            return false
+        }
+        raw {
+            kor_rt_memmove(
+                ptrCast<u8>(ptrAdd(base, hole)),
+                ptrCast<u8>(ptrAdd(base, hole - 1)),
+                elemSize
+            )
+        }
+        hole -= 1
+        moves += 1
+    }
+    return true
+}
+
+func insertionSort<T>(base: T*, count: usize, cmp: fn(T, T): i32) {
+    let moves: usize = 0
+    for i in 1..count {
+        _ = insertOne<T>(base, i, cmp, false, inout moves)
+    }
+}
+
+func partialInsertionSort<T>(base: T*, count: usize, cmp: fn(T, T): i32): bool {
+    let moves: usize = 0
+    for i in 1..count {
+        if !insertOne<T>(base, i, cmp, true, inout moves) {
+            return false
+        }
+    }
+    return true
+}
+
+func siftDown<T>(base: T*, start: usize, count: usize, cmp: fn(T, T): i32) {
+    let root = start
+    let half = count >> 1
+    while root < half {
+        let left = (root << 1) + 1
+        let largest = root
+        if cmp(raw { ptrRead(ptrAdd(base, largest)) }, raw { ptrRead(ptrAdd(base, left)) }) < 0 {
+            largest = left
+        }
+        let right = left + 1
+        if right < count && cmp(raw { ptrRead(ptrAdd(base, largest)) }, raw { ptrRead(ptrAdd(base, right)) }) < 0 {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        swapRaw<T>(base, root, largest)
+        root = largest
+    }
+}
+
+func heapSort<T>(base: T*, count: usize, cmp: fn(T, T): i32) {
+    let start = count >> 1
+    while start > 0 {
+        start -= 1
+        siftDown<T>(base, start, count, cmp)
+    }
+    let end = count
+    while end > 1 {
+        end -= 1
+        swapRaw<T>(base, 0, end)
+        siftDown<T>(base, 0, end, cmp)
+    }
+}
+
+func sort3<T>(base: T*, a: usize, b: usize, c: usize, cmp: fn(T, T): i32) {
+    if cmp(raw { ptrRead(ptrAdd(base, b)) }, raw { ptrRead(ptrAdd(base, a)) }) < 0 {
+        swapRaw<T>(base, a, b)
+    }
+    if cmp(raw { ptrRead(ptrAdd(base, c)) }, raw { ptrRead(ptrAdd(base, b)) }) < 0 {
+        swapRaw<T>(base, b, c)
+        if cmp(raw { ptrRead(ptrAdd(base, b)) }, raw { ptrRead(ptrAdd(base, a)) }) < 0 {
+            swapRaw<T>(base, a, b)
+        }
+    }
+}
+
+func choosePivot<T>(base: T*, count: usize, cmp: fn(T, T): i32) {
+    let mid = count >> 1
+    let last = count - 1
+    if count >= NINTHER_THRESHOLD {
+        sort3<T>(base, 0, 1, 2, cmp)
+        sort3<T>(base, mid - 1, mid, mid + 1, cmp)
+        sort3<T>(base, last - 2, last - 1, last, cmp)
+        sort3<T>(base, 1, mid, last - 1, cmp)
+    }
+    sort3<T>(base, 0, mid, last, cmp)
+}
+
+func breakPatterns<T>(base: T*, count: usize) {
+    if count < 8 {
+        return
+    }
+    let quarter = count >> 2
+    let mid = count >> 1
+    swapRaw<T>(base, quarter, mid - 1)
+    swapRaw<T>(base, mid + 1, count - 1 - quarter)
+}
+
+struct PartResult {
+    pivotPos: usize
+    alreadyPartitioned: bool
+}
+
+func hoarePartition<T>(base: T*, count: usize, cmp: fn(T, T): i32): PartResult {
+    choosePivot<T>(base, count, cmp)
+    swapRaw<T>(base, 0, count >> 1)
+    let i: usize = 1
+    let j: usize = count - 1
+    let swapped = false
+
+    while true {
+        while i <= j && cmp(raw { ptrRead(ptrAdd(base, i)) }, raw { ptrRead(base) }) < 0 {
+            i += 1
+        }
+        while j >= i && cmp(raw { ptrRead(base) }, raw { ptrRead(ptrAdd(base, j)) }) < 0 {
+            j -= 1
+        }
+        if i >= j {
+            break
+        }
+        swapRaw<T>(base, i, j)
+        swapped = true
+        i += 1
+        j -= 1
+    }
+    swapRaw<T>(base, 0, j)
+    return PartResult { pivotPos: j, alreadyPartitioned: !swapped }
+}
+
+func pdqRecurse<T>(
+    base: T*,
+    count: usize,
+    cmp: fn(T, T): i32,
+    badAllowed: usize,
+    wasBalanced: bool
+) {
+    let curBase = base
+    let curCount = count
+    let budget = badAllowed
+    let balanced = wasBalanced
+
+    while curCount > INSERTION_SORT_THRESHOLD {
+        if !balanced {
+            breakPatterns<T>(curBase, curCount)
+        }
+        let res = hoarePartition<T>(curBase, curCount, cmp)
+        let leftLen = res.pivotPos
+        let rightBase = raw { ptrAdd(curBase, res.pivotPos + 1) }
+        let rightLen = curCount - res.pivotPos - 1
+
+        let highlyUnbalanced = (leftLen < (curCount >> 3)) || (rightLen < (curCount >> 3))
+        if highlyUnbalanced {
+            if budget == 0 {
+                heapSort<T>(curBase, curCount, cmp)
+                return
+            }
+            budget -= 1
+            balanced = false
+        } else {
+            if balanced && res.alreadyPartitioned {
+                if partialInsertionSort<T>(curBase, leftLen, cmp) &&
+                   partialInsertionSort<T>(rightBase, rightLen, cmp) {
+                    return
+                }
+            }
+            balanced = true
+        }
+
+        if leftLen < rightLen {
+            pdqRecurse<T>(curBase, leftLen, cmp, budget, balanced)
+            curBase = rightBase
+            curCount = rightLen
+        } else {
+            pdqRecurse<T>(rightBase, rightLen, cmp, budget, balanced)
+            curCount = leftLen
+        }
+    }
+
+    if curCount > 1 {
+        insertionSort<T>(curBase, curCount, cmp)
+    }
+}
