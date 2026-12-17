@@ -1,4 +1,4 @@
-@profile(.native)
+@profile(.portable)
 module std.arena
 
 import sys.rt { kor_rt_alloc, kor_rt_free, kor_rt_ctx_cur }
@@ -13,6 +13,26 @@ import sys.rt { kor_rt_alloc, kor_rt_free, kor_rt_ctx_cur }
 export meta const ARENA_MIN_ALIGN: usize = 8
 export meta const ARENA_BASE_ALIGN: usize = 16
 export meta const ARENA_CH_ALLOC: u32 = 1
+export meta const ARENA_ISIZE_MAX: usize = 0x7FFFFFFFFFFFFFFF
+
+// Sprint 58: overflow-checked alignment bump. Returns `none` when
+// the aligned offset would pass the ISIZE_MAX byte ceiling (or the
+// alignment stride itself wraps), so `allocRaw` can fail soft with
+// `none` instead of wrapping the cursor.
+export func checkedAlignUp(used: usize, align: usize): Option<usize> {
+    let a: usize = arenaPow2Align(align)
+    if a == 0 || (a & (a - 1)) != 0 {
+        return none
+    }
+    if used > ARENA_ISIZE_MAX - (a - 1) {
+        return none
+    }
+    let aligned: usize = (used + a - 1) / a * a
+    if aligned < used || aligned > ARENA_ISIZE_MAX {
+        return none
+    }
+    return aligned
+}
 
 // Sprint 47: handler installed by `with alloc = arena { ... }`.
 export func currentAlloc(): u64 => raw {
@@ -50,8 +70,17 @@ export class Arena {
     }
 
     export inout func allocRaw(size: usize, align: usize): Option<u8*> uses { Alloc.Frame } {
-        let a: usize = arenaPow2Align(align)
-        let aligned: usize = (this.used + a - 1) / a * a
+        if size > ARENA_ISIZE_MAX {
+            return none
+        }
+        const alignedOpt = checkedAlignUp(this.used, align)
+        if alignedOpt == none {
+            return none
+        }
+        let aligned: usize = 0
+        if const av = alignedOpt {
+            aligned = av
+        }
         let ok: bool = aligned <= this.cap && size <= this.cap - aligned
         if ok {
             this.used = aligned + size
