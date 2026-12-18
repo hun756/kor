@@ -1,0 +1,275 @@
+@profile(.native)
+module sim
+
+import sys.rt { kor_rt_alloc, kor_rt_ctx_cur }
+import sys.simd { Simd }
+
+// Sprint 61 (v0.1.6) flagship: deterministic zero-copy particle simulation.
+// The hot `sim_step` proves at compile time (`forbids { Blocking, Unbounded,
+// Foreign }`) that it cannot allocate on the heap or call blocking/foreign
+// capabilities. State lives in one aligned raw allocation stored in an unused
+// KorContext channel slot (channel 15), and the render buffer is a flat
+// `[x0, y0, vx0, vy0, ...]` f32 array read directly by the browser's
+// `Float32Array(wasm.memory.buffer, ptr, count * 4)` view.
+
+// Channel 15 is outside the std handler channels (Alloc=1, Fs=2, Diag=3,
+// Spawn=4) and survives across `sim_init` / `sim_step` calls without globals.
+meta const SIM_CTX_CHANNEL: u32 = 15
+meta const SIM_MAX_PARTICLES: u32 = 1024
+meta const SIM_GROUP: u32 = 4
+meta const SIM_HEADER_BYTES: usize = 16
+meta const SIM_FLOATS_PER_PARTICLE: usize = 4
+meta const SIM_PARTICLE_BYTES: usize = 16
+meta const SIM_STATE_BYTES: usize = 16 + 1024 * 16
+
+meta const SIM_FNV_OFFSET: u64 = 0xCBF29CE484222325
+meta const SIM_FNV_PRIME: u64 = 0x100000001B3
+meta const SIM_FNV_BYTE_MASK: u64 = 0xFF
+meta const SIM_SM_ADD: u64 = 0x9E3779B97F4A7C15
+meta const SIM_SM_MUL1: u64 = 0xBF58476D1CE4E5B9
+meta const SIM_SM_MUL2: u64 = 0x94D049BB133111EB
+meta const SIM_SM_SHIFT1: u64 = 30
+meta const SIM_SM_SHIFT2: u64 = 27
+meta const SIM_SM_SHIFT3: u64 = 31
+meta const SIM_RAND_MASK: u64 = 0xFFFF
+meta const SIM_F32_HALF_BITS: u32 = 0x3F000000
+meta const SIM_MANTISSA_SHIFT: u32 = 7
+
+raw @trust_effects() extern "C" func kor_rt_ctx_push_ptr(channel: u32, handle: u8*): u32
+
+func simNextState(state: u64): u64 => state +% SIM_SM_ADD
+
+func simMix(state: u64): u64 {
+    let z = state
+    z = (z ^ (z >> SIM_SM_SHIFT1)) *% SIM_SM_MUL1
+    z = (z ^ (z >> SIM_SM_SHIFT2)) *% SIM_SM_MUL2
+    return z ^ (z >> SIM_SM_SHIFT3)
+}
+
+func simUnitFrom(mixed: u64): f32 {
+    // Build a bit-exact f32 in [0.5, 1) from 16 random mantissa bits:
+    // exponent 126 (0.5) plus 16 bits shifted into the top mantissa bits.
+    // Using a raw bit-cell avoids integer->float conversion rounding drift.
+    const bits = (mixed & SIM_RAND_MASK).toU32()
+    let cell: u32 = SIM_F32_HALF_BITS | (bits << SIM_MANTISSA_SHIFT)
+    const halfToOne = raw {
+        ptrRead<f32>(ptrCast<f32>(ptrAddrOf(inout cell)))
+    }
+    return halfToOne * 2.0 - 1.0
+}
+
+func simStatePtr(): u64 {
+    return raw {
+        kor_rt_ctx_cur(SIM_CTX_CHANNEL)
+    }
+}
+
+func simCountOf(base: u8*): usize {
+    return raw {
+        ptrRead<u32>(ptrCast<u32>(base)).toUsize()
+    }
+}
+
+@kabi
+export func sim_init(seed: u64, count: u32): u32 uses { Alloc.Heap } {
+    let n = count
+    if n > SIM_MAX_PARTICLES {
+        n = SIM_MAX_PARTICLES
+    }
+    n = n - (n % SIM_GROUP)
+    if n == 0 {
+        return 0
+    }
+    const existing = simStatePtr()
+    let base: u8* = raw {
+        ptrFromAddr<u8>(existing.toUsize())
+    }
+    if existing == 0 {
+        const allocated = raw {
+            kor_rt_alloc(SIM_STATE_BYTES, 16)
+        }
+        const _ = raw {
+            kor_rt_ctx_push_ptr(SIM_CTX_CHANNEL, allocated)
+        }
+        base = allocated
+    }
+    raw {
+        ptrWrite(ptrCast<u32>(base), n)
+    }
+    let rng: u64 = seed
+    const posMin: f32 = 0.05
+    const posSpan: f32 = 0.90
+    const velSpan: f32 = 0.18
+    const one: f32 = 1.0
+    const two: f32 = 2.0
+    const fp = raw {
+        ptrCast<f32>(ptrAdd(base, SIM_HEADER_BYTES))
+    }
+    let i: usize = 0
+    while i < n.toUsize() {
+        rng = simNextState(rng)
+        const rx = simUnitFrom(simMix(rng))
+        rng = simNextState(rng)
+        const ry = simUnitFrom(simMix(rng))
+        rng = simNextState(rng)
+        const rvx = simUnitFrom(simMix(rng))
+        rng = simNextState(rng)
+        const rvy = simUnitFrom(simMix(rng))
+        const x = posMin + rx * posSpan
+        const y = posMin + ry * posSpan
+        const vx = (rvx * two - one) * velSpan
+        const vy = (rvy * two - one) * velSpan
+        const off = i * SIM_FLOATS_PER_PARTICLE
+        raw {
+            ptrWrite(ptrAdd(fp, off), x)
+            ptrWrite(ptrAdd(fp, off + 1), y)
+            ptrWrite(ptrAdd(fp, off + 2), vx)
+            ptrWrite(ptrAdd(fp, off + 3), vy)
+        }
+        i += 1
+    }
+    return n
+}
+
+@kabi
+export func sim_render_buf_ptr(): usize {
+    const existing = simStatePtr()
+    if existing == 0 {
+        return 0
+    }
+    const base = raw {
+        ptrFromAddr<u8>(existing.toUsize())
+    }
+    let p: u8* = raw {
+        ptrAdd(base, SIM_HEADER_BYTES)
+    }
+    return raw {
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout p)))
+    }
+}
+
+@kabi
+export func sim_count(): u32 {
+    const existing = simStatePtr()
+    if existing == 0 {
+        return 0
+    }
+    const base = raw {
+        ptrFromAddr<u8>(existing.toUsize())
+    }
+    return simCountOf(base).toU32()
+}
+
+@kabi
+export func sim_step(dt: f32, ax: f32, ay: f32, attract: u32) forbids { Blocking, Unbounded, Foreign } {
+    const existing = simStatePtr()
+    if existing == 0 {
+        return
+    }
+    const base = raw {
+        ptrFromAddr<u8>(existing.toUsize())
+    }
+    const n = simCountOf(base)
+    if n < SIM_GROUP.toUsize() {
+        return
+    }
+    const fp = raw {
+        ptrCast<f32>(ptrAdd(base, SIM_HEADER_BYTES))
+    }
+    let buf: f32[] = raw {
+        ptrSlice<f32>(fp, n * SIM_FLOATS_PER_PARTICLE)
+    }
+    const oneV = Simd<f32, 4>.splat(1.0)
+    const twoV = Simd<f32, 4>.splat(2.0)
+    const bigV = Simd<f32, 4>.splat(1000000000.0)
+    const minV = Simd<f32, 4>.splat(0.0)
+    const maxV = Simd<f32, 4>.splat(1.0)
+    const dampV = Simd<f32, 4>.splat(0.985)
+    const dtV = Simd<f32, 4>.splat(dt)
+    const attrX = Simd<f32, 4>.splat(ax)
+    const attrY = Simd<f32, 4>.splat(ay)
+    const attractCoeff: f32 = if attract != 0 {
+        2.4 * dt
+    } else {
+        0.0
+    }
+    const coeffV = Simd<f32, 4>.splat(attractCoeff)
+    let baseIdx: usize = 0
+    while baseIdx < n {
+        const off = baseIdx * SIM_FLOATS_PER_PARTICLE
+        const r0 = Simd<f32, 4>.load(buf, off)
+        const r1 = Simd<f32, 4>.load(buf, off + 4)
+        const r2 = Simd<f32, 4>.load(buf, off + 8)
+        const r3 = Simd<f32, 4>.load(buf, off + 12)
+        // AoS [x,y,vx,vy] x 4 particles -> four 4-lane SoA vectors.
+        const t0 = r0.shuffle4(r1, 0, 4, 1, 5)
+        const t1 = r0.shuffle4(r1, 2, 6, 3, 7)
+        const t2 = r2.shuffle4(r3, 0, 4, 1, 5)
+        const t3 = r2.shuffle4(r3, 2, 6, 3, 7)
+        let x = t0.shuffle4(t2, 0, 1, 4, 5)
+        let y = t0.shuffle4(t2, 2, 3, 6, 7)
+        let vx = t1.shuffle4(t3, 0, 1, 4, 5)
+        let vy = t1.shuffle4(t3, 2, 3, 6, 7)
+        // Damping + attractor acceleration, then position integration.
+        vx = (vx + (attrX - x) * coeffV) * dampV
+        vy = (vy + (attrY - y) * coeffV) * dampV
+        x = x + vx * dtV
+        y = y + vy * dtV
+        // Wall reflection (multiply velocity by -1 on out-of-range lanes) and
+        // clamp into [0, 1]. This uses only SIMD arithmetic/min/max/abs so the
+        // network is bit-identical on native Cranelift and wasm32 SIMD128.
+        const clampX = x.max(minV).min(maxV)
+        const clampY = y.max(minV).min(maxV)
+        const outX = ((x - clampX).abs() * bigV).min(oneV)
+        const outY = ((y - clampY).abs() * bigV).min(oneV)
+        const flipX = oneV - outX * twoV
+        const flipY = oneV - outY * twoV
+        vx = vx * flipX
+        vy = vy * flipY
+        x = clampX
+        y = clampY
+        // SoA -> AoS transpose back into the render buffer.
+        const u0 = x.shuffle4(y, 0, 4, 1, 5)
+        const u1 = x.shuffle4(y, 2, 6, 3, 7)
+        const u2 = vx.shuffle4(vy, 0, 4, 1, 5)
+        const u3 = vx.shuffle4(vy, 2, 6, 3, 7)
+        const o0 = u0.shuffle4(u2, 0, 1, 4, 5)
+        const o1 = u0.shuffle4(u2, 2, 3, 6, 7)
+        const o2 = u1.shuffle4(u3, 0, 1, 4, 5)
+        const o3 = u1.shuffle4(u3, 2, 3, 6, 7)
+        o0.store(inout buf, off)
+        o1.store(inout buf, off + 4)
+        o2.store(inout buf, off + 8)
+        o3.store(inout buf, off + 12)
+        baseIdx += SIM_GROUP.toUsize()
+    }
+}
+
+@kabi
+export func sim_checksum(): u64 {
+    const existing = simStatePtr()
+    if existing == 0 {
+        return 0
+    }
+    const base = raw {
+        ptrFromAddr<u8>(existing.toUsize())
+    }
+    const n = simCountOf(base)
+    const words = raw {
+        ptrCast<u32>(ptrAdd(base, SIM_HEADER_BYTES))
+    }
+    let h: u64 = SIM_FNV_OFFSET
+    let i: usize = 0
+    const total = n * SIM_FLOATS_PER_PARTICLE
+    while i < total {
+        const w = raw {
+            ptrRead<u32>(ptrAdd(words, i)).toU64()
+        }
+        h = (h ^ (w & SIM_FNV_BYTE_MASK)) *% SIM_FNV_PRIME
+        h = (h ^ ((w >> 8) & SIM_FNV_BYTE_MASK)) *% SIM_FNV_PRIME
+        h = (h ^ ((w >> 16) & SIM_FNV_BYTE_MASK)) *% SIM_FNV_PRIME
+        h = (h ^ ((w >> 24) & SIM_FNV_BYTE_MASK)) *% SIM_FNV_PRIME
+        i += 1
+    }
+    return h
+}

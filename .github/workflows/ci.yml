@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Codegen drift
+        run: cargo xtask codegen --check
+      - name: Layer DAG and unsafe policy
+        run: cargo xtask check-layers
+      - name: Format kor1 tree
+        run: cargo xtask fmt-kor1 --check
+      - name: Format Rust workspace
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Source hygiene gates
+        run: python .github/scripts/check_hygiene.py
+
+  build-bootstrap-and-test:
+    name: Build, bootstrap, test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      KOR1_NO_CACHE: "1"
+      KOR_NO_OBJ_CACHE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lld linker (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Stage-0 conformance (135/135)
+        run: cargo xtask conformance
+      - name: Bootstrap fixed point (stage2 == stage3)
+        run: cargo xtask bootstrap
+      - name: Stage-1 conformance (439/439)
+        run: cargo xtask conformance --stage1
+      - name: Stage-1 positive-only (219/219)
+        run: cargo xtask conformance --stage1 --positive-only
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Cross-OS KBC3 determinism (JOBS=1 == auto == seed raw_sha256)
+        run: python .github/scripts/check_determinism.py
+
+  vscode-ext-check:
+    name: VS Code extension checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode-kor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: editors/vscode-kor/package-lock.json
+      - name: Install extension dependencies
+        run: npm ci
+      - name: Typecheck extension
+        run: npm run check
+      - name: Validate extension manifests and grammar
+        run: node ../../.github/scripts/check_vscode_ext.mjs
+
+  flagship-wasm-demo:
+    name: Flagship wasm32 demo
+    runs-on: ubuntu-latest
+    env:
+      KOR1_NO_CACHE: "1"
+      KOR_NO_OBJ_CACHE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build kor CLI and Stage-1 worker
+        run: |
+          cargo build -p kor-cli
+          cargo xtask fmt-kor1 --check
+      - name: Build flagship wasm32 module
+        run: bash examples/flagship_sim/build.sh
+      - name: Verify deterministic checksum and zero-copy layout in Node
+        run: node examples/flagship_sim/verify_wasm.mjs
