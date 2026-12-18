@@ -388,33 +388,7 @@ func lowerStmtNodeImpl(
     }
     if kind == NodeKind.YieldStmt {
         if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len && (c.module.items[c.slots.curItem.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
-            const yExprId = firstChildOf(mv.nodes, stmtId)
-            if yExprId == NO_NODE {
-                return badE()
-            }
-            let yv = lowerExprNodeImpl(inout m, inout c, inout interner, yExprId, NO_TY, true, mv, hook)
-            let ptrVal = if yv.ptr != NO_VAL {
-                yv.ptr
-            } else {
-                yv.v
-            }
-            if ptrVal == NO_VAL {
-                return badE()
-            }
-            ensureRetFlag(inout m, inout c)
-            ensureRetValue(inout m, inout c)
-            if c.flow.retVal != NO_SLOT {
-                const wantPtr = fnRet(c)
-                let pv = ptrVal
-                if wantPtr != NO_TY && wantPtr != voidOf(c) {
-                    const casted = castPtr(inout m, inout c, ptrVal, wantPtr)
-                    if casted != NO_VAL {
-                        pv = casted
-                    }
-                    slotStoreE(inout m, inout c, retVal(c), valE(wantPtr, pv))
-                }
-            }
-            return badE()
+            return lowerYieldMethodStmt(inout m, inout c, inout interner, stmtId, mv, hook)
         }
         if !c.loops.inYieldSpec {
             return badE()
@@ -977,48 +951,14 @@ export func lowerExprNodeImpl(
             calleeId,
             want,
             exprPos, mv, hook)
-        let yieldItemY: u32 = NO_ITEM
-        if mv.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
-            const baseIdY0 = firstChildOf(mv.nodes, calleeId)
-            if baseIdY0 != NO_NODE {
-                const ownerY0 = peekOwnerItemOf(c, mv, baseIdY0)
-                if ownerY0 != NO_ITEM {
-                    const candY = methodItemOf(c, ownerY0, fieldNameSym(mv, calleeId, baseIdY0))
-                    if candY != NO_ITEM && candY.toUsize() < c.module.items.len && (c.module.items[candY.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
-                        yieldItemY = candY
-                    }
-                }
-            }
-        }
-        let callRes = lowerCallNode(
+        return lowerCallWithYieldMethod(
             inout m,
             inout c,
             inout interner,
+            calleeId,
             callee,
             argListId,
-            if yieldItemY != NO_ITEM {
-                NO_TY
-            } else {
-                want
-            }, mv, hook)
-        if yieldItemY != NO_ITEM && callRes.v != NO_VAL {
-            let ptrValY = callRes.v
-            if callRes.ty != NO_TY && typeTagOf(m, callRes.ty) == KTY_RESULT {
-                ptrValY = resultUnwrapOk(inout m, inout c, callRes.v)
-            }
-            if ptrValY != NO_VAL {
-                const ptrTyY = valueType(m, ptrValY)
-                const elemKirY = pointeeOf(m, ptrTyY)
-                if elemKirY != NO_TY {
-                    let loadedY = ptrValY
-                    if !isAggregateKir(m, elemKirY) && typeTagOf(m, elemKirY) != KTY_ARRAY {
-                        loadedY = memLoad(inout m, inout c, ptrValY, elemKirY)
-                    }
-                    return placeEId(elemKirY, loadedY, ptrValY, elemKirY, true, callRes.placeId)
-                }
-            }
-        }
-        return callRes
+            want, mv, hook)
     }
     if kind == NodeKind.BinaryExpr || kind == NodeKind.CatchExpr {
         const leftId = firstChildOf(mv.nodes, nodeId)
@@ -1666,6 +1606,93 @@ export func lowerExprNode(
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
     return lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hook)
+}
+
+func lowerYieldMethodStmt(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    const yExprId = firstChildOf(mv.nodes, stmtId)
+    if yExprId == NO_NODE {
+        return badE()
+    }
+    const yv = lowerExprNodeImpl(inout m, inout c, inout interner, yExprId, NO_TY, true, mv, hook)
+    let ptrVal = if yv.ptr != NO_VAL {
+        yv.ptr
+    } else {
+        yv.v
+    }
+    if ptrVal == NO_VAL {
+        return badE()
+    }
+    ensureRetFlag(inout m, inout c)
+    ensureRetValue(inout m, inout c)
+    if c.flow.retVal != NO_SLOT {
+        const wantPtr = fnRet(c)
+        if wantPtr != NO_TY && wantPtr != voidOf(c) {
+            const casted = castPtr(inout m, inout c, ptrVal, wantPtr)
+            if casted != NO_VAL {
+                ptrVal = casted
+            }
+            slotStoreE(inout m, inout c, retVal(c), valE(wantPtr, ptrVal))
+        }
+    }
+    return badE()
+}
+
+func lowerCallWithYieldMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    calleeId: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    let yieldItem: u32 = NO_ITEM
+    if mv.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId != NO_NODE {
+            const owner = peekOwnerItemOf(c, mv, baseId)
+            if owner != NO_ITEM {
+                const cand = methodItemOf(c, owner, fieldNameSym(mv, calleeId, baseId))
+                if cand != NO_ITEM && cand.toUsize() < c.module.items.len && (c.module.items[cand.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
+                    yieldItem = cand
+                }
+            }
+        }
+    }
+    const callRes = lowerCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        callee,
+        argListId,
+        if yieldItem != NO_ITEM {
+            NO_TY
+        } else {
+            want
+        }, mv, hook)
+    if yieldItem != NO_ITEM && callRes.v != NO_VAL {
+        let ptrVal = callRes.v
+        if callRes.ty != NO_TY && typeTagOf(m, callRes.ty) == KTY_RESULT {
+            ptrVal = resultUnwrapOk(inout m, inout c, callRes.v)
+        }
+        if ptrVal != NO_VAL {
+            const ptrTy = valueType(m, ptrVal)
+            const elemKir = pointeeOf(m, ptrTy)
+            if elemKir != NO_TY {
+                let loaded = ptrVal
+                if !isAggregateKir(m, elemKir) && typeTagOf(m, elemKir) != KTY_ARRAY {
+                    loaded = memLoad(inout m, inout c, ptrVal, elemKir)
+                }
+                return placeEId(elemKir, loaded, ptrVal, elemKir, true, callRes.placeId)
+            }
+        }
+    }
+    return callRes
 }
 
 // Lowers the whole body of one function, block-shaped or `=> expr`.
