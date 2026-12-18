@@ -35,7 +35,7 @@ import sema.bctx_types {
     kindOf,
     paramSpan
 }
-import sema.bctx_walk { upgradeCapture, recordViewDeps, strLike }
+import sema.bctx_walk { upgradeCapture, recordViewDeps, strLike, placeChainSteps, placesOverlap }
 import sema.bctx_preds {
     findAnyTopItem,
     findLocal,
@@ -461,6 +461,84 @@ func parseAssertCond(
     }
 }
 
+func argPlaceSteps(inout c: BCtx, argId: u32): List<u32> uses { Alloc.Heap } {
+    let steps = List<u32>.new()
+    if argId == NO_NODE || argId.toUsize() >= c.nodes.len {
+        return steps
+    }
+    const node = c.nodes[argId.toUsize()]
+    let p = node.firstTok
+    skipTrivia(c.toks, inout p)
+    while p < nodeEnd(node) && p < c.toks.len && (tokIs(c.src, c.toks, p, "inout") || tokIs(c.src, c.toks, p, "move") || tokIs(c.src, c.toks, p, "in")) {
+        p += 1
+        skipTrivia(c.toks, inout p)
+    }
+    if p >= nodeEnd(node) || p >= c.toks.len || (c.toks[p].kind != .Ident && c.toks[p].kind != .Keyword) {
+        return steps
+    }
+    placeChainSteps(inout c, p, nodeEnd(node), inout steps)
+    return steps
+}
+
+func stepAt4(f0: u32, f1: u32, f2: u32, f3: u32, k: usize): u32 {
+    if k == 0 {
+        return f0
+    }
+    if k == 1 {
+        return f1
+    }
+    if k == 2 {
+        return f2
+    }
+    return f3
+}
+
+func argsOverlap4(a0: u32, a1: u32, a2: u32, a3: u32, an: u8, b0: u32, b1: u32, b2: u32, b3: u32, bn: u8): bool {
+    const n = if an < bn {
+        an
+    } else {
+        bn
+    }
+    for k in 0..n {
+        const sa = stepAt4(a0, a1, a2, a3, k.toUsize())
+        const sb = stepAt4(b0, b1, b2, b3, k.toUsize())
+        if sa != sb {
+            if sa == DYN_IDX_CODE || sb == DYN_IDX_CODE {
+                return true
+            }
+            return false
+        }
+    }
+    return true
+}
+
+func fillSteps4(steps: List<u32>, inout f0: u32, inout f1: u32, inout f2: u32, inout f3: u32, inout n: u8) {
+    f0 = 0
+    f1 = 0
+    f2 = 0
+    f3 = 0
+    n = 0
+    if steps.len() > 0 {
+        f0 = steps.asSlice()[0]
+        n = 1
+    }
+    if steps.len() > 1 {
+        f1 = steps.asSlice()[1]
+        n = 2
+    }
+    if steps.len() > 2 {
+        f2 = steps.asSlice()[2]
+        n = 3
+    }
+    if steps.len() > 3 {
+        f3 = steps.asSlice()[3]
+        n = 4
+        if steps.len() > 4 {
+            f3 = DYN_IDX_CODE
+        }
+    }
+}
+
 export func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -710,7 +788,12 @@ export func walkCallNode(
                 } else {
                     callee.member
                 },
-                idxCode: NO_IDX_CODE
+                idxCode: NO_IDX_CODE,
+                f0: 0,
+                f1: 0,
+                f2: 0,
+                f3: 0,
+                nSteps: 0
             })
     }
     let argc: usize = 0
@@ -981,8 +1064,7 @@ export func walkCallNode(
             }
             if isInoutArg {
                 upgradeCapture(inout c, arg.sym)
-                let idxCode: u32 = NO_IDX_CODE
-                const argStop = nodeEnd(argNode)
+                let idxCode: u32 = NO_IDX_CODE const argStop = nodeEnd(argNode)
                 for t in argStart..argStop {
                     if tokIs(c.src, c.toks, t, "[") {
                         let q = t + 1
@@ -1001,12 +1083,33 @@ export func walkCallNode(
                         }
                     }
                 }
+                let stps = argPlaceSteps(inout c, argId)
+                let sf0: u32 = 0
+                let sf1: u32 = 0
+                let sf2: u32 = 0
+                let sf3: u32 = 0
+                let sn: u8 = 0
+                fillSteps4(stps, inout sf0, inout sf1, inout sf2, inout sf3, inout sn)
+                (move stps).free()
                 inoutArgs.push(CallInoutArg {
                         sym: arg.sym,
                         member: arg.member,
-                        idxCode: idxCode
+                        idxCode: idxCode,
+                        f0: sf0,
+                        f1: sf1,
+                        f2: sf2,
+                        f3: sf3,
+                        nSteps: sn
                     })
             } else {
+                let stpsV = argPlaceSteps(inout c, argId)
+                let vf0: u32 = 0
+                let vf1: u32 = 0
+                let vf2: u32 = 0
+                let vf3: u32 = 0
+                let vn: u8 = 0
+                fillSteps4(stpsV, inout vf0, inout vf1, inout vf2, inout vf3, inout vn)
+                (move stpsV).free()
                 valArgs.push(CallValArg {
                         sym: arg.sym,
                         member: arg.member,
@@ -1015,7 +1118,12 @@ export func walkCallNode(
                         } else {
                             0
                         },
-                        ty: arg.ty
+                        ty: arg.ty,
+                        f0: vf0,
+                        f1: vf1,
+                        f2: vf2,
+                        f3: vf3,
+                        nSteps: vn
                     })
             }
             argc += 1
@@ -1050,24 +1158,8 @@ export func walkCallNode(
         for j in 0..i {
             const iaI = inoutArgs.asSlice()[i]
             const iaJ = inoutArgs.asSlice()[j]
-            const ri = iaI.sym
-            const rj = iaJ.sym
-            if ri != 0 && ri == rj {
-                const mi = iaI.member
-                const mj = iaJ.member
-                const ii = iaI.idxCode
-                const ij = iaJ.idxCode
-                if (mi == 0 && ii == NO_IDX_CODE) || (mj == 0 && ij == NO_IDX_CODE) {
-                    exclusivityBad = true
-                } else if ii == DYN_IDX_CODE || ij == DYN_IDX_CODE {
-                    exclusivityBad = true
-                } else if ii != NO_IDX_CODE && ij != NO_IDX_CODE {
-                    if ii == ij {
-                        exclusivityBad = true
-                    }
-                } else if mi == mj {
-                    exclusivityBad = true
-                }
+            if iaI.sym != 0 && iaI.sym == iaJ.sym && argsOverlap4(iaI.f0, iaI.f1, iaI.f2, iaI.f3, iaI.nSteps, iaJ.f0, iaJ.f1, iaJ.f2, iaJ.f3, iaJ.nSteps) {
+                exclusivityBad = true
             }
         }
     }
@@ -1093,11 +1185,8 @@ export func walkCallNode(
             }
             const trivial = isTrivialScalarCopy(c, va.ty)
             let bad = false
-            if va.sym == root {
-                const vmem = va.member
-                if va.bare == 1 && vmem == 0 {
-                    bad = true
-                } else if !trivial && ! (ia.member != 0 && vmem != 0 && ia.member != vmem) {
+            if root != 0 && va.sym == root && argsOverlap4(va.f0, va.f1, va.f2, va.f3, va.nSteps, ia.f0, ia.f1, ia.f2, ia.f3, ia.nSteps) {
+                if va.bare == 1 || !trivial {
                     bad = true
                 }
             }
