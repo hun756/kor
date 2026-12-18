@@ -75,6 +75,7 @@ import kir.ctx_lookup {
     u8Of,
     usizeOf,
     valE,
+    valueType,
     voidOf
 }
 import kir.drop {
@@ -95,6 +96,7 @@ import kir.emit {
 }
 import kir.emit_inst {
     beginStateRegion,
+    castPtr,
     constInt,
     endRegion,
     floatConst,
@@ -162,7 +164,7 @@ import syntax.ast { argValueOf }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
-import hir.types { FN_PROP_GET, LAYOUT_BITFIELD, LAYOUT_PACKED }
+import hir.types { FN_PROP_GET, FXF_YIELD_METHOD, LAYOUT_BITFIELD, LAYOUT_PACKED }
 import kir.lower_hook { LowerHook }
 import kir.ctrl_00 {
     ownerItemOfStructTy,
@@ -182,6 +184,7 @@ import kir.ctrl_05 { dotVariantResolve, emitDefers, emitIntLit }
 import kir.ctrl_06 {
     ensureRetFlagImpl,
     ensureRetValue,
+    fnRet,
     escapeScanNodeImpl,
     exitCbWithSig,
     retFlag,
@@ -235,6 +238,7 @@ import kir.ctrl_16 {
     selectEarlyReturnImpl,
     tryPropAssign,
     propYieldPlaceE,
+    peekOwnerItemOf,
     lowerWithNode,
     valE2,
     thisFieldIndexOfNode,
@@ -383,6 +387,9 @@ func lowerStmtNodeImpl(
         return lowerBecomeNode(inout m, inout c, inout interner, stmtId, mv, hook)
     }
     if kind == NodeKind.YieldStmt {
+        if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len && (c.module.items[c.slots.curItem.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
+            return lowerYieldMethodStmt(inout m, inout c, inout interner, stmtId, mv, hook)
+        }
         if !c.loops.inYieldSpec {
             return badE()
         }
@@ -944,10 +951,11 @@ export func lowerExprNodeImpl(
             calleeId,
             want,
             exprPos, mv, hook)
-        return lowerCallNode(
+        return lowerCallWithYieldMethod(
             inout m,
             inout c,
             inout interner,
+            calleeId,
             callee,
             argListId,
             want, mv, hook)
@@ -1600,6 +1608,93 @@ export func lowerExprNode(
     return lowerExprNodeImpl(inout m, inout c, inout interner, nodeId, want, exprPos, mv, hook)
 }
 
+func lowerYieldMethodStmt(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    stmtId: u32,
+    mv: ModView,
+    inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    const yExprId = firstChildOf(mv.nodes, stmtId)
+    if yExprId == NO_NODE {
+        return badE()
+    }
+    const yv = lowerExprNodeImpl(inout m, inout c, inout interner, yExprId, NO_TY, true, mv, hook)
+    let ptrVal = if yv.ptr != NO_VAL {
+        yv.ptr
+    } else {
+        yv.v
+    }
+    if ptrVal == NO_VAL {
+        return badE()
+    }
+    ensureRetFlag(inout m, inout c)
+    ensureRetValue(inout m, inout c)
+    if c.flow.retVal != NO_SLOT {
+        const wantPtr = fnRet(c)
+        if wantPtr != NO_TY && wantPtr != voidOf(c) {
+            const casted = castPtr(inout m, inout c, ptrVal, wantPtr)
+            if casted != NO_VAL {
+                ptrVal = casted
+            }
+            slotStoreE(inout m, inout c, retVal(c), valE(wantPtr, ptrVal))
+        }
+    }
+    return badE()
+}
+
+func lowerCallWithYieldMethod(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    calleeId: u32,
+    callee: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    let yieldItem: u32 = NO_ITEM
+    if mv.nodes[calleeId.toUsize()].kind == NodeKind.FieldExpr {
+        const baseId = firstChildOf(mv.nodes, calleeId)
+        if baseId != NO_NODE {
+            const owner = peekOwnerItemOf(c, mv, baseId)
+            if owner != NO_ITEM {
+                const cand = methodItemOf(c, owner, fieldNameSym(mv, calleeId, baseId))
+                if cand != NO_ITEM && cand.toUsize() < c.module.items.len && (c.module.items[cand.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 {
+                    yieldItem = cand
+                }
+            }
+        }
+    }
+    const callRes = lowerCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        callee,
+        argListId,
+        if yieldItem != NO_ITEM {
+            NO_TY
+        } else {
+            want
+        }, mv, hook)
+    if yieldItem != NO_ITEM && callRes.v != NO_VAL {
+        let ptrVal = callRes.v
+        if callRes.ty != NO_TY && typeTagOf(m, callRes.ty) == KTY_RESULT {
+            ptrVal = resultUnwrapOk(inout m, inout c, callRes.v)
+        }
+        if ptrVal != NO_VAL {
+            const ptrTy = valueType(m, ptrVal)
+            const elemKir = pointeeOf(m, ptrTy)
+            if elemKir != NO_TY {
+                let loaded = ptrVal
+                if !isAggregateKir(m, elemKir) && typeTagOf(m, elemKir) != KTY_ARRAY {
+                    loaded = memLoad(inout m, inout c, ptrVal, elemKir)
+                }
+                return placeEId(elemKir, loaded, ptrVal, elemKir, true, callRes.placeId)
+            }
+        }
+    }
+    return callRes
+}
+
 // Lowers the whole body of one function, block-shaped or `=> expr`.
 // Node-based body entry: Block/ArrowBody child id in, token walk confined
 // to that node's span (the Phase B expr conversion replaces the interior).
@@ -1611,7 +1706,11 @@ export func lowerFuncBodyNode(
     isArrow: bool, mv: ModView): EVal uses { Alloc.Heap, Env } {
     let hookImpl = LowerHookImpl {}
     let hook: poly < LowerHook > = move hookImpl
-    return lowerFuncBodyNodeImpl(inout m, inout c, inout interner, bodyId, isArrow, mv, hook)
+    let tail = lowerFuncBodyNodeImpl(inout m, inout c, inout interner, bodyId, isArrow, mv, hook)
+    if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len && (c.module.items[c.slots.curItem.toUsize()].fxFlags & FXF_YIELD_METHOD) != 0 && c.flow.retVal != NO_SLOT {
+        return slotEVal(inout m, inout c, c.flow.retVal, 0)
+    }
+    return tail
 }
 
 export func lowerReturnNode(

@@ -8,7 +8,8 @@ import std.alloc {
     AnyStaticAlloc,
     HeapAlloc,
     IAllocator,
-    trapAllocErr
+    trapAllocErr,
+    trapBounds
 }
 import std.list { List }
 import sys.rt { kor_rt_memmove }
@@ -136,6 +137,17 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
         return raw { ptrAdd(this.values.bufPtr(), dense) }
     }
 
+    export inout func slotMut(key: SlotKey): yield inout T {
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            trapBounds()
+        }
+        yield inout raw {
+            ptrAdd(this.values.bufPtr(), dense)
+        }
+    }
+
     export inout func tryInsert(val: T): SlotKey ! AllocErr {
         try this.values.tryReserve(1)
         try this.eraseMap.tryReserve(1)
@@ -195,14 +207,19 @@ export class SlotMap<T, A: IAllocator = HeapAlloc> {
         this.eraseMap.truncate(lastDense)
         const slotIdx = key.idx.toUsize()
         let slotMeta = this.slots.asSlice()[slotIdx]
-        slotMeta.gen = slotMeta.gen +% 1
-        let link: u32 = SLOT_META_FREE_SENTINEL
-        if this.freeHead != SLOT_NONE {
-            link = this.freeHead
+        if slotMeta.gen == 0xFFFFFFFF {
+            slotMeta.idxOrNext = SLOT_FREE_BIT | SLOT_META_FREE_SENTINEL
+            const _ss = this.slots.set(slotIdx, slotMeta)
+        } else {
+            slotMeta.gen = slotMeta.gen +% 1
+            let link: u32 = SLOT_META_FREE_SENTINEL
+            if this.freeHead != SLOT_NONE {
+                link = this.freeHead
+            }
+            slotMeta.idxOrNext = SLOT_FREE_BIT | link
+            const _ss = this.slots.set(slotIdx, slotMeta)
+            this.freeHead = key.idx
         }
-        slotMeta.idxOrNext = SLOT_FREE_BIT | link
-        const _ss = this.slots.set(slotIdx, slotMeta)
-        this.freeHead = key.idx
         const buf = this.values.bufPtr()
         if needsDrop<T>() {
             raw {

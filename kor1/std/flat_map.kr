@@ -12,7 +12,8 @@ import std.alloc {
     MemLayout,
     checkedBytes,
     checkedLayout,
-    trapAllocErr
+    trapAllocErr,
+    trapBounds
 }
 import std.str { Str }
 import sys.rt { kor_rt_memmove }
@@ -504,6 +505,58 @@ export class FlatMap<K, V, A: IAllocator = HeapAlloc> {
 
     export inout func tryInsert(key: K, val: V): bool ! AllocErr {
         return try this.tryInsertValue(key, val)
+    }
+
+    inout func tryEntrySlot(key: K, hash: u64, val: V, inout exists: bool): usize ! AllocErr {
+        let slot = this.findInsertSlot(key, hash, inout exists)
+        if exists {
+            return slot
+        }
+        const used = this.count + this.tombs
+        if this.cap == 0 || (used + 1) * FLAT_LOAD_DEN > this.cap * FLAT_LOAD_NUM {
+            try this.growOrSweep()
+            exists = false
+            slot = this.findInsertSlot(key, hash, inout exists)
+        }
+        if !exists {
+            const prev = this.ctrlAt(slot)
+            if prev == FLAT_DELETED {
+                this.tombs -= 1
+            }
+            raw {
+                ptrWrite(this.keyPtr(slot), key)
+                ptrWrite(this.valPtr(slot), val)
+            }
+            this.setCtrl(slot, h2(hash))
+            this.count += 1
+        }
+        return slot
+    }
+
+    export inout func entryMut(key: K): yield inout V {
+        staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+        staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+        let found = false
+        const slot = this.findForKey(key, inout found)
+        if !found {
+            trapBounds()
+        }
+        yield inout raw {
+            this.valPtr(slot)
+        }
+    }
+
+    export inout func entryOrInsertMut(key: K, defaultVal: V): yield inout V {
+        staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+        staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+        staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+        staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+        const hash = keyHash<K>(key)
+        let exists = false
+        const slot = this.tryEntrySlot(key, hash, defaultVal, inout exists) catch (e) => trapAllocErr(e)
+        yield inout raw {
+            this.valPtr(slot)
+        }
     }
 
     export inout func insert(key: K, val: V): bool {

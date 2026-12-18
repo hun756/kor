@@ -36,7 +36,7 @@ import sema.bctx_preds {
     nodeEnd,
     noteConsume
 }
-import sema.model { SemaProgram, isSubclassOf }
+import sema.model { SemaProgram, isContainerKind, isSubclassOf }
 import sema.ty {
     TY_NONE,
     TY_UNKNOWN,
@@ -53,6 +53,110 @@ import sema.body_hook { ExprWalkHook }
 import sema.body_base { bindPatFieldName, checkPolyCoerceAt, checkPolyForbidAt }
 import sema.effect_audit { exprRootsSym, firstSigTok }
 import sema.body_expr { structItemOfTy }
+import syntax.parser_core { prevSig, skipTrivia, tokIs, tokText }
+
+func bodyLocalThreshold(c: BCtx): usize {
+    if c.itemIdx == NO_ITEM || c.itemIdx.toUsize() >= c.items.len {
+        return 0
+    }
+    let it = c.items[c.itemIdx.toUsize()]
+    let n = it.paramCount
+    if it.ownerItemIdx != NO_ITEM && it.ownerItemIdx.toUsize() < c.items.len && isContainerKind(c.items[it.ownerItemIdx.toUsize()].kind) {
+        n += 1
+    }
+    return n
+}
+
+func returnLoanEscapes(inout c: BCtx, exprId: u32, vSym: u32): bool uses { Alloc.Heap } {
+    let thr = bodyLocalThreshold(c)
+    if vSym != 0 {
+        for li in 0..c.loanDep.len() {
+            if c.loanDep.asSlice()[li] == vSym {
+                let oi = findLocal(c, c.loanRoot.asSlice()[li])
+                if oi < c.localTop && oi >= thr {
+                    const lty0 = c.locals.asSlice()[oi].tyId
+                    if !isLinearTy(c, lty0) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if exprId == NO_NODE || exprId.toUsize() >= c.nodes.len {
+        return false
+    }
+    let lo = c.nodes[exprId.toUsize()].firstTok
+    let hi = nodeEnd(c.nodes[exprId.toUsize()])
+    let i = lo
+    while i < hi && i < c.toks.len {
+        let tk = c.toks[i]
+        if (tk.kind == .Ident || tk.kind == .Keyword) && tk.sym != 0 {
+            let pv = prevSig(c.toks, i)
+            if pv >= c.toks.len || !tokIs(c.src, c.toks, pv, ".") {
+                let li0 = findLocal(c, tk.sym)
+                let notLinear = li0 < c.localTop && li0 >= thr
+                if notLinear {
+                    const lty0 = c.locals.asSlice()[li0].tyId
+                    if isLinearTy(c, lty0) {
+                        notLinear = false
+                    }
+                }
+                if notLinear {
+                    let dummy = i + 1
+                    loop {
+                        let q = dummy
+                        skipTrivia(c.toks, inout q)
+                        if q >= hi || q >= c.toks.len {
+                            break
+                        }
+                        if tokIs(c.src, c.toks, q, ".") {
+                            let n = q + 1
+                            skipTrivia(c.toks, inout n)
+                            if n >= hi || n >= c.toks.len || (c.toks[n].kind != .Ident && c.toks[n].kind != .Keyword) {
+                                break
+                            }
+                            let after = n + 1
+                            skipTrivia(c.toks, inout after)
+                            if (strEq(tokText(c.src, c.toks[n]), "asSlice") || strEq(tokText(c.src, c.toks[n]), "asStr")) && after < hi && tokIs(c.src, c.toks, after, "(") {
+                                return true
+                            }
+                            if after < hi && tokIs(c.src, c.toks, after, "(") {
+                                break
+                            }
+                            dummy = n + 1
+                            continue
+                        }
+                        if tokIs(c.src, c.toks, q, "[") {
+                            let depth: i32 = 0
+                            let r = q
+                            let closeB: usize = hi
+                            while r < hi && r < c.toks.len {
+                                if tokIs(c.src, c.toks, r, "[") {
+                                    depth += 1
+                                } else if tokIs(c.src, c.toks, r, "]") {
+                                    depth -= 1
+                                    if depth == 0 {
+                                        closeB = r
+                                        break
+                                    }
+                                }
+                                r += 1
+                            }
+                            if closeB >= hi {
+                                break
+                            }
+                            dummy = closeB + 1
+                            continue
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
 
 export func walkReturnNode(
     inout prog: SemaProgram,
@@ -140,7 +244,9 @@ export func walkReturnNode(
                 emitTok(inout c, .TypeMismatch, 0, kwIdx)
             }
             const valueTy = isSlicey(c, v.ty) || isPtrTy(c, v.ty) || strLike(c, v.ty)
-            if valueTy && v.prov == .Local && !isVague(c, c.fnRetTy) {
+            if valueTy && returnLoanEscapes(inout c, exprId, v.sym) {
+                emitTok(inout c, .RegionEscapeViolation, v.sym, kwIdx)
+            } else if valueTy && v.prov == .Local && !isVague(c, c.fnRetTy) {
                 emitTok(inout c, .SliceEscape, 0, kwIdx)
             }
         }
