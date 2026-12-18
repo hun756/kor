@@ -1,0 +1,687 @@
+@profile(.portable)
+module std.flat_map
+
+import std.alloc {
+    AllocErr,
+    ArenaAlloc,
+    AnyFrameAlloc,
+    AnyStaticAlloc,
+    HeapAlloc,
+    IAllocator,
+    ISIZE_MAX,
+    MemLayout,
+    checkedBytes,
+    checkedLayout,
+    trapAllocErr
+}
+import std.str { Str }
+import sys.rt { kor_rt_memmove }
+import sys.simd { Simd }
+
+// SwissTable-style generic flat hash map. Control bytes form
+// `cap + 16` bytes at the front of one allocation: real buckets in
+// `[0, cap)`, a 15-byte mirror of the first control bytes at
+// `ctrl + cap`, and a trailing sentinel byte. Keys and values follow
+// the control block at naturally aligned offsets. Empty maps carry
+// `ptrDangling<u8>()` and allocate zero bytes until the first insert.
+
+export meta const FLAT_EMPTY: u8 = 0x80
+export meta const FLAT_DELETED: u8 = 0xFE
+export meta const FLAT_SENTINEL: u8 = 0xFF
+
+export meta const FLAT_GROUP: usize = 16
+export meta const FLAT_MIN_CAP: usize = 16
+meta const FLAT_LOAD_NUM: usize = 7
+meta const FLAT_LOAD_DEN: usize = 8
+
+meta const FNV_OFFSET: u64 = 14695981039346656037
+meta const FNV_PRIME: u64 = 1099511628211
+meta const HASH_GOLDEN: u64 = 0x9E3779B97F4A7C15
+meta const HASH_MIX1: u64 = 0xBF58476D1CE4E5B9
+meta const HASH_MIX2: u64 = 0x94D049BB133111EB
+meta const HASH_H2_SHIFT: u64 = 57
+meta const CTRL_EXTRA: usize = 16
+meta const CTRL_MIRROR: usize = 15
+meta const CTRL_SENTINEL_OFF: usize = 15
+meta const H2_OCCUPIED_BOUND: u8 = 0x80
+
+@inline(.always)
+export func h2(hash: u64): u8 => (hash >> HASH_H2_SHIFT).toU8()
+
+export func hashU64(key: u64): u64 {
+    let z = key +% HASH_GOLDEN
+    z = (z ^ (z >> 30)) *% HASH_MIX1
+    z = (z ^ (z >> 27)) *% HASH_MIX2
+    return z ^ (z >> 31)
+}
+
+export func hashStr(key: Str): u64 {
+    let h: u64 = FNV_OFFSET
+    for i in 0..key.len {
+        h = (h ^ key[i].toU64()) *% FNV_PRIME
+    }
+    return h
+}
+
+export func keyHash<K>(key: K): u64 {
+    let k: K = key
+    if sizeOf<K>() == 16 {
+        let h: u64 = FNV_OFFSET
+        for i in 0..k.len {
+            h = (h ^ k[i].toU64()) *% FNV_PRIME
+        }
+        return h
+    }
+    const p = raw { ptrCast<u8>(ptrAddrOf(inout k)) }
+    let h2v: u64 = FNV_OFFSET
+    for i in 0..sizeOf<K>() {
+        const b = raw { ptrRead(ptrAdd(p, i)) }
+        h2v = (h2v ^ b.toU64()) *% FNV_PRIME
+    }
+    return h2v
+}
+
+export func keyEq<K>(a: K, b: K): bool => a == b
+
+@inline(.always)
+export pure func flatBlockAlign<K, V>(): usize {
+    let a: usize = 16
+    if alignOf<K>() > a {
+        a = alignOf<K>()
+    }
+    if alignOf<V>() > a {
+        a = alignOf<V>()
+    }
+    return a
+}
+
+@inline(.always)
+export pure func flatKeysOff<K>(cap: usize): usize {
+    const c = cap + CTRL_EXTRA
+    const a = alignOf<K>()
+    return (c + a - 1) / a * a
+}
+
+@inline(.always)
+export pure func flatValsOff<K, V>(cap: usize): usize {
+    const ko = flatKeysOff<K>(cap) + cap * sizeOf<K>()
+    const a = alignOf<V>()
+    return (ko + a - 1) / a * a
+}
+
+@inline(.always)
+export pure func flatBlockBytes<K, V>(cap: usize): usize {
+    return flatValsOff<K, V>(cap) + cap * sizeOf<V>()
+}
+
+func alignUpThrow(v: usize, a: usize): usize ! AllocErr {
+    if a == 0 || (a & (a - 1)) != 0 {
+        throw AllocErr.InvalidLayout
+    }
+    if v > ISIZE_MAX - (a - 1) {
+        throw AllocErr.CapacityOverflow
+    }
+    return (v + a - 1) / a * a
+}
+
+func mulBytesThrow(cap: usize, elemSize: usize): usize ! AllocErr {
+    if elemSize == 0 {
+        return 0
+    }
+    if cap > ISIZE_MAX / elemSize {
+        throw AllocErr.CapacityOverflow
+    }
+    return cap * elemSize
+}
+
+func flatLayoutFor<K, V>(cap: usize): MemLayout ! AllocErr {
+    if cap > ISIZE_MAX - CTRL_EXTRA {
+        throw AllocErr.CapacityOverflow
+    }
+    const keysOff = try alignUpThrow(cap + CTRL_EXTRA, alignOf<K>())
+    const keyBytes = try mulBytesThrow(cap, sizeOf<K>())
+    if keysOff > ISIZE_MAX - keyBytes {
+        throw AllocErr.CapacityOverflow
+    }
+    const valsOff = try alignUpThrow(keysOff + keyBytes, alignOf<V>())
+    const valBytes = try mulBytesThrow(cap, sizeOf<V>())
+    if valsOff > ISIZE_MAX - valBytes {
+        throw AllocErr.CapacityOverflow
+    }
+    return try checkedLayout(valsOff + valBytes, flatBlockAlign<K, V>())
+}
+
+func roundFlatCap(want: usize): usize ! AllocErr {
+    if want <= FLAT_MIN_CAP {
+        return FLAT_MIN_CAP
+    }
+    if want > ISIZE_MAX / 2 {
+        throw AllocErr.CapacityOverflow
+    }
+    let c: usize = FLAT_MIN_CAP
+    while c < want {
+        if c > ISIZE_MAX / 2 {
+            throw AllocErr.CapacityOverflow
+        }
+        c = c * 2
+    }
+    return c
+}
+
+func lowBitIndex(mask: u32): usize {
+    let v = mask
+    let c: usize = 0
+    while v != 0 && (v & 1) == 0 {
+        v = v >> 1
+        c += 1
+    }
+    return c
+}
+
+func flatAssertKV<K, V>() {
+    staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+    staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+}
+
+export class FlatMap<K, V, A: IAllocator = HeapAlloc> {
+    private buckets: u8*
+    private cap: usize
+    private count: usize
+    private tombs: usize
+    private alloc: A
+
+    static func dangling(): u8* => raw { ptrDangling<u8>() }
+
+    export static func new(): FlatMap<K, V, A> {
+        flatAssertKV<K, V>()
+        return FlatMap<K, V, A> {
+            buckets: FlatMap<K, V, A>.dangling(),
+            cap: 0,
+            count: 0,
+            tombs: 0,
+            alloc: HeapAlloc {}
+        }
+    }
+
+    export static func newIn(alloc: A): FlatMap<K, V, A> {
+        flatAssertKV<K, V>()
+        return FlatMap<K, V, A> {
+            buckets: FlatMap<K, V, A>.dangling(),
+            cap: 0,
+            count: 0,
+            tombs: 0,
+            alloc: alloc
+        }
+    }
+
+    export static func newWithAlloc(alloc: A): FlatMap<K, V, A> => FlatMap<K, V, A>.newIn(alloc)
+
+    export static func tryWithCapacityUsing(cap: usize, alloc: A): FlatMap<K, V, A> ! AllocErr {
+        flatAssertKV<K, V>()
+        if cap == 0 {
+            return FlatMap<K, V, A>.newIn(alloc)
+        }
+        const rounded = try roundFlatCap(cap)
+        const layout = try flatLayoutFor<K, V>(rounded)
+        let a = alloc
+        const rawPtr = a.allocate(layout) catch (e) => throw e
+        let map = FlatMap<K, V, A> {
+            buckets: raw { ptrCast<u8>(rawPtr) },
+            cap: rounded,
+            count: 0,
+            tombs: 0,
+            alloc: alloc
+        }
+        map.initCtrl()
+        return map
+    }
+
+    export static func withCapacityUsing(cap: usize, alloc: A): FlatMap<K, V, A> {
+        return FlatMap<K, V, A>.tryWithCapacityUsing(cap, alloc) catch (e) => trapAllocErr(e)
+    }
+
+    export static func withCapacityIn(cap: usize, alloc: A): FlatMap<K, V, A> => FlatMap<K, V, A>.withCapacityUsing(cap, alloc)
+
+    export static func tryWithCapacity(cap: usize): FlatMap<K, V, A> ! AllocErr {
+        return try FlatMap<K, V, A>.tryWithCapacityUsing(cap, HeapAlloc {})
+    }
+
+    export static func withCapacity(cap: usize): FlatMap<K, V, A> {
+        return FlatMap<K, V, A>.tryWithCapacity(cap) catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export func len(): usize => this.count
+
+    @inline(.always)
+    export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    @inline(.always)
+    export pure func rawPtr(): u8* => this.buckets
+
+    @inline(.always)
+    export pure func rawCap(): usize => this.cap
+
+    export inout func clearWithoutDrop() {
+        if this.cap > 0 {
+            this.initCtrl()
+        }
+        this.count = 0
+        this.tombs = 0
+    }
+
+    @inline(.always)
+    func keyPtr(slot: usize): K* => raw { ptrCast<K>(ptrAdd(this.buckets, flatKeysOff<K>(this.cap) + slot * sizeOf<K>())) }
+
+    @inline(.always)
+    func valPtr(slot: usize): V* => raw { ptrCast<V>(ptrAdd(this.buckets, flatValsOff<K, V>(this.cap) + slot * sizeOf<V>())) }
+
+    @inline(.always)
+    func ctrlAt(slot: usize): u8 => raw { ptrRead(ptrAdd(this.buckets, slot)) }
+
+    func initCtrl() {
+        for i in 0..this.cap {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, i), FLAT_EMPTY)
+            }
+        }
+        for i in 0..CTRL_MIRROR {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, this.cap + i), FLAT_EMPTY)
+            }
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buckets, this.cap + CTRL_SENTINEL_OFF), FLAT_SENTINEL)
+        }
+    }
+
+    func setCtrl(slot: usize, tag: u8) {
+        raw {
+            ptrWrite(ptrAdd(this.buckets, slot), tag)
+        }
+        if slot < CTRL_MIRROR {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, this.cap + slot), tag)
+            }
+        }
+    }
+
+    func groupEqMask(pos: usize, tag: u8): u32 {
+        const ctrl = raw { ptrSlice<u8>(this.buckets, this.cap + CTRL_EXTRA) }
+        const chunk = Simd<u8, 16>.load(ctrl, pos)
+        return chunk.cmpEq(Simd<u8, 16>.splat(tag)).bitmask()
+    }
+
+    func groupMaskAt(pos: usize, tag: u8): u32 => this.groupEqMask(pos, tag)
+
+    func findSlot(key: K, hash: u64, inout found: bool): usize {
+        found = false
+        if this.cap == 0 {
+            return 0
+        }
+        const tag = h2(hash)
+        const mask = this.cap - 1
+        const home = (hash & mask.toU64()).toUsize()
+        const groups = this.cap >> 4
+        let offset: usize = 0
+        let step: usize = FLAT_GROUP
+        let g: usize = 0
+        while g < groups {
+            const pos = (home + offset) & mask
+            const eq = this.groupMaskAt(pos, tag)
+            let bits = eq
+            while bits != 0 {
+                const lane = lowBitIndex(bits)
+                const slot = (pos + lane) & mask
+                const kp = this.keyPtr(slot)
+                const stored: K = raw { ptrRead(kp) }
+                if keyEq<K>(stored, key) {
+                    found = true
+                    return slot
+                }
+                bits = bits & (bits - 1)
+            }
+            if this.groupMaskAt(pos, FLAT_EMPTY) != 0 {
+                return 0
+            }
+            offset += step
+            step += FLAT_GROUP
+            g += 1
+        }
+        return 0
+    }
+
+    func findInsertSlot(key: K, hash: u64, inout exists: bool): usize {
+        exists = false
+        if this.cap == 0 {
+            return 0
+        }
+        const tag = h2(hash)
+        const mask = this.cap - 1
+        const home = (hash & mask.toU64()).toUsize()
+        const groups = this.cap >> 4
+        let tombSlot: usize = this.cap
+        let offset: usize = 0
+        let step: usize = FLAT_GROUP
+        let g: usize = 0
+        while g < groups {
+            const pos = (home + offset) & mask
+            const eq = this.groupMaskAt(pos, tag)
+            let bits = eq
+            while bits != 0 {
+                const lane = lowBitIndex(bits)
+                const slot = (pos + lane) & mask
+                const kp = this.keyPtr(slot)
+                const stored: K = raw { ptrRead(kp) }
+                if keyEq<K>(stored, key) {
+                    exists = true
+                    return slot
+                }
+                bits = bits & (bits - 1)
+            }
+            if tombSlot == this.cap {
+                const del = this.groupMaskAt(pos, FLAT_DELETED)
+                if del != 0 {
+                    const lane = lowBitIndex(del)
+                    tombSlot = (pos + lane) & mask
+                }
+            }
+            const em = this.groupMaskAt(pos, FLAT_EMPTY)
+            if em != 0 {
+                if tombSlot != this.cap {
+                    return tombSlot
+                }
+                const lane = lowBitIndex(em)
+                return (pos + lane) & mask
+            }
+            offset += step
+            step += FLAT_GROUP
+            g += 1
+        }
+        if tombSlot != this.cap {
+            return tombSlot
+        }
+        return 0
+    }
+
+    inout func insertRawNoGrow(key: K, hash: u64, srcVal: V*) {
+        let found = false
+        const slot = this.findInsertSlot(key, hash, inout found)
+        raw {
+            ptrWrite(this.keyPtr(slot), key)
+        }
+        if sizeOf<V>() > 0 {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(this.valPtr(slot)), ptrCast<u8>(srcVal), sizeOf<V>())
+            }
+        }
+        this.setCtrl(slot, h2(hash))
+        this.count += 1
+    }
+
+    inout func rehash(newCap: usize) ! AllocErr {
+        const layout = try flatLayoutFor<K, V>(newCap)
+        let a = this.alloc
+        const rawPtr = a.allocate(layout) catch (e) => throw e
+        const oldBase = this.buckets
+        const oldCap = this.cap
+        this.buckets = raw { ptrCast<u8>(rawPtr) }
+        this.cap = newCap
+        this.count = 0
+        this.tombs = 0
+        this.initCtrl()
+        if oldCap > 0 {
+            const oldKeyBase = flatKeysOff<K>(oldCap)
+            const oldValBase = flatValsOff<K, V>(oldCap)
+            for i in 0..oldCap {
+                const c = raw { ptrRead(ptrAdd(oldBase, i)) }
+                if c < H2_OCCUPIED_BOUND {
+                    const kp = raw { ptrCast<K>(ptrAdd(oldBase, oldKeyBase + i * sizeOf<K>())) }
+                    const vp = raw { ptrCast<V>(ptrAdd(oldBase, oldValBase + i * sizeOf<V>())) }
+                    const kv: K = raw { ptrRead(kp) }
+                    this.insertRawNoGrow(kv, keyHash<K>(kv), vp)
+                }
+            }
+            const oldLayout = try flatLayoutFor<K, V>(oldCap)
+            this.alloc.deallocate(oldBase, oldLayout)
+        }
+    }
+
+    inout func growOrSweep() ! AllocErr {
+        let newCap: usize = FLAT_MIN_CAP
+        if this.cap == 0 {
+            newCap = FLAT_MIN_CAP
+        } else if this.tombs > 0 && (this.count + 1) * FLAT_LOAD_DEN <= this.cap * FLAT_LOAD_NUM && this.tombs * 2 >= this.count {
+            newCap = this.cap
+        } else {
+            if this.cap > ISIZE_MAX / 2 {
+                throw AllocErr.CapacityOverflow
+            }
+            newCap = this.cap * 2
+        }
+        try this.rehash(newCap)
+    }
+
+    inout func tryInsertValue(key: K, val: V): bool ! AllocErr {
+        const hash = keyHash<K>(key)
+        let exists = false
+        let slot = this.findInsertSlot(key, hash, inout exists)
+        if exists {
+            if needsDrop<V>() {
+                const vp = this.valPtr(slot)
+                raw {
+                    dropInPlace<V>(vp)
+                }
+            }
+            raw {
+                ptrWrite(this.valPtr(slot), val)
+            }
+            return false
+        }
+        const used = this.count + this.tombs
+        if this.cap == 0 || (used + 1) * FLAT_LOAD_DEN > this.cap * FLAT_LOAD_NUM {
+            try this.growOrSweep()
+            exists = false
+            slot = this.findInsertSlot(key, hash, inout exists)
+        }
+        const prev = this.ctrlAt(slot)
+        if prev == FLAT_DELETED {
+            this.tombs -= 1
+        }
+        raw {
+            ptrWrite(this.keyPtr(slot), key)
+            ptrWrite(this.valPtr(slot), val)
+        }
+        this.setCtrl(slot, h2(hash))
+        this.count += 1
+        return true
+    }
+
+    export inout func tryInsert(key: K, val: V): bool ! AllocErr {
+        return try this.tryInsertValue(key, val)
+    }
+
+    export inout func insert(key: K, val: V): bool {
+        staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+        staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+        staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+        staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+        return this.tryInsertValue(key, val) catch (e) => trapAllocErr(e)
+    }
+
+    export func get(key: K): V? {
+        staticAssert(!isPinned<K>(), "FlatMap keys must not be pinned")
+        staticAssert(!isLinear<K>(), "FlatMap keys must not be linear")
+        staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+        staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+        let found = false
+        const slot = this.findSlot(key, keyHash<K>(key), inout found)
+        if !found {
+            return null
+        }
+        const vp = this.valPtr(slot)
+        const v: V = raw { ptrRead(vp) }
+        return v
+    }
+
+    func readValueAt(slot: usize): V {
+        const vp: V* = raw { ptrCast<V>(ptrAdd(this.buckets, flatValsOff<K, V>(this.cap) + slot * sizeOf<V>())) }
+        return raw { ptrRead(vp) }
+    }
+
+    func findForKey(key: K, inout found: bool): usize {
+        return this.findSlot(key, keyHash<K>(key), inout found)
+    }
+
+    export func withGet<R>(key: K, f: fn(V): R): R? {
+        staticAssert(!needsDrop<V>(), "withGet requires copyable values")
+        let found = false
+        const slot = this.findForKey(key, inout found)
+        if !found {
+            return null
+        }
+        const v: V = this.readValueAt(slot)
+        return f(v)
+    }
+
+    export func withGetMut(key: K, f: fn(V*): void): bool {
+        let found = false
+        const slot = this.findForKey(key, inout found)
+        if !found {
+            return false
+        }
+        f(this.valPtr(slot))
+        return true
+    }
+
+    export func ptrGetMut(key: K): V* {
+        let found = false
+        const slot = this.findForKey(key, inout found)
+        if !found {
+            return raw { ptrNull<V>() }
+        }
+        return this.valPtr(slot)
+    }
+
+    export func contains(key: K): bool {
+        let found = false
+        const _slot = this.findSlot(key, keyHash<K>(key), inout found)
+        return found
+    }
+
+    export inout func remove(key: K): bool {
+        let found = false
+        const slot = this.findSlot(key, keyHash<K>(key), inout found)
+        if !found {
+            return false
+        }
+        if needsDrop<V>() {
+            const vp = this.valPtr(slot)
+            raw {
+                dropInPlace<V>(vp)
+            }
+        }
+        this.setCtrl(slot, FLAT_DELETED)
+        this.count -= 1
+        this.tombs += 1
+        return true
+    }
+
+    export inout func forEach(f: fn(K, V): void) {
+        if this.cap == 0 {
+            return
+        }
+        for i in 0..this.cap {
+            const c = this.ctrlAt(i)
+            if c != FLAT_EMPTY && c != FLAT_DELETED && c != FLAT_SENTINEL {
+                const kp = this.keyPtr(i)
+                const vp = this.valPtr(i)
+                const kv: K = raw { ptrRead(kp) }
+                const vv: V = raw { ptrRead(vp) }
+                f(kv, vv)
+            }
+        }
+    }
+
+    func dropAllValues() {
+        if needsDrop<V>() && this.cap > 0 {
+            for i in 0..this.cap {
+                const c = this.ctrlAt(i)
+                if c != FLAT_EMPTY && c != FLAT_DELETED && c != FLAT_SENTINEL {
+                    const vp = this.valPtr(i)
+                    raw {
+                        dropInPlace<V>(vp)
+                    }
+                }
+            }
+        }
+    }
+
+    export inout func clear() {
+        this.dropAllValues()
+        if this.cap > 0 {
+            this.initCtrl()
+        }
+        this.count = 0
+        this.tombs = 0
+    }
+
+    destroy {
+        this.dropAllValues()
+        if this.cap > 0 {
+            const layout = MemLayout { size: flatBlockBytes<K, V>(this.cap), align: flatBlockAlign<K, V>() }
+            this.alloc.deallocate(this.buckets, layout)
+            this.buckets = FlatMap<K, V, A>.dangling()
+            this.cap = 0
+        }
+        this.count = 0
+        this.tombs = 0
+    }
+
+    export move func free() {
+        this.dropAllValues()
+        if this.cap > 0 {
+            const layout = MemLayout { size: flatBlockBytes<K, V>(this.cap), align: flatBlockAlign<K, V>() }
+            this.alloc.deallocate(this.buckets, layout)
+            this.buckets = FlatMap<K, V, A>.dangling()
+            this.cap = 0
+        }
+        this.count = 0
+        this.tombs = 0
+        consume(move this)
+    }
+}
+
+export type HeapFlatMap<K, V> = FlatMap<K, V, HeapAlloc>
+export type ArenaFlatMap<K, V> = FlatMap<K, V, ArenaAlloc>
+export type AnyFlatMap<K, V> = FlatMap<K, V, AnyStaticAlloc>
+export type AnyFrameFlatMap<K, V> = FlatMap<K, V, AnyFrameAlloc>
+
+export func newU64<V>(cap: usize): FlatMap<u64, V, HeapAlloc> {
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+    return FlatMap<u64, V, HeapAlloc>.withCapacity(cap)
+}
+
+export func newStr<V>(cap: usize): FlatMap<Str, V, HeapAlloc> {
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+    return FlatMap<Str, V, HeapAlloc>.withCapacity(cap)
+}
+
+export func newU64In<V, A: IAllocator>(cap: usize, alloc: A): FlatMap<u64, V, A> {
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+    return FlatMap<u64, V, A>.withCapacityUsing(cap, alloc)
+}
+
+export func newStrIn<V, A: IAllocator>(cap: usize, alloc: A): FlatMap<Str, V, A> {
+    staticAssert(!isPinned<V>(), "FlatMap values must not be pinned")
+    staticAssert(!isLinear<V>(), "FlatMap values must not be linear")
+    return FlatMap<Str, V, A>.withCapacityUsing(cap, alloc)
+}
