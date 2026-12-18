@@ -294,6 +294,19 @@ fn compile_fail_codes(name: &str, dir: &Path) -> Vec<String> {
     diagnose_codes(&stdout, &stderr)
 }
 
+fn check_source_codes(label: &str, source: &str, dir: &Path) -> Vec<String> {
+    let sub = dir.join(label);
+    let main = sub.join("main.kr");
+    write(&main, source);
+    let main_s = main.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = run_worker(&["check", "--machine", &main_s], &kor1_root());
+    assert_eq!(
+        code, 1,
+        "{label}: expected check failure, got exit {code}: {stdout} {stderr}"
+    );
+    diagnose_codes(&stdout, &stderr)
+}
+
 fn fixture_line_count(path: &Path) -> usize {
     std::fs::read_to_string(path).unwrap().lines().count()
 }
@@ -309,6 +322,7 @@ fn partial_field_borrow_and_inout_field_bit_exact_native_and_wasm32() {
     let text = std::fs::read_to_string(&src).unwrap();
     assert!(text.contains("inout(pos) in(vel)"));
     assert!(text.contains("inout(pos) func addFrom(inout src: i32)"));
+    assert!(text.contains("bumpPair(inout b.pos, inout b.vel)"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -322,6 +336,7 @@ fn yield_inout_accessors_and_epilogue_bit_exact_native_and_wasm32() {
     let yield_src = std::fs::read_to_string(positive_fixture(yield_name)).unwrap();
     assert!(yield_src.contains("yield inout i32"));
     assert!(yield_src.contains("this.writes += 1"));
+    assert!(yield_src.contains("failWrite(inout b.atMut(1)) catch"));
     assert!(!omega.nodes.is_empty());
 
     let wave_name = "wave1_collections_yield_inout_and_disjoint_iter";
@@ -342,6 +357,35 @@ fn yield_inout_accessors_and_epilogue_bit_exact_native_and_wasm32() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const CLEAR_LIVE_LOAN_SRC: &str = r#"@profile(.native)
+module main
+import std.list { List }
+func consume(s: i32[]): i32 => s[0]
+func main(): i32 ! Alloc {
+    let xs = List<i32>.withCapacity(2)
+    defer { (move xs).free() }
+    xs.push(1)
+    let s = xs.asSlice()
+    xs.clear()
+    return consume(s)
+}
+"#;
+
+const FILLBYTES_UB_SRC: &str = r#"@profile(.native)
+module main
+import std.list { List }
+class Owned {
+    v: i32
+    export init(v: i32) { this.v = v }
+    destroy { this.v += 1 }
+}
+func main(): i32 {
+    let xs: List<Owned> = List<Owned>.withCapacity(1)
+    xs.fillBytes(1, 0)
+    return 42
+}
+"#;
 
 #[test]
 fn as_slice_loan_uaf_and_escape_rejected_compile_time() {
@@ -370,6 +414,11 @@ fn as_slice_loan_uaf_and_escape_rejected_compile_time() {
             "{name}: unexpected diagnostics"
         );
     }
+    assert_eq!(
+        check_source_codes("clear_live_loan", CLEAR_LIVE_LOAN_SRC, &dir),
+        vec!["E0310".to_string()],
+        "clear while an asSlice view is live must be rejected with E0310"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -426,6 +475,36 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
     let native = run_exe(&exe, &root);
     assert_eq!(native.status.code(), Some(42), "{native:?}");
 
+    let wave_name = "wave1_collections_yield_inout_and_disjoint_iter";
+    let _ = run_native_fixture(wave_name, &dir);
+    run_wasm_fixture(wave_name, &dir);
+    let wave_src = std::fs::read_to_string(positive_fixture(wave_name)).unwrap();
+    for needle in [
+        "forbids { Blocking, Unbounded, Foreign }",
+        "List<i32, ArenaAlloc>",
+        "Deque<i32, ArenaAlloc>",
+        "FlatMap<u64, i32, ArenaAlloc>",
+        "SlotMap<i32, ArenaAlloc>",
+        "xs.atMut(0) = 10",
+        "d.frontMut() = 12",
+        "d.backMut() = 13",
+        "m.entryMut(k1) = 14",
+        "m.entryOrInsertMut(k2, 0) = 15",
+        "sm.slotMut(key) = 16",
+        "FixedList<i32, 4>",
+        "SmallList<i32, 4>",
+    ] {
+        assert!(
+            wave_src.contains(needle),
+            "arena/forbids wave1 fixture missing {needle}"
+        );
+    }
+    assert_eq!(
+        check_source_codes("fillbytes_ub", FILLBYTES_UB_SRC, &dir),
+        vec!["E0201".to_string()],
+        "fillBytes must reject owning/UB element types via staticAssert"
+    );
+
     let hygiene = Command::new("python")
         .current_dir(&root)
         .arg(".github/scripts/check_hygiene.py")
@@ -447,7 +526,16 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
 
     let list_src = std::fs::read_to_string(root.join("kor1/std/list.kr")).unwrap();
     assert!(list_src.contains("export inout func atMut(idx: usize): yield inout T"));
+    assert!(list_src.contains("class FixedList<T, N>"));
+    assert!(list_src.contains("class SmallList<T, N, A: IAllocator = HeapAlloc>"));
     assert!(list_src.contains("staticAssert(!needsDrop<T>() && !isLinear<T>() && !isPinned<T>(), \"fillBytes requires trivial elements\")"));
+    assert_eq!(
+        list_src
+            .matches("export inout func atMut(idx: usize): yield inout T")
+            .count(),
+        3,
+        "List, FixedList and SmallList must each expose yield inout atMut"
+    );
     let deque_src = std::fs::read_to_string(root.join("kor1/std/deque.kr")).unwrap();
     assert!(deque_src.contains("export inout func frontMut(): yield inout T"));
     assert!(deque_src.contains("export inout func backMut(): yield inout T"));
