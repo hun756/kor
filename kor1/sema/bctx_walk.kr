@@ -21,7 +21,7 @@ import sema.ty {
 }
 import std.list { List }
 import std.str { strEq }
-import syntax.kind { SyntaxNode }
+import syntax.kind { NodeKind, SyntaxNode }
 import syntax.parser_core {
     prevSig,
     skipTrivia,
@@ -365,6 +365,255 @@ export func recordViewDeps(inout c: BCtx, depSym: u32, fromTok: usize, toTok: us
             c.provOwner.push(owner)
         }
     }
+}
+
+func addLoan(inout c: BCtx, depSym: u32, rootSym: u32, steps: List<u32>) uses { Alloc.Heap } {
+    if depSym == 0 || rootSym == 0 || depSym == rootSym {
+        return
+    }
+    for li in 0..c.loanDep.len() {
+        if c.loanDep.asSlice()[li] != depSym || c.loanRoot.asSlice()[li] != rootSym {
+            continue
+        }
+        let cnt = c.loanCount.asSlice()[li].toUsize()
+        if cnt != steps.len() {
+            continue
+        }
+        let same = true
+        let start = c.loanStart.asSlice()[li].toUsize()
+        for k in 0..cnt {
+            if c.loanSteps.asSlice()[start + k] != steps.asSlice()[k] {
+                same = false
+            }
+        }
+        if same {
+            return
+        }
+    }
+    c.loanDep.push(depSym)
+    c.loanRoot.push(rootSym)
+    c.loanStart.push(c.loanSteps.len().toU32())
+    c.loanCount.push(steps.len().toU32())
+    for k in 0..steps.len() {
+        c.loanSteps.push(steps.asSlice()[k])
+    }
+}
+
+// Records slice loans for a fresh slice/ptr binding: `owner.asSlice()` /
+// `owner.asStr()` calls lend the owner's place, copies and sub-slices of a
+// loaned slice inherit its loans, and a plain owned place read lends it.
+export func recordSliceLoan(inout c: BCtx, depSym: u32, fromTok: usize, toTok: usize) uses { Alloc.Heap } {
+    let i: usize = fromTok
+    while i < toTok && i < c.toks.len {
+        let tk = c.toks[i]
+        if tk.kind != .Ident && tk.kind != .Keyword {
+            i += 1
+            continue
+        }
+        if tk.sym != depSym {
+            for li in 0..c.loanDep.len() {
+                if c.loanDep.asSlice()[li] == tk.sym {
+                    let start = c.loanStart.asSlice()[li].toUsize()
+                    let cnt = c.loanCount.asSlice()[li].toUsize()
+                    let cp = List<u32>.new()
+                    for k in 0..cnt {
+                        cp.push(c.loanSteps.asSlice()[start + k])
+                    }
+                    let rootCp = c.loanRoot.asSlice()[li]
+                    addLoan(inout c, depSym, rootCp, cp)
+                    (move cp).free()
+                }
+            }
+        }
+        let pv = prevSig(c.toks, i)
+        if pv < c.toks.len && tokIs(c.src, c.toks, pv, ".") {
+            i += 1
+            continue
+        }
+        let li0 = findLocal(c, tk.sym)
+        if li0 < 0 || li0.toUsize() >= c.localTop {
+            i += 1
+            continue
+        }
+        let steps = List<u32>.new()
+        let matchedView = false
+        let stoppedAtCall = false
+        let p = i + 1
+        loop {
+            let q = p
+            skipTrivia(c.toks, inout q)
+            if q >= toTok || q >= c.toks.len {
+                break
+            }
+            if tokIs(c.src, c.toks, q, ".") {
+                let n = q + 1
+                skipTrivia(c.toks, inout n)
+                if n >= toTok || n >= c.toks.len || (c.toks[n].kind != .Ident && c.toks[n].kind != .Keyword) {
+                    break
+                }
+                let after = n + 1
+                skipTrivia(c.toks, inout after)
+                let isViewCall = (strEq(tokText(c.src, c.toks[n]), "asSlice") || strEq(tokText(c.src, c.toks[n]), "asStr")) && after < toTok && tokIs(c.src, c.toks, after, "(")
+                if isViewCall {
+                    matchedView = true
+                    break
+                }
+                if after < toTok && tokIs(c.src, c.toks, after, "(") {
+                    stoppedAtCall = true
+                    break
+                }
+                steps.push(c.toks[n].sym)
+                p = n + 1
+                continue
+            }
+            if tokIs(c.src, c.toks, q, "[") {
+                let depth: i32 = 0
+                let r = q
+                let closeB: usize = toTok
+                let hasRange = false
+                let litOnly = true
+                let litVal: u64 = 0
+                let sawLit = false
+                while r < toTok && r < c.toks.len {
+                    if tokIs(c.src, c.toks, r, "[") {
+                        depth += 1
+                    } else if tokIs(c.src, c.toks, r, "]") {
+                        depth -= 1
+                        if depth == 0 {
+                            closeB = r
+                            break
+                        }
+                    } else if depth == 1 {
+                        if tokIs(c.src, c.toks, r, "..") || tokIs(c.src, c.toks, r, "..=") {
+                            hasRange = true
+                        } else if c.toks[r].kind == .IntLit {
+                            litVal = intLitValue(c, r)
+                            sawLit = true
+                        } else if c.toks[r].kind == .Ident || c.toks[r].kind == .Keyword {
+                            litOnly = false
+                        }
+                    }
+                    r += 1
+                }
+                if closeB >= toTok {
+                    break
+                }
+                if hasRange || !litOnly || !sawLit {
+                    steps.push(DYN_IDX_CODE)
+                } else {
+                    steps.push(IDX_STEP_FLAG | litVal.toU32())
+                }
+                p = closeB + 1
+                continue
+            }
+            break
+        }
+        if matchedView {
+            let rootSym2 = tk.sym
+            addLoan(inout c, depSym, rootSym2, steps)
+        } else if !stoppedAtCall && tk.sym != depSym {
+            let restOk = true
+            let rp = p
+            skipTrivia(c.toks, inout rp)
+            if rp < toTok {
+                restOk = false
+            }
+            if restOk {
+                let lty0 = c.locals.asSlice()[li0.toUsize()].tyId
+                let k0 = kindOf(c, lty0)
+                if k0 == .Aggregate || k0 == .GenericApp || k0 == .Array || isOwnedTy(c, lty0) || isLinearTy(c, lty0) {
+                    let rootSym3 = tk.sym
+                    addLoan(inout c, depSym, rootSym3, steps)
+                }
+            }
+        }
+        (move steps).free()
+        i += 1
+    }
+}
+
+export func loanUseAtTok(c: BCtx, t: usize, depSym: u32): bool { if t >= c.toks.len || c.toks[t].sym != depSym {
+        return false
+    }
+    if c.toks[t].kind != .Ident && c.toks[t].kind != .Keyword {
+        return false
+    }
+    let pv = prevSig(c.toks, t)
+    if pv < c.toks.len && tokIs(c.src, c.toks, pv, ".") {
+        return false
+    }
+    return true
+}
+
+export func loanLiveAt(c: BCtx, depSym: u32, atTok: usize): bool {
+    const stop = if c.endTok < c.toks.len {
+        c.endTok
+    } else {
+        c.toks.len
+    }
+    let t = atTok + 1
+    while t < stop {
+        if loanUseAtTok(c, t, depSym) {
+            return true
+        }
+        t += 1
+    }
+    if c.loopDepth > 0 {
+        for ni in 0..c.nodes.len {
+            const nk = c.nodes[ni].kind
+            if nk != NodeKind.ForStmt && nk != NodeKind.WhileStmt && nk != NodeKind.LoopExpr {
+                continue
+            }
+            let lo = c.nodes[ni].firstTok
+            let hi = lo + c.nodes[ni].tokCount
+            if atTok < lo || atTok >= hi {
+                continue
+            }
+            let u = lo
+            while u < hi && u < c.toks.len {
+                if loanUseAtTok(c, u, depSym) {
+                    return true
+                }
+                u += 1
+            }
+        }
+    }
+    return false
+}
+
+export func loanBlocksSteps(c: BCtx, rootSym: u32, steps: List<u32>, atTok: usize): bool {
+    if rootSym == 0 || c.loanDep.len() == 0 {
+        return false
+    }
+    for li in 0..c.loanDep.len() {
+        if c.loanRoot.asSlice()[li] != rootSym {
+            continue
+        }
+        let start = c.loanStart.asSlice()[li].toUsize()
+        let cnt = c.loanCount.asSlice()[li].toUsize()
+        let n = if steps.len() < cnt {
+            steps.len()
+        } else {
+            cnt
+        }
+        let overlap = true
+        for k in 0..n {
+            let sa = steps.asSlice()[k]
+            let sb = c.loanSteps.asSlice()[start + k]
+            if sa != sb {
+                if sa == DYN_IDX_CODE || sb == DYN_IDX_CODE {
+                    overlap = true
+                } else {
+                    overlap = false
+                }
+                break
+            }
+        }
+        if overlap && loanLiveAt(c, c.loanDep.asSlice()[li], atTok) {
+            return true
+        }
+    }
+    return false
 }
 
 export func requireLive(inout c: BCtx, sym: u32, tokIdx: usize) uses { Alloc.Heap } {
