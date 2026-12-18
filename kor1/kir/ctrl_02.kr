@@ -20,6 +20,7 @@ import kir.ctx_types { lambdaSigOf, pointeeOf, typeTagOf }
 import kir.ctx_lookup {
     paramDefaultLambdaOf,
     placeE,
+    resultOkTy,
     sigResult,
     valE
 }
@@ -66,6 +67,7 @@ import kir.ctrl_00 {
     CG_TRUNC,
     CG_UNWRAP
 }
+import kir.lower { declareMonoDefaultGetter }
 import kir.lower_hook { LowerHook }
 
 // Sprint 50: one length/leading-byte dispatch replaces the ~49 strEq calls
@@ -446,28 +448,48 @@ export func defaultValueForParam(
     paramIdx: usize,
     hintTy: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
     let it = c.module.items[item.toUsize()]
-    let prm = c.module.sparams[it.paramStart + paramIdx]
-    if monoMIdx != NONE_MONO || prm.defaultExprModIdx == c.module.modIdx {
-        return hook.expr(
-            inout m,
-            inout c,
-            inout interner,
-            prm.defaultExprNode,
-            hintTy,
-            true, mv, inout hook)
+    const prm = c.module.sparams[it.paramStart + paramIdx]
+    let lam = NO_VAL
+    if monoMIdx != NONE_MONO {
+        lam = declareMonoDefaultGetter(inout m, inout c, inout interner, item, (it.paramStart + paramIdx).toU32(), monoMIdx)
     }
-    let lam = paramDefaultLambdaOf(c, (it.paramStart + paramIdx).toU32())
+    if lam == NO_VAL {
+        lam = paramDefaultLambdaOf(c, (it.paramStart + paramIdx).toU32())
+    }
     if lam == NO_VAL {
         return valE(hintTy, zeroOf(inout m, inout c, hintTy))
     }
+    let pty = prm.tyId
+    if monoMIdx != NONE_MONO {
+        let saved2 = List<TyId>.withCapacity(c.types.activeSubst.len())
+        defer {
+            (move saved2).free()
+        }
+        for si3 in 0..c.types.activeSubst.len() {
+            saved2.push(c.types.activeSubst.asSlice()[si3])
+        }
+        const me2 = c.types.mono.methods.asSlice()[monoMIdx.toUsize()]
+        const flat2 = c.types.mono.monoArgs.asSlice()
+        c.types.activeSubst.clear()
+        for ai2 in 0..me2.argCount {
+            if me2.argStart + ai2 < flat2.len {
+                c.types.activeSubst.push(flat2[me2.argStart + ai2])
+            }
+        }
+        pty = applySubst(inout c, pty)
+        c.types.activeSubst.clear()
+        for si4 in 0..saved2.len() {
+            c.types.activeSubst.push(saved2.asSlice()[si4])
+        }
+    }
     let sig = lambdaSigOf(inout m, lam)
     let retTy = sigResult(inout m, sig, 0)
-    let shape = returnShape(c, prm.tyId)
+    let shape = returnShape(c, pty)
     if shape == RS_SRET || shape == RS_OPTION_SRET {
         let sretStruct = if shape == RS_SRET {
-            pointeeOf(m, valueTyKir(inout m, inout c, prm.tyId, 0))
+            pointeeOf(m, valueTyKir(inout m, inout c, pty, 0))
         } else {
-            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, prm.tyId), 0))
+            pointeeOf(m, valueTyKir(inout m, inout c, declInner(inout c, pty), 0))
         }
         if sretStruct == NO_TY {
             return valE(hintTy, zeroOf(inout m, inout c, hintTy))
@@ -513,5 +535,9 @@ export func defaultValueForParam(
     let n2 = callRet(inout m, inout c, lam, gvals2, retTy)
     c.flow.state = valOf(inout m, n2, 1)
     let resVal2 = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, n2, 0))
-    return valE(retTy, resVal2)
+    let outTy = retTy
+    if typeTagOf(m, outTy) == KTY_RESULT {
+        outTy = resultOkTy(m, outTy)
+    }
+    return valE(outTy, resVal2)
 }

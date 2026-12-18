@@ -1,0 +1,328 @@
+@profile(.portable)
+module std.frozen_map
+
+import std.alloc {
+    AllocErr,
+    HeapAlloc,
+    IAllocator,
+    ISIZE_MAX,
+    MemLayout,
+    trapAllocErr
+}
+import std.flat_map {
+    FLAT_DELETED,
+    FLAT_EMPTY,
+    FLAT_GROUP,
+    FLAT_MIN_CAP,
+    FLAT_SENTINEL,
+    FlatMap,
+    h2,
+    keyEq,
+    keyHash,
+    flatBlockAlign,
+    flatBlockBytes,
+    flatKeysOff,
+    flatValsOff
+}
+import sys.rt { kor_rt_alloc, kor_rt_memmove }
+import sys.simd { Simd }
+
+// Immutable single-block SwissTable snapshot produced from a FlatMap.
+// The block has the same control/key/value layout as std.flat_map,
+// never carries tombstones, and an empty snapshot points at
+// `ptrDangling<u8>()` without any allocation. All read queries are
+// pure and free of Blocking/Unbounded/Foreign effects.
+
+meta const CTRL_EXTRA: usize = 16
+meta const CTRL_MIRROR: usize = 15
+meta const CTRL_SENTINEL_OFF: usize = 15
+meta const H2_OCCUPIED_BOUND: u8 = 0x80
+meta const FROZEN_LOAD_DEN: usize = 2
+
+func frozenRoundCap(count: usize): usize {
+    let need: usize = count * 2
+    if need < FLAT_MIN_CAP || need < count {
+        need = FLAT_MIN_CAP
+    }
+    let c: usize = FLAT_MIN_CAP
+    while c < need {
+        if c > ISIZE_MAX / 2 {
+            return c
+        }
+        c = c * 2
+    }
+    return c
+}
+
+func lowBitIndex(mask: u32): usize {
+    let v = mask
+    let c: usize = 0
+    while v != 0 && (v & 1) == 0 {
+        v = v >> 1
+        c += 1
+    }
+    return c
+}
+
+func allocFrozenBlock(layout: MemLayout): u8* {
+    if layout.size == 0 {
+        return raw { ptrFromAddr<u8>(layout.align) }
+    }
+    const p: u8* = raw { kor_rt_alloc(layout.size, layout.align) }
+    if raw { ptrIsNull(p) } {
+        trapAllocErr(AllocErr.OutOfMemory)
+    }
+    return p
+}
+
+export class FrozenMap<K, V> {
+    private buckets: u8*
+    private cap: usize
+    private count: usize
+    private alloc: HeapAlloc
+
+    static func dangling(): u8* => raw { ptrDangling<u8>() }
+
+    export static func new(): FrozenMap<K, V> {
+        return FrozenMap<K, V> {
+            buckets: FrozenMap<K, V>.dangling(),
+            cap: 0,
+            count: 0,
+            alloc: HeapAlloc {}
+        }
+    }
+
+    @inline(.always)
+    export pure func len(): usize forbids { Blocking, Unbounded, Foreign } {
+        return this.count
+    }
+
+    @inline(.always)
+    export pure func isEmpty(): bool forbids { Blocking, Unbounded, Foreign } {
+        return this.count == 0
+    }
+
+    @inline(.always)
+    export pure func capacity(): usize forbids { Blocking, Unbounded, Foreign } {
+        return this.cap
+    }
+
+    @inline(.always)
+    func keyPtr(slot: usize): K* => raw { ptrCast<K>(ptrAdd(this.buckets, flatKeysOff<K>(this.cap) + slot * sizeOf<K>())) }
+
+    @inline(.always)
+    func valPtr(slot: usize): V* => raw { ptrCast<V>(ptrAdd(this.buckets, flatValsOff<K, V>(this.cap) + slot * sizeOf<V>())) }
+
+    @inline(.always)
+    func ctrlAt(slot: usize): u8 => raw { ptrRead(ptrAdd(this.buckets, slot)) }
+
+    inout func initCtrl() {
+        for i in 0..this.cap {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, i), FLAT_EMPTY)
+            }
+        }
+        for i in 0..CTRL_MIRROR {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, this.cap + i), FLAT_EMPTY)
+            }
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buckets, this.cap + CTRL_SENTINEL_OFF), FLAT_SENTINEL)
+        }
+    }
+
+    func setCtrl(slot: usize, tag: u8) {
+        raw {
+            ptrWrite(ptrAdd(this.buckets, slot), tag)
+        }
+        if slot < CTRL_MIRROR {
+            raw {
+                ptrWrite(ptrAdd(this.buckets, this.cap + slot), tag)
+            }
+        }
+    }
+
+    func groupEqMask(pos: usize, tag: u8): u32 {
+        const ctrl = raw { ptrSlice<u8>(this.buckets, this.cap + CTRL_EXTRA) }
+        const chunk = Simd<u8, 16>.load(ctrl, pos)
+        return chunk.cmpEq(Simd<u8, 16>.splat(tag)).bitmask()
+    }
+
+    func groupMaskAt(pos: usize, tag: u8): u32 => this.groupEqMask(pos, tag)
+
+    func findSlot(key: K, hash: u64, inout found: bool): usize {
+        found = false
+        if this.cap == 0 {
+            return 0
+        }
+        const tag = h2(hash)
+        const mask = this.cap - 1
+        const home = (hash & mask.toU64()).toUsize()
+        const groups = this.cap >> 4
+        let offset: usize = 0
+        let step: usize = FLAT_GROUP
+        let g: usize = 0
+        while g < groups {
+            const pos = (home + offset) & mask
+            let bits = this.groupMaskAt(pos, tag)
+            while bits != 0 {
+                const lane = lowBitIndex(bits)
+                const slot = (pos + lane) & mask
+                const kp = this.keyPtr(slot)
+                const stored: K = raw { ptrRead(kp) }
+                if keyEq<K>(stored, key) {
+                    found = true
+                    return slot
+                }
+                bits = bits & (bits - 1)
+            }
+            if this.groupMaskAt(pos, FLAT_EMPTY) != 0 {
+                return 0
+            }
+            offset += step
+            step += FLAT_GROUP
+            g += 1
+        }
+        return 0
+    }
+
+    @inline(.always)
+    export pure func contains(key: K): bool forbids { Blocking, Unbounded, Foreign } {
+        let found = false
+        const _slot = this.findSlot(key, keyHash<K>(key), inout found)
+        return found
+    }
+
+    export pure func get(key: K): V?forbids { Blocking, Unbounded, Foreign } {
+        let found = false
+        const slot = this.findSlot(key, keyHash<K>(key), inout found)
+        if !found {
+            return null
+        }
+        const vp = this.valPtr(slot)
+        const v: V = raw { ptrRead(vp) }
+        return v
+    }
+
+    export pure func withGet<R>(key: K, f: fn(V): R): R?forbids { Blocking, Unbounded, Foreign } {
+        staticAssert(!needsDrop<V>(), "withGet requires copyable values")
+        const got = this.get(key)
+        if got == null {
+            return null
+        }
+        const v = got.unwrap()
+        return f(v)
+    }
+
+    inout func insertRaw(key: K, hash: u64, srcVal: V*) {
+        const tag = h2(hash)
+        const mask = this.cap - 1
+        const home = (hash & mask.toU64()).toUsize()
+        const groups = this.cap >> 4
+        let offset: usize = 0
+        let step: usize = FLAT_GROUP
+        let g: usize = 0
+        let slot: usize = 0
+        loop {
+            const pos = (home + offset) & mask
+            const bits = this.groupMaskAt(pos, FLAT_EMPTY)
+            if bits != 0 {
+                const lane = lowBitIndex(bits)
+                slot = (pos + lane) & mask
+                break
+            }
+            offset += step
+            step += FLAT_GROUP
+            g += 1
+            if g >= groups {
+                break
+            }
+        }
+        raw {
+            ptrWrite(this.keyPtr(slot), key)
+        }
+        if sizeOf<V>() > 0 {
+            raw {
+                kor_rt_memmove(ptrCast<u8>(this.valPtr(slot)), ptrCast<u8>(srcVal), sizeOf<V>())
+            }
+        }
+        this.setCtrl(slot, tag)
+        this.count += 1
+    }
+
+    export static func fromFlatMap(inout flat: FlatMap<K, V, HeapAlloc>): FrozenMap<K, V> {
+        const n = flat.len()
+        if n == 0 {
+            return FrozenMap<K, V>.new()
+        }
+        const cap = frozenRoundCap(n)
+        const layout = MemLayout { size: flatBlockBytes<K, V>(cap), align: flatBlockAlign<K, V>() }
+        const rawPtr: u8* = allocFrozenBlock(layout)
+        let out = FrozenMap<K, V> {
+            buckets: raw { ptrCast<u8>(rawPtr) },
+            cap: cap,
+            count: 0,
+            alloc: HeapAlloc {}
+        }
+        out.initCtrl()
+        const srcBase = flat.rawPtr()
+        const srcCap = flat.rawCap()
+        const srcKeyBase = flatKeysOff<K>(srcCap)
+        const srcValBase = flatValsOff<K, V>(srcCap)
+        for i in 0..srcCap {
+            const c = raw { ptrRead(ptrAdd(srcBase, i)) }
+            if c < H2_OCCUPIED_BOUND {
+                const kp = raw { ptrCast<K>(ptrAdd(srcBase, srcKeyBase + i * sizeOf<K>())) }
+                const vp = raw { ptrCast<V>(ptrAdd(srcBase, srcValBase + i * sizeOf<V>())) }
+                const kv: K = raw { ptrRead(kp) }
+                out.insertRaw(kv, keyHash<K>(kv), vp)
+            }
+        }
+        flat.clearWithoutDrop()
+        return out
+    }
+
+    destroy {
+        if needsDrop<V>() && this.cap > 0 {
+            for i in 0..this.cap {
+                const c = this.ctrlAt(i)
+                if c != FLAT_EMPTY && c != FLAT_DELETED && c != FLAT_SENTINEL {
+                    const vp = this.valPtr(i)
+                    raw {
+                        dropInPlace<V>(vp)
+                    }
+                }
+            }
+        }
+        if this.cap > 0 {
+            const layout = MemLayout { size: flatBlockBytes<K, V>(this.cap), align: flatBlockAlign<K, V>() }
+            this.alloc.deallocate(this.buckets, layout)
+            this.buckets = FrozenMap<K, V>.dangling()
+            this.cap = 0
+        }
+        this.count = 0
+    }
+
+    export move func free() {
+        if needsDrop<V>() && this.cap > 0 {
+            for i in 0..this.cap {
+                const c = this.ctrlAt(i)
+                if c != FLAT_EMPTY && c != FLAT_DELETED && c != FLAT_SENTINEL {
+                    const vp = this.valPtr(i)
+                    raw {
+                        dropInPlace<V>(vp)
+                    }
+                }
+            }
+        }
+        if this.cap > 0 {
+            const layout = MemLayout { size: flatBlockBytes<K, V>(this.cap), align: flatBlockAlign<K, V>() }
+            this.alloc.deallocate(this.buckets, layout)
+            this.buckets = FrozenMap<K, V>.dangling()
+            this.cap = 0
+        }
+        this.count = 0
+        consume(move this)
+    }
+}
