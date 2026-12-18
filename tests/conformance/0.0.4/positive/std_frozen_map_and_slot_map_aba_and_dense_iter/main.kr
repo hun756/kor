@@ -1,0 +1,231 @@
+// #expect_result(42)
+@profile(.native)
+module main
+
+import std.alloc { ArenaAlloc }
+import std.arena { Arena }
+import std.flat_map { newU64 }
+import std.frozen_map { FrozenMap }
+import std.slot_map { SlotKey, SlotMap }
+
+// Wave-1 immutable FrozenMap snapshots and generational SlotMap:
+// compact zero-tombstone snapshots with pure read queries, plus
+// ABA-safe generations, O(1) swap removal, dense iteration, RAII
+// drop accounting and arena-backed SlotMap storage.
+
+export class Owned {
+    export v: i32
+    export drops: i32*
+    export init(v: i32, drops: i32*) {
+        this.v = v
+        this.drops = drops
+    }
+    destroy {
+        raw { ptrWrite(this.drops, ptrRead(this.drops) + 1) }
+    }
+}
+
+pure func frozenProbe(fz: FrozenMap<u64, i32>): i32 forbids { Blocking, Unbounded, Foreign } {
+    const k1: u64 = 1
+    const k3: u64 = 3
+    if fz.isEmpty() || fz.len() != 2 || !fz.contains(k1) || fz.contains(2) {
+        return -1
+    }
+    if !fz.contains(k3) {
+        return -1
+    }
+    const a = fz.get(k1)
+    const b = fz.withGet(k3, (x: i32) => x + 1)
+    if a == null || b == null {
+        return -1
+    }
+    return a.unwrap() + b.unwrap() - 2
+}
+
+export func arenaSlotWork(inout arena: Arena): i32 forbids { Blocking, Unbounded, Foreign } {
+    let sm = SlotMap<i32, ArenaAlloc>.newWithAlloc(ArenaAlloc.from(inout arena))
+    const k1 = sm.insert(40)
+    const k2 = sm.insert(2)
+    if sm.len() != 2 || !sm.contains(k1) || !sm.contains(k2) {
+        return 1
+    }
+    const a = sm.get(k1)
+    const b = sm.get(k2)
+    if a == null || b == null {
+        return 2
+    }
+    return a.unwrap() + b.unwrap()
+}
+
+func trySlotInsert(inout sm: SlotMap<i32>, v: i32): SlotKey {
+    const k = sm.tryInsert(v) catch (e) => SlotKey.invalid()
+    return k
+}
+
+export func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
+    if sizeOf<FrozenMap<u64, i32>>() != 24 {
+        return 1
+    }
+    if sizeOf<SlotMap<i32>>() != 80 || sizeOf<SlotMap<i32, ArenaAlloc>>() != 104 {
+        return 2
+    }
+    let emptyFz = FrozenMap<u64, i32>.new()
+    if !emptyFz.isEmpty() || emptyFz.len() != 0 || emptyFz.capacity() != 0 {
+        return 3
+    }
+    const ke: u64 = 5
+    if emptyFz.contains(ke) || emptyFz.get(ke) != null {
+        return 4
+    }
+    let m = newU64<i32>(16)
+    const k1: u64 = 1
+    const k2: u64 = 2
+    const k3: u64 = 3
+    m.insert(k1, 10)
+    m.insert(k2, 20)
+    m.insert(k3, 30)
+    m.remove(k2)
+    let fz = FrozenMap<u64, i32>.fromFlatMap(inout m)
+    if m.len() != 0 || fz.len() != 2 || fz.contains(k2) {
+        return 5
+    }
+    if !fz.contains(k1) || !fz.contains(k3) {
+        return 6
+    }
+    const g = fz.get(k1)
+    const w = fz.withGet(k3, (x: i32) => x + 12)
+    if g == null || g.unwrap() != 10 || w == null || w.unwrap() != 42 {
+        return 7
+    }
+    if frozenProbe(fz) != 10 + 31 - 2 {
+        return 8
+    }
+    let drops = 0
+    let dp = raw { ptrAddrOf(inout drops) }
+    {
+        let om = newU64<Owned>(8)
+        const ok1: u64 = 1
+        const ok2: u64 = 2
+        om.insert(ok1, Owned(1, dp))
+        om.insert(ok2, Owned(2, dp))
+        let ofz = FrozenMap<u64, Owned>.fromFlatMap(inout om)
+        if ofz.len() != 2 || drops != 0 || om.len() != 0 {
+            return 9 + drops
+        }
+    }
+    if drops != 2 {
+        return 10 + drops
+    }
+    let emptySm = SlotMap<i32>.new()
+    const inv = SlotKey.invalid()
+    if emptySm.len() != 0 || !emptySm.isEmpty() || emptySm.asSlice().len() != 0 {
+        return 11
+    }
+    if !inv.isNull() || emptySm.contains(inv) || emptySm.get(inv) != null {
+        return 12
+    }
+    if emptySm.remove(inv) || emptySm.withAt(inv, (x: i32) => x) != null {
+        return 13
+    }
+    if emptySm.withAtMut(inv, (p: i32*) => {}) {
+        return 14
+    }
+    let sm = SlotMap<i32>.new()
+    const s1 = sm.insert(10)
+    const s2 = sm.insert(20)
+    const s3 = sm.insert(30)
+    if s1.isNull() || s1.eq(s2) || sm.get(s2) == null || sm.get(s2).unwrap() != 20 {
+        return 15
+    }
+    const d0 = sm.asSlice()
+    if d0.len() != 3 || d0[0] != 10 || d0[1] != 20 || d0[2] != 30 {
+        return 16
+    }
+    if !sm.remove(s2) || sm.contains(s2) || sm.get(s2) != null {
+        return 17
+    }
+    const d1 = sm.asSlice()
+    if sm.len() != 2 || d1[0] != 10 || d1[1] != 30 {
+        return 18
+    }
+    const s4 = sm.insert(40)
+    if s4.isNull() || s4.eq(s2) || s4.idx != s2.idx || s4.gen == s2.gen {
+        return 19
+    }
+    if sm.contains(s2) || sm.get(s4) == null || sm.get(s4).unwrap() != 40 {
+        return 20
+    }
+    const wa = sm.withAt(s4, (x: i32) => x + 2)
+    if wa == null || wa.unwrap() != 42 {
+        return 21
+    }
+    if !sm.withAtMut(s4, (p: i32*) => {
+        raw { ptrWrite(p, 41) }
+    }) {
+        return 22
+    }
+    if sm.get(s4) == null || sm.get(s4).unwrap() != 41 {
+        return 23
+    }
+    if !sm.remove(s4) {
+        return 24
+    }
+    const s5 = sm.insert(50)
+    if s5.idx != s4.idx || s5.gen == s4.gen || sm.contains(s4) {
+        return 25
+    }
+    if !sm.remove(s5) {
+        return 26
+    }
+    const s6 = sm.insert(60)
+    if s6.idx != s5.idx || s6.gen == s5.gen || sm.contains(s5) {
+        return 27
+    }
+    const s7 = trySlotInsert(inout sm, 7)
+    if s7.isNull() || sm.get(s7) == null || sm.get(s7).unwrap() != 7 {
+        return 28
+    }
+    let denseSum = 0
+    const sl = sm.asSlice()
+    let di: usize = 0
+    while di < sl.len() {
+        denseSum = denseSum + sl[di]
+        di += 1
+    }
+    if denseSum != 10 + 30 + 60 + 7 {
+        return 29 + denseSum
+    }
+    sm.clear()
+    if sm.len() != 0 || !sm.isEmpty() || sm.asSlice().len() != 0 || sm.contains(s1) {
+        return 30
+    }
+    {
+        let oms = SlotMap<Owned>.new()
+        const ok1 = oms.insert(Owned(1, dp))
+        const ok2 = oms.insert(Owned(2, dp))
+        const ok3 = oms.insert(Owned(3, dp))
+        if drops != 2 || !oms.remove(ok2) || drops != 3 {
+            return 31 + drops
+        }
+        if oms.len() != 2 || oms.contains(ok2) {
+            return 32
+        }
+        oms.clear()
+        if drops != 5 || oms.len() != 0 {
+            return 33 + drops
+        }
+        const ok4 = oms.insert(Owned(4, dp))
+        if drops != 5 || ok4.isNull() || oms.len() != 1 {
+            return 34 + drops
+        }
+    }
+    if drops != 6 {
+        return 35 + drops
+    }
+    let arena = Arena.withCapacity(2048)
+    const total = arenaSlotWork(inout arena)
+    if total != 42 {
+        return 36 + total
+    }
+    return 42
+}

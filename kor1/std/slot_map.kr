@@ -1,0 +1,252 @@
+@profile(.portable)
+module std.slot_map
+
+import std.alloc {
+    AllocErr,
+    ArenaAlloc,
+    AnyFrameAlloc,
+    AnyStaticAlloc,
+    HeapAlloc,
+    IAllocator,
+    trapAllocErr
+}
+import std.list { List }
+import sys.rt { kor_rt_memmove }
+
+// Generational slot map with three parallel Lists: `slots` stores
+// either the dense value index (occupied) or the free-list link
+// (high bit set), `values` is the dense value storage, and
+// `eraseMap` maps each dense index back to its slot for O(1)
+// swap-remove. Removing a slot bumps its generation so stale keys
+// never alias a reused slot.
+
+export meta const SLOT_NONE: u32 = 0xFFFFFFFF
+meta const SLOT_FREE_BIT: u32 = 0x80000000
+meta const SLOT_DENSE_MAX: u32 = 0x7FFFFFFF
+
+export struct SlotKey {
+    export idx: u32
+    export gen: u32
+
+    export static func invalid(): SlotKey => SlotKey { idx: SLOT_NONE, gen: 0 }
+
+    @inline(.always)
+    export func isNull(): bool => this.idx == SLOT_NONE
+
+    @inline(.always)
+    export func eq(other: SlotKey): bool => this.idx == other.idx && this.gen == other.gen
+}
+
+export struct SlotMeta {
+    export idxOrNext: u32
+    export gen: u32
+}
+
+meta const SLOT_META_FREE_SENTINEL: u32 = 0x7FFFFFFF
+
+export class SlotMap<T, A: IAllocator = HeapAlloc> {
+    private slots: List<SlotMeta, A>
+    private values: List<T, A>
+    private eraseMap: List<u32, A>
+    private freeHead: u32
+
+    export static func newWithAlloc(alloc: A): SlotMap<T, A> {
+        return SlotMap<T, A> {
+            slots: List<SlotMeta, A>.newWithAlloc(alloc),
+            values: List<T, A>.newWithAlloc(alloc),
+            eraseMap: List<u32, A>.newWithAlloc(alloc),
+            freeHead: SLOT_NONE
+        }
+    }
+
+    export static func newIn(alloc: A): SlotMap<T, A> => SlotMap<T, A>.newWithAlloc(alloc)
+
+    export static func new(): SlotMap<T, A> {
+        return SlotMap<T, A>.newWithAlloc(HeapAlloc {})
+    }
+
+    @inline(.always)
+    export func len(): usize => this.values.len()
+
+    @inline(.always)
+    export func isEmpty(): bool => this.values.len() == 0
+
+    export func asSlice(): T[] => this.values.asSlice()
+
+    func denseOf(key: SlotKey, inout ok: bool): usize {
+        ok = false
+        if key.idx == SLOT_NONE {
+            return 0
+        }
+        const slotIdx = key.idx.toUsize()
+        if slotIdx >= this.slots.len() {
+            return 0
+        }
+        const slotMeta = this.slots.asSlice()[slotIdx]
+        if slotMeta.gen != key.gen || (slotMeta.idxOrNext & SLOT_FREE_BIT) != 0 {
+            return 0
+        }
+        ok = true
+        return slotMeta.idxOrNext.toUsize()
+    }
+
+    export func contains(key: SlotKey): bool {
+        let ok = false
+        const _dense = this.denseOf(key, inout ok)
+        return ok
+    }
+
+    export func get(key: SlotKey): T? {
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            return null
+        }
+        return this.values.get(dense)
+    }
+
+    export func withAt<R>(key: SlotKey, f: fn(T): R): R? {
+        staticAssert(!needsDrop<T>(), "withAt requires copyable values")
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            return null
+        }
+        const v: T = this.values.asSlice()[dense]
+        return f(v)
+    }
+
+    export func withAtMut(key: SlotKey, f: fn(T*): void): bool {
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            return false
+        }
+        const p: T* = raw { ptrAdd(this.values.bufPtr(), dense) }
+        f(p)
+        return true
+    }
+
+    export func ptrAtMut(key: SlotKey): T* {
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            return raw { ptrNull<T>() }
+        }
+        return raw { ptrAdd(this.values.bufPtr(), dense) }
+    }
+
+    export inout func tryInsert(val: T): SlotKey ! AllocErr {
+        try this.values.tryReserve(1)
+        try this.eraseMap.tryReserve(1)
+        let useFree = this.freeHead != SLOT_NONE
+        if !useFree {
+            if this.slots.len() >= SLOT_DENSE_MAX.toUsize() {
+                throw AllocErr.CapacityOverflow
+            }
+            try this.slots.tryReserve(1)
+        }
+        if this.values.len() >= SLOT_DENSE_MAX.toUsize() {
+            throw AllocErr.CapacityOverflow
+        }
+        const dense = this.values.len()
+        let slotIdx: usize = 0
+        let keyGen: u32 = 0
+        if useFree {
+            slotIdx = this.freeHead.toUsize()
+            let slotMeta = this.slots.asSlice()[slotIdx]
+            const link = slotMeta.idxOrNext & SLOT_DENSE_MAX
+            if link == SLOT_META_FREE_SENTINEL {
+                this.freeHead = SLOT_NONE
+            } else {
+                this.freeHead = link
+            }
+            slotMeta.idxOrNext = dense.toU32()
+            keyGen = slotMeta.gen
+            const _s = this.slots.set(slotIdx, slotMeta)
+        } else {
+            slotIdx = this.slots.len()
+            keyGen = 0
+            this.slots.push(SlotMeta { idxOrNext: dense.toU32(), gen: keyGen })
+        }
+        this.values.push(val)
+        this.eraseMap.push(slotIdx.toU32())
+        return SlotKey { idx: slotIdx.toU32(), gen: keyGen }
+    }
+
+    export inout func insert(val: T): SlotKey {
+        return this.tryInsert(val) catch (e) => trapAllocErr(e)
+    }
+
+    export inout func remove(key: SlotKey): bool {
+        let ok = false
+        const dense = this.denseOf(key, inout ok)
+        if !ok {
+            return false
+        }
+        const lastDense = this.values.len() - 1
+        if dense != lastDense {
+            const movedSlot = this.eraseMap.asSlice()[lastDense]
+            const _er = this.eraseMap.set(dense, movedSlot)
+            let movedMeta = this.slots.asSlice()[movedSlot.toUsize()]
+            movedMeta.idxOrNext = dense.toU32()
+            const _sm = this.slots.set(movedSlot.toUsize(), movedMeta)
+        }
+        this.eraseMap.truncate(lastDense)
+        const slotIdx = key.idx.toUsize()
+        let slotMeta = this.slots.asSlice()[slotIdx]
+        slotMeta.gen = slotMeta.gen +% 1
+        let link: u32 = SLOT_META_FREE_SENTINEL
+        if this.freeHead != SLOT_NONE {
+            link = this.freeHead
+        }
+        slotMeta.idxOrNext = SLOT_FREE_BIT | link
+        const _ss = this.slots.set(slotIdx, slotMeta)
+        this.freeHead = key.idx
+        const buf = this.values.bufPtr()
+        if needsDrop<T>() {
+            raw {
+                dropInPlace<T>(ptrAdd(buf, dense))
+            }
+        }
+        if dense != lastDense {
+            raw {
+                kor_rt_memmove(
+                    ptrCast<u8>(ptrAdd(buf, dense)),
+                    ptrCast<u8>(ptrAdd(buf, lastDense)),
+                    sizeOf<T>()
+                )
+            }
+        }
+        const parts = (move this.values).intoRawParts()
+        this.values = List<T, A>.fromRawPartsInAlloc(parts.ptr, parts.count - 1, parts.cap, parts.alloc)
+        return true
+    }
+
+    export inout func clear() {
+        this.slots.clear()
+        this.values.clear()
+        this.eraseMap.clear()
+        this.freeHead = SLOT_NONE
+    }
+
+    destroy {
+        (move this.slots).free()
+        (move this.values).free()
+        (move this.eraseMap).free()
+        this.freeHead = SLOT_NONE
+    }
+
+    export move func free() {
+        (move this.slots).free()
+        (move this.values).free()
+        (move this.eraseMap).free()
+        this.freeHead = SLOT_NONE
+        consume(move this)
+    }
+}
+
+export type HeapSlotMap<T> = SlotMap<T, HeapAlloc>
+export type ArenaSlotMap<T> = SlotMap<T, ArenaAlloc>
+export type AnySlotMap<T> = SlotMap<T, AnyStaticAlloc>
+export type AnyFrameSlotMap<T> = SlotMap<T, AnyFrameAlloc>
