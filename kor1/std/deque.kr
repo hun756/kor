@@ -1,0 +1,398 @@
+@profile(.portable)
+module std.deque
+
+import std.alloc {
+    AllocErr,
+    ArenaAlloc,
+    AnyFrameAlloc,
+    AnyStaticAlloc,
+    HeapAlloc,
+    IAllocator,
+    ISIZE_MAX,
+    MemLayout,
+    checkedBytes,
+    trapAllocErr,
+    trapBounds
+}
+import std.list { dropRange }
+import sys.rt { kor_rt_memmove }
+
+// Power-of-two ring buffer with a 32-byte HeapAlloc layout
+// (ptr/head/count/cap plus the zero-sized allocator handle). The
+// front element is at `(head + idx) & (cap - 1)`, growth is
+// wrap-safe via two contiguous copies, and dropping walks both
+// wrapped segments through std.list's `dropRange`.
+
+meta const DEQUE_MIN_CAP: usize = 4
+
+func roundDequeCap(want: usize): usize ! AllocErr {
+    if want == 0 {
+        return 0
+    }
+    if want > ISIZE_MAX / 2 {
+        throw AllocErr.CapacityOverflow
+    }
+    let c: usize = DEQUE_MIN_CAP
+    while c < want {
+        if c > ISIZE_MAX / 2 {
+            throw AllocErr.CapacityOverflow
+        }
+        c = c * 2
+    }
+    return c
+}
+
+export class Deque<T, A: IAllocator = HeapAlloc> {
+    private ptr: T*
+    private head: usize
+    private count: usize
+    private cap: usize
+    private alloc: A
+
+    static func sentinel(): T* => raw { ptrFromAddr<T>(alignOf<T>()) }
+
+    @inline(.always)
+    func slotOf(idx: usize): usize => (this.head + idx) & (this.cap - 1)
+
+    func layoutOf(cap: usize): MemLayout => MemLayout { size: cap * sizeOf<T>(), align: alignOf<T>() }
+
+    export static func new(): Deque<T, A> {
+        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
+        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
+        return Deque<T, A> {
+            ptr: Deque<T, A>.sentinel(),
+            head: 0,
+            count: 0,
+            cap: 0,
+            alloc: HeapAlloc {}
+        }
+    }
+
+    export static func newWithAlloc(alloc: A): Deque<T, A> {
+        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
+        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
+        return Deque<T, A> {
+            ptr: Deque<T, A>.sentinel(),
+            head: 0,
+            count: 0,
+            cap: 0,
+            alloc: alloc
+        }
+    }
+
+    export static func tryWithCapacityUsing(cap: usize, alloc: A): Deque<T, A> ! AllocErr {
+        staticAssert(!isPinned<T>(), "Deque requires movable (non-pinned) elements")
+        staticAssert(!isLinear<T>(), "Deque requires copyable or owning (non-linear) elements")
+        if cap == 0 {
+            return Deque<T, A>.newWithAlloc(alloc)
+        }
+        const rounded = try roundDequeCap(cap)
+        const layout = try checkedBytes(rounded, sizeOf<T>(), alignOf<T>())
+        let a = alloc
+        const rawPtr = a.allocate(layout) catch (e) => throw e
+        const p = raw { ptrCast<T>(rawPtr) }
+        return Deque<T, A> {
+            ptr: p,
+            head: 0,
+            count: 0,
+            cap: rounded,
+            alloc: alloc
+        }
+    }
+
+    export static func withCapacityUsing(cap: usize, alloc: A): Deque<T, A> {
+        return Deque<T, A>.tryWithCapacityUsing(cap, alloc) catch (e) => trapAllocErr(e)
+    }
+
+    export static func tryWithCapacity(cap: usize): Deque<T, A> ! AllocErr {
+        return try Deque<T, A>.tryWithCapacityUsing(cap, HeapAlloc {})
+    }
+
+    export static func withCapacity(cap: usize): Deque<T, A> {
+        return Deque<T, A>.tryWithCapacity(cap) catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export func len(): usize => this.count
+
+    @inline(.always)
+    export func capacity(): usize => this.cap
+
+    @inline(.always)
+    export func isEmpty(): bool => this.count == 0
+
+    export inout func tryGrowSlow() ! AllocErr {
+        let newCap: usize = DEQUE_MIN_CAP
+        if this.cap != 0 {
+            if this.cap > ISIZE_MAX / 2 {
+                throw AllocErr.CapacityOverflow
+            }
+            newCap = this.cap * 2
+        }
+        const layout = try checkedBytes(newCap, sizeOf<T>(), alignOf<T>())
+        const rawPtr = this.alloc.allocate(layout) catch (e) => throw e
+        const newPtr = raw { ptrCast<T>(rawPtr) }
+        const elemBytes = sizeOf<T>()
+        if this.count > 0 && this.cap > 0 {
+            let firstLen: usize = this.cap - this.head
+            if firstLen > this.count {
+                firstLen = this.count
+            }
+            if firstLen > 0 {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(newPtr), ptrCast<u8>(ptrAdd(this.ptr, this.head)), firstLen * elemBytes)
+                }
+            }
+            if this.count > firstLen {
+                raw {
+                    kor_rt_memmove(ptrCast<u8>(ptrAdd(newPtr, firstLen)), ptrCast<u8>(this.ptr), (this.count - firstLen) * elemBytes)
+                }
+            }
+        }
+        if this.cap > 0 {
+            const oldLayout = this.layoutOf(this.cap)
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, oldLayout)
+        }
+        this.ptr = newPtr
+        this.cap = newCap
+        this.head = 0
+    }
+
+    @cold @inline(.never)
+    export inout func growSlow() {
+        this.tryGrowSlow() catch (e) => trapAllocErr(e)
+    }
+
+    @inline(.always)
+    export inout func tryPushBack(val: T) ! AllocErr {
+        if this.count == this.cap {
+            try this.tryGrowSlow()
+        }
+        const idx = this.slotOf(this.count)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, idx), val)
+        }
+        this.count += 1
+    }
+
+    @inline(.always)
+    export inout func pushBack(val: T) {
+        if this.count == this.cap {
+            this.growSlow()
+        }
+        const idx = this.slotOf(this.count)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, idx), val)
+        }
+        this.count += 1
+    }
+
+    @inline(.always)
+    export inout func tryPushFront(val: T) ! AllocErr {
+        if this.count == this.cap {
+            try this.tryGrowSlow()
+        }
+        this.head = (this.head + this.cap - 1) & (this.cap - 1)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.head), val)
+        }
+        this.count += 1
+    }
+
+    @inline(.always)
+    export inout func pushFront(val: T) {
+        if this.count == this.cap {
+            this.growSlow()
+        }
+        this.head = (this.head + this.cap - 1) & (this.cap - 1)
+        raw {
+            ptrWrite(ptrAdd(this.ptr, this.head), val)
+        }
+        this.count += 1
+    }
+
+    export inout func popBack(): T? {
+        if this.count == 0 {
+            return null
+        }
+        const idx = this.slotOf(this.count - 1)
+        const v: T = raw { ptrRead(ptrAdd(this.ptr, idx)) }
+        this.count -= 1
+        return v
+    }
+
+    export inout func popFront(): T? {
+        if this.count == 0 {
+            return null
+        }
+        const v: T = raw { ptrRead(ptrAdd(this.ptr, this.head)) }
+        this.head = (this.head + 1) & (this.cap - 1)
+        this.count -= 1
+        return v
+    }
+
+    export func get(idx: usize): T? {
+        if idx >= this.count {
+            return null
+        }
+        const slot = this.slotOf(idx)
+        const v: T = raw { ptrRead(ptrAdd(this.ptr, slot)) }
+        return v
+    }
+
+    export func withFront<R>(f: fn(T): R): R {
+        staticAssert(!needsDrop<T>(), "withFront requires copyable elements")
+        if this.count == 0 {
+            trapBounds()
+        }
+        return f(raw { ptrRead(ptrAdd(this.ptr, this.head)) })
+    }
+
+    export func withBack<R>(f: fn(T): R): R {
+        staticAssert(!needsDrop<T>(), "withBack requires copyable elements")
+        if this.count == 0 {
+            trapBounds()
+        }
+        const slot = this.slotOf(this.count - 1)
+        return f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
+    }
+
+    export func withAt<R>(idx: usize, f: fn(T): R): R {
+        staticAssert(!needsDrop<T>(), "withAt requires copyable elements")
+        if idx >= this.count {
+            trapBounds()
+        }
+        const slot = this.slotOf(idx)
+        return f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
+    }
+
+    export func withAtMut(idx: usize, f: fn(T*): void) {
+        if idx >= this.count {
+            trapBounds()
+        }
+        const slot = this.slotOf(idx)
+        const p: T* = raw { ptrAdd(this.ptr, slot) }
+        f(p)
+    }
+
+    export func ptrAtMut(idx: usize): T* {
+        if idx >= this.count {
+            trapBounds()
+        }
+        const slot = this.slotOf(idx)
+        return raw { ptrAdd(this.ptr, slot) }
+    }
+
+    export func withFrontMut(f: fn(T*): void) {
+        if this.count == 0 {
+            trapBounds()
+        }
+        const p: T* = raw { ptrAdd(this.ptr, this.head) }
+        f(p)
+    }
+
+    export func withBackMut(f: fn(T*): void) {
+        if this.count == 0 {
+            trapBounds()
+        }
+        const slot = this.slotOf(this.count - 1)
+        const p: T* = raw { ptrAdd(this.ptr, slot) }
+        f(p)
+    }
+
+    export inout func clear() {
+        if needsDrop<T>() && this.count > 0 {
+            if this.head + this.count <= this.cap {
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
+            } else {
+                const firstLen = this.cap - this.head
+                const tailLen = this.count - firstLen
+                dropRange<T>(this.ptr, tailLen)
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
+            }
+        }
+        this.count = 0
+        this.head = 0
+    }
+
+    export inout func drainWith(start0: usize, end0: usize, f: fn(T): void) {
+        let start: usize = start0
+        if start > this.count {
+            start = this.count
+        }
+        let end: usize = end0
+        if end > this.count {
+            end = this.count
+        }
+        if end < start {
+            end = start
+        }
+        let i: usize = start
+        while i < end {
+            const slot = this.slotOf(i)
+            f(raw { ptrRead(ptrAdd(this.ptr, slot)) })
+            i += 1
+        }
+        const removed = end - start
+        if removed > 0 {
+            let j: usize = end
+            while j < this.count {
+                const srcSlot = this.slotOf(j)
+                const dstSlot = this.slotOf(j - removed)
+                if sizeOf<T>() > 0 {
+                    raw {
+                        kor_rt_memmove(ptrCast<u8>(ptrAdd(this.ptr, dstSlot)), ptrCast<u8>(ptrAdd(this.ptr, srcSlot)), sizeOf<T>())
+                    }
+                }
+                j += 1
+            }
+            this.count -= removed
+        }
+    }
+
+    destroy {
+        if needsDrop<T>() && this.count > 0 {
+            if this.head + this.count <= this.cap {
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
+            } else {
+                const firstLen = this.cap - this.head
+                const tailLen = this.count - firstLen
+                dropRange<T>(this.ptr, tailLen)
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
+            }
+        }
+        this.count = 0
+        this.head = 0
+        if this.cap > 0 {
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
+            this.ptr = Deque<T, A>.sentinel()
+            this.cap = 0
+        }
+    }
+
+    export move func free() {
+        if needsDrop<T>() && this.count > 0 {
+            if this.head + this.count <= this.cap {
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, this.count)
+            } else {
+                const firstLen = this.cap - this.head
+                const tailLen = this.count - firstLen
+                dropRange<T>(this.ptr, tailLen)
+                dropRange<T>(raw { ptrAdd(this.ptr, this.head) }, firstLen)
+            }
+        }
+        this.count = 0
+        this.head = 0
+        if this.cap > 0 {
+            this.alloc.deallocate(raw { ptrCast<u8>(this.ptr) }, this.layoutOf(this.cap))
+            this.ptr = Deque<T, A>.sentinel()
+            this.cap = 0
+        }
+        consume(move this)
+    }
+}
+
+export type HeapDeque<T> = Deque<T, HeapAlloc>
+export type ArenaDeque<T> = Deque<T, ArenaAlloc>
+export type AnyDeque<T> = Deque<T, AnyStaticAlloc>
+export type AnyFrameDeque<T> = Deque<T, AnyFrameAlloc>
