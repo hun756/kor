@@ -117,6 +117,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
     builder.symbol("kor_rt_memmove", kor_rt_memmove as *const () as *const u8);
+    builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
+    builder.symbol("memmove", libc_memmove as *const () as *const u8);
+    builder.symbol("memset", libc_memset as *const () as *const u8);
     builder.symbol(
         "kor_rt_write_stderr",
         kor_rt_write_stderr as *const () as *const u8,
@@ -715,6 +718,31 @@ unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
     // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
     // ptr::copy matches memmove and handles overlap direction-safely.
     unsafe { std::ptr::copy(src, dst, len) };
+}
+
+unsafe extern "C" fn libc_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if !dst.is_null() && !src.is_null() && len > 0 {
+        // SAFETY: the backend emits memcpy only for non-overlapping buffers.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    dst
+}
+
+unsafe extern "C" fn libc_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if !dst.is_null() && !src.is_null() && len > 0 {
+        // SAFETY: the caller passes overlapping or disjoint buffers; ptr::copy
+        // has memmove semantics.
+        unsafe { std::ptr::copy(src, dst, len) };
+    }
+    dst
+}
+
+unsafe extern "C" fn libc_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 {
+    if !dst.is_null() && len > 0 {
+        // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
+        unsafe { std::ptr::write_bytes(dst, val as u8, len) };
+    }
+    dst
 }
 
 unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
