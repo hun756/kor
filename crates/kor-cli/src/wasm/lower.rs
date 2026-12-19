@@ -313,6 +313,9 @@ enum ExternKind {
     CtxDepth,
     TrapAt,
     TrapIf,
+    IntrinMemCopy,
+    IntrinMemMove,
+    IntrinMemSet,
     Stub,
 }
 
@@ -330,6 +333,9 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_memeq" => ExternKind::Memeq,
         "kor_rt_trap_at" => ExternKind::TrapAt,
         "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::TrapIf,
+        "__kor_intrin_mem_copy" => ExternKind::IntrinMemCopy,
+        "__kor_intrin_mem_move" => ExternKind::IntrinMemMove,
+        "__kor_intrin_mem_set" => ExternKind::IntrinMemSet,
         // Sprint 51: real fixed-depth KorContext stack in linear memory.
         "kor_rt_ctx_push" | "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
         "kor_rt_ctx_pop" => ExternKind::CtxPop,
@@ -880,6 +886,26 @@ impl<'a> Ctx<'a> {
                 end(&mut self.code);
                 return Ok(false);
             }
+            ExternKind::IntrinMemCopy | ExternKind::IntrinMemMove => {
+                if args.len() < 3 {
+                    return Err(unsupported_op("memory intrinsic arity mismatch"));
+                }
+                self.push_addr(args[0])?;
+                self.push_addr(args[1])?;
+                self.push_addr(args[2])?;
+                misc(&mut self.code, 10, &[0, 0]); // memory.copy dst src len
+                return Ok(false);
+            }
+            ExternKind::IntrinMemSet => {
+                if args.len() < 3 {
+                    return Err(unsupported_op("memory intrinsic arity mismatch"));
+                }
+                self.push_addr(args[0])?;
+                self.push_scalar(args[1])?;
+                self.push_addr(args[2])?;
+                misc(&mut self.code, 11, &[0]); // memory.fill dst val len
+                return Ok(false);
+            }
             _ => {}
         }
         let func_index = self
@@ -1201,7 +1227,11 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             ExternKind::CtxPop => runtime_base + runtime::IDX_CTX_POP as u32,
             ExternKind::CtxCur => runtime_base + runtime::IDX_CTX_CUR as u32,
             ExternKind::CtxDepth => runtime_base + runtime::IDX_CTX_DEPTH as u32,
-            ExternKind::TrapAt | ExternKind::TrapIf => u32::MAX,
+            ExternKind::TrapAt
+            | ExternKind::TrapIf
+            | ExternKind::IntrinMemCopy
+            | ExternKind::IntrinMemMove
+            | ExternKind::IntrinMemSet => u32::MAX,
             ExternKind::Stub => {
                 let f = next_stub;
                 next_stub += 1;

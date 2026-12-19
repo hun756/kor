@@ -1,20 +1,17 @@
 @profile(.native)
 module sim
 
-import sys.rt { kor_rt_alloc, kor_rt_ctx_cur }
+import sys.rt { kor_rt_alloc, kor_rt_free }
 import sys.simd { Simd }
 
 // Sprint 61 (v0.1.6) flagship: deterministic zero-copy particle simulation.
 // The hot `sim_step` proves at compile time (`forbids { Blocking, Unbounded,
 // Foreign }`) that it cannot allocate on the heap or call blocking/foreign
-// capabilities. State lives in one aligned raw allocation stored in an unused
-// KorContext channel slot (channel 15), and the render buffer is a flat
-// `[x0, y0, vx0, vy0, ...]` f32 array read directly by the browser's
-// `Float32Array(wasm.memory.buffer, ptr, count * 4)` view.
+// capabilities. State lives in one aligned raw allocation owned by the opaque
+// handle returned by `sim_create` and released by `sim_destroy`; the render
+// buffer is a flat `[x0, y0, vx0, vy0, ...]` f32 array read directly by the
+// browser's `Float32Array(wasm.memory.buffer, ptr, count * 4)` view.
 
-// Channel 15 is outside the std handler channels (Alloc=1, Fs=2, Diag=3,
-// Spawn=4) and survives across `sim_init` / `sim_step` calls without globals.
-meta const SIM_CTX_CHANNEL: u32 = 15
 meta const SIM_MAX_PARTICLES: u32 = 1024
 meta const SIM_GROUP: u32 = 4
 meta const SIM_HEADER_BYTES: usize = 16
@@ -43,8 +40,6 @@ struct Particle {
     vy: f32
 }
 
-raw @trust_effects() extern "C" func kor_rt_ctx_push_ptr(channel: u32, handle: u8*): u32
-
 func simNextState(state: u64): u64 => state +% SIM_SM_ADD
 
 func simMix(state: u64): u64 {
@@ -66,10 +61,15 @@ func simUnitFrom(mixed: u64): f32 {
     return halfToOne * 2.0 - 1.0
 }
 
-func simStatePtr(): u64 {
+func simPtrAddr(p: u8*): usize {
+    let q = p
     return raw {
-        kor_rt_ctx_cur(SIM_CTX_CHANNEL)
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q)))
     }
+}
+
+func simBaseOf(handle: usize): u8* => raw {
+    ptrFromAddr<u8>(handle)
 }
 
 func simCountOf(base: u8*): usize {
@@ -79,7 +79,7 @@ func simCountOf(base: u8*): usize {
 }
 
 @kabi
-export func sim_init(seed: u64, count: u32): u32 uses { Alloc.Heap } {
+export func sim_create(seed: u64, count: u32): usize uses { Alloc.Heap } {
     staticAssert(isPod<Particle>(), "Particle render layout must be Pod")
     let n = count
     if n > SIM_MAX_PARTICLES {
@@ -89,18 +89,11 @@ export func sim_init(seed: u64, count: u32): u32 uses { Alloc.Heap } {
     if n == 0 {
         return 0
     }
-    const existing = simStatePtr()
-    let base: u8* = raw {
-        ptrFromAddr<u8>(existing.toUsize())
+    const base: u8* = raw {
+        kor_rt_alloc(SIM_STATE_BYTES, 16)
     }
-    if existing == 0 {
-        const allocated = raw {
-            kor_rt_alloc(SIM_STATE_BYTES, 16)
-        }
-        const _ = raw {
-            kor_rt_ctx_push_ptr(SIM_CTX_CHANNEL, allocated)
-        }
-        base = allocated
+    if raw { ptrIsNull(base) } {
+        return 0
     }
     raw {
         ptrWrite(ptrCast<u32>(base), n)
@@ -137,47 +130,43 @@ export func sim_init(seed: u64, count: u32): u32 uses { Alloc.Heap } {
         }
         i += 1
     }
-    return n
+    return simPtrAddr(base)
 }
 
 @kabi
-export func sim_render_buf_ptr(): usize {
-    const existing = simStatePtr()
-    if existing == 0 {
-        return 0
+export func sim_destroy(handle: usize) {
+    if handle == 0 {
+        return
     }
-    const base = raw {
-        ptrFromAddr<u8>(existing.toUsize())
-    }
-    let p: u8* = raw {
-        ptrAdd(base, SIM_HEADER_BYTES)
-    }
-    return raw {
-        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout p)))
+    const base: u8* = simBaseOf(handle)
+    raw {
+        kor_rt_free(base, SIM_STATE_BYTES, 16)
     }
 }
 
 @kabi
-export func sim_count(): u32 {
-    const existing = simStatePtr()
-    if existing == 0 {
+export func sim_render_buf_ptr(handle: usize): usize {
+    if handle == 0 {
         return 0
     }
-    const base = raw {
-        ptrFromAddr<u8>(existing.toUsize())
+    return handle + SIM_HEADER_BYTES
+}
+
+@kabi
+export func sim_count(handle: usize): u32 {
+    if handle == 0 {
+        return 0
     }
+    const base: u8* = simBaseOf(handle)
     return simCountOf(base).toU32()
 }
 
 @kabi
-export func sim_step(dt: f32, ax: f32, ay: f32, attract: u32) forbids { Blocking, Unbounded, Foreign } {
-    const existing = simStatePtr()
-    if existing == 0 {
+export func sim_step(handle: usize, dt: f32, ax: f32, ay: f32, attract: u32) forbids { Blocking, Unbounded, Foreign } {
+    if handle == 0 {
         return
     }
-    const base = raw {
-        ptrFromAddr<u8>(existing.toUsize())
-    }
+    const base: u8* = simBaseOf(handle)
     const n = simCountOf(base)
     if n < SIM_GROUP.toUsize() {
         return
@@ -255,14 +244,11 @@ export func sim_step(dt: f32, ax: f32, ay: f32, attract: u32) forbids { Blocking
 }
 
 @kabi
-export func sim_checksum(): u64 {
-    const existing = simStatePtr()
-    if existing == 0 {
+export func sim_checksum(handle: usize): u64 {
+    if handle == 0 {
         return 0
     }
-    const base = raw {
-        ptrFromAddr<u8>(existing.toUsize())
-    }
+    const base: u8* = simBaseOf(handle)
     const n = simCountOf(base)
     const words = raw {
         ptrCast<u32>(ptrAdd(base, SIM_HEADER_BYTES))

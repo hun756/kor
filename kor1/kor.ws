@@ -1,11 +1,16 @@
 workspace "kor1" {
+    layer core {
+        modules = ["core.intrinsics"]
+        allow = []
+        ceilings = ["-Io", "-Fs"]
+    }
     layer sys {
         modules = ["sys.rt", "sys.fs", "sys.backend", "sys.sync", "sys.simd"]
         allow = []
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena", "std.context", "std.alloc", "std.list_sort", "std.slice", "std.deque", "std.flat_map", "std.frozen_map", "std.slot_map"]
-        allow = ["sys"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena", "std.context", "std.alloc", "std.list_sort", "std.slice", "std.deque", "std.flat_map", "std.frozen_map", "std.slot_map", "std.hash.blake3"]
+        allow = ["sys", "core"]
         ceilings = ["-Io"]
     }
     layer syntax {
@@ -24,7 +29,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sema {
-        modules = ["sema.diag", "sema.effects.mask", "sema.effects.capture", "sema.effects.graph", "sema.effects.gates", "sema.effects", "sema.assoc", "sema.ty", "sema.units", "sema.model", "sema.body", "sema.derive", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_ops", "sema.body_expr", "sema.call_check", "sema.body_walk", "sema.body_stmt", "sema.body_closure", "sema.scan", "sema.scan_spec", "sema.scan_decl", "sema.scan_meta", "sema.scan_types", "sema.scan_attrs", "sema.scan_extra", "sema.check", "sema.check_types", "sema.check_inherit", "sema.check_impl", "sema.check_extra", "sema.check_top", "sema.bctx", "sema.bctx_types", "sema.bctx_preds", "sema.bctx_walk"]
+        modules = ["sema.diag", "sema.effects.mask", "sema.effects.capture", "sema.effects.graph", "sema.effects.gates", "sema.effects", "sema.assoc", "sema.ty", "sema.units", "sema.model", "sema.body", "sema.derive", "sema.body_hook", "sema.body_base", "sema.effect_audit", "sema.body_ops", "sema.body_expr", "sema.call_check", "sema.body_walk", "sema.body_stmt", "sema.body_closure", "sema.scan", "sema.scan_spec", "sema.scan_decl", "sema.scan_meta", "sema.scan_types", "sema.scan_attrs", "sema.scan_extra", "sema.check", "sema.check_types", "sema.check_caps", "sema.check_inherit", "sema.check_impl", "sema.check_extra", "sema.check_top", "sema.bctx", "sema.bctx_types", "sema.bctx_preds", "sema.bctx_walk"]
         allow = ["std", "syntax", "hir", "ws"]
         ceilings = ["-Io", "-Fs"]
     }

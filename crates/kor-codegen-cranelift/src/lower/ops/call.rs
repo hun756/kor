@@ -1,10 +1,10 @@
 //! Direct and extern calls, traps, and aborts.
 
-use cranelift_codegen::ir::{InstBuilder, TrapCode, Value};
+use cranelift_codegen::ir::{InstBuilder, MemFlags, TrapCode, Value};
 use kor_kir::{KirLambdaId, KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
-use crate::lower::{FunctionLowerer, LoweredVal, NodeOutcome};
+use crate::lower::{FunctionLowerer, LoweredVal, MemIntrinsic, NodeOutcome, mem_intrinsic_of};
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn lower_call_family(
@@ -250,6 +250,9 @@ impl FunctionLowerer<'_, '_, '_> {
             .externs
             .get(callee)
             .ok_or_else(|| CodegenError::UnsupportedOp("unknown extern callee".into()))?;
+        if let Some(kind) = mem_intrinsic_of(&extern_func.name) {
+            return self.lower_mem_intrinsic(kind, args, results);
+        }
         let Some(KirType::FnSig {
             params,
             results: sig_results,
@@ -289,6 +292,112 @@ impl FunctionLowerer<'_, '_, '_> {
             return Err(CodegenError::UnsupportedOp(
                 "extern call result arity mismatch".into(),
             ));
+        }
+        Ok(NodeOutcome {
+            values,
+            terminated: false,
+        })
+    }
+
+    fn ptr_sized(&mut self, value: Value) -> Value {
+        let ty = self.builder.func.dfg.value_type(value);
+        if ty == self.pointer_type {
+            value
+        } else if ty.bits() < self.pointer_type.bits() {
+            self.builder.ins().uextend(self.pointer_type, value)
+        } else {
+            self.builder.ins().ireduce(self.pointer_type, value)
+        }
+    }
+
+    fn const_int_of(&self, value: KirValId) -> Option<i128> {
+        let producer = self.omega.values.get(value)?.producer?;
+        match &self.omega.nodes.get(producer)?.op {
+            KirOp::ConstInt { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn lower_mem_intrinsic(
+        &mut self,
+        kind: MemIntrinsic,
+        args: &[KirValId],
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        if args.len() != 4 {
+            return Err(CodegenError::UnsupportedOp(
+                "memory intrinsic expects 3 arguments and a state".into(),
+            ));
+        }
+        let dst = self.eval_operand(args[0])?;
+        let second = self.eval_operand(args[1])?;
+        let len = self.eval_operand(args[2])?;
+        let state = self.value(args[3])?;
+        let config = self.frontend_config;
+        let size = self.const_int_of(args[2]);
+        match kind {
+            MemIntrinsic::Copy => {
+                if size == Some(0) {
+                } else if let Some(n) = size.filter(|n| *n > 0 && *n <= 32) {
+                    self.builder.emit_small_memory_copy(
+                        config,
+                        dst,
+                        second,
+                        n as u64,
+                        1,
+                        1,
+                        true,
+                        MemFlags::new(),
+                    );
+                } else {
+                    let len_ptr = self.ptr_sized(len);
+                    self.builder.call_memcpy(config, dst, second, len_ptr);
+                }
+            }
+            MemIntrinsic::Move => {
+                if size == Some(0) {
+                } else if let Some(n) = size.filter(|n| *n > 0 && *n <= 32) {
+                    self.builder.emit_small_memory_copy(
+                        config,
+                        dst,
+                        second,
+                        n as u64,
+                        1,
+                        1,
+                        false,
+                        MemFlags::new(),
+                    );
+                } else {
+                    let len_ptr = self.ptr_sized(len);
+                    self.builder.call_memmove(config, dst, second, len_ptr);
+                }
+            }
+            MemIntrinsic::Set => {
+                let val = self.const_int_of(args[1]);
+                if size == Some(0) {
+                } else if let (Some(v), Some(n)) = (val, size.filter(|n| *n > 0 && *n <= 32)) {
+                    self.builder.emit_small_memset(
+                        config,
+                        dst,
+                        (v & 0xff) as u8,
+                        n as u64,
+                        1,
+                        MemFlags::new(),
+                    );
+                } else {
+                    let len_ptr = self.ptr_sized(len);
+                    self.builder.call_memset(config, dst, second, len_ptr);
+                }
+            }
+        }
+        let mut values = Vec::with_capacity(results.len());
+        for result in results {
+            let is_state = self
+                .omega
+                .value_type(*result)
+                .and_then(|ty| self.omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::State(_)));
+            values.push(if is_state { state } else { LoweredVal::Void });
         }
         Ok(NodeOutcome {
             values,

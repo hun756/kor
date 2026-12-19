@@ -267,6 +267,23 @@ pub(crate) fn declare_lambdas<M: Module>(
     })
 }
 
+/// Backend memory intrinsics recognized by their synthetic KIR extern names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemIntrinsic {
+    Copy,
+    Move,
+    Set,
+}
+
+pub(crate) fn mem_intrinsic_of(name: &str) -> Option<MemIntrinsic> {
+    match name {
+        "__kor_intrin_mem_copy" => Some(MemIntrinsic::Copy),
+        "__kor_intrin_mem_move" => Some(MemIntrinsic::Move),
+        "__kor_intrin_mem_set" => Some(MemIntrinsic::Set),
+        _ => None,
+    }
+}
+
 /// Immutable catalog shared by all lowering workers (Sprint 32A): function
 /// and data ids are allocated serially up front; workers import callees
 /// lazily into each `Function` directly from this table (replicating
@@ -275,6 +292,7 @@ pub(crate) fn declare_lambdas<M: Module>(
 pub(crate) struct LowerCatalog {
     func_ids: Vec<FuncId>,
     signatures: Vec<cranelift_codegen::ir::Signature>,
+    frontend_config: cranelift_codegen::isa::TargetFrontendConfig,
     extern_ids: Vec<FuncId>,
     extern_signatures: Vec<cranelift_codegen::ir::Signature>,
     data_ids: Vec<cranelift_module::DataId>,
@@ -316,6 +334,7 @@ fn lower_one(
             data_refs: HashMap::new(),
             sig_refs: HashMap::new(),
             tail_lambdas: &catalog.tail_set,
+            frontend_config: catalog.frontend_config,
             pointer_type: catalog.pointer_type,
             pointer_bits: catalog.pointer_bits,
             clif_types: &catalog.clif_types,
@@ -386,7 +405,8 @@ pub(crate) fn lower_module<M: Module>(
         ));
     }
     let call_conv = module.isa().default_call_conv();
-    let pointer_type = module.target_config().pointer_type();
+    let frontend_config = module.target_config();
+    let pointer_type = frontend_config.pointer_type();
     let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
     let mut extern_ids = Vec::with_capacity(omega.externs.len());
     let mut extern_signatures = Vec::with_capacity(omega.externs.len());
@@ -396,6 +416,20 @@ pub(crate) fn lower_module<M: Module>(
     let dummy_sig = cranelift_codegen::ir::Signature::new(call_conv);
     for (extern_id, extern_func) in omega.externs.iter() {
         let idx = extern_id.into_usize();
+        if mem_intrinsic_of(&extern_func.name).is_some() {
+            if dummy_extern.is_none() {
+                dummy_extern = Some(define_dummy_func(
+                    module,
+                    "__kor_intrinsic_dummy_9f3a",
+                    &dummy_sig,
+                )?);
+            }
+            if let Some(id) = dummy_extern {
+                extern_ids.push(id);
+            }
+            extern_signatures.push(dummy_sig.clone());
+            continue;
+        }
         if let Some(only_set) = extern_only
             && !only_set.contains(&idx)
         {
@@ -541,6 +575,7 @@ pub(crate) fn lower_module<M: Module>(
     let catalog = LowerCatalog {
         func_ids: func_ids.to_vec(),
         signatures: signatures.to_vec(),
+        frontend_config,
         extern_ids,
         extern_signatures,
         data_ids,
@@ -861,6 +896,7 @@ struct FunctionLowerer<'omega, 'func, 'builder> {
     data_refs: HashMap<KirDeltaId, GlobalValue>,
     sig_refs: HashMap<KirTypeId, SigRef>,
     tail_lambdas: &'omega std::collections::HashSet<usize>,
+    frontend_config: cranelift_codegen::isa::TargetFrontendConfig,
     pointer_type: Type,
     pointer_bits: u16,
     clif_types: &'omega HashMap<KirTypeId, Type>,

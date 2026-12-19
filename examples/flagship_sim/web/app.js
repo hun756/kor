@@ -18,6 +18,7 @@ const resetBtn = document.getElementById("reset-btn");
 const seedLabel = document.getElementById("seed-label");
 
 let exportsRef = null;
+let handle = null;
 let count = 0;
 let ptr = 0;
 let view = null;
@@ -51,20 +52,30 @@ function resizeCanvas() {
 }
 
 function updateChecksum() {
-  if (!exportsRef) {
+  if (!exportsRef || handle === null) {
     return;
   }
-  const value = BigInt.asUintN(64, exportsRef.sim_checksum());
+  const value = BigInt.asUintN(64, exportsRef.sim_checksum(handle));
   checksumEl.textContent = value.toString(16).padStart(16, "0");
 }
 
 function initialize(seedValue, countValue) {
-  const initialized = exportsRef.sim_init(seedValue, countValue);
-  if (initialized === 0) {
-    throw new Error(`sim_init rejected count ${countValue}`);
+  if (handle !== null) {
+    exportsRef.sim_destroy(handle);
+    handle = null;
   }
-  count = initialized;
-  ptr = Number(exportsRef.sim_render_buf_ptr());
+  const created = exportsRef.sim_create(seedValue, countValue);
+  if (created === 0 || created === 0n) {
+    throw new Error(`sim_create rejected count ${countValue}`);
+  }
+  handle = created;
+  count = Number(exportsRef.sim_count(handle));
+  if (count <= 0) {
+    exportsRef.sim_destroy(handle);
+    handle = null;
+    throw new Error(`sim_count returned ${count}`);
+  }
+  ptr = Number(exportsRef.sim_render_buf_ptr(handle));
   if (!Number.isSafeInteger(ptr) || ptr <= 0) {
     throw new Error("sim_render_buf_ptr returned an invalid address");
   }
@@ -126,13 +137,13 @@ function frame(now) {
   requestAnimationFrame(frame);
   const deltaMs = Math.max(0, now - lastFrame);
   lastFrame = now;
-  if (!exportsRef || !view) {
+  if (!exportsRef || handle === null || !view) {
     return;
   }
   if (!paused) {
     const dt = Math.min(MAX_DT, Math.max(MIN_DT, deltaMs / 1000));
     const started = performance.now();
-    exportsRef.sim_step(dt, attractX, attractY, pointerDown ? 1 : 0);
+    exportsRef.sim_step(handle, dt, attractX, attractY, pointerDown ? 1 : 0);
     const tick = performance.now() - started;
     tickAvg = tickAvg === 0 ? tick : tickAvg * 0.9 + tick * 0.1;
     tickEl.textContent = tickAvg < 10 ? tickAvg.toFixed(2) : tickAvg.toFixed(1);
@@ -192,10 +203,10 @@ pauseBtn.addEventListener("click", () => {
   pauseBtn.textContent = paused ? "Resume" : "Pause";
 });
 stepBtn.addEventListener("click", () => {
-  if (!exportsRef || !view) {
+  if (!exportsRef || handle === null || !view) {
     return;
   }
-  exportsRef.sim_step(1 / 60, attractX, attractY, pointerDown ? 1 : 0);
+  exportsRef.sim_step(handle, 1 / 60, attractX, attractY, pointerDown ? 1 : 0);
   updateChecksum();
   draw();
 });
