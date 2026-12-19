@@ -455,9 +455,8 @@ fn list_private_encapsulation_zero_legacy_and_no_raw_drain_guard() {
     );
     // 3. POD-copy and movable guards are present statically.
     assert!(
-        list_src
-            .contains("staticAssert(!needsDrop<T>(), \"extendSpare requires a POD element type\")"),
-        "extendSpare POD guard missing"
+        list_src.contains("staticAssert(isPod<T>(), \"extendSpare requires Pod elements\")"),
+        "extendSpare Pod guard missing"
     );
     assert!(
         list_src

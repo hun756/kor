@@ -177,7 +177,8 @@ impl HirLowerer<'_> {
         let name = self.name_of(decl.name());
         let visibility = visibility_of(decl.visibility());
         let methods = decl
-            .interface_methods()
+            .interface_members()
+            .filter_map(|member| member.interface_method())
             .map(|method| self.lower_interface_method(&method))
             .collect::<Vec<_>>();
         self.module.interfaces.alloc(HirInterfaceDecl {

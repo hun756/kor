@@ -1,7 +1,7 @@
 @profile(.native)
 module kir.drop
 
-import hir.types { HirItemKind, ISO_LOCK_SYM, MOD_ISOLATED, MOD_PINNED }
+import hir.types { HirItemKind, ISO_LOCK_SYM, LAYOUT_BITFIELD, LAYOUT_C_STAMPED, LAYOUT_OPTIMAL, LAYOUT_PACKED, MOD_ISOLATED, MOD_PINNED }
 import kir.ctx {
     EVal,
     LCtx,
@@ -90,10 +90,15 @@ import kir.types {
     KirModule,
     NONE_INDEX
 }
+import sema.model { SemaItem }
 import sema.ty {
     ARRAY_LEN_PARAM,
+    TY_ERROR,
     TY_NONE,
+    TY_UNKNOWN,
     TyId,
+    TyKind,
+    TyNode,
     namedTy
 }
 import std.interner { Interner }
@@ -142,7 +147,6 @@ export func needsDropTyId(inout m: KirModule, inout c: LCtx, inout interner: Int
     }
     return needsDropTyIdCore(inout m, inout c, inout interner, id, depth)
 }
-
 func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
     if id == TY_NONE || depth >= 8 {
         return false
@@ -250,7 +254,6 @@ func needsDropTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Intern
     }
     return false
 }
-
 // Sprint 59: compile-time shape predicates mirroring sema's
 // isPinnedTy/isLinearTy (bctx) and the decl twins in check_types.
 // Pinned: MOD_PINNED on the item, or any field recursively pinned.
@@ -271,7 +274,6 @@ export func isPinnedTyId(inout m: KirModule, inout c: LCtx, inout interner: Inte
     }
     return isPinnedTyIdCore(inout m, inout c, inout interner, id, depth)
 }
-
 func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
     if id == TY_NONE || depth >= 16 {
         return false
@@ -338,7 +340,6 @@ func isPinnedTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
     }
     return false
 }
-
 export func isLinearTyId(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
     if depth == 0 && c.types.activeSubst.len() == 0 && id < 0x20000000 {
         const dkey = 0xA0000000 | id
@@ -355,7 +356,6 @@ export func isLinearTyId(inout m: KirModule, inout c: LCtx, inout interner: Inte
     }
     return isLinearTyIdCore(inout m, inout c, inout interner, id, depth)
 }
-
 func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
     if id == TY_NONE || depth >= 16 {
         return false
@@ -422,7 +422,585 @@ func isLinearTyIdCore(inout m: KirModule, inout c: LCtx, inout interner: Interne
     }
     return false
 }
-
+// ---------------------------------------------------------------------------
+// Compile-time capability lattice for runtime intrinsic lowering
+// (`isTrivial<T>`, `isZeroable<T>`, `isPod<T>`, `hasPadding<T>`).
+// Mirrors sema.check_types' declaration-time predicates over the shared
+// sema item/field tables and TyPool.
+// ---------------------------------------------------------------------------
+struct KCapLayout {
+    size: u32
+    align: u32
+}
+func kcapAlignUp(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+func kcapFieldEnd(c: LCtx, it: SemaItem): usize {
+    const end = it.fieldStart + it.fieldCount
+    if end > c.module.sfields.len {
+        return c.module.sfields.len
+    }
+    return end
+}
+func kcapIsNumericKind(k: TyKind): bool => switch k {
+    .I8,
+    .I16,
+    .I32,
+    .I64,
+    .Isize,
+    .U8,
+    .U16,
+    .U32,
+    .U64,
+    .Usize,
+    .F32,
+    .F64 => true
+    _ => false
+}
+func kcapIsSimdApp(c: LCtx, n: TyNode): bool {
+    return n.kind == .GenericApp && c.module.simdItem != NO_ITEM && n.data == c.module.simdItem
+}
+func kcapSizeAlign(inout c: LCtx, id: TyId, subst: TyId[], depth: u32): KCapLayout uses { Alloc.Heap } {
+    if depth > 16 || id == TY_NONE || id == TY_UNKNOWN || id == TY_ERROR {
+        return KCapLayout { size: 0, align: 1 }
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            if subst[idx] == sub {
+                return KCapLayout { size: 0, align: 1 }
+            }
+            return kcapSizeAlign(inout c, subst[idx], subst, depth + 1)
+        }
+        return KCapLayout { size: 0, align: 1 }
+    }
+    if n.kind == .Bool || n.kind == .I8 || n.kind == .U8 {
+        return KCapLayout { size: 1, align: 1 }
+    }
+    if n.kind == .I16 || n.kind == .U16 {
+        return KCapLayout { size: 2, align: 2 }
+    }
+    if n.kind == .I32 || n.kind == .U32 || n.kind == .F32 {
+        return KCapLayout { size: 4, align: 4 }
+    }
+    if n.kind == .I64 || n.kind == .U64 || n.kind == .F64 || n.kind == .Isize || n.kind == .Usize || n.kind == .Ptr {
+        return KCapLayout { size: 8, align: 8 }
+    }
+    if n.kind == .Slice || n.kind == .Str {
+        return KCapLayout { size: 16, align: 8 }
+    }
+    if n.kind == .Option {
+        const il = kcapSizeAlign(inout c, n.inner, subst, depth + 1)
+        const payload = kcapAlignUp(1, il.align)
+        return KCapLayout { size: kcapAlignUp(payload + il.size, il.align), align: il.align }
+    }
+    if n.kind == .Array {
+        const il = kcapSizeAlign(inout c, n.inner, subst, depth + 1)
+        const len = if (n.data & ARRAY_LEN_PARAM) != 0 {
+            0
+        } else {
+            n.data
+        }
+        const align = if len == 0 {
+            1
+        } else {
+            il.align
+        }
+        return KCapLayout { size: il.size * len, align: align }
+    }
+    if n.kind == .GenericApp {
+        if kcapIsSimdApp(c, n) {
+            return KCapLayout { size: 16, align: 16 }
+        }
+        const cnt = c.types.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(c.types.pool.genericArgAt(sub, i))
+        }
+        return kcapItemLayout(inout c, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return kcapItemLayout(inout c, n.data, subst, depth + 1)
+    }
+    return KCapLayout { size: 0, align: 1 }
+}
+func kcapItemLayout(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32): KCapLayout uses { Alloc.Heap } {
+    if depth > 16 || itemIdx.toUsize() >= c.module.items.len {
+        return KCapLayout { size: 0, align: 1 }
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let hasPayload = false
+        for f in it.fieldStart..kcapFieldEnd(c, it) {
+            if c.module.sfields[f].nameSym == 0 {
+                hasPayload = true
+            }
+        }
+        if !hasPayload {
+            return KCapLayout { size: 1, align: 1 }
+        }
+        let offset: u32 = 1
+        let maxAlign: u32 = 1
+        for f in it.fieldStart..kcapFieldEnd(c, it) {
+            const fld = c.module.sfields[f]
+            if fld.nameSym != 0 {
+                continue
+            }
+            const fty = dropFieldTy(inout c, fld.tyId, subst)
+            const fl = kcapSizeAlign(inout c, fty, subst, depth + 1)
+            offset = kcapAlignUp(offset, fl.align) + fl.size
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        return KCapLayout { size: kcapAlignUp(offset, maxAlign), align: maxAlign }
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Class && it.kind != .LinearClass {
+        return KCapLayout { size: 0, align: 1 }
+    }
+    if it.layoutKind == LAYOUT_BITFIELD {
+        if it.bfBackingTy != TY_NONE {
+            return kcapSizeAlign(inout c, it.bfBackingTy, subst, depth + 1)
+        }
+        return KCapLayout { size: 4, align: 4 }
+    }
+    const fstart = it.fieldStart
+    const fend = kcapFieldEnd(c, it)
+    const count = fend - fstart
+    const optimal = it.layoutKind == LAYOUT_OPTIMAL
+    const packedL = it.layoutKind == LAYOUT_PACKED
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    if optimal && count > 0 && count <= 128 {
+        let order: u32[128] = [0; 128]
+        let aligns: u32[128] = [0; 128]
+        let sizes: u32[128] = [0; 128]
+        for i in 0..count {
+            order[i] = i.toU32()
+            const ft0 = dropFieldTy(inout c, c.module.sfields[fstart + i].tyId, subst)
+            const fl0 = kcapSizeAlign(inout c, ft0, subst, depth + 1)
+            aligns[i] = fl0.align
+            sizes[i] = fl0.size
+        }
+        for i in 1..count {
+            const key = order[i]
+            const ka = aligns[key.toUsize()]
+            const ks = sizes[key.toUsize()]
+            let j = i
+            while j > 0 {
+                const prev = order[j - 1]
+                const pa = aligns[prev.toUsize()]
+                const ps = sizes[prev.toUsize()]
+                const prevFirst = pa > ka || (pa == ka && (ps > ks || (ps == ks && prev < key)))
+                if prevFirst {
+                    break
+                }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        for p in 0..count {
+            const ft = dropFieldTy(inout c, c.module.sfields[fstart + order[p].toUsize()].tyId, subst)
+            const fl = kcapSizeAlign(inout c, ft, subst, depth + 1)
+            if !packedL {
+                offset = kcapAlignUp(offset, fl.align)
+            }
+            offset = offset + fl.size
+            if !packedL && fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+    } else {
+        for f in fstart..fend {
+            const ft = dropFieldTy(inout c, c.module.sfields[f].tyId, subst)
+            const fl = kcapSizeAlign(inout c, ft, subst, depth + 1)
+            if !packedL {
+                offset = kcapAlignUp(offset, fl.align)
+            }
+            offset = offset + fl.size
+            if !packedL && fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+    }
+    if !packedL && it.explicitAlign > maxAlign {
+        maxAlign = it.explicitAlign
+    }
+    if it.cacheAligned && maxAlign < 64 {
+        maxAlign = 64
+    }
+    return KCapLayout { size: kcapAlignUp(offset, maxAlign), align: maxAlign }
+}
+func kcapStructPadding(inout c: LCtx, itemIdx: u32, subst: TyId[]): u32 uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return 0
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind == .Enum || it.kind == .SealedStruct || it.layoutKind == LAYOUT_BITFIELD {
+        return 0
+    }
+    const lay = kcapItemLayout(inout c, itemIdx, subst, 0)
+    let sum: u32 = 0
+    for f in it.fieldStart..kcapFieldEnd(c, it) {
+        const ft = dropFieldTy(inout c, c.module.sfields[f].tyId, subst)
+        const fl = kcapSizeAlign(inout c, ft, subst, 1)
+        sum += fl.size
+    }
+    if lay.size > sum {
+        return lay.size - sum
+    }
+    return 0
+}
+func kcapTrivialSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if depth > 16 || id == TY_NONE || id == TY_UNKNOWN || id == TY_ERROR {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            if subst[idx] == sub {
+                return false
+            }
+            return kcapTrivialSub(inout c, inout interner, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Bool || kcapIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Ptr || n.kind == .Slice || n.kind == .Str || n.kind == .FnType {
+        return true
+    }
+    if n.kind == .Array || n.kind == .Option {
+        return kcapTrivialSub(inout c, inout interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        if kcapIsSimdApp(c, n) {
+            return true
+        }
+        const cnt = c.types.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(c.types.pool.genericArgAt(sub, i))
+        }
+        return kcapTrivialItem(inout c, inout interner, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return kcapTrivialItem(inout c, inout interner, n.data, subst, depth + 1)
+    }
+    return false
+}
+func kcapTrivialItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind == .Class || it.kind == .LinearClass {
+        return false
+    }
+    if (it.classMods & MOD_PINNED) != 0 {
+        return false
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .SealedStruct && it.kind != .Enum {
+        return false
+    }
+    if hasDropLikeKir(c, itemIdx, interner.intern("__destroy")) {
+        return false
+    }
+    for f in it.fieldStart..kcapFieldEnd(c, it) {
+        const fld = c.module.sfields[f]
+        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            continue
+        }
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        const fty = dropFieldTy(inout c, fld.tyId, subst)
+        if !kcapTrivialSub(inout c, inout interner, fty, subst, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+func kcapZeroableSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if !kcapTrivialSub(inout c, inout interner, id, subst, depth) {
+        return false
+    }
+    if depth > 16 {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            if subst[idx] == sub {
+                return false
+            }
+            return kcapZeroableSub(inout c, inout interner, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Bool || kcapIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Array {
+        return kcapZeroableSub(inout c, inout interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .Option {
+        return kcapTrivialSub(inout c, inout interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        if kcapIsSimdApp(c, n) {
+            return true
+        }
+        const cnt = c.types.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(c.types.pool.genericArgAt(sub, i))
+        }
+        return kcapZeroableItem(inout c, inout interner, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return kcapZeroableItem(inout c, inout interner, n.data, subst, depth + 1)
+    }
+    return false
+}
+func kcapZeroableItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind == .Class || it.kind == .LinearClass || it.kind == .Interface || it.kind == .Mixin {
+        return false
+    }
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let foundZero = false
+        let inZero = false
+        for f in it.fieldStart..kcapFieldEnd(c, it) {
+            const fld = c.module.sfields[f]
+            if fld.nameSym != 0 {
+                if fld.bitOffset == 1 {
+                    foundZero = true
+                    inZero = true
+                } else {
+                    inZero = false
+                }
+            } else if inZero && fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {
+                const fty = dropFieldTy(inout c, fld.tyId, subst)
+                if !kcapZeroableSub(inout c, inout interner, fty, subst, depth + 1) {
+                    return false
+                }
+            }
+        }
+        return foundZero
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct {
+        return false
+    }
+    for f in it.fieldStart..kcapFieldEnd(c, it) {
+        const fld = c.module.sfields[f]
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        const fty = dropFieldTy(inout c, fld.tyId, subst)
+        if !kcapZeroableSub(inout c, inout interner, fty, subst, depth + 1) {
+            return false
+        }
+    }
+    return true
+}
+func kcapPodSub(inout c: LCtx, inout interner: Interner, id: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if !kcapZeroableSub(inout c, inout interner, id, subst, depth) {
+        return false
+    }
+    if depth > 16 {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            if subst[idx] == sub {
+                return false
+            }
+            return kcapPodSub(inout c, inout interner, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Bool {
+        return false
+    }
+    if kcapIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Array {
+        return kcapPodSub(inout c, inout interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        if kcapIsSimdApp(c, n) {
+            if c.types.pool.genericArgCount(sub) < 1 {
+                return false
+            }
+            const elem = c.types.pool.genericArgAt(sub, 0)
+            const en = c.types.pool.get(elem)
+            return kcapIsNumericKind(en.kind) || en.kind == .Bool
+        }
+        const cnt = c.types.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(c.types.pool.genericArgAt(sub, i))
+        }
+        return kcapPodItem(inout c, inout interner, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate {
+        return kcapPodItem(inout c, inout interner, n.data, subst, depth + 1)
+    }
+    return false
+}
+func kcapPodItem(inout c: LCtx, inout interner: Interner, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind != .Struct {
+        return false
+    }
+    if it.layoutKind != LAYOUT_C_STAMPED {
+        return false
+    }
+    for f in it.fieldStart..kcapFieldEnd(c, it) {
+        const fld = c.module.sfields[f]
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            return false
+        }
+        const fty = dropFieldTy(inout c, fld.tyId, subst)
+        if !kcapPodSub(inout c, inout interner, fty, subst, depth + 1) {
+            return false
+        }
+    }
+    return kcapStructPadding(inout c, itemIdx, subst) == 0
+}
+func kcapHasPaddingSub(inout c: LCtx, id: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if depth > 16 || id == TY_NONE || id == TY_UNKNOWN || id == TY_ERROR {
+        return false
+    }
+    const sub = applySubst(inout c, id)
+    const n = c.types.pool.get(sub)
+    if n.kind == .TypeParam {
+        const idx = n.data.toUsize()
+        if idx < subst.len {
+            if subst[idx] == sub {
+                return false
+            }
+            return kcapHasPaddingSub(inout c, subst[idx], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Array {
+        return kcapHasPaddingSub(inout c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .Option {
+        const il = kcapSizeAlign(inout c, n.inner, subst, depth + 1)
+        return kcapAlignUp(1, il.align) + il.size != il.size + 1 || kcapHasPaddingSub(inout c, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        if kcapIsSimdApp(c, n) {
+            return false
+        }
+        const cnt = c.types.pool.genericArgCount(sub)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(c.types.pool.genericArgAt(sub, i))
+        }
+        return kcapItemHasPadding(inout c, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return kcapItemHasPadding(inout c, n.data, subst, depth + 1)
+    }
+    return false
+}
+func kcapItemHasPadding(inout c: LCtx, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= c.module.items.len {
+        return false
+    }
+    const it = c.module.items[itemIdx.toUsize()]
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Enum && it.kind != .SealedStruct {
+        return false
+    }
+    if it.kind == .Struct || it.kind == .ViewStruct {
+        if kcapStructPadding(inout c, itemIdx, subst) > 0 {
+            return true
+        }
+    }
+    for f in it.fieldStart..kcapFieldEnd(c, it) {
+        const fld = c.module.sfields[f]
+        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            continue
+        }
+        if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE {
+            const fty = dropFieldTy(inout c, fld.tyId, subst)
+            if kcapHasPaddingSub(inout c, fty, subst, depth + 1) {
+                return true
+            }
+        }
+    }
+    return false
+}
+export func capTrivialTyId(inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return kcapTrivialSub(inout c, inout interner, id, empty.asSlice(), depth)
+}
+export func capZeroableTyId(inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return kcapZeroableSub(inout c, inout interner, id, empty.asSlice(), depth)
+}
+export func capPodTyId(inout c: LCtx, inout interner: Interner, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return kcapPodSub(inout c, inout interner, id, empty.asSlice(), depth)
+}
+export func capHasPaddingTyId(inout c: LCtx, id: TyId, depth: u32): bool uses { Alloc.Heap } {
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    return kcapHasPaddingSub(inout c, id, empty.asSlice(), depth)
+}
 export func ownedPush(inout m: KirModule, inout c: LCtx, slot: u32, ty: TyId) uses { Alloc.Heap } {
     const flag = allocSlotIdx(inout m, inout c, 0, boolOf(c))
     storeSlotIdx(inout m, inout c, flag, constBool(inout m, inout c, true))
@@ -434,7 +1012,6 @@ export func ownedPush(inout m: KirModule, inout c: LCtx, slot: u32, ty: TyId) us
     listPut(inout c.owned.ownedLoop, c.owned.ownedCount, loopTop(c))
     c.owned.ownedCount += 1
 }
-
 export func ownedEntryForSlot(c: LCtx, slot: u32): u32 {
     let i = c.owned.ownedCount
     while i > 0 {
@@ -445,7 +1022,6 @@ export func ownedEntryForSlot(c: LCtx, slot: u32): u32 {
     }
     return c.owned.ownedCount
 }
-
 export func ownedEntryForPtr(c: LCtx, ptr: u32): u32 {
     if ptr == NO_VAL {
         return c.owned.ownedCount
@@ -460,7 +1036,6 @@ export func ownedEntryForPtr(c: LCtx, ptr: u32): u32 {
     }
     return c.owned.ownedCount
 }
-
 // True when `e` denotes a borrowed place — a field/elem projection of some
 // other object, or a parameter alias whose slot is not itself the registered
 // owner. Copying such a place into a fresh local produces a second struct
@@ -489,7 +1064,6 @@ export func initPlaceIsBorrowed(inout m: KirModule, inout c: LCtx, e: EVal): boo
     const op = nodes[prod.toUsize()].op
     return op == KOP_FIELD_PTR || op == KOP_ELEM_PTR || op == KOP_VARIANT_FIELD_PTR
 }
-
 export func ownedDisarmSym(inout m: KirModule, inout c: LCtx, sym: u32) uses { Alloc.Heap } {
     if sym == 0 {
         return
@@ -510,7 +1084,6 @@ export func ownedDisarmSym(inout m: KirModule, inout c: LCtx, sym: u32) uses { A
         listPut(inout c.owned.ownedState, at, 2)
     }
 }
-
 // Sprint 41: kor_rt_mutex_free emission for isolated-class drops.
 // Mirrors kir.ctrl's syncExternIdx/emitSyncMutexCall registration
 // (kir.drop cannot import kir.ctrl without a cycle).
@@ -554,14 +1127,12 @@ func emitIsoMutexFree(
     const sig = externSigOf(m, idx)
     const _rv = callExtern(inout m, inout c, idx, args.asSlice(), sig)
 }
-
 func dropFieldTy(inout c: LCtx, declTy: TyId, subst: TyId[]): TyId uses { Alloc.Heap } {
     if subst.len == 0 {
         return declTy
     }
     return substTy(declTy, subst, inout c.types.pool)
 }
-
 func emitDropMethod(
     inout m: KirModule,
     inout c: LCtx,
@@ -603,7 +1174,6 @@ func emitDropMethod(
     const node = callRet(inout m, inout c, lam, vals.asSlice(), voidOf(c))
     c.flow.state = valOf(inout m, node, 1)
 }
-
 func inlinePolyImplMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
     let any = false
     for i in 0..c.module.items.len {
@@ -617,7 +1187,6 @@ func inlinePolyImplMatches(c: LCtx, concreteItem: u32, ifaceItem: u32): bool {
     }
     return any
 }
-
 export func emitInlinePolyDropFrom(
     inout m: KirModule,
     inout c: LCtx,
@@ -689,7 +1258,6 @@ export func emitInlinePolyDropFrom(
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
     c.flow.state = valOf(inout m, g, 1)
 }
-
 // Sprint 52: drop every element of a contiguous `PolyList<T>` slot array
 // LIFO through the synthesized inline-poly destroy gamma chain, then zero
 // the count. The class __destroy hook that follows frees a heap-grown buffer
@@ -796,7 +1364,6 @@ export func emitPolyListDropElements(
     const zeroC = coerce(inout m, inout c, valE(ut, constInt(inout m, inout c, ut, 0, 0)), countFTy)
     memStore(inout m, inout c, countFp, zeroC)
 }
-
 // LIFO recursive destruction: the user drop first (fields still live), then
 // owned fields in reverse declaration order.
 export func emitDropValue(
@@ -1050,7 +1617,6 @@ export func emitDropValue(
         }
     }
 }
-
 func emitSealedDrop(
     inout m: KirModule,
     inout c: LCtx,
@@ -1089,7 +1655,6 @@ func emitSealedDrop(
         depth
     )
 }
-
 // Drops only the active variant's RAII payloads: a chain of gammaVoid
 // branches on the tag, one per variant that carries a needs-drop payload.
 // Variants without one emit nothing.
@@ -1196,7 +1761,6 @@ func emitSealedFrom(
     const g = gammaVoid(inout m, inout c, cond, st0, thenReg, elseReg)
     c.flow.state = valOf(inout m, g, 1)
 }
-
 func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
     const it = c.module.items[itemIdx.toUsize()]
     const end = it.fieldStart + it.fieldCount
@@ -1206,7 +1770,6 @@ func fieldSpanEnd(c: LCtx, itemIdx: u32): usize {
         end
     }
 }
-
 func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
     const it = c.module.items[itemIdx.toUsize()]
     let seen: u32 = 0
@@ -1233,7 +1796,6 @@ func payloadSemaTy(c: LCtx, itemIdx: u32, vi: u32, pi: u32): TyId {
     }
     return TY_NONE
 }
-
 export func emitConditionalDrop(
     inout m: KirModule,
     inout c: LCtx,
@@ -1293,7 +1855,6 @@ export func emitConditionalDrop(
     const g = gammaVoid(inout m, inout c, on, st0, thenReg, elseReg)
     c.flow.state = valOf(inout m, g, 1)
 }
-
 export func emitOwnedDropsFrom(
     inout m: KirModule,
     inout c: LCtx,
@@ -1313,7 +1874,6 @@ export func emitOwnedDropsFrom(
         listPut(inout c.owned.ownedState, i, 2)
     }
 }
-
 // Stores false to the drop flags of entries [from, ownedCount) in the
 // current region. Guard Gammas (per-statement `!retFlag/!brkFlag` gates,
 // loop-condition and if-else branches) lower their then-branch first; an
@@ -1340,7 +1900,6 @@ export func emitOwnedFlagInitFalse(
         oi += 1
     }
 }
-
 export func emitOwnedDropsAboveLoop(
     inout m: KirModule,
     inout c: LCtx,
@@ -1367,13 +1926,11 @@ export func emitOwnedDropsAboveLoop(
         }
     }
 }
-
 export func ownedStateSet(inout c: LCtx, idx: u32, state: u32) uses { Alloc.Heap } {
     if idx < c.owned.ownedCount {
         listPut(inout c.owned.ownedState, idx, state)
     }
 }
-
 export func ownedStateSnapshot(inout c: LCtx): List<u32> uses { Alloc.Heap } {
     let snap = List<u32>.withCapacity(c.owned.ownedCount.toUsize())
     let i: u32 = 0
@@ -1383,7 +1940,6 @@ export func ownedStateSnapshot(inout c: LCtx): List<u32> uses { Alloc.Heap } {
     }
     return move snap
 }
-
 // Restores the prefix [0, snapshot.len) of the live state vector. Entries
 // pushed after the snapshot keep their current state.
 export func ownedStateRestorePrefix(inout c: LCtx, snap: List<u32>) uses { Alloc.Heap } {
@@ -1394,7 +1950,6 @@ export func ownedStateRestorePrefix(inout c: LCtx, snap: List<u32>) uses { Alloc
         i += 1
     }
 }
-
 // Joins the live state vector with a snapshot taken on a sibling path:
 // an entry keeps its provable state only when both paths agree, otherwise
 // it degrades to unknown (0). Entries missing from the snapshot are
@@ -1414,7 +1969,6 @@ export func ownedStateJoinSnap(inout c: LCtx, snap: List<u32>) uses { Alloc.Heap
         i += 1
     }
 }
-
 // Conservative fallback for gamma constructs without join wiring: every
 // entry becomes unknown, so drops take the conditional path again.
 export func ownedStateDegradeAll(inout c: LCtx) uses { Alloc.Heap } {

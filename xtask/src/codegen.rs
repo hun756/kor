@@ -289,7 +289,7 @@ summary = "BiDi controls are forbidden."
     fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 72);
+        assert_eq!(registry.diag.len(), 73);
         assert!(
             registry
                 .diag
@@ -813,6 +813,14 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "StructPattern",
     "StructPatField",
     "Missing",
+    "TypeBound",
+    "AssocBoundArg",
+    "AssocEqArg",
+    "AssociatedDecl",
+    "ConstraintAtom",
+    "ConstraintExpr",
+    "FnType",
+    "ErrorUnion",
 ];
 
 const KOR1_KEYWORDS: &[&str] = &[

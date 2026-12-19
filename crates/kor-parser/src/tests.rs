@@ -630,7 +630,13 @@ fn interface_and_generic_declarations_parse_losslessly() {
         .items()
         .find_map(|item| item.interface_decl())
         .unwrap();
-    assert_eq!(interface.interface_methods().count(), 1);
+    assert_eq!(
+        interface
+            .interface_members()
+            .filter_map(|member| member.interface_method())
+            .count(),
+        1
+    );
     let decl = source_file
         .items()
         .find_map(|item| item.struct_decl())
@@ -1367,7 +1373,8 @@ fn effect_clause_and_unary_bang_coexist_in_extern_and_interface_signatures() {
         .items()
         .find_map(|item| item.interface_decl())
         .unwrap()
-        .interface_methods()
+        .interface_members()
+        .filter_map(|member| member.interface_method())
         .next()
         .unwrap();
     assert_eq!(

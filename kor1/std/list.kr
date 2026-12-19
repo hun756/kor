@@ -24,6 +24,13 @@ import std.alloc {
 import std.list_sort { sortList, sortListPoly, ICmp }
 import std.slice { UninitArray }
 
+// Local declarations keep predicate names resolvable while the previous
+// seed compiler compiles this module; the compiler's KIR lowers the names as
+// capability intrinsics.
+func isTrivial<T>(): bool => false
+func isPod<T>(): bool => false
+func isZeroable<T>(): bool => false
+
 // Sprint 58 (v0.1.3): production List rebuilt on the shared checked
 // allocator policy (std.alloc). Invariants: an empty or zero-sized
 // element list carries a non-null aligned sentinel pointer (never
@@ -64,20 +71,6 @@ export func dropRange<T>(ptr: T*, n: usize) {
             dropInPlace<T>(ptrAdd(ptr, i))
         }
     }
-}
-
-// The uninitialised tail of a list: `ptr` is writable spare capacity
-// and `len` its element count. Fill it with raw writes, then publish
-// the written prefix with `List.assumeInitAdvance`.
-export struct UninitSlice<T> {
-    private buf: T*
-    private n: usize
-
-    @inline(.always)
-    export func ptr(): T* => this.buf
-
-    @inline(.always)
-    export func len(): usize => this.n
 }
 
 // Ownership bundle returned by `List.intoRawParts`.
@@ -534,6 +527,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
     }
 
     export inout func tryAppendSlice(src: T[]) ! AllocErr uses { Alloc.Heap } {
+        staticAssert(isTrivial<T>(), "appendSlice requires Trivial elements")
         const n: usize = src.len
         if n == 0 {
             return
@@ -632,7 +626,7 @@ export class List<T, A: IAllocator = HeapAlloc> {
     }
 
     @inline(.always)
-    export func spareCapacity(): UninitSlice<T> => UninitSlice<T> { buf: raw { ptrAdd(this.ptr, this.count) }, n: this.cap - this.count }
+    export func spareCapacity(): UninitSlice<T> => UninitSlice<T> { buf: raw { ptrAdd(this.ptr, this.count) }, n: this.cap - this.count, fill: raw { ptrNull<usize>() } }
 
     export inout func assumeInitAdvance(n: usize) {
         if n > this.cap - this.count {
@@ -678,13 +672,26 @@ export class List<T, A: IAllocator = HeapAlloc> {
     // capacity as needed. Internal zeroing primitive: slots are
     // overwritten bit-wise without element destruction.
     export inout func fillBytes(n: usize, byte: u8) uses { Alloc.Heap } {
-        staticAssert(!needsDrop<T>() && !isLinear<T>() && !isPinned<T>(), "fillBytes requires trivial elements")
+        staticAssert(isPod<T>(), "fillBytes requires Pod elements")
         if n > this.cap {
             this.tryGrowExact(n) catch (e) => trapAllocErr(e)
         }
         if n > 0 {
             raw {
                 kor_rt_memset(raw { ptrCast<u8>(this.ptr) }, byte.toI32(), n * sizeOf<T>())
+            }
+        }
+        this.count = n
+    }
+
+    export inout func fillZeroed(n: usize) uses { Alloc.Heap } {
+        staticAssert(isZeroable<T>(), "fillZeroed requires Zeroable elements")
+        if n > this.cap {
+            this.tryGrowExact(n) catch (e) => trapAllocErr(e)
+        }
+        if n > 0 {
+            raw {
+                kor_rt_memset(raw { ptrCast<u8>(this.ptr) }, 0, n * sizeOf<T>())
             }
         }
         this.count = n
@@ -840,8 +847,54 @@ export class List<T, A: IAllocator = HeapAlloc> {
     // POD elements only (`!needsDrop<T>()` enforced statically);
     // owning element types must use `appendSlice`/`push` instead.
     export inout func extendSpare(src: T[]) uses { Alloc.Heap } {
-        staticAssert(!needsDrop<T>(), "extendSpare requires a POD element type")
+        staticAssert(isPod<T>(), "extendSpare requires Pod elements")
         this.extendSpareUnchecked(src)
+    }
+
+    export inout func extendSpareZeroed(n: usize, writer: fn(T[]): usize): usize uses { Alloc.Heap } {
+        staticAssert(isZeroable<T>(), "extendSpareZeroed requires Zeroable elements")
+        if n == 0 {
+            return 0
+        }
+        this.tryGrowToNeed(this.count + n) catch (e) => trapAllocErr(e)
+        const slotPtr = raw {
+            ptrAdd(this.ptr, this.count)
+        }
+        raw {
+            kor_rt_memset(raw { ptrCast<u8>(slotPtr) }, 0, n * sizeOf<T>())
+        }
+        let spare: T[] = raw {
+            ptrSlice<T>(slotPtr, n)
+        }
+        let used = writer(spare)
+        if used > n {
+            trapBounds()
+        }
+        this.count += used
+        return used
+    }
+
+    export inout func extendSpareUninit(n: usize, writer: fn(UninitSlice<T>): void): usize uses { Alloc.Heap } {
+        staticAssert(!isPinned<T>() && !isLinear<T>(), "extendSpareUninit requires Movable + Droppable elements")
+        if n == 0 {
+            return 0
+        }
+        this.tryGrowToNeed(this.count + n) catch (e) => trapAllocErr(e)
+        let written: usize = 0
+        let fillPtr: usize* = raw {
+            ptrAddrOf(inout written)
+        }
+        const slot = UninitSlice<T> {
+            buf: raw { ptrAdd(this.ptr, this.count) },
+            n: n,
+            fill: fillPtr
+        }
+        writer(slot)
+        if written > n {
+            trapBounds()
+        }
+        this.count += written
+        return written
     }
 
     // Bitwise spare-capacity append without the POD gate, for
@@ -880,6 +933,57 @@ export class List<T, A: IAllocator = HeapAlloc> {
     }
 }
 
+// The uninitialised tail of a list: `buf` is writable spare capacity
+// and `n` its element count. `write`/`push` advance the guard's
+// initialized-prefix counter whose pointer is held in `fill`.
+export struct UninitSlice<T> {
+    private buf: T*
+    private n: usize
+    private fill: usize*
+
+    @inline(.always)
+    export func ptr(): T* => this.buf
+
+    @inline(.always)
+    export func len(): usize => this.n
+
+    export func initialized(): usize {
+        if raw { ptrIsNull(this.fill) } {
+            return 0
+        }
+        return raw { ptrRead(this.fill) }
+    }
+
+    // Write-only cursor: writes must advance sequentially from 0 so the
+    // guard's initialized prefix counter stays exact for LIFO unwind.
+    export func write(idx: usize, move val: T) {
+        if idx >= this.n || idx != this.initialized() {
+            trapBounds()
+        }
+        raw {
+            ptrWrite(ptrAdd(this.buf, idx), move val)
+        }
+        if !raw { ptrIsNull(this.fill) } {
+            const cur = raw { ptrRead(this.fill) }
+            raw { ptrWrite(this.fill, cur + 1) }
+        }
+    }
+
+    export func push(move val: T): bool {
+        if raw { ptrIsNull(this.fill) } {
+            return false
+        }
+        const cur: usize = raw { ptrRead(this.fill) }
+        if cur >= this.n {
+            return false
+        }
+        this.write(cur, move val)
+        return true
+    }
+}
+
+export type InitSlice<T> = UninitSlice<T>
+
 // Sprint 59: allocator-specialized list aliases. The layouts are
 // locked by the allocator handle sizes: HeapList 24 B (0 B handle),
 // ArenaList 32 B (8 B state pointer), AnyList/AnyFrameList 40 B
@@ -893,8 +997,38 @@ export type AnyFrameList<T> = List<T, AnyFrameAlloc>
 // free-generic instantiation (method asserts do not record
 // cross-module instantiations reliably yet).
 export func extendSpareList<T, A: IAllocator>(inout xs: List<T, A>, src: T[]) uses { Alloc.Heap } {
-    staticAssert(!needsDrop<T>(), "extendSpare requires a POD element type")
+    staticAssert(isPod<T>(), "extendSpare requires Pod elements")
     xs.extendSpareUnchecked(src)
+}
+
+export func fillBytes<T: Pod>(inout xs: List<T>, n: usize, byte: u8) uses { Alloc.Heap } {
+    xs.fillBytes(n, byte)
+}
+
+export func fillZeroed<T: Zeroable>(inout xs: List<T>, n: usize) uses { Alloc.Heap } {
+    xs.fillZeroed(n)
+}
+
+export func extendSpare<T: Pod>(inout xs: List<T>, src: T[]) uses { Alloc.Heap } {
+    xs.extendSpare(src)
+}
+
+export func extendSpareZeroed<T: Zeroable>(inout xs: List<T>, n: usize, writer: fn(T[]): usize): usize uses { Alloc.Heap } {
+    return xs.extendSpareZeroed(n, writer)
+}
+
+export func extendSpareUninit<T: Movable + Droppable>(inout xs: List<T>, n: usize, writer: fn(UninitSlice<T>): void): usize uses { Alloc.Heap } {
+    return xs.extendSpareUninit(n, writer)
+}
+
+export func withArenaAlloc<R>(inout arena: Arena, op: fn(ArenaAlloc): R): R {
+    const alloc = ArenaAlloc.from(inout arena)
+    return op(alloc)
+}
+
+export func withArenaList<T, R>(inout arena: Arena, cap: usize, op: fn(List<T, ArenaAlloc>): R): R uses { Alloc.Heap, Alloc.Frame } {
+    const xs = List<T, ArenaAlloc>.withCapacityUsing(cap, ArenaAlloc.from(inout arena))
+    return op(xs)
 }
 
 // Callback operations live in free functions rather than generic

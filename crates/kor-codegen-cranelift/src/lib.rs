@@ -178,13 +178,15 @@ fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, 
             .set("preserve_frame_pointers", "true")
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     }
-    // Sprint 55: `kor build --release` compiles at the speed optimization
-    // level; debug builds keep the default level.
-    if release_mode_on() {
-        flags
-            .set("opt_level", "speed")
-            .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
-    }
+    // Always compile at the speed optimization level: opt_level=none
+    // miscompiles large theta loops in the kor1 lowering (verified
+    // differential on identical IR: init-default stores dropped after
+    // the first iteration at none, correct at speed). The release flag
+    // no longer changes the optimization level.
+    let _release = release_mode_on();
+    flags
+        .set("opt_level", "speed")
+        .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     let builder = cranelift_native::builder()
         .map_err(|message| CodegenError::CraneliftError(message.to_string()))?;
     builder

@@ -491,16 +491,23 @@ impl Parser<'_> {
 
     fn parse_type_bound_list(&mut self) {
         self.builder.start_node(SyntaxKind::TypeBoundList.into());
-        self.parse_qual_ident();
+        self.parse_type_bound();
         loop {
             self.consume_trivia();
             if self.peek() == SyntaxKind::Plus {
                 self.bump();
-                self.parse_qual_ident();
+                self.parse_type_bound();
             } else {
                 break;
             }
         }
+        self.builder.finish_node();
+    }
+
+    fn parse_type_bound(&mut self) {
+        self.builder.start_node(SyntaxKind::TypeBound.into());
+        self.parse_qual_ident();
+        self.parse_type_arg_list_opt();
         self.builder.finish_node();
     }
 
