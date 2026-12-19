@@ -81,13 +81,13 @@ import kir.types {
 import sema.derive { JSON_SKIP_IF_NULL }
 import sema.ty { TY_NONE, TyKind }
 import std.interner { Interner }
-import std.list { List }
+import std.list { List, SmallList }
 import std.str { Str }
 import syntax.ast { argNameSymOf, argValueOf }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 import hir.types { Visibility }
-import kir.ctrl_00 { CallArgSlot, fieldIndexOfStructTy, storePolyFat }
+import kir.ctrl_00 { fieldIndexOfStructTy, storePolyFat }
 import kir.ctrl_01 { buildLensChainTyKir }
 import kir.ctrl_02 {
     defaultValueForParam,
@@ -108,8 +108,8 @@ export func collectArgsCountedNode(
     item: u32,
     monoMIdx: u32,
     argListId: u32,
-    inout vals: List<u32>,
-    inout argTys: List<u32>,
+    inout vals: SmallList<u32, 8>,
+    inout argTys: SmallList<u32, 8>,
     inout argCount: usize, mv: ModView, inout hook: poly<LowerHook>) uses { Alloc.Heap } {
     let itemIdx = item.toUsize()
     if itemIdx >= c.module.items.len {
@@ -141,115 +141,84 @@ export func collectArgsCountedNode(
         }
     }
     if !hasNamedArg {
-        let slots = List<CallArgSlot>.withCapacity(pCount)
-        defer {
-            (move slots).free()
-        }
-        for sj in 0..pCount {
-            slots.push(CallArgSlot {
-                    hintTy: NO_TY,
-                    hintSema: TY_NONE,
-                    filled: 0,
-                    val: badE()
-                })
-        }
-        if argListId != NO_NODE {
-            let argChild = firstChildOf(mv.nodes, argListId)
-            let ai: usize = 0
-            while argChild != NO_NODE {
-                if ai < pCount {
-                    const argNodeId = argValueOf(mv.nodes, argChild)
-                    let pj = ai
-                    let hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, pj)
-                    let hintSema = paramSemaTyForCall(inout c, item, monoMIdx, pj)
-                    let declParamTy = c.module.sparams[it.paramStart + pj].tyId
-                    let argKind2 = mv.nodes[argNodeId.toUsize()].kind
-                    let slot = slots.asSlice()[pj]
-                    slot.filled = 1
-                    slot.hintTy = hintTy
-                    slot.hintSema = hintSema
-                    if c.types.pool.get(declParamTy).kind == TyKind.FieldLens || argKind2 == NodeKind.LensExpr {
-                        let chainTy2: u32 = TY_NONE
-                        if argKind2 == NodeKind.LensExpr {
-                            chainTy2 = buildLensChainTyKir(inout c, argNodeId, mv)
-                        } else if argKind2 == NodeKind.IdentExpr {
-                            let tk2 = mv.toks[mv.nodes[argNodeId.toUsize()].firstTok]
-                            chainTy2 = lookupLensBinding(c, lensCurKey(c), tk2.sym)
-                            if chainTy2 == TY_NONE {
-                                chainTy2 = lookupLensBinding(c, c.slots.curItem, tk2.sym)
-                            }
-                        }
-                        if chainTy2 != TY_NONE {
-                            recordLensBinding(
-                                inout c,
-                                lensBindKeyOf(c, item, monoMIdx),
-                                c.module.sparams[it.paramStart + pj].nameSym,
-                                chainTy2)
-                        }
-                        slot.val = valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0))
-                        const _s1 = slots.set(pj, slot)
-                    } else {
-                        let savedHint = c.flow.declHint
-                        if enumItemOfTy(c, hintSema) != NO_ITEM {
-                            c.flow.declHint = hintSema
-                        }
-                        let a = hook.expr(
-                            inout m,
-                            inout c,
-                            inout interner,
-                            argNodeId,
-                            hintTy,
-                            true, mv, inout hook)
-                        c.flow.declHint = savedHint
-                        slot.val = a
-                        const _s2 = slots.set(pj, slot)
-                        if paramIsMove(c, item, pj) {
-                            ownedDisarmSym(inout m, inout c, a.sym)
-                        }
-                    }
-                }
-                ai += 1
-                argChild = nextSiblingOf(mv.nodes, argChild)
-            }
+        let argChild = if argListId != NO_NODE {
+            firstChildOf(mv.nodes, argListId)
+        } else {
+            NO_NODE
         }
         for j in 0..pCount {
-            let slotJ = slots.asSlice()[j]
-            let filledJ = slotJ.filled != 0
-            let hintTy: u32 = if filledJ {
-                slotJ.hintTy
-            } else {
-                paramValueTyForCall(inout m, inout c, item, monoMIdx, j)
+            const hasArg = argChild != NO_NODE
+            let argNodeId: u32 = NO_NODE
+            if hasArg {
+                argNodeId = argValueOf(mv.nodes, argChild)
+                argChild = nextSiblingOf(mv.nodes, argChild)
             }
-            if filledJ {
-                let a = slotJ.val
-                let hintSemaJ = slotJ.hintSema
-                if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == TyKind.FnType {
-                    argTys.push(hintSemaJ)
-                    if a.v != NO_VAL {
-                        vals.push(a.v)
-                    } else if a.sym != 0 && hintTy != NO_TY && findFuncItem(inout c, a.sym) != NO_ITEM && lambdaOf(c, findFuncItem(inout c, a.sym)) != NO_VAL {
-                        // Sprint 59: named-function HOF arguments carry a
-                        // real FuncAddr so spec bodies may forward the
-                        // parameter as a value (see ctrl_06 sig build).
-                        vals.push(funcAddr(inout m, inout c, lambdaOf(c, findFuncItem(inout c, a.sym)), hintTy))
-                    } else {
-                        vals.push(nullPtr(inout m, inout c, i32Of(c), true))
+            const hintTy = paramValueTyForCall(inout m, inout c, item, monoMIdx, j)
+            if hasArg {
+                const hintSema = paramSemaTyForCall(inout c, item, monoMIdx, j)
+                const declParamTy = c.module.sparams[it.paramStart + j].tyId
+                const argKind2 = mv.nodes[argNodeId.toUsize()].kind
+                let a = badE()
+                if c.types.pool.get(declParamTy).kind == TyKind.FieldLens || argKind2 == NodeKind.LensExpr {
+                    let chainTy2: u32 = TY_NONE
+                    if argKind2 == NodeKind.LensExpr {
+                        chainTy2 = buildLensChainTyKir(inout c, argNodeId, mv)
+                    } else if argKind2 == NodeKind.IdentExpr {
+                        const tk2 = mv.toks[mv.nodes[argNodeId.toUsize()].firstTok]
+                        chainTy2 = lookupLensBinding(c, lensCurKey(c), tk2.sym)
+                        if chainTy2 == TY_NONE {
+                            chainTy2 = lookupLensBinding(c, c.slots.curItem, tk2.sym)
+                        }
                     }
-                } else if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == .Poly {
-                    argTys.push(hintSemaJ)
+                    if chainTy2 != TY_NONE {
+                        recordLensBinding(
+                            inout c,
+                            lensBindKeyOf(c, item, monoMIdx),
+                            c.module.sparams[it.paramStart + j].nameSym,
+                            chainTy2)
+                    }
+                    a = valE(i64Of(c), constInt(inout m, inout c, i64Of(c), 0, 0))
+                } else {
+                    let savedHint = c.flow.declHint
+                    if enumItemOfTy(c, hintSema) != NO_ITEM {
+                        c.flow.declHint = hintSema
+                    }
+                    a = hook.expr(
+                        inout m,
+                        inout c,
+                        inout interner,
+                        argNodeId,
+                        hintTy,
+                        true, mv, inout hook)
+                    c.flow.declHint = savedHint
+                    if paramIsMove(c, item, j) {
+                        ownedDisarmSym(inout m, inout c, a.sym)
+                    }
+                }
+                if hintSema != TY_NONE && c.types.pool.get(hintSema).kind == TyKind.FnType {
+                    argTys.pushSmall(hintSema)
+                    if a.v != NO_VAL {
+                        vals.pushSmall(a.v)
+                    } else if a.sym != 0 && hintTy != NO_TY && findFuncItem(inout c, a.sym) != NO_ITEM && lambdaOf(c, findFuncItem(inout c, a.sym)) != NO_VAL {
+                        vals.pushSmall(funcAddr(inout m, inout c, lambdaOf(c, findFuncItem(inout c, a.sym)), hintTy))
+                    } else {
+                        vals.pushSmall(nullPtr(inout m, inout c, i32Of(c), true))
+                    }
+                } else if hintSema != TY_NONE && c.types.pool.get(hintSema).kind == .Poly {
+                    argTys.pushSmall(hintSema)
                     let fatTy2 = pointeeOf(m, hintTy)
                     if typeTagOf(m, hintTy) != KTY_PTR {
                         fatTy2 = hintTy
                     }
                     let fatSlot = stackSlot(inout m, inout c, fatTy2)
-                    let dstPlace2 = placeEId(fatTy2, fatSlot, fatSlot, fatTy2, true, hintSemaJ)
+                    let dstPlace2 = placeEId(fatTy2, fatSlot, fatSlot, fatTy2, true, hintSema)
                     storePolyFat(inout m, inout c, inout interner, dstPlace2, a)
-                    vals.push(fatSlot)
+                    vals.pushSmall(fatSlot)
                 } else if paramIsInout(c, item, j) && a.ptr != NO_VAL && !isAggregateKir(
                     m,
                     hintTy
                 ) && typeTagOf(m, hintTy) != KTY_SLICE {
-                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                    argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
                     let pushedPtr = a.ptr
                     if valueType(m, pushedPtr) != hintTy && typeTagOf(m, hintTy) == KTY_PTR {
                         let casted3 = castPtr(inout m, inout c, pushedPtr, hintTy)
@@ -257,16 +226,16 @@ export func collectArgsCountedNode(
                             pushedPtr = casted3
                         }
                     }
-                    vals.push(pushedPtr)
+                    vals.pushSmall(pushedPtr)
                 } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
-                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-                    vals.push(a.v)
+                    argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
+                    vals.pushSmall(a.v)
                 } else {
-                    argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-                    vals.push(coerce(inout m, inout c, a, hintTy))
+                    argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
+                    vals.pushSmall(coerce(inout m, inout c, a, hintTy))
                 }
             } else {
-                argTys.push(paramSemaTyForCall(inout c, item, monoMIdx, j))
+                argTys.pushSmall(paramSemaTyForCall(inout c, item, monoMIdx, j))
                 let da = defaultValueForParam(
                     inout m,
                     inout c,
@@ -276,9 +245,9 @@ export func collectArgsCountedNode(
                     j,
                     hintTy, mv, hook)
                 if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
-                    vals.push(da.v)
+                    vals.pushSmall(da.v)
                 } else {
-                    vals.push(coerce(inout m, inout c, da, hintTy))
+                    vals.pushSmall(coerce(inout m, inout c, da, hintTy))
                 }
             }
         }
@@ -430,18 +399,18 @@ export func collectArgsCountedNode(
             let a = slotVals.asSlice()[j]
             let hintSemaJ = slotHintSema.asSlice()[j]
             if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == TyKind.FnType {
-                argTys.push(hintSemaJ)
+                argTys.pushSmall(hintSemaJ)
                 if a.v != NO_VAL {
-                    vals.push(a.v)
+                    vals.pushSmall(a.v)
                 } else if a.sym != 0 && hintTy != NO_TY && findFuncItem(inout c, a.sym) != NO_ITEM && lambdaOf(c, findFuncItem(inout c, a.sym)) != NO_VAL {
                     // Sprint 59: named-function HOF arguments carry a
                     // real FuncAddr (see ctrl_06 sig build).
-                    vals.push(funcAddr(inout m, inout c, lambdaOf(c, findFuncItem(inout c, a.sym)), hintTy))
+                    vals.pushSmall(funcAddr(inout m, inout c, lambdaOf(c, findFuncItem(inout c, a.sym)), hintTy))
                 } else {
-                    vals.push(nullPtr(inout m, inout c, i32Of(c), true))
+                    vals.pushSmall(nullPtr(inout m, inout c, i32Of(c), true))
                 }
             } else if hintSemaJ != TY_NONE && c.types.pool.get(hintSemaJ).kind == .Poly {
-                argTys.push(hintSemaJ)
+                argTys.pushSmall(hintSemaJ)
                 let fatTy2 = pointeeOf(m, hintTy)
                 if typeTagOf(m, hintTy) != KTY_PTR {
                     fatTy2 = hintTy
@@ -449,12 +418,12 @@ export func collectArgsCountedNode(
                 let fatSlot = stackSlot(inout m, inout c, fatTy2)
                 let dstPlace2 = placeEId(fatTy2, fatSlot, fatSlot, fatTy2, true, hintSemaJ)
                 storePolyFat(inout m, inout c, inout interner, dstPlace2, a)
-                vals.push(fatSlot)
+                vals.pushSmall(fatSlot)
             } else if paramIsInout(c, item, j) && a.ptr != NO_VAL && !isAggregateKir(
                 m,
                 hintTy
             ) && typeTagOf(m, hintTy) != KTY_SLICE {
-                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
+                argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
                 let pushedPtr = a.ptr
                 if valueType(m, pushedPtr) != hintTy && typeTagOf(m, hintTy) == KTY_PTR {
                     let casted3 = castPtr(inout m, inout c, pushedPtr, hintTy)
@@ -462,16 +431,16 @@ export func collectArgsCountedNode(
                         pushedPtr = casted3
                     }
                 }
-                vals.push(pushedPtr)
+                vals.pushSmall(pushedPtr)
             } else if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
-                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-                vals.push(a.v)
+                argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
+                vals.pushSmall(a.v)
             } else {
-                argTys.push(semaTyOfKir(inout m, inout c, a.ty))
-                vals.push(coerce(inout m, inout c, a, hintTy))
+                argTys.pushSmall(semaTyOfKir(inout m, inout c, a.ty))
+                vals.pushSmall(coerce(inout m, inout c, a, hintTy))
             }
         } else {
-            argTys.push(paramSemaTyForCall(inout c, item, monoMIdx, j))
+            argTys.pushSmall(paramSemaTyForCall(inout c, item, monoMIdx, j))
             let da = defaultValueForParam(
                 inout m,
                 inout c,
@@ -481,9 +450,9 @@ export func collectArgsCountedNode(
                 j,
                 hintTy, mv, hook)
             if isAggregateKir(m, hintTy) || typeTagOf(m, hintTy) == KTY_ARRAY {
-                vals.push(da.v)
+                vals.pushSmall(da.v)
             } else {
-                vals.push(coerce(inout m, inout c, da, hintTy))
+                vals.pushSmall(coerce(inout m, inout c, da, hintTy))
             }
         }
     }
@@ -674,7 +643,7 @@ export func deriveReaderCall0(
     }
     vals.push(readerPtr)
     vals.push(c.flow.state)
-    let nn = callRet(inout m, inout c, lam, vals, retTy)
+    let nn = callRet(inout m, inout c, lam, vals.asSlice(), retTy)
     c.flow.state = valOf(inout m, nn, 1)
     let unwrappedR = noteDefaultCallErr(inout m, inout c, retTy, valOf(inout m, nn, 0))
     if sretSlotR != NO_VAL {
