@@ -1657,9 +1657,10 @@ fn checks_workspaces_with_kor1_sema() {
     // 158 after Sprint 58 (v0.1.3): std.alloc and std.list_sort joined;
     // 159 after Sprint 59 (v0.1.4): std.slice joined via std.list;
     // 163 after Sprint 60 (v0.1.5): four sema.effects submodules joined;
-    // still 163 after Sprint 62 (v0.1.7): the four Wave-1 std modules are
-    // user-facing and reachable only through explicit fixture imports.
-    assert_eq!(tokens.get(1), Some(&"163"), "{stdout}");
+    // 166 in v0.1.9: compiler-side FlatMap/FrozenMap dogfooding pulls
+    // std.flat_map, std.frozen_map and transitively sys.simd into the loaded
+    // set (the remaining Wave-1 std modules stay fixture-only).
+    assert_eq!(tokens.get(1), Some(&"166"), "{stdout}");
     assert!(
         tokens
             .get(2)
