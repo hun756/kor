@@ -45,8 +45,9 @@ import sema.bctx_preds {
     ownerItemOf
 }
 import sema.diag { SemaDiag }
-import sema.model { SemaProgram, boundIfaceOfItem, isSubclassOf }
+import sema.model { SemaItem, SemaProgram, boundIfaceOfItem, boundSymsOfItem, isSubclassOf }
 import sema.ty {
+    TY_ERROR,
     TY_NONE,
     TY_UNKNOWN,
     TY_VOID,
@@ -56,15 +57,291 @@ import sema.ty {
 }
 import std.interner { Interner }
 import std.list { List }
-import std.str { Str, StrBuf }
+import std.str { Str, StrBuf, strEq }
 import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.parser_core { tokIs, tokText }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
+import sema.check_types {
+    capCheckBoundSubst,
+    capReasonSym,
+    isCapabilityBoundName
+}
 import sema.body_base {
     REGION_ESCAPE_SCAN_LIMIT,
     checkPolyCoerceAt,
     checkPolyForbidAt,
     projFieldBit
+}
+
+func capBindAdd(inout idxs: List<u32>, inout tys: List<TyId>, idx: u32, ty: TyId) {
+    for i in 0..idxs.len() {
+        if idxs.asSlice()[i] == idx {
+            return
+        }
+    }
+    idxs.push(idx)
+    tys.push(ty)
+}
+
+func capCollectBindings(
+    prog: SemaProgram,
+    pTy: TyId,
+    aTy: TyId,
+    inout idxs: List<u32>,
+    inout tys: List<TyId>,
+    depth: u32
+) {
+    if depth > 16 || pTy == TY_NONE || aTy == TY_NONE || pTy == TY_UNKNOWN || aTy == TY_UNKNOWN {
+        return
+    }
+    const pn = prog.pool.get(pTy)
+    if pn.kind == .TypeParam {
+        capBindAdd(inout idxs, inout tys, pn.data, aTy)
+        return
+    }
+    if pn.kind == .Slice || pn.kind == .Array || pn.kind == .Ptr || pn.kind == .Option {
+        const an = prog.pool.get(aTy)
+        let match = an.kind == pn.kind
+        if pn.kind == .Slice && an.kind == .Array {
+            match = true
+        }
+        if match {
+            capCollectBindings(prog, pn.inner, an.inner, inout idxs, inout tys, depth + 1)
+        }
+        return
+    }
+    if pn.kind == .GenericApp {
+        const an = prog.pool.get(aTy)
+        if an.kind == .GenericApp && an.data == pn.data {
+            const pc = prog.pool.genericArgCount(pTy)
+            const ac = prog.pool.genericArgCount(aTy)
+            const n = if pc < ac {
+                pc
+            } else {
+                ac
+            }
+            for i in 0..n {
+                capCollectBindings(
+                    prog,
+                    prog.pool.genericArgAt(pTy, i),
+                    prog.pool.genericArgAt(aTy, i),
+                    inout idxs,
+                    inout tys,
+                    depth + 1
+                )
+            }
+        }
+        return
+    }
+}
+
+func capTypeParamImplies(prog: SemaProgram, interner: Interner, c: BCtx, tpIdx: u32, req: Str): bool {
+    let bounds = List<u32>.new()
+    defer {
+        (move bounds).free()
+    }
+    boundSymsOfItem(prog, c.itemIdx, tpIdx, inout bounds)
+    for i in 0..bounds.len() {
+        const n = interner.resolve(bounds.asSlice()[i])
+        if strEq(n, req) {
+            return true
+        }
+        if strEq(req, "Zeroable") && strEq(n, "Pod") {
+            return true
+        }
+        if strEq(req, "Trivial") && (strEq(n, "Pod") || strEq(n, "Zeroable")) {
+            return true
+        }
+        if (strEq(req, "Movable") || strEq(req, "Droppable")) && (strEq(n, "Pod") || strEq(n, "Zeroable") || strEq(n, "Trivial")) {
+            return true
+        }
+    }
+    return false
+}
+
+export func emitCapabilityMismatch(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    subject: u32,
+    ty: TyId,
+    boundName: Str,
+    at: usize
+) uses { Alloc.Heap } {
+    const msgSym = capReasonSym(prog, inout interner, ty, boundName, c.destroySym)
+    const tokAt = if at < c.toks.len {
+        c.toks[at].start
+    } else {
+        0
+    }
+    const tokLen = if at < c.toks.len {
+        c.toks[at].len.toU32()
+    } else {
+        0
+    }
+    for di in 0..c.diagTop {
+        const ex = c.diags.asSlice()[di]
+        if ex.kind == .CapabilityMismatch && ex.msgSym == msgSym && ex.tokStart == tokAt {
+            return
+        }
+    }
+    const d = SemaDiag {
+        msgSym: msgSym,
+        kind: .CapabilityMismatch,
+        modSym: modSym(c),
+        subjectSym: subject,
+        tokStart: tokAt,
+        tokLen: tokLen
+    }
+    if c.diagTop == c.diags.len() {
+        c.diags.push(d)
+    } else {
+        const _ = c.diags.set(c.diagTop, d)
+    }
+    c.diagTop += 1
+}
+
+func checkCapabilityBoundsForParam(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    itemIdx: u32,
+    pTy: TyId,
+    argTy: TyId,
+    subject: u32,
+    at: usize
+) uses { Alloc.Heap } {
+    let idxs = List<u32>.new()
+    defer {
+        (move idxs).free()
+    }
+    let tys = List<TyId>.new()
+    defer {
+        (move tys).free()
+    }
+    capCollectBindings(prog, pTy, argTy, inout idxs, inout tys, 0)
+    if idxs.len() == 0 {
+        return
+    }
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    for i in 0..idxs.len() {
+        const pIdx = idxs.asSlice()[i]
+        const actual = tys.asSlice()[i]
+        if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+            continue
+        }
+        let bounds = List<u32>.new()
+        defer {
+            (move bounds).free()
+        }
+        boundSymsOfItem(prog, itemIdx, pIdx, inout bounds)
+        let reported = false
+        for bi in 0..bounds.len() {
+            if reported {
+                break
+            }
+            const bname = interner.resolve(bounds.asSlice()[bi])
+            if isCapabilityBoundName(bname) {
+                let ok = false
+                if kindOf(c, actual) == .TypeParam {
+                    ok = capTypeParamImplies(prog, interner, c, poolGet(c, actual).data, bname)
+                } else {
+                    ok = capCheckBoundSubst(prog, interner, actual, bname, empty.asSlice(), c.destroySym)
+                }
+                if !ok {
+                    emitCapabilityMismatch(inout prog, inout interner, inout c, subject, actual, bname, at)
+                    reported = true
+                }
+            }
+        }
+    }
+}
+
+func tyMentionsParam(prog: SemaProgram, ty: TyId, target: u32, depth: u32): bool {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        return n.data == target
+    }
+    if n.kind == .Slice || n.kind == .Array || n.kind == .Ptr || n.kind == .Option {
+        return tyMentionsParam(prog, n.inner, target, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        for i in 0..cnt {
+            if tyMentionsParam(prog, prog.pool.genericArgAt(ty, i), target, depth + 1) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func itemParamMentionsParam(prog: SemaProgram, it: SemaItem, target: u32): bool {
+    const pend = if it.paramStart + it.paramCount > prog.params.len() {
+        prog.params.len()
+    } else {
+        it.paramStart + it.paramCount
+    }
+    for j in it.paramStart..pend {
+        if tyMentionsParam(prog, prog.params.asSlice()[j].tyId, target, 0) {
+            return true
+        }
+    }
+    return false
+}
+
+export func checkExplicitGenericBounds(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout c: BCtx,
+    itemIdx: u32,
+    args: TyId[],
+    subject: u32,
+    at: usize
+) uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() || args.len == 0 {
+        return
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    for q in 0..it.genericCount {
+        if q >= args.len {
+            break
+        }
+        const actual = args[q]
+        if actual == TY_NONE || actual == TY_UNKNOWN || actual == TY_ERROR {
+            continue
+        }
+        let bounds = List<u32>.new()
+        defer {
+            (move bounds).free()
+        }
+        boundSymsOfItem(prog, itemIdx, q.toU32(), inout bounds)
+        for bi in 0..bounds.len() {
+            const bname = interner.resolve(bounds.asSlice()[bi])
+            if isCapabilityBoundName(bname) {
+                let ok = false
+                if kindOf(c, actual) == .TypeParam {
+                    ok = capTypeParamImplies(prog, interner, c, poolGet(c, actual).data, bname)
+                } else {
+                    ok = capCheckBoundSubst(prog, interner, actual, bname, empty.asSlice(), c.destroySym)
+                }
+                if !ok {
+                    emitCapabilityMismatch(inout prog, inout interner, inout c, subject, actual, bname, at)
+                    break
+                }
+            }
+        }
+    }
 }
 
 export func checkCallArg(
@@ -120,10 +397,19 @@ export func checkCallArg(
     }
     checkPolyForbidAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
     checkPolyCoerceAt(inout prog, inout interner, inout c, p.tyId, arg.ty, at)
+    checkCapabilityBoundsForParam(inout prog, inout interner, inout c, itemIdx, p.tyId, arg.ty, p.nameSym, at)
     const pn = poolGet(c, p.tyId)
     if pn.kind == .TypeParam {
-        const iface = boundIfaceOfItem(prog, itemIdx, pn.data)
-        if iface != 0 {
+        let boundsI = List<u32>.new()
+        defer {
+            (move boundsI).free()
+        }
+        boundSymsOfItem(prog, itemIdx, pn.data, inout boundsI)
+        for bi in 0..boundsI.len() {
+            const iface = boundsI.asSlice()[bi]
+            if isCapabilityBoundName(interner.resolve(iface)) {
+                continue
+            }
             const ifaceItem = findNamed(c, iface, true)
             if ifaceItem != NO_ITEM && kindOf(c, arg.ty) == .Aggregate {
                 const target = poolGet(c, arg.ty).data
@@ -502,6 +788,10 @@ export func isBuiltinCallName(name: Str): bool => switch name {
     "needsDrop" => true
     "isPinned" => true
     "isLinear" => true
+    "isTrivial" => true
+    "isZeroable" => true
+    "isPod" => true
+    "hasPadding" => true
     "ptrDangling" => true
     "staticAssert" => true
     "dropInPlace" => true
