@@ -2,7 +2,7 @@
 module sema.effects.capture
 
 import std.str { Str, strEq }
-import std.list { List }
+import std.list { List, SmallList }
 import std.string { String }
 import std.interner { Interner }
 import syntax.kind { NodeKind, NO_NODE, SyntaxNode, TokKind, Token }
@@ -481,8 +481,11 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
     }
     if root == NO_NODE { return }
     let mutDirect = EffectMask.of(prog.fxDirect.asSlice()[itemIdx.toUsize()])
-    let stack = List<u32>.new()
-    stack.push(root)
+    let stack = SmallList<u32, 32>.new()
+    defer {
+        (move stack).free()
+    }
+    stack.pushSmall(root)
     while stack.len() > 0 {
         const top: usize = stack.len() - 1
         const nid: u32 = stack.asSlice()[top]
@@ -519,12 +522,14 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
                         } else {
                             const calleeId = nd.firstChild
                             const tokIdx = if calleeId != NO_NODE && calleeId.toUsize() < nodes.len { nodes[calleeId.toUsize()].firstTok } else { 0 }
-                            const tokByte = if tokIdx < toks.len { toks[tokIdx].start } else { 0 }
-                            prog.fxEdgeFrom.push(itemIdx)
-                            prog.fxEdgeTo.push(calleeIdx)
-                            prog.fxEdgeTok.push(tokByte)
-                            prog.fxEdgeLabel.push(lineOfTok(prog, toks, tokIdx).toU32())
-                            prog.fxEdgeStrip.push(callStrip.bits)
+                            prog.recordCallEdge(
+                                inout prog.fxEdgeTok,
+                                inout prog.fxEdgeStrip,
+                                toks,
+                                tokIdx,
+                                itemIdx,
+                                calleeIdx,
+                                callStrip.bits)
                             if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (it.fxFlags & FXM_FXF_PARAM_USES) == 0 {
                                 mutDirect = mutDirect.union(EffectMask.of(calleeIt.fxUses).without(callStrip))
                             }
@@ -535,7 +540,7 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
         }
         let ch2: u32 = nd.firstChild
         while ch2 != NO_NODE && ch2.toUsize() < nodes.len {
-            stack.push(ch2)
+            stack.pushSmall(ch2)
             ch2 = nodes[ch2.toUsize()].nextSibling
         }
     }
@@ -553,19 +558,7 @@ export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[],
     prog.fxInferred.clear()
     if prog.fxDirect.len() == 0 {
         buildProgramIndices(inout prog)
-        for i in 0..prog.items.len() {
-            prog.fxDirect.push(0)
-            prog.fxItemLabel.push(0)
-        }
-        for i in 0..prog.items.len() {
-            const itm = prog.items.asSlice()[i]
-            if itm.nameSym != 0 {
-                if prog.fxNameFirst.get(itm.nameSym) == none { const _ = prog.fxNameFirst.insert(itm.nameSym, i.toU32()) }
-                if itm.kind == HirItemKind.ExternFunc && prog.fxExternFirst.get(itm.nameSym) == none {
-                    const _ = prog.fxExternFirst.insert(itm.nameSym, i.toU32())
-                }
-            }
-        }
+        prog.indexFxSymbols(inout prog.fxDirect, inout prog.fxItemLabel)
     }
     if prog.fxModUses.len() == 0 {
         for i in 0..prog.modules.len() { prog.fxModUses.push(0) }

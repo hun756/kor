@@ -22,11 +22,13 @@ import sema.ty {
 
 import std.interner { Interner }
 
+import std.flat_map { FlatMap }
+
+import std.frozen_map { FrozenMap }
+
 import std.list { List }
 
-import std.map { SymMap }
-
-import syntax.kind { SyntaxNode }
+import syntax.kind { SyntaxNode, Token }
 
 export meta const NONE_ITEM: u32 = 0xFFFFFFFF
 
@@ -206,7 +208,7 @@ export linear class SemaProgram {
     export selectors: List<u32> // Parallel to selectors: the local alias of each selector, or 0.
     export selectorAliases: List<u32>
     export calls: List<CallSite>
-    export modBySym: SymMap<u32>
+    export modBySym: FlatMap<u32, u32>
     export pool: TyPool
     export params: List<SemaParam>
     export fields: List<SemaField>
@@ -238,8 +240,8 @@ export linear class SemaProgram {
     // propagates `callee_uses & ~strip`.
     export fxEdgeStrip: List<u64>
     export fxItemLabel: List<u32>
-    export fxNameFirst: SymMap<u32>
-    export fxExternFirst: SymMap<u32>
+    export fxNameFirst: FrozenMap<u32, u32>
+    export fxExternFirst: FrozenMap<u32, u32>
     export fxNlPos: List<usize>
     export conformOwner: List<u32>
     export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
@@ -346,7 +348,7 @@ export linear class SemaProgram {
             selectors: List<u32>.withCapacity(8),
             selectorAliases: List<u32>.withCapacity(8),
             calls: List<CallSite>.withCapacity(16),
-            modBySym: SymMap<u32>.new(),
+            modBySym: FlatMap<u32, u32>.withCapacity(cap: 64),
             pool: TyPool.new(),
             params: List<SemaParam>.withCapacity(32),
             fields: List<SemaField>.withCapacity(32),
@@ -437,8 +439,8 @@ export linear class SemaProgram {
             fxEdgeLabel: List<u32>.new(),
             fxEdgeStrip: List<u64>.new(),
             fxItemLabel: List<u32>.new(),
-            fxNameFirst: SymMap<u32>.new(),
-            fxExternFirst: SymMap<u32>.new(),
+            fxNameFirst: FrozenMap<u32, u32>.new(),
+            fxExternFirst: FrozenMap<u32, u32>.new(),
             fxNlPos: List<usize>.new(),
             polyForbidsMask: List<u64>.withCapacity(8),
             polyForbidsProp: List<u32>.withCapacity(8),
@@ -514,7 +516,61 @@ export linear class SemaProgram {
         const _ = this.polyForbidsSym.set(newId.toUsize(), forbSym)
         return newId
     }
+    export inout (fxNameFirst, fxExternFirst) in (items) func indexFxSymbols(inout fxDirect: List<u64>, inout fxItemLabel: List<u32>) uses { Alloc.Heap } {
+        const itemList = this.items.asSlice()
+        let nameMap = FlatMap<u32, u32>.withCapacity(cap: itemList.len + 16)
+        let externMap = FlatMap<u32, u32>.withCapacity()
+        for i in 0..itemList.len {
+            fxDirect.push(0)
+            fxItemLabel.push(0)
+            const itm = itemList[i]
+            if itm.nameSym != 0 {
+                nameMap.entryOrInsertMut(itm.nameSym, i.toU32())
+                if itm.kind == HirItemKind.ExternFunc {
+                    externMap.entryOrInsertMut(itm.nameSym, i.toU32())
+                }
+            }
+        }
+        this.fxNameFirst = FrozenMap<u32, u32>.fromFlatMap(inout nameMap)
+        this.fxExternFirst = FrozenMap<u32, u32>.fromFlatMap(inout externMap)
+        (move nameMap).free()
+        (move externMap).free()
+    }
+    export inout (fxEdgeFrom, fxEdgeTo, fxEdgeLabel) in (fxNlPos) func recordCallEdge(
+        inout fxEdgeTok: List<usize>,
+        inout fxEdgeStrip: List<u64>,
+        toks: Token[],
+        tokIdx: usize,
+        from: u32,
+        to: u32,
+        strip: u64
+    ) {
+        const start: usize = if tokIdx < toks.len {
+            toks[tokIdx].start
+        } else {
+            0
+        }
+        const pos = this.fxNlPos.asSlice()
+        let lo: usize = 0
+        let hi: usize = pos.len
+        while lo < hi {
+            const mid: usize = (lo + hi) / 2
+            if pos[mid] < start {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        appendFxU32(inout this.fxEdgeFrom, from)
+        appendFxU32(inout this.fxEdgeTo, to)
+        appendFxUsize(inout fxEdgeTok, start)
+        appendFxU32(inout this.fxEdgeLabel, (lo + 1).toU32())
+        appendFxU64(inout fxEdgeStrip, strip)
+    }
     export move func free() {
+        (move this.modBySym).free()
+        (move this.fxNameFirst).free()
+        (move this.fxExternFirst).free()
         (move this.modules).free()
         (move this.items).free()
         (move this.imports).free()
@@ -614,6 +670,18 @@ export linear class SemaProgram {
         consume(move this)
     }
 }
+func appendFxU32(inout xs: List<u32>, v: u32) uses { Alloc.Heap } {
+    xs.push(v)
+}
+
+func appendFxU64(inout xs: List<u64>, v: u64) uses { Alloc.Heap } {
+    xs.push(v)
+}
+
+func appendFxUsize(inout xs: List<usize>, v: usize) uses { Alloc.Heap } {
+    xs.push(v)
+}
+
 export func hashPairU32(a: u32, b: u32): u32 {
     let h = (a ^ 0x811C9DC5) *% 0x85EBCA6B
     h = (h ^ b) *% 0xC2B2AE35
