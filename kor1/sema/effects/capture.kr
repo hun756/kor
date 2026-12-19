@@ -5,7 +5,7 @@ import std.str { Str, strEq }
 import std.list { List, SmallList }
 import std.string { String }
 import std.interner { Interner }
-import syntax.kind { NodeKind, NO_NODE, SyntaxNode, TokKind, Token }
+import syntax.kind { NodeKind, NO_NODE, SyntaxNode, Token }
 import syntax.parser_core { tokIs, skipTrivia }
 import hir.types { HirItemKind }
 import sema.model {
@@ -20,11 +20,20 @@ import sema.model {
     genKindAt,
     itemWithFx
 }
-import sema.diag { SemaDiag, DiagKind }
+import sema.assoc {
+    aliasExists,
+    aliasMaskOf,
+    emitFxDiag,
+    isNameTok,
+    looksLikeAssocEffectName,
+    parseDelimitedList,
+    triviaEndAt
+}
+import sema.diag { SemaDiag }
 import sema.effects.mask {
     EffectMask,
     LegacyMask,
-    ParsedFxSet,
+    PropMask,
     FXM_FS_READ,
     FXM_DIAG,
     FXM_UNTRUSTED,
@@ -35,17 +44,9 @@ import sema.effects.mask {
     FXM_FXF_PARAM_USES,
     FXM_NO_ITEM,
     appendUsize,
-    effectOfParts,
     familyOfChannelId,
     channelOfNameValue,
-    emptyParsedFxSet,
     propByName
-}
-
-export struct DottedName {
-    export firstSym: u32
-    export secondSym: u32
-    export valid: bool
 }
 
 export struct CallTarget {
@@ -53,14 +54,6 @@ export struct CallTarget {
     export isDiag: bool
     export isMember: bool
 }
-
-func triviaEndAt(toks: Token[], from: usize): usize {
-    let p: usize = from
-    skipTrivia(toks, inout p)
-    return p
-}
-
-func isNameTok(k: TokKind): bool => k == .Ident || k == .Keyword
 
 func lineOfTok(prog: SemaProgram, toks: Token[], tokIdx: usize): usize {
     if tokIdx >= toks.len { return 1 }
@@ -89,124 +82,6 @@ func labelOf(inout interner: Interner, prog: SemaProgram, itemIdx: u32, line: us
     return interner.intern(s.asStr())
 }
 
-func emitFxDiag(inout diags: List<SemaDiag>, kind: DiagKind, modSym: u32, subjectSym: u32, tokByte: usize) uses { Alloc.Heap } {
-    diags.push(SemaDiag { msgSym: 0, kind: kind, modSym: modSym, subjectSym: subjectSym, tokStart: tokByte, tokLen: 0 })
-}
-
-export func aliasMaskOf(prog: SemaProgram, nameSym: u32): EffectMask {
-    for i in 0..prog.fxAliasName.len() {
-        if prog.fxAliasName.asSlice()[i] == nameSym { return EffectMask.of(prog.fxAliasMask.asSlice()[i]) }
-    }
-    return EffectMask.none()
-}
-
-export func aliasExists(prog: SemaProgram, nameSym: u32): bool {
-    for i in 0..prog.fxAliasName.len() {
-        if prog.fxAliasName.asSlice()[i] == nameSym { return true }
-    }
-    return false
-}
-
-export func readDottedName(src: Str, toks: Token[], inout pos: usize, stop: usize): DottedName {
-    const limit = if stop < toks.len { stop } else { toks.len }
-    let p = triviaEndAt(toks, pos)
-    if p >= limit || !isNameTok(toks[p].kind) { return DottedName { firstSym: 0, secondSym: 0, valid: false } }
-    const first = toks[p].sym
-    p += 1
-    let second: u32 = 0
-    let segs: usize = 1
-    let valid = true
-    loop {
-        const d = triviaEndAt(toks, p)
-        if d >= limit || !tokIs(src, toks, d, ".") { break }
-        const a = triviaEndAt(toks, d + 1)
-        if a >= limit || !isNameTok(toks[a].kind) {
-            p = d + 1
-            valid = false
-            break
-        }
-        segs += 1
-        if segs == 2 { second = toks[a].sym } else { valid = false }
-        p = a + 1
-    }
-    pos = p
-    return DottedName { firstSym: first, secondSym: second, valid: valid }
-}
-
-export func parseDelimitedList(
-    inout prog: SemaProgram,
-    inout interner: Interner,
-    inout diags: List<SemaDiag>,
-    src: Str,
-    toks: Token[],
-    at: usize,
-    endTok: Str,
-    allowProps: bool,
-    allowAlias: bool,
-    modSym: u32
-): ParsedFxSet uses { Alloc.Heap } {
-    let out = emptyParsedFxSet()
-    let i = triviaEndAt(toks, at)
-    if allowAlias && (i >= toks.len || !tokIs(src, toks, i, "{")) {
-        if i < toks.len && isNameTok(toks[i].kind) {
-            const sym = toks[i].sym
-            if aliasExists(prog, sym) {
-                out.eff = aliasMaskOf(prog, sym)
-                out.empty = false
-                return out
-            }
-        }
-        out.bad = true
-        if i < toks.len && isNameTok(toks[i].kind) {
-            emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[i].sym, toks[i].start)
-        }
-        return out
-    }
-    let endStr = endTok
-    if i < toks.len && tokIs(src, toks, i, "{") {
-        i += 1
-        endStr = "}"
-    }
-    loop {
-        i = triviaEndAt(toks, i)
-        if i >= toks.len {
-            out.bad = true
-            break
-        }
-        if tokIs(src, toks, i, endStr) { break }
-        if tokIs(src, toks, i, ",") {
-            i += 1
-            continue
-        }
-        const nameTok: usize = i
-        const dn = readDottedName(src, toks, inout i, toks.len)
-        if dn.firstSym == 0 {
-            if i <= nameTok { i = nameTok + 1 }
-            continue
-        }
-        out.empty = false
-        let eff = EffectMask.none()
-        if dn.valid {
-            const second = if dn.secondSym != 0 { interner.resolve(dn.secondSym) } else { "" }
-            eff = effectOfParts(interner.resolve(dn.firstSym), second)
-        }
-        if !eff.isEmpty() {
-            out.eff = out.eff.union(eff)
-            continue
-        }
-        if allowProps && dn.secondSym == 0 {
-            const pm = propByName(interner.resolve(dn.firstSym))
-            if !pm.isEmpty() {
-                out.props = out.props.union(pm)
-                continue
-            }
-        }
-        out.bad = true
-        emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[nameTok].sym, toks[nameTok].start)
-    }
-    return out
-}
-
 func captureAliases(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
     for ni in 0..nodes.len {
         const nd = nodes[ni]
@@ -221,7 +96,7 @@ func captureAliases(inout prog: SemaProgram, src: Str, toks: Token[], nodes: Syn
             emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, nameSym, toks[nd.firstTok].start)
             continue
         }
-        const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i, "}", false, false, modSym)
+        const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i, "}", false, false, modSym, NONE_ITEM, 0)
         if set.bad { continue }
         let hit: usize = FXM_NO_ITEM.toUsize()
         for ai in 0..prog.fxAliasName.len() {
@@ -249,7 +124,7 @@ func captureModuleUses(inout prog: SemaProgram, src: Str, toks: Token[], nodes: 
         let i: usize = nd.firstTok
         while i < end && i < toks.len {
             if tokIs(src, toks, i, "uses") {
-                const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i + 1, "}", false, true, modSym)
+                const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, i + 1, "}", false, true, modSym, NONE_ITEM, 0)
                 if !set.bad { const _ = prog.fxModUses.set(modIdx.toUsize(), set.eff.bits) }
                 return
             }
@@ -356,13 +231,21 @@ func captureItem(inout prog: SemaProgram, src: Str, toks: Token[], nodes: Syntax
                         child = cn.nextSibling
                         continue
                     }
-                    if !aliasExists(prog, aliasSym) {
+                    let isProjTok = false
+                    if afterKw + 1 < toks.len && tokIs(src, toks, afterKw + 1, ".") {
+                        isProjTok = true
+                    }
+                    if !aliasExists(prog, aliasSym) && !isProjTok && !looksLikeAssocEffectName(inout interner, aliasSym) {
                         child = cn.nextSibling
                         continue
                     }
                 }
             }
-            const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, cn.firstTok + 1, "}",!isUses, true, modSym)
+            const set = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, cn.firstTok + 1, "}",!isUses, true, modSym, itemIdx, if isUses {
+                    1
+                } else {
+                    2
+                })
             if isUses {
                 if set.empty && !set.bad {
                     emitFxDiag(inout diags, .EmptyUsesForbidden, modSym, it.nameSym, toks[dn.firstTok].start)
@@ -387,7 +270,7 @@ func captureItem(inout prog: SemaProgram, src: Str, toks: Token[], nodes: Syntax
             if isExtern {
                 const k = triviaEndAt(toks, tj + 2)
                 if k < toks.len && tokIs(src, toks, k, "(") {
-                    const set2 = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, k + 1, ")", false, false, modSym)
+                    const set2 = parseDelimitedList(inout prog, inout interner, inout diags, src, toks, k + 1, ")", false, false, modSym, NONE_ITEM, 0)
                     if !set2.bad {
                         mutUses = set2.eff.bits
                         mutFlags |= FXM_FXF_HAS_USES | FXM_FXF_TRUSTED
@@ -601,28 +484,57 @@ func refreshNewlines(inout prog: SemaProgram, src: Str) {
     }
 }
 
-export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
-    prog.fxInferred.clear()
-    if prog.fxDirect.len() == 0 {
-        buildProgramIndices(inout prog)
-        prog.indexFxSymbols(inout prog.fxDirect, inout prog.fxItemLabel)
-        prog.indexFxMethods()
+func isInterfaceOwned(prog: SemaProgram, itemIdx: usize): bool {
+    const it = prog.items.asSlice()[itemIdx]
+    if it.ownerItemIdx == NONE_ITEM || it.ownerItemIdx.toUsize() >= prog.items.len() {
+        return false
     }
-    if prog.fxModUses.len() == 0 {
-        for i in 0..prog.modules.len() { prog.fxModUses.push(0) }
+    return prog.items.asSlice()[it.ownerItemIdx.toUsize()].kind == HirItemKind.Interface
+}
+
+export func captureModuleDeclsPhase(
+    inout prog: SemaProgram,
+    src: Str,
+    toks: Token[],
+    nodes: SyntaxNode[],
+    modIdx: u32,
+    phase: u8,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    if phase == 1 {
+        prog.fxInferred.clear()
+        if prog.fxDirect.len() == 0 {
+            buildProgramIndices(inout prog)
+            prog.indexFxSymbols(inout prog.fxDirect, inout prog.fxItemLabel)
+            prog.indexFxMethods()
+        }
+        if prog.fxModUses.len() == 0 {
+            for i in 0..prog.modules.len() { prog.fxModUses.push(0) }
+        }
     }
     refreshNewlines(inout prog, src)
-    captureAliases(inout prog, src, toks, nodes, inout interner, inout diags)
-    captureModuleUses(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+    if phase == 1 {
+        captureAliases(inout prog, src, toks, nodes, inout interner, inout diags)
+        captureModuleUses(inout prog, src, toks, nodes, modIdx, inout interner, inout diags)
+    }
     if modIdx.toUsize() >= prog.modules.len() { return }
     const mm = prog.modules.asSlice()[modIdx.toUsize()]
     const end: usize = if mm.itemStart + mm.itemCount > prog.items.len() { prog.items.len() } else { mm.itemStart + mm.itemCount }
     for ii in mm.itemStart..end {
         const it = prog.items.asSlice()[ii]
         if it.kind == HirItemKind.Func || it.kind == HirItemKind.ExternFunc {
-            captureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+            const ifaceOwned = isInterfaceOwned(prog, ii)
+            if (phase == 1 && ifaceOwned) || (phase == 2 && !ifaceOwned) {
+                captureItem(inout prog, src, toks, nodes, ii.toU32(), inout interner, inout diags)
+            }
         }
     }
+}
+
+export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    captureModuleDeclsPhase(inout prog, src, toks, nodes, modIdx, 1, inout interner, inout diags)
+    captureModuleDeclsPhase(inout prog, src, toks, nodes, modIdx, 2, inout interner, inout diags)
 }
 
 func captureModuleBodiesImpl(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, emitDiag: bool, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
