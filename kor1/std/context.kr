@@ -3,12 +3,10 @@ module std.context
 
 import sys.rt {
     kor_rt_ctx_cur,
-    kor_rt_ctx_depth,
-    kor_rt_diag_capture_new,
-    kor_rt_diag_capture_free,
-    kor_rt_diag_capture_count,
-    kor_rt_diag_capture_slot
+    kor_rt_ctx_depth
 }
+import std.alloc { HeapAlloc, MemLayout, trapAllocErr }
+import core.intrinsics { memSet }
 
 // Sprint 47: host-side view of the TLS KorContext handler stack and the
 // DiagCapture ring used by `with diag = cap.handle() { ... }`.
@@ -30,30 +28,52 @@ export func currentFs(): u64 => raw {
     kor_rt_ctx_cur(CONTEXT_CH_FS)
 }
 
+meta const DIAG_RING_SLOTS: usize = 256
+meta const DIAG_RING_STATE_BYTES: usize = 2048 + 8
+meta const DIAG_RING_COUNT_OFFSET: usize = 2048
+
+func ptrToAddr(p: u8*): usize {
+    let q = p
+    return raw {
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q)))
+    }
+}
+
+func tryAllocDiag(layout: MemLayout): usize ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    const p: u8* = try ha.allocate(layout)
+    return ptrToAddr(p)
+}
+
 export class DiagCapture {
-    private h: u64
+    private state: u8*
 
     export static func new(): DiagCapture uses { Alloc.Heap } {
-        const hv = raw {
-            kor_rt_diag_capture_new()
+        const layout = MemLayout { size: DIAG_RING_STATE_BYTES, align: 8 }
+        const stAddr: usize = tryAllocDiag(layout) catch (e) => trapAllocErr(e)
+        const st: u8* = raw { ptrFromAddr<u8>(stAddr) }
+        raw {
+            memSet(st, 0, DIAG_RING_STATE_BYTES)
         }
-        return DiagCapture { h: hv }
+        return DiagCapture { state: st }
     }
-
-    // `with diag = cap.handle()` pushes this id onto the DIAG channel.
-    export func handle(): u64 => this.h
 
     export func count(): u64 => raw {
-        kor_rt_diag_capture_count(this.h)
+        ptrRead<u64>(ptrCast<u64>(ptrAdd(this.state, DIAG_RING_COUNT_OFFSET)))
     }
 
-    export func slot(idx: usize): u64 => raw {
-        kor_rt_diag_capture_slot(this.h, idx.toU32())
+    export func slot(idx: usize): u64 {
+        if idx >= DIAG_RING_SLOTS {
+            return 0
+        }
+        return raw {
+            ptrRead<u64>(ptrCast<u64>(ptrAdd(this.state, idx * 8)))
+        }
     }
 
     destroy {
-        raw {
-            kor_rt_diag_capture_free(this.h)
-        }
+        let ha = HeapAlloc {}
+        const layout = MemLayout { size: DIAG_RING_STATE_BYTES, align: 8 }
+        ha.deallocate(this.state, layout)
     }
 }

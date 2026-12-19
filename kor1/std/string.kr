@@ -1,10 +1,30 @@
 @profile(.portable)
 module std.string
 
-import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
+import std.alloc { AllocErr, HeapAlloc, ISIZE_MAX, MemLayout, trapAllocErr }
+import core.intrinsics { memCopy }
 import std.str { Str, strEq }
 import std.fmt { Writer }
-import std.alloc { AllocErr, ISIZE_MAX, trapAllocErr }
+
+func ptrToAddr(p: u8*): usize {
+    let q = p
+    return raw {
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q)))
+    }
+}
+
+func tryAllocAddr(layout: MemLayout): usize ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    const p: u8* = try ha.allocate(layout)
+    return ptrToAddr(p)
+}
+
+func tryReallocAddr(ptrAddr: usize, oldLayout: MemLayout, newLayout: MemLayout): usize ! AllocErr uses { Alloc.Heap } {
+    let ha = HeapAlloc {}
+    const p: u8* = raw { ptrFromAddr<u8>(ptrAddr) }
+    const np: u8* = try ha.reallocate(p, oldLayout, newLayout)
+    return ptrToAddr(np)
+}
 
 // Owning UTF-8 string with a 24-byte small-string-inline layout (RFC-0001):
 // bytes [0..16] hold short content inline; when the string outgrows the
@@ -117,21 +137,22 @@ export class String {
             newCap *= 2
         }
         if this.cap <= SSO_CAP {
-            let rawNew = raw {
-                kor_rt_alloc(newCap.toUsize(), PTR_ALIGN)
-            }
-            for i in 0..this.len.toUsize() {
-                let b: u8 = this.buf[i]
+            const layout = MemLayout { size: newCap.toUsize(), align: PTR_ALIGN }
+            const rawNewAddr: usize = tryAllocAddr(layout) catch (e) => trapAllocErr(e)
+            const rawNew: u8* = raw { ptrFromAddr<u8>(rawNewAddr) }
+            const n = this.len.toUsize()
+            if n > 0 {
                 raw {
-                    ptrWrite(ptrAdd(rawNew, i), b)
+                    memCopy(rawNew, this.buf[0..n].ptr, n)
                 }
             }
             this.storeHeapPtr(rawNew)
         } else {
-            let hp = this.heapPtr()
-            let moved = raw {
-                kor_rt_realloc(hp, this.cap.toUsize(), newCap.toUsize(), PTR_ALIGN)
-            }
+            const hp = this.heapPtr()
+            const oldLayout = MemLayout { size: this.cap.toUsize(), align: PTR_ALIGN }
+            const newLayout = MemLayout { size: newCap.toUsize(), align: PTR_ALIGN }
+            const movedAddr: usize = tryReallocAddr(ptrToAddr(hp), oldLayout, newLayout) catch (e) => trapAllocErr(e)
+            const moved: u8* = raw { ptrFromAddr<u8>(movedAddr) }
             this.storeHeapPtr(moved)
         }
         this.cap = newCap
@@ -185,19 +206,20 @@ export class String {
                 let b: u8 = raw { ptrRead(ptrAdd(hp, i)) }
                 this.buf[i] = b
             }
-            raw {
-                kor_rt_free(hp, this.cap.toUsize(), PTR_ALIGN)
-            }
+            const layout = MemLayout { size: this.cap.toUsize(), align: PTR_ALIGN }
+            let ha = HeapAlloc {}
+            ha.deallocate(hp, layout)
             this.cap = SSO_CAP
             return
         }
         if this.cap <= this.len {
             return
         }
-        let hp = this.heapPtr()
-        let moved = raw {
-            kor_rt_realloc(hp, this.cap.toUsize(), this.len.toUsize(), PTR_ALIGN)
-        }
+        const hp = this.heapPtr()
+        const oldLayout = MemLayout { size: this.cap.toUsize(), align: PTR_ALIGN }
+        const newLayout = MemLayout { size: this.len.toUsize(), align: PTR_ALIGN }
+        const movedAddr: usize = tryReallocAddr(ptrToAddr(hp), oldLayout, newLayout) catch (e) => trapAllocErr(e)
+        const moved: u8* = raw { ptrFromAddr<u8>(movedAddr) }
         this.storeHeapPtr(moved)
         this.cap = this.len
     }
@@ -208,11 +230,10 @@ export class String {
 
     destroy {
         if this.cap > SSO_CAP {
-            let hp = this.heapPtr()
-            let capN = this.cap.toUsize()
-            raw {
-                kor_rt_free(hp, capN, PTR_ALIGN)
-            }
+            const hp = this.heapPtr()
+            const layout = MemLayout { size: this.cap.toUsize(), align: PTR_ALIGN }
+            let ha = HeapAlloc {}
+            ha.deallocate(hp, layout)
         }
     }
 }
