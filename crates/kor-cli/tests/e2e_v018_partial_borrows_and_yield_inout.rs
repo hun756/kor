@@ -528,7 +528,7 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
     assert!(list_src.contains("export inout func atMut(idx: usize): yield inout T"));
     assert!(list_src.contains("class FixedList<T, N>"));
     assert!(list_src.contains("class SmallList<T, N, A: IAllocator = HeapAlloc>"));
-    assert!(list_src.contains("staticAssert(!needsDrop<T>() && !isLinear<T>() && !isPinned<T>(), \"fillBytes requires trivial elements\")"));
+    assert!(list_src.contains("staticAssert(isPod<T>(), \"fillBytes requires Pod elements\")"));
     assert_eq!(
         list_src
             .matches("export inout func atMut(idx: usize): yield inout T")
