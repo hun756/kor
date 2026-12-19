@@ -52,7 +52,7 @@ import sema.check_top { resolveTypeRefNode }
 import sema.scan { intLitU32, nextSig, tokText }
 import sema.scan_spec { pushTypeSpec }
 import sema.check_impl { evalAssertPred, tyContainsTypeParam }
-import sema.model { SemaProgram, findTypeItem, fxCallKey, isSubclassOf, resolveBaseTy }
+import sema.model { ParamMode, SemaProgram, findTypeItem, fxCallKey, isSubclassOf, resolveBaseTy }
 import sema.check_types { isLinearDecl, isPinnedDeclSubst, needsDropDeclSubst }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -83,8 +83,10 @@ import sema.effect_audit {
     checkExplicitGenericBounds,
     checkClosureAgainstFnTy,
     checkFnSigCompat,
+    cbRegionTy,
     exprRootsSym,
-    firstSigTok
+    firstSigTok,
+    nodeMentionsCbRegion
 }
 import sema.body_ops {
     finishCall,
@@ -1251,7 +1253,12 @@ export func walkCallNode(
                             }
                             let cloRetC = prog.cloRetTy.asSlice()[cid.toUsize()]
                             let cloEffC = prog.cloEffMask.asSlice()[cid.toUsize()]
-                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys.asSlice(), cloRetC, cloEffC, at, arg.sym)
+                            let cloModes: u64 = 0
+                            for qi in 0..ccount {
+                                const cm = prog.cloParamMode.asSlice()[cstart + qi]
+                                cloModes = cloModes | (cm.toU64() << (qi.toU64() * 2))
+                            }
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys.asSlice(), cloModes, cloRetC, cloEffC, at, arg.sym)
                         }
                         checkClosureAgainstFnTy(inout prog, inout interner, inout c, ptyC, cid, at, arg.sym)
                     } else if kindOf(c, ptyC) == TyKind.FnType && arg.sym != 0 && arg.member == 0 && arg.typeName == NO_ITEM {
@@ -1267,7 +1274,18 @@ export func walkCallNode(
                             }
                             let fitRet = fit.retTy
                             let fitEff = fit.declaredEff
-                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitRet, fitEff, at, arg.sym)
+                            let fitModes: u64 = 0
+                            for qi in 0..fit.paramCount {
+                                const pm = c.params[fit.paramStart + qi].mode
+                                let pmv: u64 = 0
+                                if pm == ParamMode.Inout {
+                                    pmv = 1
+                                } else if pm == ParamMode.Move {
+                                    pmv = 2
+                                }
+                                fitModes = fitModes | (pmv << (qi.toU64() * 2))
+                            }
+                            checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitModes, fitRet, fitEff, at, arg.sym)
                         } else {
                             checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
                         }
@@ -1613,6 +1631,9 @@ export func walkVarNode(
     }
     const nameByte = c.toks[nameTok].start
     bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
+    if c.capCloId != 0xFFFFFFFF && initId != NO_NODE && cbRegionTy(c, ty) && nodeMentionsCbRegion(c, initId, 0) {
+        c.cbTainted.push(nameSym)
+    }
     // Sprint 47: propagate the with-alloc region taint through locals so
     // `let s = arena.allocStr(...)` cannot be returned either.
     if c.withStack.len() > 0 && (kindOf(c, ty) == .Ptr || kindOf(c, ty) == .Slice || kindOf(c, ty) == .Str || strLike(c, ty)) {

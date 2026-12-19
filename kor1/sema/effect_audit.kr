@@ -504,6 +504,7 @@ export func checkFnSigCompat(
     inout c: BCtx,
     expTy: TyId,
     paramTys: TyId[],
+    paramModes: u64,
     retTy: TyId,
     effMask: u32,
     at: usize,
@@ -520,6 +521,10 @@ export func checkFnSigCompat(
     for pi in 0..paramTys.len {
         let expP = prog.pool.fnParamAt(expTy, pi)
         if !isVague(c, expP) && !isVague(c, paramTys[pi]) && !compat(inout prog, c, expP, paramTys[pi]) {
+            emitTok(inout c, .TypeMismatch, subjectSym, at)
+        }
+        const actualMode = ((paramModes >> (pi.toU64() * 2)) & 3).toU32()
+        if actualMode != prog.pool.fnParamModeAt(expTy, pi) {
             emitTok(inout c, .TypeMismatch, subjectSym, at)
         }
     }
@@ -842,6 +847,61 @@ export func nodeMentionsSym(c: BCtx, nodeId: u32, sym: u32, depth: u32): bool {
     let ch = firstChildOf(c.nodes, nodeId)
     while ch != NO_NODE {
         if nodeMentionsSym(c, ch, sym, depth + 1) {
+            return true
+        }
+        ch = nextSiblingOf(c.nodes, ch)
+    }
+    return false
+}
+
+export func cbRegionTySub(c: BCtx, ty: TyId, depth: u32): bool {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const k = kindOf(c, ty)
+    if k == .Ptr || k == .Slice || k == .Str || strLike(c, ty) {
+        return true
+    }
+    if k == .Option || k == .Array {
+        return cbRegionTySub(c, poolGet(c, ty).inner, depth + 1)
+    }
+    if k == .Aggregate || k == .GenericApp {
+        const owner = poolGet(c, ty).data
+        if owner.toUsize() < c.items.len {
+            const okind = c.items[owner.toUsize()].kind
+            if okind == HirItemKind.ViewStruct {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func cbRegionTy(c: BCtx, ty: TyId): bool => cbRegionTySub(c, ty, 0)
+
+// True when the expression depends on a callback parameter or a local
+// tainted by one (fresh rho_cb provenance, RFC-0005 2.8).
+export func nodeMentionsCbRegion(c: BCtx, nodeId: u32, depth: u32): bool {
+    if depth > REGION_ESCAPE_SCAN_LIMIT || nodeId == NO_NODE || nodeId.toUsize() >= c.nodes.len {
+        return false
+    }
+    const n = c.nodes[nodeId.toUsize()]
+    if (n.kind == NodeKind.IdentExpr || n.kind == NodeKind.ThisExpr) && n.firstTok < c.toks.len {
+        const sym = c.toks[n.firstTok].sym
+        for i in 0..c.cbParams.len() {
+            if c.cbParams.asSlice()[i] == sym {
+                return true
+            }
+        }
+        for i in 0..c.cbTainted.len() {
+            if c.cbTainted.asSlice()[i] == sym {
+                return true
+            }
+        }
+    }
+    let ch = firstChildOf(c.nodes, nodeId)
+    while ch != NO_NODE {
+        if nodeMentionsCbRegion(c, ch, depth + 1) {
             return true
         }
         ch = nextSiblingOf(c.nodes, ch)
