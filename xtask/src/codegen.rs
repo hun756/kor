@@ -813,6 +813,14 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "StructPattern",
     "StructPatField",
     "Missing",
+    "TypeBound",
+    "AssocBoundArg",
+    "AssocEqArg",
+    "AssociatedDecl",
+    "ConstraintAtom",
+    "ConstraintExpr",
+    "FnType",
+    "ErrorUnion",
 ];
 
 const KOR1_KEYWORDS: &[&str] = &[

@@ -66,7 +66,8 @@ impl HirLowerer<'_> {
     }
 
     fn bound_list(&self, list: &ast::TypeBoundList) -> Vec<SymId> {
-        list.qual_idents()
+        list.type_bounds()
+            .filter_map(|bound| bound.qual_ident())
             .map(|path| {
                 self.interner
                     .intern(path.syntax().text().to_string().trim())
