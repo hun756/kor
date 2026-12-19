@@ -9,7 +9,7 @@ workspace "kor1" {
         allow = []
     }
     layer std {
-        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena", "std.context", "std.alloc", "std.list_sort", "std.slice", "std.deque", "std.flat_map", "std.frozen_map", "std.slot_map"]
+        modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena", "std.context", "std.alloc", "std.list_sort", "std.slice", "std.deque", "std.flat_map", "std.frozen_map", "std.slot_map", "std.hash.blake3"]
         allow = ["sys", "core"]
         ceilings = ["-Io"]
     }

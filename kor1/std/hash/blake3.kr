@@ -1,0 +1,294 @@
+@profile(.native)
+module std.hash.blake3
+
+import std.alloc { trapBounds }
+
+// Pure KOR BLAKE3-256: 0 extern "C", 0 heap allocation.
+// The scratch state is stack-local fixed arrays; the tree walk is recursive
+// over the official BLAKE3 chunk/parent structure (chunk size 1024, block 64,
+// 7 rounds, root flags). blake3Hash writes the 32-byte digest into `out` and
+// traps TRAP_BOUNDS when the caller provides less than 32 writable bytes.
+
+export meta const BLAKE3_DIGEST_LEN: usize = 32
+meta const B3_CHUNK_LEN: usize = 1024
+meta const B3_BLOCK_LEN: usize = 64
+meta const B3_CHUNK_START: u32 = 1
+meta const B3_CHUNK_END: u32 = 2
+meta const B3_PARENT: u32 = 4
+meta const B3_ROOT: u32 = 8
+
+struct Hash8 {
+    w0: u32
+    w1: u32
+    w2: u32
+    w3: u32
+    w4: u32
+    w5: u32
+    w6: u32
+    w7: u32
+}
+
+func hashIv(): Hash8 => Hash8 {
+    w0: 0x6A09E667,
+    w1: 0xBB67AE85,
+    w2: 0x3C6EF372,
+    w3: 0xA54FF53A,
+    w4: 0x510E527F,
+    w5: 0x9B05688C,
+    w6: 0x1F83D9AB,
+    w7: 0x5BE0CD19
+}
+
+func hashRotr(x: u32, n: u32): u32 {
+    if n == 0 {
+        return x
+    }
+    const width: u32 = 32
+    return (x >> n) | (x << (width - n))
+}
+
+func hashG(
+    inout s: u32[],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    x: u32,
+    y: u32
+) {
+    let sa = s[a] +% s[b] +% x
+    s[a] = sa
+    let sd = hashRotr(s[d] ^ sa, 16)
+    s[d] = sd
+    let sc = s[c] +% sd
+    s[c] = sc
+    let sb = hashRotr(s[b] ^ sc, 12)
+    s[b] = sb
+    sa = sa +% sb +% y
+    s[a] = sa
+    sd = hashRotr(sd ^ sa, 8)
+    s[d] = sd
+    sc = sc +% sd
+    s[c] = sc
+    sb = hashRotr(sb ^ sc, 7)
+    s[b] = sb
+}
+
+func hashRound(inout s: u32[], m: u32[]) {
+    hashG(inout s[0..16], 0, 4, 8, 12, m[0], m[1])
+    hashG(inout s[0..16], 1, 5, 9, 13, m[2], m[3])
+    hashG(inout s[0..16], 2, 6, 10, 14, m[4], m[5])
+    hashG(inout s[0..16], 3, 7, 11, 15, m[6], m[7])
+    hashG(inout s[0..16], 0, 5, 10, 15, m[8], m[9])
+    hashG(inout s[0..16], 1, 6, 11, 12, m[10], m[11])
+    hashG(inout s[0..16], 2, 7, 8, 13, m[12], m[13])
+    hashG(inout s[0..16], 3, 4, 9, 14, m[14], m[15])
+}
+
+func hashPermIdx(i: u32): u32 => switch i {
+    0 => 2
+    1 => 6
+    2 => 3
+    3 => 10
+    4 => 7
+    5 => 0
+    6 => 4
+    7 => 13
+    8 => 1
+    9 => 11
+    10 => 12
+    11 => 5
+    12 => 9
+    13 => 14
+    14 => 15
+    _ => 8
+}
+
+func hashPermute(inout m: u32[]) {
+    let t: u32[16] = [0; 16]
+    for i in 0..16 {
+        t[i] = m[hashPermIdx(i.toU32()).toUsize()]
+    }
+    for i in 0..16 {
+        m[i] = t[i]
+    }
+}
+
+func hashCompress(
+    inout s: u32[],
+    inout m: u32[],
+    cv: Hash8,
+    blockLen: u32,
+    counter: u64,
+    flags: u32
+): Hash8 {
+    s[0] = cv.w0
+    s[1] = cv.w1
+    s[2] = cv.w2
+    s[3] = cv.w3
+    s[4] = cv.w4
+    s[5] = cv.w5
+    s[6] = cv.w6
+    s[7] = cv.w7
+    s[8] = 0x6A09E667
+    s[9] = 0xBB67AE85
+    s[10] = 0x3C6EF372
+    s[11] = 0xA54FF53A
+    s[12] = (counter & 0xFFFFFFFF).toU32()
+    s[13] = (counter >> 32).toU32()
+    s[14] = blockLen
+    s[15] = flags
+    for r in 0..7 {
+        hashRound(inout s[0..16], m[0..16])
+        if r != 6 {
+            hashPermute(inout m[0..16])
+        }
+    }
+    let out = Hash8 {
+        w0: s[0] ^ s[8],
+        w1: s[1] ^ s[9],
+        w2: s[2] ^ s[10],
+        w3: s[3] ^ s[11],
+        w4: s[4] ^ s[12],
+        w5: s[5] ^ s[13],
+        w6: s[6] ^ s[14],
+        w7: s[7] ^ s[15]
+    }
+    return out
+}
+
+func hashWords(inout m: u32[], data: u8[], base: usize, avail: usize) {
+    for i in 0..16 {
+        let v: u32 = 0
+        for j in 0..4 {
+            const off = i * 4 + j
+            if off < avail {
+                const sh = j.toU32() * 8
+                v = v | data[base + off].toU32() << sh
+            }
+        }
+        m[i] = v
+    }
+}
+
+func hashChunk(
+    inout s: u32[],
+    inout m: u32[],
+    data: u8[],
+    base: usize,
+    len: usize,
+    counter: u64,
+    root: bool
+): Hash8 {
+    let cv = hashIv()
+    let pos: usize = 0
+    let blocks: u32 = 0
+    while len - pos > B3_BLOCK_LEN {
+        hashWords(inout m[0..16], data, base + pos, B3_BLOCK_LEN)
+        const startFlag: u32 = if blocks == 0 {
+            B3_CHUNK_START
+        } else {
+            0
+        }
+        cv = hashCompress(inout s[0..16], inout m[0..16], cv, B3_BLOCK_LEN.toU32(), counter, startFlag)
+        blocks += 1
+        pos += B3_BLOCK_LEN
+    }
+    const tail = len - pos
+    hashWords(inout m[0..16], data, base + pos, tail)
+    let flags: u32 = B3_CHUNK_END
+    if blocks == 0 {
+        flags = flags | B3_CHUNK_START
+    }
+    if root {
+        flags = flags | B3_ROOT
+    }
+    return hashCompress(inout s[0..16], inout m[0..16], cv, tail.toU32(), counter, flags)
+}
+
+func hashParent(
+    inout s: u32[],
+    inout m: u32[],
+    left: Hash8,
+    right: Hash8,
+    root: bool
+): Hash8 {
+    m[0] = left.w0
+    m[1] = left.w1
+    m[2] = left.w2
+    m[3] = left.w3
+    m[4] = left.w4
+    m[5] = left.w5
+    m[6] = left.w6
+    m[7] = left.w7
+    m[8] = right.w0
+    m[9] = right.w1
+    m[10] = right.w2
+    m[11] = right.w3
+    m[12] = right.w4
+    m[13] = right.w5
+    m[14] = right.w6
+    m[15] = right.w7
+    let flags: u32 = B3_PARENT
+    if root {
+        flags = flags | B3_ROOT
+    }
+    return hashCompress(inout s[0..16], inout m[0..16], hashIv(), B3_BLOCK_LEN.toU32(), 0, flags)
+}
+
+func hashLeftSubtreeLen(len: usize): usize {
+    const half = (len + 1) / 2
+    let p: usize = 1
+    while p < half {
+        p = p * 2
+    }
+    return p
+}
+
+func hashTree(
+    inout s: u32[],
+    inout m: u32[],
+    data: u8[],
+    base: usize,
+    len: usize,
+    counter: u64,
+    root: bool
+): Hash8 {
+    if len <= B3_CHUNK_LEN {
+        return hashChunk(inout s[0..16], inout m[0..16], data, base, len, counter, root)
+    }
+    const split = hashLeftSubtreeLen(len)
+    const left = hashTree(inout s[0..16], inout m[0..16], data, base, split, counter, false)
+    const rightChunks = (split / B3_CHUNK_LEN).toU64()
+    const right = hashTree(inout s[0..16], inout m[0..16], data, base + split, len - split, counter + rightChunks, false)
+    return hashParent(inout s[0..16], inout m[0..16], left, right, root)
+}
+
+func hashWriteWord(inout out: u8[], at: usize, w: u32) {
+    out[at] = (w & 0xFF).toU8()
+    out[at + 1] = ((w >> 8) & 0xFF).toU8()
+    out[at + 2] = ((w >> 16) & 0xFF).toU8()
+    out[at + 3] = ((w >> 24) & 0xFF).toU8()
+}
+
+export pure func blake3Hash(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign } {
+    if out.len < BLAKE3_DIGEST_LEN {
+        trapBounds()
+    }
+    let s: u32[16] = [0; 16]
+    let m: u32[16] = [0; 16]
+    const cv = hashTree(inout s[0..16], inout m[0..16], data, 0, data.len, 0, true)
+    hashWriteWord(inout out, 0, cv.w0)
+    hashWriteWord(inout out, 4, cv.w1)
+    hashWriteWord(inout out, 8, cv.w2)
+    hashWriteWord(inout out, 12, cv.w3)
+    hashWriteWord(inout out, 16, cv.w4)
+    hashWriteWord(inout out, 20, cv.w5)
+    hashWriteWord(inout out, 24, cv.w6)
+    hashWriteWord(inout out, 28, cv.w7)
+}
+
+// Compatibility spelling used by the compiler's KBC integrity paths.
+export pure func blake3Digest(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign } {
+    blake3Hash(data, inout out)
+}
