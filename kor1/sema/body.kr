@@ -22,6 +22,8 @@ import sema.bctx {
     LocalVar,
     NO_ITEM,
     WithScope,
+    appArgCount,
+    appArgAt,
     bindLocal,
     allInitFieldsReady,
     findMethodOf,
@@ -85,8 +87,11 @@ import sema.model {
     GENK_EFFECTS,
     GEN_NO_DEFAULT,
     SemaProgram,
-    findTypeItem
+    findTypeItem,
+    ownerSpanOf
 }
+import sema.scan_spec { pushTypeSpec }
+import sema.check_extra { resolveTypeRefSpec }
 import sema.ty {
     ARRAY_LEN_PARAM,
     TY_BOOL,
@@ -126,7 +131,9 @@ import sema.effect_audit {
     fieldNameSymOf,
     countInoutYieldStmts,
     importedBySelector,
-    yieldStmtIsInout
+    yieldStmtIsInout,
+    cbRegionTy,
+    nodeMentionsCbRegion
 }
 import sema.body_expr {
     thisAssignFieldOf,
@@ -310,7 +317,7 @@ func walkExprNode(
                 return pathE(base, innerU, member, NO_ITEM)
             }
         }
-        let acc0 = memberAccess(inout c, base, member)
+        let acc0 = memberAccess(inout prog, inout c, base, member)
         // Sprint 36: first-class `str` members. `.len`/`.bytes` and the
         // builtin text methods resolve here (kir intercepts the calls);
         // everything else falls through to memberAccess above.
@@ -404,7 +411,7 @@ func walkExprNode(
             if getItem != NO_ITEM && yieldItem == NO_ITEM {
                 let callee2 = acc
                 callee2.ty = TY_UNKNOWN
-                let synthesized = walkCallNode(inout prog, inout interner, inout c, callee2, NO_NODE, node.firstTok, hook)
+                let synthesized = walkCallNode(inout prog, inout interner, inout c, callee2, NO_NODE, node.firstTok, NO_NODE, hook)
                 synthesized.member = acc.member
                 synthesized.owner = acc.owner
                 return synthesized
@@ -528,7 +535,7 @@ func walkExprNode(
                 }
             }
         }
-        return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at, hook)
+        return walkCallNode(inout prog, inout interner, inout c, callee, argListId, at, exprId, hook)
     }
     if kind == NodeKind.BinaryExpr || kind == NodeKind.RangeExpr {
         // Sprint 56 perf: first/next sibling instead of childList alloc/free
@@ -599,6 +606,16 @@ func walkExprNode(
             }
         }
         let rhs = hook.walk(inout prog, inout interner, inout c, rhsId, inout hook)
+        if isAssignOp(op) && c.capCloId != 0xFFFFFFFF && lhs.sym != 0 {
+            const lslotCb = findLocal(c, lhs.sym)
+            if lslotCb.toI32() < c.capBarrier {
+                if cbRegionTy(c, rhs.ty) && nodeMentionsCbRegion(c, rhsId, 0) {
+                    emitTok(inout c, .RegionEscapeViolation, lhs.sym, opIdx)
+                }
+            } else if cbRegionTy(c, rhs.ty) && nodeMentionsCbRegion(c, rhsId, 0) {
+                c.cbTainted.push(lhs.sym)
+            }
+        }
         if lhsDot != 0 && isCmpOp(op) && kindOf(c, rhs.ty) == TyKind.Enum {
             const ei = poolGet(c, rhs.ty).data
             if enumVariantIndexOf(c, ei, lhsDot) == 0xFFFFFFFF {
@@ -858,6 +875,34 @@ func walkExprNode(
             let inst = tempOf(e, TY_UNKNOWN)
             inst.typeName = e.typeName
             inst.sym = e.sym
+            if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < prog.items.len() {
+                const specI = pushTypeSpec(c.src, c.toks, node.firstTok, node.firstTok + node.tokCount, inout prog)
+                const specIR = prog.typeSpecs.asSlice()[specI.toUsize()]
+                const owI = ownerSpanOf(prog, prog.items.asSlice()[c.itemIdx.toUsize()])
+                const curItemI = prog.items.asSlice()[c.itemIdx.toUsize()]
+                const resTy = resolveTypeRefSpec(
+                    inout prog,
+                    c.modIdx,
+                    specIR,
+                    owI.start,
+                    owI.count,
+                    curItemI.genericStart,
+                    curItemI.genericCount,
+                    inout interner
+                )
+                refreshPool(inout prog, inout c)
+                let hasConstArg = false
+                if kindOf(c, resTy) == TyKind.GenericApp {
+                    for agi in 0..appArgCount(c, resTy) {
+                        if poolGet(c, appArgAt(c, resTy, agi)).kind == TyKind.ConstIntArg {
+                            hasConstArg = true
+                        }
+                    }
+                }
+                if !hasConstArg {
+                    inst.ty = resTy
+                }
+            }
             return inst
         }
         return e
@@ -1083,7 +1128,7 @@ func walkExprNode(
         base.placeRoot = true
         let callMember = c.items[synth.toUsize()].nameSym
         let calleeInfo = pathE(base, TY_UNKNOWN, callMember, owner)
-        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok, hook)
+        return walkCallNode(inout prog, inout interner, inout c, calleeInfo, argListId, node.firstTok, exprId, hook)
     }
     if kind == NodeKind.PostfixDerefExpr {
         const baseId = firstChildOf(c.nodes, exprId)
@@ -1094,7 +1139,7 @@ func walkExprNode(
         if c.nodes[baseId.toUsize()].kind == NodeKind.FieldExpr {
             return base
         }
-        return memberAccess(inout c, base, 0)
+        return memberAccess(inout prog, inout c, base, 0)
     }
     if kind == NodeKind.LoopExpr {
         const r = walkLoopExprNode(inout prog, inout interner, inout c, exprId, hook)
@@ -1456,6 +1501,8 @@ export func checkModuleBodies(
         expectedFnTy: TY_NONE,
         withStack: List<WithScope>.withCapacity(4),
         regionSyms: List<u32>.withCapacity(8),
+        cbParams: List<u32>.withCapacity(4),
+        cbTainted: List<u32>.withCapacity(4),
         findCache: SymMap<u32>.new(),
         localIdx: SymMap<u32>.new(),
         tyMemo: SymMap<u8>.new()

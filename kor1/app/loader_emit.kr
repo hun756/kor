@@ -11,7 +11,7 @@ import std.str { StrBuf, startsWith, strEq }
 import ws.manifest { WsManifest, parseWorkspace }
 import sema.model { SemaProgram }
 import sema.check_top { checkWorkspace }
-import sema.effects { fxCaptureModuleDecls, fxCaptureModuleBodies }
+import sema.effects { fxCaptureModuleDeclsPhase, fxCaptureModuleBodies }
 import sema.diag { SemaDiag }
 import query.db { FileId, QueryDb }
 import query.cache { KriCache, kriSrcHash }
@@ -533,39 +533,29 @@ export func checkPipeline(
         checkReservedNamespaces(prog, db, root, entryDir, inout ws, inout interner, inout diags)
         // Sprint 46: capture v2 declarations before checkWorkspace so
         // legacy transitive-effect propagation already sees fxFlags
-        // (fxLegacyGain exclusion); body-pass capture stays as the
-        // LSP single-module fallback.
-        for fi in 0..db.fileCount() {
-            const fid = FileId { raw: fi.toU32() }
-            const slot = db.slotAt(fid)
-            if slot.modIdx == 0xFFFFFFFF {
-                continue
+        // (fxLegacyGain exclusion). Body effect capture runs once in
+        // checkDbBodies after receiver resolution; the fallback below only
+        // runs when signature diagnostics already exist.
+        let phaseIdx: u32 = 1
+        while phaseIdx <= 2 {
+            for fi in 0..db.fileCount() {
+                const fid = FileId { raw: fi.toU32() }
+                const slot = db.slotAt(fid)
+                if slot.modIdx == 0xFFFFFFFF {
+                    continue
+                }
+                fxCaptureModuleDeclsPhase(
+                    inout prog,
+                    db.srcSlice(fid),
+                    db.tokSlice(fid),
+                    db.nodeSlice(fid),
+                    slot.modIdx,
+                    phaseIdx.toU8(),
+                    inout interner,
+                    inout diags
+                )
             }
-            fxCaptureModuleDecls(
-                inout prog,
-                db.srcSlice(fid),
-                db.tokSlice(fid),
-                db.nodeSlice(fid),
-                slot.modIdx,
-                inout interner,
-                inout diags
-            )
-        }
-        for fi in 0..db.fileCount() {
-            const fid = FileId { raw: fi.toU32() }
-            const slot = db.slotAt(fid)
-            if slot.modIdx == 0xFFFFFFFF {
-                continue
-            }
-            fxCaptureModuleBodies(
-                inout prog,
-                db.srcSlice(fid),
-                db.tokSlice(fid),
-                db.nodeSlice(fid),
-                slot.modIdx,
-                inout interner,
-                inout diags
-            )
+            phaseIdx += 1
         }
         const semaDiags = checkWorkspace(
             inout prog,
@@ -592,6 +582,23 @@ export func checkPipeline(
         let checkedCount: u32 = 0
         if diags.len() == 0 {
             checkedCount = checkDbBodies(inout prog, db, inout interner, inout diags)
+        } else {
+            for fi in 0..db.fileCount() {
+                const fid = FileId { raw: fi.toU32() }
+                const slot = db.slotAt(fid)
+                if slot.modIdx == 0xFFFFFFFF {
+                    continue
+                }
+                fxCaptureModuleBodies(
+                    inout prog,
+                    db.srcSlice(fid),
+                    db.tokSlice(fid),
+                    db.nodeSlice(fid),
+                    slot.modIdx,
+                    inout interner,
+                    inout diags
+                )
+            }
         }
         if chkTiming {
             let ct3 = nowMs()

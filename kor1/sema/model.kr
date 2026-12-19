@@ -81,6 +81,7 @@ export struct TypeRefSpec {
     export fnUsesSym: u32
     export fnForbidsMask: u64
     export fnForbidsProp: u32
+    export fnParamModes: u64
     export isPoly: bool
     export isThin: bool
     export isPolyList: bool
@@ -130,6 +131,8 @@ export struct SemaField {
     // Sprint 37: @json field attributes (0 = plain field).
     export jsonFlags: u32
     export jsonNameSym: u32
+    export discrValue: i64
+    export hasDiscr: bool
 }
 
 export struct SemaItem {
@@ -242,6 +245,19 @@ export linear class SemaProgram {
     export fxItemLabel: List<u32>
     export fxNameFirst: FrozenMap<u32, u32>
     export fxExternFirst: FrozenMap<u32, u32>
+    export fxMethodHead: FrozenMap<u32, u32>
+    export fxMethodNext: List<u32>
+    export fxCallTarget: FlatMap<u64, u64>
+    // Receiver TyId -> allocator projection strip (0 or Alloc.Heap); declarations are fixed before body calls run.
+    export fxStripCache: FlatMap<u32, u64>
+    // Associated type declarations (`type Effects: effects`, `type Forbids: forbids`)
+    // on interfaces and concrete types; effects/forbids projection reads these values.
+    export assocOwner: List<u32>
+    export assocName: List<u32>
+    export assocKind: List<u8>
+    export assocEff: List<u64>
+    export assocProp: List<u32>
+    export assocHasValue: List<bool>
     export fxNlPos: List<usize>
     export conformOwner: List<u32>
     export conformIface: List<u32> // Generic bounds declared by function signatures: owner item, type-param
@@ -441,6 +457,16 @@ export linear class SemaProgram {
             fxItemLabel: List<u32>.new(),
             fxNameFirst: FrozenMap<u32, u32>.new(),
             fxExternFirst: FrozenMap<u32, u32>.new(),
+            fxMethodHead: FrozenMap<u32, u32>.new(),
+            fxMethodNext: List<u32>.new(),
+            fxCallTarget: FlatMap<u64, u64>.withCapacity(cap: 16384),
+            fxStripCache: FlatMap<u32, u64>.withCapacity(cap: 512),
+            assocOwner: List<u32>.withCapacity(8),
+            assocName: List<u32>.withCapacity(8),
+            assocKind: List<u8>.withCapacity(8),
+            assocEff: List<u64>.withCapacity(8),
+            assocProp: List<u32>.withCapacity(8),
+            assocHasValue: List<bool>.withCapacity(8),
             fxNlPos: List<usize>.new(),
             polyForbidsMask: List<u64>.withCapacity(8),
             polyForbidsProp: List<u32>.withCapacity(8),
@@ -536,6 +562,27 @@ export linear class SemaProgram {
         (move nameMap).free()
         (move externMap).free()
     }
+    export inout (fxMethodHead, fxMethodNext, fxCallTarget) in (items) func indexFxMethods() uses { Alloc.Heap } {
+        const itemList = this.items.asSlice()
+        let methodMap = FlatMap<u32, u32>.withCapacity(cap: itemList.len() + 16)
+        this.fxMethodNext.clear()
+        this.fxCallTarget.clear()
+        for i in 0..itemList.len {
+            this.fxMethodNext.push(NONE_ITEM)
+            const itm = itemList[i]
+            if itm.nameSym != 0 && itm.kind == HirItemKind.Func && itm.ownerItemIdx != NONE_ITEM {
+                const prevM = if const hm = methodMap.get(itm.nameSym) {
+                    hm
+                } else {
+                    NONE_ITEM
+                }
+                const _ = this.fxMethodNext.set(i, prevM)
+                const _ = methodMap.insert(itm.nameSym, i.toU32())
+            }
+        }
+        this.fxMethodHead = FrozenMap<u32, u32>.fromFlatMap(inout methodMap)
+        (move methodMap).free()
+    }
     export inout (fxEdgeFrom, fxEdgeTo, fxEdgeLabel) in (fxNlPos) func recordCallEdge(
         inout fxEdgeTok: List<usize>,
         inout fxEdgeStrip: List<u64>,
@@ -571,6 +618,16 @@ export linear class SemaProgram {
         (move this.modBySym).free()
         (move this.fxNameFirst).free()
         (move this.fxExternFirst).free()
+        (move this.fxMethodHead).free()
+        (move this.fxMethodNext).free()
+        (move this.fxCallTarget).free()
+        (move this.fxStripCache).free()
+        (move this.assocOwner).free()
+        (move this.assocName).free()
+        (move this.assocKind).free()
+        (move this.assocEff).free()
+        (move this.assocProp).free()
+        (move this.assocHasValue).free()
         (move this.modules).free()
         (move this.items).free()
         (move this.imports).free()
@@ -675,6 +732,10 @@ export func hashPairU32(a: u32, b: u32): u32 {
     let h = (a ^ 0x811C9DC5) *% 0x85EBCA6B
     h = (h ^ b) *% 0xC2B2AE35
     return h ^ (h >> 16)
+}
+
+export func fxCallKey(modIdx: u32, nodeId: u32): u64 {
+    return (modIdx.toU64() << 32) | nodeId.toU64()
 }
 
 func nextPow2AtLeast(n: usize, minCap: usize): usize {
@@ -1349,7 +1410,9 @@ export func fieldWithTy(f: SemaField, tyId: TyId): SemaField => SemaField {
     defaultNameSym: f.defaultNameSym,
     bitWidth: f.bitWidth,
     bitOffset: f.bitOffset,
-    bitSigned: f.bitSigned
+    bitSigned: f.bitSigned,
+    discrValue: f.discrValue,
+    hasDiscr: f.hasDiscr
 }
 
 export func fieldWithBits(f: SemaField, tyId: TyId, bitWidth: u8, bitOffset: u8, bitSigned: bool): SemaField => SemaField {
@@ -1363,7 +1426,9 @@ export func fieldWithBits(f: SemaField, tyId: TyId, bitWidth: u8, bitOffset: u8,
     defaultNameSym: f.defaultNameSym,
     bitWidth,
     bitOffset,
-    bitSigned
+    bitSigned,
+    discrValue: f.discrValue,
+    hasDiscr: f.hasDiscr
 }
 
 export func itemWithFieldSpan(it: SemaItem, fieldStart: usize, fieldCount: usize): SemaItem => SemaItem {

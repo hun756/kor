@@ -7,7 +7,7 @@ import std.string { String }
 import std.interner { Interner }
 import syntax.kind { NodeKind, NO_NODE, SyntaxNode, Token }
 import hir.types { HirItemKind, Visibility }
-import sema.model { SemaProgram }
+import sema.model { NONE_ITEM, SemaProgram, fxCallKey }
 import sema.diag { SemaDiag, DiagKind }
 import sema.effects.mask {
     EffectMask,
@@ -127,6 +127,25 @@ func emitChainDiag(
         })
 }
 
+func closureCalleeBits(
+    prog: SemaProgram,
+    calleeIdx: u32,
+    callStrip: EffectMask
+): EffectMask {
+    if calleeIdx == NONE_ITEM || calleeIdx == FXM_NO_ITEM || calleeIdx.toUsize() >= prog.items.len() {
+        return EffectMask.none()
+    }
+    const cit = prog.items.asSlice()[calleeIdx.toUsize()]
+    if cit.kind == HirItemKind.ExternFunc {
+        return resolveExternEffect(cit, callStrip)
+    }
+    if calleeIdx.toUsize() < prog.fxInferred.len() {
+        const inf = prog.fxInferred.asSlice()[calleeIdx.toUsize()]
+        return EffectMask.of(inf).union(EffectMask.of(cit.fxUses)).without(callStrip)
+    }
+    return EffectMask.none()
+}
+
 export func closureBodyMask(
     inout prog: SemaProgram,
     src: Str,
@@ -166,17 +185,33 @@ export func closureBodyMask(
             if target.isDiag {
                 bits = bits.union(EffectMask.of(FXM_DIAG).without(callStrip))
             } else if target.nameSym != 0 && !strEq(interner.resolve(target.nameSym), "dbg") {
-                const ci = resolveCalleeItem(prog, target.nameSym, modIdx)
-                if ci != FXM_NO_ITEM {
-                    const cit = prog.items.asSlice()[ci.toUsize()]
-                    if cit.kind == HirItemKind.ExternFunc {
-                        bits = bits.union(resolveExternEffect(cit, callStrip))
-                    } else if ci.toUsize() < prog.fxInferred.len() {
-                        const inf = prog.fxInferred.asSlice()[ci.toUsize()]
-                        bits = bits.union(
-                            EffectMask.of(inf).union(EffectMask.of(cit.fxUses)).without(callStrip)
-                        )
+                let resolvedTarget = NONE_ITEM
+                let resolvedStrip = EffectMask.none()
+                let haveResolved = false
+                if const hitC = prog.fxCallTarget.get(fxCallKey(modIdx, nid)) {
+                    resolvedTarget = (hitC & 0xFFFFFFFF).toU32()
+                    resolvedStrip = EffectMask.of(hitC >> 32)
+                    haveResolved = true
+                }
+                if haveResolved {
+                    bits = bits.union(closureCalleeBits(prog, resolvedTarget, callStrip.union(resolvedStrip)))
+                } else if target.isMember {
+                    let midx = if const headM = prog.fxMethodHead.get(target.nameSym) {
+                        headM
+                    } else {
+                        NONE_ITEM
                     }
+                    while midx != NONE_ITEM {
+                        bits = bits.union(closureCalleeBits(prog, midx, callStrip))
+                        midx = if midx.toUsize() < prog.fxMethodNext.len() {
+                            prog.fxMethodNext.asSlice()[midx.toUsize()]
+                        } else {
+                            NONE_ITEM
+                        }
+                    }
+                } else {
+                    const ci = resolveCalleeItem(prog, target.nameSym, modIdx)
+                    bits = bits.union(closureCalleeBits(prog, ci, callStrip))
                 }
             }
         }

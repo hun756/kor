@@ -53,7 +53,12 @@ import syntax.kind { TokKind, NodeKind, NO_NODE }
 import syntax.parser_core { tokIs }
 import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import sema.body_hook { ExprWalkHook }
-import sema.effect_audit { closureEffOf }
+import sema.effect_audit {
+    cbRegionTy,
+    closureEffOf,
+    nodeMentionsCbRegion,
+    withTailExprId
+}
 import sema.body_ops { memberAccess, optMemberSym }
 import sema.call_check { walkCallNode }
 import sema.body_stmt { walkBlockNode }
@@ -114,6 +119,8 @@ export func walkClosureNode(
     c.capBarrier = outerTop.toI32()
     c.capCloId = cloId
     c.capIsMove = isMove
+    const cbParamBase = c.cbParams.len()
+    const cbTaintBase = c.cbTainted.len()
     let paramCount: usize = 0
     const plId = findChildKind(c.nodes, nodeId, NodeKind.ClosureParamList)
     if plId != NO_NODE {
@@ -151,6 +158,9 @@ export func walkClosureNode(
                 prog.cloParamTy.push(ty)
                 if nameSym != 0 {
                     bindLocal(inout c, nameSym, ty, mode != 0, .Local, c.toks[nameTok].start)
+                    if mode != 2 {
+                        c.cbParams.push(nameSym)
+                    }
                 }
                 paramCount += 1
             }
@@ -210,6 +220,16 @@ export func walkClosureNode(
         }
     }
     c.depth = savedDepth
+    if lastChild != NO_NODE && cbRegionTy(c, bodyTy) {
+        const tailId = if c.nodes[lastChild.toUsize()].kind == NodeKind.Block {
+            withTailExprId(c, lastChild)
+        } else {
+            lastChild
+        }
+        if tailId != NO_NODE && nodeMentionsCbRegion(c, tailId, 0) {
+            emitTok(inout c, .RegionEscapeViolation, 0, node.firstTok)
+        }
+    }
     if explicitRet != TY_NONE && bodyTy != TY_UNKNOWN && bodyTy != TY_NONE && !isVague(c, bodyTy) {
         if !compat(inout prog, c, explicitRet, bodyTy) {
             emitTok(inout c, .TypeMismatch, 0, node.firstTok)
@@ -242,6 +262,10 @@ export func walkClosureNode(
                 let cloTyP = prog.cloParamTy.asSlice()[prog.cloParamStart.asSlice()[cloId.toUsize()] + pi]
                 let expTyP = prog.pool.fnParamAt(expected, pi)
                 if !isVague(c, cloTyP) && !isVague(c, expTyP) && !compat(inout prog, c, expTyP, cloTyP) {
+                    emitTok(inout c, .TypeMismatch, 0, node.firstTok)
+                }
+                const cloModeP = prog.cloParamMode.asSlice()[prog.cloParamStart.asSlice()[cloId.toUsize()] + pi]
+                if cloModeP != prog.pool.fnParamModeAt(expected, pi) {
                     emitTok(inout c, .TypeMismatch, 0, node.firstTok)
                 }
             }
@@ -331,6 +355,8 @@ export func walkClosureNode(
     c.fnRetTy = savedRetTy
     c.fnDeclaredEff = savedEff
     c.fnErrTy = savedErr
+    c.cbParams.truncate(cbParamBase)
+    c.cbTainted.truncate(cbTaintBase)
     c.localTop = outerTop
     const cloTy = prog.pool.internClosure(cloId)
     refreshPool(inout prog, inout c)
@@ -482,13 +508,13 @@ export func walkOptChainNode(
     }
     let member = optMemberSym(c, exprId)
     if kind == NodeKind.OptFieldExpr {
-        let m = memberAccess(inout c, innerBase, member)
+        let m = memberAccess(inout prog, inout c, innerBase, member)
         let wt2 = wrapOptTy(inout prog, inout c, m.ty)
         return litE(wt2)
     }
-    let callee = memberAccess(inout c, innerBase, member)
+    let callee = memberAccess(inout prog, inout c, innerBase, member)
     let argListId = findChildKind(c.nodes, exprId, NodeKind.ArgList)
-    let res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, node.firstTok, hook)
+    let res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, node.firstTok, exprId, hook)
     let wt3 = wrapOptTy(inout prog, inout c, res.ty)
     return litE(wt3)
 }

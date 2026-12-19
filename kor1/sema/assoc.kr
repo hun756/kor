@@ -1,0 +1,749 @@
+@profile(.native)
+module sema.assoc
+
+import std.str { Str, strEq }
+import std.list { List }
+import std.interner { Interner }
+import syntax.kind { Token, TokKind }
+import syntax.parser_core { tokIs, skipTrivia }
+import hir.types { HirItemKind }
+import sema.diag { SemaDiag, DiagKind }
+import sema.effects.mask {
+    EffectMask,
+    ParsedFxSet,
+    PropMask,
+    effectOfParts,
+    emptyParsedFxSet,
+    propByName
+}
+import sema.model {
+    NONE_ITEM,
+    SemaProgram,
+    boundSymsOfItem,
+    findMethodOf,
+    findTypeItem
+}
+
+export meta const ASSOC_KIND_EFFECTS: u8 = 1
+export meta const ASSOC_KIND_FORBIDS: u8 = 2
+
+export struct AssocMask {
+    export eff: u64
+    export propBits: u32
+    export found: bool
+}
+
+func isNameKind(k: TokKind): bool => k == .Ident || k == .Keyword
+
+func isTriviaAssoc(k: TokKind): bool => switch k {
+    .Whitespace,
+    .Newline,
+    .LineComment,
+    .DocComment,
+    .BlockComment => true
+    _ => false
+}
+
+func tokenText(src: Str, t: Token): Str => src[t.start..t.start + t.len]
+
+func nextSigAssoc(toks: Token[], from: usize): usize {
+    let p = from
+    while p < toks.len && isTriviaAssoc(toks[p].kind) {
+        p += 1
+    }
+    return p
+}
+
+func matchBraceAssoc(src: Str, toks: Token[], open: usize, stop: usize): usize {
+    let depth: i32 = 0
+    let i = open
+    while i < stop && i < toks.len {
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+        } else if tokIs(src, toks, i, "}") {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return stop
+}
+
+func addConstraintAtom(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    stop: usize,
+    kind: u8,
+    inout eff: u64,
+    inout prop: u32
+) {
+    let p = nextSigAssoc(toks, pos)
+    if p >= stop || p >= toks.len || !isNameKind(toks[p].kind) {
+        pos = if p > pos { p } else { pos + 1 }
+        return
+    }
+    const first = tokenText(src, toks[p])
+    let q = nextSigAssoc(toks, p + 1)
+    let second: Str = ""
+    if q < stop && q < toks.len && tokIs(src, toks, q, ".") {
+        const a = nextSigAssoc(toks, q + 1)
+        if a < stop && a < toks.len && isNameKind(toks[a].kind) {
+            second = tokenText(src, toks[a])
+            q = nextSigAssoc(toks, a + 1)
+        }
+    }
+    if kind == ASSOC_KIND_EFFECTS {
+        eff = eff | effectOfParts(first, second).bits
+    } else {
+        if second.len == 0 {
+            const pm = propByName(first)
+            if pm.bits != 0 {
+                prop = prop | pm.bits
+            } else {
+                eff = eff | effectOfParts(first, second).bits
+            }
+        } else {
+            eff = eff | effectOfParts(first, second).bits
+        }
+    }
+    pos = if q > pos { q } else { pos + 1 }
+}
+
+export struct DottedName {
+    export firstSym: u32
+    export secondSym: u32
+    export valid: bool
+}
+
+export func triviaEndAt(toks: Token[], from: usize): usize {
+    let p: usize = from
+    skipTrivia(toks, inout p)
+    return p
+}
+
+export func isNameTok(k: TokKind): bool => k == .Ident || k == .Keyword
+
+export func emitFxDiag(inout diags: List<SemaDiag>, kind: DiagKind, modSym: u32, subjectSym: u32, tokByte: usize) uses { Alloc.Heap } {
+    diags.push(SemaDiag { msgSym: 0, kind: kind, modSym: modSym, subjectSym: subjectSym, tokStart: tokByte, tokLen: 0 })
+}
+
+export func aliasMaskOf(prog: SemaProgram, nameSym: u32): EffectMask {
+    for i in 0..prog.fxAliasName.len() {
+        if prog.fxAliasName.asSlice()[i] == nameSym { return EffectMask.of(prog.fxAliasMask.asSlice()[i]) }
+    }
+    return EffectMask.none()
+}
+
+export func aliasExists(prog: SemaProgram, nameSym: u32): bool {
+    for i in 0..prog.fxAliasName.len() {
+        if prog.fxAliasName.asSlice()[i] == nameSym { return true }
+    }
+    return false
+}
+
+export func readDottedName(src: Str, toks: Token[], inout pos: usize, stop: usize): DottedName {
+    const limit = if stop < toks.len { stop } else { toks.len }
+    let p = triviaEndAt(toks, pos)
+    if p >= limit || !isNameTok(toks[p].kind) { return DottedName { firstSym: 0, secondSym: 0, valid: false } }
+    const first = toks[p].sym
+    p += 1
+    let second: u32 = 0
+    let segs: usize = 1
+    let valid = true
+    loop {
+        const d = triviaEndAt(toks, p)
+        if d >= limit || !tokIs(src, toks, d, ".") { break }
+        const a = triviaEndAt(toks, d + 1)
+        if a >= limit || !isNameTok(toks[a].kind) {
+            p = d + 1
+            valid = false
+            break
+        }
+        segs += 1
+        if segs == 2 { second = toks[a].sym } else { valid = false }
+        p = a + 1
+    }
+    pos = p
+    return DottedName { firstSym: first, secondSym: second, valid: valid }
+}
+
+export func parseDelimitedList(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>,
+    src: Str,
+    toks: Token[],
+    at: usize,
+    endTok: Str,
+    allowProps: bool,
+    allowAlias: bool,
+    modSym: u32,
+    itemIdx: u32,
+    projRole: u8
+): ParsedFxSet uses { Alloc.Heap } {
+    let out = emptyParsedFxSet()
+    let i = triviaEndAt(toks, at)
+    if allowAlias && (i >= toks.len || !tokIs(src, toks, i, "{")) {
+        if i < toks.len && isNameTok(toks[i].kind) {
+            const sym = toks[i].sym
+            let j = i
+            const dnU = readDottedName(src, toks, inout j, toks.len)
+            if dnU.valid && dnU.firstSym != 0 {
+                const second = if dnU.secondSym != 0 {
+                    interner.resolve(dnU.secondSym)
+                } else {
+                    ""
+                }
+                const effU = effectOfParts(interner.resolve(dnU.firstSym), second)
+                if !effU.isEmpty() {
+                    out.eff = effU
+                    out.empty = false
+                    return out
+                }
+                if projRole != 0 && itemIdx != NONE_ITEM {
+                    if dnU.secondSym != 0 && isGenericParamInScope(prog, itemIdx, dnU.firstSym) {
+                        const pr = resolveProjection(inout interner, prog, itemIdx, dnU.firstSym, dnU.secondSym)
+                        if !pr.found {
+                            out.bad = true
+                            emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[i].sym, toks[i].start)
+                            return out
+                        }
+                        return ParsedFxSet {
+                            eff: EffectMask.of(pr.eff),
+                            props: PropMask.of(pr.propBits),
+                            empty: false,
+                            bad: false
+                        }
+                    }
+                    if dnU.secondSym == 0 && looksLikeAssocEffectName(inout interner, dnU.firstSym) {
+                        const kindP = if projRole == 2 {
+                            ASSOC_KIND_FORBIDS
+                        } else {
+                            ASSOC_KIND_EFFECTS
+                        }
+                        if itemIdx.toUsize() < prog.items.len() {
+                            const itP = prog.items.asSlice()[itemIdx.toUsize()]
+                            if itP.ownerItemIdx != NONE_ITEM && assocDeclExists(prog, itP.ownerItemIdx, dnU.firstSym, kindP) {
+                                const prO = resolveOwnerAssoc(inout interner, prog, itemIdx, dnU.firstSym)
+                                return ParsedFxSet {
+                                    eff: EffectMask.of(prO.eff),
+                                    props: PropMask.of(prO.propBits),
+                                    empty: false,
+                                    bad: false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if aliasExists(prog, sym) {
+                out.eff = aliasMaskOf(prog, sym)
+                out.empty = false
+                return out
+            }
+        }
+        out.bad = true
+        if i < toks.len && isNameTok(toks[i].kind) {
+            emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[i].sym, toks[i].start)
+        }
+        return out
+    }
+    let endStr = endTok
+    if i < toks.len && tokIs(src, toks, i, "{") {
+        i += 1
+        endStr = "}"
+    }
+    loop {
+        i = triviaEndAt(toks, i)
+        if i >= toks.len {
+            out.bad = true
+            break
+        }
+        if tokIs(src, toks, i, endStr) { break }
+        if tokIs(src, toks, i, ",") {
+            i += 1
+            continue
+        }
+        const nameTok: usize = i
+        const dn = readDottedName(src, toks, inout i, toks.len)
+        if dn.firstSym == 0 {
+            if i <= nameTok { i = nameTok + 1 }
+            continue
+        }
+        out.empty = false
+        let eff = EffectMask.none()
+        if dn.valid {
+            const second = if dn.secondSym != 0 { interner.resolve(dn.secondSym) } else { "" }
+            eff = effectOfParts(interner.resolve(dn.firstSym), second)
+        }
+        if !eff.isEmpty() {
+            out.eff = out.eff.union(eff)
+            continue
+        }
+        if projRole != 0 && itemIdx != NONE_ITEM && dn.valid {
+            if dn.secondSym != 0 && isGenericParamInScope(prog, itemIdx, dn.firstSym) {
+                const pr = resolveProjection(inout interner, prog, itemIdx, dn.firstSym, dn.secondSym)
+                if !pr.found {
+                    out.bad = true
+                    emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[nameTok].sym, toks[nameTok].start)
+                    continue
+                }
+                out.eff = out.eff.union(EffectMask.of(pr.eff))
+                if projRole == 2 {
+                    out.props = out.props.union(PropMask.of(pr.propBits))
+                }
+                continue
+            }
+            if dn.secondSym == 0 && looksLikeAssocEffectName(inout interner, dn.firstSym) {
+                const kindP = if projRole == 2 {
+                    ASSOC_KIND_FORBIDS
+                } else {
+                    ASSOC_KIND_EFFECTS
+                }
+                if itemIdx.toUsize() < prog.items.len() {
+                    const itP = prog.items.asSlice()[itemIdx.toUsize()]
+                    if itP.ownerItemIdx != NONE_ITEM && assocDeclExists(prog, itP.ownerItemIdx, dn.firstSym, kindP) {
+                        const prO = resolveOwnerAssoc(inout interner, prog, itemIdx, dn.firstSym)
+                        out.eff = out.eff.union(EffectMask.of(prO.eff))
+                        if projRole == 2 {
+                            out.props = out.props.union(PropMask.of(prO.propBits))
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        if allowProps && dn.secondSym == 0 {
+            const pm = propByName(interner.resolve(dn.firstSym))
+            if !pm.isEmpty() {
+                out.props = out.props.union(pm)
+                continue
+            }
+        }
+        out.bad = true
+        emitFxDiag(inout diags, .InvalidEffectOrProperty, modSym, toks[nameTok].sym, toks[nameTok].start)
+    }
+    return out
+}
+
+export func scanAssociatedDecls(
+    src: Str,
+    toks: Token[],
+    bodyStart: usize,
+    ownerItem: u32,
+    inout prog: SemaProgram
+): u64 {
+    if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
+        return 0
+    }
+    const close = matchBraceAssoc(src, toks, bodyStart, toks.len)
+    const stop = if close < toks.len {
+        close
+    } else {
+        toks.len
+    }
+    let added: u64 = 0
+    let depth: i32 = 1
+    let i = bodyStart + 1
+    while i < stop {
+        if tokIs(src, toks, i, "{") {
+            depth += 1
+            i += 1
+            continue
+        }
+        if tokIs(src, toks, i, "}") {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 1 && tokIs(src, toks, i, "type") {
+            const nameTok = nextSigAssoc(toks, i + 1)
+            if nameTok < stop && isNameKind(toks[nameTok].kind) {
+                const colon = nextSigAssoc(toks, nameTok + 1)
+                if colon < stop && tokIs(src, toks, colon, ":") {
+                    const kindTok = nextSigAssoc(toks, colon + 1)
+                    if kindTok < stop {
+                        let kind: u8 = 0
+                        if tokIs(src, toks, kindTok, "effects") {
+                            kind = ASSOC_KIND_EFFECTS
+                        } else if tokIs(src, toks, kindTok, "forbids") {
+                            kind = ASSOC_KIND_FORBIDS
+                        }
+                        if kind != 0 {
+                            let hasValue = false
+                            let eff: u64 = 0
+                            let prop: u32 = 0
+                            let after = nextSigAssoc(toks, kindTok + 1)
+                            if after < stop && tokIs(src, toks, after, "=") {
+                                hasValue = true
+                                let q = nextSigAssoc(toks, after + 1)
+                                if q < stop && tokIs(src, toks, q, "{") {
+                                    const innerClose = matchBraceAssoc(src, toks, q, stop)
+                                    const innerStop = if innerClose < stop {
+                                        innerClose
+                                    } else {
+                                        stop
+                                    }
+                                    let k = q + 1
+                                    while k < innerStop {
+                                        k = nextSigAssoc(toks, k)
+                                        if k >= innerStop {
+                                            break
+                                        }
+                                        if tokIs(src, toks, k, ",") {
+                                            k += 1
+                                            continue
+                                        }
+                                        let before = k
+                                        addConstraintAtom(src, toks, inout k, innerStop, kind, inout eff, inout prop)
+                                        if k <= before {
+                                            k = before + 1
+                                        }
+                                    }
+                                    q = if innerClose < stop {
+                                        innerClose + 1
+                                    } else {
+                                        stop
+                                    }
+                                } else if q < stop {
+                                    addConstraintAtom(src, toks, inout q, stop, kind, inout eff, inout prop)
+                                    q = nextSigAssoc(toks, q)
+                                }
+                                after = q
+                            }
+                            prog.assocOwner.push(ownerItem)
+                            prog.assocName.push(toks[nameTok].sym)
+                            prog.assocKind.push(kind)
+                            prog.assocEff.push(eff)
+                            prog.assocProp.push(prop)
+                            prog.assocHasValue.push(hasValue)
+                            added += 1
+                            i = after
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return added
+}
+
+func assocLookupDepth(
+    prog: SemaProgram,
+    ownerItem: u32,
+    nameSym: u32,
+    kind: u8,
+    depth: u32
+): AssocMask {
+    if depth > 8 || ownerItem == NONE_ITEM || ownerItem.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    for i in 0..prog.assocOwner.len() {
+        if prog.assocOwner.asSlice()[i] == ownerItem && i < prog.assocName.len() && i < prog.assocKind.len() {
+            if prog.assocName.asSlice()[i] == nameSym && prog.assocKind.asSlice()[i] == kind && i < prog.assocHasValue.len() && prog.assocHasValue.asSlice()[i] {
+                const e = if i < prog.assocEff.len() {
+                    prog.assocEff.asSlice()[i]
+                } else {
+                    0
+                }
+                const p = if i < prog.assocProp.len() {
+                    prog.assocProp.asSlice()[i]
+                } else {
+                    0
+                }
+                return AssocMask { eff: e, propBits: p, found: true }
+            }
+        }
+    }
+    const modIdx = prog.items.asSlice()[ownerItem.toUsize()].modIdx
+    let accEff: u64 = 0
+    let accProp: u32 = 0
+    let accFound = false
+    for i in 0..prog.conformOwner.len() {
+        if prog.conformOwner.asSlice()[i] != ownerItem || i >= prog.conformIface.len() {
+            continue
+        }
+        const ifaceSym = prog.conformIface.asSlice()[i]
+        const ifaceItem = findAssocTypeItem(prog, modIdx, ifaceSym)
+        if ifaceItem == NONE_ITEM {
+            continue
+        }
+        const r = assocLookupDepth(prog, ifaceItem, nameSym, kind, depth + 1)
+        if r.found {
+            accEff = accEff | r.eff
+            accProp = accProp | r.propBits
+            accFound = true
+        }
+    }
+    return AssocMask { eff: accEff, propBits: accProp, found: accFound }
+}
+
+export func looksLikeAssocEffectName(inout interner: Interner, sym: u32): bool {
+    const n = interner.resolve(sym)
+    return strEq(n, "Effects") || strEq(n, "Forbids")
+}
+
+export func assocDeclExists(prog: SemaProgram, ownerItem: u32, nameSym: u32, kind: u8): bool {
+    for i in 0..prog.assocOwner.len() {
+        if prog.assocOwner.asSlice()[i] == ownerItem && i < prog.assocName.len() && i < prog.assocKind.len() && prog.assocName.asSlice()[i] == nameSym && prog.assocKind.asSlice()[i] == kind {
+            return true
+        }
+    }
+    return false
+}
+
+export func isGenericParamInScope(prog: SemaProgram, itemIdx: u32, sym: u32): bool {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const gp = prog.genericParams.asSlice()
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    for k in 0..it.genericCount {
+        const g = it.genericStart + k
+        if g < gp.len && gp[g] == sym {
+            return true
+        }
+    }
+    if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+        const ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+        for k in 0..ow.genericCount {
+            const g = ow.genericStart + k
+            if g < gp.len && gp[g] == sym {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+export func isForbidsAssocName(inout interner: Interner, sym: u32): bool {
+    return strEq(interner.resolve(sym), "Forbids")
+}
+
+func findAssocMethod(prog: SemaProgram, owner: u32, nameSym: u32): u32 {
+    const direct = findMethodOf(prog, owner, nameSym)
+    if direct != NONE_ITEM {
+        return direct
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.ownerItemIdx == owner && it.nameSym == nameSym {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+export func effectsOfTypeItem(
+    inout interner: Interner,
+    prog: SemaProgram,
+    typeItem: u32
+): AssocMask {
+    const nameSym = interner.intern("Effects")
+    const direct = assocLookupDepth(prog, typeItem, nameSym, ASSOC_KIND_EFFECTS, 0)
+    if direct.found {
+        return direct
+    }
+    const allocSym = interner.intern("allocate")
+    const reallocSym = interner.intern("reallocate")
+    let eff: u64 = 0
+    const am = findAssocMethod(prog, typeItem, allocSym)
+    if am != NONE_ITEM {
+        eff = eff | prog.items.asSlice()[am.toUsize()].fxUses
+    }
+    const rm = findAssocMethod(prog, typeItem, reallocSym)
+    if rm != NONE_ITEM {
+        eff = eff | prog.items.asSlice()[rm.toUsize()].fxUses
+    }
+    return AssocMask { eff: eff, propBits: 0, found: eff != 0 }
+}
+
+export func forbidsOfTypeItem(
+    inout interner: Interner,
+    prog: SemaProgram,
+    typeItem: u32
+): AssocMask {
+    const nameSym = interner.intern("Forbids")
+    const direct = assocLookupDepth(prog, typeItem, nameSym, ASSOC_KIND_FORBIDS, 0)
+    if direct.found {
+        return direct
+    }
+    const allocSym = interner.intern("allocate")
+    const reallocSym = interner.intern("reallocate")
+    let eff: u64 = 0
+    let prop: u32 = 0
+    const am = findAssocMethod(prog, typeItem, allocSym)
+    if am != NONE_ITEM {
+        const it = prog.items.asSlice()[am.toUsize()]
+        eff = eff | it.fxForbids
+        prop = prop | it.fxForbidsProp
+    }
+    const rm = findAssocMethod(prog, typeItem, reallocSym)
+    if rm != NONE_ITEM {
+        const it = prog.items.asSlice()[rm.toUsize()]
+        eff = eff | it.fxForbids
+        prop = prop | it.fxForbidsProp
+    }
+    return AssocMask { eff: eff, propBits: prop, found: eff != 0 || prop != 0 }
+}
+
+export func findInterfaceMethodDeep(
+    prog: SemaProgram,
+    ifaceItem: u32,
+    nameSym: u32,
+    depth: u32
+): u32 {
+    if depth > 16 || ifaceItem == NONE_ITEM || ifaceItem.toUsize() >= prog.items.len() {
+        return NONE_ITEM
+    }
+    const direct = findMethodOf(prog, ifaceItem, nameSym)
+    if direct != NONE_ITEM {
+        return direct
+    }
+    const modIdx = prog.items.asSlice()[ifaceItem.toUsize()].modIdx
+    for i in 0..prog.conformOwner.len() {
+        if prog.conformOwner.asSlice()[i] != ifaceItem || i >= prog.conformIface.len() {
+            continue
+        }
+        const parentItem = findAssocTypeItem(prog, modIdx, prog.conformIface.asSlice()[i])
+        if parentItem == NONE_ITEM {
+            continue
+        }
+        const hit = findInterfaceMethodDeep(prog, parentItem, nameSym, depth + 1)
+        if hit != NONE_ITEM {
+            return hit
+        }
+    }
+    return NONE_ITEM
+}
+
+func findAssocTypeItem(prog: SemaProgram, modIdx: u32, sym: u32): u32 {
+    const direct = findTypeItem(prog, modIdx, sym)
+    if direct != NONE_ITEM {
+        return direct
+    }
+    for i in 0..prog.items.len() {
+        const it = prog.items.asSlice()[i]
+        if it.ownerItemIdx == NONE_ITEM && it.nameSym == sym && it.kind == HirItemKind.Interface {
+            return i.toU32()
+        }
+    }
+    return NONE_ITEM
+}
+
+// Resolve a projection `P.Assoc` against the generic parameter bound of `itemIdx`.
+export func resolveProjection(
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    paramSym: u32,
+    assocSym: u32
+): AssocMask {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    const gp = prog.genericParams.asSlice()
+    let boundOwner = NONE_ITEM
+    let boundIndex: u32 = 0
+    let modIdxForBound = it.modIdx
+    if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+        const ow = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+        for k in 0..ow.genericCount {
+            const g = ow.genericStart + k
+            if g < gp.len && gp[g] == paramSym {
+                boundOwner = it.ownerItemIdx
+                boundIndex = k.toU32()
+                modIdxForBound = ow.modIdx
+            }
+        }
+    }
+    if boundOwner == NONE_ITEM {
+        const ownerCount = if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+            prog.items.asSlice()[it.ownerItemIdx.toUsize()].genericCount
+        } else {
+            0
+        }
+        for k in 0..it.genericCount {
+            const g = it.genericStart + k
+            if g < gp.len && gp[g] == paramSym {
+                boundOwner = itemIdx
+                boundIndex = ownerCount.toU32() + k.toU32()
+                modIdxForBound = it.modIdx
+            }
+        }
+    }
+    if boundOwner == NONE_ITEM {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    let bounds = List<u32>.new()
+    defer {
+        (move bounds).free()
+    }
+    boundSymsOfItem(prog, boundOwner, boundIndex, inout bounds)
+    let wantKind: u8 = ASSOC_KIND_EFFECTS
+    if isForbidsAssocName(inout interner, assocSym) {
+        wantKind = ASSOC_KIND_FORBIDS
+    }
+    let accEff: u64 = 0
+    let accProp: u32 = 0
+    let accFound = false
+    for bi in 0..bounds.len() {
+        const ifaceSym = bounds.asSlice()[bi]
+        const ifaceItem = findAssocTypeItem(prog, modIdxForBound, ifaceSym)
+        if ifaceItem == NONE_ITEM {
+            continue
+        }
+        const r = if wantKind == ASSOC_KIND_FORBIDS {
+            const direct = assocLookupDepth(prog, ifaceItem, assocSym, wantKind, 0)
+            if direct.found {
+                direct
+            } else {
+                forbidsOfTypeItem(inout interner, prog, ifaceItem)
+            }
+        } else {
+            const direct = assocLookupDepth(prog, ifaceItem, assocSym, wantKind, 0)
+            if direct.found {
+                direct
+            } else {
+                effectsOfTypeItem(inout interner, prog, ifaceItem)
+            }
+        }
+        if r.found {
+            accEff = accEff | r.eff
+            accProp = accProp | r.propBits
+            accFound = true
+        }
+    }
+    return AssocMask { eff: accEff, propBits: accProp, found: accFound }
+}
+
+export func resolveOwnerAssoc(
+    inout interner: Interner,
+    prog: SemaProgram,
+    itemIdx: u32,
+    assocSym: u32
+): AssocMask {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.ownerItemIdx == NONE_ITEM || it.ownerItemIdx.toUsize() >= prog.items.len() {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const owner = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+    if owner.kind != .Interface && owner.kind != .Class && owner.kind != .Struct {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    const kind: u8 = if isForbidsAssocName(inout interner, assocSym) {
+        ASSOC_KIND_FORBIDS
+    } else {
+        ASSOC_KIND_EFFECTS
+    }
+    return assocLookupDepth(prog, it.ownerItemIdx, assocSym, kind, 0)
+}
