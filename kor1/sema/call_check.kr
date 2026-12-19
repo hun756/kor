@@ -47,7 +47,7 @@ import sema.bctx_preds {
     nodeEnd
 }
 import sema.check_top { resolveTypeRefNode }
-import sema.scan { tokText }
+import sema.scan { intLitU32, nextSig, tokText }
 import sema.scan_spec { pushTypeSpec }
 import sema.check_impl { evalAssertPred, tyContainsTypeParam }
 import sema.model { SemaProgram, findTypeItem, isSubclassOf, resolveBaseTy }
@@ -241,6 +241,7 @@ func resolveAssertTyCursor(
     skipTrivia(c.toks, inout q)
     const hasLt = q < stop && tokIs(c.src, c.toks, q, "<")
     const pIdx = assertParamIdxOf(inout prog, inout c, symA)
+    let baseTy: TyId = TY_UNKNOWN
     if pIdx >= 0 {
         let _ = pos.set(0, p)
         if hasLt {
@@ -261,70 +262,121 @@ func resolveAssertTyCursor(
             }
             let _ = pos.set(0, s2)
         }
-        return prog.pool.intern(wrappedTy(.TypeParam, TY_NONE, pIdx.toU32(), false))
+        baseTy = prog.pool.intern(wrappedTy(.TypeParam, TY_NONE, pIdx.toU32(), false))
+    } else {
+        const itemIdxA = findTypeItem(prog, c.modIdx, symA)
+        if !hasLt || itemIdxA == NO_ITEM {
+            let _ = pos.set(0, p)
+            baseTy = resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
+        } else {
+            let _ = pos.set(0, q + 1)
+            let argsA = List<TyId>.new()
+            defer {
+                (move argsA).free()
+            }
+            while true {
+                if carry.asSlice()[0] > 0 {
+                    let _ = carry.set(0, carry.asSlice()[0] - 1)
+                    break
+                }
+                let pp: usize = pos.asSlice()[0]
+                skipTrivia(c.toks, inout pp)
+                if pp >= stop || pp >= c.toks.len {
+                    let _ = pos.set(0, pp)
+                    break
+                }
+                if tokIs(c.src, c.toks, pp, ">") {
+                    let _ = pos.set(0, pp + 1)
+                    break
+                }
+                if tokIs(c.src, c.toks, pp, ">>") {
+                    let _ = pos.set(0, pp + 1)
+                    let _ = carry.set(0, carry.asSlice()[0] + 1)
+                    break
+                }
+                const aty = resolveAssertTyCursor(inout prog, inout interner, inout c, inout pos, inout carry, stop)
+                argsA.push(aty)
+                if carry.asSlice()[0] > 0 {
+                    let _ = carry.set(0, carry.asSlice()[0] - 1)
+                    break
+                }
+                let pc2: usize = pos.asSlice()[0]
+                skipTrivia(c.toks, inout pc2)
+                if tokIs(c.src, c.toks, pc2, ",") {
+                    let _ = pos.set(0, pc2 + 1)
+                    continue
+                }
+                if tokIs(c.src, c.toks, pc2, ">") {
+                    let _ = pos.set(0, pc2 + 1)
+                    break
+                }
+                if tokIs(c.src, c.toks, pc2, ">>") {
+                    let _ = pos.set(0, pc2 + 1)
+                    let _ = carry.set(0, carry.asSlice()[0] + 1)
+                    break
+                }
+                let _ = pos.set(0, pc2)
+                break
+            }
+            if argsA.len() == 0 {
+                baseTy = resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
+            } else {
+                baseTy = prog.pool.internGenericApp(itemIdxA, argsA.asSlice())
+            }
+        }
     }
-    let itemIdxA = findTypeItem(prog, c.modIdx, symA)
-    if itemIdxA == NO_ITEM {
-        let _ = pos.set(0, p)
-        return TY_UNKNOWN
-    }
-    if !hasLt {
-        let _ = pos.set(0, p)
-        return resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
-    }
-    let _ = pos.set(0, q + 1)
-    let argsA = List<TyId>.new()
-    defer {
-        (move argsA).free()
-    }
-    while true {
-        if carry.asSlice()[0] > 0 {
-            let _ = carry.set(0, carry.asSlice()[0] - 1)
+    let cur: usize = pos.asSlice()[0]
+    loop {
+        const sp = nextSig(c.toks, cur)
+        if sp >= stop || sp >= c.toks.len {
             break
         }
-        let pp: usize = pos.asSlice()[0]
-        skipTrivia(c.toks, inout pp)
-        if pp >= stop || pp >= c.toks.len {
-            let _ = pos.set(0, pp)
-            break
-        }
-        if tokIs(c.src, c.toks, pp, ">") {
-            let _ = pos.set(0, pp + 1)
-            break
-        }
-        if tokIs(c.src, c.toks, pp, ">>") {
-            let _ = pos.set(0, pp + 1)
-            let _ = carry.set(0, carry.asSlice()[0] + 1)
-            break
-        }
-        const aty = resolveAssertTyCursor(inout prog, inout interner, inout c, inout pos, inout carry, stop)
-        argsA.push(aty)
-        if carry.asSlice()[0] > 0 {
-            let _ = carry.set(0, carry.asSlice()[0] - 1)
-            break
-        }
-        let pc2: usize = pos.asSlice()[0]
-        skipTrivia(c.toks, inout pc2)
-        if tokIs(c.src, c.toks, pc2, ",") {
-            let _ = pos.set(0, pc2 + 1)
+        if tokIs(c.src, c.toks, sp, "*") {
+            baseTy = prog.pool.intern(wrappedTy(.Ptr, baseTy, 0, true))
+            cur = sp + 1
             continue
         }
-        if tokIs(c.src, c.toks, pc2, ">") {
-            let _ = pos.set(0, pc2 + 1)
+        if tokIs(c.src, c.toks, sp, "ro") {
+            const st = nextSig(c.toks, sp + 1)
+            if st < stop && tokIs(c.src, c.toks, st, "*") {
+                baseTy = prog.pool.intern(wrappedTy(.Ptr, baseTy, 0, false))
+                cur = st + 1
+                continue
+            }
             break
         }
-        if tokIs(c.src, c.toks, pc2, ">>") {
-            let _ = pos.set(0, pc2 + 1)
-            let _ = carry.set(0, carry.asSlice()[0] + 1)
+        if tokIs(c.src, c.toks, sp, "[") {
+            const close = nextSig(c.toks, sp + 1)
+            if close < stop && tokIs(c.src, c.toks, close, "]") {
+                baseTy = prog.pool.intern(wrappedTy(.Slice, baseTy, 0, false))
+                cur = close + 1
+                continue
+            }
+            const lenTok = nextSig(c.toks, sp + 1)
+            let arrClose = lenTok
+            while arrClose < stop && arrClose < c.toks.len && !tokIs(c.src, c.toks, arrClose, "]") {
+                arrClose += 1
+            }
+            if arrClose < stop && arrClose < c.toks.len {
+                let len: u32 = 0
+                if lenTok < arrClose && c.toks[lenTok].kind == .IntLit {
+                    len = intLitU32(c.src, c.toks, lenTok)
+                }
+                baseTy = prog.pool.intern(wrappedTy(.Array, baseTy, len, false))
+                cur = arrClose + 1
+                continue
+            }
             break
         }
-        let _ = pos.set(0, pc2)
+        if tokIs(c.src, c.toks, sp, "?") {
+            baseTy = prog.pool.intern(wrappedTy(.Option, baseTy, 0, false))
+            cur = sp + 1
+            continue
+        }
         break
     }
-    if argsA.len() == 0 {
-        return resolveBaseTy(inout prog, c.modIdx, symA, inout interner)
-    }
-    return prog.pool.internGenericApp(itemIdxA, argsA.asSlice())
+    let _ = pos.set(0, cur)
+    return baseTy
 }
 
 func parseAssertCond(
@@ -395,6 +447,14 @@ func parseAssertCond(
             predA = 1
         } else if strEq(nmA, "isLinear") {
             predA = 2
+        } else if strEq(nmA, "isTrivial") {
+            predA = 3
+        } else if strEq(nmA, "isZeroable") {
+            predA = 4
+        } else if strEq(nmA, "isPod") {
+            predA = 5
+        } else if strEq(nmA, "hasPadding") {
+            predA = 6
         }
         if predA == 0xFFFFFFFF {
             return
@@ -438,7 +498,7 @@ func parseAssertCond(
         if tyContainsTypeParam(prog, tyA, 0) {
             return
         }
-        let vA = evalAssertPred(prog, predA.toU8(), tyA, c.destroySym)
+        let vA = evalAssertPred(prog, interner, predA.toU8(), tyA, c.destroySym)
         if negated {
             vA = !vA
         }

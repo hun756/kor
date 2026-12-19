@@ -6,6 +6,9 @@ import hir.types {
     FN_INIT,
     HirItemKind,
     LAYOUT_BITFIELD,
+    LAYOUT_C_STAMPED,
+    LAYOUT_OPTIMAL,
+    LAYOUT_PACKED,
     MOD_PINNED
 }
 import sema.diag { DiagKind, SemaDiag }
@@ -23,16 +26,18 @@ import sema.model {
     specAt
 }
 import sema.ty {
+    ARRAY_LEN_PARAM,
     TY_BOOL,
     TY_NONE,
     TY_U32,
     TY_VOID,
     TyId,
+    TyKind,
     primitiveTyId
 }
 import std.interner { Interner }
 import std.list { List }
-import std.str { StrBuf, strEq }
+import std.str { Str, StrBuf, strEq }
 import sema.check { backingWidthOf, bitfieldWidthOf, bitfieldAccessTy }
 
 // Bitfield fields keep their declared spelling (`u4`, `bits(6)`, `bool`) in the
@@ -370,6 +375,1205 @@ export func isPinnedDecl(prog: SemaProgram, ty: TyId, depth: u32): bool uses { A
     return isPinnedDeclSubst(prog, ty, empty.asSlice(), depth)
 }
 
+// ---------------------------------------------------------------------------
+// Structural capability lattice: Movable / Droppable / Trivial / Zeroable / Pod
+// and hasPadding.  These are declaration-time predicates over SemaProgram
+// (TyId graph + item/field tables); KIR mirrors the same rules for runtime
+// intrinsic lowering.
+// ---------------------------------------------------------------------------
+struct CapLayout {
+    size: u32
+    align: u32
+}
+func capAlignUp(v: u32, a: u32): u32 {
+    const al = if a == 0 {
+        1
+    } else {
+        a
+    }
+    return (v + al - 1) / al * al
+}
+func capFieldEnd(prog: SemaProgram, it: SemaItem): usize {
+    const end = it.fieldStart + it.fieldCount
+    if end > prog.fields.len() {
+        return prog.fields.len()
+    }
+    return end
+}
+func capIsNumericKind(k: TyKind): bool => switch k {
+    .I8,
+    .I16,
+    .I32,
+    .I64,
+    .Isize,
+    .U8,
+    .U16,
+    .U32,
+    .U64,
+    .Usize,
+    .F32,
+    .F64 => true
+    _ => false
+}
+func capAppendDec(inout sb: StrBuf, value: u32) uses { Alloc.Heap } {
+    if value == 0 {
+        sb.pushByte(b'0')
+        return
+    }
+    let buf: u8[16] = [b'\0'; 16]
+    let n: usize = 0
+    let v = value
+    while v > 0 {
+        buf[n] = b'0' + (v % 10).toU8()
+        n += 1
+        v = v / 10
+    }
+    for i in 0..n {
+        sb.pushByte(buf[n - 1 - i])
+    }
+}
+func capIsSimdApp(prog: SemaProgram, interner: Interner, n: TyNode): bool {
+    if n.kind != .GenericApp || n.data.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[n.data.toUsize()]
+    return strEq(interner.resolve(it.nameSym), "Simd")
+}
+func capSimdElemOk(prog: SemaProgram, interner: Interner, ty: TyId, subst: TyId[], depth: u32): bool {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capSimdElemOk(prog, interner, subst[n.data.toUsize()], subst, depth + 1)
+        }
+        return false
+    }
+    return capIsNumericKind(n.kind) || n.kind == .Bool
+}
+// Size/align mirror of kir.layout fieldsLayout for one item's fields.  Only
+// capability decisions depend on it (Pod padding, hasPadding); the canonical
+// layout lives in kir.layout.
+func capItemLayout(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    depth: u32
+): CapLayout uses { Alloc.Heap } {
+    if depth > 16 || itemIdx.toUsize() >= prog.items.len() {
+        return CapLayout { size: 0, align: 1 }
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let hasPayload = false
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            if prog.fields.asSlice()[f].nameSym == 0 {
+                hasPayload = true
+            }
+        }
+        if !hasPayload {
+            return CapLayout { size: 1, align: 1 }
+        }
+        let offset: u32 = 1
+        let maxAlign: u32 = 1
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym != 0 {
+                continue
+            }
+            const fl = capSizeAlign(prog, interner, fld.tyId, subst, depth + 1)
+            offset = capAlignUp(offset, fl.align) + fl.size
+            if fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+        return CapLayout { size: capAlignUp(offset, maxAlign), align: maxAlign }
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Class && it.kind != .LinearClass {
+        return CapLayout { size: 0, align: 1 }
+    }
+    if it.layoutKind == LAYOUT_BITFIELD {
+        if it.bfBackingTy != TY_NONE {
+            return capSizeAlign(prog, interner, it.bfBackingTy, subst, depth + 1)
+        }
+        return CapLayout { size: 4, align: 4 }
+    }
+    const fstart = it.fieldStart
+    const fend = capFieldEnd(prog, it)
+    const count = fend - fstart
+    const optimal = it.layoutKind == LAYOUT_OPTIMAL
+    const packedL = it.layoutKind == LAYOUT_PACKED
+    let offset: u32 = 0
+    let maxAlign: u32 = 1
+    if optimal && count > 0 && count <= 128 {
+        let order: u32[128] = [0; 128]
+        let aligns: u32[128] = [0; 128]
+        let sizes: u32[128] = [0; 128]
+        for i in 0..count {
+            order[i] = i.toU32()
+            const fl0 = capSizeAlign(prog, interner, prog.fields.asSlice()[fstart + i].tyId, subst, depth + 1)
+            aligns[i] = fl0.align
+            sizes[i] = fl0.size
+        }
+        for i in 1..count {
+            const key = order[i]
+            const ka = aligns[key.toUsize()]
+            const ks = sizes[key.toUsize()]
+            let j = i
+            while j > 0 {
+                const prev = order[j - 1]
+                const pa = aligns[prev.toUsize()]
+                const ps = sizes[prev.toUsize()]
+                const prevFirst = pa > ka || (pa == ka && (ps > ks || (ps == ks && prev < key)))
+                if prevFirst {
+                    break
+                }
+                order[j] = prev
+                j -= 1
+            }
+            order[j] = key
+        }
+        for p in 0..count {
+            const fl = capSizeAlign(prog, interner, prog.fields.asSlice()[fstart + order[p].toUsize()].tyId, subst, depth + 1)
+            if !packedL {
+                offset = capAlignUp(offset, fl.align)
+            }
+            offset = offset + fl.size
+            if !packedL && fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+    } else {
+        for f in fstart..fend {
+            const fl = capSizeAlign(prog, interner, prog.fields.asSlice()[f].tyId, subst, depth + 1)
+            if !packedL {
+                offset = capAlignUp(offset, fl.align)
+            }
+            offset = offset + fl.size
+            if !packedL && fl.align > maxAlign {
+                maxAlign = fl.align
+            }
+        }
+    }
+    if !packedL && it.explicitAlign > maxAlign {
+        maxAlign = it.explicitAlign
+    }
+    if it.cacheAligned && maxAlign < 64 {
+        maxAlign = 64
+    }
+    return CapLayout { size: capAlignUp(offset, maxAlign), align: maxAlign }
+}
+func capSizeAlign(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32
+): CapLayout uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return CapLayout { size: 0, align: 1 }
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capSizeAlign(prog, interner, subst[n.data.toUsize()], subst, depth + 1)
+        }
+        return CapLayout { size: 0, align: 1 }
+    }
+    if n.kind == .Bool || n.kind == .I8 || n.kind == .U8 {
+        return CapLayout { size: 1, align: 1 }
+    }
+    if n.kind == .I16 || n.kind == .U16 {
+        return CapLayout { size: 2, align: 2 }
+    }
+    if n.kind == .I32 || n.kind == .U32 || n.kind == .F32 {
+        return CapLayout { size: 4, align: 4 }
+    }
+    if n.kind == .I64 || n.kind == .U64 || n.kind == .F64 || n.kind == .Isize || n.kind == .Usize || n.kind == .Ptr {
+        return CapLayout { size: 8, align: 8 }
+    }
+    if n.kind == .Slice || n.kind == .Str {
+        return CapLayout { size: 16, align: 8 }
+    }
+    if n.kind == .Option {
+        const il = capSizeAlign(prog, interner, n.inner, subst, depth + 1)
+        const payload = capAlignUp(1, il.align)
+        return CapLayout { size: capAlignUp(payload + il.size, il.align), align: il.align }
+    }
+    if n.kind == .Array {
+        const il = capSizeAlign(prog, interner, n.inner, subst, depth + 1)
+        const len = if (n.data & ARRAY_LEN_PARAM) != 0 {
+            0
+        } else {
+            n.data
+        }
+        const align = if len == 0 {
+            1
+        } else {
+            il.align
+        }
+        return CapLayout { size: il.size * len, align: align }
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            return CapLayout { size: 16, align: 16 }
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capItemLayout(prog, interner, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return capItemLayout(prog, interner, n.data, subst, depth + 1)
+    }
+    return CapLayout { size: 0, align: 1 }
+}
+func capStructPadding(prog: SemaProgram, interner: Interner, itemIdx: u32, subst: TyId[]): u32 uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return 0
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .Enum || it.kind == .SealedStruct || it.layoutKind == LAYOUT_BITFIELD {
+        return 0
+    }
+    const lay = capItemLayout(prog, interner, itemIdx, subst, 0)
+    let sum: u32 = 0
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fl = capSizeAlign(prog, interner, prog.fields.asSlice()[f].tyId, subst, 1)
+        sum += fl.size
+    }
+    if lay.size > sum {
+        return lay.size - sum
+    }
+    return 0
+}
+// Declaration-time linearity twin with GenericApp argument substitution.
+func capIsLinearSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capIsLinearSubst(prog, subst[n.data.toUsize()], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Option || n.kind == .Array {
+        return capIsLinearSubst(prog, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capIsLinearItem(prog, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return capIsLinearItem(prog, n.data, subst, depth + 1)
+    }
+    return false
+}
+func capIsLinearItem(prog: SemaProgram, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .LinearClass {
+        return true
+    }
+    if it.kind != .Struct && it.kind != .Class && it.kind != .SealedStruct && it.kind != .Enum && it.kind != .ViewStruct {
+        return false
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            continue
+        }
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        if capIsLinearSubst(prog, fld.tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+export func capMovableSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    return !isPinnedDeclSubst(prog, ty, subst, depth)
+}
+export func capDroppableSubst(prog: SemaProgram, ty: TyId, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    return !capIsLinearSubst(prog, ty, subst, depth)
+}
+func capHasDropDecl(prog: SemaProgram, itemIdx: u32, destroySym: u32): bool {
+    return findMethodOf(prog, itemIdx, destroySym) != NONE_ITEM
+}
+export func capTrivialSubst(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capTrivialSubst(prog, interner, subst[n.data.toUsize()], subst, depth + 1, destroySym)
+        }
+        return false
+    }
+    if n.kind == .Bool || capIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Ptr || n.kind == .Slice || n.kind == .Str || n.kind == .FnType {
+        return true
+    }
+    if n.kind == .Array || n.kind == .Option {
+        return capTrivialSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            return true
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capTrivialItem(prog, interner, n.data, args.asSlice(), depth + 1, destroySym)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return capTrivialItem(prog, interner, n.data, subst, depth + 1, destroySym)
+    }
+    return false
+}
+func capTrivialItem(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .Class || it.kind == .LinearClass {
+        return false
+    }
+    if (it.classMods & MOD_PINNED) != 0 {
+        return false
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .SealedStruct && it.kind != .Enum {
+        return false
+    }
+    if capHasDropDecl(prog, itemIdx, destroySym) {
+        return false
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            continue
+        }
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        if !capTrivialSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+            return false
+        }
+    }
+    return true
+}
+export func capZeroableSubst(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if !capTrivialSubst(prog, interner, ty, subst, depth, destroySym) {
+        return false
+    }
+    if depth > 16 {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capZeroableSubst(prog, interner, subst[n.data.toUsize()], subst, depth + 1, destroySym)
+        }
+        return false
+    }
+    if n.kind == .Bool || capIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Array {
+        return capZeroableSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
+    }
+    if n.kind == .Option {
+        return capTrivialSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            return true
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capZeroableItem(prog, interner, n.data, args.asSlice(), depth + 1, destroySym)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return capZeroableItem(prog, interner, n.data, subst, depth + 1, destroySym)
+    }
+    return false
+}
+func capZeroableItem(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .Class || it.kind == .LinearClass || it.kind == .Interface || it.kind == .Mixin {
+        return false
+    }
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let foundZero = false
+        let inZero = false
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym != 0 {
+                if fld.bitOffset == 1 {
+                    foundZero = true
+                    inZero = true
+                } else {
+                    inZero = false
+                }
+            } else if inZero {
+                if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE && !capZeroableSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+                    return false
+                }
+            }
+        }
+        return foundZero
+    }
+    if it.kind != .Struct && it.kind != .ViewStruct {
+        return false
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            continue
+        }
+        if !capZeroableSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+            return false
+        }
+    }
+    return true
+}
+export func capPodSubst(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if !capZeroableSubst(prog, interner, ty, subst, depth, destroySym) {
+        return false
+    }
+    if depth > 16 {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capPodSubst(prog, interner, subst[n.data.toUsize()], subst, depth + 1, destroySym)
+        }
+        return false
+    }
+    if n.kind == .Bool {
+        return false
+    }
+    if capIsNumericKind(n.kind) {
+        return true
+    }
+    if n.kind == .Array {
+        return capPodSubst(prog, interner, n.inner, subst, depth + 1, destroySym)
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            if prog.pool.genericArgCount(ty) < 1 {
+                return false
+            }
+            return capSimdElemOk(prog, interner, prog.pool.genericArgAt(ty, 0), subst, depth + 1)
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capPodItem(prog, interner, n.data, args.asSlice(), depth + 1, destroySym)
+    }
+    if n.kind == .Aggregate {
+        return capPodItem(prog, interner, n.data, subst, depth + 1, destroySym)
+    }
+    return false
+}
+func capPodItem(
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    depth: u32,
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind != .Struct {
+        return false
+    }
+    if it.layoutKind != LAYOUT_C_STAMPED {
+        return false
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+            return false
+        }
+        if !capPodSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+            return false
+        }
+    }
+    return capStructPadding(prog, interner, itemIdx, subst) == 0
+}
+export func capHasPaddingSubst(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32
+): bool uses { Alloc.Heap } {
+    if depth > 16 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        return false
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            return capHasPaddingSubst(prog, interner, subst[n.data.toUsize()], subst, depth + 1)
+        }
+        return false
+    }
+    if n.kind == .Array {
+        return capHasPaddingSubst(prog, interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .Option {
+        const il = capSizeAlign(prog, interner, n.inner, subst, depth + 1)
+        return capAlignUp(1, il.align) + il.size != il.size + 1 || capHasPaddingSubst(prog, interner, n.inner, subst, depth + 1)
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            return false
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        return capItemHasPadding(prog, interner, n.data, args.asSlice(), depth + 1)
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        return capItemHasPadding(prog, interner, n.data, subst, depth + 1)
+    }
+    return false
+}
+func capItemHasPadding(prog: SemaProgram, interner: Interner, itemIdx: u32, subst: TyId[], depth: u32): bool uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        return false
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind != .Struct && it.kind != .ViewStruct && it.kind != .Enum && it.kind != .SealedStruct {
+        return false
+    }
+    if it.kind == .Struct || it.kind == .ViewStruct {
+        if capStructPadding(prog, interner, itemIdx, subst) > 0 {
+            return true
+        }
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+            continue
+        }
+        if fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE && capHasPaddingSubst(prog, interner, fld.tyId, subst, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+// Human-readable type spelling for capability diagnostics.
+func capAppendTyName(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    depth: u32
+) uses { Alloc.Heap } {
+    if depth > 8 || ty == TY_NONE || ty == TY_UNKNOWN || ty == TY_ERROR {
+        sb.pushStr("unknown")
+        return
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            capAppendTyName(inout sb, prog, interner, subst[n.data.toUsize()], subst, depth + 1)
+            return
+        }
+        sb.pushStr("T")
+        return
+    }
+    if n.kind == .Bool {
+        sb.pushStr("bool")
+        return
+    }
+    if n.kind == .I8 {
+        sb.pushStr("i8")
+        return
+    }
+    if n.kind == .I16 {
+        sb.pushStr("i16")
+        return
+    }
+    if n.kind == .I32 {
+        sb.pushStr("i32")
+        return
+    }
+    if n.kind == .I64 {
+        sb.pushStr("i64")
+        return
+    }
+    if n.kind == .Isize {
+        sb.pushStr("isize")
+        return
+    }
+    if n.kind == .U8 {
+        sb.pushStr("u8")
+        return
+    }
+    if n.kind == .U16 {
+        sb.pushStr("u16")
+        return
+    }
+    if n.kind == .U32 {
+        sb.pushStr("u32")
+        return
+    }
+    if n.kind == .U64 {
+        sb.pushStr("u64")
+        return
+    }
+    if n.kind == .Usize {
+        sb.pushStr("usize")
+        return
+    }
+    if n.kind == .F32 {
+        sb.pushStr("f32")
+        return
+    }
+    if n.kind == .F64 {
+        sb.pushStr("f64")
+        return
+    }
+    if n.kind == .Str {
+        sb.pushStr("str")
+        return
+    }
+    if n.kind == .Ptr {
+        capAppendTyName(inout sb, prog, interner, n.inner, subst, depth + 1)
+        if n.isMut {
+            sb.pushByte(b'*')
+        } else {
+            sb.pushStr(" ro*")
+        }
+        return
+    }
+    if n.kind == .Slice {
+        capAppendTyName(inout sb, prog, interner, n.inner, subst, depth + 1)
+        sb.pushStr("[]")
+        return
+    }
+    if n.kind == .Array {
+        capAppendTyName(inout sb, prog, interner, n.inner, subst, depth + 1)
+        sb.pushByte(b'[')
+        if (n.data & ARRAY_LEN_PARAM) == 0 {
+            capAppendDec(inout sb, n.data)
+        }
+        sb.pushByte(b']')
+        return
+    }
+    if n.kind == .Option {
+        capAppendTyName(inout sb, prog, interner, n.inner, subst, depth + 1)
+        sb.pushByte(b'?')
+        return
+    }
+    if n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        if n.data.toUsize() < prog.items.len() {
+            sb.pushStr(interner.resolve(prog.items.asSlice()[n.data.toUsize()].nameSym))
+        } else {
+            sb.pushStr("?")
+        }
+        return
+    }
+    if n.kind == .Poly {
+        sb.pushStr("poly")
+        return
+    }
+    if n.kind == .Closure {
+        sb.pushStr("closure")
+        return
+    }
+    if n.kind == .FnType {
+        sb.pushStr("fn")
+        return
+    }
+    sb.pushStr("?")
+}
+func capAppendTrivialFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if depth > 12 {
+        sb.pushStr("type is not Trivial")
+        return
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            capAppendTrivialFailure(inout sb, prog, interner, subst[n.data.toUsize()], subst, boundName, depth + 1, destroySym)
+            return
+        }
+        sb.pushStr("generic parameter is not Trivial")
+        return
+    }
+    if n.kind == .Poly || n.kind == .Closure {
+        sb.pushStr("not bitwise-copyable")
+        return
+    }
+    if n.kind == .Array || n.kind == .Option {
+        capAppendTrivialFailure(inout sb, prog, interner, n.inner, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    if n.kind == .GenericApp {
+        if !capIsSimdApp(prog, interner, n) {
+            const cnt = prog.pool.genericArgCount(ty)
+            let args = List<TyId>.withCapacity(cnt)
+            defer {
+                (move args).free()
+            }
+            for i in 0..cnt {
+                args.push(prog.pool.genericArgAt(ty, i))
+            }
+            capAppendTrivialItemFailure(inout sb, prog, interner, n.data, args.asSlice(), boundName, depth + 1, destroySym)
+            return
+        }
+        sb.pushStr("not Trivial")
+        return
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        capAppendTrivialItemFailure(inout sb, prog, interner, n.data, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    sb.pushStr("type is not Trivial")
+}
+func capAppendTrivialItemFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        sb.pushStr("type is not Trivial")
+        return
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if capHasDropDecl(prog, itemIdx, destroySym) {
+        sb.pushStr("requires drop 'destroy'")
+        return
+    }
+    if it.kind == .LinearClass {
+        sb.pushStr("linear ownership")
+        return
+    }
+    if (it.classMods & MOD_PINNED) != 0 {
+        sb.pushStr("pinned type")
+        return
+    }
+    if it.kind == .Class {
+        sb.pushStr("class types are not bitwise-copyable")
+        return
+    }
+    if it.kind == .Struct || it.kind == .ViewStruct || it.kind == .SealedStruct || it.kind == .Enum {
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fld = prog.fields.asSlice()[f]
+            if (it.kind == .Enum || it.kind == .SealedStruct) && fld.nameSym != 0 {
+                continue
+            }
+            if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+                continue
+            }
+            if !capTrivialSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+                capAppendTrivialFailure(inout sb, prog, interner, fld.tyId, subst, boundName, depth + 1, destroySym)
+                return
+            }
+        }
+    }
+    sb.pushStr("type is not Trivial")
+}
+func capAppendZeroableFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if depth > 12 {
+        sb.pushStr("type is not zeroable")
+        return
+    }
+    if !capTrivialSubst(prog, interner, ty, subst, depth, destroySym) {
+        capAppendTrivialFailure(inout sb, prog, interner, ty, subst, boundName, depth, destroySym)
+        return
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            capAppendZeroableFailure(inout sb, prog, interner, subst[n.data.toUsize()], subst, boundName, depth + 1, destroySym)
+            return
+        }
+        sb.pushStr("generic parameter is not zeroable")
+        return
+    }
+    if n.kind == .Ptr {
+        sb.pushStr("non-null pointer")
+        return
+    }
+    if n.kind == .Slice {
+        sb.pushStr("slice is not zeroable")
+        return
+    }
+    if n.kind == .Str {
+        sb.pushStr("str is not zeroable")
+        return
+    }
+    if n.kind == .Array {
+        capAppendZeroableFailure(inout sb, prog, interner, n.inner, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    if n.kind == .GenericApp {
+        if !capIsSimdApp(prog, interner, n) {
+            const cnt = prog.pool.genericArgCount(ty)
+            let args = List<TyId>.withCapacity(cnt)
+            defer {
+                (move args).free()
+            }
+            for i in 0..cnt {
+                args.push(prog.pool.genericArgAt(ty, i))
+            }
+            capAppendZeroableItemFailure(inout sb, prog, interner, n.data, args.asSlice(), boundName, depth + 1, destroySym)
+            return
+        }
+        sb.pushStr("type is not zeroable")
+        return
+    }
+    if n.kind == .Aggregate || n.kind == .Enum {
+        capAppendZeroableItemFailure(inout sb, prog, interner, n.data, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    sb.pushStr("type is not zeroable")
+}
+func capAppendZeroableItemFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        sb.pushStr("type is not zeroable")
+        return
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind == .Enum || it.kind == .SealedStruct {
+        let foundZero = false
+        let inZero = false
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fld = prog.fields.asSlice()[f]
+            if fld.nameSym != 0 {
+                if fld.bitOffset == 1 {
+                    foundZero = true
+                    inZero = true
+                } else {
+                    inZero = false
+                }
+            } else if inZero && fld.tyId != TY_UNKNOWN && fld.tyId != TY_NONE && !capZeroableSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+                capAppendZeroableFailure(inout sb, prog, interner, fld.tyId, subst, boundName, depth + 1, destroySym)
+                return
+            }
+        }
+        if !foundZero {
+            sb.pushStr("no zero discriminant")
+        } else {
+            sb.pushStr("type is not zeroable")
+        }
+        return
+    }
+    if it.kind == .Struct || it.kind == .ViewStruct {
+        for f in it.fieldStart..capFieldEnd(prog, it) {
+            const fld = prog.fields.asSlice()[f]
+            if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+                continue
+            }
+            if !capZeroableSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+                capAppendZeroableFailure(inout sb, prog, interner, fld.tyId, subst, boundName, depth + 1, destroySym)
+                return
+            }
+        }
+    }
+    sb.pushStr("type is not zeroable")
+}
+func capAppendPodFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if depth > 12 {
+        sb.pushStr("type is not Pod")
+        return
+    }
+    if !capZeroableSubst(prog, interner, ty, subst, depth, destroySym) {
+        capAppendZeroableFailure(inout sb, prog, interner, ty, subst, boundName, depth, destroySym)
+        return
+    }
+    const n = prog.pool.get(ty)
+    if n.kind == .TypeParam {
+        if n.data.toUsize() < subst.len {
+            capAppendPodFailure(inout sb, prog, interner, subst[n.data.toUsize()], subst, boundName, depth + 1, destroySym)
+            return
+        }
+        sb.pushStr("generic parameter is not Pod")
+        return
+    }
+    if n.kind == .Bool {
+        sb.pushStr("invalid bit patterns (2..255)")
+        return
+    }
+    if n.kind == .Array {
+        capAppendPodFailure(inout sb, prog, interner, n.inner, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    if n.kind == .Option {
+        sb.pushStr("option layouts are not Pod")
+        return
+    }
+    if n.kind == .Enum {
+        sb.pushStr("enum types are not Pod")
+        return
+    }
+    if n.kind == .GenericApp {
+        if capIsSimdApp(prog, interner, n) {
+            sb.pushStr("invalid SIMD element for Pod")
+            return
+        }
+        const cnt = prog.pool.genericArgCount(ty)
+        let args = List<TyId>.withCapacity(cnt)
+        defer {
+            (move args).free()
+        }
+        for i in 0..cnt {
+            args.push(prog.pool.genericArgAt(ty, i))
+        }
+        capAppendPodItemFailure(inout sb, prog, interner, n.data, args.asSlice(), boundName, depth + 1, destroySym)
+        return
+    }
+    if n.kind == .Aggregate {
+        capAppendPodItemFailure(inout sb, prog, interner, n.data, subst, boundName, depth + 1, destroySym)
+        return
+    }
+    sb.pushStr("type is not Pod")
+}
+func capAppendPodItemFailure(
+    inout sb: StrBuf,
+    prog: SemaProgram,
+    interner: Interner,
+    itemIdx: u32,
+    subst: TyId[],
+    boundName: Str,
+    depth: u32,
+    destroySym: u32
+) uses { Alloc.Heap } {
+    if itemIdx.toUsize() >= prog.items.len() {
+        sb.pushStr("type is not Pod")
+        return
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.kind != .Struct {
+        sb.pushStr("type is not a plain struct")
+        return
+    }
+    if it.layoutKind != LAYOUT_C_STAMPED {
+        sb.pushStr("requires @layout(.c)")
+        return
+    }
+    for f in it.fieldStart..capFieldEnd(prog, it) {
+        const fld = prog.fields.asSlice()[f]
+        if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE || !capPodSubst(prog, interner, fld.tyId, subst, depth + 1, destroySym) {
+            if fld.tyId == TY_UNKNOWN || fld.tyId == TY_NONE {
+                sb.pushStr("field has unknown type")
+            } else {
+                capAppendPodFailure(inout sb, prog, interner, fld.tyId, subst, boundName, depth + 1, destroySym)
+            }
+            return
+        }
+    }
+    const pad = capStructPadding(prog, interner, itemIdx, subst)
+    if pad > 0 {
+        capAppendDec(inout sb, pad)
+        if pad == 1 {
+            sb.pushStr(" byte of padding")
+        } else {
+            sb.pushStr(" bytes of padding")
+        }
+        return
+    }
+    sb.pushStr("type is not Pod")
+}
+export func capReasonSym(
+    prog: SemaProgram,
+    inout interner: Interner,
+    ty: TyId,
+    boundName: Str,
+    destroySym: u32
+): u32 uses { Alloc.Heap } {
+    let sb = StrBuf.new()
+    defer {
+        (move sb).free()
+    }
+    let empty = List<TyId>.new()
+    defer {
+        (move empty).free()
+    }
+    const subst = empty.asSlice()
+    sb.pushByte(b'\'')
+    capAppendTyName(inout sb, prog, interner, ty, subst, 0)
+    sb.pushStr("' lacks '")
+    sb.pushStr(boundName)
+    sb.pushStr("': ")
+    if strEq(boundName, "Movable") {
+        sb.pushStr("pinned type")
+    } else if strEq(boundName, "Droppable") {
+        sb.pushStr("linear ownership")
+    } else if strEq(boundName, "Trivial") {
+        capAppendTrivialFailure(inout sb, prog, interner, ty, subst, boundName, 0, destroySym)
+    } else if strEq(boundName, "Zeroable") {
+        capAppendZeroableFailure(inout sb, prog, interner, ty, subst, boundName, 0, destroySym)
+    } else {
+        capAppendPodFailure(inout sb, prog, interner, ty, subst, boundName, 0, destroySym)
+    }
+    return interner.intern(sb.asStr())
+}
+export func capCheckBoundSubst(
+    prog: SemaProgram,
+    interner: Interner,
+    ty: TyId,
+    boundName: Str,
+    subst: TyId[],
+    destroySym: u32
+): bool uses { Alloc.Heap } {
+    if strEq(boundName, "Movable") {
+        return capMovableSubst(prog, ty, subst, 0)
+    }
+    if strEq(boundName, "Droppable") {
+        return capDroppableSubst(prog, ty, subst, 0)
+    }
+    if strEq(boundName, "Trivial") {
+        return capTrivialSubst(prog, interner, ty, subst, 0, destroySym)
+    }
+    if strEq(boundName, "Zeroable") {
+        return capZeroableSubst(prog, interner, ty, subst, 0, destroySym)
+    }
+    if strEq(boundName, "Pod") {
+        return capPodSubst(prog, interner, ty, subst, 0, destroySym)
+    }
+    return false
+}
+export func isCapabilityBoundName(name: Str): bool => switch name {
+    "Movable" => true
+    "Droppable" => true
+    "Trivial" => true
+    "Zeroable" => true
+    "Pod" => true
+    _ => false
+}
 export func checkOwnedAndView(
     inout prog: SemaProgram,
     inout interner: Interner,
