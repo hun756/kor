@@ -55,7 +55,8 @@ async function runOnce() {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const e = instance.exports;
   for (const name of [
-    "sim_init",
+    "sim_create",
+    "sim_destroy",
     "sim_step",
     "sim_render_buf_ptr",
     "sim_count",
@@ -65,11 +66,14 @@ async function runOnce() {
       throw new Error(`missing wasm export ${name}`);
     }
   }
-  const initialized = e.sim_init(SEED, COUNT);
-  if (initialized !== COUNT || e.sim_count() !== COUNT) {
-    throw new Error(`sim_init/sim_count mismatch: ${initialized} / ${e.sim_count()}`);
+  const handle = e.sim_create(SEED, COUNT);
+  if (handle === 0n || handle === 0) {
+    throw new Error("sim_create returned a null handle");
   }
-  const ptr = Number(e.sim_render_buf_ptr());
+  if (e.sim_count(handle) !== COUNT) {
+    throw new Error(`sim_count mismatch: ${e.sim_count(handle)}`);
+  }
+  const ptr = Number(e.sim_render_buf_ptr(handle));
   if (!Number.isSafeInteger(ptr) || ptr <= 0 || (ptr & 15) !== 0) {
     throw new Error(`render buffer pointer is not a valid 16-byte-aligned address: ${ptr}`);
   }
@@ -84,7 +88,7 @@ async function runOnce() {
     }
   }
   for (let s = 0; s < STEPS; s++) {
-    e.sim_step(DT, AX, AY, 1);
+    e.sim_step(handle, DT, AX, AY, 1);
   }
   for (let p = 0; p < COUNT; p++) {
     const x = view[p * 4];
@@ -98,12 +102,13 @@ async function runOnce() {
       throw new Error(`particle ${p} escaped [0,1]: x=${x} y=${y}`);
     }
   }
-  const checksum = BigInt.asUintN(64, e.sim_checksum());
+  const checksum = BigInt.asUintN(64, e.sim_checksum(handle));
   const hex = checksum.toString(16).padStart(16, "0");
   const recomputed = fnv1a(new Uint32Array(e.memory.buffer, ptr, COUNT * 4));
   if (hex !== recomputed) {
     throw new Error(`wasm checksum ${hex} != FNV-1a over render buffer ${recomputed}`);
   }
+  e.sim_destroy(handle);
   return { hex, ptr, view };
 }
 
