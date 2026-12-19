@@ -293,7 +293,7 @@ export func main(): i32 uses { Io.Console } {
     let bounds_src = r#"@profile(.native)
 module main
 
-import sys.rt { blake3Digest }
+import std.hash.blake3 { blake3Digest }
 
 export func main(): i32 {
     let data: u8[4] = [1; 4]
@@ -479,17 +479,16 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
             );
         }
     }
-    assert!(
-        extern_count >= 30,
-        "expected the full audited runtime extern table"
+    assert_eq!(
+        extern_count, 27,
+        "expected the reduced audited runtime extern table"
     );
     assert!(
         !rt.contains("raw extern \"C\""),
         "rt.kr must not contain a bare `raw extern \"C\"` declaration"
     );
 
-    let writable: [(&str, &str, &str); 6] = [
-        ("kor_rt_blake3", "outPtr: u8*", "outPtr: u8 ro*"),
+    let writable: [(&str, &str, &str); 5] = [
         ("kor_rt_fs_list_dir", "outPtr: u8*", "outPtr: u8 ro*"),
         ("kor_rt_env_get", "outPtr: u8*", "outPtr: u8 ro*"),
         ("kor_rt_argv_copy", "dst: u8*", "dst: u8 ro*"),
@@ -517,13 +516,43 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
         "kor_rt_trap_at must be audited with empty trust"
     );
     assert!(rt.contains(": never"), "kor_rt_trap_at must return never");
+    for removed in [
+        "kor_rt_memset",
+        "kor_rt_memmove",
+        "kor_rt_blake3",
+        "kor_rt_str_dup",
+        "kor_rt_diag_capture_new",
+        "kor_rt_diag_capture_free",
+        "kor_rt_diag_capture_count",
+        "kor_rt_diag_capture_slot",
+    ] {
+        assert!(
+            !rt.contains(removed),
+            "sys.rt must no longer declare {removed}"
+        );
+    }
+    let blake3_src = std::fs::read_to_string(root.join("kor1/std/hash/blake3.kr")).unwrap();
     assert!(
-        rt.contains("blake3Digest(data: u8[], inout out: u8[])"),
-        "blake3Digest must take an inout output slice"
+        blake3_src.contains("export pure func blake3Digest(data: u8[], inout out: u8[]) forbids { Blocking, Unbounded, Foreign }"),
+        "blake3Digest must be pure KOR with the realtime forbids clause"
     );
     assert!(
-        rt.contains("BLAKE3_DIGEST_LEN"),
+        blake3_src.contains("BLAKE3_DIGEST_LEN"),
         "blake3Digest bounds check constant is missing"
+    );
+    let blake3_code = blake3_src
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !blake3_code.contains("extern \"C\"") && !blake3_code.contains("kor_rt_"),
+        "std.hash.blake3 must not use FFI"
+    );
+    assert!(
+        !blake3_src.contains("List<") && !blake3_src.contains("HeapAlloc"),
+        "std.hash.blake3 must not allocate on the heap"
     );
     assert!(
         rt.contains("envCopy(name: Str, inout out: u8[])"),

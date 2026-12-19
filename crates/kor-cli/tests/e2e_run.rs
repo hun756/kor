@@ -1498,8 +1498,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 166 after Sprint 60 (v0.1.5): the four sema.effects submodules joined.
     // 170 after Sprint 62 (v0.1.7): Wave-1 collections std.deque,
     // std.flat_map, std.frozen_map and std.slot_map joined the std layer.
-    // 172: sema.assoc (associated type projection tables and lookup).
-    assert_eq!(ws_tokens.get(2), Some(&"172"), "{ws_stdout}");
+    // 175 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
+    // std.hash.blake3 joined the workspace manifest.
+    assert_eq!(ws_tokens.get(2), Some(&"175"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"15"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1661,8 +1662,9 @@ fn checks_workspaces_with_kor1_sema() {
     // 166 in v0.1.9: compiler-side FlatMap/FrozenMap dogfooding pulls
     // std.flat_map, std.frozen_map and transitively sys.simd into the loaded
     // set (the remaining Wave-1 std modules stay fixture-only).
-    // 168: sema.assoc (associated type projection tables and lookup).
-    assert_eq!(tokens.get(1), Some(&"168"), "{stdout}");
+    // 171 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
+    // std.hash.blake3 joined the transitively loaded set.
+    assert_eq!(tokens.get(1), Some(&"171"), "{stdout}");
     assert!(
         tokens
             .get(2)

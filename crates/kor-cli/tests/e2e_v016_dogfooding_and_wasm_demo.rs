@@ -123,16 +123,18 @@ const bytes = fs.readFileSync(process.argv[2]);
 (async () => {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const e = instance.exports;
-  for (const name of ['sim_init', 'sim_step', 'sim_render_buf_ptr', 'sim_count', 'sim_checksum']) {
+  for (const name of ['sim_create', 'sim_destroy', 'sim_step', 'sim_render_buf_ptr', 'sim_count', 'sim_checksum']) {
     if (typeof e[name] !== 'function') throw new Error('missing export ' + name);
   }
-  const init = e.sim_init(42n, 256);
-  if (init !== 256) throw new Error('sim_init returned ' + init);
-  const ptr = Number(e.sim_render_buf_ptr());
+  const handle = e.sim_create(42n, 256);
+  if (handle === 0n || handle === 0) throw new Error('sim_create returned ' + handle);
+  const init = e.sim_count(handle);
+  if (init !== 256) throw new Error('sim_count returned ' + init);
+  const ptr = Number(e.sim_render_buf_ptr(handle));
   if (!Number.isSafeInteger(ptr) || ptr <= 0) throw new Error('bad ptr ' + ptr);
   if (ptr + 256 * 16 > e.memory.buffer.byteLength) throw new Error('ptr outside memory');
   const view = new Float32Array(e.memory.buffer, ptr, 256 * 4);
-  for (let step = 0; step < 120; step++) e.sim_step(0.015625, 0.75, 0.25, 1);
+  for (let step = 0; step < 120; step++) e.sim_step(handle, 0.015625, 0.75, 0.25, 1);
   let finite = true;
   let bounds = true;
   for (let i = 0; i < 256; i++) {
@@ -143,10 +145,12 @@ const bytes = fs.readFileSync(process.argv[2]);
     if (![x, y, vx, vy].every(Number.isFinite)) finite = false;
     if (x < 0 || x > 1 || y < 0 || y > 1) bounds = false;
   }
-  const checksum = BigInt.asUintN(64, e.sim_checksum()).toString(16).padStart(16, '0');
+  const checksum = BigInt.asUintN(64, e.sim_checksum(handle)).toString(16).padStart(16, '0');
+  const count = e.sim_count(handle);
+  e.sim_destroy(handle);
   console.log(JSON.stringify({
     init,
-    count: e.sim_count(),
+    count,
     ptr,
     checksum,
     finite,

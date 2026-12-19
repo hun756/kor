@@ -472,15 +472,17 @@ const bytes = fs.readFileSync(process.argv[2]);
 (async () => {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const e = instance.exports;
-  for (const name of ['sim_init', 'sim_step', 'sim_render_buf_ptr', 'sim_count', 'sim_checksum']) {
+  for (const name of ['sim_create', 'sim_destroy', 'sim_step', 'sim_render_buf_ptr', 'sim_count', 'sim_checksum']) {
     if (typeof e[name] !== 'function') throw new Error('missing export ' + name);
   }
-  const init = e.sim_init(42n, 256);
-  if (init !== 256) throw new Error('sim_init returned ' + init);
-  const ptr = Number(e.sim_render_buf_ptr());
+  const handle = e.sim_create(42n, 256);
+  if (handle === 0n || handle === 0) throw new Error('sim_create returned ' + handle);
+  const init = e.sim_count(handle);
+  if (init !== 256) throw new Error('sim_count returned ' + init);
+  const ptr = Number(e.sim_render_buf_ptr(handle));
   if (!Number.isSafeInteger(ptr) || ptr <= 0) throw new Error('bad ptr ' + ptr);
   const view = new Float32Array(e.memory.buffer, ptr, 256 * 4);
-  for (let step = 0; step < 120; step++) e.sim_step(0.015625, 0.75, 0.25, 1);
+  for (let step = 0; step < 120; step++) e.sim_step(handle, 0.015625, 0.75, 0.25, 1);
   let finite = true;
   let bounds = true;
   for (let i = 0; i < 256; i++) {
@@ -491,8 +493,8 @@ const bytes = fs.readFileSync(process.argv[2]);
     if (![x, y, vx, vy].every(Number.isFinite)) finite = false;
     if (x < 0 || x > 1 || y < 0 || y > 1) bounds = false;
   }
-  const checksum = BigInt.asUintN(64, e.sim_checksum()).toString(16).padStart(16, '0');
-  console.log(JSON.stringify({ init, count: e.sim_count(), ptr, checksum, finite, bounds }));
+  const checksum = BigInt.asUintN(64, e.sim_checksum(handle)).toString(16).padStart(16, '0');
+  console.log(JSON.stringify({ init, count: e.sim_count(handle), ptr, checksum, finite, bounds }));
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : String(error));
   process.exit(1);
@@ -513,9 +515,9 @@ fn flagship_sim_particle_verified_pod_and_hygiene_green() {
     );
     assert!(
         sim_src.contains(
-            "export func sim_init(seed: u64, count: u32): u32 uses { Alloc.Heap } {\n    staticAssert(isPod<Particle>(), \"Particle render layout must be Pod\")"
+            "export func sim_create(seed: u64, count: u32): usize uses { Alloc.Heap } {\n    staticAssert(isPod<Particle>(), \"Particle render layout must be Pod\")"
         ),
-        "flagship sim_init must verify Particle is Pod inside a function body"
+        "flagship sim_create must verify Particle is Pod inside a function body"
     );
 
     let (code, native_out, native_err) = run_kor(&["run", sim_main.to_str().unwrap()], &root);
@@ -610,7 +612,7 @@ fn flagship_sim_particle_verified_pod_and_hygiene_green() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=176 rt_externs=35"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=179 rt_externs=27"),
         "unexpected hygiene output: {hygiene_text}"
     );
 
