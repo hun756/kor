@@ -86,7 +86,7 @@ import kir.emit_ops {
     loadAggregate,
     memStore
 }
-import kir.emit_flow { fieldPtr, gammaTy, memLoad }
+import kir.emit_flow { fieldPtr, gammaTy, internFnSig, memLoad }
 import kir.emit_inst {
     beginStateRegion,
     castPtr,
@@ -104,6 +104,7 @@ import kir.emit_inst {
 import kir.emit_mem {
     binOp,
     boundsCheck,
+    callExtern,
     callRet,
     cmpOp,
     emitPtrIsNull
@@ -113,6 +114,7 @@ import kir.mono { NONE_MONO }
 import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
 import kir.tymap_mono { semaTyFromToks }
 import kir.types {
+    KCC_C,
     KOP_ADD_EXACT,
     KOP_CMP_SGE,
     KOP_SUB_EXACT,
@@ -594,13 +596,13 @@ export func lowerIntrinsicCallNode(
     argListId: u32,
     want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
     const name = interner.resolve(callee.sym)
-    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd' && name[0] != b'i' && name[0] != b'h') {
+    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd' && name[0] != b'i' && name[0] != b'h' && name[0] != b'm') {
         return badE()
     }
     let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
         name,
         "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert")
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert") || strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet")
     if !isIntrin {
         return badE()
     }
@@ -647,6 +649,55 @@ export func lowerIntrinsicCallNode(
         }
     }
     const sl = args.asSlice()
+    if strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet") {
+        if sl.len < 3 {
+            return badE()
+        }
+        const isSet = strEq(name, "memSet")
+        const dstTy = internPtr(inout m, u8Of(c), true)
+        const secondTy = if isSet {
+            u8Of(c)
+        } else {
+            internPtr(inout m, u8Of(c), false)
+        }
+        const ut = usizeOf(c)
+        const dstV = coerce(inout m, inout c, sl[0], dstTy)
+        const secondV = coerce(inout m, inout c, sl[1], secondTy)
+        const lenV = coerce(inout m, inout c, sl[2], ut)
+        let ps = SmallList<u32, 8>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.pushSmall(dstTy)
+        ps.pushSmall(secondTy)
+        ps.pushSmall(ut)
+        ps.pushSmall(c.types.kState)
+        let rs = SmallList<u32, 8>.new()
+        defer {
+            (move rs).free()
+        }
+        rs.pushSmall(voidOf(c))
+        rs.pushSmall(c.types.kState)
+        const sig = internFnSig(inout m, ps.asSlice(), rs.asSlice())
+        const exName = if strEq(name, "memCopy") {
+            "__kor_intrin_mem_copy"
+        } else if strEq(name, "memMove") {
+            "__kor_intrin_mem_move"
+        } else {
+            "__kor_intrin_mem_set"
+        }
+        const idx = m.externIntern(interner.intern(exName), sig, KCC_C)
+        let callArgs = SmallList<u32, 8>.new()
+        defer {
+            (move callArgs).free()
+        }
+        callArgs.pushSmall(dstV)
+        callArgs.pushSmall(secondV)
+        callArgs.pushSmall(lenV)
+        callArgs.pushSmall(c.flow.state)
+        const _rv = callExtern(inout m, inout c, idx, callArgs.asSlice(), sig)
+        return valE(voidOf(c), c.types.voidVal)
+    }
     if strEq(name, "ptrNull") {
         let pt = if genTy != NO_TY {
             genTy
