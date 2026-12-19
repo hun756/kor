@@ -10,10 +10,12 @@ import syntax.parser_core { tokIs, skipTrivia }
 import hir.types { HirItemKind }
 import sema.model {
     GENK_EFFECTS,
+    NONE_ITEM,
     SemaItem,
     SemaProgram,
     buildProgramIndices,
     findLocalTopItem,
+    fxCallKey,
     genDefaultMaskAt,
     genKindAt,
     itemWithFx
@@ -49,6 +51,7 @@ export struct DottedName {
 export struct CallTarget {
     export nameSym: u32
     export isDiag: bool
+    export isMember: bool
 }
 
 func triviaEndAt(toks: Token[], from: usize): usize {
@@ -290,7 +293,7 @@ func isDiagMember(inout interner: Interner, src: Str, toks: Token[], nodes: Synt
 }
 
 export func classifyCallExpr(inout interner: Interner, src: Str, toks: Token[], nodes: SyntaxNode[], callId: u32): CallTarget {
-    let out = CallTarget { nameSym: 0, isDiag: false }
+    let out = CallTarget { nameSym: 0, isDiag: false, isMember: false }
     if callId.toUsize() >= nodes.len { return out }
     const nd = nodes[callId.toUsize()]
     const calleeId = nd.firstChild
@@ -298,6 +301,7 @@ export func classifyCallExpr(inout interner: Interner, src: Str, toks: Token[], 
     const cn = nodes[calleeId.toUsize()]
     if cn.kind == NodeKind.FieldExpr {
         out.isDiag = isDiagMember(inout interner, src, toks, nodes, calleeId)
+        out.isMember = true
         out.nameSym = lastIdentSym(toks, cn)
         return out
     }
@@ -465,7 +469,45 @@ export func withImplUses(inout interner: Interner, src: Str, toks: Token[], node
     return out
 }
 
-func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], itemIdx: u32, hasWith: bool, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+func methodNextOf(prog: SemaProgram, cur: u32): u32 {
+    if cur.toUsize() < prog.fxMethodNext.len() {
+        return prog.fxMethodNext.asSlice()[cur.toUsize()]
+    }
+    return NONE_ITEM
+}
+
+func applyCallCallee(
+    inout prog: SemaProgram,
+    inout mutDirect: EffectMask,
+    toks: Token[],
+    tokIdx: usize,
+    caller: SemaItem,
+    callerIdx: u32,
+    calleeIdx: u32,
+    callStrip: EffectMask
+) uses { Alloc.Heap } {
+    if calleeIdx == NONE_ITEM || calleeIdx == FXM_NO_ITEM || calleeIdx.toUsize() >= prog.items.len() {
+        return
+    }
+    const calleeIt = prog.items.asSlice()[calleeIdx.toUsize()]
+    if calleeIt.kind == HirItemKind.ExternFunc {
+        mutDirect = mutDirect.union(resolveExternEffect(calleeIt, callStrip))
+    } else {
+        prog.recordCallEdge(
+            inout prog.fxEdgeTok,
+            inout prog.fxEdgeStrip,
+            toks,
+            tokIdx,
+            callerIdx,
+            calleeIdx,
+            callStrip.bits)
+        if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (caller.fxFlags & FXM_FXF_PARAM_USES) == 0 {
+            mutDirect = mutDirect.union(EffectMask.of(calleeIt.fxUses).without(callStrip))
+        }
+    }
+}
+
+func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], itemIdx: u32, hasWith: bool, emitDiag: bool, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
     const it = prog.items.asSlice()[itemIdx.toUsize()]
     if it.cstNodeId == NO_NODE || it.cstNodeId.toUsize() >= nodes.len { return }
     const dn = nodes[it.cstNodeId.toUsize()]
@@ -504,7 +546,7 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
             } else if target.nameSym != 0 {
                 const nm: Str = interner.resolve(target.nameSym)
                 if strEq(nm, "dbg") {
-                    if (it.fxForbidsProp & FXM_PROP_OBSERVABILITY) != 0 || (it.fxForbids & FXM_DIAG) != 0 {
+                    if emitDiag && ((it.fxForbidsProp & FXM_PROP_OBSERVABILITY) != 0 || (it.fxForbids & FXM_DIAG) != 0) {
                         const modSym: u32 = prog.modules.asSlice()[it.modIdx.toUsize()].modSym
                         const calleeId = nd.firstChild
                         let tokByte: usize = 0
@@ -514,26 +556,31 @@ func walkBody(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNod
                         emitFxDiag(inout diags, .EffectPropertyForbidden, modSym, target.nameSym, tokByte)
                     }
                 } else {
-                    const calleeIdx: u32 = resolveCalleeItem(prog, target.nameSym, it.modIdx)
-                    if calleeIdx != FXM_NO_ITEM {
-                        const calleeIt = prog.items.asSlice()[calleeIdx.toUsize()]
-                        if calleeIt.kind == HirItemKind.ExternFunc {
-                            mutDirect = mutDirect.union(resolveExternEffect(calleeIt, callStrip))
+                    const calleeId = nd.firstChild
+                    const tokIdx = if calleeId != NO_NODE && calleeId.toUsize() < nodes.len { nodes[calleeId.toUsize()].firstTok } else { 0 }
+                    let resolvedTarget = NONE_ITEM
+                    let resolvedStrip = EffectMask.none()
+                    let haveResolved = false
+                    if const hitT = prog.fxCallTarget.get(fxCallKey(it.modIdx, nid)) {
+                        resolvedTarget = (hitT & 0xFFFFFFFF).toU32()
+                        resolvedStrip = EffectMask.of(hitT >> 32)
+                        haveResolved = true
+                    }
+                    if haveResolved {
+                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, resolvedTarget, callStrip.union(resolvedStrip))
+                    } else if target.isMember {
+                        let midx = if const headM = prog.fxMethodHead.get(target.nameSym) {
+                            headM
                         } else {
-                            const calleeId = nd.firstChild
-                            const tokIdx = if calleeId != NO_NODE && calleeId.toUsize() < nodes.len { nodes[calleeId.toUsize()].firstTok } else { 0 }
-                            prog.recordCallEdge(
-                                inout prog.fxEdgeTok,
-                                inout prog.fxEdgeStrip,
-                                toks,
-                                tokIdx,
-                                itemIdx,
-                                calleeIdx,
-                                callStrip.bits)
-                            if (calleeIt.fxFlags & FXM_FXF_HAS_USES) != 0 && (it.fxFlags & FXM_FXF_PARAM_USES) == 0 {
-                                mutDirect = mutDirect.union(EffectMask.of(calleeIt.fxUses).without(callStrip))
-                            }
+                            NONE_ITEM
                         }
+                        while midx != NONE_ITEM {
+                            applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, midx, callStrip)
+                            midx = methodNextOf(prog, midx)
+                        }
+                    } else {
+                        const calleeIdx: u32 = resolveCalleeItem(prog, target.nameSym, it.modIdx)
+                        applyCallCallee(inout prog, inout mutDirect, toks, tokIdx, it, itemIdx, calleeIdx, callStrip)
                     }
                 }
             }
@@ -559,6 +606,7 @@ export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[],
     if prog.fxDirect.len() == 0 {
         buildProgramIndices(inout prog)
         prog.indexFxSymbols(inout prog.fxDirect, inout prog.fxItemLabel)
+        prog.indexFxMethods()
     }
     if prog.fxModUses.len() == 0 {
         for i in 0..prog.modules.len() { prog.fxModUses.push(0) }
@@ -577,7 +625,7 @@ export func captureModuleDecls(inout prog: SemaProgram, src: Str, toks: Token[],
     }
 }
 
-export func captureModuleBodies(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+func captureModuleBodiesImpl(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, emitDiag: bool, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
     prog.fxInferred.clear()
     if modIdx.toUsize() >= prog.modules.len() || prog.fxDirect.len() == 0 { return }
     refreshNewlines(inout prog, src)
@@ -593,9 +641,27 @@ export func captureModuleBodies(inout prog: SemaProgram, src: Str, toks: Token[]
     for ii in mm.itemStart..end {
         const it = prog.items.asSlice()[ii]
         if it.kind == HirItemKind.Func {
-            walkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, inout interner, inout diags)
+            walkBody(inout prog, src, toks, nodes, ii.toU32(), hasWith, emitDiag, inout interner, inout diags)
         }
     }
+}
+
+export func captureModuleBodies(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    captureModuleBodiesImpl(inout prog, src, toks, nodes, modIdx, true, inout interner, inout diags)
+}
+
+export func refineModuleBodies(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
+    captureModuleBodiesImpl(inout prog, src, toks, nodes, modIdx, false, inout interner, inout diags)
+}
+
+export func resetBodies(inout prog: SemaProgram) uses { Alloc.Heap } {
+    prog.fxInferred.clear()
+    prog.fxDirect.fillBytes(prog.items.len(), 0)
+    prog.fxEdgeFrom.clear()
+    prog.fxEdgeTo.clear()
+    prog.fxEdgeTok.clear()
+    prog.fxEdgeLabel.clear()
+    prog.fxEdgeStrip.clear()
 }
 
 export func captureModule(inout prog: SemaProgram, src: Str, toks: Token[], nodes: SyntaxNode[], modIdx: u32, inout interner: Interner, inout diags: List<SemaDiag>) uses { Alloc.Heap } {

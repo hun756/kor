@@ -7,7 +7,7 @@ import hir.types {
     FN_ITER,
     HirItemKind
 }
-import sema.effects { EFF_IO, CH_ALLOC }
+import sema.effects { EFF_IO, CH_ALLOC, EFF_ALLOC_HEAP }
 import sema.bctx {
     BCtx,
     DEF_NORMAL,
@@ -18,6 +18,8 @@ import sema.bctx {
     Provenance,
     SRes,
     arrayLitCount,
+    appArgCount,
+    appArgAt,
     bindLocal,
     emptyTyArgs,
     findMethodOf,
@@ -50,7 +52,7 @@ import sema.check_top { resolveTypeRefNode }
 import sema.scan { intLitU32, nextSig, tokText }
 import sema.scan_spec { pushTypeSpec }
 import sema.check_impl { evalAssertPred, tyContainsTypeParam }
-import sema.model { SemaProgram, findTypeItem, isSubclassOf, resolveBaseTy }
+import sema.model { SemaProgram, findTypeItem, fxCallKey, isSubclassOf, resolveBaseTy }
 import sema.check_types { isLinearDecl, isPinnedDeclSubst, needsDropDeclSubst }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -185,7 +187,7 @@ export func walkBecomeNode(
             emitTok(inout c, .BecomeSigMismatch, subj, kwIdx)
         }
     }
-    const _res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, at, hook)
+    const _res = walkCallNode(inout prog, inout interner, inout c, callee, argListId, at, callId, hook)
     return divRes()
 }
 
@@ -673,6 +675,52 @@ func loanBlocksAnyInout(inout c: BCtx, inoutArgs: List<CallInoutArg>, at: usize,
     return false
 }
 
+export func fxAllocStripForCall(
+    inout prog: SemaProgram,
+    inout interner: Interner,
+    c: BCtx,
+    callee: EInfo,
+    itemIdx: u32
+): u64 uses { Alloc.Heap } {
+    if callee.member == 0 || itemIdx == NO_ITEM || callee.sym == 0 {
+        return 0
+    }
+    const slot = findLocal(c, callee.sym)
+    if slot >= c.localTop {
+        return 0
+    }
+    const recvTy = c.locals.asSlice()[slot].tyId
+    const rn = poolGet(c, recvTy)
+    if rn.kind != TyKind.GenericApp {
+        return 0
+    }
+    const argc = appArgCount(c, recvTy)
+    if argc == 0 {
+        return 0
+    }
+    const allocSym = interner.intern("allocate")
+    const reallocSym = interner.intern("reallocate")
+    for i in 0..argc {
+        const argTy = appArgAt(c, recvTy, i)
+        const an = poolGet(c, argTy)
+        if an.kind != TyKind.Aggregate && an.kind != TyKind.GenericApp {
+            continue
+        }
+        const allocItem = an.data
+        const am = findMethodOf(c, allocItem, allocSym)
+        const rm = findMethodOf(c, allocItem, reallocSym)
+        if am == NO_ITEM || rm == NO_ITEM {
+            continue
+        }
+        const amIt = prog.items.asSlice()[am.toUsize()]
+        const rmIt = prog.items.asSlice()[rm.toUsize()]
+        if ((amIt.fxUses | rmIt.fxUses) & EFF_ALLOC_HEAP) == 0 {
+            return EFF_ALLOC_HEAP
+        }
+    }
+    return 0
+}
+
 export func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -680,6 +728,7 @@ export func walkCallNode(
     callee: EInfo,
     argListId: u32,
     at: usize,
+    callNode: u32,
     inout hook: poly<ExprWalkHook>): EInfo uses { Alloc.Heap } {
     let itemIdx = resolveCallee(c, callee)
     if callee.sym != 0 && callee.member == 0 && kindOf(c, callee.ty) == TyKind.Closure {
@@ -711,6 +760,12 @@ export func walkCallNode(
         if initItem != NO_ITEM {
             itemIdx = initItem
         }
+    }
+    if callNode != NO_NODE && c.modIdx.toUsize() < prog.modules.len() {
+        const keyRes = fxCallKey(c.modIdx, callNode)
+        const stripRes = fxAllocStripForCall(inout prog, inout interner, c, callee, itemIdx)
+        const packedRes = (stripRes << 32) | itemIdx.toU64()
+        const _ = prog.fxCallTarget.insert(keyRes, packedRes)
     }
     const calleeName = if callee.member != 0 {
         interner.resolve(callee.member)
