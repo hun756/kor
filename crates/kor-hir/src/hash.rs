@@ -426,10 +426,13 @@ fn type_summary_text(ty: &TypeRefSummary) -> String {
         text.push_str("[]");
     }
     if ty.pointer {
-        if ty.pointer_mutable {
-            text.push('*');
+        if !ty.pointer_mutable {
+            text.push_str(" ro");
+        }
+        if ty.pointer_many {
+            text.push_str("[*]");
         } else {
-            text.push_str(" ro*");
+            text.push('*');
         }
     }
     if ty.optional {

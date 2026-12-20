@@ -1493,6 +1493,65 @@ fn lossless_cst_over_every_unary_bang_form() {
 }
 
 #[test]
+fn multi_pointer_and_optional_pointer_suffixes_parse_losslessly() {
+    let source = "func f(a: u8[*], b: u8 ro[*], c: u8[*]?, d: u8*?, e: u8 ro*) {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let function = source_file.items().next().unwrap().func_decl().unwrap();
+    let params = function.param_list().unwrap().params().collect::<Vec<_>>();
+    assert_eq!(params.len(), 5);
+    assert!(
+        params[0]
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .next()
+            .unwrap()
+            .ptr_suffix()
+            .unwrap()
+            .l_bracket()
+            .is_some()
+    );
+    let ro_many = params[1]
+        .ty()
+        .unwrap()
+        .type_suffixs()
+        .next()
+        .unwrap()
+        .ptr_suffix()
+        .unwrap();
+    assert!(ro_many.ro().is_some() && ro_many.l_bracket().is_some());
+    assert!(
+        params[2]
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .any(|suffix| suffix.opt_suffix().is_some())
+    );
+    assert!(
+        params[3]
+            .ty()
+            .unwrap()
+            .type_suffixs()
+            .any(|suffix| suffix.opt_suffix().is_some())
+    );
+
+    let retired = "func f(p: u8 ro[*:0]) {}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(retired, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), retired);
+    assert!(
+        diagnostics
+            .items()
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken)
+    );
+}
+
+#[test]
 fn reserved_names_rejected_as_field_and_parameter_names() {
     let reserved = [
         "raw", "move", "in", "inout", "pure", "uses", "forbids", "with", "try",

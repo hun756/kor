@@ -165,6 +165,7 @@ impl Checker<'_> {
                 Some(Ty::Ptr {
                     inner: Box::new(inner),
                     mutable: true,
+                    many: false,
                 })
             }
             "ptrIsNull" => {
@@ -183,7 +184,7 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { mutable, .. } = pointer else {
+                let Ty::Ptr { mutable, many, .. } = pointer else {
                     return Some(Ty::Error);
                 };
                 self.instantiated_calls
@@ -191,6 +192,7 @@ impl Checker<'_> {
                 Some(Ty::Ptr {
                     inner: Box::new(target),
                     mutable,
+                    many,
                 })
             }
             "ptrAdd" => {
@@ -198,7 +200,12 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { inner, mutable } = pointer else {
+                let Ty::Ptr {
+                    inner,
+                    mutable,
+                    many,
+                } = pointer
+                else {
                     return Some(Ty::Error);
                 };
                 let Some(index) = args.get(1) else {
@@ -207,7 +214,11 @@ impl Checker<'_> {
                 };
                 let actual = self.check_expr(*index, Some(Ty::Usize), locals);
                 self.require_type(actual, Ty::Usize, *index);
-                Some(Ty::Ptr { inner, mutable })
+                Some(Ty::Ptr {
+                    inner,
+                    mutable,
+                    many,
+                })
             }
             "ptrSlice" => {
                 self.require_raw_context(span, &name);
@@ -260,7 +271,7 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { inner, mutable } = pointer else {
+                let Ty::Ptr { inner, mutable, .. } = pointer else {
                     return Some(Ty::Error);
                 };
                 if !mutable {

@@ -49,6 +49,8 @@ pub struct TypeRefSummary {
     pub pointer: bool,
     /// Mutability of a pointer suffix: `T*` is mutable, `T ro*` is read-only.
     pub pointer_mutable: bool,
+    /// Multi-element pointer suffix: `T[*]` / `T ro[*]`, as opposed to `T*`.
+    pub pointer_many: bool,
     pub optional: bool,
     /// `Some(mutable)` for a slice `T[]` / `T ro[]`.
     pub slice: Option<bool>,

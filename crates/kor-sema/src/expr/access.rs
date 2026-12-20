@@ -196,6 +196,7 @@ impl Checker<'_> {
             return Ty::Ptr {
                 inner: elem.clone(),
                 mutable: *mutable,
+                many: false,
             };
         }
         if self.resolve(field) == "value" {

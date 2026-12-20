@@ -4111,6 +4111,14 @@ impl PtrSuffix {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Star))
     }
 
+    pub fn l_bracket(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::LBracket))
+    }
+
+    pub fn r_bracket(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RBracket))
+    }
+
 }
 
 #[rustfmt::skip]

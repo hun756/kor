@@ -428,9 +428,14 @@ impl Checker<'_> {
 
     fn import_ty(&mut self, remap: &mut Remap, module: &ImportedModule, ty: &Ty) -> Ty {
         match ty {
-            Ty::Ptr { inner, mutable } => Ty::Ptr {
+            Ty::Ptr {
+                inner,
+                mutable,
+                many,
+            } => Ty::Ptr {
                 inner: Box::new(self.import_ty(remap, module, inner)),
                 mutable: *mutable,
+                many: *many,
             },
             Ty::Option(inner) => Ty::Option(Box::new(self.import_ty(remap, module, inner))),
             Ty::Array { elem, len } => Ty::Array {

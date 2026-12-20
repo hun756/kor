@@ -1120,6 +1120,17 @@ impl Parser<'_> {
                 }
                 SyntaxKind::Ident
                     if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::LBracket)
+                        && self.peek_significant(2) == Some(SyntaxKind::Star) =>
+                {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.consume_trivia();
+                    self.parse_ptr_bracket_suffix();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "ro"
                         && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
                 {
                     self.error_here(
@@ -1156,7 +1167,11 @@ impl Parser<'_> {
                     self.builder.finish_node();
                 }
                 SyntaxKind::LBracket => {
-                    if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
+                    if self.peek_significant(1) == Some(SyntaxKind::Star) {
+                        self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                        self.parse_ptr_bracket_suffix();
+                        self.builder.finish_node();
+                    } else if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
                         self.builder.start_node(SyntaxKind::SliceSuffix.into());
                         self.bump();
                         self.bump();
@@ -1181,5 +1196,26 @@ impl Parser<'_> {
             }
         }
         self.builder.finish_node();
+    }
+
+    /// Parses the `[*]` half of a multi-element pointer suffix. `T[*:0]` is
+    /// retired and rejected with E0101 while still consuming losslessly.
+    fn parse_ptr_bracket_suffix(&mut self) {
+        self.expect(SyntaxKind::LBracket);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Star {
+            self.bump();
+        }
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::RBracket {
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                "zero-terminated pointer suffix `T[*:0]` is retired; use `distinct struct CStr(u8 ro[*])`",
+            );
+            while !matches!(self.peek(), SyntaxKind::RBracket | SyntaxKind::Eof) {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBracket);
     }
 }

@@ -71,6 +71,7 @@ pub(super) fn ty_from_summary(
         ty = Ty::Ptr {
             inner: Box::new(ty),
             mutable: summary.pointer_mutable,
+            many: summary.pointer_many,
         };
     }
     if summary.optional {
@@ -225,7 +226,7 @@ pub(super) fn kir_type_from_mono(
         let inner = kir_type_from_mono(builder, arena, mono, inner)?;
         return Ok(builder.ty(KirType::Option(inner)));
     }
-    if let MonoTy::Ptr { inner, mutable } = ty {
+    if let MonoTy::Ptr { inner, mutable, .. } = ty {
         let pointee = kir_field_from_mono(builder, arena, mono, inner)?;
         return Ok(builder.ty(KirType::Ptr {
             pointee,
@@ -347,7 +348,7 @@ pub(super) fn kir_field_from_mono(
             align,
         }));
     }
-    if let MonoTy::Ptr { inner, mutable } = ty {
+    if let MonoTy::Ptr { inner, mutable, .. } = ty {
         let pointee = kir_field_from_mono(builder, arena, mono, inner)?;
         return Ok(builder.ty(KirType::Ptr {
             pointee,

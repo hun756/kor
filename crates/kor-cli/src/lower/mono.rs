@@ -55,6 +55,7 @@ pub(super) enum MonoTy {
     Ptr {
         inner: Box<MonoTy>,
         mutable: bool,
+        many: bool,
     },
     Option(Box<MonoTy>),
     Array {
@@ -302,9 +303,14 @@ impl GlobalTypeArena {
             Ty::Usize => MonoTy::Usize,
             Ty::F32 => MonoTy::F32,
             Ty::F64 => MonoTy::F64,
-            Ty::Ptr { inner, mutable } => MonoTy::Ptr {
+            Ty::Ptr {
+                inner,
+                mutable,
+                many,
+            } => MonoTy::Ptr {
                 inner: Box::new(self.mono_of(module_idx, inner)),
                 mutable: *mutable,
+                many: *many,
             },
             Ty::Option(inner) => MonoTy::Option(Box::new(self.mono_of(module_idx, inner))),
             Ty::Array { elem, len } => MonoTy::Array {
@@ -549,9 +555,14 @@ pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoArg]) -> MonoTy {
                 .map(|arg| substitute_mono_arg(arg, args))
                 .collect(),
         },
-        MonoTy::Ptr { inner, mutable } => MonoTy::Ptr {
+        MonoTy::Ptr {
+            inner,
+            mutable,
+            many,
+        } => MonoTy::Ptr {
             inner: Box::new(substitute_mono_ty(inner, args)),
             mutable: *mutable,
+            many: *many,
         },
         MonoTy::Option(inner) => MonoTy::Option(Box::new(substitute_mono_ty(inner, args))),
         MonoTy::Array { elem, len } => MonoTy::Array {
@@ -602,7 +613,11 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
         MonoTy::Usize => "usize".into(),
         MonoTy::F32 => "f32".into(),
         MonoTy::F64 => "f64".into(),
-        MonoTy::Ptr { inner, .. } => format!("ptr_{}", mangle_mono_ty(inner, arena)),
+        MonoTy::Ptr { inner, many, .. } => format!(
+            "{}_{}",
+            if *many { "mptr" } else { "ptr" },
+            mangle_mono_ty(inner, arena)
+        ),
         MonoTy::Option(inner) => format!("opt_{}", mangle_mono_ty(inner, arena)),
         MonoTy::Array { elem, len } => {
             let len = match len {

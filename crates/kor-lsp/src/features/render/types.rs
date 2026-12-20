@@ -29,8 +29,17 @@ pub(crate) fn format_ty(
         Ty::Usize => "usize".into(),
         Ty::F32 => "f32".into(),
         Ty::F64 => "f64".into(),
-        Ty::Ptr { inner, mutable } => {
-            let suffix = if *mutable { "*" } else { " ro*" };
+        Ty::Ptr {
+            inner,
+            mutable,
+            many,
+        } => {
+            let suffix = match (*mutable, *many) {
+                (true, false) => "*",
+                (false, false) => " ro*",
+                (true, true) => "[*]",
+                (false, true) => " ro[*]",
+            };
             format!("{}{suffix}", format_ty(engine, module, typed, inner))
         }
         Ty::Option(inner) => format!("{}?", format_ty(engine, module, typed, inner)),
@@ -149,10 +158,13 @@ pub(crate) fn format_type_ref(engine: &WorkspaceEngine, ty: &TypeRefSummary) -> 
         output.push('>');
     }
     if ty.pointer {
-        if ty.pointer_mutable {
-            output.push('*');
+        if !ty.pointer_mutable {
+            output.push_str(" ro");
+        }
+        if ty.pointer_many {
+            output.push_str("[*]");
         } else {
-            output.push_str(" ro*");
+            output.push('*');
         }
     }
     if ty.optional {
