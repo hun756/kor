@@ -24,7 +24,8 @@ import kir.ctx_eval {
     boolOf,
     deferMark,
     deferPop,
-    deferPushLockVal
+    deferPushLockVal,
+    scalarOf
 }
 import kir.ctx_types {
     fieldIndexByName,
@@ -85,7 +86,7 @@ import kir.emit_ops {
     loadAggregate,
     memStore
 }
-import kir.emit_flow { fieldPtr, gammaTy, internFnSig, memLoad }
+import kir.emit_flow { emitTrap, fieldPtr, gammaTy, internFnSig, memLoad }
 import kir.emit_inst {
     beginStateRegion,
     castPtr,
@@ -118,10 +119,12 @@ import kir.types {
     KOP_CMP_SGE,
     KOP_SUB_EXACT,
     KTY_ARRAY,
+    KTY_ISIZE,
     KTY_OPTION,
     KTY_PTR,
     KTY_RESULT,
     KTY_SLICE,
+    TRAP_PANIC,
     KirModule
 }
 import sema.ty { TY_NONE, TY_UNKNOWN }
@@ -595,13 +598,13 @@ export func lowerIntrinsicCallNode(
     argListId: u32,
     want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap } {
     const name = interner.resolve(callee.sym)
-    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd' && name[0] != b'i' && name[0] != b'h' && name[0] != b'm') {
+    if name.len == 0 || (name[0] != b'p' && name[0] != b's' && name[0] != b'a' && name[0] != b'n' && name[0] != b'd' && name[0] != b'i' && name[0] != b'h' && name[0] != b'm' && name[0] != b't' && name[0] != b'w') {
         return badE()
     }
     let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
         name,
         "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert") || strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet")
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert") || strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet") || strEq(name, "trap") || strEq(name, "wasmMemorySize") || strEq(name, "wasmMemoryGrow")
     if !isIntrin {
         return badE()
     }
@@ -648,6 +651,76 @@ export func lowerIntrinsicCallNode(
         }
     }
     const sl = args.asSlice()
+    if strEq(name, "trap") {
+        emitTrap(inout m, inout c, TRAP_PANIC)
+        const tty: u32 = if want != NO_TY {
+            want
+        } else {
+            i32Of(c)
+        }
+        return valE(tty, zeroOf(inout m, inout c, tty))
+    }
+    if strEq(name, "wasmMemorySize") {
+        let ps = SmallList<u32, 4>.new()
+        defer {
+            (move ps).free()
+        }
+        ps.pushSmall(c.types.kState)
+        let rs = SmallList<u32, 4>.new()
+        defer {
+            (move rs).free()
+        }
+        const ut = usizeOf(c)
+        rs.pushSmall(ut)
+        rs.pushSmall(c.types.kState)
+        const sig = internFnSig(inout m, ps.asSlice(), rs.asSlice())
+        const idx = m.externIntern(
+            interner.intern("__kor_intrin_wasm_memory_size"),
+            sig,
+            KCC_C
+        )
+        let callArgs = SmallList<u32, 4>.new()
+        defer {
+            (move callArgs).free()
+        }
+        callArgs.pushSmall(c.flow.state)
+        const rv = callExtern(inout m, inout c, idx, callArgs.asSlice(), sig)
+        return valE(ut, rv)
+    }
+    if strEq(name, "wasmMemoryGrow") {
+        if sl.len < 1 {
+            return badE()
+        }
+        const ut2 = usizeOf(c)
+        const deltaV = coerce(inout m, inout c, sl[0], ut2)
+        const it = scalarOf(c, KTY_ISIZE)
+        let ps2 = SmallList<u32, 4>.new()
+        defer {
+            (move ps2).free()
+        }
+        ps2.pushSmall(ut2)
+        ps2.pushSmall(c.types.kState)
+        let rs2 = SmallList<u32, 4>.new()
+        defer {
+            (move rs2).free()
+        }
+        rs2.pushSmall(it)
+        rs2.pushSmall(c.types.kState)
+        const sig2 = internFnSig(inout m, ps2.asSlice(), rs2.asSlice())
+        const idx2 = m.externIntern(
+            interner.intern("__kor_intrin_wasm_memory_grow"),
+            sig2,
+            KCC_C
+        )
+        let callArgs2 = SmallList<u32, 4>.new()
+        defer {
+            (move callArgs2).free()
+        }
+        callArgs2.pushSmall(deltaV)
+        callArgs2.pushSmall(c.flow.state)
+        const rv2 = callExtern(inout m, inout c, idx2, callArgs2.asSlice(), sig2)
+        return valE(it, rv2)
+    }
     if strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet") {
         if sl.len < 3 {
             return badE()

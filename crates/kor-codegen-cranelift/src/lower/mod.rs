@@ -284,6 +284,23 @@ pub(crate) fn mem_intrinsic_of(name: &str) -> Option<MemIntrinsic> {
     }
 }
 
+/// Wasm32 linear-memory intrinsics. Native lowering keeps the KBC valid
+/// (unreachable on the native PAL path) by returning 0/-1 instead of
+/// importing a host symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WasmMemoryIntrinsic {
+    Size,
+    Grow,
+}
+
+pub(crate) fn wasm_memory_intrinsic_of(name: &str) -> Option<WasmMemoryIntrinsic> {
+    match name {
+        "__kor_intrin_wasm_memory_size" => Some(WasmMemoryIntrinsic::Size),
+        "__kor_intrin_wasm_memory_grow" => Some(WasmMemoryIntrinsic::Grow),
+        _ => None,
+    }
+}
+
 /// Immutable catalog shared by all lowering workers (Sprint 32A): function
 /// and data ids are allocated serially up front; workers import callees
 /// lazily into each `Function` directly from this table (replicating
@@ -442,7 +459,9 @@ pub(crate) fn lower_module<M: Module>(
             continue;
         }
         extern_lambda.push(None);
-        if mem_intrinsic_of(&extern_func.name).is_some() {
+        if mem_intrinsic_of(&extern_func.name).is_some()
+            || wasm_memory_intrinsic_of(&extern_func.name).is_some()
+        {
             if dummy_extern.is_none() {
                 dummy_extern = Some(define_dummy_func(
                     module,
