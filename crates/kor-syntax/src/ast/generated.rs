@@ -4442,7 +4442,7 @@ impl rowan::ast::AstNode for DeferStmt {
 #[rustfmt::skip]
 impl DeferStmt {
     pub fn kind(&self) -> Option<SyntaxToken<KorLanguage>> {
-        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer))
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Defer | SyntaxKind::Errdefer))
     }
 
     pub fn body(&self) -> Option<Expr> {
