@@ -5,7 +5,6 @@
 // linear values keep exactly one use, region params/results keep their
 // types, and the memory-state chain is preserved through aliasing rather
 // than by deleting state results.
-@profile(.native)
 module kir.opt
 
 import std.list { List }
@@ -441,6 +440,31 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
     // ---- Pass 3: reachability + compaction ----
     let mainSym = interner.intern("main")
     let entrySym = interner.intern("kor_entry_main")
+    // Synthesized runtime externs redirect to same-named KIR lambdas; map
+    // extern ids to those lambdas so reachability keeps them alive. Also root
+    // the AOT entry argument adapter and the backend trap report helper.
+    let prepSym = interner.intern("rt_start__prepareArgs")
+    let trapAtSym = interner.intern("rt_panic__trapAtR")
+    let extToLam = zerosU32(m.externCount(), NONE_INDEX)
+    defer {
+        (move extToLam).free()
+    }
+    {
+        let ei: usize = 0
+        while ei < m.externCount() {
+            const ename = m.externs.asSlice()[ei].nameSym
+            let li: usize = 0
+            while li < m.lambdaCount() {
+                const lname = m.lambdas.asSlice()[li].nameSym
+                if lname == ename {
+                    const _ = extToLam.set(ei, li.toU32())
+                    break
+                }
+                li += 1
+            }
+            ei += 1
+        }
+    }
     let lamLive = zerosU32(m.lambdaCount(), 0)
     defer {
         (move lamLive).free()
@@ -485,6 +509,7 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
         const extCountU = m.externCount().toU32()
         const deltaCountU = m.deltaCount().toU32()
         let anyRoot = false
+        let anyEntryRoot = false
         let bound17 = m.lambdaCount()
         {
             // Sprint 43: synthesized native-library thunks carry the
@@ -500,17 +525,22 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                 if lambdas[li].nameSym == mainSym || lambdas[li].nameSym == entrySym || lambdas[li].nameSym == testMainSym {
                     lamStack.push(li.toU32())
                     anyRoot = true
+                    anyEntryRoot = true
+                } else if lambdas[li].nameSym == prepSym || lambdas[li].nameSym == trapAtSym {
+                    lamStack.push(li.toU32())
+                    anyRoot = true
                 } else if lambdas[li].nameSym != 0 {
                     let lname = interner.resolve(lambdas[li].nameSym)
                     if optNameHasMark(lname, kabiMark, interner) {
                         lamStack.push(li.toU32())
                         anyRoot = true
+                        anyEntryRoot = true
                     }
                 }
                 li += 1
             }
         }
-        if !anyRoot {
+        if !anyEntryRoot {
             let bound18 = m.lambdaCount()
             {
                 let li: usize = 0
@@ -574,6 +604,10 @@ export func optimizeKirModule(inout m: KirModule, inout interner: Interner): Kir
                         if n.op == KOP_EXTERN_CALL {
                             if n.v1 < extCountU {
                                 const _ = extLive.set(n.v1.toUsize(), 1)
+                                const rl = extToLam.asSlice()[n.v1.toUsize()]
+                                if rl != NONE_INDEX && rl < lamCountU {
+                                    lamStack.push(rl)
+                                }
                             }
                         }
                         if n.op == KOP_GLOBAL_DATA_ADDR {

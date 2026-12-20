@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -58,31 +59,46 @@ def main() -> None:
     if not kr_files:
         fail("no .kr files found under kor1/")
 
-    # 1. No `"sys.rt"` special-case backdoor left in the effect analyzer.
+    # 1. No `"sys.rt"` / `"sys.pal"` special-case backdoor left in sema.
     sema_hits = []
     for path in sorted((KOR1 / "sema").rglob("*.kr")):
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if '"sys.rt"' in line:
+            if '"sys.rt"' in line or '"sys.pal"' in line:
                 sema_hits.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
     if sema_hits:
-        fail("sys.rt backdoor hits in kor1/sema:\n" + "\n".join(sema_hits))
+        fail("sys.rt/sys.pal backdoor hits in kor1/sema:\n" + "\n".join(sema_hits))
 
-    # 2. Every runtime extern has an explicit trust table; no bare extern.
+    # 2. sys.rt is a pure compatibility facade: zero extern declarations.
     rt_lines = RT_KR.read_text(encoding="utf-8").splitlines()
     extern_count = 0
-    trust_count = 0
     bare = []
     for number, line in enumerate(rt_lines, 1):
-        if "@trust_effects" in line:
-            trust_count += 1
-        if 'extern "C"' in line:
+        if 'extern "C"' in line or line.lstrip().startswith("extern "):
             extern_count += 1
-            if 'export raw extern "C"' in line or "@trust_effects(" not in line:
-                bare.append(f"{RT_KR.relative_to(ROOT)}:{number}: {line.strip()}")
-    if bare:
-        fail("bare extern declarations in kor1/sys/rt.kr:\n" + "\n".join(bare))
-    if extern_count != trust_count:
-        fail(f"extern/trust mismatch in rt.kr: extern={extern_count} trust={trust_count}")
+            bare.append(f"{RT_KR.relative_to(ROOT)}:{number}: {line.strip()}")
+    if extern_count != 0:
+        fail("kor1/sys/rt.kr must declare zero runtime externs:\n" + "\n".join(bare))
+
+    # 2b. Every OS ABI extern in a PAL file carries an explicit trust table.
+    pal_files = sorted((KOR1 / "sys").glob("pal*.kr"))
+    for pal in pal_files:
+        pal_lines = pal.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(pal_lines, 1):
+            if 'extern "C"' in line:
+                if 'export raw extern "C"' in line or "@trust_effects(" not in line:
+                    fail(
+                        "bare extern declaration in PAL: "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+
+    # 2c. Core modules must not import runtime/platform/std layers.
+    core_import = re.compile(
+        r"\bimport\s+(?:sys\.(?:rt|pal\b|pal_)|rt\b|rt\.|std\b|std\.)"
+    )
+    for path in sorted((KOR1 / "core").rglob("*.kr")):
+        text = path.read_text(encoding="utf-8")
+        if core_import.search(text):
+            fail(f"core module imports a forbidden platform layer: {path.relative_to(ROOT)}")
 
     # 3. Zero legacy v1 effect syntax across kor1.
     legacy_hits = []
@@ -93,7 +109,24 @@ def main() -> None:
     if legacy_hits:
         fail(f"legacy v1 effect syntax ({len(legacy_hits)} hits):\n" + "\n".join(legacy_hits[:20]))
 
+    # 3b. Sprint 68: no @target source pragmas; PAL selection is manifest driven.
+    target_hits = []
+    for path in kr_files:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if re.search(r"@target\b", code):
+                target_hits.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    if target_hits:
+        fail("forbidden @target pragma in kor1:\\n" + "\\n".join(target_hits))
+
+    # 3c. Pure effect modules stay free of decorative @profile attributes.
+    for path in sorted((KOR1 / "sema" / "effects").rglob("*.kr")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "@profile" in line.split("//", 1)[0]:
+                fail(f"decorative @profile in pure effect module: {path.relative_to(ROOT)}:{number}")
+
     # 4. Hand-written kor1 files stay within 2000 lines (generated ast_gen exempt).
+    # parser_decl.kr and its split sibling parser_decl_items.kr stay <= 1400.
     too_long = []
     largest = ("", 0)
     for path in kr_files:
@@ -105,6 +138,13 @@ def main() -> None:
             too_long.append(f"{relative}={lines}")
     if too_long:
         fail("hand-written kor1 files exceed 2000 lines: " + ", ".join(too_long))
+    for split_name in ("parser_decl.kr", "parser_decl_items.kr"):
+        split_path = KOR1 / "syntax" / split_name
+        if not split_path.is_file():
+            fail(f"missing parser split file: kor1/syntax/{split_name}")
+        split_lines = len(split_path.read_text(encoding="utf-8").splitlines())
+        if split_lines > 1400:
+            fail(f"kor1/syntax/{split_name} exceeds 1400 lines: {split_lines}")
 
     print(
         "KOR1_SOURCE_HYGIENE_OK "

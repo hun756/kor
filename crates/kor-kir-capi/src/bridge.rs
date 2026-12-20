@@ -8,7 +8,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use kor_codegen_cranelift::{compile_jit, link_executable, takes_slice_args};
+use kor_codegen_cranelift::{compile_jit, link_executable_timed, takes_slice_args};
 use kor_kir::Omega;
 
 /// Prefix that marks an extern declaration as belonging to this bridge.
@@ -186,8 +186,25 @@ pub extern "C" fn kor_capi_aot_build_kbc(
                 return 4;
             }
         };
-        match link_executable(&omega, Path::new(path), &extra) {
-            Ok(()) => 0,
+        let started = std::time::Instant::now();
+        match link_executable_timed(&omega, Path::new(path), &extra, false) {
+            Ok(timings) => {
+                if std::env::var_os("KOR_TIMING").is_some_and(|value| value != "0") {
+                    let _total_ms = started.elapsed().as_millis() as u64;
+                    eprintln!(
+                        "[kor-cgu] total={} hits={} compiled={} decode_ms=0 hash_ms={} verify_ms={} compile_ms={} link_ms={} linker={}",
+                        timings.cgu_total,
+                        timings.cgu_hits,
+                        timings.cgu_compiled,
+                        timings.cgu_hash_ms,
+                        timings.cgu_verify_ms,
+                        timings.cgu_compile_ms,
+                        timings.link_ms,
+                        timings.linker,
+                    );
+                }
+                0
+            }
             Err(message) => {
                 eprintln!("kor-capi: AOT link failed: {message}");
                 4

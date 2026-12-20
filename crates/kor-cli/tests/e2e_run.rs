@@ -964,7 +964,7 @@ fn runs_large_state_machine_on_the_host() {
     assert!(build.status.success(), "{build:?}");
     let run = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_file(&exe);
-    assert_eq!(run.status.code(), Some(1467), "{run:?}");
+    assert_eq!(run.status.code(), expected_exit(1467), "{run:?}");
 }
 
 #[test]
@@ -1500,7 +1500,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // std.flat_map, std.frozen_map and std.slot_map joined the std layer.
     // 175 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
     // std.hash.blake3 joined the workspace manifest.
-    assert_eq!(ws_tokens.get(2), Some(&"175"), "{ws_stdout}");
+    // 180 after Sprint 68 (v0.2.0): sys.pal, rt.{context,panic,start} and
+    // the parser_decl_items split joined the workspace manifest.
+    assert_eq!(ws_tokens.get(2), Some(&"180"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1664,7 +1666,9 @@ fn checks_workspaces_with_kor1_sema() {
     // set (the remaining Wave-1 std modules stay fixture-only).
     // 171 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
     // std.hash.blake3 joined the transitively loaded set.
-    assert_eq!(tokens.get(1), Some(&"171"), "{stdout}");
+    // 175 after Sprint 68 (v0.2.0 final): sys.pal + rt.context/rt.panic/rt.start
+    // joined the runtime auto-load path (sys.rt imports them).
+    assert_eq!(tokens.get(1), Some(&"175"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -1839,6 +1843,17 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(kor1_stdout(&broken_check).trim(), "KOR1_CHECK_PARSE_FAIL");
 }
 
+/// Unix process exit codes are 8-bit, so a KOR `i32` return value is
+/// truncated by the OS (720 exits as 208, 1467 as 187). Windows keeps
+/// the full 32-bit code.
+fn expected_exit(code: i32) -> Option<i32> {
+    if cfg!(windows) {
+        Some(code)
+    } else {
+        Some(code & 0xFF)
+    }
+}
+
 fn host_exe(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "kor-e2e-{}-{label}{}",
@@ -1883,7 +1898,7 @@ fn builds_executable_returning(source: &Path, label: &str, expected: i32) {
     assert!(build.status.success(), "{build:?}");
     let run = Command::new(&exe).output().unwrap();
     remove_exe_debuginfo(&exe);
-    assert_eq!(run.status.code(), Some(expected), "{run:?}");
+    assert_eq!(run.status.code(), expected_exit(expected), "{run:?}");
 }
 
 fn emits_and_verifies_kbc(source: &Path, label: &str) {
@@ -2057,7 +2072,7 @@ fn runs_and_builds_verified_kbc_via_kor_ir_subcommands() {
     let native = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_file(&path);
     remove_exe_debuginfo(&exe);
-    assert_eq!(native.status.code(), Some(720), "{native:?}");
+    assert_eq!(native.status.code(), expected_exit(720), "{native:?}");
 }
 
 // ---------------------------------------------------------------- Sprint 22A · Stage-0 Q5
@@ -2472,7 +2487,11 @@ fn emits_and_runs_stage1_kir_programs() {
         let native = Command::new(&exe).output().unwrap();
         let _ = std::fs::remove_file(&kbc);
         remove_exe_debuginfo(&exe);
-        assert_eq!(native.status.code(), Some(expected), "{name}: {native:?}");
+        assert_eq!(
+            native.status.code(),
+            expected_exit(expected),
+            "{name}: {native:?}"
+        );
         if let Some(needle) = marker {
             assert!(
                 String::from_utf8_lossy(&native.stdout).contains(needle),
@@ -2951,8 +2970,8 @@ fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
         ),
         "{fmt_text}"
     );
-    let fs_text = fmt_once(&kor1_root().join("kor1/sys/fs.kr"));
-    assert!(fs_text.contains("u8 ro*"), "{fs_text}");
+    let pal_text = fmt_once(&kor1_root().join("kor1/sys/pal.kr"));
+    assert!(pal_text.contains("u8 ro*"), "{pal_text}");
 
     // A deliberately messy 0.0.2 file: format, then prove the comments and the
     // 0.0.2 syntax survived and the formatted program still runs.

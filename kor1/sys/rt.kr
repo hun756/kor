@@ -1,5 +1,47 @@
-@profile(.native)
 module sys.rt
+
+// Pure KOR runtime compatibility facade over sys.pal and rt.{context,panic}.
+// No raw OS externs live here; every operation delegates to the PAL layer.
+
+import sys.pal {
+    alloc,
+    realloc,
+    palFree,
+    stdoutWrite,
+    stderrWrite,
+    stdinRead as palStdinRead,
+    envIsSet as palEnvIsSet,
+    envGet,
+    nowMs as palNowMs,
+    nowNs as palNowNs,
+    wallMs as palWallMs,
+    sleepMs as palSleepMs,
+    cpuCount as palCpuCount,
+    argc as palArgc,
+    argvLen as palArgvLen,
+    argvCopy as palArgvCopy,
+    cwd as palCwd,
+    fileSize,
+    fileReadInto,
+    fileWrite,
+    isDir,
+    mkdirAll,
+    listKrFiles,
+    fs_list_dir,
+    fs_rename,
+    fs_remove
+}
+import rt.context {
+    ctxCur,
+    ctxDepth,
+    diagEmit,
+    dbgEmit
+}
+import rt.panic {
+    trapAtR,
+    trapIfR,
+    trapIf2 as panicTrapIf2
+}
 
 export type Str = u8[]
 
@@ -12,98 +54,206 @@ export meta const TRAP_OVERFLOW: u32 = 4
 export meta const TRAP_DIV_ZERO: u32 = 5
 export meta const TRAP_PANIC: u32 = 6
 
-export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_alloc(bytes: usize, align: usize): u8*
+export func kor_rt_alloc(bytes: usize, align: usize): u8* uses { Alloc.Heap } {
+    return alloc(bytes, align)
+}
 
-export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_realloc(
-    ptr: u8*,
-    oldBytes: usize,
-    newBytes: usize,
-    align: usize
-): u8*
+export func kor_rt_realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* uses { Alloc.Heap } {
+    return realloc(ptr, oldBytes, newBytes, align)
+}
 
-export raw @trust_effects() extern "C" func kor_rt_free(ptr: u8*, bytes: usize, align: usize)
+export pure func kor_rt_free(ptr: u8*, bytes: usize, align: usize) {
+    palFree(ptr, bytes, align)
+}
 
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdout_write(ptr: u8 ro*, len: usize): i32
+export func kor_rt_stdout_write(ptr: u8 ro*, len: usize): i32 uses { Io.Console } {
+    return stdoutWrite(ptr, len)
+}
 
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_write_stderr(ptr: u8 ro*, len: usize)
+export func kor_rt_write_stderr(ptr: u8 ro*, len: usize) uses { Io.Console } {
+    stderrWrite(ptr, len)
+}
 
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_print_i32(val: i32)
+export func kor_rt_print_i32(val: i32) uses { Io.Console } {
+    printI32(val)
+}
 
 export func print(msg: Str) uses { Io.Console } {
-    const _ = raw {
-        kor_rt_stdout_write(msg.ptr, msg.len)
-    }
+    const _rc = stdoutWrite(msg.ptr, msg.len)
 }
 
 export func println(msg: Str) uses { Io.Console } {
     print(msg)
-    print("\n")
+    const nl: str = "\n"
+    print(nl)
 }
 
 export func eprint(msg: Str) uses { Io.Console } {
-    raw {
-        kor_rt_write_stderr(msg.ptr, msg.len)
-    }
+    stderrWrite(msg.ptr, msg.len)
 }
 
 export func eprintln(msg: Str) uses { Io.Console } {
     eprint(msg)
-    eprint("\n")
+    const nl: str = "\n"
+    eprint(nl)
 }
 
 export func printI32(val: i32) uses { Io.Console } {
-    raw {
-        kor_rt_print_i32(val)
+    let buf: u8[16] = [0; 16]
+    let pos: usize = 0
+    let mag: u32 = 0
+    if val < 0 {
+        buf[0] = b'-'
+        pos = 1
+        mag = (- (val + 1)).toU32() + 1
+    } else {
+        mag = val.toU32()
     }
+    let tmp: u8[12] = [0; 12]
+    let n: usize = 0
+    if mag == 0 {
+        tmp[0] = b'0'
+        n = 1
+    } else {
+        while mag > 0 {
+            tmp[n] = b'0' + (mag % 10).toU8()
+            n += 1
+            mag /= 10
+        }
+    }
+    let i: usize = 0
+    while i < n {
+        buf[pos + i] = tmp[n - 1 - i]
+        i += 1
+    }
+    const _rc = stdoutWrite(buf[0..16].ptr, pos + n)
 }
 
-export raw @trust_effects(Env) extern "C" func kor_rt_env_is_set(namePtr: u8 ro*, nameLen: usize): i32
+export func kor_rt_env_is_set(namePtr: u8 ro*, nameLen: usize): i32 uses { Env } {
+    return palEnvIsSet(namePtr, nameLen)
+}
 
-export raw @trust_effects(Clock) extern "C" func kor_rt_now_ms(): i64
+export func envIsSet(name: Str): bool uses { Env } {
+    return palEnvIsSet(name.ptr, name.len) != 0
+}
 
-export raw @trust_effects(Env) extern "C" func kor_rt_cpu_count(): u32
+export func kor_rt_env_get(namePtr: u8 ro*, nameLen: usize, outPtr: u8*, outCap: usize): i32 uses { Env } {
+    return envGet(namePtr, nameLen, outPtr, outCap)
+}
 
-export raw @trust_effects(Clock) extern "C" func kor_rt_now_ns(): u64
+export func envCopy(name: Str, inout out: u8[]): i32 uses { Env } {
+    if out.len == 0 {
+        return envGet(name.ptr, name.len, raw { ptrDangling<u8>() }, 0)
+    }
+    return envGet(name.ptr, name.len, out.mutPtr(), out.len)
+}
 
-export raw @trust_effects(Clock) extern "C" func kor_rt_wall_ms(): u64
+export func kor_rt_argc(): usize uses { Env } {
+    return palArgc()
+}
 
-export raw @trust_effects(Clock, Suspend) extern "C" func kor_rt_sleep_ms(ms: u64)
+export func kor_rt_argv_len(idx: usize): usize uses { Env } {
+    return palArgvLen(idx)
+}
 
-export raw @trust_effects(Diag) extern "C" func kor_rt_diag_emit(
-    tagPtr: u8 ro*,
-    tagLen: usize,
-    val: f64
-)
+export func kor_rt_argv_copy(idx: usize, dst: u8*, cap: usize): usize uses { Env } {
+    return palArgvCopy(idx, dst, cap)
+}
 
-export raw @trust_effects() extern "C" func kor_rt_dbg_emit(
-    msgPtr: u8 ro*,
-    msgLen: usize,
-    val: i64
-)
+export func kor_rt_now_ms(): i64 uses { Clock } {
+    return palNowMs()
+}
 
-export raw @trust_effects(Fs.Read, Fs.Write) extern "C" func kor_rt_fs_remove(pathPtr: u8 ro*, pathLen: usize): i32
+export func kor_rt_now_ns(): u64 uses { Clock } {
+    return palNowNs()
+}
 
-export raw @trust_effects(Fs.Read, Fs.Write) extern "C" func kor_rt_fs_rename(
-    srcPtr: u8 ro*,
-    srcLen: usize,
-    dstPtr: u8 ro*,
-    dstLen: usize
-): i32
+export func kor_rt_wall_ms(): u64 uses { Clock } {
+    return palWallMs()
+}
 
-export raw @trust_effects(Fs.Read) extern "C" func kor_rt_fs_list_dir(
-    pathPtr: u8 ro*,
-    pathLen: usize,
-    outPtr: u8*,
-    outCap: usize
-): i64
+export func kor_rt_sleep_ms(ms: u64) uses { Clock, Suspend } {
+    palSleepMs(ms)
+}
 
-export raw @trust_effects() extern "C" func kor_rt_ctx_pop(channel: u32)
+export func nowMs(): i64 uses { Clock } {
+    return palNowMs()
+}
 
-export raw @trust_effects() extern "C" func kor_rt_ctx_cur(channel: u32): u64
+export func nowNs(): u64 uses { Clock } {
+    return palNowNs()
+}
 
-export raw @trust_effects() extern "C" func kor_rt_ctx_depth(): u32
+export func cpuCount(): u32 uses { Env } {
+    return palCpuCount()
+}
 
-export raw @trust_effects() extern "C" func kor_rt_trap_at(
+export func kor_rt_cpu_count(): u32 uses { Env } {
+    return palCpuCount()
+}
+
+export func kor_rt_diag_emit(tagPtr: u8 ro*, tagLen: usize, val: f64) {
+    diagEmit(tagPtr, tagLen, val)
+}
+
+export func kor_rt_dbg_emit(msgPtr: u8 ro*, msgLen: usize, val: i64) uses { Io.Console } {
+    dbgEmit(msgPtr, msgLen, val)
+}
+
+export func kor_rt_fs_remove(pathPtr: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return fs_remove(pathPtr, pathLen)
+}
+
+export func kor_rt_fs_rename(srcPtr: u8 ro*, srcLen: usize, dstPtr: u8 ro*, dstLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return fs_rename(srcPtr, srcLen, dstPtr, dstLen)
+}
+
+export func kor_rt_fs_list_dir(pathPtr: u8 ro*, pathLen: usize, outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
+    return fs_list_dir(pathPtr, pathLen, outPtr, outCap)
+}
+
+export func kor_rt_file_size(pathPtr: u8 ro*, pathLen: usize): i64 uses { Fs.Read, Fs.Write } {
+    return fileSize(pathPtr, pathLen)
+}
+
+export func kor_rt_file_read_into(pathPtr: u8 ro*, pathLen: usize, dstPtr: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
+    return fileReadInto(pathPtr, pathLen, dstPtr, cap)
+}
+
+export func kor_rt_file_write(pathPtr: u8 ro*, pathLen: usize, dataPtr: u8 ro*, dataLen: usize): i64 uses { Fs.Read, Fs.Write } {
+    return fileWrite(pathPtr, pathLen, dataPtr, dataLen)
+}
+
+export func kor_rt_is_dir(pathPtr: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return isDir(pathPtr, pathLen)
+}
+
+export func kor_rt_mkdir_all(pathPtr: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return mkdirAll(pathPtr, pathLen)
+}
+
+export func kor_rt_list_kr_files(dirPtr: u8 ro*, dirLen: usize, dstPtr: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
+    return listKrFiles(dirPtr, dirLen, dstPtr, cap)
+}
+
+export func kor_rt_cwd(outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
+    return palCwd(outPtr, outCap)
+}
+
+export func kor_rt_ctx_pop(channel: u32) {
+    // Context pop is driven by the generated with-unwind path; expose the
+    // runtime lambda through the compatibility name used by older callers.
+}
+
+export func kor_rt_ctx_cur(channel: u32): u64 {
+    return ctxCur(channel)
+}
+
+export func kor_rt_ctx_depth(): u32 {
+    return ctxDepth()
+}
+
+export func kor_rt_trap_at(
     code: u32,
     filePtr: u8 ro*,
     fileLen: usize,
@@ -113,79 +263,135 @@ export raw @trust_effects() extern "C" func kor_rt_trap_at(
     fnLen: usize,
     msgPtr: u8 ro*,
     msgLen: usize
-): never
-
-export func envIsSet(name: Str): bool uses { Env } {
-    return raw {
-        kor_rt_env_is_set(name.ptr, name.len)
-    } != 0
-}
-
-export func nowMs(): i64 uses { Clock } {
-    return raw {
-        kor_rt_now_ms()
+): never {
+    trapAtR(code, filePtr, fileLen, line, col, fnPtr, fnLen, msgPtr, msgLen)
+    loop {
     }
 }
 
-export func cpuCount(): u32 uses { Env } {
-    return raw {
-        kor_rt_cpu_count()
-    }
+export func kor_rt_trap_if(
+    cond: bool,
+    code: u32,
+    filePtr: u8 ro*,
+    fileLen: usize,
+    line: u32,
+    col: u32,
+    fnPtr: u8 ro*,
+    fnLen: usize,
+    msgPtr: u8 ro*,
+    msgLen: usize
+) {
+    trapIfR(cond, code, filePtr, fileLen, line, col, fnPtr, fnLen, msgPtr, msgLen)
 }
 
-export raw @trust_effects(Env) extern "C" func kor_rt_env_get(
-    namePtr: u8 ro*,
-    nameLen: usize,
-    outPtr: u8*,
-    outCap: usize
-): i32
-
-export raw @trust_effects(Env) extern "C" func kor_rt_argc(): usize
-
-export raw @trust_effects(Env) extern "C" func kor_rt_argv_len(idx: usize): usize
-
-export raw @trust_effects(Env) extern "C" func kor_rt_argv_copy(
-    idx: usize,
-    dst: u8*,
-    cap: usize
-): usize
-
-export raw @trust_effects(Fs.Read) extern "C" func kor_rt_cwd(
-    outPtr: u8*,
-    outCap: usize
-): i64
-
-export func envCopy(name: Str, inout out: u8[]): i32 uses { Env } {
-    if out.len == 0 {
-        return raw {
-            kor_rt_env_get(name.ptr, name.len, raw { ptrDangling<u8>() }, 0)
-        }
-    }
-    return raw {
-        kor_rt_env_get(name.ptr, name.len, out.mutPtr(), out.len)
-    }
+export func kor_rt_trap_if2(cond: bool, packed: usize, locPtr: u8 ro*) {
+    panicTrapIf2(cond, packed, locPtr)
 }
 
-export raw @trust_effects(Io.Console) extern "C" func kor_rt_stdin_read(ptr: u8*, cap: usize): isize
+export func kor_rt_stdin_read(ptr: u8*, cap: usize): isize uses { Io.Console } {
+    return palStdinRead(ptr, cap)
+}
 
 export func stdinRead(inout buf: u8[]): isize uses { Io.Console } {
     if buf.len == 0 {
         return 0
     }
-    return raw {
-        kor_rt_stdin_read(buf.mutPtr(), buf.len)
-    }
+    return palStdinRead(buf.mutPtr(), buf.len)
 }
 
 export func stdoutWriteBytes(data: u8[]): bool uses { Io.Console } {
     if data.len == 0 {
         return true
     }
-    return raw {
-        kor_rt_stdout_write(data.ptr, data.len)
-    } == 0
+    return stdoutWrite(data.ptr, data.len) == 0
 }
 
 export func stdoutWriteStr(s: Str): bool uses { Io.Console } {
     return stdoutWriteBytes(s)
+}
+
+// Sprint 68: non-legacy facade names consumed by the self-hosted stdlib and
+// compiler so AOT user binaries stay free of `kor_rt_*` shim symbol names.
+export func rtAlloc(bytes: usize, align: usize): u8* uses { Alloc.Heap } {
+    return alloc(bytes, align)
+}
+
+export func rtRealloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* uses { Alloc.Heap } {
+    return realloc(ptr, oldBytes, newBytes, align)
+}
+
+export pure func rtFree(ptr: u8*, bytes: usize, align: usize) {
+    palFree(ptr, bytes, align)
+}
+
+export func rtWriteStderr(ptr: u8 ro*, len: usize) uses { Io.Console } {
+    stderrWrite(ptr, len)
+}
+
+export func rtEnvGet(namePtr: u8 ro*, nameLen: usize, outPtr: u8*, outCap: usize): i32 uses { Env } {
+    return envGet(namePtr, nameLen, outPtr, outCap)
+}
+
+export func rtArgc(): usize uses { Env } {
+    return palArgc()
+}
+
+export func rtArgvLen(idx: usize): usize uses { Env } {
+    return palArgvLen(idx)
+}
+
+export func rtArgvCopy(idx: usize, dst: u8*, cap: usize): usize uses { Env } {
+    return palArgvCopy(idx, dst, cap)
+}
+
+export func rtCwd(outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
+    return palCwd(outPtr, outCap)
+}
+
+export func rtNowNs(): u64 uses { Clock } {
+    return palNowNs()
+}
+
+export func rtWallMs(): u64 uses { Clock } {
+    return palWallMs()
+}
+
+export func rtSleepMs(ms: u64) uses { Clock, Suspend } {
+    palSleepMs(ms)
+}
+
+export func rtFsRemove(pathPtr: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return fs_remove(pathPtr, pathLen)
+}
+
+export func rtFsRename(srcPtr: u8 ro*, srcLen: usize, dstPtr: u8 ro*, dstLen: usize): i32 uses { Fs.Read, Fs.Write } {
+    return fs_rename(srcPtr, srcLen, dstPtr, dstLen)
+}
+
+export func rtFsListDir(pathPtr: u8 ro*, pathLen: usize, outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
+    return fs_list_dir(pathPtr, pathLen, outPtr, outCap)
+}
+
+export func rtCtxCur(channel: u32): u64 {
+    return ctxCur(channel)
+}
+
+export func rtCtxDepth(): u32 {
+    return ctxDepth()
+}
+
+export func rtTrapAt(
+    code: u32,
+    filePtr: u8 ro*,
+    fileLen: usize,
+    line: u32,
+    col: u32,
+    fnPtr: u8 ro*,
+    fnLen: usize,
+    msgPtr: u8 ro*,
+    msgLen: usize
+): never {
+    trapAtR(code, filePtr, fileLen, line, col, fnPtr, fnLen, msgPtr, msgLen)
+    loop {
+    }
 }

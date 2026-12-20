@@ -1,0 +1,221 @@
+module rt.panic
+
+// Pure KOR panic path: formats the canonical single-line report into one
+// 512-byte stack buffer, performs one stderr write, and exits with 101.
+
+import sys.pal { panicWrite, exitProcess }
+
+export type Str = u8[]
+
+export meta const TRAP_ASSERT: u32 = 1
+export meta const TRAP_UNWRAP: u32 = 2
+export meta const TRAP_BOUNDS: u32 = 3
+export meta const TRAP_OVERFLOW: u32 = 4
+export meta const TRAP_DIV_ZERO: u32 = 5
+export meta const TRAP_PANIC: u32 = 6
+
+meta const PANIC_BUF: usize = 512
+
+func putByte(out: u8*, inout pos: usize, b: u8) {
+    if pos < PANIC_BUF {
+        raw {
+            ptrWrite(ptrAdd(out, pos), b)
+        }
+        pos += 1
+    }
+}
+
+func putBytes(out: u8*, inout pos: usize, ptr: u8 ro*, len: usize) {
+    if raw { ptrIsNull(ptr) } {
+        return
+    }
+    let i: usize = 0
+    while i < len && pos < PANIC_BUF {
+        const b: u8 = raw { ptrRead<u8>(ptrAdd(ptr, i)) }
+        putByte(out, inout pos, b)
+        i += 1
+    }
+}
+
+func putText(out: u8*, inout pos: usize, s: str) {
+    let i: usize = 0
+    while i < s.len && pos < PANIC_BUF {
+        const b: u8 = raw {
+            ptrRead<u8>(ptrAdd(s.ptr, i))
+        }
+        putByte(out, inout pos, b)
+        i += 1
+    }
+}
+
+func putU64(out: u8*, inout pos: usize, v: u64) {
+    let digits: u8[24] = [0; 24]
+    const dp: u8* = raw {
+        ptrCast<u8>(ptrAddrOf(inout digits[0]))
+    }
+    let n: usize = 0
+    let x = v
+    if x == 0 {
+        putByte(out, inout pos, b'0')
+        return
+    }
+    while x > 0 {
+        const d: u8 = b'0' + (x % 10).toU8()
+        raw {
+            ptrWrite(ptrAdd(dp, n), d)
+        }
+        n += 1
+        x /= 10
+    }
+    let i: usize = 0
+    while i < n {
+        const b: u8 = raw {
+            ptrRead<u8>(ptrAdd(dp, n - 1 - i))
+        }
+        putByte(out, inout pos, b)
+        i += 1
+    }
+}
+
+func reasonCode(code: u32): str {
+    if code == 1 {
+        return "assertion failed"
+    }
+    if code == 2 {
+        return "unwrap on null Option"
+    }
+    if code == 3 {
+        return "index out of bounds"
+    }
+    if code == 4 {
+        return "integer overflow"
+    }
+    if code == 5 {
+        return "division by zero"
+    }
+    if code == 6 {
+        return "explicit panic"
+    }
+    return "runtime trap"
+}
+
+export func trapAtR(
+    code: u32,
+    filePtr: u8 ro*,
+    fileLen: usize,
+    line: u32,
+    col: u32,
+    fnPtr: u8 ro*,
+    fnLen: usize,
+    msgPtr: u8 ro*,
+    msgLen: usize
+): never {
+    let buf: u8[512] = [0; 512]
+    const out: u8* = raw {
+        ptrCast<u8>(ptrAddrOf(inout buf[0]))
+    }
+    let pos: usize = 0
+    putText(out, inout pos, "kor panic[T")
+    putU64(out, inout pos, code.toU64())
+    putText(out, inout pos, "]: ")
+    if msgLen > 0 && !raw { ptrIsNull(msgPtr) } {
+        putBytes(out, inout pos, msgPtr, msgLen)
+    } else {
+        const why = reasonCode(code)
+        putText(out, inout pos, why)
+    }
+    putText(out, inout pos, " at ")
+    if fileLen > 0 && !raw { ptrIsNull(filePtr) } {
+        putBytes(out, inout pos, filePtr, fileLen)
+        putText(out, inout pos, ":")
+        putU64(out, inout pos, line.toU64())
+        putText(out, inout pos, ":")
+        putU64(out, inout pos, col.toU64())
+    } else {
+        putText(out, inout pos, "<unknown>")
+    }
+    putText(out, inout pos, " in ")
+    if fnLen > 0 && !raw { ptrIsNull(fnPtr) } {
+        putBytes(out, inout pos, fnPtr, fnLen)
+    } else {
+        putText(out, inout pos, "<unknown>")
+    }
+    putByte(out, inout pos, b'\n')
+    panicWrite(out, pos)
+    exitProcess(101)
+    loop {
+    }
+}
+
+export func trapIfR(
+    cond: bool,
+    code: u32,
+    filePtr: u8 ro*,
+    fileLen: usize,
+    line: u32,
+    col: u32,
+    fnPtr: u8 ro*,
+    fnLen: usize,
+    msgPtr: u8 ro*,
+    msgLen: usize
+): void {
+    if cond {
+        trapAtR(code, filePtr, fileLen, line, col, fnPtr, fnLen, msgPtr, msgLen)
+    }
+}
+
+export func trapIf2(cond: bool, packed: usize, locPtr: u8 ro*): void {
+    if !cond {
+        return
+    }
+    const p = packed.toU64()
+    const code = ((p >> 56) & 255).toU32()
+    const locLen = ((p >> 48) & 255).toUsize()
+    const line = ((p >> 24) & 0xFFFFFF).toU32()
+    const col = (p & 0xFFFFFF).toU32()
+    if locLen == 0 || raw { ptrIsNull(locPtr) } {
+        const np: u8 ro* = raw { ptrNull<u8>() }
+        trapAtR(code, np, 0, line, col, np, 0, np, 0)
+    }
+    let split: usize = 0
+    let found: bool = false
+    while split < locLen {
+        const b: u8 = raw { ptrRead<u8>(ptrAdd(locPtr, split)) }
+        if b == 0 {
+            found = true
+            break
+        }
+        split += 1
+    }
+    let fnPtr: u8 ro* = raw { ptrNull<u8>() }
+    let fnLen: usize = 0
+    if found && split + 1 < locLen {
+        fnPtr = raw { ptrAdd(locPtr, split + 1) }
+        fnLen = locLen - split - 1
+    }
+    const np2: u8 ro* = raw { ptrNull<u8>() }
+    trapAtR(code, locPtr, split, line, col, fnPtr, fnLen, np2, 0)
+}
+
+export func trapAt(
+    code: u32,
+    file: Str,
+    line: u32,
+    col: u32,
+    fnName: Str,
+    msg: Str
+): never {
+    trapAtR(
+        code,
+        file.ptr,
+        file.len,
+        line,
+        col,
+        fnName.ptr,
+        fnName.len,
+        msg.ptr,
+        msg.len
+    )
+    loop {
+    }
+}

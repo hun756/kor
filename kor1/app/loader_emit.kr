@@ -1,14 +1,14 @@
-@profile(.native)
 module app.loader_emit
 
-import sys.rt { Str, envIsSet, nowMs }
+import sys.rt { Str, envIsSet, envCopy, rtCwd, nowMs }
+import sys.pal { hostName as palHostName }
 import sys.fs { fileExists }
 import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
 import std.string { String }
 import std.str { StrBuf, startsWith, strEq }
-import ws.manifest { WsManifest, parseWorkspace }
+import ws.manifest { WsManifest, palModuleForTarget, parseWorkspace }
 import sema.model { SemaProgram }
 import sema.check_top { checkWorkspace }
 import sema.effects { fxCaptureModuleDeclsPhase, fxCaptureModuleBodies }
@@ -102,6 +102,278 @@ export func loadCandidate(
     )
 }
 
+func endsWithKor1Main(p: Str): bool {
+    const n = p.len
+    if n < 12 {
+        return false
+    }
+    if strEq(p[n - 12..n], "kor1/main.kr") {
+        return true
+    }
+    if p[n - 12] == b'\\' && p[n - 11] == b'k' {
+        // kor1\main.kr suffix
+        return strEq(p[n - 11..n], "kor1\\main.kr")
+    }
+    return false
+}
+
+func isKor1TreeEntry(entryDir: Str): bool {
+    const n = entryDir.len
+    if n == 0 {
+        return false
+    }
+    if strEq(entryDir, "kor1") {
+        return true
+    }
+    if n >= 5 && strEq(entryDir[n - 5..n], "/kor1") {
+        return true
+    }
+    if n >= 5 && strEq(entryDir[n - 5..n], "\\kor1") {
+        return true
+    }
+    if n >= 7 && strEq(entryDir[n - 7..n], "kor1/.") {
+        return true
+    }
+    // Absolute self-entry emitted directly as kor1/main.kr: entryDir is . or kor1
+    let i: usize = 0
+    while i + 4 <= n {
+        if entryDir[i] == b'k' && entryDir[i + 1] == b'o' && entryDir[i + 2] == b'r' && entryDir[i + 3] == b'1' {
+            if i == 0 || entryDir[i - 1] == b'/' || entryDir[i - 1] == b'\\' {
+                if i + 4 == n || (i + 4 < n && (entryDir[i + 4] == b'/' || entryDir[i + 4] == b'\\')) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// PAL selection is manifest/target driven: no source pragmas. The worker
+// receives KOR_TARGET from the native CLI and looks the target up in the
+// `targets { ... }` block of kor.ws (kor1 tree self-emits stay on the
+// canonical portable PAL for cross-OS bit-identical KBC).
+func palWsAt(dir: Str, inout out: StrBuf): bool uses { Alloc.Heap, Fs.Read, Fs.Write } {
+    if dir.len == 0 {
+        if fileExists("kor.ws") {
+            out.pushStr("kor.ws")
+            return true
+        }
+        if fileExists("kor1/kor.ws") {
+            out.pushStr("kor1/kor.ws")
+            return true
+        }
+        return false
+    }
+    let p1 = StrBuf.new()
+    defer {
+        (move p1).free()
+    }
+    p1.pushStr(dir)
+    p1.pushStr("/kor.ws")
+    if fileExists(p1.asStr()) {
+        out.pushStr(p1.asStr())
+        return true
+    }
+    let p2 = StrBuf.new()
+    defer {
+        (move p2).free()
+    }
+    p2.pushStr(dir)
+    p2.pushStr("/kor1/kor.ws")
+    if fileExists(p2.asStr()) {
+        out.pushStr(p2.asStr())
+        return true
+    }
+    return false
+}
+
+func isAbsPathStr(p: Str): bool {
+    if p.len == 0 {
+        return false
+    }
+    if p[0] == b'/' {
+        return true
+    }
+    if p.len >= 2 && p[1] == b':' && ((p[0] >= b'A' && p[0] <= b'Z') || (p[0] >= b'a' && p[0] <= b'z')) {
+        return true
+    }
+    return false
+}
+
+// Resolve a relative entry-dir search start against the process cwd so
+// relative and absolute invocations probe the same compiler-tree ancestors.
+export func searchStartDir(entryDir: Str, inout out: StrBuf): bool uses { Alloc.Heap, Fs.Read } {
+    if isAbsPathStr(entryDir) {
+        out.pushStr(entryDir)
+        return true
+    }
+    const need = raw {
+        rtCwd(ptrNull<u8>(), 0)
+    }
+    if need <= 0 || need > 1024 {
+        return false
+    }
+    let buf: u8[1024] = [0; 1024]
+    const got = raw {
+        rtCwd(buf[0..1024].mutPtr(), 1024)
+    }
+    if got < 0 || got != need {
+        return false
+    }
+    const plen = got.toUsize()
+    out.pushStr(buf[0..plen])
+    if entryDir.len > 0 {
+        out.pushByte(b'/')
+        out.pushStr(entryDir)
+    }
+    return true
+}
+
+func findPalWsPath(entryDir: Str, inout out: StrBuf): bool uses { Alloc.Heap, Env, Fs.Read, Fs.Write } {
+    let search = StrBuf.new()
+    defer {
+        (move search).free()
+    }
+    const haveSearch = searchStartDir(entryDir, inout search)
+    let anc: Str = if haveSearch {
+        search.asStr()
+    } else {
+        entryDir
+    }
+    let hops: usize = 0
+    while hops < 256 {
+        hops += 1
+        if palWsAt(anc, inout out) {
+            return true
+        }
+        if anc.len == 0 {
+            break
+        }
+        const parent = dirOf(anc)
+        if parent.len == 0 {
+            break
+        }
+        if strEq(parent, anc) {
+            break
+        }
+        anc = parent
+    }
+    if palWsAt("", inout out) {
+        return true
+    }
+    let treeBuf: u8[1024] = [0; 1024]
+    const treeProbe: str = "KOR1_TREE"
+    const treeN = envCopy(treeProbe, inout treeBuf)
+    if treeN > 0 {
+        let tm = treeN.toUsize()
+        if tm > 1024 {
+            tm = 1024
+        }
+        let probe = StrBuf.new()
+        defer {
+            (move probe).free()
+        }
+        probe.pushStr(treeBuf[0..tm])
+        probe.pushStr("/kor.ws")
+        if fileExists(probe.asStr()) {
+            out.pushStr(probe.asStr())
+            return true
+        }
+    }
+    return false
+}
+
+func palModuleFromWs(path: Str, target: Str, inout out: StrBuf): bool uses { Alloc.Heap, Fs.Read, Fs.Write } {
+    if !fileExists(path) {
+        return false
+    }
+    const data = readIfExists(path)
+    defer {
+        (move data).free()
+    }
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    let ws = parseWorkspace(data.asSlice(), inout interner)
+    defer {
+        (move ws).free()
+    }
+    const sym = palModuleForTarget(ws, interner, target)
+    if sym != 0 {
+        out.pushStr(interner.resolve(sym))
+        return true
+    }
+    const psym = palModuleForTarget(ws, interner, "portable")
+    if psym != 0 {
+        out.pushStr(interner.resolve(psym))
+        return true
+    }
+    return false
+}
+
+export func resolvePalModule(entryDir: Str, inout out: StrBuf) uses { Alloc.Heap, Env, Fs.Read, Fs.Write } {
+    if isKor1TreeEntry(entryDir) {
+        out.pushStr("sys.pal")
+        return
+    }
+    let tbuf: u8[32] = [0; 32]
+    const probe: str = "KOR_TARGET"
+    const n = envCopy(probe, inout tbuf)
+    let target: Str = ""
+    if n > 0 {
+        let m = n.toUsize()
+        if m > 32 {
+            m = 32
+        }
+        target = tbuf[0..m]
+    } else {
+        const h = palHostName()
+        if strEq(h, "windows") || strEq(h, "linux") || strEq(h, "wasm32") {
+            target = h
+        } else {
+            target = "portable"
+        }
+    }
+    let wsPath = StrBuf.new()
+    defer {
+        (move wsPath).free()
+    }
+    if findPalWsPath(entryDir, inout wsPath) {
+        if palModuleFromWs(wsPath.asStr(), target, inout out) {
+            return
+        }
+    }
+    let treeBuf: u8[1024] = [0; 1024]
+    const treeProbe: str = "KOR1_TREE"
+    const treeN = envCopy(treeProbe, inout treeBuf)
+    if treeN > 0 {
+        let tm = treeN.toUsize()
+        if tm > 1024 {
+            tm = 1024
+        }
+        let treeWs = StrBuf.new()
+        defer {
+            (move treeWs).free()
+        }
+        treeWs.pushStr(treeBuf[0..tm])
+        treeWs.pushStr("/kor.ws")
+        if palModuleFromWs(treeWs.asStr(), target, inout out) {
+            return
+        }
+    }
+    out.pushStr("sys.pal")
+}
+
+export func mappedModulePath(modPath: Str, entryDir: Str, inout out: StrBuf) uses { Alloc.Heap, Env, Fs.Read, Fs.Write } {
+    if strEq(modPath, "sys.pal") {
+        resolvePalModule(entryDir, inout out)
+        return
+    }
+    out.pushStr(modPath)
+}
+
 export func dirOf(path: Str): Str {
     let cut = path.len
     while cut > 0 {
@@ -132,7 +404,12 @@ export func tryLoadModule(
     defer {
         (move rel).free()
     }
-    buildRelPath(modPath, inout rel)
+    let mappedBuf = StrBuf.new()
+    defer {
+        (move mappedBuf).free()
+    }
+    mappedModulePath(modPath, entryDir, inout mappedBuf)
+    buildRelPath(mappedBuf.asStr(), inout rel)
     const relStr = rel.asStr()
     const r1 = loadCandidate(
         wsRoot,
@@ -217,7 +494,16 @@ export func tryLoadModule(
     // probe the compiler tree's own stdlib (`<ancestor>/kor1/<rel>.kr` for
     // every ancestor of the entry dir, then `kor1/<rel>.kr` relative to the
     // cwd) before giving up. Missing files are skipped by loadCandidate.
-    let anc = entryDir
+    let search = StrBuf.new()
+    defer {
+        (move search).free()
+    }
+    const haveSearch = searchStartDir(entryDir, inout search)
+    let anc: Str = if haveSearch {
+        search.asStr()
+    } else {
+        entryDir
+    }
     loop {
         if anc.len == 0 {
             break
@@ -249,6 +535,31 @@ export func tryLoadModule(
             break
         }
         anc = parent
+    }
+    let treeBuf: u8[1024] = [0; 1024]
+    const treeProbe: str = "KOR1_TREE"
+    const treeN = envCopy(treeProbe, inout treeBuf)
+    if treeN > 0 {
+        let tm = treeN.toUsize()
+        if tm > 1024 {
+            tm = 1024
+        }
+        const rt = loadCandidate(
+            treeBuf[0..tm],
+            relStr,
+            ".kr",
+            inout prog,
+            inout db,
+            inout interner,
+            inout pending,
+            inout seen,
+            inout diags,
+            cache,
+            overlays
+        )
+        if rt != -1 {
+            return rt
+        }
     }
     const r3 = loadCandidate(
         "kor1",

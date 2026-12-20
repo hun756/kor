@@ -211,6 +211,274 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
     builder.symbol("kor_rt_cwd", kor_rt_cwd as *const () as *const u8);
     builder.symbol("kor_rt_str_dup", kor_rt_str_dup as *const () as *const u8);
+    builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_realloc",
+        jit_pal_realloc as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_free", jit_pal_free as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_write_fd",
+        jit_pal_write_fd as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_panic_write",
+        jit_pal_panic_write as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_read_fd",
+        jit_pal_read_fd as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_env_is_set",
+        jit_env_is_set as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_env_get", jit_env_get as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_save_args",
+        jit_pal_save_args as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_argc", jit_pal_argc as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_argv_len",
+        jit_pal_argv_len as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_argv_copy",
+        jit_pal_argv_copy as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_cwd", kor_rt_cwd as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_file_size",
+        kor_rt_file_size as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_file_read",
+        kor_rt_file_read_into as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_file_write",
+        kor_rt_file_write as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_is_dir", kor_rt_is_dir as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_mkdir_all",
+        kor_rt_mkdir_all as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_list_kr_files",
+        kor_rt_list_kr_files as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_fs_list_dir",
+        kor_rt_fs_list_dir as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_fs_rename",
+        kor_rt_fs_rename as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_fs_remove",
+        kor_rt_fs_remove as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_now_ns", jit_now_ns as *const () as *const u8);
+    builder.symbol("__kor_pal_wall_ms", jit_wall_ms as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_sleep_ms",
+        jit_pal_sleep_ms as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_cpu_count",
+        kor_rt_cpu_count as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_host_kind",
+        jit_pal_host_kind as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_tls_get",
+        jit_pal_tls_get as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_tls_set",
+        jit_pal_tls_set as *const () as *const u8,
+    );
+    builder.symbol("__kor_pal_exit", jit_pal_exit as *const () as *const u8);
+    builder.symbol(
+        "__kor_pal_thread_spawn",
+        jit_thread_spawn_ptr as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_thread_join",
+        jit_pal_thread_join as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_thread_yield",
+        jit_pal_thread_yield as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_hw_threads",
+        kor_rt_thread_hw_threads as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_mutex_new",
+        kor_rt_mutex_new as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_mutex_lock",
+        kor_rt_mutex_lock as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_mutex_unlock",
+        kor_rt_mutex_unlock as *const () as *const u8,
+    );
+    builder.symbol(
+        "__kor_pal_mutex_free",
+        kor_rt_mutex_free as *const () as *const u8,
+    );
+    builder.symbol(
+        "_aligned_malloc",
+        jit_win_aligned_malloc as *const () as *const u8,
+    );
+    builder.symbol(
+        "_aligned_realloc",
+        jit_win_aligned_realloc as *const () as *const u8,
+    );
+    builder.symbol(
+        "_aligned_free",
+        jit_win_aligned_free as *const () as *const u8,
+    );
+    builder.symbol("GetStdHandle", jit_std_handle as *const () as *const u8);
+    builder.symbol("WriteFile", jit_write_file as *const () as *const u8);
+    builder.symbol("ReadFile", jit_read_file as *const () as *const u8);
+    builder.symbol("_write", jit_win_write as *const () as *const u8);
+    builder.symbol("ExitProcess", jit_win_exit as *const () as *const u8);
+    builder.symbol(
+        "QueryPerformanceCounter",
+        jit_win_perf_counter as *const () as *const u8,
+    );
+    builder.symbol(
+        "QueryPerformanceFrequency",
+        jit_win_perf_freq as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetSystemTimeAsFileTime",
+        jit_win_filetime as *const () as *const u8,
+    );
+    builder.symbol("Sleep", jit_sleep_u32 as *const () as *const u8);
+    builder.symbol(
+        "GetEnvironmentVariableA",
+        jit_win_env_get_a as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetSystemInfo",
+        jit_win_system_info as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetCurrentDirectoryA",
+        jit_win_cwd as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetFileAttributesA",
+        jit_win_attrs as *const () as *const u8,
+    );
+    builder.symbol(
+        "CreateDirectoryA",
+        jit_win_create_dir as *const () as *const u8,
+    );
+    builder.symbol("DeleteFileA", jit_win_delete_file as *const () as *const u8);
+    builder.symbol(
+        "RemoveDirectoryA",
+        jit_win_remove_dir as *const () as *const u8,
+    );
+    builder.symbol("MoveFileExA", jit_win_move_file as *const () as *const u8);
+    builder.symbol("FindFirstFileA", jit_find_first as *const () as *const u8);
+    builder.symbol("FindNextFileA", jit_find_next as *const () as *const u8);
+    builder.symbol("FindClose", jit_find_close as *const () as *const u8);
+    builder.symbol("fopen", jit_fopen as *const () as *const u8);
+    builder.symbol("fclose", jit_fclose as *const () as *const u8);
+    builder.symbol("fread", jit_fread as *const () as *const u8);
+    builder.symbol("fwrite", jit_fwrite as *const () as *const u8);
+    builder.symbol("fseek", jit_fseek as *const () as *const u8);
+    builder.symbol("ftell", jit_ftell as *const () as *const u8);
+    builder.symbol("TlsAlloc", jit_tls_alloc as *const () as *const u8);
+    builder.symbol("TlsGetValue", jit_tls_get_value as *const () as *const u8);
+    builder.symbol("TlsSetValue", jit_tls_set_value as *const () as *const u8);
+    builder.symbol("TlsFree", jit_tls_free as *const () as *const u8);
+    builder.symbol(
+        "CreateThread",
+        jit_win_thread_create as *const () as *const u8,
+    );
+    builder.symbol(
+        "WaitForSingleObject",
+        jit_win_wait as *const () as *const u8,
+    );
+    builder.symbol("CloseHandle", jit_win_close as *const () as *const u8);
+    builder.symbol("SwitchToThread", jit_win_switch as *const () as *const u8);
+    builder.symbol(
+        "InitializeCriticalSection",
+        jit_cs_init as *const () as *const u8,
+    );
+    builder.symbol(
+        "EnterCriticalSection",
+        jit_cs_enter as *const () as *const u8,
+    );
+    builder.symbol(
+        "LeaveCriticalSection",
+        jit_cs_leave as *const () as *const u8,
+    );
+    builder.symbol(
+        "DeleteCriticalSection",
+        jit_cs_delete as *const () as *const u8,
+    );
+    builder.symbol(
+        "aligned_alloc",
+        jit_unix_aligned_alloc as *const () as *const u8,
+    );
+    builder.symbol("free", jit_unix_free as *const () as *const u8);
+    builder.symbol("write", jit_unix_write as *const () as *const u8);
+    builder.symbol("read", jit_unix_read as *const () as *const u8);
+    builder.symbol("_exit", jit_unix_exit as *const () as *const u8);
+    builder.symbol("getenv", jit_getenv_ptr as *const () as *const u8);
+    builder.symbol("unlink", jit_unlink as *const () as *const u8);
+    builder.symbol("rmdir", jit_rmdir as *const () as *const u8);
+    builder.symbol("rename", jit_rename as *const () as *const u8);
+    builder.symbol("mkdir", jit_mkdir as *const () as *const u8);
+    builder.symbol("getcwd", jit_getcwd as *const () as *const u8);
+    builder.symbol("opendir", jit_opendir as *const () as *const u8);
+    builder.symbol("readdir", jit_readdir as *const () as *const u8);
+    builder.symbol("closedir", jit_closedir as *const () as *const u8);
+    builder.symbol("clock_gettime", jit_clock_gettime as *const () as *const u8);
+    builder.symbol("nanosleep", jit_nanosleep as *const () as *const u8);
+    builder.symbol("sysconf", jit_sysconf as *const () as *const u8);
+    builder.symbol(
+        "pthread_key_create",
+        jit_tls_key_create as *const () as *const u8,
+    );
+    builder.symbol(
+        "pthread_getspecific",
+        jit_tls_get_value as *const () as *const u8,
+    );
+    builder.symbol(
+        "pthread_setspecific",
+        jit_tls_set_value as *const () as *const u8,
+    );
+    builder.symbol(
+        "pthread_create",
+        jit_pthread_create as *const () as *const u8,
+    );
+    builder.symbol("pthread_join", jit_pthread_join as *const () as *const u8);
+    builder.symbol("sched_yield", jit_sched_yield as *const () as *const u8);
+    builder.symbol("pthread_mutex_init", jit_cs_init as *const () as *const u8);
+    builder.symbol("pthread_mutex_lock", jit_cs_enter as *const () as *const u8);
+    builder.symbol(
+        "pthread_mutex_unlock",
+        jit_cs_leave as *const () as *const u8,
+    );
+    builder.symbol(
+        "pthread_mutex_destroy",
+        jit_cs_delete as *const () as *const u8,
+    );
     for (name, address) in crate::registered_jit_symbols() {
         builder.symbol(name, address);
     }
@@ -1485,6 +1753,1154 @@ impl JitCompiledModule {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sprint 68: canonical `__kor_pal_*` host primitives and target-PAL JIT
+// host symbols. Plain Rust ABI functions registered by name in JITBuilder;
+// JIT resolves addresses from the symbol table. The AOT compiler shim
+// carries its own no_mangle copies of the canonical primitives.
+// ---------------------------------------------------------------------------
+
+fn jit_raw_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() && len > 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    // SAFETY: caller provides a readable buffer of len bytes.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn jit_cstr_bytes(ptr: *const u8) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    loop {
+        if i >= 65536 {
+            return None;
+        }
+        // SAFETY: scans a NUL-terminated C string within a bounded window.
+        let b = unsafe { *ptr.add(i) };
+        if b == 0 {
+            return Some(out);
+        }
+        out.push(b);
+        i += 1;
+    }
+}
+
+fn jit_cstr_string(ptr: *const u8) -> Option<String> {
+    let bytes = jit_cstr_bytes(ptr)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn jit_write_fd(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    let bytes = match jit_raw_bytes(ptr, len) {
+        Some(bytes) => bytes,
+        None => return -1,
+    };
+    if len == 0 {
+        return 0;
+    }
+    let result = if fd == 1 {
+        let mut out = std::io::stdout().lock();
+        std::io::Write::write_all(&mut out, bytes).and_then(|()| std::io::Write::flush(&mut out))
+    } else {
+        let mut err = std::io::stderr().lock();
+        std::io::Write::write_all(&mut err, bytes).and_then(|()| std::io::Write::flush(&mut err))
+    };
+    if result.is_ok() { 0 } else { -1 }
+}
+
+fn jit_panic_write_fd(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    let bytes = match jit_raw_bytes(ptr, len) {
+        Some(bytes) => bytes,
+        None => return -1,
+    };
+    if len == 0 {
+        return 0;
+    }
+    let _ = fd;
+    let mut err = std::io::stderr().lock();
+    let _ = std::io::Write::write_all(&mut err, bytes);
+    let _ = std::io::Write::flush(&mut err);
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+fn jit_read_fd(fd: i32, ptr: *mut u8, cap: usize) -> i32 {
+    let _ = fd;
+    if ptr.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: caller provides a writable buffer of cap bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let mut input = std::io::stdin().lock();
+    match std::io::Read::read(&mut input, buf) {
+        Ok(n) => i32::try_from(n).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+fn jit_aligned_alloc(size: usize, align: usize) -> *mut u8 {
+    let want = size.max(1);
+    let align = align.max(1).next_power_of_two();
+    let alloc_align = align.max(16);
+    let header = 32usize;
+    let total = want + alloc_align + header;
+    let Ok(layout) = std::alloc::Layout::from_size_align(total, alloc_align) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: layout has nonzero size and valid alignment.
+    let base = unsafe { std::alloc::alloc(layout) };
+    if base.is_null() {
+        return std::ptr::null_mut();
+    }
+    let base_addr = base as usize;
+    let aligned_addr = (base_addr + header + align - 1) & !(align - 1);
+    let aligned = aligned_addr as *mut u8;
+    // SAFETY: aligned + 32 >= base + header and fits in the allocation.
+    unsafe {
+        (aligned.sub(header) as *mut usize).write(base_addr);
+        (aligned.sub(header - 8) as *mut usize).write(want);
+        (aligned.sub(header - 16) as *mut usize).write(total);
+        (aligned.sub(header - 24) as *mut usize).write(alloc_align);
+    }
+    aligned
+}
+
+fn jit_aligned_free(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: ptr came from jit_aligned_alloc; header sits 32 bytes before.
+    unsafe {
+        let base_addr = (ptr.sub(32) as *const usize).read();
+        let total = (ptr.sub(16) as *const usize).read();
+        let alloc_align = (ptr.sub(8) as *const usize).read();
+        let base = base_addr as *mut u8;
+        if let Ok(layout) = std::alloc::Layout::from_size_align(total, alloc_align) {
+            std::alloc::dealloc(base, layout);
+        }
+    }
+}
+
+struct JitPalFile {
+    file: std::fs::File,
+    pos: u64,
+}
+
+fn jit_fopen(path: *const u8, mode: *const u8) -> *mut u8 {
+    let Some(path) = jit_cstr_string(path) else {
+        return std::ptr::null_mut();
+    };
+    let mode = jit_cstr_string(mode).unwrap_or_default();
+    let writable = mode.contains('w');
+    let opened = if writable {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+    } else {
+        std::fs::File::open(&path)
+    };
+    match opened {
+        Ok(file) => Box::into_raw(Box::new(JitPalFile { file, pos: 0 })) as *mut u8,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn jit_file_of(stream: *mut u8) -> Option<&'static mut JitPalFile> {
+    if stream.is_null() {
+        return None;
+    }
+    // SAFETY: stream is a live Box<JitPalFile> returned by jit_fopen.
+    Some(unsafe { &mut *(stream as *mut JitPalFile) })
+}
+
+fn jit_fclose(stream: *mut u8) -> i32 {
+    if stream.is_null() {
+        return -1;
+    }
+    // SAFETY: stream came from Box::into_raw in jit_fopen.
+    let _ = unsafe { Box::from_raw(stream as *mut JitPalFile) };
+    0
+}
+
+fn jit_fread(ptr: *mut u8, size: usize, count: usize, stream: *mut u8) -> usize {
+    if ptr.is_null() || size == 0 {
+        return 0;
+    }
+    let Some(handle) = jit_file_of(stream) else {
+        return 0;
+    };
+    let total = size.saturating_mul(count);
+    // SAFETY: caller provides a writable buffer of total bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, total) };
+    match std::io::Read::read(&mut handle.file, buf) {
+        Ok(n) => {
+            handle.pos = handle.pos.saturating_add(n as u64);
+            n / size
+        }
+        Err(_) => 0,
+    }
+}
+
+fn jit_fwrite(ptr: *const u8, size: usize, count: usize, stream: *mut u8) -> usize {
+    let Some(bytes) = jit_raw_bytes(ptr, size.saturating_mul(count)) else {
+        return 0;
+    };
+    let Some(handle) = jit_file_of(stream) else {
+        return 0;
+    };
+    match std::io::Write::write_all(&mut handle.file, bytes) {
+        Ok(()) => {
+            handle.pos = handle.pos.saturating_add(bytes.len() as u64);
+            count
+        }
+        Err(_) => 0,
+    }
+}
+
+fn jit_fseek(stream: *mut u8, offset: i64, whence: i32) -> i32 {
+    let Some(handle) = jit_file_of(stream) else {
+        return -1;
+    };
+    let base = match whence {
+        0 => 0i128,
+        1 => handle.pos as i128,
+        2 => match std::io::Seek::seek(&mut handle.file, std::io::SeekFrom::End(0)) {
+            Ok(pos) => pos as i128,
+            Err(_) => return -1,
+        },
+        _ => return -1,
+    };
+    let target = base + offset as i128;
+    if target < 0 {
+        return -1;
+    }
+    match std::io::Seek::seek(&mut handle.file, std::io::SeekFrom::Start(target as u64)) {
+        Ok(pos) => {
+            handle.pos = pos;
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+fn jit_ftell(stream: *mut u8) -> i64 {
+    let Some(handle) = jit_file_of(stream) else {
+        return -1;
+    };
+    match std::io::Seek::seek(&mut handle.file, std::io::SeekFrom::Current(0)) {
+        Ok(pos) => {
+            handle.pos = pos;
+            i64::try_from(pos).unwrap_or(i32::MAX as i64)
+        }
+        Err(_) => -1,
+    }
+}
+
+fn jit_env_bytes(name_ptr: *const u8, name_len: usize) -> Option<String> {
+    let bytes = jit_raw_bytes(name_ptr, name_len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn jit_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
+    let Some(name) = jit_env_bytes(name_ptr, name_len) else {
+        return 0;
+    };
+    match std::env::var_os(name) {
+        Some(value) if !value.is_empty() && value != "0" => 1,
+        _ => 0,
+    }
+}
+
+fn jit_env_get(name_ptr: *const u8, name_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32 {
+    if out_ptr.is_null() {
+        return -1;
+    }
+    let Some(name) = jit_env_bytes(name_ptr, name_len) else {
+        return -1;
+    };
+    let Ok(value) = std::env::var(name) else {
+        return -1;
+    };
+    let raw = value.as_bytes();
+    let n = raw.len().min(out_cap);
+    if n > 0 {
+        // SAFETY: out_ptr is writable for out_cap bytes.
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
+    }
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+fn jit_getenv_ptr(name: *const u8) -> *mut u8 {
+    let Some(name) = jit_cstr_string(name) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(value) = std::env::var(name) else {
+        return std::ptr::null_mut();
+    };
+    let mut bytes = value.into_bytes();
+    bytes.push(0);
+    let leaked = Box::leak(bytes.into_boxed_slice());
+    leaked.as_mut_ptr()
+}
+
+fn jit_getcwd(buf: *mut u8, size: usize) -> *mut u8 {
+    if buf.is_null() || size == 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return std::ptr::null_mut();
+    };
+    let text = cwd.to_string_lossy();
+    let raw = text.as_bytes();
+    if raw.len() + 1 > size {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: buf is writable for size bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf, raw.len());
+        *buf.add(raw.len()) = 0;
+    }
+    buf
+}
+
+struct JitDir {
+    entries: Vec<(String, bool)>,
+    idx: usize,
+    current: Vec<u8>,
+}
+
+fn jit_opendir(path: *const u8) -> *mut u8 {
+    let Some(path) = jit_cstr_string(path) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(rd) = std::fs::read_dir(&path) else {
+        return std::ptr::null_mut();
+    };
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Box::into_raw(Box::new(JitDir {
+        entries,
+        idx: 0,
+        current: Vec::new(),
+    })) as *mut u8
+}
+
+fn jit_readdir(dir: *mut u8) -> *mut u8 {
+    if dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: dir is a live Box<JitDir> returned by jit_opendir.
+    let state = unsafe { &mut *(dir as *mut JitDir) };
+    if state.idx >= state.entries.len() {
+        return std::ptr::null_mut();
+    }
+    let name = state.entries[state.idx].0.clone();
+    state.idx += 1;
+    let mut current = vec![0u8; 19];
+    current.extend_from_slice(name.as_bytes());
+    current.push(0);
+    state.current = current;
+    state.current.as_mut_ptr()
+}
+
+fn jit_closedir(dir: *mut u8) -> i32 {
+    if dir.is_null() {
+        return -1;
+    }
+    // SAFETY: dir came from Box::into_raw in jit_opendir.
+    let _ = unsafe { Box::from_raw(dir as *mut JitDir) };
+    0
+}
+
+struct JitFind {
+    entries: Vec<(String, bool)>,
+    idx: usize,
+}
+
+fn jit_fill_find_data(data: *mut u8, entry: &(String, bool)) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: caller passes a 1024-byte WIN32_FIND_DATAA buffer.
+    unsafe {
+        std::ptr::write_bytes(data, 0, 1024);
+        let attr: u32 = if entry.1 { 0x10 } else { 0x80 };
+        (data as *mut u32).write(attr);
+        let name = entry.0.as_bytes();
+        let n = name.len().min(259);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), data.add(44), n);
+        *data.add(44 + n) = 0;
+    }
+}
+
+fn jit_find_first(pattern: *const u8, data: *mut u8) -> *mut u8 {
+    let Some(pattern) = jit_cstr_string(pattern) else {
+        return std::ptr::null_mut();
+    };
+    let trimmed = pattern.trim_end_matches(['*', '?', '\\', '/']);
+    let dir_path = if trimmed.is_empty() {
+        ".".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(rd) = std::fs::read_dir(&dir_path) else {
+        return std::ptr::null_mut();
+    };
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if entries.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let mut state = Box::new(JitFind { entries, idx: 0 });
+    jit_fill_find_data(data, &state.entries[0]);
+    state.idx = 1;
+    Box::into_raw(state) as *mut u8
+}
+
+fn jit_find_next(handle: *mut u8, data: *mut u8) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle is a live Box<JitFind> from jit_find_first.
+    let state = unsafe { &mut *(handle as *mut JitFind) };
+    if state.idx >= state.entries.len() {
+        return 0;
+    }
+    let entry = state.entries[state.idx].clone();
+    state.idx += 1;
+    jit_fill_find_data(data, &entry);
+    1
+}
+
+fn jit_find_close(handle: *mut u8) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle came from Box::into_raw in jit_find_first.
+    let _ = unsafe { Box::from_raw(handle as *mut JitFind) };
+    1
+}
+
+type JitMutexPair = (Mutex<bool>, std::sync::Condvar);
+static JIT_OS_MAP: OnceLock<Mutex<std::collections::HashMap<usize, std::sync::Arc<JitMutexPair>>>> =
+    OnceLock::new();
+
+fn jit_os_map() -> &'static Mutex<std::collections::HashMap<usize, std::sync::Arc<JitMutexPair>>> {
+    JIT_OS_MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn jit_mutex_init(ptr: *mut u8) -> i32 {
+    if ptr.is_null() {
+        return -1;
+    }
+    if let Ok(mut map) = jit_os_map().lock() {
+        map.insert(
+            ptr as usize,
+            std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        );
+        0
+    } else {
+        -1
+    }
+}
+
+fn jit_mutex_lock_ptr(ptr: *mut u8) -> i32 {
+    let Some(pair) = ({
+        let Ok(map) = jit_os_map().lock() else {
+            return -1;
+        };
+        map.get(&(ptr as usize)).cloned()
+    }) else {
+        return -1;
+    };
+    let mut guard = match pair.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    while *guard {
+        guard = match pair.1.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    *guard = true;
+    0
+}
+
+fn jit_mutex_unlock_ptr(ptr: *mut u8) -> i32 {
+    let Some(pair) = ({
+        let Ok(map) = jit_os_map().lock() else {
+            return -1;
+        };
+        map.get(&(ptr as usize)).cloned()
+    }) else {
+        return -1;
+    };
+    let mut guard = match pair.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = false;
+    pair.1.notify_one();
+    0
+}
+
+fn jit_mutex_destroy(ptr: *mut u8) -> i32 {
+    if let Ok(mut map) = jit_os_map().lock() {
+        map.remove(&(ptr as usize));
+    }
+    0
+}
+
+static JIT_TLS_MAP: OnceLock<
+    Mutex<std::collections::HashMap<(std::thread::ThreadId, u32), usize>>,
+> = OnceLock::new();
+static JIT_TLS_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn jit_tls_key_create(out: *mut u32, dest: *const u8) -> i32 {
+    let _ = dest;
+    if out.is_null() {
+        return -1;
+    }
+    let key = JIT_TLS_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: out is writable for one u32.
+    unsafe { *out = key };
+    0
+}
+
+fn jit_tls_map() -> &'static Mutex<std::collections::HashMap<(std::thread::ThreadId, u32), usize>> {
+    JIT_TLS_MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn jit_tls_get_key(key: u32) -> usize {
+    if let Ok(map) = jit_tls_map().lock() {
+        map.get(&(std::thread::current().id(), key))
+            .copied()
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn jit_tls_set_key(key: u32, value: usize) -> i32 {
+    if let Ok(mut map) = jit_tls_map().lock() {
+        map.insert((std::thread::current().id(), key), value);
+        0
+    } else {
+        -1
+    }
+}
+
+struct JitThread {
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn jit_spawn_thread(start: *const u8, arg: *const u8) -> u64 {
+    if start.is_null() {
+        return 0;
+    }
+    // SAFETY: entry is a KOR lambda address with a single pointer-sized arg.
+    let func: extern "C" fn(usize) = unsafe { std::mem::transmute(start) };
+    let arg_addr = arg as usize;
+    let handle = std::thread::spawn(move || func(arg_addr));
+    Box::into_raw(Box::new(JitThread {
+        handle: Some(handle),
+    })) as usize as u64
+}
+
+fn jit_thread_box(handle: u64) -> Option<&'static mut JitThread> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: handle is a Box<JitThread> pointer allocated by jit_spawn_thread.
+    Some(unsafe { &mut *(handle as usize as *mut JitThread) })
+}
+
+fn jit_thread_join_ptr(handle: u64) -> i32 {
+    if let Some(thread) = jit_thread_box(handle) {
+        if let Some(join) = thread.handle.take() {
+            return if join.join().is_ok() { 0 } else { -1 };
+        }
+        return 0;
+    }
+    -1
+}
+
+fn jit_thread_close_ptr(handle: u64) -> i32 {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: handle is a single Box<JitThread> allocation.
+    let mut thread = unsafe { Box::from_raw(handle as usize as *mut JitThread) };
+    if let Some(join) = thread.handle.take() {
+        let _ = join.join();
+    }
+    0
+}
+
+fn jit_win_thread_create(
+    attr: *const u8,
+    stack: usize,
+    start: *const u8,
+    param: *const u8,
+    flags: u32,
+    tid: *mut u32,
+) -> *mut u8 {
+    let _ = (attr, stack, flags);
+    if !tid.is_null() {
+        // SAFETY: tid is writable for one u32 when non-null.
+        unsafe { *tid = 0 };
+    }
+    jit_spawn_thread(start, param) as usize as *mut u8
+}
+
+fn jit_win_wait(handle: *mut u8, ms: u32) -> u32 {
+    let _ = ms;
+    if handle.is_null() {
+        return 0xFFFFFFFF;
+    }
+    if let Some(thread) = jit_thread_box(handle as usize as u64) {
+        if let Some(join) = thread.handle.take() {
+            return if join.join().is_ok() { 0 } else { 1 };
+        }
+        0
+    } else {
+        0xFFFFFFFF
+    }
+}
+
+fn jit_win_close(handle: *mut u8) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle is a single Box<JitThread> allocation.
+    let mut thread = unsafe { Box::from_raw(handle as *mut JitThread) };
+    if let Some(join) = thread.handle.take() {
+        let _ = join.join();
+    }
+    1
+}
+
+fn jit_std_handle(which: i32) -> *mut u8 {
+    match which {
+        -10 => 0x10usize as *mut u8,
+        -11 => 0x11usize as *mut u8,
+        -12 => 0x12usize as *mut u8,
+        _ => 0xFFFFFFFFFFFFFFFFusize as *mut u8,
+    }
+}
+
+fn jit_write_file(
+    handle: *mut u8,
+    buf: *const u8,
+    n: u32,
+    written: *mut u32,
+    ov: *const u8,
+) -> i32 {
+    let _ = ov;
+    let fd = if handle as usize == 0x12 { 2 } else { 1 };
+    let rc = jit_write_fd(fd, buf, n as usize);
+    if rc < 0 {
+        return 0;
+    }
+    if !written.is_null() {
+        // SAFETY: written is writable for one u32.
+        unsafe { *written = n };
+    }
+    1
+}
+
+fn jit_read_file(handle: *mut u8, buf: *mut u8, n: u32, got: *mut u32, ov: *const u8) -> i32 {
+    let _ = (handle, ov);
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: buf is writable for n bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, n as usize) };
+    let mut input = std::io::stdin().lock();
+    match std::io::Read::read(&mut input, slice) {
+        Ok(count) => {
+            if !got.is_null() {
+                // SAFETY: got is writable for one u32.
+                unsafe { *got = count as u32 };
+            }
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+fn jit_win_env_get(name: *const u8, buf: *mut u8, size: u32) -> u32 {
+    let Some(name_str) = jit_cstr_string(name) else {
+        return 0;
+    };
+    let Ok(value) = std::env::var(name_str) else {
+        return 0;
+    };
+    let raw = value.as_bytes();
+    let cap = size as usize;
+    if buf.is_null() || cap == 0 {
+        return u32::try_from(raw.len() + 1).unwrap_or(u32::MAX);
+    }
+    let n = raw.len().min(cap.saturating_sub(1));
+    // SAFETY: buf writable for size bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf, n);
+        *buf.add(n) = 0;
+    }
+    if cap < raw.len() + 1 {
+        u32::try_from(raw.len() + 1).unwrap_or(u32::MAX)
+    } else {
+        u32::try_from(raw.len()).unwrap_or(u32::MAX)
+    }
+}
+
+fn jit_win_cwd(size: u32, buf: *mut u8) -> u32 {
+    let Ok(cwd) = std::env::current_dir() else {
+        return 0;
+    };
+    let text = cwd.to_string_lossy();
+    let raw = text.as_bytes();
+    let need = raw.len() + 1;
+    if !buf.is_null() && size > 0 {
+        let cap = size as usize;
+        if cap < need {
+            return 0;
+        }
+        // SAFETY: buf writable for size bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), buf, raw.len());
+            *buf.add(raw.len()) = 0;
+        }
+    }
+    u32::try_from(need).unwrap_or(u32::MAX)
+}
+
+fn jit_path_stat(path: *const u8) -> Option<std::fs::Metadata> {
+    let path = jit_cstr_string(path)?;
+    std::fs::metadata(path).ok()
+}
+
+fn jit_win_attrs(path: *const u8) -> u32 {
+    match jit_path_stat(path) {
+        Some(meta) if meta.is_dir() => 0x10,
+        Some(_) => 0x80,
+        None => 0xFFFFFFFF,
+    }
+}
+
+fn jit_win_create_dir(path: *const u8, sec: *const u8) -> i32 {
+    let _ = sec;
+    let Some(path) = jit_cstr_string(path) else {
+        return 0;
+    };
+    if std::fs::create_dir(path).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn jit_win_delete_file(path: *const u8) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        return 0;
+    };
+    if std::fs::remove_file(path).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn jit_win_remove_dir(path: *const u8) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        return 0;
+    };
+    if std::fs::remove_dir(path).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn jit_win_move_file(src: *const u8, dst: *const u8, flags: u32) -> i32 {
+    let _ = flags;
+    let (Some(src), Some(dst)) = (jit_cstr_string(src), jit_cstr_string(dst)) else {
+        return 0;
+    };
+    if std::fs::rename(src, dst).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn jit_win_system_info(out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    let n =
+        std::thread::available_parallelism().map_or(1u32, |v| u32::try_from(v.get()).unwrap_or(1));
+    // SAFETY: caller provides at least 64 writable bytes; offset 32 is
+    // dwNumberOfProcessors in SYSTEM_INFO.
+    unsafe {
+        std::ptr::write_bytes(out, 0, 64);
+        (out.add(32) as *mut u32).write(n);
+    }
+}
+
+fn jit_win_perf_counter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let ns = jit_now_ns() as i64;
+    // SAFETY: out is writable for one i64.
+    unsafe { *out = ns };
+    1
+}
+
+fn jit_win_perf_frequency(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: out is writable for one i64.
+    unsafe { *out = 1_000_000_000 };
+    1
+}
+
+fn jit_win_filetime(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let unix_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u128::from(u64::MAX)))
+        .unwrap_or(0);
+    let unix_ms = (unix_ns / 1_000_000) as u64;
+    let ft = unix_ms
+        .saturating_add(11644473600000)
+        .saturating_mul(10_000);
+    // SAFETY: out is writable for one u64.
+    unsafe { *out = ft };
+}
+
+fn jit_sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+fn jit_now_ns() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn jit_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn jit_clock_gettime(clk_id: i32, out: *mut u64) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let (secs, nsecs) = if clk_id == 0 {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        (d.as_secs(), d.subsec_nanos() as u64)
+    } else {
+        let ns = jit_now_ns();
+        (ns / 1_000_000_000, ns % 1_000_000_000)
+    };
+    // SAFETY: out points to a two-element [u64; 2] timespec-like buffer.
+    unsafe {
+        *out = secs;
+        *out.add(1) = nsecs;
+    }
+    0
+}
+
+fn jit_nanosleep(req: *const u64, rem: *mut u64) -> i32 {
+    let _ = rem;
+    if req.is_null() {
+        return -1;
+    }
+    // SAFETY: req points to a two-element [u64; 2] buffer.
+    let (secs, nsecs) = unsafe { (*req, *req.add(1)) };
+    let total_ms = secs.saturating_mul(1000).saturating_add(nsecs / 1_000_000);
+    std::thread::sleep(std::time::Duration::from_millis(total_ms));
+    0
+}
+
+fn jit_sysconf(name: i32) -> i64 {
+    if name == 84 {
+        std::thread::available_parallelism()
+            .map(|n| i64::try_from(n.get()).unwrap_or(1))
+            .unwrap_or(1)
+    } else {
+        -1
+    }
+}
+
+fn jit_unlink(path: *const u8) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        return -1;
+    };
+    if std::fs::remove_file(path).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+fn jit_rmdir(path: *const u8) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        return -1;
+    };
+    if std::fs::remove_dir(path).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+fn jit_rename(src: *const u8, dst: *const u8) -> i32 {
+    let (Some(src), Some(dst)) = (jit_cstr_string(src), jit_cstr_string(dst)) else {
+        return -1;
+    };
+    if std::fs::rename(src, dst).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+fn jit_mkdir(path: *const u8, mode: u32) -> i32 {
+    let _ = mode;
+    let Some(path) = jit_cstr_string(path) else {
+        return -1;
+    };
+    if std::fs::create_dir(path).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+unsafe extern "C" fn jit_pal_alloc(bytes: usize, align: usize) -> *mut u8 {
+    unsafe { kor_rt_alloc(bytes, align) }
+}
+unsafe extern "C" fn jit_pal_realloc(
+    ptr: *mut u8,
+    old_bytes: usize,
+    new_bytes: usize,
+    align: usize,
+) -> *mut u8 {
+    unsafe { kor_rt_realloc(ptr, old_bytes, new_bytes, align) }
+}
+unsafe extern "C" fn jit_pal_free(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe { kor_rt_free(ptr, bytes, align) }
+}
+unsafe extern "C" fn jit_pal_write_fd(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    jit_write_fd(fd, ptr, len)
+}
+unsafe extern "C" fn jit_pal_panic_write(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    jit_panic_write_fd(fd, ptr, len)
+}
+unsafe extern "C" fn jit_pal_read_fd(fd: i32, ptr: *mut u8, len: usize) -> i32 {
+    jit_read_fd(fd, ptr, len)
+}
+unsafe extern "C" fn jit_pal_save_args(argc: i32, argv: *const *const u8) {
+    if argc <= 0 || argv.is_null() {
+        return;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let count = argc as usize;
+    for i in 0..count.min(4096) {
+        // SAFETY: argv is a C argv array.
+        let p = unsafe { *argv.add(i) };
+        if let Some(s) = jit_cstr_string(p) {
+            out.push(s);
+        }
+    }
+    set_jit_args(out);
+}
+unsafe extern "C" fn jit_pal_argc() -> usize {
+    unsafe { kor_rt_argc() }
+}
+unsafe extern "C" fn jit_pal_argv_len(idx: usize) -> usize {
+    unsafe { kor_rt_argv_len(idx) }
+}
+unsafe extern "C" fn jit_pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+    unsafe { kor_rt_argv_copy(idx, dst, cap) }
+}
+unsafe extern "C" fn jit_pal_sleep_ms(ms: u64) {
+    jit_sleep_ms(ms);
+}
+extern "C" fn jit_pal_host_kind() -> i32 {
+    if cfg!(windows) {
+        1
+    } else if cfg!(unix) {
+        2
+    } else {
+        0
+    }
+}
+unsafe extern "C" fn jit_pal_tls_get() -> u64 {
+    jit_tls_get_key(0) as u64
+}
+unsafe extern "C" fn jit_pal_tls_set(v: u64) {
+    let _ = jit_tls_set_key(0, v as usize);
+}
+extern "C" fn jit_pal_exit(code: i32) -> ! {
+    std::process::exit(code);
+}
+unsafe extern "C" fn jit_thread_spawn_ptr(entry: *const u8, arg: *const u8) -> u64 {
+    jit_spawn_thread(entry, arg)
+}
+extern "C" fn jit_pal_thread_join(handle: u64) -> i32 {
+    jit_thread_join_ptr(handle)
+}
+extern "C" fn jit_pal_thread_yield() {
+    std::thread::yield_now();
+}
+unsafe extern "C" fn jit_win_aligned_malloc(size: usize, align: usize) -> *mut u8 {
+    jit_aligned_alloc(size, align)
+}
+unsafe extern "C" fn jit_win_aligned_realloc(ptr: *mut u8, size: usize, align: usize) -> *mut u8 {
+    if ptr.is_null() {
+        return jit_aligned_alloc(size, align);
+    }
+    let old_size = unsafe { (ptr.sub(24) as *const usize).read() };
+    let next = jit_aligned_alloc(size, align);
+    if next.is_null() {
+        return next;
+    }
+    let n = old_size.min(size);
+    unsafe { std::ptr::copy_nonoverlapping(ptr, next, n) };
+    jit_aligned_free(ptr);
+    next
+}
+unsafe extern "C" fn jit_win_aligned_free(ptr: *mut u8) {
+    jit_aligned_free(ptr);
+}
+extern "C" fn jit_win_write(fd: i32, ptr: *const u8, count: u32) -> i32 {
+    if jit_write_fd(fd, ptr, count as usize) == 0 {
+        i32::try_from(count).unwrap_or(i32::MAX)
+    } else {
+        -1
+    }
+}
+extern "C" fn jit_win_exit(code: u32) -> ! {
+    std::process::exit(code as i32);
+}
+extern "C" fn jit_win_perf_freq(out: *mut i64) -> i32 {
+    jit_win_perf_frequency(out)
+}
+extern "C" fn jit_sleep_u32(ms: u32) {
+    jit_sleep_ms(ms as u64);
+}
+extern "C" fn jit_win_env_get_a(name: *const u8, buf: *mut u8, size: u32) -> u32 {
+    jit_win_env_get(name, buf, size)
+}
+unsafe extern "C" fn jit_tls_alloc() -> u32 {
+    JIT_TLS_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+extern "C" fn jit_tls_get_value(key: u32) -> usize {
+    jit_tls_get_key(key)
+}
+extern "C" fn jit_tls_set_value(key: u32, value: usize) -> i32 {
+    jit_tls_set_key(key, value)
+}
+extern "C" fn jit_tls_free(key: u32) -> i32 {
+    if let Ok(mut map) = jit_tls_map().lock() {
+        map.retain(|(_, k), _| *k != key);
+    }
+    1
+}
+extern "C" fn jit_win_switch() -> i32 {
+    std::thread::yield_now();
+    0
+}
+extern "C" fn jit_cs_init(ptr: *mut u8) -> i32 {
+    jit_mutex_init(ptr)
+}
+extern "C" fn jit_cs_enter(ptr: *mut u8) {
+    let _ = jit_mutex_lock_ptr(ptr);
+}
+extern "C" fn jit_cs_leave(ptr: *mut u8) {
+    let _ = jit_mutex_unlock_ptr(ptr);
+}
+extern "C" fn jit_cs_delete(ptr: *mut u8) {
+    let _ = jit_mutex_destroy(ptr);
+}
+unsafe extern "C" fn jit_unix_aligned_alloc(align: usize, size: usize) -> *mut u8 {
+    jit_aligned_alloc(size, align)
+}
+unsafe extern "C" fn jit_unix_free(ptr: *mut u8) {
+    jit_aligned_free(ptr);
+}
+extern "C" fn jit_unix_write(fd: i32, ptr: *const u8, count: usize) -> isize {
+    if jit_write_fd(fd, ptr, count) == 0 {
+        isize::try_from(count).unwrap_or(isize::MAX)
+    } else {
+        -1
+    }
+}
+extern "C" fn jit_unix_read(fd: i32, ptr: *mut u8, count: usize) -> isize {
+    jit_read_fd(fd, ptr, count) as isize
+}
+extern "C" fn jit_unix_exit(code: i32) -> ! {
+    std::process::exit(code);
+}
+extern "C" fn jit_pthread_create(
+    tid_out: *mut u64,
+    attr: *const u8,
+    start: *const u8,
+    arg: *const u8,
+) -> i32 {
+    let _ = attr;
+    if tid_out.is_null() {
+        return -1;
+    }
+    let handle = jit_spawn_thread(start, arg);
+    if handle == 0 {
+        return -1;
+    }
+    // SAFETY: tid_out is writable for one u64.
+    unsafe { *tid_out = handle };
+    0
+}
+extern "C" fn jit_pthread_join(thread: u64, ret: *const u8) -> i32 {
+    let _ = ret;
+    let rc = jit_thread_join_ptr(thread);
+    let _ = jit_thread_close_ptr(thread);
+    rc
+}
+extern "C" fn jit_sched_yield() -> i32 {
+    std::thread::yield_now();
+    0
+}
+
 // The runtime shim is emitted as Rust source, so it necessarily contains
 // `unsafe` text. Keeping it in the crate's one unsafe-allowed module keeps
 // `link.rs` free of any unsafe marker for the layer policy check.
@@ -2571,6 +3987,230 @@ pub extern "C" fn kor_rt_list_kr_files(
     }
     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len()) };
     i64::try_from(text.len()).unwrap_or(-2)
+}
+
+
+// Sprint 68 canonical portable PAL host primitives (AOT shim copy).
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_alloc(bytes: usize, align: usize) -> *mut u8 {
+    unsafe { kor_rt_alloc(bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_realloc(ptr: *mut u8, old_bytes: usize, new_bytes: usize, align: usize) -> *mut u8 {
+    unsafe { kor_rt_realloc(ptr, old_bytes, new_bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_free(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe { kor_rt_free(ptr, bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_write_fd(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() {
+        return if len == 0 { 0 } else { -1 };
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let result = if fd == 1 {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes).and_then(|()| out.flush())
+    } else {
+        let mut err = std::io::stderr().lock();
+        err.write_all(bytes).and_then(|()| err.flush())
+    };
+    if result.is_ok() { 0 } else { -1 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_panic_write(fd: i32, ptr: *const u8, len: usize) -> i32 {
+    let _ = fd;
+    if ptr.is_null() {
+        return if len == 0 { 0 } else { -1 };
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(bytes);
+    let _ = err.flush();
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_read_fd(fd: i32, ptr: *mut u8, len: usize) -> i32 {
+    let _ = fd;
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    let mut input = std::io::stdin().lock();
+    match input.read(buf) {
+        Ok(n) => i32::try_from(n).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
+    kor_rt_env_is_set(name_ptr, name_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_env_get(name_ptr: *const u8, name_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32 {
+    unsafe { kor_rt_env_get(name_ptr, name_len, out_ptr, out_cap) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_save_args(argc: i32, argv: *const *const u8) {
+    let _ = (argc, argv);
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_argc() -> usize {
+    kor_rt_argc()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_argv_len(idx: usize) -> usize {
+    kor_rt_argv_len(idx)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+    unsafe { kor_rt_argv_copy(idx, dst, cap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
+    unsafe { kor_rt_cwd(out_ptr, out_cap) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+    kor_rt_file_size(path_ptr, path_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_file_read(path_ptr: *const u8, path_len: usize, dst: *mut u8, cap: usize) -> i64 {
+    unsafe { kor_rt_file_read_into(path_ptr, path_len, dst, cap) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_file_write(path_ptr: *const u8, path_len: usize, data_ptr: *const u8, data_len: usize) -> i64 {
+    kor_rt_file_write(path_ptr, path_len, data_ptr, data_len)
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
+    kor_rt_is_dir(path_ptr, path_len)
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
+    kor_rt_mkdir_all(path_ptr, path_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_list_kr_files(dir_ptr: *const u8, dir_len: usize, dst: *mut u8, cap: usize) -> i64 {
+    unsafe { kor_rt_list_kr_files(dir_ptr, dir_len, dst, cap) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_fs_list_dir(path_ptr: *const u8, path_len: usize, out_ptr: *mut u8, out_cap: usize) -> i64 {
+    unsafe { kor_rt_fs_list_dir(path_ptr, path_len, out_ptr, out_cap) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_fs_rename(src_ptr: *const u8, src_len: usize, dst_ptr: *const u8, dst_len: usize) -> i32 {
+    kor_rt_fs_rename(src_ptr, src_len, dst_ptr, dst_len)
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
+    kor_rt_fs_remove(path_ptr, path_len)
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_now_ns() -> u64 {
+    kor_rt_now_ns()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_wall_ms() -> u64 {
+    kor_rt_wall_ms()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_sleep_ms(ms: u64) {
+    kor_rt_sleep_ms(ms);
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_cpu_count() -> u32 {
+    kor_rt_cpu_count()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_host_kind() -> i32 {
+    if cfg!(windows) { 1 } else if cfg!(unix) { 2 } else { 0 }
+}
+
+thread_local! {
+    static KOR_PAL_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_tls_get() -> u64 {
+    KOR_PAL_TLS.with(|cell| cell.get())
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_tls_set(v: u64) {
+    KOR_PAL_TLS.with(|cell| cell.set(v));
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_exit(code: i32) {
+    std::process::exit(code);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __kor_pal_thread_spawn(entry: *const u8, arg: *const u8) -> u64 {
+    unsafe { kor_rt_thread_spawn(entry as usize, arg as usize) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_thread_join(handle: u64) -> i32 {
+    unsafe { kor_rt_thread_join(handle) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_thread_yield() {
+    kor_rt_thread_yield();
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_hw_threads() -> usize {
+    kor_rt_thread_hw_threads()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_mutex_new() -> u64 {
+    kor_rt_mutex_new()
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_mutex_lock(handle: u64) {
+    unsafe { kor_rt_mutex_lock(handle) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_mutex_unlock(handle: u64) {
+    unsafe { kor_rt_mutex_unlock(handle) }
+}
+
+#[no_mangle]
+pub extern "C" fn __kor_pal_mutex_free(handle: u64) {
+    unsafe { kor_rt_mutex_free(handle) }
 }
 
 //__KOR_MAIN__

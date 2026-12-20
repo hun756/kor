@@ -9,7 +9,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use kor_kir::{KirOp, Omega, encode_op_v3_bytes, encode_type_v3_bytes};
 
 use crate::CodegenError;
-use crate::host_isa_for;
+use crate::host_isa_for_object;
 use crate::lower::{
     compile_parallel, declare_lambdas, define_compiled, lower_module, verify_lowered,
 };
@@ -38,7 +38,7 @@ pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
 
 pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimings), CodegenError> {
     let mut timings = ObjectTimings::default();
-    let isa = host_isa_for(omega)?;
+    let isa = host_isa_for_object(omega)?;
     let builder = ObjectBuilder::new(isa, omega.name.as_bytes().to_vec(), default_libcall_names())
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     let mut module = ObjectModule::new(builder);
@@ -130,9 +130,26 @@ struct LambdaRefs {
     externs: BTreeSet<usize>,
 }
 
+fn extern_lambda_map(omega: &Omega) -> std::collections::HashMap<usize, usize> {
+    let mut names: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (lambda_id, lambda) in omega.lambdas.iter() {
+        names
+            .entry(lambda.name.as_str())
+            .or_insert(lambda_id.into_usize());
+    }
+    let mut out = std::collections::HashMap::new();
+    for (extern_id, ext) in omega.externs.iter() {
+        if let Some(&lambda) = names.get(ext.name.as_str()) {
+            out.insert(extern_id.into_usize(), lambda);
+        }
+    }
+    out
+}
+
 fn lambda_refs(
     omega: &Omega,
     root_region: kor_kir::KirRegionId,
+    extern_lambdas: &std::collections::HashMap<usize, usize>,
 ) -> (Vec<kor_kir::KirRegionId>, LambdaRefs) {
     let mut seen_regions: BTreeSet<u32> = BTreeSet::new();
     let mut ordered_regions: Vec<kor_kir::KirRegionId> = Vec::new();
@@ -174,7 +191,12 @@ fn lambda_refs(
                     refs.deltas.insert(delta.into_usize());
                 }
                 KirOp::ExternCall { callee, .. } => {
-                    refs.externs.insert(callee.into_usize());
+                    let idx = callee.into_usize();
+                    if let Some(&lambda) = extern_lambdas.get(&idx) {
+                        refs.callees.insert(lambda);
+                    } else {
+                        refs.externs.insert(idx);
+                    }
                 }
                 _ => {}
             }
@@ -296,7 +318,7 @@ pub(crate) fn emit_object_cgus(
     cache_dir: &Path,
     preverified: bool,
 ) -> Result<(Vec<PathBuf>, CguReport), CodegenError> {
-    let isa = host_isa_for(omega)?;
+    let isa = host_isa_for_object(omega)?;
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (lambda_id, lambda) in omega.lambdas.iter() {
         groups
@@ -305,10 +327,16 @@ pub(crate) fn emit_object_cgus(
             .push(lambda_id.into_usize());
     }
     // Per-lambda reachable regions + references (computed once).
+    let extern_lambdas = extern_lambda_map(omega);
+    let trap_lambda_idx = omega
+        .lambdas
+        .iter()
+        .find(|(_, lambda)| lambda.name == "rt_panic__trapAtR")
+        .map(|(id, _)| id.into_usize());
     let mut per_lambda: Vec<(Vec<kor_kir::KirRegionId>, LambdaRefs)> =
         Vec::with_capacity(omega.lambdas.len());
     for (_, lambda) in omega.lambdas.iter() {
-        per_lambda.push(lambda_refs(omega, lambda.root_region));
+        per_lambda.push(lambda_refs(omega, lambda.root_region, &extern_lambdas));
     }
     // Delta ownership: first referencing CGU in lambda-index order.
     let mut delta_owner: BTreeMap<usize, String> = BTreeMap::new();
@@ -495,6 +523,9 @@ pub(crate) fn emit_object_cgus(
         // relocs through the func-id table).
         let owned_set = owned_by_cgu.get(cgu).cloned().unwrap_or_default();
         let mut imports_lambdas: HashSet<usize> = foreign_callees.iter().copied().collect();
+        if let Some(trap_idx) = trap_lambda_idx {
+            imports_lambdas.insert(trap_idx);
+        }
         for &d in &owned_set {
             if let Some(delta) =
                 kor_kir::KirDeltaId::from_usize(d).and_then(|id| omega.deltas.get(id))

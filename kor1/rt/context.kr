@@ -1,0 +1,214 @@
+module rt.context
+
+// Pure KOR fixed-depth (32) thread-local KorContext handler stack plus
+// diag/dbg sinks. TLS storage is provided by sys.pal over the OS TLS slot.
+
+import sys.pal {
+    alloc,
+    tlsGet,
+    tlsSet,
+    panicWrite,
+    exitProcess,
+    stderrWrite
+}
+
+meta const CTX_MAX: u32 = 32
+meta const CTX_STACK_BYTES: usize = 512
+meta const CTX_LEN_OFF: usize = 0
+meta const CTX_CH_OFF: usize = 8
+meta const CTX_HANDLE_OFF: usize = 136
+
+func ptrAddr(p: u8 ro*): usize {
+    let q = p
+    return raw {
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q)))
+    }
+}
+
+func ctxPtr(): u8* {
+    const a = tlsGet()
+    if a == 0 {
+        return raw {
+            ptrNull<u8>()
+        }
+    }
+    return raw {
+        ptrFromAddr<u8>(a.toUsize())
+    }
+}
+
+func ensureCtx(): u8* uses { Alloc.Heap } {
+    let p = ctxPtr()
+    if !raw { ptrIsNull(p) } {
+        return p
+    }
+    p = alloc(CTX_STACK_BYTES, 8)
+    raw {
+        let i: usize = 0
+        while i < CTX_STACK_BYTES {
+            ptrWrite(ptrAdd(p, i), 0)
+            i += 1
+        }
+        ptrWrite(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)), 0)
+    }
+    tlsSet(ptrAddr(p).toU64())
+    return p
+}
+
+func overflowPanic(): never {
+    const m: str = "kor panic[T6]: context stack overflow\n"
+    panicWrite(m.ptr, m.len)
+    exitProcess(101)
+    loop {
+    }
+}
+
+export func ctxPushPtr(channel: u32, handle: u8*): u32 uses { Alloc.Heap } {
+    const p = ensureCtx()
+    const len: u32 = raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)))
+    }
+    if len >= CTX_MAX {
+        overflowPanic()
+    }
+    const idx = len.toUsize()
+    raw {
+        ptrWrite(ptrCast<u32>(ptrAdd(p, CTX_CH_OFF + idx * 4)), channel)
+        ptrWrite(ptrCast<u64>(ptrAdd(p, CTX_HANDLE_OFF + idx * 8)), ptrAddr(handle).toU64())
+        ptrWrite(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)), len + 1)
+    }
+    return len + 1
+}
+
+export func ctxPop(channel: u32) {
+    const p = ctxPtr()
+    if raw { ptrIsNull(p) } {
+        return
+    }
+    const len: u32 = raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)))
+    }
+    if len == 0 {
+        return
+    }
+    const next = len - 1
+    const idx = next.toUsize()
+    const top: u32 = raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_CH_OFF + idx * 4)))
+    }
+    if top != channel {
+        exitProcess(101)
+    }
+    raw {
+        ptrWrite(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)), next)
+    }
+}
+
+export func ctxCur(channel: u32): u64 {
+    const p = ctxPtr()
+    if raw { ptrIsNull(p) } {
+        return 0
+    }
+    let i = raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)))
+    }
+    while i > 0 {
+        i -= 1
+        const idx = i.toUsize()
+        const ch: u32 = raw {
+            ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_CH_OFF + idx * 4)))
+        }
+        if ch == channel {
+            return raw {
+                ptrRead<u64>(ptrCast<u64>(ptrAdd(p, CTX_HANDLE_OFF + idx * 8)))
+            }
+        }
+    }
+    return 0
+}
+
+export func ctxDepth(): u32 {
+    const p = ctxPtr()
+    if raw { ptrIsNull(p) } {
+        return 0
+    }
+    return raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(p, CTX_LEN_OFF)))
+    }
+}
+
+export func diagEmit(tagPtr: u8 ro*, tagLen: usize, val: f64) {
+    let hash: u64 = 0xcbf29ce484222325
+    let i: usize = 0
+    if !raw { ptrIsNull(tagPtr) } {
+        while i < tagLen {
+            const b: u8 = raw { ptrRead<u8>(ptrAdd(tagPtr, i)) }
+            hash = (hash ^ b.toU64()) *% 0x100000001b3
+            i += 1
+        }
+    }
+    let cell: f64 = val
+    const rawBits: u64 = raw {
+        ptrRead<u64>(ptrCast<u64>(ptrAddrOf(inout cell)))
+    }
+    const bits = rawBits ^ hash
+    const capObj = ctxCur(3)
+    if capObj != 0 {
+        const obj = raw { ptrFromAddr<u8>(capObj.toUsize()) }
+        const stateAddr: usize = raw {
+            ptrRead<usize>(ptrCast<usize>(obj))
+        }
+        if stateAddr != 0 {
+            const st = raw { ptrFromAddr<u8>(stateAddr) }
+            const count: u64 = raw {
+                ptrRead<u64>(ptrCast<u64>(ptrAdd(st, 2048)))
+            }
+            const slot = (count & 255).toUsize()
+            raw {
+                ptrWrite(ptrCast<u64>(ptrAdd(st, slot * 8)), bits)
+                ptrWrite(ptrCast<u64>(ptrAdd(st, 2048)), count + 1)
+            }
+        }
+    }
+}
+
+export func dbgEmit(msgPtr: u8 ro*, msgLen: usize, val: i64) uses { Io.Console } {
+    const prefix: str = "[kor-dbg] "
+    stderrWrite(prefix.ptr, prefix.len)
+    if !raw { ptrIsNull(msgPtr) } && msgLen > 0 {
+        stderrWrite(msgPtr, msgLen)
+    }
+    const sp: str = " "
+    stderrWrite(sp.ptr, sp.len)
+    let digits: u8[24] = [0; 24]
+    let mag: u64 = 0
+    if val < 0 {
+        const minus: str = "-"
+        stderrWrite(minus.ptr, minus.len)
+        mag = (- (val + 1)).toU64() + 1
+    } else {
+        mag = val.toU64()
+    }
+    let n: usize = 0
+    if mag == 0 {
+        digits[0] = b'0'
+        n = 1
+    } else {
+        while mag > 0 {
+            digits[n] = b'0' + (mag % 10).toU8()
+            n += 1
+            mag /= 10
+        }
+    }
+    let out: u8[24] = [0; 24]
+    let i: usize = 0
+    while i < n {
+        out[i] = digits[n - 1 - i]
+        i += 1
+    }
+    if n > 0 {
+        stderrWrite(out[0..24].ptr, n)
+    }
+    const nl: str = "\n"
+    stderrWrite(nl.ptr, nl.len)
+}

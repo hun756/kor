@@ -149,7 +149,14 @@ fn verify(omega: &Omega) -> Result<(), CodegenError> {
 /// Builds the host ISA, preserving frame pointers when the module uses
 /// guaranteed tail calls (x64 tail-call emission requires them).
 pub(crate) fn host_isa_for(omega: &Omega) -> Result<OwnedTargetIsa, CodegenError> {
-    host_isa_for_module(omega_has_tail_call(omega))
+    host_isa_for_module(omega_has_tail_call(omega), false)
+}
+
+/// Object emission needs position-independent code on Unix so the same
+/// generated objects can be linked into PIE executables and shared libraries;
+/// the JIT always requires `is_pic = false`.
+pub(crate) fn host_isa_for_object(omega: &Omega) -> Result<OwnedTargetIsa, CodegenError> {
+    host_isa_for_module(omega_has_tail_call(omega), cfg!(unix))
 }
 
 fn omega_has_tail_call(omega: &Omega) -> bool {
@@ -159,7 +166,10 @@ fn omega_has_tail_call(omega: &Omega) -> bool {
         .any(|(_, node)| matches!(node.op, kor_kir::KirOp::TailCall { .. }))
 }
 
-fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, CodegenError> {
+fn host_isa_for_module(
+    preserve_frame_pointers: bool,
+    is_pic: bool,
+) -> Result<OwnedTargetIsa, CodegenError> {
     let mut flags = settings::builder();
     flags
         .set("use_colocated_libcalls", "false")
@@ -171,7 +181,7 @@ fn host_isa_for_module(preserve_frame_pointers: bool) -> Result<OwnedTargetIsa, 
         .set("enable_verifier", "false")
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     flags
-        .set("is_pic", "false")
+        .set("is_pic", if is_pic { "true" } else { "false" })
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     if preserve_frame_pointers {
         flags

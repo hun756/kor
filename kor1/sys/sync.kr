@@ -1,7 +1,17 @@
-@profile(.native)
 module sys.sync
 
-import sys.rt { kor_rt_alloc, kor_rt_realloc, kor_rt_free }
+import sys.pal {
+    alloc,
+    realloc,
+    palFree,
+    mutexNew,
+    mutexLock,
+    mutexUnlock,
+    mutexFree,
+    threadJoin,
+    threadYield,
+    hwThreads
+}
 
 // Sprint 33 (RFC-0007): native synchronisation surface. Atomic<T>
 // methods and Thread.spawn are intercepted by kir lowering
@@ -18,22 +28,6 @@ export enum Ordering: u8 {
     AcqRel,
     SeqCst
 }
-
-export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_mutex_new(): u64
-
-export raw @trust_effects() extern "C" func kor_rt_mutex_lock(handle: u64)
-
-export raw @trust_effects() extern "C" func kor_rt_mutex_unlock(handle: u64)
-
-export raw @trust_effects(Alloc.Heap) extern "C" func kor_rt_mutex_free(handle: u64)
-
-export raw @trust_effects(Spawn, Alloc.Heap) extern "C" func kor_rt_thread_spawn(entry: u8 ro*, arg: u8 ro*): u64
-
-export raw @trust_effects(Spawn) extern "C" func kor_rt_thread_join(handle: u64): i32
-
-export raw @trust_effects(Spawn) extern "C" func kor_rt_thread_yield()
-
-export raw @trust_effects(Spawn) extern "C" func kor_rt_thread_hw_threads(): usize
 
 export func atomicFence(ord: Ordering) {
     // Intercepted at call sites (KOP_ATOMIC_FENCE); body intentionally
@@ -97,13 +91,13 @@ export class Mutex<T, Rank> {
 
     export static func new(v: T): Mutex<T, Rank> uses { Alloc.Heap } {
         return Mutex<T, Rank> { handle: raw {
-                kor_rt_mutex_new()
+                mutexNew()
             }, value: v }
     }
 
     destroy {
         raw {
-            kor_rt_mutex_free(this.handle)
+            mutexFree(this.handle)
         }
     }
 }
@@ -113,7 +107,7 @@ export linear class JoinHandle {
 
     export move func join(): bool {
         const ok = raw {
-            kor_rt_thread_join(this.rawHandle)
+            threadJoin(this.rawHandle)
         } == 0
         consume(move this)
         return ok
@@ -129,13 +123,13 @@ export class Thread {
 
     export static func yieldNow() uses { Spawn } {
         raw {
-            kor_rt_thread_yield()
+            threadYield()
         }
     }
 
     export static func hardwareConcurrency(): usize uses { Spawn } {
         return raw {
-            kor_rt_thread_hw_threads()
+            hwThreads()
         }
     }
 }
@@ -197,7 +191,7 @@ export class TaskScope {
         this.handleCount = 0
         this.handleCap = 0
         let cellRaw = raw {
-            kor_rt_alloc(CELL_BYTES, alignOf<u64>())
+            alloc(CELL_BYTES, alignOf<u64>())
         }
         this.cancelledCell = raw {
             ptrCast<u64>(cellRaw)
@@ -221,7 +215,7 @@ export class TaskScope {
                 this.handleCap * 2
             }
             let nextPtr = raw {
-                const rawNew = kor_rt_realloc(
+                const rawNew = realloc(
                     ptrCast<u8>(this.handles),
                     this.handleCap * sizeOf<u64>(),
                     newCap * sizeOf<u64>(),
@@ -260,7 +254,7 @@ export class TaskScope {
                 ptrRead(ptrAdd(this.handles, i))
             }
             const rc = raw {
-                kor_rt_thread_join(h)
+                threadJoin(h)
             }
             if rc == 0 {
                 joined += 1
@@ -273,7 +267,7 @@ export class TaskScope {
     destroy {
         if this.handleCap > 0 {
             raw {
-                kor_rt_free(
+                palFree(
                     ptrCast<u8>(this.handles),
                     this.handleCap * sizeOf<u64>(),
                     alignOf<u64>()
@@ -285,7 +279,7 @@ export class TaskScope {
         }
         if this.cancelledCell != nullCell {
             raw {
-                kor_rt_free(
+                palFree(
                     ptrCast<u8>(this.cancelledCell),
                     CELL_BYTES,
                     alignOf<u64>()
@@ -319,26 +313,26 @@ export class Channel<T> {
             cap
         }
         let rawPtr = raw {
-            kor_rt_alloc(wantCap * sizeOf<T>(), alignOf<T>())
+            alloc(wantCap * sizeOf<T>(), alignOf<T>())
         }
         let buf = raw {
             ptrCast<T>(rawPtr)
         }
         let mtx = raw {
-            kor_rt_mutex_new()
+            mutexNew()
         }
         return Channel<T> { lockHandle: mtx, buf, head: 0, count: 0, cap: wantCap, closedFlag: false }
     }
 
     func acquire() {
         raw {
-            kor_rt_mutex_lock(this.lockHandle)
+            mutexLock(this.lockHandle)
         }
     }
 
     func release() {
         raw {
-            kor_rt_mutex_unlock(this.lockHandle)
+            mutexUnlock(this.lockHandle)
         }
     }
 
@@ -435,11 +429,11 @@ export class Channel<T> {
 
     destroy {
         raw {
-            kor_rt_mutex_free(this.lockHandle)
+            mutexFree(this.lockHandle)
         }
         if this.cap > 0 {
             raw {
-                kor_rt_free(
+                palFree(
                     ptrCast<u8>(this.buf),
                     this.cap * sizeOf<T>(),
                     alignOf<T>()
