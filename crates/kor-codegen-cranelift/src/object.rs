@@ -477,6 +477,7 @@ pub(crate) fn emit_object_cgus(
                 material.extend_from_slice(b"D");
                 material.extend_from_slice(delta.name.as_bytes());
                 material.extend_from_slice(&delta.align.to_le_bytes());
+                material.extend_from_slice(&[u8::from(delta.writable)]);
                 material.extend_from_slice(&delta.bytes);
             }
         }
@@ -499,6 +500,7 @@ pub(crate) fn emit_object_cgus(
                     material.extend_from_slice(b"O");
                     material.extend_from_slice(delta.name.as_bytes());
                     material.extend_from_slice(&delta.align.to_le_bytes());
+                    material.extend_from_slice(&[u8::from(delta.writable)]);
                     material.extend_from_slice(&delta.bytes);
                     for (off, rel) in &delta.relocs {
                         material.extend_from_slice(&off.to_le_bytes());

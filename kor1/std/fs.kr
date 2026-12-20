@@ -2,7 +2,8 @@ module std.fs
 
 import sys.rt { rtFsRemove, rtFsRename, rtFsListDir }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
-import sys.pal { fileSize }
+import sys.pal { fileSize, listDir as palListDir }
+import sys.pal.contract { PalErr }
 import std.string { String }
 import std.list { List }
 
@@ -52,6 +53,19 @@ func codeOfSysErr(code: i64): i64 {
     return FS_CODE_IO
 }
 
+func errOfPal(e: PalErr): FsErr {
+    if e == PalErr.NotFound {
+        return FsErr.NotFound
+    }
+    if e == PalErr.PermissionDenied {
+        return FsErr.PermissionDenied
+    }
+    if e == PalErr.AlreadyExists {
+        return FsErr.AlreadyExists
+    }
+    return FsErr.IoFailure
+}
+
 func throwForSize(size: i64): void ! FsErr {
     if size == -1 {
         throw FsErr.NotFound
@@ -69,10 +83,21 @@ export func readText(path: str): String ! FsErr uses { Alloc.Heap, Fs.Read, Fs.W
     if !fileExists(path) {
         throw FsErr.NotFound
     }
-    let size = raw {
-        fileSize(path.ptr, path.len)
+    const size = fileSize(path) catch (e) => switch e {
+        .NotFound => {
+            throw FsErr.NotFound
+        }
+        .PermissionDenied => {
+            throw FsErr.PermissionDenied
+        }
+        .AlreadyExists => {
+            throw FsErr.AlreadyExists
+        }
+        _ => {
+            throw FsErr.IoFailure
+        }
     }
-    throwForSize(size)
+    throwForSize(size.toI64())
     let buf = readFile(path) catch ByteBuf.withLen(0)
     errdefer {
         (move buf).free()
@@ -86,10 +111,21 @@ export func readBytes(path: str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read, Fs
     if !fileExists(path) {
         throw FsErr.NotFound
     }
-    let size = raw {
-        fileSize(path.ptr, path.len)
+    const size = fileSize(path) catch (e) => switch e {
+        .NotFound => {
+            throw FsErr.NotFound
+        }
+        .PermissionDenied => {
+            throw FsErr.PermissionDenied
+        }
+        .AlreadyExists => {
+            throw FsErr.AlreadyExists
+        }
+        _ => {
+            throw FsErr.IoFailure
+        }
     }
-    throwForSize(size)
+    throwForSize(size.toI64())
     let buf = readFile(path) catch ByteBuf.withLen(0)
     return buf
 }
@@ -145,44 +181,67 @@ export func writeAtomic(path: str, content: str): i64 uses { Alloc.Heap, Fs.Read
     return FS_CODE_OK
 }
 
-export func listDir(path: str): List<String> ! FsErr uses { Alloc.Heap, Fs.Read, Fs.Write } {
-    let need = raw {
-        rtFsListDir(path.ptr, path.len, ptrNull<u8>(), 0)
+export func listDir(path: str): List<String> ! FsErr uses { Alloc.Heap, Fs.Read } {
+    let scratch = List<u8>.withCapacity(4096)
+    errdefer {
+        (move scratch).free()
     }
-    if need < 0 {
-        throw errOfCode(need)
+    let listingLen: usize = 0
+    let all: u8[] = raw { ptrSlice<u8>(raw { ptrNull<u8>() }, 0) }
+    loop {
+        scratch.clear()
+        let spare = scratch.spareCapacity()
+        let view = raw { ptrSlice<u8>(spare.ptr(), spare.len()) }
+        let failed = false
+        let tooSmall = false
+        let failErr: FsErr = FsErr.IoFailure
+        const n = palListDir(path, inout view) catch (e) => {
+            failed = true
+            switch e {
+                .BufferTooSmall => {
+                    tooSmall = true
+                }
+                .NotFound => {
+                    failErr = FsErr.NotFound
+                }
+                .PermissionDenied => {
+                    failErr = FsErr.PermissionDenied
+                }
+                .AlreadyExists => {
+                    failErr = FsErr.AlreadyExists
+                }
+                _ => {}
+            }
+            0.toUsize()
+        }
+        if failed {
+            if tooSmall {
+                scratch.reserve(scratch.capacity() + 4096)
+                continue
+            }
+            throw failErr
+        }
+        listingLen = n
+        all = view[0..n]
+        break
     }
     let names = List<String>.new()
-    if need == 0 {
-        return names
-    }
-    let buf = ByteBuf.withLen(need.toUsize())
-    errdefer {
-        (move buf).free()
-    }
     errdefer {
         (move names).free()
     }
-    let got = raw {
-        rtFsListDir(path.ptr, path.len, buf.asMutPtr(), need.toUsize())
-    }
-    if got < 0 {
-        throw errOfCode(got)
-    }
-    let text: str = buf.asSlice()
     let start: usize = 0
-    for i in 0..text.len {
-        if text.bytes[i] == 10 {
+    for i in 0..all.len {
+        if all[i] == 10 {
             if i > start {
-                names.push(String.fromStr(text.bytes[start..i]))
+                names.push(String.fromStr(all[start..i]))
             }
             start = i + 1
         }
     }
-    if start < text.len {
-        names.push(String.fromStr(text.bytes[start..text.len]))
+    if start < all.len {
+        names.push(String.fromStr(all[start..all.len]))
     }
-    (move buf).free()
+    (move scratch).free()
     return names
 }
 

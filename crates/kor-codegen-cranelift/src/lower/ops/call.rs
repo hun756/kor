@@ -4,7 +4,10 @@ use cranelift_codegen::ir::{InstBuilder, MemFlags, TrapCode, Value};
 use kor_kir::{KirLambdaId, KirOp, KirType, KirTypeId, KirValId};
 
 use crate::CodegenError;
-use crate::lower::{FunctionLowerer, LoweredVal, MemIntrinsic, NodeOutcome, mem_intrinsic_of};
+use crate::lower::{
+    FunctionLowerer, LoweredVal, MemIntrinsic, NodeOutcome, WasmMemoryIntrinsic, mem_intrinsic_of,
+    wasm_memory_intrinsic_of,
+};
 
 impl FunctionLowerer<'_, '_, '_> {
     pub(super) fn lower_call_family(
@@ -253,6 +256,9 @@ impl FunctionLowerer<'_, '_, '_> {
         if let Some(kind) = mem_intrinsic_of(&extern_func.name) {
             return self.lower_mem_intrinsic(kind, args, results);
         }
+        if let Some(kind) = wasm_memory_intrinsic_of(&extern_func.name) {
+            return self.lower_wasm_memory_intrinsic(kind, args, results);
+        }
         let Some(KirType::FnSig {
             params,
             results: sig_results,
@@ -325,6 +331,40 @@ impl FunctionLowerer<'_, '_, '_> {
             KirOp::ConstInt { value, .. } => Some(*value),
             _ => None,
         }
+    }
+
+    fn lower_wasm_memory_intrinsic(
+        &mut self,
+        kind: WasmMemoryIntrinsic,
+        args: &[KirValId],
+        results: &[KirValId],
+    ) -> Result<NodeOutcome, CodegenError> {
+        let state = match args.last() {
+            Some(arg) => self.value(*arg)?,
+            None => LoweredVal::Void,
+        };
+        let constant = match kind {
+            WasmMemoryIntrinsic::Size => 0,
+            WasmMemoryIntrinsic::Grow => -1,
+        };
+        let value = self.builder.ins().iconst(self.pointer_type, constant);
+        let mut values = Vec::with_capacity(results.len());
+        for result in results {
+            let is_state = self
+                .omega
+                .value_type(*result)
+                .and_then(|ty| self.omega.types.get(ty))
+                .is_some_and(|ty| matches!(ty, KirType::State(_)));
+            values.push(if is_state {
+                state
+            } else {
+                LoweredVal::Scalar(value)
+            });
+        }
+        Ok(NodeOutcome {
+            values,
+            terminated: false,
+        })
     }
 
     fn lower_mem_intrinsic(

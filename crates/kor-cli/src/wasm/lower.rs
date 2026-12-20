@@ -317,6 +317,8 @@ enum ExternKind {
     IntrinMemCopy,
     IntrinMemMove,
     IntrinMemSet,
+    IntrinWasmMemorySize,
+    IntrinWasmMemoryGrow,
     Stub,
 }
 
@@ -337,6 +339,8 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "__kor_intrin_mem_copy" => ExternKind::IntrinMemCopy,
         "__kor_intrin_mem_move" => ExternKind::IntrinMemMove,
         "__kor_intrin_mem_set" => ExternKind::IntrinMemSet,
+        "__kor_intrin_wasm_memory_size" => ExternKind::IntrinWasmMemorySize,
+        "__kor_intrin_wasm_memory_grow" => ExternKind::IntrinWasmMemoryGrow,
         // Sprint 51: real fixed-depth KorContext stack in linear memory.
         "kor_rt_ctx_push" | "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
         "kor_rt_ctx_pop" => ExternKind::CtxPop,
@@ -348,7 +352,10 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "pal_wasm_stdout_write"
         | "pal_wasm_stderr_write"
         | "pal_wasm_stdin_read"
-        | "pal_wasm_panic_write" => ExternKind::Stub,
+        | "pal_wasm_panic_write"
+        | "kor_wasm_fd_write"
+        | "kor_wasm_fd_read"
+        | "kor_wasm_panic_write" => ExternKind::Stub,
         "pal_wasm_exit" | "pal_wasm_trap" => ExternKind::TrapAt,
         // Implemented as zero-returning runtime shims in this backend.
         "kor_rt_diag_emit"
@@ -956,6 +963,29 @@ impl<'a> Ctx<'a> {
                 misc(&mut self.code, 11, &[0]); // memory.fill dst val len
                 return Ok(false);
             }
+            ExternKind::IntrinWasmMemorySize => {
+                self.code.push(0x3f);
+                self.code.push(0x00); // memory.size 0 -> i32 pages
+                self.code.push(0xad); // i64.extend_i32_u -> KOR usize
+                if let Some(first) = results.first() {
+                    self.set_comp(*first, 0)?;
+                }
+                return Ok(false);
+            }
+            ExternKind::IntrinWasmMemoryGrow => {
+                let Some(delta) = args.first() else {
+                    return Err(unsupported_op("memory.grow intrinsic missing delta"));
+                };
+                self.push_scalar(*delta)?;
+                self.code.push(0xa7); // i32.wrap_i64
+                self.code.push(0x40);
+                self.code.push(0x00); // memory.grow 0 -> i32 pages or -1
+                self.code.push(0xac); // i64.extend_i32_s -> KOR isize
+                if let Some(first) = results.first() {
+                    self.set_comp(*first, 0)?;
+                }
+                return Ok(false);
+            }
             _ => {}
         }
         let func_index = self
@@ -1312,7 +1342,9 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             | ExternKind::TrapIf
             | ExternKind::IntrinMemCopy
             | ExternKind::IntrinMemMove
-            | ExternKind::IntrinMemSet => u32::MAX,
+            | ExternKind::IntrinMemSet
+            | ExternKind::IntrinWasmMemorySize
+            | ExternKind::IntrinWasmMemoryGrow => u32::MAX,
             ExternKind::Stub => {
                 let f = next_stub;
                 next_stub += 1;

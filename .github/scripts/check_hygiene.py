@@ -79,17 +79,88 @@ def main() -> None:
     if extern_count != 0:
         fail("kor1/sys/rt.kr must declare zero runtime externs:\n" + "\n".join(bare))
 
-    # 2b. Every OS ABI extern in a PAL file carries an explicit trust table.
+    # 2b. Every OS ABI extern in a PAL file carries an explicit trust table;
+    # externs are counted per PAL file (portable vs each target PAL).
     pal_files = sorted((KOR1 / "sys").glob("pal*.kr"))
+    pal_extern_counts: dict[str, int] = {}
+    read_only_funcs = {"cwd", "fileSize", "fileRead", "isDir", "listDir"}
+    write_only_funcs = {"fileWrite", "mkdirAll", "rename", "remove"}
+    legacy_pal_exports = {
+        "listKrFiles",
+        "palFree",
+        "mutexNew",
+        "mutexFree",
+        "fs_list_dir",
+        "fs_rename",
+        "fs_remove",
+        "fileReadInto",
+        "hwThreads",
+        "envGet",
+    }
     for pal in pal_files:
-        pal_lines = pal.read_text(encoding="utf-8").splitlines()
+        pal_text = pal.read_text(encoding="utf-8")
+        pal_lines = pal_text.splitlines()
+        externs = 0
         for number, line in enumerate(pal_lines, 1):
+            code = line.split("//", 1)[0]
             if 'extern "C"' in line:
+                externs += 1
                 if 'export raw extern "C"' in line or "@trust_effects(" not in line:
                     fail(
                         "bare extern declaration in PAL: "
                         f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
                     )
+            export_match = re.search(r"export\s+(?:pure\s+)?func\s+(\w+)\s*\(", code)
+            if export_match:
+                fname = export_match.group(1)
+                if fname in legacy_pal_exports:
+                    fail(
+                        "legacy PAL export (contract supersedes it): "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+                uses_match = re.search(r"uses\s*\{([^}]*)\}", code)
+                effects = uses_match.group(1) if uses_match else ""
+                if fname in read_only_funcs and "Fs.Write" in effects:
+                    fail(
+                        "read-only PAL entry point must not carry Fs.Write: "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+                if fname in write_only_funcs and "Fs.Read" in effects:
+                    fail(
+                        "write-only PAL entry point must not carry Fs.Read: "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+                if fname == "hostName" and uses_match:
+                    fail(
+                        "hostName must stay pure (no effect ceiling): "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+        pal_extern_counts[pal.name] = externs
+        # Direct target PALs must not grow stdio/ANSI file paths back.
+        if pal.name in ("pal_linux.kr", "pal_windows.kr"):
+            for number, line in enumerate(pal_lines, 1):
+                code = line.split("//", 1)[0]
+                if re.search(r"\b(fopen|fclose|fread|fwrite|fseek|ftell)\b", code):
+                    fail(
+                        "stdio file API banned in direct target PAL "
+                        "(fd/handle based I/O only): "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+                if re.search(
+                    r"\b(GetEnvironmentVariableA|GetCurrentDirectoryA|GetFileAttributesA|"
+                    r"CreateDirectoryA|DeleteFileA|RemoveDirectoryA|MoveFileExA|"
+                    r"FindFirstFileA|FindNextFileA|CreateFileA)\b",
+                    code,
+                ):
+                    fail(
+                        "ANSI *A API banned in Windows PAL (UTF-16 *W only): "
+                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
+                    )
+    # The writable-state string sentinel is banned tree-wide: PAL state
+    # lives in real `private static mut` storage now.
+    for path in kr_files:
+        if "__kor_pal_state_v1__" in path.read_text(encoding="utf-8"):
+            fail(f"PAL state string sentinel banned: {path.relative_to(ROOT)}")
 
     # 2c. Core modules must not import runtime/platform/std layers.
     core_import = re.compile(
@@ -146,10 +217,13 @@ def main() -> None:
         if split_lines > 1400:
             fail(f"kor1/syntax/{split_name} exceeds 1400 lines: {split_lines}")
 
+    pal_summary = ",".join(
+        f"{name}:{pal_extern_counts[name]}" for name in sorted(pal_extern_counts)
+    )
     print(
         "KOR1_SOURCE_HYGIENE_OK "
         f"files={len(kr_files)} rt_externs={extern_count} "
-        f"largest={largest[0]}:{largest[1]}"
+        f"largest={largest[0]}:{largest[1]} pal_externs={pal_summary}"
     )
 
 

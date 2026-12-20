@@ -17,10 +17,11 @@ pub(super) fn stack_slot(ctx: &mut NodeCheckCtx<'_>, elem_ty: KirTypeId) {
 
 pub(super) fn global_data_addr(ctx: &mut NodeCheckCtx<'_>, delta: KirDeltaId) {
     let omega = ctx.omega;
-    if omega.deltas.get(delta).is_none() {
+    let Some(delta_rec) = omega.deltas.get(delta) else {
         ctx.fail("unknown GlobalDataAddr delta");
         return;
-    }
+    };
+    let mutable = delta_rec.writable;
     let Ok(u8_ty) = omega
         .types
         .iter()
@@ -33,10 +34,14 @@ pub(super) fn global_data_addr(ctx: &mut NodeCheckCtx<'_>, delta: KirDeltaId) {
     };
     let expected = KirType::Ptr {
         pointee: u8_ty,
-        mutable: false,
+        mutable,
     };
     if !ctx.result_matches_kind(|ty| ty == &expected) {
-        ctx.fail("GlobalDataAddr must produce ptr.ro<u8>");
+        if mutable {
+            ctx.fail("GlobalDataAddr must produce ptr<u8> for a writable delta");
+        } else {
+            ctx.fail("GlobalDataAddr must produce ptr.ro<u8>");
+        }
     }
 }
 

@@ -395,6 +395,39 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("FindFirstFileA", jit_find_first as *const () as *const u8);
     builder.symbol("FindNextFileA", jit_find_next as *const () as *const u8);
     builder.symbol("FindClose", jit_find_close as *const () as *const u8);
+    builder.symbol("GetLastError", jit_get_last_error as *const () as *const u8);
+    builder.symbol("CreateFileW", jit_create_file_w as *const () as *const u8);
+    builder.symbol(
+        "GetFileSizeEx",
+        jit_get_file_size_ex as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetEnvironmentVariableW",
+        jit_win_env_get_w as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetCurrentDirectoryW",
+        jit_win_cwd_w as *const () as *const u8,
+    );
+    builder.symbol(
+        "GetFileAttributesW",
+        jit_win_attrs_w as *const () as *const u8,
+    );
+    builder.symbol(
+        "CreateDirectoryW",
+        jit_win_create_dir_w as *const () as *const u8,
+    );
+    builder.symbol(
+        "DeleteFileW",
+        jit_win_delete_file_w as *const () as *const u8,
+    );
+    builder.symbol(
+        "RemoveDirectoryW",
+        jit_win_remove_dir_w as *const () as *const u8,
+    );
+    builder.symbol("MoveFileExW", jit_win_move_file_w as *const () as *const u8);
+    builder.symbol("FindFirstFileW", jit_find_first_w as *const () as *const u8);
+    builder.symbol("FindNextFileW", jit_find_next_w as *const () as *const u8);
     builder.symbol("fopen", jit_fopen as *const () as *const u8);
     builder.symbol("fclose", jit_fclose as *const () as *const u8);
     builder.symbol("fread", jit_fread as *const () as *const u8);
@@ -443,6 +476,16 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("unlink", jit_unlink as *const () as *const u8);
     builder.symbol("rmdir", jit_rmdir as *const () as *const u8);
     builder.symbol("rename", jit_rename as *const () as *const u8);
+    builder.symbol("open", jit_open as *const () as *const u8);
+    builder.symbol("close", jit_close as *const () as *const u8);
+    builder.symbol("fstat", jit_fstat as *const () as *const u8);
+    builder.symbol("stat", jit_stat as *const () as *const u8);
+    builder.symbol(
+        "__errno_location",
+        jit_errno_location as *const () as *const u8,
+    );
+    builder.symbol("pthread_once", jit_pthread_once as *const () as *const u8);
+    builder.symbol("renameat", jit_renameat as *const () as *const u8);
     builder.symbol("mkdir", jit_mkdir as *const () as *const u8);
     builder.symbol("getcwd", jit_getcwd as *const () as *const u8);
     builder.symbol("opendir", jit_opendir as *const () as *const u8);
@@ -1310,7 +1353,7 @@ unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> 
     let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
     let name = String::from_utf8_lossy(bytes);
     match std::env::var_os(name.as_ref()) {
-        Some(value) if !value.is_empty() && value != "0" => 1,
+        Some(_) => 1,
         _ => 0,
     }
 }
@@ -2013,7 +2056,7 @@ fn jit_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
         return 0;
     };
     match std::env::var_os(name) {
-        Some(value) if !value.is_empty() && value != "0" => 1,
+        Some(_) => 1,
         _ => 0,
     }
 }
@@ -2390,6 +2433,9 @@ fn jit_win_close(handle: *mut u8) -> i32 {
     if handle.is_null() {
         return 0;
     }
+    if jit_wfile_take(handle as usize) {
+        return 1;
+    }
     // SAFETY: handle is a single Box<JitThread> allocation.
     let mut thread = unsafe { Box::from_raw(handle as *mut JitThread) };
     if let Some(join) = thread.handle.take() {
@@ -2415,6 +2461,16 @@ fn jit_write_file(
     ov: *const u8,
 ) -> i32 {
     let _ = ov;
+    if handle as usize >= 0x1000 {
+        let Some(bytes) = jit_raw_bytes(buf, n as usize) else {
+            return 0;
+        };
+        return if jit_wfile_write(handle as usize, bytes, written) {
+            1
+        } else {
+            0
+        };
+    }
     let fd = if handle as usize == 0x12 { 2 } else { 1 };
     let rc = jit_write_fd(fd, buf, n as usize);
     if rc < 0 {
@@ -2428,9 +2484,16 @@ fn jit_write_file(
 }
 
 fn jit_read_file(handle: *mut u8, buf: *mut u8, n: u32, got: *mut u32, ov: *const u8) -> i32 {
-    let _ = (handle, ov);
+    let _ = ov;
     if buf.is_null() {
         return 0;
+    }
+    if handle as usize >= 0x1000 {
+        return if jit_wfile_read(handle as usize, buf, n as usize, got) {
+            1
+        } else {
+            0
+        };
     }
     // SAFETY: buf is writable for n bytes.
     let slice = unsafe { std::slice::from_raw_parts_mut(buf, n as usize) };
@@ -2550,6 +2613,368 @@ fn jit_win_move_file(src: *const u8, dst: *const u8, flags: u32) -> i32 {
     } else {
         0
     }
+}
+
+// --- Windows target-PAL *W shims -------------------------------------
+// The direct Windows PAL speaks UTF-16 to the OS; under the JIT these
+// shims translate at the boundary and share a small file-handle table
+// (ids start at 0x1000, clear of the std-handle sentinels 0x10..0x12).
+
+std::thread_local! {
+    static JIT_LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn jit_set_last_error(code: u32) {
+    JIT_LAST_ERROR.with(|cell| cell.set(code));
+}
+
+fn jit_set_last_error_io(error: &std::io::Error) {
+    use std::io::ErrorKind;
+    let code = error.raw_os_error().map_or_else(
+        || match error.kind() {
+            ErrorKind::NotFound => 2,
+            ErrorKind::PermissionDenied => 5,
+            ErrorKind::AlreadyExists => 183,
+            _ => 87,
+        },
+        |c| u32::try_from(c).unwrap_or(u32::MAX),
+    );
+    jit_set_last_error(code);
+}
+
+fn jit_get_last_error() -> u32 {
+    JIT_LAST_ERROR.with(|cell| cell.get())
+}
+
+fn jit_wide_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut i = 0usize;
+    loop {
+        // SAFETY: ptr is a NUL-terminated UTF-16 string from the caller.
+        let u = unsafe { *ptr.add(i) };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        i += 1;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn jit_wide_write(buf: *mut u16, units: &[u16]) {
+    // SAFETY: caller guarantees buf capacity for units.len() + NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+        *buf.add(units.len()) = 0;
+    }
+}
+
+static JIT_WFILE_MAP: OnceLock<Mutex<std::collections::HashMap<usize, std::fs::File>>> =
+    OnceLock::new();
+static JIT_WFILE_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
+
+fn jit_wfile_map() -> &'static Mutex<std::collections::HashMap<usize, std::fs::File>> {
+    JIT_WFILE_MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn jit_wfile_insert(file: std::fs::File) -> usize {
+    let id = JIT_WFILE_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut map) = jit_wfile_map().lock() {
+        map.insert(id, file);
+    }
+    id
+}
+
+fn jit_wfile_take(id: usize) -> bool {
+    match jit_wfile_map().lock() {
+        Ok(mut map) => map.remove(&id).is_some(),
+        Err(_) => false,
+    }
+}
+
+fn jit_wfile_write(id: usize, bytes: &[u8], written: *mut u32) -> bool {
+    let Ok(mut map) = jit_wfile_map().lock() else {
+        return false;
+    };
+    let Some(file) = map.get_mut(&id) else {
+        return false;
+    };
+    match std::io::Write::write_all(file, bytes) {
+        Ok(()) => {
+            if !written.is_null() {
+                // SAFETY: written is writable for one u32.
+                unsafe { *written = u32::try_from(bytes.len()).unwrap_or(u32::MAX) };
+            }
+            true
+        }
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            false
+        }
+    }
+}
+
+fn jit_wfile_read(id: usize, buf: *mut u8, n: usize, got: *mut u32) -> bool {
+    let Ok(mut map) = jit_wfile_map().lock() else {
+        return false;
+    };
+    let Some(file) = map.get_mut(&id) else {
+        return false;
+    };
+    // SAFETY: buf is writable for n bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+    match std::io::Read::read(file, slice) {
+        Ok(count) => {
+            if !got.is_null() {
+                // SAFETY: got is writable for one u32.
+                unsafe { *got = u32::try_from(count).unwrap_or(u32::MAX) };
+            }
+            true
+        }
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            false
+        }
+    }
+}
+
+fn jit_create_file_w(
+    name: *const u16,
+    access: u32,
+    _share: u32,
+    _sec: *const u8,
+    creation: u32,
+    _flags: u32,
+    _template: *const u8,
+) -> *mut u8 {
+    let invalid = usize::MAX as *mut u8;
+    let Some(path) = jit_wide_string(name) else {
+        jit_set_last_error(87);
+        return invalid;
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(access & GENERIC_READ != 0)
+        .write(access & GENERIC_WRITE != 0);
+    match creation {
+        2 => {
+            opts.create(true).truncate(true);
+        }
+        4 => {
+            opts.create(true);
+        }
+        5 => {
+            opts.truncate(true);
+        }
+        _ => {}
+    }
+    match opts.open(&path) {
+        Ok(file) => jit_wfile_insert(file) as *mut u8,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            invalid
+        }
+    }
+}
+
+fn jit_get_file_size_ex(handle: *mut u8, out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(map) = jit_wfile_map().lock() else {
+        return 0;
+    };
+    let Some(file) = map.get(&(handle as usize)) else {
+        jit_set_last_error(6);
+        return 0;
+    };
+    match file.metadata() {
+        Ok(meta) => {
+            // SAFETY: out is writable for one i64.
+            unsafe { *out = i64::try_from(meta.len()).unwrap_or(i64::MAX) };
+            1
+        }
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0
+        }
+    }
+}
+
+fn jit_win_env_get_w(name: *const u16, buf: *mut u16, size: u32) -> u32 {
+    let Some(name) = jit_wide_string(name) else {
+        return 0;
+    };
+    let Ok(value) = std::env::var(&name) else {
+        jit_set_last_error(203);
+        return 0;
+    };
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let need = units.len();
+    let cap = size as usize;
+    if buf.is_null() || cap == 0 {
+        return u32::try_from(need + 1).unwrap_or(u32::MAX);
+    }
+    let copy = need.min(cap.saturating_sub(1));
+    jit_wide_write(buf, &units[..copy]);
+    if cap < need + 1 {
+        u32::try_from(need + 1).unwrap_or(u32::MAX)
+    } else {
+        u32::try_from(copy).unwrap_or(u32::MAX)
+    }
+}
+
+fn jit_win_cwd_w(size: u32, buf: *mut u16) -> u32 {
+    let Ok(cwd) = std::env::current_dir() else {
+        return 0;
+    };
+    let text = cwd.to_string_lossy().into_owned();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let need = units.len() + 1;
+    let cap = size as usize;
+    if buf.is_null() || cap == 0 {
+        return u32::try_from(need).unwrap_or(u32::MAX);
+    }
+    if cap < need {
+        return u32::try_from(need).unwrap_or(u32::MAX);
+    }
+    jit_wide_write(buf, &units);
+    u32::try_from(units.len()).unwrap_or(u32::MAX)
+}
+
+fn jit_win_attrs_w(path: *const u16) -> u32 {
+    let Some(path) = jit_wide_string(path) else {
+        jit_set_last_error(87);
+        return 0xFFFF_FFFF;
+    };
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => 0x10,
+        Ok(_) => 0x80,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0xFFFF_FFFF
+        }
+    }
+}
+
+fn jit_win_create_dir_w(path: *const u16, _sec: *const u8) -> i32 {
+    let Some(path) = jit_wide_string(path) else {
+        return 0;
+    };
+    match std::fs::create_dir(&path) {
+        Ok(()) => 1,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0
+        }
+    }
+}
+
+fn jit_win_delete_file_w(path: *const u16) -> i32 {
+    let Some(path) = jit_wide_string(path) else {
+        return 0;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => 1,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0
+        }
+    }
+}
+
+fn jit_win_remove_dir_w(path: *const u16) -> i32 {
+    let Some(path) = jit_wide_string(path) else {
+        return 0;
+    };
+    match std::fs::remove_dir(&path) {
+        Ok(()) => 1,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0
+        }
+    }
+}
+
+fn jit_win_move_file_w(src: *const u16, dst: *const u16, _flags: u32) -> i32 {
+    let (Some(src), Some(dst)) = (jit_wide_string(src), jit_wide_string(dst)) else {
+        return 0;
+    };
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => 1,
+        Err(e) => {
+            jit_set_last_error_io(&e);
+            0
+        }
+    }
+}
+
+fn jit_fill_find_data_w(data: *mut u8, entry: &(String, bool)) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: caller passes a 1024-byte WIN32_FIND_DATAW buffer; the
+    // wide name field starts at byte offset 44 and holds 260 units.
+    unsafe {
+        std::ptr::write_bytes(data, 0, 1024);
+        let attr: u32 = if entry.1 { 0x10 } else { 0x80 };
+        (data as *mut u32).write(attr);
+        let units: Vec<u16> = entry.0.encode_utf16().take(259).collect();
+        let name_ptr = data.add(44) as *mut u16;
+        std::ptr::copy_nonoverlapping(units.as_ptr(), name_ptr, units.len());
+        *name_ptr.add(units.len()) = 0;
+    }
+}
+
+fn jit_find_first_w(pattern: *const u16, data: *mut u8) -> *mut u8 {
+    let Some(pattern) = jit_wide_string(pattern) else {
+        return std::ptr::null_mut();
+    };
+    let trimmed = pattern.trim_end_matches(['*', '?', '\\', '/']);
+    let dir_path = if trimmed.is_empty() {
+        ".".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(rd) = std::fs::read_dir(&dir_path) else {
+        jit_set_last_error(2);
+        return std::ptr::null_mut();
+    };
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if entries.is_empty() {
+        jit_set_last_error(2);
+        return std::ptr::null_mut();
+    }
+    let mut state = Box::new(JitFind { entries, idx: 0 });
+    jit_fill_find_data_w(data, &state.entries[0]);
+    state.idx = 1;
+    Box::into_raw(state) as *mut u8
+}
+
+fn jit_find_next_w(handle: *mut u8, data: *mut u8) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: handle is a live Box<JitFind> from jit_find_first_w.
+    let state = unsafe { &mut *(handle as *mut JitFind) };
+    if state.idx >= state.entries.len() {
+        jit_set_last_error(259);
+        return 0;
+    }
+    let entry = state.entries[state.idx].clone();
+    state.idx += 1;
+    jit_fill_find_data_w(data, &entry);
+    1
 }
 
 fn jit_win_system_info(out: *mut u8) {
@@ -2706,6 +3131,239 @@ fn jit_mkdir(path: *const u8, mode: u32) -> i32 {
     }
 }
 
+// --- Linux target-PAL fd shims ---------------------------------------
+// The direct Linux PAL speaks POSIX fds; under the JIT an fd table
+// (ids from 3) backs open/fstat/stat/read/write/close, and a
+// thread-local cell backs __errno_location.
+
+std::thread_local! {
+    static JIT_ERRNO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+fn jit_set_errno(code: i32) {
+    JIT_ERRNO.with(|cell| cell.set(code));
+}
+
+fn jit_set_errno_io(error: &std::io::Error) {
+    use std::io::ErrorKind;
+    let code = error.raw_os_error().unwrap_or_else(|| match error.kind() {
+        ErrorKind::NotFound => 2,
+        ErrorKind::PermissionDenied => 13,
+        ErrorKind::AlreadyExists => 17,
+        _ => 5,
+    });
+    jit_set_errno(code);
+}
+
+fn jit_errno_location() -> *mut i32 {
+    JIT_ERRNO.with(|cell| cell.as_ptr())
+}
+
+static JIT_FD_MAP: OnceLock<Mutex<std::collections::HashMap<i32, std::fs::File>>> = OnceLock::new();
+static JIT_FD_NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
+
+fn jit_fd_map() -> &'static Mutex<std::collections::HashMap<i32, std::fs::File>> {
+    JIT_FD_MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn jit_open(path: *const u8, flags: i32, _mode: i32) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        jit_set_errno(22);
+        return -1;
+    };
+    const O_ACCMODE: i32 = 0x3;
+    const O_CREAT: i32 = 0x40;
+    const O_EXCL: i32 = 0x80;
+    const O_TRUNC: i32 = 0x200;
+    const O_APPEND: i32 = 0x400;
+    let acc = flags & O_ACCMODE;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(acc == 0 || acc == 2).write(acc == 1 || acc == 2);
+    if flags & O_CREAT != 0 {
+        if flags & O_EXCL != 0 {
+            opts.create_new(true);
+        } else {
+            opts.create(true);
+        }
+    }
+    if flags & O_TRUNC != 0 {
+        opts.truncate(true);
+    }
+    if flags & O_APPEND != 0 {
+        opts.append(true);
+    }
+    match opts.open(&path) {
+        Ok(file) => {
+            let fd = JIT_FD_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut map) = jit_fd_map().lock() {
+                map.insert(fd, file);
+            }
+            fd
+        }
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+fn jit_close(fd: i32) -> i32 {
+    match jit_fd_map().lock() {
+        Ok(mut map) => {
+            if map.remove(&fd).is_some() {
+                0
+            } else {
+                jit_set_errno(9);
+                -1
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+fn jit_fd_write(fd: i32, bytes: &[u8]) -> isize {
+    let Ok(mut map) = jit_fd_map().lock() else {
+        return -1;
+    };
+    let Some(file) = map.get_mut(&fd) else {
+        jit_set_errno(9);
+        return -1;
+    };
+    match std::io::Write::write(file, bytes) {
+        Ok(n) => isize::try_from(n).unwrap_or(isize::MAX),
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+fn jit_fd_read(fd: i32, ptr: *mut u8, count: usize) -> isize {
+    if ptr.is_null() {
+        return -1;
+    }
+    let Ok(mut map) = jit_fd_map().lock() else {
+        return -1;
+    };
+    let Some(file) = map.get_mut(&fd) else {
+        jit_set_errno(9);
+        return -1;
+    };
+    // SAFETY: ptr is writable for count bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count) };
+    match std::io::Read::read(file, slice) {
+        Ok(n) => isize::try_from(n).unwrap_or(isize::MAX),
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+fn jit_fill_stat(buf: *mut u8, meta: &std::fs::Metadata) {
+    if buf.is_null() {
+        return;
+    }
+    let mode: u32 = if meta.is_dir() {
+        0x4000 | 0o755
+    } else if meta.is_file() {
+        0x8000 | 0o644
+    } else {
+        0xA000 | 0o777
+    };
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    // SAFETY: caller provides a 256-byte zeroed stat buffer; st_mode
+    // lives at offset 24 and st_size at offset 48 (x86_64 glibc).
+    unsafe {
+        std::ptr::write_bytes(buf, 0, 256);
+        (buf.add(24) as *mut u32).write(mode);
+        (buf.add(48) as *mut i64).write(size);
+    }
+}
+
+fn jit_fstat(fd: i32, buf: *mut u8) -> i32 {
+    let Ok(map) = jit_fd_map().lock() else {
+        return -1;
+    };
+    let Some(file) = map.get(&fd) else {
+        jit_set_errno(9);
+        return -1;
+    };
+    match file.metadata() {
+        Ok(meta) => {
+            jit_fill_stat(buf, &meta);
+            0
+        }
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+fn jit_stat(path: *const u8, buf: *mut u8) -> i32 {
+    let Some(path) = jit_cstr_string(path) else {
+        jit_set_errno(22);
+        return -1;
+    };
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            jit_fill_stat(buf, &meta);
+            0
+        }
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+fn jit_renameat(from_fd: i32, old_path: *const u8, to_fd: i32, new_path: *const u8) -> i32 {
+    const AT_FDCWD: i32 = -100;
+    if from_fd != AT_FDCWD || to_fd != AT_FDCWD {
+        jit_set_errno(38);
+        return -1;
+    }
+    let (Some(src), Some(dst)) = (jit_cstr_string(old_path), jit_cstr_string(new_path)) else {
+        jit_set_errno(22);
+        return -1;
+    };
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => 0,
+        Err(e) => {
+            jit_set_errno_io(&e);
+            -1
+        }
+    }
+}
+
+static JIT_ONCE_DONE: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+
+fn jit_pthread_once(once: *mut u64, init: *const u8) -> i32 {
+    if once.is_null() || init.is_null() {
+        return -1;
+    }
+    let done_set = JIT_ONCE_DONE.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let key = once as usize;
+    {
+        let Ok(mut done) = done_set.lock() else {
+            return -1;
+        };
+        if done.contains(&key) {
+            return 0;
+        }
+        // SAFETY: init is a plain void(void) callback (the KOR TLS key
+        // initializer); calling it while holding the lock matches
+        // pthread_once's run-exactly-once contract for this shim.
+        let init_fn: extern "C" fn() = unsafe { std::mem::transmute(init) };
+        init_fn();
+        done.insert(key);
+    }
+    // SAFETY: once points to writable pthread_once_t storage.
+    unsafe { *once = 1 };
+    0
+}
+
 unsafe extern "C" fn jit_pal_alloc(bytes: usize, align: usize) -> *mut u8 {
     unsafe { kor_rt_alloc(bytes, align) }
 }
@@ -2860,6 +3518,12 @@ unsafe extern "C" fn jit_unix_free(ptr: *mut u8) {
     jit_aligned_free(ptr);
 }
 extern "C" fn jit_unix_write(fd: i32, ptr: *const u8, count: usize) -> isize {
+    if fd >= 3 {
+        if let Some(bytes) = jit_raw_bytes(ptr, count) {
+            return jit_fd_write(fd, bytes);
+        }
+        return -1;
+    }
     if jit_write_fd(fd, ptr, count) == 0 {
         isize::try_from(count).unwrap_or(isize::MAX)
     } else {
@@ -2867,6 +3531,9 @@ extern "C" fn jit_unix_write(fd: i32, ptr: *const u8, count: usize) -> isize {
     }
 }
 extern "C" fn jit_unix_read(fd: i32, ptr: *mut u8, count: usize) -> isize {
+    if fd >= 3 {
+        return jit_fd_read(fd, ptr, count);
+    }
     jit_read_fd(fd, ptr, count) as isize
 }
 extern "C" fn jit_unix_exit(code: i32) -> ! {
@@ -3667,7 +4334,7 @@ pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32
     let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
     let name = String::from_utf8_lossy(bytes);
     match std::env::var_os(name.as_ref()) {
-        Some(value) if !value.is_empty() && value != "0" => 1,
+        Some(_) => 1,
         _ => 0,
     }
 }

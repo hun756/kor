@@ -564,7 +564,8 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
         "envCopy must take an inout output slice"
     );
     assert!(
-        rt.contains("ptrDangling<u8>()"),
-        "envCopy empty-buffer path must pass ptrDangling<u8>()"
+        rt.contains("tryEnvCopy(name, inout out)"),
+        "envCopy must delegate to the PAL envRead path (empty buffers \
+         surface as BufferTooSmall -> -2 via the PalErr channel)"
     );
 }

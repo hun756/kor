@@ -1,0 +1,140 @@
+module app.fs_walk
+
+import std.list { List }
+import std.string { String }
+import sys.pal {
+    alloc,
+    dealloc,
+    envIsSet,
+    envRead,
+    isDir,
+    listDir,
+    realloc
+}
+import sys.pal.contract { PalErr }
+
+/// CLI flag truthiness: the variable is present and its value is
+/// neither empty nor "0". (Presence-only checks belong to sys.pal.)
+export func envIsTruthy(name: u8[]): bool uses { Env } {
+    if !envIsSet(name) {
+        return false
+    }
+    let one: u8[1] = [0; 1]
+    let view = one[0..1]
+    let failed = false
+    let tooSmall = false
+    const n = envRead(name, inout view) catch (e) => {
+        failed = true
+        tooSmall = e == PalErr.BufferTooSmall
+        0
+    }
+    if failed {
+        return tooSmall
+    }
+    if n == 0 {
+        return false
+    }
+    return view[0] != b'0'
+}
+
+func endsWithKr(s: u8[]): bool {
+    const n = s.len
+    return n >= 3 && s[n - 3] == b'.' && s[n - 2] == b'k' && s[n - 1] == b'r'
+}
+
+func joinNormalizedPath(dir: u8[], entry: u8[]): String uses { Alloc.Heap } {
+    let out = List<u8>.withCapacity(dir.len + entry.len + 1)
+    let i: usize = 0
+    while i < dir.len {
+        const b = dir[i]
+        out.push(if b == b'\\' { b'/' } else { b })
+        i += 1
+    }
+    if out.len() > 0 && out.asSlice()[out.len() - 1] != b'/' {
+        out.push(b'/')
+    }
+    let j: usize = 0
+    while j < entry.len {
+        out.push(entry[j])
+        j += 1
+    }
+    let s = String.fromStr(out.asSlice())
+    (move out).free()
+    return s
+}
+
+/// Iterative (non-recursive) `.kr` file walk over the PAL directory
+/// listing. Compiler-specific `.kr` filtering lives here in the app
+/// layer, not in the OS PAL.
+export func listKrFiles(root: u8[]): List<String> ! PalErr uses { Alloc.Heap, Fs.Read } {
+    const rootIsDir = try isDir(root)
+    if !rootIsDir {
+        throw PalErr.NotFound
+    }
+    let results = List<String>.new()
+    let pending = List<String>.new()
+    pending.push(String.fromStr(root))
+    let cap: usize = 4096
+    let bufPtr: u8* = raw { ptrNull<u8>() }
+    if const got = alloc(cap, 1) {
+        bufPtr = got
+    } else {
+        throw PalErr.OutOfMemory
+    }
+
+    while !pending.isEmpty() {
+        const curOpt = pending.pop()
+        if const cur = curOpt {
+            const dirBytes = cur.asStr()
+            let listingLen: usize = 0
+            loop {
+                let view = raw { ptrSlice<u8>(bufPtr, cap) }
+                let failed = false
+                let err: PalErr = PalErr.Io
+                const n = listDir(dirBytes, inout view) catch (e) => {
+                    failed = true
+                    err = e
+                    0.toUsize()
+                }
+                if failed {
+                    if err == PalErr.BufferTooSmall {
+                        if const bigger = realloc(bufPtr, cap, cap * 2, 1) {
+                            bufPtr = bigger
+                            cap *= 2
+                            continue
+                        }
+                        throw PalErr.OutOfMemory
+                    }
+                    throw err
+                }
+                listingLen = n
+                break
+            }
+            let entries = raw { ptrSlice<u8>(bufPtr, listingLen) }
+            let start: usize = 0
+            let i: usize = 0
+            while i < entries.len {
+                if entries[i] == 10 {
+                    let name = entries[start..i]
+                    if name.len > 0 {
+                        let full = joinNormalizedPath(dirBytes, name)
+                        const fullIsDir = isDir(full.asStr()) catch false
+                        if fullIsDir {
+                            pending.push(move full)
+                        } else if endsWithKr(full.asStr()) {
+                            results.push(move full)
+                        } else {
+                            (move full).free()
+                        }
+                    }
+                    start = i + 1
+                }
+                i += 1
+            }
+            (move cur).free()
+        }
+    }
+    dealloc(bufPtr, cap, 1)
+    (move pending).free()
+    return move results
+}

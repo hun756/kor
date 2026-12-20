@@ -1,17 +1,19 @@
 module sys.sync
 
+import core.intrinsics { trap }
 import sys.pal {
     alloc,
     realloc,
-    palFree,
-    mutexNew,
+    dealloc,
+    mutexCreate,
     mutexLock,
     mutexUnlock,
-    mutexFree,
+    mutexDestroy,
     threadJoin,
     threadYield,
-    hwThreads
+    cpuCount
 }
+import sys.pal.contract { PalHandle }
 
 // Sprint 33 (RFC-0007): native synchronisation surface. Atomic<T>
 // methods and Thread.spawn are intercepted by kir lowering
@@ -90,15 +92,19 @@ export class Mutex<T, Rank> {
     private value: T
 
     export static func new(v: T): Mutex<T, Rank> uses { Alloc.Heap } {
-        return Mutex<T, Rank> { handle: raw {
-                mutexNew()
-            }, value: v }
+        let createFailed = false
+        const h = mutexCreate() catch (e) => {
+            createFailed = true
+            PalHandle.invalid()
+        }
+        if createFailed {
+            trap()
+        }
+        return Mutex<T, Rank> { handle: h.rawId, value: v }
     }
 
     destroy {
-        raw {
-            mutexFree(this.handle)
-        }
+        mutexDestroy(PalHandle { rawId: this.handle })
     }
 }
 
@@ -106,9 +112,7 @@ export linear class JoinHandle {
     private rawHandle: u64
 
     export move func join(): bool {
-        const ok = raw {
-            threadJoin(this.rawHandle)
-        } == 0
+        const ok = (threadJoin(PalHandle { rawId: this.rawHandle }) catch -1) == 0
         consume(move this)
         return ok
     }
@@ -121,16 +125,12 @@ export class Thread {
         return JoinHandle { rawHandle: 0 }
     }
 
-    export static func yieldNow() uses { Spawn } {
-        raw {
-            threadYield()
-        }
+    export static func yieldNow() uses { Suspend } {
+        threadYield()
     }
 
-    export static func hardwareConcurrency(): usize uses { Spawn } {
-        return raw {
-            hwThreads()
-        }
+    export static func hardwareConcurrency(): usize uses { Env } {
+        return cpuCount().toUsize()
     }
 }
 
@@ -190,8 +190,11 @@ export class TaskScope {
         }
         this.handleCount = 0
         this.handleCap = 0
-        let cellRaw = raw {
-            alloc(CELL_BYTES, alignOf<u64>())
+        let cellRaw: u8* = raw { ptrNull<u8>() }
+        if const got = alloc(CELL_BYTES, alignOf<u64>()) {
+            cellRaw = got
+        } else {
+            trap()
         }
         this.cancelledCell = raw {
             ptrCast<u64>(cellRaw)
@@ -214,16 +217,19 @@ export class TaskScope {
             } else {
                 this.handleCap * 2
             }
-            let nextPtr = raw {
-                const rawNew = realloc(
-                    ptrCast<u8>(this.handles),
-                    this.handleCap * sizeOf<u64>(),
-                    newCap * sizeOf<u64>(),
-                    alignOf<u64>()
-                )
-                ptrCast<u64>(rawNew)
+            let fresh = realloc(
+                raw { ptrCast<u8>(this.handles) },
+                this.handleCap * sizeOf<u64>(),
+                newCap * sizeOf<u64>(),
+                alignOf<u64>()
+            )
+            if const rawNew = fresh {
+                this.handles = raw {
+                    ptrCast<u64>(rawNew)
+                }
+            } else {
+                trap()
             }
-            this.handles = nextPtr
             this.handleCap = newCap
         }
         raw {
@@ -253,9 +259,7 @@ export class TaskScope {
             let h = raw {
                 ptrRead(ptrAdd(this.handles, i))
             }
-            const rc = raw {
-                threadJoin(h)
-            }
+            const rc = threadJoin(PalHandle { rawId: h }) catch -1
             if rc == 0 {
                 joined += 1
             }
@@ -266,25 +270,21 @@ export class TaskScope {
 
     destroy {
         if this.handleCap > 0 {
-            raw {
-                palFree(
-                    ptrCast<u8>(this.handles),
-                    this.handleCap * sizeOf<u64>(),
-                    alignOf<u64>()
-                )
-            }
+            dealloc(
+                raw { ptrCast<u8>(this.handles) },
+                this.handleCap * sizeOf<u64>(),
+                alignOf<u64>()
+            )
         }
         let nullCell = raw {
             ptrNull<u64>()
         }
         if this.cancelledCell != nullCell {
-            raw {
-                palFree(
-                    ptrCast<u8>(this.cancelledCell),
-                    CELL_BYTES,
-                    alignOf<u64>()
-                )
-            }
+            dealloc(
+                raw { ptrCast<u8>(this.cancelledCell) },
+                CELL_BYTES,
+                alignOf<u64>()
+            )
         }
     }
 }
@@ -312,28 +312,32 @@ export class Channel<T> {
         } else {
             cap
         }
-        let rawPtr = raw {
-            alloc(wantCap * sizeOf<T>(), alignOf<T>())
+        let bufRaw: u8* = raw { ptrNull<u8>() }
+        if const got = alloc(wantCap * sizeOf<T>(), alignOf<T>()) {
+            bufRaw = got
+        } else {
+            trap()
         }
         let buf = raw {
-            ptrCast<T>(rawPtr)
+            ptrCast<T>(bufRaw)
         }
-        let mtx = raw {
-            mutexNew()
+        let mtxFailed = false
+        const mtx = mutexCreate() catch (e) => {
+            mtxFailed = true
+            PalHandle.invalid()
         }
-        return Channel<T> { lockHandle: mtx, buf, head: 0, count: 0, cap: wantCap, closedFlag: false }
+        if mtxFailed {
+            trap()
+        }
+        return Channel<T> { lockHandle: mtx.rawId, buf, head: 0, count: 0, cap: wantCap, closedFlag: false }
     }
 
-    func acquire() {
-        raw {
-            mutexLock(this.lockHandle)
-        }
+    func acquire() uses { Suspend } {
+        mutexLock(PalHandle { rawId: this.lockHandle })
     }
 
     func release() {
-        raw {
-            mutexUnlock(this.lockHandle)
-        }
+        mutexUnlock(PalHandle { rawId: this.lockHandle })
     }
 
     export inout func trySend(v: T): bool {
@@ -363,7 +367,7 @@ export class Channel<T> {
         return true
     }
 
-    export inout func send(v: T) uses { Spawn } {
+    export inout func send(v: T) uses { Spawn, Suspend } {
         loop {
             if this.trySend(v) {
                 return
@@ -393,7 +397,7 @@ export class Channel<T> {
         return v
     }
 
-    export inout func recv(): T?uses { Spawn } {
+    export inout func recv(): T?uses { Spawn, Suspend } {
         loop {
             if const got = this.tryRecv() {
                 return got
@@ -428,17 +432,13 @@ export class Channel<T> {
     export func capacity(): usize => this.cap
 
     destroy {
-        raw {
-            mutexFree(this.lockHandle)
-        }
+        mutexDestroy(PalHandle { rawId: this.lockHandle })
         if this.cap > 0 {
-            raw {
-                palFree(
-                    ptrCast<u8>(this.buf),
-                    this.cap * sizeOf<T>(),
-                    alignOf<T>()
-                )
-            }
+            dealloc(
+                raw { ptrCast<u8>(this.buf) },
+                this.cap * sizeOf<T>(),
+                alignOf<T>()
+            )
         }
     }
 }

@@ -1,19 +1,24 @@
 module sys.fs
 
+import core.intrinsics { trap }
 import sys.pal {
     Str,
     alloc,
-    palFree,
+    dealloc,
     fileSize,
-    fileReadInto,
+    fileRead,
     fileWrite,
     isDir as palIsDir,
-    mkdirAll,
-    listKrFiles as palListKrFiles
+    mkdirAll
 }
+import sys.pal.contract { PalErr }
 
-export func makeDirs(path: Str): bool uses { Fs.Read, Fs.Write } {
-    return mkdirAll(path.ptr, path.len) == 1
+export func makeDirs(path: Str): bool uses { Fs.Write } {
+    let failed = false
+    mkdirAll(path) catch (e) => {
+        failed = true
+    }
+    return !failed
 }
 
 export enum FsErr: u8 {
@@ -32,8 +37,11 @@ export linear class ByteBuf {
             }
             return ByteBuf { ptr: empty, len: 0, cap: 0 }
         }
-        const ptr = alloc(len, 1)
-        return ByteBuf { ptr, len, cap: len }
+        if const got = alloc(len, 1) {
+            return ByteBuf { ptr: got, len, cap: len }
+        }
+        trap()
+        return ByteBuf { ptr: raw { ptrNull<u8>() }, len: 0, cap: 0 }
     }
     export func len(): usize => this.len
     export func asSlice(): Str => raw {
@@ -42,67 +50,62 @@ export linear class ByteBuf {
     export func asMutPtr(): u8* => this.ptr
     export move func free() {
         if this.cap > 0 {
-            palFree(this.ptr, this.cap, 1)
+            dealloc(this.ptr, this.cap, 1)
         }
         consume(move this)
     }
 }
 
-export func fileExists(path: Str): bool uses { Fs.Read, Fs.Write } {
-    return fileSize(path.ptr, path.len) >= 0
+export func fileExists(path: Str): bool uses { Fs.Read } {
+    let failed = false
+    const size = fileSize(path) catch (e) => {
+        failed = true
+        0
+    }
+    const _ = size
+    return !failed
 }
 
-export func isDir(path: Str): bool uses { Fs.Read, Fs.Write } {
-    return palIsDir(path.ptr, path.len) == 1
+export func isDir(path: Str): bool uses { Fs.Read } {
+    const r = palIsDir(path) catch false
+    return r
 }
 
-// The sorted `.kr` paths under `dir`, newline-separated, or an empty buffer
-// when the path is not a directory.
-export func listKrFiles(dir: Str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read, Fs.Write } {
-    const need = palListKrFiles(dir.ptr, dir.len, raw { ptrNull<u8>() }, 0)
-    if need <= 0 {
-        return ByteBuf.withLen(0)
+export func readFile(path: Str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read } {
+    let size: u64 = 0
+    let failed = false
+    let notFound = false
+    size = fileSize(path) catch (e) => {
+        failed = true
+        notFound = e == PalErr.NotFound
+        0
     }
-    const buf = ByteBuf.withLen(need.toUsize())
-    errdefer {
-        (move buf).free()
-    }
-    const got = palListKrFiles(dir.ptr, dir.len, buf.asMutPtr(), need.toUsize())
-    if got < 0 {
+    if failed {
+        if notFound {
+            throw FsErr.NotFound
+        }
         throw FsErr.IoError
     }
-    return buf
-}
-
-export func readFile(path: Str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read, Fs.Write } {
-    const size = fileSize(path.ptr, path.len)
-    guard size != (-1).toI64() else {
-        throw FsErr.NotFound
-    }
-    guard size >= 0 else {
-        throw FsErr.IoError
-    }
-    const buf = ByteBuf.withLen(size.toUsize())
+    let buf = ByteBuf.withLen(size.toUsize())
     errdefer {
         (move buf).free()
     }
     if size > 0 {
-        const read = fileReadInto(
-            path.ptr,
-            path.len,
-            buf.asMutPtr(),
-            size.toUsize()
-        )
-        guard read >= 0 else {
+        let view = raw { ptrSlice<u8>(buf.asMutPtr(), size.toUsize()) }
+        let readFailed = false
+        const read = fileRead(path, inout view) catch (e) => {
+            readFailed = true
+            0.toUsize()
+        }
+        if readFailed {
             throw FsErr.IoError
         }
+        const _ = read
     }
     return buf
 }
 
-// The shim reports the byte count on success and a negative code on failure, so
-// `>= 0` also covers the zero-length write.
-export func writeFile(path: Str, data: u8[]): bool uses { Fs.Read, Fs.Write } {
-    const written = fileWrite(path.ptr, path.len, data.ptr, data.len)
-    return written >= 0
+export func writeFile(path: Str, data: u8[]): bool uses { Fs.Write } {
+    const written = fileWrite(path, data) catch 0.toUsize()
+    return written == data.len
 }

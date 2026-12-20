@@ -214,15 +214,14 @@ fn aot_binary_links_with_zero_rust_kor_rt_shim_symbols() {
     let src_path = dir.join("aot_link_probe.kr");
     let src = r#"module main
 
-import sys.pal { alloc, palFree }
+import sys.pal { alloc, dealloc }
 
 export func main(): i32 uses { Alloc.Heap } {
-    const p = raw { alloc(32, 16) }
-    if raw { ptrIsNull(p) } {
-        return 1
+    if const p = alloc(32, 16) {
+        dealloc(p, 32, 16)
+        return 42
     }
-    raw { palFree(p, 32, 16) }
-    return 42
+    return 1
 }
 "#;
     std::fs::write(&src_path, src).unwrap();
@@ -371,7 +370,7 @@ fn wasm32_flagship_sim_zero_kor_rt_imports_and_bit_exact_checksum() {
     let sim = root.join("examples/flagship_sim/sim.kr");
     let sim_src = std::fs::read_to_string(&sim).unwrap();
     assert!(
-        sim_src.contains("import sys.pal { alloc, palFree }"),
+        sim_src.contains("import sys.pal { alloc, dealloc }"),
         "flagship sim must obtain allocation from sys.pal, not the legacy rt shim"
     );
     assert!(
@@ -616,7 +615,7 @@ fn zero_kor_rt_externs_parser_decl_split_and_hygiene_verified() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=187 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=189 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 }

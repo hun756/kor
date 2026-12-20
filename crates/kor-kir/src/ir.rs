@@ -63,6 +63,10 @@ pub struct KirDelta {
     pub bytes: Vec<u8>,
     /// Required alignment of the data object in bytes (1 = default).
     pub align: u32,
+    /// Writable data object (`.data`/`.bss` static storage) instead of
+    /// read-only rodata. `GlobalDataAddr` must then yield a mutable
+    /// `ptr<u8>` and backends declare the object writable.
+    pub writable: bool,
     /// `(byte_offset, lambda)` relocations: a function address is written at
     /// `byte_offset` — the vtable shape consumed by `GlobalDataAddr` readers.
     pub relocs: Vec<(u32, KirLambdaId)>,

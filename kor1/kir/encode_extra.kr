@@ -11,6 +11,7 @@ import kir.encode {
     KBC_HEADER_SIZE,
     KBC_SECTION_ENTRY_SIZE,
     KBC_SECTION_RODATA_EXTENSIONS,
+    KBC_SECTION_WRITABLE_DELTAS,
     KBC_SECTION_CAP_MANIFEST,
     KBC_PROOF_CERTS_LEN,
     KBC_BODY_CAP_MIN,
@@ -34,7 +35,9 @@ import kir.encode_ops {
     putU8At,
     deltaHasExtensions,
     putU32At,
-    encodeDeltaExtensionsV3
+    encodeDeltaExtensionsV3,
+    writableDeltaCount,
+    encodeWritableDeltasV3
 }
 import kir.encode_kbc { encodeOmegaV3 }
 
@@ -77,11 +80,22 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     if hasExt {
         encodeDeltaExtensionsV3(inout ext, m)
     }
+    let writable = ByteBufWriter.withCapacity(m.deltaCount() * 4 + KBC_BODY_CAP_MIN)
+    defer {
+        (move writable).free()
+    }
+    const hasWritable = hasDeltas && writableDeltaCount(m) > 0
+    if hasWritable {
+        encodeWritableDeltasV3(inout writable, m)
+    }
     let sectionCount: usize = 3
     if hasDeltas {
         sectionCount += 1
     }
     if hasExt {
+        sectionCount += 1
+    }
+    if hasWritable {
         sectionCount += 1
     }
     const tableOff = KBC_HEADER_SIZE
@@ -102,6 +116,11 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     if hasExt {
         extOff = align8(cursor)
         cursor = extOff + ext.len()
+    }
+    let writableOff: usize = 0
+    if hasWritable {
+        writableOff = align8(cursor)
+        cursor = writableOff + writable.len()
     }
     const total = align8(cursor)
     let bytes = List<u8>.withCapacity(total)
@@ -150,6 +169,16 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
             ext.len()
         )
     }
+    if hasWritable {
+        entry += KBC_SECTION_ENTRY_SIZE
+        putSectionEntry(
+            inout bytes,
+            entry,
+            KBC_SECTION_WRITABLE_DELTAS,
+            writableOff,
+            writable.len()
+        )
+    }
     copyWriter(inout bytes, capOff, cap)
     copyWriter(inout bytes, bodyOff, body)
     copyWriter(inout bytes, proofOff, proof)
@@ -158,6 +187,9 @@ export func encodeKbc3(m: KirModule, interner: Interner, allowedCapMask: u64): L
     }
     if hasExt {
         copyWriter(inout bytes, extOff, ext)
+    }
+    if hasWritable {
+        copyWriter(inout bytes, writableOff, writable)
     }
     // Sprint 32B: native kor_rt_blake3 (pure-kr b3Hash remains for the
     // selftest cross-check below).

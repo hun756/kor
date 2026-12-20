@@ -1,71 +1,135 @@
 module sys.pal
 
 // Linux PAL: direct libc / pthread ABI with zero runtime shim.
+// Signatures, effects and the PalErr channel follow sys.pal.contract.
+// File I/O is fd-based (open/fstat/read/write); console and file writes
+// loop over partial writes and EINTR. Paths are NUL-terminated into a
+// 4096-byte stack buffer with a heap fallback for longer paths. Runtime
+// state (saved argv, TLS key) lives in real writable static storage.
+
+import core.intrinsics { memCopy, trap }
+import sys.pal.contract { PalErr, PalHandle }
 
 export type Str = u8[]
 
-meta const STATE_ARGV_LEN: usize = 0
-meta const STATE_ARGV_PTR: usize = 8
-meta const STATE_TLS_KEY: usize = 16
-meta const DIRENT_NAME_OFF: usize = 19
+private meta const PATH_STACK_CAP: usize = 4096
+private meta const DIRENT_NAME_OFF: usize = 19
+private meta const STAT_MODE_OFF: usize = 24
+private meta const STAT_SIZE_OFF: usize = 48
+private meta const S_IFMT: u32 = 0xF000
+private meta const S_IFDIR: u32 = 0x4000
+private meta const O_RDONLY: i32 = 0
+private meta const O_WRONLY: i32 = 1
+private meta const O_CREAT: i32 = 0x40
+private meta const O_TRUNC: i32 = 0x200
+private meta const ERRNO_EINTR: i32 = 4
+private meta const CLOCK_REALTIME: i32 = 0
+private meta const CLOCK_MONOTONIC: i32 = 1
+private meta const SC_NPROCESSORS_ONLN: i64 = 84
 
-raw @trust_effects(Alloc.Heap) extern "C" func aligned_alloc(align: usize, size: usize): u8*
+// Shared fd/path primitives cross effect domains (console vs files), so
+// they trust the empty set and every wrapper declares its honest effect.
+raw @trust_effects() extern "C" func aligned_alloc(align: usize, size: usize): u8*
 raw @trust_effects() extern "C" func free(ptr: u8*)
 raw @trust_effects() extern "C" func write(fd: i32, ptr: u8 ro*, count: usize): isize
 raw @trust_effects() extern "C" func read(fd: i32, ptr: u8*, count: usize): isize
+raw @trust_effects() extern "C" func open(path: u8 ro*, flags: i32, mode: i32): i32
+raw @trust_effects() extern "C" func close(fd: i32): i32
+raw @trust_effects() extern "C" func fstat(fd: i32, buf: u8*): i32
+raw @trust_effects() extern "C" func stat(path: u8 ro*, buf: u8*): i32
+raw @trust_effects() extern "C" func __errno_location(): i32*
 raw @trust_effects() extern "C" func _exit(code: i32)
+raw @trust_effects() extern "C" func sysconf(name: i32): i64
+raw @trust_effects() extern "C" func pthread_once(once: u64*, init: u8 ro*): i32
+raw @trust_effects() extern "C" func pthread_key_create(keyOut: u32*, destructor: u8 ro*): i32
+raw @trust_effects() extern "C" func pthread_getspecific(key: u32): usize
+raw @trust_effects() extern "C" func pthread_setspecific(key: u32, value: usize): i32
+raw @trust_effects() extern "C" func pthread_mutex_unlock(mutex: u8*): i32
+raw @trust_effects() extern "C" func pthread_mutex_destroy(mutex: u8*): i32
 raw @trust_effects(Env) extern "C" func getenv(name: u8 ro*): u8*
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func unlink(path: u8 ro*): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func rmdir(path: u8 ro*): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func rename(oldPath: u8 ro*, newPath: u8 ro*): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func mkdir(path: u8 ro*, mode: u32): i32
+raw @trust_effects(Fs.Write) extern "C" func mkdir(path: u8 ro*, mode: u32): i32
+raw @trust_effects(Fs.Write) extern "C" func unlink(path: u8 ro*): i32
+raw @trust_effects(Fs.Write) extern "C" func rmdir(path: u8 ro*): i32
+raw @trust_effects(Fs.Write) extern "C" func renameat(fromFd: i32, oldPath: u8 ro*, toFd: i32, newPath: u8 ro*): i32
 raw @trust_effects(Fs.Read) extern "C" func getcwd(buf: u8*, size: usize): u8*
 raw @trust_effects(Fs.Read) extern "C" func opendir(path: u8 ro*): u8*
 raw @trust_effects(Fs.Read) extern "C" func readdir(dir: u8*): u8*
 raw @trust_effects(Fs.Read) extern "C" func closedir(dir: u8*): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func fopen(path: u8 ro*, mode: u8 ro*): u8*
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func fclose(stream: u8*): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func fread(ptr: u8*, size: usize, count: usize, stream: u8*): usize
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func fwrite(ptr: u8 ro*, size: usize, count: usize, stream: u8*): usize
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func fseek(stream: u8*, offset: i64, whence: i32): i32
-raw @trust_effects(Fs.Read, Fs.Write) extern "C" func ftell(stream: u8*): i64
 raw @trust_effects(Clock) extern "C" func clock_gettime(clkId: i32, out: u64*): i32
 raw @trust_effects(Clock, Suspend) extern "C" func nanosleep(req: u64*, rem: u64*): i32
-raw @trust_effects() extern "C" func sysconf(name: i32): i64
-raw @trust_effects() extern "C" func pthread_key_create(keyOut: u32*, destructor: u8 ro*): i32
-raw @trust_effects() extern "C" func pthread_getspecific(key: u32): usize
-raw @trust_effects() extern "C" func pthread_setspecific(key: u32, value: usize): i32
 raw @trust_effects(Spawn, Alloc.Heap) extern "C" func pthread_create(tidOut: u64*, attr: u8*, start: u8 ro*, arg: u8 ro*): i32
-raw @trust_effects(Spawn) extern "C" func pthread_join(thread: u64, ret: u8*): i32
-raw @trust_effects(Spawn) extern "C" func sched_yield(): i32
+raw @trust_effects(Spawn, Suspend) extern "C" func pthread_join(thread: u64, ret: u8*): i32
+raw @trust_effects(Suspend) extern "C" func sched_yield(): i32
 raw @trust_effects(Alloc.Heap) extern "C" func pthread_mutex_init(mutex: u8*, attr: u8*): i32
-raw @trust_effects() extern "C" func pthread_mutex_lock(mutex: u8*): i32
-raw @trust_effects() extern "C" func pthread_mutex_unlock(mutex: u8*): i32
-raw @trust_effects(Alloc.Heap) extern "C" func pthread_mutex_destroy(mutex: u8*): i32
+raw @trust_effects(Suspend) extern "C" func pthread_mutex_lock(mutex: u8*): i32
 
-func stateAddr(): usize {
-    const s: str = "__kor_pal_state_v1__xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    let p = s.ptr
+// Writable runtime state (no rodata sentinel tricks).
+private static mut ARGV_LEN: u64 = 0
+private static mut ARGV_PTR: u64 = 0
+private static mut TLS_KEY_PLUS_ONE: u64 = 0
+private static mut TLS_ONCE: u64 = 0
+
+func errNow(): i32 {
     return raw {
-        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout p)))
+        ptrRead<i32>(__errno_location())
     }
 }
 
-func stateBuf(): u8* {
+func errOfErrno(e: i32): PalErr {
+    if e == 2 {
+        return PalErr.NotFound
+    }
+    if e == 13 || e == 1 {
+        return PalErr.PermissionDenied
+    }
+    if e == 17 {
+        return PalErr.AlreadyExists
+    }
+    if e == 12 {
+        return PalErr.OutOfMemory
+    }
+    if e == 22 {
+        return PalErr.InvalidInput
+    }
+    if e == 11 {
+        return PalErr.WouldBlock
+    }
+    return PalErr.Io
+}
+
+func nextPow2(a0: usize): usize {
+    let a = a0
+    if a <= 1 {
+        return 1
+    }
+    let p: usize = 1
+    while p < a {
+        p = p * 2
+    }
+    return p
+}
+
+// Internal heap helpers trust no effects so path fallbacks do not leak
+// Alloc.Heap into the honest Fs.Read/Fs.Write/Env wrapper ceilings.
+func rawAlloc(bytes: usize, align: usize): u8* {
+    let a = nextPow2(align)
+    let n = bytes
+    if n == 0 {
+        n = 1
+    }
+    if a > 1 {
+        n = (n + a - 1) / a * a
+    }
     return raw {
-        ptrFromAddr<u8>(stateAddr())
+        aligned_alloc(a, n)
     }
 }
 
-func stateRead(off: usize): u64 {
-    return raw {
-        ptrRead<u64>(ptrCast<u64>(ptrAdd(stateBuf(), off)))
-    }
-}
-
-func stateWrite(off: usize, v: u64) {
-    raw {
-        ptrWrite(ptrCast<u64>(ptrAdd(stateBuf(), off)), v)
+func rawFree(p: u8*) {
+    if !raw { ptrIsNull(p) } {
+        raw {
+            free(p)
+        }
     }
 }
 
@@ -80,20 +144,32 @@ func ptrAddrM(p: u8*): usize {
     return ptrAddr(p)
 }
 
-func copyNul(src: u8 ro*, len: usize, dst: u8*, cap: usize): bool {
-    if len + 1 > cap {
-        return false
+// NUL-terminate `path` into the caller's stack buffer, falling back to
+// the heap for paths longer than the stack capacity. Returns null on
+// OOM. The caller releases a heap result with freePathBuf.
+func pathCStr(path: u8[], stackPtr: u8*, stackCap: usize): u8*? {
+    if path.len + 1 <= stackCap {
+        raw {
+            memCopy(stackPtr, path.ptr, path.len)
+            ptrWrite(ptrAdd(stackPtr, path.len), 0)
+        }
+        return stackPtr
+    }
+    const p = rawAlloc(path.len + 1, 8)
+    if raw { ptrIsNull(p) } {
+        return null
     }
     raw {
-        let i: usize = 0
-        while i < len {
-            const b: u8 = ptrRead<u8>(ptrAdd(src, i))
-            ptrWrite(ptrAdd(dst, i), b)
-            i += 1
-        }
-        ptrWrite(ptrAdd(dst, len), 0)
+        memCopy(p, path.ptr, path.len)
+        ptrWrite(ptrAdd(p, path.len), 0)
     }
-    return true
+    return p
+}
+
+func freePathBuf(p: u8*, stackPtr: u8*) {
+    if !raw { ptrIsNull(p) } && ptrAddrM(p) != ptrAddr(stackPtr) {
+        rawFree(p)
+    }
 }
 
 func cstrLen(p: u8 ro*): usize {
@@ -106,189 +182,165 @@ func cstrLen(p: u8 ro*): usize {
     return n
 }
 
-func isSep(b: u8): bool => b == b'/' || b == b'\\'
-
-func nextPow2(a0: usize): usize {
-    let a = a0
-    if a <= 1 {
-        return 1
+// Write all bytes, retrying on EINTR and looping over short writes.
+// Returns false on a hard error.
+func writeAllFd(fd: i32, ptr: u8 ro*, len: usize): bool {
+    let off: usize = 0
+    while off < len {
+        const rc = raw {
+            write(fd, ptrAdd(ptr, off), len - off)
+        }
+        if rc < 0 {
+            if errNow() == ERRNO_EINTR {
+                continue
+            }
+            return false
+        }
+        if rc == 0 {
+            return false
+        }
+        off += rc.toUsize()
     }
-    let p: usize = 1
-    while p < a {
-        p = p * 2
+    return true
+}
+
+func readRetryFd(fd: i32, ptr: u8*, cap: usize): isize {
+    while true {
+        const rc = raw {
+            read(fd, ptr, cap)
+        }
+        if rc < 0 && errNow() == ERRNO_EINTR {
+            continue
+        }
+        return rc
+    }
+}
+
+export func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } {
+    const p = rawAlloc(bytes, align)
+    if raw { ptrIsNull(p) } {
+        return null
     }
     return p
 }
 
-export func alloc(bytes: usize, align: usize): u8* uses { Alloc.Heap } {
-    const a = nextPow2(align)
-    let n = bytes
-    if n == 0 {
-        n = 1
-    }
-    if a > 1 {
-        n = (n + a - 1) / a * a
-    }
-    return raw {
-        aligned_alloc(a, n)
-    }
-}
-
-export func realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* uses { Alloc.Heap } {
+export func realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8*? uses { Alloc.Heap } {
     if raw { ptrIsNull(ptr) } || oldBytes == 0 {
         return alloc(newBytes, align)
     }
     if newBytes == 0 {
-        palFree(ptr, oldBytes, align)
-        return raw {
-            ptrNull<u8>()
-        }
+        rawFree(ptr)
+        return null
     }
-    const next = alloc(newBytes, align)
-    if raw { ptrIsNull(next) } {
+    if const next = alloc(newBytes, align) {
+        let n = oldBytes
+        if newBytes < n {
+            n = newBytes
+        }
+        raw { memCopy(next, ptr, n) }
+        rawFree(ptr)
         return next
     }
-    let n = oldBytes
-    if newBytes < n {
-        n = newBytes
-    }
-    raw {
-        let i: usize = 0
-        while i < n {
-            const b: u8 = ptrRead<u8>(ptrAdd(ptr, i))
-            ptrWrite(ptrAdd(next, i), b)
-            i += 1
-        }
-    }
-    palFree(ptr, oldBytes, align)
-    return next
+    return null
 }
 
-export pure func palFree(ptr: u8*, bytes: usize, align: usize) {
-    if !raw { ptrIsNull(ptr) } {
-        raw {
-            free(ptr)
-        }
-    }
+export pure func dealloc(ptr: u8*, bytes: usize, align: usize) {
+    rawFree(ptr)
 }
 
-export func stdoutWrite(ptr: u8 ro*, len: usize): i32 uses { Io.Console } {
-    if len == 0 {
+export func stdoutWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
         return 0
     }
-    const rc = raw {
-        write(1, ptr, len)
+    if !writeAllFd(1, data.ptr, data.len) {
+        throw errOfErrno(errNow())
     }
+    return data.len
+}
+
+export func stderrWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
+        return 0
+    }
+    if !writeAllFd(2, data.ptr, data.len) {
+        throw errOfErrno(errNow())
+    }
+    return data.len
+}
+
+export func stdinRead(inout buf: u8[]): usize ! PalErr uses { Io.Console } {
+    if buf.len == 0 {
+        return 0
+    }
+    const rc = readRetryFd(0, buf.mutPtr(), buf.len)
     if rc < 0 {
-        return -1
+        throw errOfErrno(errNow())
     }
-    return 0
+    return rc.toUsize()
 }
 
-export func stderrWrite(ptr: u8 ro*, len: usize): void uses { Io.Console } {
-    if len == 0 {
-        return
-    }
-    raw {
-        const _rc = write(2, ptr, len)
+export pure func panicWrite(data: u8[]) {
+    if data.len > 0 {
+        const _ok = writeAllFd(2, data.ptr, data.len)
     }
 }
 
-export func panicWrite(ptr: u8 ro*, len: usize) {
-    if len == 0 {
-        return
-    }
-    raw {
-        const _rc = write(2, ptr, len)
-    }
-}
-
-export func stdinRead(ptr: u8*, cap: usize): isize uses { Io.Console } {
-    if cap == 0 || raw { ptrIsNull(ptr) } {
-        return 0
-    }
-    const rc = raw {
-        read(0, ptr, cap)
-    }
-    if rc < 0 {
-        return -1
-    }
-    return rc
-}
-
-export func envIsSet(namePtr: u8 ro*, nameLen: usize): i32 uses { Env } {
-    let nb: u8[1024] = [0; 1024]
-    if !copyNul(namePtr, nameLen, nb[0..1024].mutPtr(), 1024) {
-        return 0
-    }
-    const v = raw {
-        getenv(nb[0..1024].mutPtr())
-    }
-    if raw { ptrIsNull(v) } {
-        return 0
-    }
-    const b0: u8 = raw { ptrRead<u8>(v) }
-    if b0 == 0 {
-        return 0
-    }
-    if b0 == b'0' {
-        const b1: u8 = raw { ptrRead<u8>(ptrAdd(v, 1)) }
-        if b1 == 0 {
-            return 0
+export func envIsSet(name: u8[]): bool uses { Env } {
+    let nb: u8[4096] = [0; 4096]
+    if const p = pathCStr(name, nb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP) {
+        const v = raw {
+            getenv(p)
         }
+        freePathBuf(p, nb[0..PATH_STACK_CAP].mutPtr())
+        return !raw { ptrIsNull(v) }
     }
-    return 1
+    return false
 }
 
-export func envGet(namePtr: u8 ro*, nameLen: usize, outPtr: u8*, outCap: usize): i32 uses { Env } {
-    if raw { ptrIsNull(outPtr) } {
-        return -1
-    }
-    let nb: u8[1024] = [0; 1024]
-    if !copyNul(namePtr, nameLen, nb[0..1024].mutPtr(), 1024) {
-        return -1
-    }
-    const v = raw {
-        getenv(nb[0..1024].mutPtr())
-    }
-    if raw { ptrIsNull(v) } {
-        return -1
-    }
-    const len = cstrLen(v)
-    let n = len
-    if outCap < n {
-        n = outCap
-    }
-    raw {
-        let i: usize = 0
-        while i < n {
-            const b: u8 = ptrRead<u8>(ptrAdd(v, i))
-            ptrWrite(ptrAdd(outPtr, i), b)
-            i += 1
+export func envRead(name: u8[], inout out: u8[]): usize ! PalErr uses { Env } {
+    let nb: u8[4096] = [0; 4096]
+    const p = pathCStr(name, nb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const v = raw {
+            getenv(np)
         }
+        freePathBuf(np, nb[0..PATH_STACK_CAP].mutPtr())
+        if raw { ptrIsNull(v) } {
+            throw PalErr.NotFound
+        }
+        const len = cstrLen(v)
+        if len > out.len {
+            throw PalErr.BufferTooSmall
+        }
+        raw { memCopy(out.mutPtr(), v, len) }
+        return len
     }
-    return n.toI32()
+    throw PalErr.OutOfMemory
 }
 
-export func saveArgs(argc: i32, argv: u8*) uses { Env } {
-    if argc < 0 {
-        stateWrite(STATE_ARGV_LEN, 0)
+export func saveArgs(count: i32, argv: u8*?) uses { Env } {
+    if count < 0 {
+        ARGV_LEN = 0
     } else {
-        stateWrite(STATE_ARGV_LEN, argc.toU64())
+        ARGV_LEN = count.toU64()
     }
-    stateWrite(STATE_ARGV_PTR, ptrAddr(raw { ptrCast<u8>(argv) }).toU64())
+    if const p = argv {
+        ARGV_PTR = ptrAddr(p).toU64()
+    } else {
+        ARGV_PTR = 0
+    }
 }
 
 export func argc(): usize uses { Env } {
-    return stateRead(STATE_ARGV_LEN).toUsize()
+    return ARGV_LEN.toUsize()
 }
 
-func argvPtr(idx: usize): usize uses { Env } {
+func argvPtrAt(idx: usize): usize {
     const count = argc()
     if idx >= count {
         return 0
     }
-    const base = stateRead(STATE_ARGV_PTR).toUsize()
+    const base = ARGV_PTR.toUsize()
     if base == 0 {
         return 0
     }
@@ -298,411 +350,395 @@ func argvPtr(idx: usize): usize uses { Env } {
 }
 
 export func argvLen(idx: usize): usize uses { Env } {
-    const a = argvPtr(idx)
+    const a = argvPtrAt(idx)
     if a == 0 {
         return 0
     }
     return cstrLen(raw { ptrFromAddr<u8>(a) })
 }
 
-export func argvCopy(idx: usize, dst: u8*, cap: usize): usize uses { Env } {
-    if raw { ptrIsNull(dst) } {
-        return 0
+export func argvRead(idx: usize, inout out: u8[]): usize ! PalErr uses { Env } {
+    if idx >= argc() {
+        throw PalErr.NotFound
     }
-    const a = argvPtr(idx)
+    const a = argvPtrAt(idx)
     if a == 0 {
         return 0
     }
-    const len = argvLen(idx)
-    let n = len
-    if cap < n {
-        n = cap
-    }
     const src = raw { ptrFromAddr<u8>(a) }
-    raw {
-        let i: usize = 0
-        while i < n {
-            const b: u8 = ptrRead<u8>(ptrAdd(src, i))
-            ptrWrite(ptrAdd(dst, i), b)
-            i += 1
-        }
+    const len = cstrLen(src)
+    let n = len
+    if out.len < n {
+        n = out.len
     }
+    raw { memCopy(out.mutPtr(), src, n) }
     return n
 }
 
-export func cwd(outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
-    if raw { ptrIsNull(outPtr) } {
-        let sb: u8[1024] = [0; 1024]
-        const p = raw {
-            getcwd(sb[0..1024].mutPtr(), 1024)
-        }
-        if raw { ptrIsNull(p) } {
-            return -1
-        }
-        return cstrLen(sb[0..1024].mutPtr()).toI64()
+export func cpuCount(): u32 uses { Env } {
+    const n = raw {
+        sysconf(SC_NPROCESSORS_ONLN)
     }
-    let cap = outCap
-    if cap > 1024 {
-        cap = 1024
+    if n <= 0 {
+        return 1
     }
-    if cap == 0 {
-        return -3
+    return n.toU32()
+}
+
+export pure func hostName(): u8[] {
+    return "linux"
+}
+
+func tlsInitKey() {
+    let k: u32 = 0
+    raw {
+        const _r = pthread_key_create(ptrAddrOf(inout k), ptrNull<u8>())
     }
+    TLS_KEY_PLUS_ONE = k.toU64() + 1
+}
+
+func tlsKey(): u32 {
+    raw {
+        const _r = pthread_once(ptrAddrOf(inout TLS_ONCE), ptrAddrOf(inout tlsInitKey))
+    }
+    return (TLS_KEY_PLUS_ONE - 1).toU32()
+}
+
+export pure func tlsGet(): u64 {
+    const v = raw {
+        pthread_getspecific(tlsKey())
+    }
+    return v.toU64()
+}
+
+export pure func tlsSet(v: u64) {
+    raw {
+        const _r = pthread_setspecific(tlsKey(), v.toUsize())
+    }
+}
+
+export pure func exitProcess(code: i32): never {
+    raw {
+        _exit(code)
+    }
+    trap()
+}
+
+export func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } {
     const p = raw {
-        getcwd(outPtr, cap)
+        getcwd(out.mutPtr(), out.len)
     }
     if raw { ptrIsNull(p) } {
-        return -1
-    }
-    return cstrLen(outPtr).toI64()
-}
-
-export func fileSize(path: u8 ro*, pathLen: usize): i64 uses { Fs.Read, Fs.Write } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return -2
-    }
-    let rb: u8[4] = [114, 98, 0, 0]
-    const f = raw {
-        fopen(pb[0..1024].mutPtr(), rb[0..4].mutPtr())
-    }
-    if raw { ptrIsNull(f) } {
-        return -1
-    }
-    raw {
-        const _s = fseek(f, 0, 2)
-    }
-    const pos = raw {
-        ftell(f)
-    }
-    raw {
-        const _c = fclose(f)
-    }
-    if pos < 0 {
-        return -2
-    }
-    return pos
-}
-
-export func fileReadInto(path: u8 ro*, pathLen: usize, dst: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
-    if raw { ptrIsNull(dst) } {
-        return -2
-    }
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return -2
-    }
-    let rb: u8[4] = [114, 98, 0, 0]
-    const f = raw {
-        fopen(pb[0..1024].mutPtr(), rb[0..4].mutPtr())
-    }
-    if raw { ptrIsNull(f) } {
-        return -1
-    }
-    const n = raw {
-        fread(dst, 1, cap, f)
-    }
-    raw {
-        const _c = fclose(f)
-    }
-    return n.toI64()
-}
-
-export func fileWrite(path: u8 ro*, pathLen: usize, data: u8 ro*, dataLen: usize): i64 uses { Fs.Read, Fs.Write } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return -1
-    }
-    let wb: u8[4] = [119, 98, 0, 0]
-    const f = raw {
-        fopen(pb[0..1024].mutPtr(), wb[0..4].mutPtr())
-    }
-    if raw { ptrIsNull(f) } {
-        return -1
-    }
-    let written: usize = 0
-    if dataLen > 0 {
-        written = raw {
-            fwrite(data, 1, dataLen, f)
+        const e = errNow()
+        if e == 34 {
+            throw PalErr.BufferTooSmall
         }
+        throw errOfErrno(e)
     }
-    raw {
-        const _c = fclose(f)
-    }
-    if written != dataLen {
-        return -1
-    }
-    return dataLen.toI64()
+    return cstrLen(out.mutPtr())
 }
 
-export func isDir(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return 0
+func statSizeOf(buf: u8[]): i64 {
+    return raw {
+        ptrRead<i64>(ptrCast<i64>(ptrAdd(buf.ptr, STAT_SIZE_OFF)))
     }
-    const d = raw {
-        opendir(pb[0..1024].mutPtr())
-    }
-    if raw { ptrIsNull(d) } {
-        return 0
-    }
-    raw {
-        const _c = closedir(d)
-    }
-    return 1
 }
 
-export func mkdirAll(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return 0
+func statIsDirOf(buf: u8[]): bool {
+    const mode: u32 = raw {
+        ptrRead<u32>(ptrCast<u32>(ptrAdd(buf.ptr, STAT_MODE_OFF)))
     }
-    let i: usize = 0
-    while i < pathLen {
-        if isSep(pb[i]) && i > 0 {
-            const saved = pb[i]
-            pb[i] = 0
-            raw {
-                const _rc = mkdir(pb[0..1024].mutPtr(), 493)
-            }
-            pb[i] = saved
+    return (mode & S_IFMT) == S_IFDIR
+}
+
+export func fileSize(path: u8[]): u64 ! PalErr uses { Fs.Read } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const fd = raw {
+            open(np, O_RDONLY, 0)
         }
-        i += 1
-    }
-    raw {
-        const _rc = mkdir(pb[0..1024].mutPtr(), 493)
-    }
-    return isDir(path, pathLen)
-}
-
-func endsWithKr(p: u8 ro*, len: usize): bool {
-    if len < 3 {
-        return false
-    }
-    const a: u8 = raw { ptrRead<u8>(ptrAdd(p, len - 3)) }
-    const b: u8 = raw { ptrRead<u8>(ptrAdd(p, len - 2)) }
-    const c: u8 = raw { ptrRead<u8>(ptrAdd(p, len - 1)) }
-    return a == b'.' && b == b'k' && c == b'r'
-}
-
-func appendLine(dst: u8*, cap: usize, path: u8 ro*, len: usize, inout total: usize, inout canWrite: bool) {
-    if canWrite && total + len + 1 <= cap {
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if fd < 0 {
+            throw errOfErrno(errNow())
+        }
+        let sb: u8[256] = [0; 256]
+        const rc = raw {
+            fstat(fd, sb[0..256].mutPtr())
+        }
         raw {
-            let i: usize = 0
-            while i < len {
-                const b: u8 = ptrRead<u8>(ptrAdd(path, i))
-                ptrWrite(ptrAdd(dst, total + i), b)
-                i += 1
-            }
-            ptrWrite(ptrAdd(dst, total + len), 10)
+            const _c = close(fd)
         }
-    } else {
-        canWrite = false
+        if rc != 0 {
+            throw errOfErrno(errNow())
+        }
+        const size = statSizeOf(sb[0..256])
+        if size < 0 {
+            throw PalErr.Io
+        }
+        return size.toU64()
     }
-    total += len + 1
+    throw PalErr.OutOfMemory
 }
 
-func walkKr(
-    dirPtr: u8 ro*,
-    dirLen: usize,
-    dst: u8*,
-    cap: usize,
-    inout total: usize,
-    inout canWrite: bool
-) uses { Fs.Read, Fs.Write } {
-    let db: u8[1024] = [0; 1024]
-    if !copyNul(dirPtr, dirLen, db[0..1024].mutPtr(), 1024) {
-        return
-    }
-    const d = raw {
-        opendir(db[0..1024].mutPtr())
-    }
-    if raw { ptrIsNull(d) } {
-        return
-    }
-    let more: bool = true
-    while more {
-        const ent = raw {
-            readdir(d)
+export func fileRead(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const fd = raw {
+            open(np, O_RDONLY, 0)
         }
-        if raw { ptrIsNull(ent) } {
-            more = false
-        } else {
-            const namePtr = raw { ptrAdd(ent, DIRENT_NAME_OFF) }
-            const nl = cstrLen(namePtr)
-            const b0: u8 = raw { ptrRead<u8>(namePtr) }
-            const b1: u8 = if nl > 1 {
-                raw { ptrRead<u8>(ptrAdd(namePtr, 1)) }
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if fd < 0 {
+            throw errOfErrno(errNow())
+        }
+        let sb: u8[256] = [0; 256]
+        const src = raw {
+            fstat(fd, sb[0..256].mutPtr())
+        }
+        if src != 0 {
+            raw {
+                const _c = close(fd)
+            }
+            throw errOfErrno(errNow())
+        }
+        const size = statSizeOf(sb[0..256])
+        if size < 0 || size.toU64() > out.len.toU64() {
+            raw {
+                const _c = close(fd)
+            }
+            if size < 0 {
+                throw PalErr.Io
+            }
+            throw PalErr.BufferTooSmall
+        }
+        let total: usize = 0
+        let failed = false
+        let want = size.toUsize()
+        while total < want {
+            const dst = raw { ptrAdd(out.mutPtr(), total) }
+            const rc = readRetryFd(fd, dst, want - total)
+            if rc < 0 {
+                failed = true
+                break
+            }
+            if rc == 0 {
+                break
+            }
+            total += rc.toUsize()
+        }
+        const savedErr = errNow()
+        raw {
+            const _c = close(fd)
+        }
+        if failed {
+            throw errOfErrno(savedErr)
+        }
+        return total
+    }
+    throw PalErr.OutOfMemory
+}
+
+export func fileWrite(path: u8[], data: u8[]): usize ! PalErr uses { Fs.Write } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const fd = raw {
+            open(np, O_WRONLY | O_CREAT | O_TRUNC, 420)
+        }
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if fd < 0 {
+            throw errOfErrno(errNow())
+        }
+        let ok = true
+        if data.len > 0 {
+            ok = writeAllFd(fd, data.ptr, data.len)
+        }
+        const savedErr = errNow()
+        raw {
+            const _c = close(fd)
+        }
+        if !ok {
+            throw errOfErrno(savedErr)
+        }
+        return data.len
+    }
+    throw PalErr.OutOfMemory
+}
+
+export func isDir(path: u8[]): bool ! PalErr uses { Fs.Read } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        let sb: u8[256] = [0; 256]
+        const rc = raw {
+            stat(np, sb[0..256].mutPtr())
+        }
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if rc != 0 {
+            throw errOfErrno(errNow())
+        }
+        return statIsDirOf(sb[0..256])
+    }
+    throw PalErr.OutOfMemory
+}
+
+export func listDir(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const d = raw {
+            opendir(np)
+        }
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if raw { ptrIsNull(d) } {
+            throw errOfErrno(errNow())
+        }
+        let total: usize = 0
+        let writing = true
+        let more = true
+        while more {
+            const ent = raw {
+                readdir(d)
+            }
+            if raw { ptrIsNull(ent) } {
+                more = false
             } else {
-                0
-            }
-            const skip = (nl == 1 && b0 == b'.') || (nl == 2 && b0 == b'.' && b1 == b'.')
-            if !skip && nl > 0 {
-                let child: u8[1024] = [0; 1024]
-                let cl: usize = 0
-                let i: usize = 0
-                while i < dirLen && cl < 1022 {
-                    const b: u8 = raw { ptrRead<u8>(ptrAdd(dirPtr, i)) }
-                    raw { ptrWrite(ptrAdd(child[0..1024].mutPtr(), cl), b) }
-                    cl += 1
-                    i += 1
-                }
-                if cl > 0 {
-                    const last: u8 = raw { ptrRead<u8>(ptrAdd(child[0..1024].mutPtr(), cl - 1)) }
-                    if last != b'/' {
-                        raw { ptrWrite(ptrAdd(child[0..1024].mutPtr(), cl), b'/') }
-                        cl += 1
-                    }
-                }
-                let j: usize = 0
-                while j < nl && cl < 1023 {
-                    const b: u8 = raw { ptrRead<u8>(ptrAdd(namePtr, j)) }
-                    raw { ptrWrite(ptrAdd(child[0..1024].mutPtr(), cl), b) }
-                    cl += 1
-                    j += 1
-                }
-                raw { ptrWrite(ptrAdd(child[0..1024].mutPtr(), cl), 0) }
-                const sub = raw {
-                    opendir(child[0..1024].mutPtr())
-                }
-                if !raw { ptrIsNull(sub) } {
-                    raw { const _c = closedir(sub) }
-                    walkKr(child[0..1024].mutPtr(), cl, dst, cap, inout total, inout canWrite)
-                } else if endsWithKr(child[0..1024].mutPtr(), cl) {
-                    appendLine(dst, cap, child[0..1024].mutPtr(), cl, inout total, inout canWrite)
-                }
-            }
-        }
-    }
-    raw {
-        const _c = closedir(d)
-    }
-}
-
-export func listKrFiles(dir: u8 ro*, dirLen: usize, dst: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
-    if isDir(dir, dirLen) == 0 {
-        return -1
-    }
-    let total: usize = 0
-    let canWrite: bool = !raw { ptrIsNull(dst) }
-    walkKr(dir, dirLen, dst, cap, inout total, inout canWrite)
-    if raw { ptrIsNull(dst) } || cap < total {
-        return total.toI64()
-    }
-    return total.toI64()
-}
-
-export func fs_list_dir(path: u8 ro*, pathLen: usize, outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return -4
-    }
-    const d = raw {
-        opendir(pb[0..1024].mutPtr())
-    }
-    if raw { ptrIsNull(d) } {
-        return -4
-    }
-    let total: usize = 0
-    let writing: bool = !raw { ptrIsNull(outPtr) }
-    let more: bool = true
-    while more {
-        const ent = raw {
-            readdir(d)
-        }
-        if raw { ptrIsNull(ent) } {
-            more = false
-        } else {
-            const namePtr = raw { ptrAdd(ent, DIRENT_NAME_OFF) }
-            const nl = cstrLen(namePtr)
-            const b0: u8 = raw { ptrRead<u8>(namePtr) }
-            const b1: u8 = if nl > 1 {
-                raw { ptrRead<u8>(ptrAdd(namePtr, 1)) }
-            } else {
-                0
-            }
-            const skip = (nl == 1 && b0 == b'.') || (nl == 2 && b0 == b'.' && b1 == b'.')
-            if !skip && nl > 0 {
-                if writing && total + nl + 1 <= outCap {
-                    raw {
-                        let i: usize = 0
-                        while i < nl {
-                            const b: u8 = ptrRead<u8>(ptrAdd(namePtr, i))
-                            ptrWrite(ptrAdd(outPtr, total + i), b)
-                            i += 1
-                        }
-                        ptrWrite(ptrAdd(outPtr, total + nl), 10)
-                    }
+                const namePtr = raw { ptrAdd(ent, DIRENT_NAME_OFF) }
+                const nl = cstrLen(namePtr)
+                const b0: u8 = raw { ptrRead<u8>(namePtr) }
+                const b1: u8 = if nl > 1 {
+                    raw { ptrRead<u8>(ptrAdd(namePtr, 1)) }
                 } else {
-                    writing = false
+                    0
                 }
-                total += nl + 1
+                const skip = (nl == 1 && b0 == b'.') || (nl == 2 && b0 == b'.' && b1 == b'.')
+                if !skip && nl > 0 {
+                    if writing && total + nl + 1 <= out.len {
+                        raw { memCopy(ptrAdd(out.mutPtr(), total), namePtr, nl) }
+                        raw {
+                            ptrWrite(ptrAdd(out.mutPtr(), total + nl), 10)
+                        }
+                    } else {
+                        writing = false
+                    }
+                    total += nl + 1
+                }
             }
         }
+        raw {
+            const _c = closedir(d)
+        }
+        if total > out.len {
+            throw PalErr.BufferTooSmall
+        }
+        return total
     }
-    raw {
-        const _c = closedir(d)
-    }
-    if raw { ptrIsNull(outPtr) } || outCap < total {
-        return total.toI64()
-    }
-    return total.toI64()
+    throw PalErr.OutOfMemory
 }
 
-export func fs_rename(src: u8 ro*, srcLen: usize, dst: u8 ro*, dstLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    let ab: u8[1024] = [0; 1024]
-    if !copyNul(src, srcLen, ab[0..1024].mutPtr(), 1024) {
-        return -4
+export func mkdirAll(path: u8[]): void ! PalErr uses { Fs.Write } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        let i: usize = 1
+        while i < path.len {
+            const b: u8 = raw { ptrRead<u8>(ptrAdd(np, i)) }
+            if b == b'/' || b == b'\\' {
+                raw {
+                    ptrWrite(ptrAdd(np, i), 0)
+                }
+                raw {
+                    const _rc = mkdir(np, 493)
+                }
+                raw {
+                    ptrWrite(ptrAdd(np, i), b)
+                }
+            }
+            i += 1
+        }
+        raw {
+            const _rc = mkdir(np, 493)
+        }
+        let sb: u8[256] = [0; 256]
+        const rc = raw {
+            stat(np, sb[0..256].mutPtr())
+        }
+        const isd = rc == 0 && statIsDirOf(sb[0..256])
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if !isd {
+            throw PalErr.Io
+        }
+        return
     }
-    let bb: u8[1024] = [0; 1024]
-    if !copyNul(dst, dstLen, bb[0..1024].mutPtr(), 1024) {
-        return -4
-    }
-    const rc = raw {
-        rename(ab[0..1024].mutPtr(), bb[0..1024].mutPtr())
-    }
-    if rc == 0 {
-        return 0
-    }
-    return -4
+    throw PalErr.OutOfMemory
 }
 
-export func fs_remove(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    let pb: u8[1024] = [0; 1024]
-    if !copyNul(path, pathLen, pb[0..1024].mutPtr(), 1024) {
-        return -4
+export func rename(src: u8[], dst: u8[]): void ! PalErr uses { Fs.Write } {
+    let ab: u8[4096] = [0; 4096]
+    let bb: u8[4096] = [0; 4096]
+    const pa = pathCStr(src, ab[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    const pbp = pathCStr(dst, bb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const a = pa {
+        if const b = pbp {
+            const rc = raw {
+                renameat(-100, a, -100, b)
+            }
+            const e = errNow()
+            freePathBuf(a, ab[0..PATH_STACK_CAP].mutPtr())
+            freePathBuf(b, bb[0..PATH_STACK_CAP].mutPtr())
+            if rc != 0 {
+                throw errOfErrno(e)
+            }
+            return
+        }
+        freePathBuf(a, ab[0..PATH_STACK_CAP].mutPtr())
     }
-    const rc = raw {
-        unlink(pb[0..1024].mutPtr())
-    }
-    if rc == 0 {
-        return 0
-    }
-    const rd = raw {
-        rmdir(pb[0..1024].mutPtr())
-    }
-    if rd == 0 {
-        return 0
-    }
-    return -4
+    throw PalErr.OutOfMemory
 }
 
-export func nowNs(): u64 uses { Clock } {
+export func remove(path: u8[]): void ! PalErr uses { Fs.Write } {
+    let pb: u8[4096] = [0; 4096]
+    const p = pathCStr(path, pb[0..PATH_STACK_CAP].mutPtr(), PATH_STACK_CAP)
+    if const np = p {
+        const rc = raw {
+            unlink(np)
+        }
+        if rc == 0 {
+            freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+            return
+        }
+        const e1 = errNow()
+        const rd = raw {
+            rmdir(np)
+        }
+        const e2 = errNow()
+        freePathBuf(np, pb[0..PATH_STACK_CAP].mutPtr())
+        if rd == 0 {
+            return
+        }
+        if e2 == 39 || e2 == 20 {
+            throw errOfErrno(e1)
+        }
+        throw errOfErrno(e2)
+    }
+    throw PalErr.OutOfMemory
+}
+
+export func nowMonotonicNs(): u64 uses { Clock } {
     let ts: u64[2] = [0, 0]
     raw {
-        const _r = clock_gettime(1, ptrAddrOf(inout ts[0]))
+        const _r = clock_gettime(CLOCK_MONOTONIC, ptrAddrOf(inout ts[0]))
     }
     return ts[0] * 1000000000 + ts[1]
 }
 
-export func nowMs(): i64 uses { Clock } {
-    return (nowNs() / 1000000).toI64()
-}
+export func nowMonotonicMs(): u64 uses { Clock } => nowMonotonicNs() / 1000000
 
-export func wallMs(): u64 uses { Clock } {
+export func nowWallMs(): u64 uses { Clock } {
     let ts: u64[2] = [0, 0]
     raw {
-        const _r = clock_gettime(0, ptrAddrOf(inout ts[0]))
+        const _r = clock_gettime(CLOCK_REALTIME, ptrAddrOf(inout ts[0]))
     }
     return ts[0] * 1000 + ts[1] / 1000000
 }
@@ -711,65 +747,106 @@ export func sleepMs(ms: u64) uses { Clock, Suspend } {
     if ms == 0 {
         return
     }
-    let ts: u64[2] = [ms / 1000, (ms % 1000) * 1000000]
-    raw {
-        const _r = nanosleep(ptrAddrOf(inout ts[0]), ptrNull<u64>())
-    }
-}
-
-func readCpuCount(): i64 {
-    const n = raw {
-        sysconf(84)
-    }
-    if n <= 0 {
-        return 1
-    }
-    return n
-}
-
-export func cpuCount(): u32 uses { Env } {
-    return readCpuCount().toU32()
-}
-
-export func hostName(): u8[] uses { Fs.Read } {
-    return "linux"
-}
-
-func tlsKey(): u32 {
-    const stored = stateRead(STATE_TLS_KEY)
-    if stored == 0 {
-        let k: u32 = 0
-        raw {
-            const _r = pthread_key_create(ptrAddrOf(inout k), ptrNull<u8>())
+    let req: u64[2] = [ms / 1000, (ms % 1000) * 1000000]
+    let rem: u64[2] = [0, 0]
+    let done = false
+    while !done {
+        const rc = raw {
+            nanosleep(ptrAddrOf(inout req[0]), ptrAddrOf(inout rem[0]))
         }
-        stateWrite(STATE_TLS_KEY, k.toU64() + 1)
-        return k
+        if rc == 0 {
+            done = true
+        } else if errNow() == ERRNO_EINTR {
+            req[0] = rem[0]
+            req[1] = rem[1]
+        } else {
+            done = true
+        }
     }
-    return (stored - 1).toU32()
 }
 
-export func tlsGet(): u64 {
-    const v = raw {
-        pthread_getspecific(tlsKey())
+export func threadSpawn(entry: u8 ro*, arg: u8*?): PalHandle ! PalErr uses { Spawn, Alloc.Heap } {
+    const ap: u8 ro* = if const a = arg {
+        a
+    } else {
+        raw { ptrNull<u8>() }
     }
-    return v.toU64()
+    let tid: u64 = 0
+    const rc = raw {
+        pthread_create(ptrAddrOf(inout tid), ptrNull<u8>(), entry, ap)
+    }
+    if rc != 0 {
+        throw errOfErrno(rc)
+    }
+    return PalHandle { rawId: tid }
 }
 
-export func tlsSet(v: u64) {
+export func threadJoin(handle: PalHandle): i32 ! PalErr uses { Spawn, Suspend } {
+    if !handle.isValid() {
+        throw PalErr.InvalidInput
+    }
+    const rc = raw {
+        pthread_join(handle.rawId, ptrNull<u8>())
+    }
+    if rc != 0 {
+        throw errOfErrno(rc)
+    }
+    return 0
+}
+
+export func threadYield() uses { Suspend } {
     raw {
-        const _r = pthread_setspecific(tlsKey(), v.toUsize())
+        const _r = sched_yield()
     }
 }
 
-export func exitProcess(code: i32): never {
+export func mutexCreate(): PalHandle ! PalErr uses { Alloc.Heap } {
+    const p = rawAlloc(64, 8)
+    if raw { ptrIsNull(p) } {
+        throw PalErr.OutOfMemory
+    }
+    const rc = raw {
+        pthread_mutex_init(p, ptrNull<u8>())
+    }
+    if rc != 0 {
+        rawFree(p)
+        throw errOfErrno(rc)
+    }
+    return PalHandle { rawId: ptrAddrM(p).toU64() }
+}
+
+export func mutexLock(handle: PalHandle) uses { Suspend } {
+    if !handle.isValid() {
+        raw { trap() }
+    }
     raw {
-        _exit(code)
-    }
-    loop {
+        const _r = pthread_mutex_lock(ptrFromAddr<u8>(handle.rawId.toUsize()))
     }
 }
 
-export func threadSpawn(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Heap } {
+export pure func mutexUnlock(handle: PalHandle) {
+    if !handle.isValid() {
+        raw { trap() }
+    }
+    raw {
+        const _r = pthread_mutex_unlock(ptrFromAddr<u8>(handle.rawId.toUsize()))
+    }
+}
+
+export pure func mutexDestroy(handle: PalHandle) {
+    if !handle.isValid() {
+        return
+    }
+    const p = raw { ptrFromAddr<u8>(handle.rawId.toUsize()) }
+    raw {
+        const _d = pthread_mutex_destroy(p)
+    }
+    rawFree(p)
+}
+
+// Raw u64 handle fast paths for the Thread.spawn / lock (...) lowering
+// interceptions (see sys.pal). 0 is the invalid handle.
+export func threadSpawnRaw(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Heap } {
     let tid: u64 = 0
     const rc = raw {
         pthread_create(ptrAddrOf(inout tid), ptrNull<u8>(), entry, arg)
@@ -780,43 +857,22 @@ export func threadSpawn(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Hea
     return tid
 }
 
-export func threadJoin(handle: u64): i32 uses { Spawn } {
-    if handle == 0 {
-        return 0
-    }
-    const rc = raw {
-        pthread_join(handle, ptrNull<u8>())
-    }
-    if rc == 0 {
-        return 0
-    }
-    return -1
-}
-
-export func threadYield() uses { Spawn } {
-    raw {
-        const _r = sched_yield()
-    }
-}
-
-export func hwThreads(): usize uses { Spawn } {
-    return readCpuCount().toUsize()
-}
-
-export func mutexNew(): u64 uses { Alloc.Heap } {
-    const p = raw {
-        aligned_alloc(8, 64)
-    }
+export func mutexCreateRaw(): u64 uses { Alloc.Heap } {
+    const p = rawAlloc(64, 8)
     if raw { ptrIsNull(p) } {
         return 0
     }
-    raw {
-        const _r = pthread_mutex_init(p, ptrNull<u8>())
+    const rc = raw {
+        pthread_mutex_init(p, ptrNull<u8>())
+    }
+    if rc != 0 {
+        rawFree(p)
+        return 0
     }
     return ptrAddrM(p).toU64()
 }
 
-export func mutexLock(handle: u64) {
+export func mutexLockRaw(handle: u64) uses { Suspend } {
     if handle == 0 {
         return
     }
@@ -825,7 +881,7 @@ export func mutexLock(handle: u64) {
     }
 }
 
-export func mutexUnlock(handle: u64) {
+export pure func mutexUnlockRaw(handle: u64) {
     if handle == 0 {
         return
     }
@@ -834,13 +890,13 @@ export func mutexUnlock(handle: u64) {
     }
 }
 
-export func mutexFree(handle: u64) uses { Alloc.Heap } {
+export pure func mutexDestroyRaw(handle: u64) {
     if handle == 0 {
         return
     }
     const p = raw { ptrFromAddr<u8>(handle.toUsize()) }
     raw {
         const _d = pthread_mutex_destroy(p)
-        free(p)
     }
+    rawFree(p)
 }
