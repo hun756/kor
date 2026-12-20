@@ -1503,7 +1503,8 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // 180 after Sprint 68 (v0.2.0): sys.pal, rt.{context,panic,start} and
     // the parser_decl_items split joined the workspace manifest.
     // 182 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
-    assert_eq!(ws_tokens.get(2), Some(&"182"), "{ws_stdout}");
+    // 184 after Sprint 75: sema.call_assert and sema.call_borrow joined.
+    assert_eq!(ws_tokens.get(2), Some(&"184"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1671,7 +1672,8 @@ fn checks_workspaces_with_kor1_sema() {
     // joined the runtime auto-load path (sys.rt imports them).
     // 177 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
     // 178 after v0.2.1 Wave 2: std.io joined via app modules decoupled from sys.rt.
-    assert_eq!(tokens.get(1), Some(&"178"), "{stdout}");
+    // 179 after Sprint 75: sys.rt dropped (-1), sema.call_assert and sema.call_borrow added (+2).
+    assert_eq!(tokens.get(1), Some(&"179"), "{stdout}");
     assert!(
         tokens
             .get(2)
