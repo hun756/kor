@@ -24,22 +24,22 @@ fn project_dir(label: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("geo/shapes.kr"),
-        "@profile(.native)\nmodule geo.shapes\n\nexport struct Vec2 {\n    export x: i32\n    export y: i32\n}\n\nexport enum Shape: u8 {\n    Empty,\n    Circle(i32),\n    Rect(Vec2, i32)\n}\n\nexport func area2(s: Shape): i32 {\n    return switch s {\n        .Empty => 1\n        .Circle(r) => r * r * 3\n        .Rect(v, k) => (v.x + v.y) * k\n    }\n}\n\nexport func vecSum(v: Vec2): i32 => v.x + v.y\n",
+        "module geo.shapes\n\nexport struct Vec2 {\n    export x: i32\n    export y: i32\n}\n\nexport enum Shape: u8 {\n    Empty,\n    Circle(i32),\n    Rect(Vec2, i32)\n}\n\nexport func area2(s: Shape): i32 {\n    return switch s {\n        .Empty => 1\n        .Circle(r) => r * r * 3\n        .Rect(v, k) => (v.x + v.y) * k\n    }\n}\n\nexport func vecSum(v: Vec2): i32 => v.x + v.y\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("app/math.kr"),
-        "@profile(.native)\nmodule app.math\n\nimport geo.shapes { Vec2, vecSum }\n\nexport func magic(): i32 => 41\n\nexport func clampVec(v: Vec2): i32 => vecSum(v) + magic()\n",
+        "module app.math\n\nimport geo.shapes { Vec2, vecSum }\n\nexport func magic(): i32 => 41\n\nexport func clampVec(v: Vec2): i32 => vecSum(v) + magic()\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("app/text.kr"),
-        "@profile(.native)\nmodule app.text\n\nexport func tagOf(n: i32): i32 {\n    switch n {\n        1 => 1,\n        2 => 2,\n        _ => 0\n    }\n}\n",
+        "module app.text\n\nexport func tagOf(n: i32): i32 {\n    switch n {\n        1 => 1,\n        2 => 2,\n        _ => 0\n    }\n}\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("main.kr"),
-        "@profile(.native)\nmodule app.main\n\nimport geo.shapes { Shape, area2 }\nimport app.math { magic }\nimport app.text { tagOf }\n\nexport func main(): i32 {\n    let a = area2(Shape.Empty)\n    let b = magic()\n    let c = tagOf(2)\n    return a + b + c - 2\n}\n",
+        "module app.main\n\nimport geo.shapes { Shape, area2 }\nimport app.math { magic }\nimport app.text { tagOf }\n\nexport func main(): i32 {\n    let a = area2(Shape.Empty)\n    let b = magic()\n    let c = tagOf(2)\n    return a + b + c - 2\n}\n",
     )
     .unwrap();
     dir
