@@ -92,19 +92,50 @@ fn symbol_effects(source: &str) -> BTreeMap<String, BTreeSet<String>> {
     effects
 }
 
-fn line_effects(line: &str) -> BTreeSet<String> {
-    let mut effects = BTreeSet::new();
-    let Some(bang) = line.find('!') else {
-        return effects;
-    };
-    let rest = &line[bang + 1..];
-    let end = rest
-        .find('{')
-        .or_else(|| rest.find("=>"))
-        .unwrap_or(rest.len());
-    for token in rest[..end].split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+fn insert_effect_tokens(effects: &mut BTreeSet<String>, text: &str) {
+    for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
         if token.chars().next().is_some_and(char::is_uppercase) {
             effects.insert(token.to_string());
+        }
+    }
+}
+
+fn line_effects(line: &str) -> BTreeSet<String> {
+    let mut effects = BTreeSet::new();
+    if let Some(bang) = line.find('!') {
+        let rest = &line[bang + 1..];
+        let end = rest
+            .find('{')
+            .or_else(|| rest.find("=>"))
+            .unwrap_or(rest.len());
+        insert_effect_tokens(&mut effects, &rest[..end]);
+    }
+    // Modern `uses { ... }` / `uses Alias` effect rows count toward the same
+    // workspace capability ceilings as legacy `! Effect` clauses.
+    let bytes = line.as_bytes();
+    let mut from = 0usize;
+    while let Some(offset) = line[from..].find("uses") {
+        let at = from + offset;
+        let left_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let after = at + 4;
+        let right_ok =
+            after < bytes.len() && !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        from = after;
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let rest = &line[after..];
+        if let Some(open) = rest.find('{') {
+            let content = &rest[open + 1..];
+            let end = content.find('}').unwrap_or(content.len());
+            insert_effect_tokens(&mut effects, &content[..end]);
+        } else {
+            let end = rest
+                .find('{')
+                .or_else(|| rest.find("=>"))
+                .or_else(|| rest.find("forbids"))
+                .unwrap_or(rest.len());
+            insert_effect_tokens(&mut effects, &rest[..end]);
         }
     }
     effects
@@ -113,19 +144,7 @@ fn line_effects(line: &str) -> BTreeSet<String> {
 fn declared_effects(source: &str) -> BTreeSet<String> {
     let mut effects = BTreeSet::new();
     for line in source.lines() {
-        let Some(bang) = line.find('!') else {
-            continue;
-        };
-        let rest = &line[bang + 1..];
-        let end = rest
-            .find('{')
-            .or_else(|| rest.find("=>"))
-            .unwrap_or(rest.len());
-        for token in rest[..end].split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
-            if token.chars().next().is_some_and(char::is_uppercase) {
-                effects.insert(token.to_string());
-            }
-        }
+        effects.extend(line_effects(line));
     }
     effects
 }
