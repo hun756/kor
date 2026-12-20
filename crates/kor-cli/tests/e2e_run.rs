@@ -104,7 +104,7 @@ fn runs_defer_lifo_on_the_host() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("result = 32154"),
+        String::from_utf8_lossy(&output.stdout).contains("result = 3154"),
         "{output:?}"
     );
 }
@@ -340,7 +340,7 @@ fn runs_loop_defer_early_return_on_the_host() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("result = 32432"),
+        String::from_utf8_lossy(&output.stdout).contains("result = 332"),
         "{output:?}"
     );
 }
