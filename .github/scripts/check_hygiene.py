@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -124,7 +126,35 @@ def extract_pal_exports(text: str) -> dict[str, tuple[str, frozenset[str]]]:
     return exports
 
 
+def new_conformance_files(base_ref: str | None) -> list[Path]:
+    """Return newly added .kr fixtures (working tree, and vs base_ref if given)."""
+    rels: set[str] = set()
+    cmds = [
+        ["git", "diff", "--name-only", "--diff-filter=A", "--cached", "--", "tests/conformance/"],
+        ["git", "ls-files", "--others", "--exclude-standard", "--", "tests/conformance/"],
+    ]
+    if base_ref:
+        cmds.append(
+            ["git", "diff", "--name-only", "--diff-filter=A", f"{base_ref}...HEAD", "--", "tests/conformance/"]
+        )
+    for cmd in cmds:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            fail(f"failed to list new conformance fixtures ({' '.join(cmd)}): {proc.stderr.strip()}")
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.endswith(".kr"):
+                rels.add(line)
+    return sorted(ROOT / rel for rel in rels if (ROOT / rel).is_file())
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="KOR1 source hygiene gates.")
+    parser.add_argument(
+        "--base",
+        help="Git ref to diff newly added tests/conformance/**/*.kr fixtures against.",
+    )
+    args = parser.parse_args()
     kr_files = sorted(KOR1.rglob("*.kr"))
     if not kr_files:
         fail("no .kr files found under kor1/")
@@ -310,11 +340,31 @@ def main() -> None:
     if target_hits:
         fail("forbidden @target pragma in kor1:\\n" + "\\n".join(target_hits))
 
-    # 3c. Pure effect modules stay free of decorative @profile attributes.
-    for path in sorted((KOR1 / "sema" / "effects").rglob("*.kr")):
+    # 3c. Ban retired @profile(...) across all kor1 sources.
+    profile_hits = []
+    for path in kr_files:
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if "@profile" in line.split("//", 1)[0]:
-                fail(f"decorative @profile in pure effect module: {path.relative_to(ROOT)}:{number}")
+            code = line.split("//", 1)[0]
+            if "@profile(" in code or (
+                "sema/effects/" in path.relative_to(ROOT).as_posix() and "@profile" in code
+            ):
+                profile_hits.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    if profile_hits:
+        fail("forbidden @profile attribute in kor1:\n" + "\n".join(profile_hits))
+
+    # 3d. Newly added conformance fixtures must not reintroduce retired
+    # `@profile(...)` or legacy v1 `! Eff + Eff` effect syntax.
+    new_fixture_hits = []
+    for path in new_conformance_files(args.base):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if "@profile(" in code or legacy_v1_hit(line):
+                new_fixture_hits.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+    if new_fixture_hits:
+        fail(
+            "retired @profile(...) or legacy v1 `! Eff + Eff` syntax in new conformance fixture(s):\n"
+            + "\n".join(new_fixture_hits)
+        )
 
     # 4. Hand-written kor1 files stay within 2000 lines (generated ast_gen exempt).
     # parser_decl.kr and its split sibling parser_decl_items.kr stay <= 1400.
