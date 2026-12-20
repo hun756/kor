@@ -6,7 +6,7 @@ use kor_syntax::{AstNode, ast};
 
 #[test]
 fn parses_module_import_attributes_and_func_losslessly() {
-    let source = "@profile(.native | .gpu)\nmodule math.core\nimport core.mem { MemLayout }\nexport func compute(a: i32, b: i32): i32 ! Alloc - Blocking {\n  const wrapped = a +% b\n  return wrapped\n}\n";
+    let source = "@kabi\nmodule math.core\nimport core.mem { MemLayout }\nexport func compute(a: i32, b: i32): i32 uses { Alloc.Heap } forbids { Blocking } {\n  const wrapped = a +% b\n  return wrapped\n}\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -55,7 +55,7 @@ fn parses_methods_field_projection_and_this() {
 
 #[test]
 fn parses_move_method_call_and_switch_losslessly() {
-    let source = "@profile(.native)\nmodule flow.switch_demo\n\nexport func classify(n: i32): i32 ! EvalErr {\n    const s = Session { token: 17 }\n    const fin = (move s).finish()\n    return switch n {\n        0 => 100\n        -1 => throw EvalErr.Unsupported\n        _ => n * 10\n    }\n}\n";
+    let source = "module flow.switch_demo\n\nexport func classify(n: i32): i32 ! EvalErr {\n    const s = Session { token: 17 }\n    const fin = (move s).finish()\n    return switch n {\n        0 => 100\n        -1 => throw EvalErr.Unsupported\n        _ => n * 10\n    }\n}\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -422,8 +422,9 @@ fn struct_literal_is_parsed_in_value_position() {
 }
 
 #[test]
-fn effect_clause_has_two_atoms() {
-    let source = "@profile(.native | .gpu)\nmodule m\nexport func f(): i32 ! Alloc - Blocking { return 1 }\n";
+fn effect_clause_has_uses_and_forbids_constraints() {
+    let source =
+        "module m\nexport func f(): i32 uses { Alloc.Heap } forbids { Blocking } { return 1 }\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -433,7 +434,14 @@ fn effect_clause_has_two_atoms() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(function.effect_clause().unwrap().effect_atoms().count(), 2);
+    let clause = function.effect_clause().unwrap();
+    assert!(clause.uses().is_some());
+    assert!(clause.forbids().is_some());
+    assert_eq!(
+        clause.constraint_expr().unwrap().constraint_atoms().count(),
+        1
+    );
+    assert!(clause.to_string().contains("Blocking"));
 }
 
 #[test]
@@ -490,6 +498,27 @@ fn guard_and_defer_statements_are_lossless() {
         root.descendants()
             .any(|node| node.kind() == SyntaxKind::ThrowExpr)
     );
+}
+
+#[test]
+fn retired_profile_arith_and_legacy_effects_are_rejected_with_e0101() {
+    for source in [
+        "@profile(.native)\nmodule m\n",
+        "@arith(.wrap)\nmodule m\n",
+        "func f(): i32 ! Alloc { return 1 }\n",
+        "func f(): i32 ! Boom + Alloc { return 1 }\n",
+    ] {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert_eq!(root.to_string(), source);
+        assert!(
+            diagnostics
+                .items()
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken),
+            "expected E0101 for {source:?}"
+        );
+    }
 }
 
 #[test]
@@ -785,8 +814,7 @@ fn switch_variant_patterns_parse_losslessly() {
 
 #[test]
 fn raw_extern_declaration_parses_losslessly() {
-    let source =
-        "export raw extern \"C\" func kor_rt_alloc(bytes: usize, align: usize): u8* ! Alloc\n";
+    let source = "export raw extern \"C\" func kor_rt_alloc(bytes: usize, align: usize): u8* uses { Alloc.Heap }\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -1346,14 +1374,19 @@ fn struct_literal_after_unary_operator_still_parses_in_value_position() {
 
 #[test]
 fn effect_clause_and_unary_bang_coexist_in_one_function() {
-    let source = "export func f(): bool ! Alloc { return !false }\n";
+    let source = "export func f(): bool uses { Alloc.Heap } { return !false }\n";
     let file = parse_clean(source);
     let func = file.items().find_map(|item| item.func_decl()).unwrap();
     let clause = func.effect_clause().unwrap();
-    assert_eq!(clause.bang().unwrap().kind(), SyntaxKind::Bang);
-    let atoms = clause.effect_atoms().collect::<Vec<_>>();
+    assert!(clause.bang().is_none());
+    assert!(clause.uses().is_some());
+    let atoms = clause
+        .constraint_expr()
+        .unwrap()
+        .constraint_atoms()
+        .collect::<Vec<_>>();
     assert_eq!(atoms.len(), 1);
-    assert_eq!(atoms[0].to_string().trim(), "Alloc");
+    assert_eq!(atoms[0].to_string().trim(), "Alloc.Heap");
     let prefix = func
         .body()
         .unwrap()
@@ -1368,18 +1401,17 @@ fn effect_clause_and_unary_bang_coexist_in_one_function() {
 
 #[test]
 fn effect_clause_and_unary_bang_coexist_in_extern_and_interface_signatures() {
-    let source = "raw extern func read(p: ptr): i32 ! Io;\ninterface Reader {\n  func get(x: bool): bool ! Io\n}\nfunc use_it(x: bool): bool ! Io { return !x }\n";
+    let source = "raw extern func read(p: ptr): i32 uses { Io.Console };\ninterface Reader {\n  func get(x: bool): bool uses { Io.Console }\n}\nfunc use_it(x: bool): bool uses { Io.Console } { return !x }\n";
     let file = parse_clean(source);
     let externs = file
         .items()
         .filter_map(|item| item.extern_func_decl())
         .collect::<Vec<_>>();
     assert_eq!(externs.len(), 1);
-    assert_eq!(
+    assert!(
         externs[0]
             .effect_clause()
-            .map(|clause| clause.effect_atoms().count()),
-        Some(1)
+            .is_some_and(|clause| clause.uses().is_some())
     );
     let method = file
         .items()
@@ -1389,11 +1421,10 @@ fn effect_clause_and_unary_bang_coexist_in_extern_and_interface_signatures() {
         .filter_map(|member| member.interface_method())
         .next()
         .unwrap();
-    assert_eq!(
+    assert!(
         method
             .effect_clause()
-            .map(|clause| clause.effect_atoms().count()),
-        Some(1)
+            .is_some_and(|clause| clause.uses().is_some())
     );
     let func = file
         .items()
@@ -1414,7 +1445,7 @@ fn effect_clause_and_unary_bang_coexist_in_extern_and_interface_signatures() {
 
 #[test]
 fn signature_bang_without_a_name_is_not_consumed_as_an_effect_clause() {
-    let named = "func a(): bool !Alloc { }\n";
+    let named = "func a(): bool !Err { }\n";
     let file = parse_clean(named);
     let func = file.items().find_map(|item| item.func_decl()).unwrap();
     assert!(func.effect_clause().is_some());
@@ -1440,7 +1471,7 @@ fn signature_bang_without_a_name_is_not_consumed_as_an_effect_clause() {
 
 #[test]
 fn lossless_cst_over_every_unary_bang_form() {
-    let source = "export func flags(a: bool, b: bool, arr: bool[], n: i32, done: bool): bool ! Alloc - Blocking {\n  const negated = !a\n  const both = !a && !b\n  const element = !arr[n]\n  const call = !ready(n)\n  const twice = !!a\n  if !done { return negated }\n  while !done { break }\n  for row in !arr { continue }\n  guard !both else { return call }\n  return !twice\n}\n";
+    let source = "export func flags(a: bool, b: bool, arr: bool[], n: i32, done: bool): bool ! ErrA | ErrB {\n  const negated = !a\n  const both = !a && !b\n  const element = !arr[n]\n  const call = !ready(n)\n  const twice = !!a\n  if !done { return negated }\n  while !done { break }\n  for row in !arr { continue }\n  guard !both else { return call }\n  return !twice\n}\n";
     let file = parse_clean(source);
     let func = file.items().find_map(|item| item.func_decl()).unwrap();
     let clause = func.effect_clause().unwrap();
