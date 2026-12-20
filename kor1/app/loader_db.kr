@@ -11,7 +11,7 @@ import std.list { List }
 import std.interner { Interner }
 import std.map { SymMap }
 import std.string { String }
-import std.str { StrBuf, startsWith, strEq }
+import std.str { StrBuf, endsWith, startsWith, strEq }
 import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, globMatch }
 import sema.model { SemaProgram }
@@ -24,12 +24,245 @@ import query.cache {
     KriCache,
     KriFileRec,
     kriDecode,
-    kriEncode,
+    kriEncodeWithPal,
     kriFindFile,
     kriHashEq,
+    kriPalIfaceHash32,
     kriSrcHash
 }
 import app.loader { kriCacheActive, OverlaySet, readIfExists }
+
+// S9: classify a loaded db path as one of the four PAL sources. Paths built
+// by the loader always end in `sys/<leaf>` with `/` separators, but root
+// prefixes may contain Windows `\` separators; match both separators.
+func pathMatchesSysLeaf(path: Str, leaf: Str): bool {
+    if path.len < leaf.len || !endsWith(path, leaf) {
+        return false
+    }
+    const start = path.len - leaf.len
+    if start == 0 || (path[start - 1] != b'/' && path[start - 1] != b'\\') {
+        return false
+    }
+    const sysEnd = start - 1
+    if sysEnd < 3 || !strEq(path[sysEnd - 3..sysEnd], "sys") {
+        return false
+    }
+    if sysEnd == 3 {
+        return true
+    }
+    return path[sysEnd - 4] == b'/' || path[sysEnd - 4] == b'\\'
+}
+
+func palSourceKind(path: Str): u8 {
+    if pathMatchesSysLeaf(path, "pal.kr") {
+        return 1
+    }
+    if pathMatchesSysLeaf(path, "pal_windows.kr") {
+        return 2
+    }
+    if pathMatchesSysLeaf(path, "pal_linux.kr") {
+        return 3
+    }
+    if pathMatchesSysLeaf(path, "pal_wasm.kr") {
+        return 4
+    }
+    return 0
+}
+
+func cachePalAllZero(cache: KriCache): bool {
+    for i in 0..32 {
+        if cache.palIfaceHash[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func palHashEqCache(h: List<u8>, cache: KriCache): bool {
+    if h.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        if h.asSlice()[i] != cache.palIfaceHash[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func zeroPalIfaceHash(): List<u8> uses { Alloc.Heap } {
+    let out = List<u8>.withCapacity(32)
+    for i in 0..32 {
+        out.push(0)
+    }
+    return move out
+}
+
+// Canonical `sys.pal` wins when present; a workspace that maps `sys.pal` to a
+// single target PAL persists that target's interface hash. Standalone checks
+// with no loaded PAL source persist the all-zero placeholder.
+func palIfaceHashOfDb(db: QueryDb): List<u8> uses { Alloc.Heap } {
+    const total = db.fileCount()
+    let canonicalIdx = total
+    let targetIdx = total
+    for fi in 0..total {
+        const fid = FileId { raw: fi.toU32() }
+        const kind = palSourceKind(db.pathSlice(fid))
+        if kind == 1 {
+            if canonicalIdx == total {
+                canonicalIdx = fi
+            }
+        } else if kind >= 2 && kind <= 4 {
+            if targetIdx == total {
+                targetIdx = fi
+            }
+        }
+    }
+    if canonicalIdx < total {
+        const cfid = FileId { raw: canonicalIdx.toU32() }
+        return kriPalIfaceHash32(db.srcSlice(cfid))
+    }
+    if targetIdx < total {
+        const tfid = FileId { raw: targetIdx.toU32() }
+        return kriPalIfaceHash32(db.srcSlice(tfid))
+    }
+    return zeroPalIfaceHash()
+}
+
+func palIfaceDriftInDb(db: QueryDb): bool uses { Alloc.Heap } {
+    const total = db.fileCount()
+    let palCount: usize = 0
+    let firstIdx = total
+    let canonicalIdx = total
+    for fi in 0..total {
+        const fid = FileId { raw: fi.toU32() }
+        const kind = palSourceKind(db.pathSlice(fid))
+        if kind == 0 {
+            continue
+        }
+        palCount += 1
+        if firstIdx == total {
+            firstIdx = fi
+        }
+        if kind == 1 && canonicalIdx == total {
+            canonicalIdx = fi
+        }
+    }
+    if palCount < 2 {
+        return false
+    }
+    const baseIdx = if canonicalIdx < total {
+        canonicalIdx
+    } else {
+        firstIdx
+    }
+    const baseFid = FileId { raw: baseIdx.toU32() }
+    const baseHash = kriPalIfaceHash32(db.srcSlice(baseFid))
+    defer {
+        (move baseHash).free()
+    }
+    for fi in 0..total {
+        if fi == baseIdx {
+            continue
+        }
+        const fid = FileId { raw: fi.toU32() }
+        if palSourceKind(db.pathSlice(fid)) == 0 {
+            continue
+        }
+        let h = kriPalIfaceHash32(db.srcSlice(fid))
+        const same = kriHashEq(baseHash.asSlice(), h.asSlice())
+        (move h).free()
+        if !same {
+            return true
+        }
+    }
+    return false
+}
+
+func palIfaceModSym(prog: SemaProgram, db: QueryDb, fid: FileId): u32 {
+    const modIdx = db.slotAt(fid).modIdx
+    if modIdx != 0xFFFFFFFF && modIdx.toUsize() < prog.modules.len() {
+        return prog.modules.asSlice()[modIdx.toUsize()].modSym
+    }
+    return 0
+}
+
+// RFC-0010 Rev 4: every loaded target PAL must expose the same export
+// signature surface as canonical `sys.pal` (compared via the BLAKE3-256
+// interface hash). Only fires when multiple PAL sources are in the db.
+func checkPalIfaceParity(
+    prog: SemaProgram,
+    db: QueryDb,
+    inout interner: Interner,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const total = db.fileCount()
+    let palCount: usize = 0
+    let firstIdx = total
+    let canonicalIdx = total
+    for fi in 0..total {
+        const fid = FileId { raw: fi.toU32() }
+        const kind = palSourceKind(db.pathSlice(fid))
+        if kind == 0 {
+            continue
+        }
+        palCount += 1
+        if firstIdx == total {
+            firstIdx = fi
+        }
+        if kind == 1 && canonicalIdx == total {
+            canonicalIdx = fi
+        }
+    }
+    if palCount < 2 {
+        return
+    }
+    const baseIdx = if canonicalIdx < total {
+        canonicalIdx
+    } else {
+        firstIdx
+    }
+    const baseFid = FileId { raw: baseIdx.toU32() }
+    const baseHash = kriPalIfaceHash32(db.srcSlice(baseFid))
+    defer {
+        (move baseHash).free()
+    }
+    for fi in 0..total {
+        if fi == baseIdx {
+            continue
+        }
+        const fid = FileId { raw: fi.toU32() }
+        if palSourceKind(db.pathSlice(fid)) == 0 {
+            continue
+        }
+        let h = kriPalIfaceHash32(db.srcSlice(fid))
+        const same = kriHashEq(baseHash.asSlice(), h.asSlice())
+        (move h).free()
+        if same {
+            continue
+        }
+        let msg = String.new()
+        msg.appendBytes("PAL iface hash mismatch: ")
+        msg.appendBytes(db.pathSlice(fid))
+        msg.appendBytes(" differs from ")
+        msg.appendBytes(db.pathSlice(baseFid))
+        const msym = interner.intern(msg.asStr())
+        (move msg).free()
+        const subjSym = interner.intern(db.pathSlice(fid))
+        let modSym = palIfaceModSym(prog, db, fid)
+        if modSym == 0 {
+            modSym = interner.intern("sys.pal")
+        }
+        diags.push(SemaDiag {
+                msgSym: msym,
+                kind: .KabiSignatureDrift,
+                modSym: modSym,
+                subjectSym: subjSym,
+                tokStart: 0,
+                tokLen: 0
+            })
+    }
+}
 
 export func writeKriCache(
     root: Str,
@@ -43,11 +276,22 @@ export func writeKriCache(
     if !kriCacheActive(root) {
         return
     }
+    // S9: never persist a cache whose loaded PAL sources disagree on their
+    // interface surface (checkPalIfaceParity already emitted the diagnostic).
+    if palIfaceDriftInDb(db) {
+        return
+    }
+    let palHash = palIfaceHashOfDb(db)
+    defer {
+        (move palHash).free()
+    }
     // Sprint 32C skip-if-unchanged: the KRI2 payload is multi-MB, so
     // re-encoding and rewriting it on every warm run would eat the Q1
     // savings. When the loaded cache already describes this exact db
-    // state (signatures + per-file srcHashes + slot fields), keep it.
-    if existing.ok && kriHashEq(existing.workspaceSigHash.asSlice(), sigHash) && kriHashEq(existing.manifestHash.asSlice(), manifestHash) && existing.files.len() == db.fileCount() {
+    // state (signatures + per-file srcHashes + slot fields + PAL iface
+    // hash), keep it. A zero/stale PAL hash from an older container forces
+    // a rewrite so the persisted slot holds the real digest.
+    if existing.ok && kriHashEq(existing.workspaceSigHash.asSlice(), sigHash) && kriHashEq(existing.manifestHash.asSlice(), manifestHash) && existing.files.len() == db.fileCount() && palHashEqCache(palHash, existing) {
         let unchanged: bool = true
         for fi in 0..db.fileCount() {
             const fid = FileId { raw: fi.toU32() }
@@ -141,7 +385,7 @@ export func writeKriCache(
                 diagStarts: move startsCopy
             })
     }
-    const bytes = kriEncode(manifestHash, sigHash, files)
+    const bytes = kriEncodeWithPal(manifestHash, sigHash, palHash.asSlice(), files)
     defer {
         (move bytes).free()
     }
@@ -372,6 +616,7 @@ export func checkReservedNamespaces(
     inout interner: Interner,
     inout diags: List<SemaDiag>
 ) uses { Alloc.Heap, Fs.Read, Fs.Write } {
+    checkPalIfaceParity(prog, db, inout interner, inout diags)
     const mods = prog.modules.asSlice()
     for mi in 0..mods.len() {
         const mm = mods[mi]
@@ -474,6 +719,40 @@ export func emptyKriCache(): KriCache {
     }
 }
 
+// S9: validate a decoded KRI3 container's 32-byte `pal_iface_hash` against
+// every PAL source recorded in its file table. A mismatch (including a zero
+// slot written before S9 or a drifted PAL interface) is a clean cache miss.
+func kriCachePalValid(cache: KriCache): bool uses { Alloc.Heap, Fs.Read, Fs.Write } {
+    let found = false
+    for fi in 0..cache.files.len() {
+        const rec = cache.files.asSlice()[fi]
+        const path = rec.path.asSlice()
+        if palSourceKind(path) == 0 {
+            continue
+        }
+        found = true
+        if !fileExists(path) {
+            return false
+        }
+        const buf = readIfExists(path)
+        if buf.len() == 0 {
+            (move buf).free()
+            return false
+        }
+        let h = kriPalIfaceHash32(buf.asSlice())
+        const same = palHashEqCache(h, cache)
+        (move h).free()
+        (move buf).free()
+        if !same {
+            return false
+        }
+    }
+    if !found {
+        return cachePalAllZero(cache)
+    }
+    return true
+}
+
 export func loadKriCache(root: Str): KriCache uses { Alloc.Heap, Fs.Read, Fs.Write, Env } {
     if !kriCacheActive(root) {
         return emptyKriCache()
@@ -491,7 +770,17 @@ export func loadKriCache(root: Str): KriCache uses { Alloc.Heap, Fs.Read, Fs.Wri
     if data.len() == 0 {
         return emptyKriCache()
     }
-    return kriDecode(data.asSlice())
+    const decoded = kriDecode(data.asSlice())
+    if !decoded.ok {
+        return decoded
+    }
+    if kriCachePalValid(decoded) {
+        return decoded
+    }
+    (move decoded.manifestHash).free()
+    (move decoded.workspaceSigHash).free()
+    (move decoded.files).free()
+    return emptyKriCache()
 }
 
 // Numeric syntax code (EXXXX without the E) -> the sema diagnostic kind.
