@@ -82,14 +82,6 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_rt_file_size",
-        kor_rt_file_size as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_file_read_into",
-        kor_rt_file_read_into as *const () as *const u8,
-    );
     builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
     builder.symbol(
         "__kor_pal_realloc",
@@ -129,11 +121,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("__kor_pal_cwd", pal_cwd as *const () as *const u8);
     builder.symbol(
         "__kor_pal_file_size",
-        kor_rt_file_size as *const () as *const u8,
+        pal_file_size as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_file_read",
-        kor_rt_file_read_into as *const () as *const u8,
+        pal_file_read as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_file_write",
@@ -1222,7 +1214,7 @@ fn raw_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(text))
 }
 
-unsafe extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+unsafe extern "C" fn pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
     let Some(path) = raw_path(path_ptr, path_len) else {
         return -2;
     };
@@ -1233,7 +1225,7 @@ unsafe extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i
     }
 }
 
-unsafe extern "C" fn kor_rt_file_read_into(
+unsafe extern "C" fn pal_file_read(
     path_ptr: *const u8,
     path_len: usize,
     dst: *mut u8,
@@ -3766,8 +3758,7 @@ fn shim_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(text))
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+fn pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
     let Some(path) = shim_path(path_ptr, path_len) else {
         return -2;
     };
@@ -3778,8 +3769,7 @@ pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_file_read_into(
+fn pal_file_read(
     path_ptr: *const u8,
     path_len: usize,
     dst: *mut u8,
@@ -3972,12 +3962,12 @@ pub unsafe extern "C" fn __kor_pal_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
-    kor_rt_file_size(path_ptr, path_len)
+    pal_file_size(path_ptr, path_len)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_file_read(path_ptr: *const u8, path_len: usize, dst: *mut u8, cap: usize) -> i64 {
-    unsafe { kor_rt_file_read_into(path_ptr, path_len, dst, cap) }
+    pal_file_read(path_ptr, path_len, dst, cap)
 }
 
 #[no_mangle]
