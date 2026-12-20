@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KOR1 = ROOT / "kor1"
 RT_KR = KOR1 / "sys" / "rt.kr"
 GENERATED_EXEMPT = {"kor1/syntax/ast_gen.kr"}
+PAL_EXPORT_FILES = ("pal.kr", "pal_linux.kr", "pal_wasm.kr", "pal_windows.kr")
 
 
 def fail(message: str) -> None:
@@ -54,6 +55,75 @@ def legacy_v1_hit(line: str) -> bool:
     return False
 
 
+def normalize_signature(text: str) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s*,\s*", ", ", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    return text
+
+
+def extract_pal_exports(text: str) -> dict[str, tuple[str, frozenset[str]]]:
+    """Map each PAL export func to (normalized signature, effect set).
+
+    Comments are stripped, multi-line signatures are supported, and the
+    `uses { ... }` block is split out so effect drift is reported separately
+    from parameter/return/channel drift.
+    """
+    code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    exports: dict[str, tuple[str, frozenset[str]]] = {}
+    for match in re.finditer(r"\bexport\s+(?:pure\s+)?func\s+(\w+)\s*\(", code):
+        name = match.group(1)
+        open_paren = match.end() - 1
+        depth = 0
+        close_paren = open_paren
+        while close_paren < len(code):
+            char = code[close_paren]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            close_paren += 1
+        if close_paren >= len(code) or depth != 0:
+            fail(f"unterminated parameter list for PAL export {name}")
+        index = close_paren + 1
+        tail: list[str] = []
+        effects: list[str] = []
+        while index < len(code):
+            if code.startswith("=>", index):
+                break
+            if code.startswith("uses", index) and (
+                index == 0 or not (code[index - 1].isalnum() or code[index - 1] == "_")
+            ):
+                after_uses = code[index + 4 :]
+                stripped = after_uses.lstrip()
+                if stripped.startswith("{"):
+                    brace_start = index + 4 + (len(after_uses) - len(stripped))
+                    brace_end = code.find("}", brace_start)
+                    if brace_end < 0:
+                        fail(f"unterminated uses block for PAL export {name}")
+                    effects = [
+                        item.strip()
+                        for item in code[brace_start + 1 : brace_end].split(",")
+                        if item.strip()
+                    ]
+                    index = brace_end + 1
+                    continue
+            if code[index] == "{":
+                break
+            tail.append(code[index])
+            index += 1
+        if name in exports:
+            fail(f"duplicate PAL export {name}")
+        signature = normalize_signature(
+            code[match.start() : close_paren + 1] + "".join(tail)
+        )
+        exports[name] = (signature, frozenset(effects))
+    return exports
+
+
 def main() -> None:
     kr_files = sorted(KOR1.rglob("*.kr"))
     if not kr_files:
@@ -82,7 +152,12 @@ def main() -> None:
     # 2b. Every OS ABI extern in a PAL file carries an explicit trust table;
     # externs are counted per PAL file (portable vs each target PAL).
     pal_files = sorted((KOR1 / "sys").glob("pal*.kr"))
+    pal_names_present = {path.name for path in pal_files}
+    missing_pal_files = [name for name in PAL_EXPORT_FILES if name not in pal_names_present]
+    if missing_pal_files:
+        fail("missing PAL implementation file(s): " + ", ".join(missing_pal_files))
     pal_extern_counts: dict[str, int] = {}
+    pal_exports: dict[str, dict[str, tuple[str, frozenset[str]]]] = {}
     read_only_funcs = {"cwd", "fileSize", "fileRead", "isDir", "listDir"}
     write_only_funcs = {"fileWrite", "mkdirAll", "rename", "remove"}
     legacy_pal_exports = {
@@ -100,6 +175,7 @@ def main() -> None:
     for pal in pal_files:
         pal_text = pal.read_text(encoding="utf-8")
         pal_lines = pal_text.splitlines()
+        pal_exports[pal.name] = extract_pal_exports(pal_text)
         externs = 0
         for number, line in enumerate(pal_lines, 1):
             code = line.split("//", 1)[0]
@@ -136,26 +212,70 @@ def main() -> None:
                         f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
                     )
         pal_extern_counts[pal.name] = externs
-        # Direct target PALs must not grow stdio/ANSI file paths back.
-        if pal.name in ("pal_linux.kr", "pal_windows.kr"):
-            for number, line in enumerate(pal_lines, 1):
-                code = line.split("//", 1)[0]
-                if re.search(r"\b(fopen|fclose|fread|fwrite|fseek|ftell)\b", code):
-                    fail(
-                        "stdio file API banned in direct target PAL "
-                        "(fd/handle based I/O only): "
-                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
-                    )
-                if re.search(
-                    r"\b(GetEnvironmentVariableA|GetCurrentDirectoryA|GetFileAttributesA|"
-                    r"CreateDirectoryA|DeleteFileA|RemoveDirectoryA|MoveFileExA|"
-                    r"FindFirstFileA|FindNextFileA|CreateFileA)\b",
-                    code,
-                ):
-                    fail(
-                        "ANSI *A API banned in Windows PAL (UTF-16 *W only): "
-                        f"{pal.relative_to(ROOT)}:{number}: {line.strip()}"
-                    )
+
+    # 2b-ii. All four PAL implementations export the same function surface:
+    # identical names, signatures (params, return, error channel) and effects.
+    baseline_pal = PAL_EXPORT_FILES[0]
+    baseline_exports = pal_exports[baseline_pal]
+    pal_drift: list[str] = []
+    for pal_name in PAL_EXPORT_FILES[1:]:
+        current_exports = pal_exports[pal_name]
+        missing_exports = sorted(set(baseline_exports) - set(current_exports))
+        extra_exports = sorted(set(current_exports) - set(baseline_exports))
+        if missing_exports:
+            pal_drift.append(
+                f"{pal_name}: missing exports {', '.join(missing_exports)} "
+                f"(present in {baseline_pal})"
+            )
+        if extra_exports:
+            pal_drift.append(
+                f"{pal_name}: extra exports {', '.join(extra_exports)} "
+                f"(absent from {baseline_pal})"
+            )
+        for fname in sorted(set(baseline_exports) & set(current_exports)):
+            base_sig, base_effects = baseline_exports[fname]
+            cur_sig, cur_effects = current_exports[fname]
+            if base_sig != cur_sig:
+                pal_drift.append(
+                    f"{pal_name}:{fname}: signature drift: `{cur_sig}` != `{base_sig}`"
+                )
+            if base_effects != cur_effects:
+                base_fx = ", ".join(sorted(base_effects)) or "<none>"
+                cur_fx = ", ".join(sorted(cur_effects)) or "<none>"
+                pal_drift.append(
+                    f"{pal_name}:{fname}: effect drift: {{{cur_fx}}} != {{{base_fx}}} "
+                    f"({baseline_pal})"
+                )
+    if pal_drift:
+        fail("PAL export surface mismatch:\n" + "\n".join(pal_drift))
+
+    # 2b-iii. All files under kor1/sys (PAL, sys.fs, rt, ...) must not grow
+    # stdio file APIs, Win32 ANSI *A APIs or the old state string sentinel.
+    for path in sorted((KOR1 / "sys").rglob("*.kr")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if re.search(r"\b(fopen|fclose|fread|fwrite|fseek|ftell)\b", code):
+                fail(
+                    "stdio file API banned under kor1/sys "
+                    "(fd/handle based I/O only): "
+                    f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
+                )
+            if re.search(
+                r"\b(GetEnvironmentVariableA|GetCurrentDirectoryA|GetFileAttributesA|"
+                r"CreateDirectoryA|DeleteFileA|RemoveDirectoryA|MoveFileExA|"
+                r"FindFirstFileA|FindNextFileA|CreateFileA)\b",
+                code,
+            ):
+                fail(
+                    "ANSI *A API banned under kor1/sys (UTF-16 *W only): "
+                    f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
+                )
+            if "__kor_pal_state_v1__" in code:
+                fail(
+                    "PAL state string sentinel banned: "
+                    f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
+                )
+
     # The writable-state string sentinel is banned tree-wide: PAL state
     # lives in real `private static mut` storage now.
     for path in kr_files:
@@ -220,10 +340,12 @@ def main() -> None:
     pal_summary = ",".join(
         f"{name}:{pal_extern_counts[name]}" for name in sorted(pal_extern_counts)
     )
+    pal_export_count = len(pal_exports[PAL_EXPORT_FILES[0]])
     print(
         "KOR1_SOURCE_HYGIENE_OK "
         f"files={len(kr_files)} rt_externs={extern_count} "
-        f"largest={largest[0]}:{largest[1]} pal_externs={pal_summary}"
+        f"largest={largest[0]}:{largest[1]} pal_externs={pal_summary} "
+        f"pal_exports={pal_export_count}"
     )
 
 
