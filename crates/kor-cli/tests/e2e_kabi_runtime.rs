@@ -481,8 +481,44 @@ fn emit_lib_project(dir: &Path, entry: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (dir.to_path_buf(), kbc, bindings_rs)
 }
 
+fn shared_lib_path(dir: &Path, stem: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        dir.join(format!("{stem}.dll"))
+    } else if cfg!(target_os = "macos") {
+        dir.join(format!("lib{stem}.dylib"))
+    } else {
+        dir.join(format!("lib{stem}.so"))
+    }
+}
+
+fn static_lib_path(dir: &Path, stem: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        dir.join(format!("{stem}.lib"))
+    } else {
+        dir.join(format!("lib{stem}.a"))
+    }
+}
+
+fn with_lib_search_path(command: &mut Command, dir: &Path) {
+    if cfg!(target_os = "windows") {
+        return;
+    }
+    let key = if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os(key) {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env(key, joined);
+    }
+}
+
 fn build_shared(dir: &Path, kbc: &Path, stem: &str) -> PathBuf {
-    let dll = dir.join(format!("{stem}.dll"));
+    let dll = shared_lib_path(dir, stem);
     let (code, out, err) = kor_cmd(
         &[
             "ir",
@@ -504,7 +540,7 @@ fn build_shared(dir: &Path, kbc: &Path, stem: &str) -> PathBuf {
 }
 
 fn build_static(dir: &Path, kbc: &Path, stem: &str) -> PathBuf {
-    let lib = dir.join(format!("{stem}.lib"));
+    let lib = static_lib_path(dir, stem);
     let (code, out, err) = kor_cmd(
         &[
             "ir",
@@ -532,19 +568,22 @@ fn run_rust_driver(dir: &Path, bindings_rs: &Path, link_dir: &Path, link_name: &
     let combined = dir.join(format!("driver_{tag}.rs"));
     std::fs::write(&combined, format!("{bindings}\n{DRIVER_MAIN}")).unwrap();
     let exe = dir.join(format!("driver_{tag}.exe"));
-    let (code, _out, err) = run_output(
-        Command::new("rustc")
-            .arg("--edition=2021")
-            .arg(&combined)
-            .arg("-o")
-            .arg(&exe)
-            .arg("-L")
-            .arg(link_dir)
-            .arg(format!("-l{link_name}"))
-            .current_dir(dir),
-    );
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition=2021")
+        .arg(&combined)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-L")
+        .arg(link_dir)
+        .arg(format!("-l{link_name}"))
+        .current_dir(dir);
+    let (code, _out, err) = run_output(&mut compile);
     assert_eq!(code, 0, "rustc driver compile failed: {err}");
-    let (code, out, err) = run_output(Command::new(&exe).current_dir(dir));
+    let mut run = Command::new(&exe);
+    run.current_dir(dir);
+    with_lib_search_path(&mut run, link_dir);
+    let (code, out, err) = run_output(&mut run);
     for needle in [
         "ok abi_hash",
         "ok hit_count",
@@ -646,7 +685,10 @@ fn kabi_shared_dll_c_live_call_if_cc_available() {
     let _ = header;
     let (code, out, err) = run_output(&mut cmd);
     assert_eq!(code, 0, "C driver compile failed: {out} {err}");
-    let (code, out, err) = run_output(Command::new(&exe).current_dir(&dir));
+    let mut run = Command::new(&exe);
+    run.current_dir(&dir);
+    with_lib_search_path(&mut run, &dir);
+    let (code, out, err) = run_output(&mut run);
     assert!(out.contains("ALL_OK"), "C driver output: {out} {err}");
     assert_eq!(code, 0, "C driver exited {code}: {out} {err}");
 }
@@ -691,7 +733,7 @@ fn kabi_library_mode_no_main_required_and_exports_present() {
         "expected NO_EXPORTS diagnostic: {out} {err}"
     );
     // `kor build --shared` delegates emit to the kor1 worker.
-    let via_build = dir.join("kabiviabuild.dll");
+    let via_build = shared_lib_path(&dir, "kabiviabuild");
     let (code, out, err) = run_output(
         Command::new(kor())
             .arg("build")
