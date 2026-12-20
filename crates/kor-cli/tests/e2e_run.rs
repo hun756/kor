@@ -1670,7 +1670,8 @@ fn checks_workspaces_with_kor1_sema() {
     // 175 after Sprint 68 (v0.2.0 final): sys.pal + rt.context/rt.panic/rt.start
     // joined the runtime auto-load path (sys.rt imports them).
     // 177 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
-    assert_eq!(tokens.get(1), Some(&"177"), "{stdout}");
+    // 178 after v0.2.1 Wave 2: std.io joined via app modules decoupled from sys.rt.
+    assert_eq!(tokens.get(1), Some(&"178"), "{stdout}");
     assert!(
         tokens
             .get(2)
