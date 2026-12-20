@@ -341,11 +341,19 @@ def main() -> None:
         f"{name}:{pal_extern_counts[name]}" for name in sorted(pal_extern_counts)
     )
     pal_export_count = len(pal_exports[PAL_EXPORT_FILES[0]])
+    pal_raw_names = sorted(
+        name for name in pal_exports[PAL_EXPORT_FILES[0]] if name.endswith("Raw")
+    )
+    if len(pal_raw_names) > 5:
+        fail(
+            f"PAL *Raw fast-path export ceiling exceeded ({len(pal_raw_names)} > 5): "
+            + ", ".join(pal_raw_names)
+        )
     print(
         "KOR1_SOURCE_HYGIENE_OK "
         f"files={len(kr_files)} rt_externs={extern_count} "
         f"largest={largest[0]}:{largest[1]} pal_externs={pal_summary} "
-        f"pal_exports={pal_export_count}"
+        f"pal_exports={pal_export_count} pal_raw_exports={len(pal_raw_names)}"
     )
 
 
