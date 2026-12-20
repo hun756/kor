@@ -9,7 +9,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use kor_kir::{KirOp, Omega, encode_op_v3_bytes, encode_type_v3_bytes};
 
 use crate::CodegenError;
-use crate::host_isa_for;
+use crate::host_isa_for_object;
 use crate::lower::{
     compile_parallel, declare_lambdas, define_compiled, lower_module, verify_lowered,
 };
@@ -38,7 +38,7 @@ pub(crate) fn emit_verified(omega: &Omega) -> Result<Vec<u8>, CodegenError> {
 
 pub(crate) fn emit_verified_timed(omega: &Omega) -> Result<(Vec<u8>, ObjectTimings), CodegenError> {
     let mut timings = ObjectTimings::default();
-    let isa = host_isa_for(omega)?;
+    let isa = host_isa_for_object(omega)?;
     let builder = ObjectBuilder::new(isa, omega.name.as_bytes().to_vec(), default_libcall_names())
         .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
     let mut module = ObjectModule::new(builder);
@@ -318,7 +318,7 @@ pub(crate) fn emit_object_cgus(
     cache_dir: &Path,
     preverified: bool,
 ) -> Result<(Vec<PathBuf>, CguReport), CodegenError> {
-    let isa = host_isa_for(omega)?;
+    let isa = host_isa_for_object(omega)?;
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (lambda_id, lambda) in omega.lambdas.iter() {
         groups
