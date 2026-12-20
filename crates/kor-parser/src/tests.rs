@@ -469,7 +469,7 @@ fn parses_enum_declarations_with_backing_and_variants_losslessly() {
 
 #[test]
 fn guard_and_defer_statements_are_lossless() {
-    let source = "func f(v: i32): i32 ! StepErr {\n  defer { v = v + 1 }\n  errdefer { v = 0 }\n  okdefer { v = 2 }\n  guard v != 0 else { throw StepErr.Boom }\n  return v\n}\n";
+    let source = "func f(v: i32): i32 ! StepErr {\n  defer { v = v + 1 }\n  errdefer { v = 0 }\n  guard v != 0 else { throw StepErr.Boom }\n  return v\n}\n";
     let mut diagnostics = DiagnosticBag::default();
     let root = parse(source, FileId(0), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
@@ -484,12 +484,24 @@ fn guard_and_defer_statements_are_lossless() {
         root.descendants()
             .filter(|node| node.kind() == SyntaxKind::DeferStmt)
             .count(),
-        3
+        2
     );
     assert!(
         root.descendants()
             .any(|node| node.kind() == SyntaxKind::ThrowExpr)
     );
+}
+
+#[test]
+fn okdefer_is_rejected_with_e0101_and_keeps_lossless_text() {
+    let source = "func f(): i32 {\n  okdefer { }\n  return 0\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert_eq!(root.to_string(), source);
+    assert!(diagnostics.items().iter().any(|diagnostic| {
+        diagnostic.code == DiagCode::UnexpectedToken
+            && diagnostic.message.contains("okdefer removed")
+    }));
 }
 
 #[test]

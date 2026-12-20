@@ -1,5 +1,6 @@
 //! Statement and block parsing, including guard and defer forms.
 
+use kor_diag::DiagCode;
 use kor_syntax::SyntaxKind;
 
 use crate::Parser;
@@ -63,8 +64,22 @@ impl Parser<'_> {
             SyntaxKind::Meta => self.meta_const_decl(),
             SyntaxKind::Return => self.return_statement(),
             SyntaxKind::Guard => self.guard_statement(),
-            SyntaxKind::Defer | SyntaxKind::Errdefer | SyntaxKind::Okdefer => {
-                self.defer_statement()
+            SyntaxKind::Defer | SyntaxKind::Errdefer => self.defer_statement(),
+            SyntaxKind::Okdefer => {
+                self.error_here(
+                    DiagCode::UnexpectedToken,
+                    "okdefer removed; use defer or errdefer",
+                );
+                self.builder.start_node(SyntaxKind::Error.into());
+                self.bump();
+                self.consume_trivia();
+                if matches!(self.peek(), SyntaxKind::LBrace) {
+                    self.parse_block();
+                } else if crate::expr::can_start_expression(self.peek()) {
+                    self.expression(0, true);
+                }
+                self.finish_statement();
+                self.builder.finish_node();
             }
             SyntaxKind::Break => self.boundary_statement(SyntaxKind::BreakStmt),
             SyntaxKind::Continue => self.boundary_statement(SyntaxKind::ContinueStmt),
