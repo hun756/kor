@@ -375,8 +375,16 @@ pub(super) fn effect_row(
     let mut positive = true;
     for element in clause.syntax().children_with_tokens() {
         match element {
-            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Plus => positive = true,
-            NodeOrToken::Token(token) if token.kind() == SyntaxKind::Minus => positive = false,
+            NodeOrToken::Token(token)
+                if matches!(token.kind(), SyntaxKind::Plus | SyntaxKind::Uses) =>
+            {
+                positive = true;
+            }
+            NodeOrToken::Token(token)
+                if matches!(token.kind(), SyntaxKind::Minus | SyntaxKind::Forbids) =>
+            {
+                positive = false;
+            }
             NodeOrToken::Node(node) if node.kind() == SyntaxKind::EffectAtom => {
                 let Some(atom) = ast::EffectAtom::cast(node) else {
                     continue;
@@ -389,6 +397,22 @@ pub(super) fn effect_row(
                     row.allowed.insert(symbol);
                 } else {
                     row.forbidden.insert(symbol);
+                }
+            }
+            NodeOrToken::Node(node) if node.kind() == SyntaxKind::ConstraintExpr => {
+                let Some(constraint) = ast::ConstraintExpr::cast(node) else {
+                    continue;
+                };
+                for atom in constraint.constraint_atoms() {
+                    let Some(name) = atom.qual_ident() else {
+                        continue;
+                    };
+                    let symbol = interner.intern(name.syntax().text().to_string().trim());
+                    if positive {
+                        row.allowed.insert(symbol);
+                    } else {
+                        row.forbidden.insert(symbol);
+                    }
                 }
             }
             _ => {}
