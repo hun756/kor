@@ -165,6 +165,37 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Native shared-library file name the platform linker resolves for
+/// `-l<stem>`.
+fn shared_lib_path(dir: &Path, stem: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        dir.join(format!("{stem}.dll"))
+    } else if cfg!(target_os = "macos") {
+        dir.join(format!("lib{stem}.dylib"))
+    } else {
+        dir.join(format!("lib{stem}.so"))
+    }
+}
+
+/// Points the dynamic loader at freshly built shared libraries.
+fn with_lib_search_path(command: &mut Command, dir: &Path) {
+    if cfg!(target_os = "windows") {
+        return;
+    }
+    let key = if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os(key) {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env(key, joined);
+    }
+}
+
 fn run_output(cmd: &mut Command) -> (i32, String, String) {
     let out = cmd.stdin(Stdio::null()).output().unwrap();
     (
@@ -367,7 +398,7 @@ fn dual_target_flagship_kernel_matches_bit_exact_native_dll_and_wasm32_node() {
         );
     }
 
-    let dll = dir.join("flagship.dll");
+    let dll = shared_lib_path(&dir, "flagship");
     let (code, out, err) = run_kor(
         &["build", entry, "--shared", "-o", dll.to_str().unwrap()],
         &root,
@@ -445,7 +476,10 @@ fn dual_target_flagship_kernel_matches_bit_exact_native_dll_and_wasm32_node() {
             .current_dir(&dir),
     );
     assert_eq!(code, 0, "native C driver compile failed: {out} {err}");
-    let (code, native_out, native_err) = run_output(Command::new(&driver_exe).current_dir(&dir));
+    let mut run_cmd = Command::new(&driver_exe);
+    run_cmd.current_dir(&dir);
+    with_lib_search_path(&mut run_cmd, &dir);
+    let (code, native_out, native_err) = run_output(&mut run_cmd);
     assert_eq!(code, 0, "native C driver failed: {native_out} {native_err}");
 
     // Wasm32 live call through Node/V8 with the same canonical output.
