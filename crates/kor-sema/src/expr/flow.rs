@@ -49,7 +49,7 @@ impl Checker<'_> {
             self.error(
                 DiagCode::ControlFlowEscapesDefer,
                 span,
-                "throw is forbidden inside defer/errdefer/okdefer",
+                "throw is forbidden inside defer/errdefer",
             );
         }
         let err_ty = self.check_expr(value, None, locals);

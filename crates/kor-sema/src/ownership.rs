@@ -162,7 +162,6 @@ impl Checker<'_> {
         {
             if self.defer_consumed.contains(&path.root)
                 || self.errdefer_consumed.contains(&path.root)
-                || self.okdefer_consumed.contains(&path.root)
             {
                 self.error(
                     DiagCode::UseAfterMove,

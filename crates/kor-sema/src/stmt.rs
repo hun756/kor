@@ -108,7 +108,7 @@ impl Checker<'_> {
                     self.error(
                         DiagCode::ControlFlowEscapesDefer,
                         stmt.span,
-                        "return is forbidden inside defer/errdefer/okdefer",
+                        "return is forbidden inside defer/errdefer",
                     );
                 }
                 match value {
@@ -220,7 +220,7 @@ impl Checker<'_> {
                     self.error(
                         DiagCode::ControlFlowEscapesDefer,
                         *span,
-                        "break and continue are forbidden inside defer/errdefer/okdefer",
+                        "break and continue are forbidden inside defer/errdefer",
                     );
                 } else if self.loop_depth == 0 {
                     self.error(
@@ -246,10 +246,7 @@ impl Checker<'_> {
                     if !consumed {
                         continue;
                     }
-                    if self.defer_consumed.contains(name)
-                        || self.errdefer_consumed.contains(name)
-                        || self.okdefer_consumed.contains(name)
-                    {
+                    if self.defer_consumed.contains(name) || self.errdefer_consumed.contains(name) {
                         self.error(
                             DiagCode::UseAfterMove,
                             *span,
@@ -263,7 +260,6 @@ impl Checker<'_> {
                     match kind {
                         DeferKind::Defer => self.defer_consumed.insert(*name),
                         DeferKind::Errdefer => self.errdefer_consumed.insert(*name),
-                        DeferKind::Okdefer => self.okdefer_consumed.insert(*name),
                     };
                 }
                 Ty::Void
