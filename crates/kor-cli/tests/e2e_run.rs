@@ -1502,7 +1502,8 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // std.hash.blake3 joined the workspace manifest.
     // 180 after Sprint 68 (v0.2.0): sys.pal, rt.{context,panic,start} and
     // the parser_decl_items split joined the workspace manifest.
-    assert_eq!(ws_tokens.get(2), Some(&"180"), "{ws_stdout}");
+    // 182 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
+    assert_eq!(ws_tokens.get(2), Some(&"182"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1668,7 +1669,8 @@ fn checks_workspaces_with_kor1_sema() {
     // std.hash.blake3 joined the transitively loaded set.
     // 175 after Sprint 68 (v0.2.0 final): sys.pal + rt.context/rt.panic/rt.start
     // joined the runtime auto-load path (sys.rt imports them).
-    assert_eq!(tokens.get(1), Some(&"175"), "{stdout}");
+    // 177 after v0.2.1-alpha.1: sys.pal.contract and app.fs_walk joined.
+    assert_eq!(tokens.get(1), Some(&"177"), "{stdout}");
     assert!(
         tokens
             .get(2)
