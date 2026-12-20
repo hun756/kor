@@ -456,8 +456,7 @@ impl Drop for LspClient {
     }
 }
 
-const LSP_SOURCE: &str = r#"@profile(.native)
-module app.main
+const LSP_SOURCE: &str = r#"module app.main
 
 import sys.rt { println }
 

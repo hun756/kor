@@ -106,15 +106,14 @@ fn run_output(cmd: &mut Command) -> (bool, String) {
     (out.status.success(), text)
 }
 
-const TRAP_PROGRAM: &str = r#"@profile(.native)
-module main
+const TRAP_PROGRAM: &str = r#"module main
 
 func compute(): i32 {
     let x: i32 = 20 + 22
     return x
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     assert(compute() == 43)
     return 0
 }
@@ -196,13 +195,12 @@ fn trap_path_canonical_invocation_determinism() {
     let _ = std::fs::remove_dir_all(&proj);
 }
 
-const STAGE1_ONLY_PROGRAM: &str = r#"@profile(.native)
-module main
+const STAGE1_ONLY_PROGRAM: &str = r#"module main
 
 import std.path { normalize }
 import sys.rt { println }
 
-func main(): i32 ! Alloc + Io {
+func main(): i32 uses { Alloc.Heap, Io.Console } {
     let n = normalize("a/b/../c")
     println(n.asStr())
     return 0
@@ -237,8 +235,7 @@ fn kor_run_defaults_to_stage1_and_stage0_flag_preserved() {
     let _ = std::fs::remove_dir_all(&proj);
 }
 
-const FS_LIFECYCLE_PROGRAM: &str = r#"@profile(.native)
-module main
+const FS_LIFECYCLE_PROGRAM: &str = r#"module main
 
 import std.fs { exists, readText, writeText, writeAtomic, mkdirAll, removeFile, rename, listDir, FsErr }
 import std.list { List }
@@ -263,7 +260,7 @@ func codeOf(e: FsErr): i32 {
     return c
 }
 
-func tryReadText(path: str, inout out: String): i32 ! Alloc + Fs {
+func tryReadText(path: str, inout out: String): i32 uses { Alloc.Heap, Fs.Read, Fs.Write } {
     let code: i32 = 0
     out = readText(path) catch (e) => {
         code = codeOf(e)
@@ -272,7 +269,7 @@ func tryReadText(path: str, inout out: String): i32 ! Alloc + Fs {
     return code
 }
 
-func tryListDir(path: str, inout out: List<String>): i32 ! Alloc + Fs {
+func tryListDir(path: str, inout out: List<String>): i32 uses { Alloc.Heap, Fs.Read, Fs.Write } {
     let code: i32 = 0
     out = listDir(path) catch (e) => {
         code = codeOf(e)
@@ -290,7 +287,7 @@ func hasName(inout names: List<String>, want: str): bool {
     return false
 }
 
-func main(): i32 ! Alloc + Fs {
+func main(): i32 uses { Alloc.Heap, Fs.Read, Fs.Write } {
     let mrc = mkdirAll("work/sub")
     if mrc != 0 {
         return -1
