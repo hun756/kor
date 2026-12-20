@@ -495,7 +495,7 @@ fn owner_assoc_interface_methods_callback_region_and_hygiene_green() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=189 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=191 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
