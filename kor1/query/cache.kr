@@ -2,8 +2,12 @@ module query.cache
 
 import std.list { List }
 import std.str { Str, StrBuf, strEq }
+import std.interner { Interner }
 import std.hash.blake3 { blake3Digest }
 import syntax.kind { NodeKind, SyntaxNode, TokKind, Token }
+import syntax.parser { parseFile }
+import hir.lower { lowerToHir }
+import hir.types { HirItemKind, Visibility }
 
 // Sprint 32B/32C: persistent per-workspace `.kri` cache (RFC-0015).
 // KRI1 (32B) stored only the (path, srcHash, itemTreeHash, bodyClean)
@@ -552,4 +556,139 @@ export func kriHashEq(a: u8[], b: u8[]): bool {
 
 export func kriSrcHash(src: Str): List<u8> uses { Alloc.Heap } {
     return digest32(src)
+}
+
+// ------------------------------------------------------------ PAL iface hash
+// RFC-0002 Rev 5 / RFC-0010 Rev 4: `pal_iface_hash` locks the exported
+// signature surface of a PAL module against the canonical `sys.pal`.
+// First `.kri`-side hash slice: a pure helper, not yet persisted in the
+// KRI2 container. Export items are canonicalized order-independently
+// (sorted by name) and hashed without function bodies. Non-function
+// declarations currently hash their full node (member-signature filtering
+// is a follow-up); the four shipping PAL files only export `type Str`
+// and functions, so this already covers them.
+
+meta const KRI_IFACE_NONE_OWNER: u32 = 0xFFFFFFFF
+meta const KRI_IFACE_FNV_OFFSET: u64 = 0xCBF29CE484222325
+meta const KRI_IFACE_FNV_PRIME: u64 = 0x100000001B3
+
+func kriIfaceFnvByte(h: u64, b: u8): u64 => (h ^ b.toU64()) *% KRI_IFACE_FNV_PRIME
+
+struct KriIfaceEntry {
+    nameSym: u32
+    kindByte: u8
+    startTok: usize
+    endTok: usize
+}
+
+func kriIfaceStrLess(a: Str, b: Str): bool {
+    const n = if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    }
+    let i: usize = 0
+    while i < n {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+        i += 1
+    }
+    return a.len < b.len
+}
+
+func kriSortIfaceEntries(inout entries: List<KriIfaceEntry>, interner: Interner) {
+    let i: usize = 1
+    while i < entries.len() {
+        const cur = entries.asSlice()[i]
+        let j = i
+        while j > 0 {
+            const prev = entries.asSlice()[j - 1]
+            if !kriIfaceStrLess(
+                interner.resolve(cur.nameSym),
+                interner.resolve(prev.nameSym)
+            ) {
+                break
+            }
+            const _ = entries.set(j, prev)
+            j -= 1
+        }
+        const _ = entries.set(j, cur)
+        i += 1
+    }
+}
+
+export func kriPalIfaceHash(src: Str): u64 uses { Alloc.Heap } {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    const tree = parseFile(src, inout interner)
+    const toks = tree.tokens.asSlice()
+    const nodes = tree.nodes.asSlice()
+    const hir = lowerToHir(src, toks, nodes, inout interner)
+    let entries = List<KriIfaceEntry>.new()
+    const items = hir.items.asSlice()
+    for i in 0..items.len {
+        const it = items[i]
+        if it.vis != .Export || it.ownerIdx != KRI_IFACE_NONE_OWNER {
+            continue
+        }
+        let endTok = it.sigEndTok
+        if it.kind != .Func && it.kind != .ExternFunc {
+            const nIdx = it.nodeIdx.toUsize()
+            if nIdx < nodes.len {
+                endTok = nodes[nIdx].firstTok + nodes[nIdx].tokCount
+            }
+        }
+        entries.push(KriIfaceEntry {
+                nameSym: it.nameSym,
+                kindByte: it.kind.toU8(),
+                startTok: it.sigStartTok,
+                endTok: endTok
+            })
+    }
+    kriSortIfaceEntries(inout entries, interner)
+    let buf = List<u8>.new()
+    const tag: Str = "pal_iface.v1"
+    for bi in 0..tag.len {
+        buf.push(tag[bi])
+    }
+    buf.push(0)
+    const modName = interner.resolve(hir.moduleSym)
+    for bi in 0..modName.len {
+        buf.push(modName[bi])
+    }
+    buf.push(0)
+    for ei in 0..entries.len() {
+        const e = entries.asSlice()[ei]
+        buf.push(e.kindByte)
+        const nm = interner.resolve(e.nameSym)
+        for bi in 0..nm.len {
+            buf.push(nm[bi])
+        }
+        buf.push(0)
+        let ti = e.startTok
+        while ti < e.endTok && ti < toks.len {
+            const t = toks[ti]
+            const trivia = t.kind == TokKind.Whitespace || t.kind == TokKind.Newline || t.kind == TokKind.LineComment || t.kind == TokKind.DocComment || t.kind == TokKind.BlockComment
+            if !trivia {
+                buf.push(t.kind.toU8())
+                for bi in 0..t.len {
+                    buf.push(src[t.start + bi])
+                }
+                buf.push(0)
+            }
+            ti += 1
+        }
+        buf.push(0xFF)
+    }
+    let h: u64 = KRI_IFACE_FNV_OFFSET
+    for bi in 0..buf.len() {
+        h = kriIfaceFnvByte(h, buf.asSlice()[bi])
+    }
+    (move buf).free()
+    (move entries).free()
+    (move hir).free()
+    return h
 }
