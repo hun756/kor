@@ -1491,3 +1491,39 @@ fn lossless_cst_over_every_unary_bang_form() {
         }
     }
 }
+
+#[test]
+fn reserved_names_rejected_as_field_and_parameter_names() {
+    let reserved = [
+        "raw", "move", "in", "inout", "pure", "uses", "forbids", "with", "try",
+    ];
+    for name in reserved {
+        let source = format!("struct S {{\n  {name}: i32\n}}\nfunc f({name}: i32) {{\n}}\n");
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(&source, FileId(0), &mut diagnostics);
+        assert_eq!(root.to_string(), source, "CST must round-trip losslessly");
+        let messages = diagnostics
+            .items()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == DiagCode::UnexpectedToken)
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("field name")),
+            "missing field diagnostic for `{name}`: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("parameter name")),
+            "missing parameter diagnostic for `{name}`: {messages:?}"
+        );
+    }
+    let source = "struct S {\n  value: i32\n}\nfunc f(inout out: i32, move input: i32) {\n}\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+}

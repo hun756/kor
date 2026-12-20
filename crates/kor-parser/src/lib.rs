@@ -100,6 +100,25 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes an identifier used as a field or parameter name, rejecting
+    /// the reserved contract keywords from RFC-0002 with a clear diagnostic.
+    fn expect_member_name(&mut self, role: &str) {
+        const RESERVED_NAMES: &[&str] = &[
+            "raw", "move", "in", "inout", "pure", "uses", "forbids", "with", "try",
+        ];
+        self.consume_trivia();
+        if RESERVED_NAMES.contains(&self.current().text) {
+            let name = self.current().text;
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                format!("`{name}` is reserved and cannot be used as a {role} name"),
+            );
+            self.bump();
+        } else {
+            self.expect(SyntaxKind::Ident);
+        }
+    }
+
     fn split_shift_close(&mut self) {
         self.consume_trivia();
         if self.peek() != SyntaxKind::Shr {

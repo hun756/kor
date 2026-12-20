@@ -698,7 +698,7 @@ impl Parser<'_> {
             self.bump();
             self.builder.finish_node();
         }
-        self.expect(SyntaxKind::Ident);
+        self.expect_member_name("field");
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
         self.consume_trivia();
@@ -906,10 +906,12 @@ impl Parser<'_> {
         if matches!(
             self.peek(),
             SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move
-        ) {
+        ) && self.peek_significant(1) != Some(SyntaxKind::Colon)
+        {
             self.bump();
+            self.consume_trivia();
         }
-        self.expect(SyntaxKind::Ident);
+        self.expect_member_name("parameter");
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
         self.builder.finish_node();
