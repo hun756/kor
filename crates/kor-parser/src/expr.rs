@@ -733,11 +733,28 @@ fn continues_after_newline(kind: SyntaxKind, newline_before: bool) -> bool {
             | SyntaxKind::Minus
             | SyntaxKind::Star
             | SyntaxKind::Slash
+            | SyntaxKind::Percent
             | SyntaxKind::PlusPercent
+            | SyntaxKind::MinusPercent
+            | SyntaxKind::StarPercent
             | SyntaxKind::PlusPipe
+            | SyntaxKind::MinusPipe
+            | SyntaxKind::StarPipe
             | SyntaxKind::PlusQuestion
+            | SyntaxKind::MinusQuestion
+            | SyntaxKind::StarQuestion
+            | SyntaxKind::SlashQuestion
+            | SyntaxKind::Amp
+            | SyntaxKind::Pipe
+            | SyntaxKind::Caret
+            | SyntaxKind::Shl
+            | SyntaxKind::Shr
             | SyntaxKind::EqEq
             | SyntaxKind::BangEq
+            | SyntaxKind::Lt
+            | SyntaxKind::LtEq
+            | SyntaxKind::Gt
+            | SyntaxKind::GtEq
             | SyntaxKind::Catch
     )
 }
