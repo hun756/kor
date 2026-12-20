@@ -14,9 +14,19 @@ import std.string { String }
 import std.str { StrBuf, endsWith, startsWith, strEq }
 import hir.lower { lowerToHir }
 import ws.manifest { WsManifest, globMatch }
+import ws.pkg { PKG_CONTRACT_RUNTIME_NONE }
+import hir.types { HirItemKind }
 import sema.model { SemaProgram }
 import sema.scan_extra { ingestModulePre }
 import sema.derive { registerKabiForModule, registerTestForModule }
+import sema.effects {
+    fxComputeInferred,
+    propMaskOf,
+    lowestEffBit,
+    lowestPropBit,
+    effNameOfBit,
+    propNameOfBit
+}
 import sema.diag { DiagKind, SemaDiag }
 import query.db { FileId, QueryDb }
 import syntax.kind { NodeKind, SyntaxNode, Token }
@@ -663,6 +673,201 @@ export func checkReservedNamespaces(
                 tokStart: tokStart,
                 tokLen: 0
             })
+    }
+}
+
+func pkgPathUnderRoot(root: Str, path: Str): bool uses { Alloc.Heap } {
+    if root.len == 0 || path.len == 0 {
+        return false
+    }
+    const rn = normalizePlatformPath(root)
+    defer {
+        (move rn).free()
+    }
+    const pn = normalizePlatformPath(path)
+    defer {
+        (move pn).free()
+    }
+    const r = rn.asStr()
+    const p = pn.asStr()
+    if strEq(root, ".") {
+        return !startsWith(p, "../") && !isBuiltinPlatformPath(p)
+    }
+    let rend = r.len
+    while rend > 0 && r[rend - 1] == b'/' {
+        rend -= 1
+    }
+    if rend == 0 || p.len <= rend {
+        return false
+    }
+    for i in 0..rend {
+        if p[i] != r[i] {
+            return false
+        }
+    }
+    return p[rend] == b'/'
+}
+
+func pkgModuleIsRoot(db: QueryDb, modIdx: u32, root: Str): bool uses { Alloc.Heap } {
+    for fi in 0..db.fileCount() {
+        const fid = FileId { raw: fi.toU32() }
+        if db.slotAt(fid).modIdx == modIdx {
+            return pkgPathUnderRoot(root, db.pathSlice(fid))
+        }
+    }
+    return false
+}
+
+func pkgNameIsCore(name: Str): bool => strEq(name, "core") || startsWith(name, "core.")
+
+func pkgNameIsHosted(name: Str): bool {
+    return strEq(name, "std") || startsWith(name, "std.")
+    || strEq(name, "sys") || startsWith(name, "sys.")
+    || strEq(name, "rt") || startsWith(name, "rt.")
+}
+
+func pkgRuntimeIsBuiltinModule(name: Str): bool {
+    if pkgNameIsHosted(name) {
+        return true
+    }
+    return strEq(name, "core.intrinsics")
+}
+
+func pkgFirstEffForProp(actual: u64, pbit: u32): u64 {
+    let rest = actual
+    while rest != 0 {
+        const b = lowestEffBit(rest)
+        if (propMaskOf(b) & pbit) != 0 {
+            return b
+        }
+        rest = rest ^ b
+    }
+    return 0
+}
+
+// v0.2.1 [contract] enforcement: PAL-free core boundaries, runtime = "none"
+// hosted-import rejection, and root-package forbids effect ceilings.
+export func checkPkgContractRules(
+    inout prog: SemaProgram,
+    db: QueryDb,
+    root: Str,
+    inout interner: Interner,
+    inout ws: WsManifest,
+    inout diags: List<SemaDiag>
+) uses { Alloc.Heap } {
+    const runtimeNone = ws.contractRuntime == PKG_CONTRACT_RUNTIME_NONE
+    let rootPkgName: Str = ""
+    if ws.rootPkgNameSym != 0 {
+        rootPkgName = interner.resolve(ws.rootPkgNameSym)
+    }
+    const rootPkgIsCore = pkgNameIsCore(rootPkgName)
+    const imps = prog.imports.asSlice()
+    for idx in 0..imps.len() {
+        const imp = imps[idx]
+        if imp.fromModIdx.toUsize() >= prog.modules.len() {
+            continue
+        }
+        const fromMeta = prog.modules.asSlice()[imp.fromModIdx.toUsize()]
+        const fromName = interner.resolve(fromMeta.modSym)
+        const targetName = interner.resolve(imp.targetModSym)
+        let isCore = pkgNameIsCore(fromName)
+        if !isCore && rootPkgIsCore && pkgModuleIsRoot(db, imp.fromModIdx, root) {
+            isCore = true
+        }
+        if isCore && (strEq(targetName, "sys.pal") || startsWith(targetName, "sys.pal.")) {
+            let msg = String.new()
+            msg.appendBytes("core module '")
+            msg.appendBytes(fromName)
+            msg.appendBytes("' cannot import PAL module '")
+            msg.appendBytes(targetName)
+            msg.appendBytes("' (core package/modules must stay PAL-free)")
+            const msym = interner.intern(msg.asStr())
+            (move msg).free()
+            diags.push(SemaDiag {
+                    msgSym: msym,
+                    kind: .LayerViolation,
+                    modSym: fromMeta.modSym,
+                    subjectSym: imp.targetModSym,
+                    tokStart: imp.tokStart,
+                    tokLen: 0
+                })
+        }
+        if runtimeNone && !pkgRuntimeIsBuiltinModule(fromName) && pkgNameIsHosted(targetName) {
+            let msg = String.new()
+            msg.appendBytes("package contract runtime = 'none' forbids hosted import '")
+            msg.appendBytes(targetName)
+            msg.appendBytes("' from module '")
+            msg.appendBytes(fromName)
+            msg.appendByte(b'\'')
+            const msym = interner.intern(msg.asStr())
+            (move msg).free()
+            diags.push(SemaDiag {
+                    msgSym: msym,
+                    kind: .CeilingViolation,
+                    modSym: fromMeta.modSym,
+                    subjectSym: imp.targetModSym,
+                    tokStart: imp.tokStart,
+                    tokLen: 0
+                })
+        }
+    }
+    if ws.contractForbids.len() > 0 && (ws.contractForbidEff != 0 || ws.contractForbidProp != 0) {
+        const inferred = fxComputeInferred(inout prog)
+        const items = prog.items.asSlice()
+        const mods = prog.modules.asSlice()
+        for i in 0..items.len() {
+            if i >= inferred.len() {
+                continue
+            }
+            const it = items[i]
+            if it.kind != HirItemKind.Func {
+                continue
+            }
+            if it.modIdx.toUsize() >= mods.len() {
+                continue
+            }
+            if !pkgModuleIsRoot(db, it.modIdx, root) {
+                continue
+            }
+            const actual = inferred.asSlice()[i]
+            const propBad = propMaskOf(actual) & ws.contractForbidProp
+            const effBad = actual & ws.contractForbidEff
+            if propBad == 0 && effBad == 0 {
+                continue
+            }
+            let msg = String.new()
+            if propBad != 0 {
+                const pbit = lowestPropBit(propBad)
+                const obit = pkgFirstEffForProp(actual, pbit)
+                msg.appendBytes("package contract forbids '")
+                msg.appendBytes(propNameOfBit(pbit))
+                msg.appendBytes("', but function '")
+                msg.appendBytes(interner.resolve(it.nameSym))
+                msg.appendBytes("' transitively uses '")
+                msg.appendBytes(effNameOfBit(obit))
+                msg.appendByte(b'\'')
+            } else {
+                const ebit = lowestEffBit(effBad)
+                msg.appendBytes("package contract forbids '")
+                msg.appendBytes(effNameOfBit(ebit))
+                msg.appendBytes("', but function '")
+                msg.appendBytes(interner.resolve(it.nameSym))
+                msg.appendBytes("' transitively uses '")
+                msg.appendBytes(effNameOfBit(ebit))
+                msg.appendByte(b'\'')
+            }
+            const msym = interner.intern(msg.asStr())
+            (move msg).free()
+            diags.push(SemaDiag {
+                    msgSym: msym,
+                    kind: .CeilingViolation,
+                    modSym: mods[it.modIdx.toUsize()].modSym,
+                    subjectSym: it.nameSym,
+                    tokStart: it.tokStart,
+                    tokLen: 0
+                })
+        }
+        (move inferred).free()
     }
 }
 

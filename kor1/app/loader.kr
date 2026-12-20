@@ -19,7 +19,7 @@ import ws.pkg { PkgManifest, parsePackage }
 import sema.model { SemaProgram }
 import sema.body { checkLockRankCalls, checkModuleBodies }
 import sema.check_impl { evalStaticAsserts }
-import sema.effects { runFxGates, pkgCeilEffOf, pkgCeilPropOf, fxResetBodies, fxRefineModuleBodies }
+import sema.effects { runFxGates, pkgCeilEffOf, pkgCeilPropOf, effBitOfName, propBitOfName, fxResetBodies, fxRefineModuleBodies }
 import sema.derive { registerDerivesForModule }
 import sema.diag { SemaDiag }
 import query.db { FileId, QueryDb }
@@ -279,6 +279,11 @@ export linear class PkgGraph {
     export ceilStarts: List<u32>
     export ceilCounts: List<u32>
     export errorCount: i32
+    export rootNameSym: u32
+    export contractRuntime: u32
+    export contractTrap: u32
+    export contractForbids: List<u32>
+    export contractRequires: List<u32>
 
     export move func free() {
         (move this.names).free()
@@ -291,6 +296,8 @@ export linear class PkgGraph {
         (move this.ceilFlat).free()
         (move this.ceilStarts).free()
         (move this.ceilCounts).free()
+        (move this.contractForbids).free()
+        (move this.contractRequires).free()
         consume(move this)
     }
 }
@@ -308,7 +315,12 @@ func emptyPkgGraph(): PkgGraph uses { Alloc.Heap } {
         ceilFlat: List<u32>.withCapacity(PKG_WALK_CAP),
         ceilStarts: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
         ceilCounts: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
-        errorCount: 0
+        errorCount: 0,
+        rootNameSym: 0,
+        contractRuntime: 0,
+        contractTrap: 0,
+        contractForbids: List<u32>.withCapacity(PKG_LIST_MIN_CAP),
+        contractRequires: List<u32>.withCapacity(PKG_LIST_MIN_CAP)
     }
 }
 
@@ -595,6 +607,15 @@ export func buildPkgGraph(
     } else {
         interner.intern("root")
     }
+    g.rootNameSym = rootNameSym
+    g.contractRuntime = rootMan.contractRuntime
+    g.contractTrap = rootMan.contractTrap
+    for ci in 0..rootMan.contractForbids.len() {
+        g.contractForbids.push(rootMan.contractForbids.asSlice()[ci])
+    }
+    for ci in 0..rootMan.contractRequires.len() {
+        g.contractRequires.push(rootMan.contractRequires.asSlice()[ci])
+    }
     activeDirs.push(rootDirSym)
     activeNames.push(rootNameSym)
     walkPkgDeps(
@@ -613,11 +634,38 @@ export func buildPkgGraph(
     return move g
 }
 
+export func attachPkgContract(inout ws: WsManifest, graph: PkgGraph, interner: Interner) uses { Alloc.Heap } {
+    ws.rootPkgNameSym = graph.rootNameSym
+    ws.contractRuntime = graph.contractRuntime
+    ws.contractTrap = graph.contractTrap
+    let eff: u64 = 0
+    let prop: u32 = 0
+    const forbids = graph.contractForbids.asSlice()
+    for i in 0..forbids.len() {
+        const sym = forbids[i]
+        ws.contractForbids.push(sym)
+        const name = interner.resolve(sym)
+        if name.len > 0 && name[0] == b'-' {
+            eff = eff | pkgCeilEffOf(name)
+            prop = prop | pkgCeilPropOf(name)
+        } else {
+            eff = eff | effBitOfName(name)
+            prop = prop | propBitOfName(name)
+        }
+    }
+    const requires = graph.contractRequires.asSlice()
+    for i in 0..requires.len() {
+        ws.contractRequires.push(requires[i])
+    }
+    ws.contractForbidEff = eff
+    ws.contractForbidProp = prop
+}
+
 export func attachPkgCeils(inout ws: WsManifest, graph: PkgGraph) uses { Alloc.Heap } {
     for i in 0..graph.names.len() {
         ws.pkgNames.push(graph.names.asSlice()[i])
-        ws.pkgCeilEff.push(graph.ceilEffs.asSlice()[i])
-        ws.pkgCeilProp.push(graph.ceilProps.asSlice()[i])
+        ws.pkgCeilEff.push(graph.ceilEffs.asSlice()[i] | ws.contractForbidEff)
+        ws.pkgCeilProp.push(graph.ceilProps.asSlice()[i] | ws.contractForbidProp)
     }
 }
 

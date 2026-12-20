@@ -1,6 +1,6 @@
 module ws.pkg
 
-import std.str { Str }
+import std.str { Str, startsWith }
 import std.list { List }
 import std.interner { Interner }
 
@@ -8,12 +8,24 @@ import std.interner { Interner }
 //   [package] name/version/edition/entry
 //   [dependencies] name = { path = "../x", ceilings = ["-Blocking", ...] }
 //   [contract] runtime/trap/forbids/requires (v0.2.1; absent = unset)
+//   [modules."name"] path/interface/when/forbids/requires (absent = unset)
 
 export struct PkgDepSpec {
     export nameSym: u32
     export pathSym: u32
     export ceilStart: usize
     export ceilCount: usize
+}
+
+export struct PkgModuleSpec {
+    export nameSym: u32
+    export pathSym: u32
+    export interfaceSym: u32
+    export featureSym: u32
+    export forbidStart: usize
+    export forbidCount: usize
+    export requireStart: usize
+    export requireCount: usize
 }
 
 export linear class PkgManifest {
@@ -28,12 +40,18 @@ export linear class PkgManifest {
     export contractTrap: u32
     export contractForbids: List<u32>
     export contractRequires: List<u32>
+    export modules: List<PkgModuleSpec>
+    export moduleForbids: List<u32>
+    export moduleRequires: List<u32>
 
     export move func free() {
         (move this.deps).free()
         (move this.ceilSyms).free()
         (move this.contractForbids).free()
         (move this.contractRequires).free()
+        (move this.modules).free()
+        (move this.moduleForbids).free()
+        (move this.moduleRequires).free()
         consume(move this)
     }
 }
@@ -42,6 +60,7 @@ export meta const PKG_SECTION_NONE: u32 = 0
 export meta const PKG_SECTION_PACKAGE: u32 = 1
 export meta const PKG_SECTION_DEPS: u32 = 2
 export meta const PKG_SECTION_CONTRACT: u32 = 3
+export meta const PKG_SECTION_MODULES: u32 = 4
 
 export meta const PKG_CONTRACT_RUNTIME_UNSET: u32 = 0
 export meta const PKG_CONTRACT_RUNTIME_NONE: u32 = 1
@@ -247,6 +266,64 @@ func parseContractList(
     }
 }
 
+func parseWhenFeature(
+    src: Str,
+    inout pos: usize,
+    inout m: PkgManifest,
+    inout interner: Interner
+): u32 uses { Alloc.Heap } {
+    skipInlineSpace(src, inout pos)
+    if pos >= src.len || src[pos] != PKG_LBRACE {
+        m.errorCount += 1
+        skipPkgValue(src, inout pos)
+        return 0
+    }
+    pos += 1
+    let feature: u32 = 0
+    loop {
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len {
+            m.errorCount += 1
+            return feature
+        }
+        if src[pos] == PKG_RBRACE {
+            pos += 1
+            return feature
+        }
+        if src[pos] == PKG_COMMA {
+            pos += 1
+            continue
+        }
+        const wk = parsePkgKey(src, inout pos, inout interner)
+        if wk == 0 {
+            m.errorCount += 1
+            skipPkgValue(src, inout pos)
+            return feature
+        }
+        skipInlineSpace(src, inout pos)
+        if pos >= src.len || src[pos] != PKG_EQ {
+            m.errorCount += 1
+            return feature
+        }
+        pos += 1
+        skipInlineSpace(src, inout pos)
+        const wname = interner.resolve(wk)
+        switch wname {
+            "feature" => {
+                const val = parsePkgQuoted(src, inout pos, inout interner)
+                if val == 0 {
+                    m.errorCount += 1
+                } else {
+                    feature = val
+                }
+            }
+            _ => {
+                skipPkgValue(src, inout pos)
+            }
+        }
+    }
+}
+
 func parseDepTable(
     nameSym: u32,
     src: Str,
@@ -331,9 +408,13 @@ export func parsePackage(src: Str, inout interner: Interner): PkgManifest uses {
         contractRuntime: PKG_CONTRACT_RUNTIME_UNSET,
         contractTrap: PKG_CONTRACT_TRAP_UNSET,
         contractForbids: List<u32>.withCapacity(4),
-        contractRequires: List<u32>.withCapacity(4)
+        contractRequires: List<u32>.withCapacity(4),
+        modules: List<PkgModuleSpec>.withCapacity(4),
+        moduleForbids: List<u32>.withCapacity(4),
+        moduleRequires: List<u32>.withCapacity(4)
     }
     let section: u32 = PKG_SECTION_NONE
+    let activeModule: usize = 0
     let pos: usize = 0
     loop {
         skipPkgWs(src, inout pos)
@@ -346,19 +427,53 @@ export func parsePackage(src: Str, inout interner: Interner): PkgManifest uses {
                 pos += 1
             }
             const hstart = pos
-            while pos < src.len && src[pos] != PKG_RBRACKET && src[pos] != PKG_LF {
+            let inQuote = false
+            while pos < src.len && src[pos] != PKG_LF {
+                const hb = src[pos]
+                if hb == PKG_QUOTE {
+                    inQuote = !inQuote
+                    pos += 1
+                    continue
+                }
+                if hb == PKG_RBRACKET && !inQuote {
+                    break
+                }
                 pos += 1
             }
             let hend = pos
             while hend > hstart && (src[hend - 1] == PKG_SPACE || src[hend - 1] == PKG_TAB || src[hend - 1] == PKG_CR) {
                 hend -= 1
             }
-            const secSym = interner.intern(src[hstart..hend])
-            section = switch interner.resolve(secSym) {
-                "package" => PKG_SECTION_PACKAGE
-                "dependencies" => PKG_SECTION_DEPS
-                "contract" => PKG_SECTION_CONTRACT
-                _ => PKG_SECTION_NONE
+            const header = src[hstart..hend]
+            section = PKG_SECTION_NONE
+            if startsWith(header, "modules.") && header.len > 8 && header[8] == PKG_QUOTE {
+                const rest = header[8..header.len]
+                if rest.len > 2 && rest[rest.len - 1] == PKG_QUOTE {
+                    const nameText = rest[1..rest.len - 1]
+                    const modNameSym = interner.intern(nameText)
+                    activeModule = m.modules.len()
+                    m.modules.push(PkgModuleSpec {
+                            nameSym: modNameSym,
+                            pathSym: 0,
+                            interfaceSym: 0,
+                            featureSym: 0,
+                            forbidStart: m.moduleForbids.len(),
+                            forbidCount: 0,
+                            requireStart: m.moduleRequires.len(),
+                            requireCount: 0
+                        })
+                    section = PKG_SECTION_MODULES
+                } else {
+                    m.errorCount += 1
+                }
+            } else {
+                const secSym = interner.intern(header)
+                section = switch interner.resolve(secSym) {
+                    "package" => PKG_SECTION_PACKAGE
+                    "dependencies" => PKG_SECTION_DEPS
+                    "contract" => PKG_SECTION_CONTRACT
+                    _ => PKG_SECTION_NONE
+                }
             }
             skipToLineEnd(src, inout pos)
             continue
@@ -458,6 +573,56 @@ export func parsePackage(src: Str, inout interner: Interner): PkgManifest uses {
                 _ => {
                     skipPkgValue(src, inout pos)
                 }
+            }
+            skipToLineEnd(src, inout pos)
+            continue
+        }
+        if section == PKG_SECTION_MODULES {
+            if activeModule < m.modules.len() {
+                let spec = m.modules.asSlice()[activeModule]
+                const mname = interner.resolve(key)
+                switch mname {
+                    "path" => {
+                        const val = parsePkgQuoted(src, inout pos, inout interner)
+                        if val == 0 {
+                            m.errorCount += 1
+                        } else {
+                            spec.pathSym = val
+                        }
+                    }
+                    "interface" => {
+                        const val = parsePkgQuoted(src, inout pos, inout interner)
+                        if val == 0 {
+                            m.errorCount += 1
+                        } else {
+                            spec.interfaceSym = val
+                        }
+                    }
+                    "when" => {
+                        const feat = parseWhenFeature(src, inout pos, inout m, inout interner)
+                        if feat != 0 {
+                            spec.featureSym = feat
+                        }
+                    }
+                    "forbids" => {
+                        const before = m.moduleForbids.len()
+                        const errs = parseContractList(src, inout pos, inout m.moduleForbids, inout interner)
+                        m.errorCount += errs
+                        spec.forbidCount += m.moduleForbids.len() - before
+                    }
+                    "requires" => {
+                        const before = m.moduleRequires.len()
+                        const errs = parseContractList(src, inout pos, inout m.moduleRequires, inout interner)
+                        m.errorCount += errs
+                        spec.requireCount += m.moduleRequires.len() - before
+                    }
+                    _ => {
+                        skipPkgValue(src, inout pos)
+                    }
+                }
+                const _ = m.modules.set(activeModule, spec)
+            } else {
+                skipPkgValue(src, inout pos)
             }
             skipToLineEnd(src, inout pos)
             continue
