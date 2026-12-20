@@ -185,10 +185,12 @@ pub(super) fn simd_binary(ctx: &mut NodeCheckCtx<'_>, lhs: KirValId, rhs: KirVal
         (Some(a), Some(b)) => same_type(omega, a, b),
         _ => false,
     };
-    let ok = op <= 8
+    let op_ok = op <= 10
+        && (op != 3 || info.as_ref().is_some_and(|i| i.kind == ElemKind::Float))
+        && (op < 9 || info.as_ref().is_some_and(|i| i.kind != ElemKind::Float));
+    let ok = op_ok
         && same
         && info.is_some()
-        && (op != 3 || info.is_some_and(|i| i.kind == ElemKind::Float))
         && ctx.results.len() == 1
         && match (lhs_ty, ty_of(omega, ctx.results[0])) {
             (Some(v), Some(r)) => same_type(omega, r, v),
