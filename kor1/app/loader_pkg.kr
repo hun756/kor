@@ -1,4 +1,3 @@
-@profile(.native)
 module app.loader_pkg
 
 import sys.rt {
@@ -41,7 +40,7 @@ import app.loader {
     ParsedOut,
     readIfExists
 }
-import app.loader_emit { dirOf, tryLoadModule, recordCandidateJob }
+import app.loader_emit { dirOf, tryLoadModule, recordCandidateJob, mappedModulePath, searchStartDir }
 
 export func collectModuleJob(
     wsRoot: Str,
@@ -52,12 +51,17 @@ export func collectModuleJob(
     inout interner: Interner,
     inout jobs: List<ParseJob>,
     inout paths: List<u8>
-): i32 uses { Alloc.Heap, Fs.Read, Fs.Write } {
+): i32 uses { Alloc.Heap, Fs.Read, Fs.Write, Env } {
     let rel = StrBuf.new()
     defer {
         (move rel).free()
     }
-    buildRelPath(modPath, inout rel)
+    let mappedBuf = StrBuf.new()
+    defer {
+        (move mappedBuf).free()
+    }
+    mappedModulePath(modPath, entryDir, inout mappedBuf)
+    buildRelPath(mappedBuf.asStr(), inout rel)
     const relStr = rel.asStr()
     const r1 = recordCandidateJob(wsRoot, relStr, ".kr", inout jobs, inout paths)
     if r1 != -1 {
@@ -90,7 +94,16 @@ export func collectModuleJob(
             }
         }
     }
-    let anc = entryDir
+    let search = StrBuf.new()
+    defer {
+        (move search).free()
+    }
+    const haveSearch = searchStartDir(entryDir, inout search)
+    let anc: Str = if haveSearch {
+        search.asStr()
+    } else {
+        entryDir
+    }
     loop {
         if anc.len == 0 {
             break
@@ -110,6 +123,19 @@ export func collectModuleJob(
             break
         }
         anc = parent
+    }
+    let treeBuf: u8[1024] = [0; 1024]
+    const treeProbe: str = "KOR1_TREE"
+    const treeN = envCopy(treeProbe, inout treeBuf)
+    if treeN > 0 {
+        let tm = treeN.toUsize()
+        if tm > 1024 {
+            tm = 1024
+        }
+        const rt = recordCandidateJob(treeBuf[0..tm], relStr, ".kr", inout jobs, inout paths)
+        if rt != -1 {
+            return rt
+        }
     }
     const r3 = recordCandidateJob("kor1", relStr, ".kr", inout jobs, inout paths)
     if r3 != -1 {
@@ -342,6 +368,18 @@ export func loadWorkspaceIntoDbParallel(
         parseFailed = true
     }
     if resolveImports {
+        const cAuto = interner.intern("rt.context")
+        if seen.insert(cAuto, 1) {
+            pending.push(cAuto)
+        }
+        const pAuto = interner.intern("rt.panic")
+        if seen.insert(pAuto, 1) {
+            pending.push(pAuto)
+        }
+        const sAuto = interner.intern("rt.start")
+        if seen.insert(sAuto, 1) {
+            pending.push(sAuto)
+        }
         const parallelOn = !cache.ok && overlayIsEmpty(overlays)
         let qi: usize = 0
         while qi < pending.len() {

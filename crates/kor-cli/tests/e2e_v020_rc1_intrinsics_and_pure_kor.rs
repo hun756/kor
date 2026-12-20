@@ -421,21 +421,13 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
     }
     assert_eq!(
         externs.len(),
-        27,
-        "sys.rt extern table must be reduced to 27 entries: {externs:?}"
+        0,
+        "Sprint 68 removed every sys.rt extern declaration: {externs:?}"
     );
     let mut unique = externs.clone();
     unique.sort();
     unique.dedup();
-    assert_eq!(unique.len(), 27, "sys.rt extern names must be unique");
-    assert_eq!(
-        externs
-            .iter()
-            .filter(|name| name.as_str() == "kor_rt_stdout_write")
-            .count(),
-        1,
-        "stdout extern must be declared exactly once"
-    );
+    assert_eq!(unique.len(), 0, "sys.rt extern names must be empty");
     for removed in [
         "kor_rt_memset",
         "kor_rt_memmove",
@@ -511,7 +503,7 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
     );
     assert!(hygiene.status.success(), "hygiene failed: {hygiene_text}");
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=179 rt_externs=27"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=187 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 }

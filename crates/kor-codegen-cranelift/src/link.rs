@@ -18,7 +18,10 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use kor_kir::{KirType, Omega};
+use kor_kir::{
+    CallingConv, KirLambda, KirLambdaId, KirNode, KirOp, KirRegion, KirType, KirTypeId, KirValue,
+    Omega, StateKind,
+};
 
 use crate::jit::{MAIN_WITH_ARGS, MAIN_WITHOUT_ARGS, RUNTIME_SHIM};
 
@@ -193,6 +196,303 @@ fn default_linker_name() -> &'static str {
     if cfg!(windows) { "link.exe" } else { "cc" }
 }
 
+fn legacy_shim_required(omega: &Omega) -> bool {
+    omega.externs.iter().any(|(_, function)| {
+        let name = function.name.as_str();
+        name.starts_with("kor_rt_")
+            || name.starts_with("__kor_pal_")
+            || name.starts_with("kor_capi_")
+            || name.starts_with("kor_kabi_")
+            || name.starts_with("kor_alloc")
+            || name.starts_with("kor_realloc")
+            || name.starts_with("kor_free")
+            || name == "kor_test_write_stdout"
+    })
+}
+
+fn find_lambda(omega: &Omega, name: &str) -> Option<KirLambdaId> {
+    omega
+        .lambdas
+        .iter()
+        .find(|(_, lambda)| lambda.name == name)
+        .map(|(id, _)| id)
+}
+
+fn fn_sig_parts(omega: &Omega, sig: KirTypeId) -> Option<(Vec<KirTypeId>, Vec<KirTypeId>)> {
+    match omega.types.get(sig) {
+        Some(KirType::FnSig { params, results }) => Some((params.clone(), results.clone())),
+        _ => None,
+    }
+}
+
+fn is_state_ty(omega: &Omega, ty: KirTypeId) -> bool {
+    matches!(omega.types.get(ty), Some(KirType::State(_)))
+}
+
+fn is_slice_ty(omega: &Omega, ty: KirTypeId) -> bool {
+    matches!(omega.types.get(ty), Some(KirType::Slice { .. }))
+}
+
+fn non_state_params(omega: &Omega, params: &[KirTypeId]) -> Vec<KirTypeId> {
+    params
+        .iter()
+        .copied()
+        .filter(|ty| !is_state_ty(omega, *ty))
+        .collect()
+}
+
+/// Synthesizes the C-ABI `main(argc, argv)` wrapper lambda over the KOR entry
+/// lambda (`kor_entry_main`, which the CLI/bridge rename records) so a direct
+/// system-linker build needs only the KOR object and OS libraries.
+fn with_direct_entry_wrapper(omega: &Omega) -> Result<Omega, String> {
+    let mut wrapped = omega.clone();
+    let entry_id = if let Some(id) = find_lambda(&wrapped, "kor_entry_main") {
+        id
+    } else if let Some(id) = find_lambda(&wrapped, "main") {
+        wrapped.lambdas[id].name = "kor_entry_main".into();
+        id
+    } else {
+        return Err("no main entry lambda for direct link".into());
+    };
+    let entry_sig = wrapped.lambdas[entry_id].sig;
+    let (entry_params, entry_results) =
+        fn_sig_parts(&wrapped, entry_sig).ok_or_else(|| "entry lambda has no FnSig".to_string())?;
+    let main_non_state = non_state_params(&wrapped, &entry_params);
+    let takes_args = match main_non_state.as_slice() {
+        [] => false,
+        [ty] if is_slice_ty(&wrapped, *ty) => true,
+        _ => return Err("unsupported entry parameter list for direct link".into()),
+    };
+    let main_ret_ty = entry_results
+        .iter()
+        .copied()
+        .find(|ty| !is_state_ty(&wrapped, *ty))
+        .ok_or_else(|| "entry lambda has no scalar result".to_string())?;
+    if !matches!(wrapped.types.get(main_ret_ty), Some(KirType::I32)) {
+        return Err("entry lambda result is not i32".into());
+    }
+    let main_has_state_param = entry_params.iter().any(|ty| is_state_ty(&wrapped, *ty));
+    let main_has_state_result = entry_results.iter().any(|ty| is_state_ty(&wrapped, *ty));
+
+    let prep_id = find_lambda(&wrapped, "rt_start__prepareArgs");
+    if takes_args && prep_id.is_none() {
+        return Err("missing rt.start prepareArgs runtime lambda".into());
+    }
+    let prep_parts = match prep_id {
+        Some(id) => Some(
+            fn_sig_parts(&wrapped, wrapped.lambdas[id].sig)
+                .ok_or_else(|| "prepareArgs lambda has no FnSig".to_string())?,
+        ),
+        None => None,
+    };
+
+    let i32_ty = if let Some(id) = wrapped
+        .types
+        .iter()
+        .find(|(_, ty)| matches!(ty, KirType::I32))
+        .map(|(id, _)| id)
+    {
+        id
+    } else {
+        wrapped.types.alloc(KirType::I32)
+    };
+    let u8_ty = if let Some(id) = wrapped
+        .types
+        .iter()
+        .find(|(_, ty)| matches!(ty, KirType::U8))
+        .map(|(id, _)| id)
+    {
+        id
+    } else {
+        wrapped.types.alloc(KirType::U8)
+    };
+    let state_ty = if let Some(id) = wrapped
+        .types
+        .iter()
+        .find(|(_, ty)| matches!(ty, KirType::State(_)))
+        .map(|(id, _)| id)
+    {
+        id
+    } else {
+        wrapped.types.alloc(KirType::State(StateKind::Mem))
+    };
+    let argv_ptr_ty = if let Some((prep_params, _)) = prep_parts.as_ref() {
+        prep_params
+            .get(1)
+            .copied()
+            .filter(|ty| matches!(wrapped.types.get(*ty), Some(KirType::Ptr { .. })))
+            .unwrap_or_else(|| {
+                wrapped.types.alloc(KirType::Ptr {
+                    pointee: u8_ty,
+                    mutable: true,
+                })
+            })
+    } else {
+        wrapped.types.alloc(KirType::Ptr {
+            pointee: u8_ty,
+            mutable: true,
+        })
+    };
+    let use_state =
+        takes_args || prep_id.is_some() || main_has_state_param || main_has_state_result;
+
+    // Wrapper params: argc, argv, [state]. Results: main_ret, [state].
+    let mut wrapper_params = vec![i32_ty, argv_ptr_ty];
+    let mut root_param_vals = Vec::new();
+    let argc_val = wrapped.values.alloc(KirValue {
+        ty: i32_ty,
+        producer: None,
+    });
+    root_param_vals.push(argc_val);
+    let argv_val = wrapped.values.alloc(KirValue {
+        ty: argv_ptr_ty,
+        producer: None,
+    });
+    root_param_vals.push(argv_val);
+    if use_state {
+        wrapper_params.push(state_ty);
+        root_param_vals.push(wrapped.values.alloc(KirValue {
+            ty: state_ty,
+            producer: None,
+        }));
+    }
+    let initial_state = root_param_vals.get(2).copied();
+
+    let mut nodes = Vec::new();
+    let mut region_results = Vec::new();
+    let mut current_state = initial_state;
+
+    let call_node = |omega: &mut Omega,
+                     callee: KirLambdaId,
+                     args: Vec<kor_kir::KirValId>,
+                     result_types: Vec<KirTypeId>,
+                     nodes: &mut Vec<kor_kir::KirNodeId>|
+     -> Vec<kor_kir::KirValId> {
+        let values: Vec<kor_kir::KirValId> = result_types
+            .iter()
+            .map(|ty| {
+                omega.values.alloc(KirValue {
+                    ty: *ty,
+                    producer: None,
+                })
+            })
+            .collect();
+        let node_id = omega.nodes.alloc(KirNode {
+            op: KirOp::Call { callee, args },
+            results: values.clone(),
+        });
+        for value in &values {
+            omega.values[*value].producer = Some(node_id);
+        }
+        nodes.push(node_id);
+        values
+    };
+
+    let mut prepared_slice: Option<kor_kir::KirValId> = None;
+    if let Some(prep) = prep_id {
+        let (prep_params, prep_results) = prep_parts
+            .clone()
+            .ok_or_else(|| "prepareArgs sig missing".to_string())?;
+        if prep_params.len() != 3
+            || prep_results.is_empty()
+            || !is_slice_ty(&wrapped, prep_results[0])
+        {
+            return Err("unexpected prepareArgs signature".into());
+        }
+        let mut prep_args = Vec::new();
+        prep_args.push(root_param_vals[0]);
+        prep_args.push(root_param_vals[1]);
+        let st = current_state.ok_or_else(|| "missing state for prepareArgs call".to_string())?;
+        prep_args.push(st);
+        let prep_res = call_node(
+            &mut wrapped,
+            prep,
+            prep_args,
+            prep_results.clone(),
+            &mut nodes,
+        );
+        prepared_slice = Some(prep_res[0]);
+        let prep_state = prep_res.get(1).copied();
+        current_state = prep_state.or(current_state);
+    }
+    let main_args: Vec<kor_kir::KirValId>;
+    if takes_args {
+        let slice_val = prepared_slice.ok_or_else(|| "missing prepareArgs".to_string())?;
+        let mut args = Vec::new();
+        let mut consumed_slice = false;
+        for param in &entry_params {
+            if is_state_ty(&wrapped, *param) {
+                let st_val =
+                    current_state.ok_or_else(|| "missing state for entry call".to_string())?;
+                args.push(st_val);
+                current_state = None;
+            } else if is_slice_ty(&wrapped, *param) && !consumed_slice {
+                args.push(slice_val);
+                consumed_slice = true;
+            } else {
+                return Err("unsupported entry params".into());
+            }
+        }
+        main_args = args;
+    } else {
+        let mut args = Vec::new();
+        for param in &entry_params {
+            if is_state_ty(&wrapped, *param) {
+                let st_val =
+                    current_state.ok_or_else(|| "missing state for entry call".to_string())?;
+                args.push(st_val);
+                current_state = None;
+            } else {
+                return Err("unsupported no-arg entry params".into());
+            }
+        }
+        main_args = args;
+    }
+    let main_res_vals = call_node(
+        &mut wrapped,
+        entry_id,
+        main_args,
+        entry_results.clone(),
+        &mut nodes,
+    );
+    let mut main_ret_val: Option<kor_kir::KirValId> = None;
+    for (val, ty) in main_res_vals.iter().zip(entry_results.iter()) {
+        if is_state_ty(&wrapped, *ty) {
+            current_state = Some(*val);
+        } else if main_ret_val.is_none() {
+            main_ret_val = Some(*val);
+        }
+    }
+    let main_ret = main_ret_val.ok_or_else(|| "entry call returned no value".to_string())?;
+    region_results.push(main_ret);
+    if use_state {
+        let st = current_state.ok_or_else(|| "entry call returned no state".to_string())?;
+        region_results.push(st);
+    }
+    let mut wrapper_results = vec![main_ret_ty];
+    if use_state {
+        wrapper_results.push(state_ty);
+    }
+    let wrapper_sig = wrapped.types.alloc(KirType::FnSig {
+        params: wrapper_params,
+        results: wrapper_results,
+    });
+    let root_region = wrapped.regions.alloc(KirRegion {
+        params: root_param_vals,
+        nodes,
+        results: region_results,
+    });
+    wrapped.lambdas.alloc(KirLambda {
+        name: "main".into(),
+        sig: wrapper_sig,
+        calling_conv: CallingConv::Kor,
+        root_region,
+    });
+    kor_kir::verify_module(&wrapped, u64::MAX)
+        .map_err(|errors| format!("direct entry wrapper failed verification: {errors:?}"))?;
+    Ok(wrapped)
+}
+
 /// Emits a host object for `omega` and links it into a native executable.
 ///
 /// `extra_link_args` are forwarded to the linker driver verbatim, e.g.
@@ -230,6 +530,207 @@ pub fn link_executable_timed(
     link_inner(omega, output, extra_link_args, preverified)
 }
 
+fn find_msvc_toolchain() -> Option<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(vc) = std::env::var("VCToolsInstallDir") {
+        let root = PathBuf::from(vc);
+        let exe = root
+            .join("bin")
+            .join("Hostx64")
+            .join("x64")
+            .join("link.exe");
+        if exe.is_file() && root.join("lib").join("x64").is_dir() {
+            return Some((exe, root.join("lib").join("x64")));
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(value) = std::env::var(var) {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    roots.push(PathBuf::from("C:/Program Files (x86)"));
+    roots.push(PathBuf::from("C:/Program Files"));
+    for root in roots {
+        let vs_root = root.join("Microsoft Visual Studio");
+        let Ok(years) = std::fs::read_dir(&vs_root) else {
+            continue;
+        };
+        for year in years.flatten() {
+            let Ok(editions) = std::fs::read_dir(year.path()) else {
+                continue;
+            };
+            for edition in editions.flatten() {
+                let msvc = edition.path().join("VC").join("Tools").join("MSVC");
+                let Ok(versions) = std::fs::read_dir(&msvc) else {
+                    continue;
+                };
+                for version in versions.flatten() {
+                    let exe = version
+                        .path()
+                        .join("bin")
+                        .join("Hostx64")
+                        .join("x64")
+                        .join("link.exe");
+                    let lib = version.path().join("lib").join("x64");
+                    if exe.is_file() && lib.is_dir() {
+                        candidates.push(exe);
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.reverse();
+    for exe in candidates {
+        if let Some(root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            let lib = root.join("lib").join("x64");
+            if lib.is_dir() {
+                return Some((exe, lib));
+            }
+        }
+    }
+    None
+}
+
+fn find_windows_kits_libs() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(sdk) = std::env::var("WindowsSdkDir") {
+        roots.push(PathBuf::from(sdk));
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(value) = std::env::var(var) {
+            roots.push(PathBuf::from(value).join("Windows Kits").join("10"));
+        }
+    }
+    roots.push(PathBuf::from("C:/Program Files (x86)/Windows Kits/10"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let lib_root = root.join("Lib");
+        let Ok(versions) = std::fs::read_dir(&lib_root) else {
+            continue;
+        };
+        let mut version_dirs: Vec<PathBuf> = versions.flatten().map(|e| e.path()).collect();
+        version_dirs.sort();
+        version_dirs.reverse();
+        for vdir in version_dirs {
+            let ucrt = vdir.join("ucrt").join("x64");
+            let um = vdir.join("um").join("x64");
+            if ucrt.is_dir() {
+                out.push(ucrt);
+                if um.is_dir() {
+                    out.push(um);
+                }
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn link_direct(objects: &[PathBuf], output: &Path) -> Result<(String, u64), String> {
+    let started = Instant::now();
+    #[cfg(windows)]
+    {
+        let (linker, msvc_lib) = if let Ok(explicit) = std::env::var("KOR_LINKER") {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                let lib = if let Some(tc) = find_msvc_toolchain() {
+                    tc.1
+                } else {
+                    PathBuf::new()
+                };
+                (path, lib)
+            } else if let Some(tc) = find_msvc_toolchain() {
+                tc
+            } else {
+                return Err(
+                    "cannot locate MSVC link.exe (set KOR_LINKER or install MSVC Build Tools)"
+                        .into(),
+                );
+            }
+        } else if let Some(tc) = find_msvc_toolchain() {
+            tc
+        } else if let Some(path) = find_in_path("lld-link.exe").or_else(|| find_in_path("lld-link"))
+        {
+            (path, PathBuf::new())
+        } else {
+            return Err("cannot locate MSVC link.exe or lld-link (set KOR_LINKER)".into());
+        };
+        let mut command = Command::new(&linker);
+        command
+            .arg("/NOLOGO")
+            .arg(format!("/OUT:{}", output.display()))
+            .arg("/SUBSYSTEM:CONSOLE")
+            .arg("/Brepro")
+            .arg("/TIMESTAMP:0")
+            .arg("/DEBUG:NONE");
+        if !msvc_lib.as_os_str().is_empty() && msvc_lib.is_dir() {
+            command.arg(format!("/LIBPATH:{}", msvc_lib.display()));
+        }
+        for lib in find_windows_kits_libs() {
+            command.arg(format!("/LIBPATH:{}", lib.display()));
+        }
+        command.arg("/DEFAULTLIB:msvcrt");
+        for object in objects {
+            command.arg(object);
+        }
+        let result = command
+            .output()
+            .map_err(|error| format!("failed to run linker {}: {error}", linker.display()))?;
+        let link_ms = started.elapsed().as_millis() as u64;
+        if !result.status.success() {
+            return Err(format!(
+                "direct link failed ({}):\n{}",
+                linker.display(),
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+        Ok((linker.display().to_string(), link_ms))
+    }
+    #[cfg(not(windows))]
+    {
+        let linker = if let Ok(explicit) = std::env::var("KOR_LINKER") {
+            explicit
+        } else if find_in_path("cc").is_some() {
+            "cc".to_string()
+        } else if find_in_path("gcc").is_some() {
+            "gcc".to_string()
+        } else if find_in_path("clang").is_some() {
+            "clang".to_string()
+        } else {
+            return Err("cannot locate a C linker driver (cc/gcc/clang)".into());
+        };
+        let mut command = Command::new(&linker);
+        command.arg("-no-pie").arg("-o").arg(output);
+        for object in objects {
+            command.arg(object);
+        }
+        command
+            .arg("-lpthread")
+            .arg("-ldl")
+            .arg("-lm")
+            .arg("-Wl,--build-id=none");
+        let result = command
+            .output()
+            .map_err(|error| format!("failed to run linker {linker}: {error}"))?;
+        let link_ms = started.elapsed().as_millis() as u64;
+        if !result.status.success() {
+            return Err(format!(
+                "direct link failed ({linker}):\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+        Ok((linker, link_ms))
+    }
+}
+
 fn link_inner(
     omega: &Omega,
     output: &Path,
@@ -237,6 +738,21 @@ fn link_inner(
     preverified: bool,
 ) -> Result<LinkTimings, String> {
     let use_cgu = std::env::var_os("KOR_NO_OBJ_CACHE").is_none();
+    // Sprint 68: zero-shim direct link for user binaries. Compiler binaries
+    // (kor_capi_* externs) and legacy KBC (kor_rt_* externs) keep the Rust
+    // shim; new target-PAL user binaries synthesize a C-ABI `main` wrapper
+    // lambda and link directly against system libraries.
+    let has_trap_lambda = omega
+        .lambdas
+        .iter()
+        .any(|(_, lambda)| lambda.name == "rt_panic__trapAtR");
+    let direct_omega =
+        if !legacy_shim_required(omega) && has_trap_lambda && extra_link_args.is_empty() {
+            Some(with_direct_entry_wrapper(omega)?)
+        } else {
+            None
+        };
+    let codegen_omega: &Omega = direct_omega.as_ref().unwrap_or(omega);
     // Sprint 39 Faz 2: CGU object-cache path (skipped entirely
     // under KOR_NO_OBJ_CACHE, e.g. during promote-seed/bootstrap).
     let mut cgu_total: usize = 1;
@@ -255,8 +771,9 @@ fn link_inner(
             .map_err(|error| format!("cannot read current dir: {error}"))?
             .join(".kor-cache")
             .join("obj");
-        let (paths, report) = crate::object::emit_object_cgus(omega, &cache_dir, preverified)
-            .map_err(|error| format!("{error:?}"))?;
+        let (paths, report) =
+            crate::object::emit_object_cgus(codegen_omega, &cache_dir, preverified)
+                .map_err(|error| format!("{error:?}"))?;
         cgu_total = report.total;
         cgu_hits = report.hits;
         cgu_compiled = report.compiled;
@@ -268,15 +785,17 @@ fn link_inner(
     } else {
         let (object_bytes, timings) = if preverified {
             kir_verify_ms = 0;
-            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+            crate::emit_object_preverified_timed(codegen_omega)
+                .map_err(|error| format!("{error:?}"))?
         } else {
             // Sprint 40: keep the timed breakdown honest on this path
             // too (verify here instead of inside emit_object).
             let verify_started = Instant::now();
-            kor_kir::verify_module(omega, u64::MAX)
+            kor_kir::verify_module(codegen_omega, u64::MAX)
                 .map_err(|errors| format!("verification failed: {errors:?}"))?;
             kir_verify_ms = verify_started.elapsed().as_millis() as u64;
-            crate::emit_object_preverified_timed(omega).map_err(|error| format!("{error:?}"))?
+            crate::emit_object_preverified_timed(codegen_omega)
+                .map_err(|error| format!("{error:?}"))?
         };
         object_timings = timings;
         cgu_hash_ms = 0;
@@ -287,6 +806,32 @@ fn link_inner(
             .map_err(|error| format!("cannot write {}: {error}", object.display()))?;
         vec![object]
     };
+
+    if direct_omega.is_some() {
+        let (linker, link_ms) = match link_direct(&object_files, output) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&temp);
+                return Err(error);
+            }
+        };
+        let _ = std::fs::remove_dir_all(&temp);
+        return Ok(LinkTimings {
+            object: object_timings,
+            shim_ms: 0,
+            shim_hit: true,
+            link_ms,
+            cgu_total,
+            cgu_hits,
+            cgu_compiled,
+            cgu_hash_ms,
+            kir_verify_ms,
+            cgu_verify_ms,
+            cgu_compile_ms,
+            linker,
+            exports: 0,
+        });
+    }
 
     let shim_started = Instant::now();
     let (shim_lib, shim_hit) = cached_shim_lib()?;

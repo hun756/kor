@@ -198,7 +198,7 @@ fn run_bind(arguments: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let status = daemon::worker_command(&worker)
         .arg("bind")
         .args(arguments)
         .status();
@@ -230,11 +230,12 @@ fn run_pkg(arguments: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let status = daemon::worker_command(&worker)
         .arg("pkg")
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target())
         .status();
     match status {
         Ok(status) => {
@@ -278,6 +279,16 @@ fn find_pkg_root(path: &str) -> Option<PathBuf> {
     }
 }
 
+fn host_target() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "canonical"
+    }
+}
+
 /// Builds a native executable for a `kor.pkg` project by delegating the
 /// emit + link step to the Stage-1 worker (`kor1 build <entry> -o <out>`),
 /// which resolves dependency package sources and enforces E0572 ceilings.
@@ -288,14 +299,15 @@ fn run_build_pkg(entry: &str, output: &str, release: bool) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let mut command = std::process::Command::new(&worker);
+    let mut command = daemon::worker_command(&worker);
     command
         .arg("build")
         .arg(entry)
         .arg("-o")
         .arg(output)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1");
+        .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target());
     if release {
         command.env("KOR_RELEASE", "1");
     }
@@ -328,7 +340,7 @@ fn run_doc(arguments: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let status = daemon::worker_command(&worker)
         .arg("doc")
         .args(arguments)
         .stdin(std::process::Stdio::null())
@@ -362,7 +374,7 @@ fn run_context(arguments: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let status = daemon::worker_command(&worker)
         .arg("context")
         .args(arguments)
         .status();
@@ -398,7 +410,7 @@ fn run_audit(arguments: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let status = std::process::Command::new(&worker)
+    let status = daemon::worker_command(&worker)
         .arg("audit")
         .args(arguments)
         .status();
@@ -436,7 +448,7 @@ fn run_build_library(path: &str, output: &str, shared: bool, release: bool) -> E
     };
     let started = std::time::Instant::now();
     let temp_kbc = std::env::temp_dir().join(format!("kor-lib-{}.kbc", std::process::id()));
-    let mut emit_cmd = std::process::Command::new(&worker);
+    let mut emit_cmd = daemon::worker_command(&worker);
     emit_cmd
         .arg("emit")
         .arg("--lib")
@@ -444,7 +456,8 @@ fn run_build_library(path: &str, output: &str, shared: bool, release: bool) -> E
         .arg("-o")
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1");
+        .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target());
     if release {
         emit_cmd.env("KOR_RELEASE", "1");
     }
@@ -724,7 +737,7 @@ fn run_one_test_file(
             .unwrap_or_else(|| "test".to_string())
     ));
     let parent = file.parent().unwrap_or_else(|| Path::new("."));
-    let emitted = std::process::Command::new(&worker)
+    let emitted = daemon::worker_command(&worker)
         .arg("emit")
         .arg("--test")
         .arg(file)
@@ -733,6 +746,7 @@ fn run_one_test_file(
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target())
         .output();
     match emitted {
         Ok(out) if out.status.success() => {}
@@ -1042,14 +1056,15 @@ fn run_check_stage1(path: &str, machine: bool) -> ExitCode {
         );
         return ExitCode::from(1);
     };
-    let mut cmd = std::process::Command::new(&worker);
+    let mut cmd = daemon::worker_command(&worker);
     cmd.arg("check");
     if machine {
         cmd.arg("--machine");
     }
     cmd.arg(path)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1");
+        .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target());
     match cmd.status() {
         Ok(status) => {
             let code = status
@@ -1126,7 +1141,7 @@ fn run_build_wasm32(path: &str, output: &str, library: bool, release: bool) -> E
         return ExitCode::from(1);
     };
     let temp_kbc = std::env::temp_dir().join(format!("kor-wasm32-{}.kbc", std::process::id()));
-    let mut emit = std::process::Command::new(&worker);
+    let mut emit = daemon::worker_command(&worker);
     emit.arg("emit");
     if library {
         emit.arg("--lib");
@@ -1135,7 +1150,8 @@ fn run_build_wasm32(path: &str, output: &str, library: bool, release: bool) -> E
         .arg("-o")
         .arg(&temp_kbc)
         .stdin(std::process::Stdio::null())
-        .env("KOR1_NO_CACHE", "1");
+        .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", "wasm32");
     if release {
         emit.env("KOR_RELEASE", "1");
     }
@@ -1288,7 +1304,7 @@ fn run_build(arguments: &[String]) -> ExitCode {
     if !stage0
         && object_output.is_none()
         && let Some(output) = executable_output
-        && find_pkg_root(&path).is_some()
+        && (find_pkg_root(&path).is_some() || daemon::find_worker().is_some())
     {
         return run_build_pkg(&path, output, release);
     }
@@ -1465,7 +1481,7 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let emitted = std::process::Command::new(&worker)
+    let emitted = daemon::worker_command(&worker)
         .arg("emit")
         .arg(&entry_path)
         .arg("-o")
@@ -1473,6 +1489,7 @@ fn emit_stage1_kbc(path: &str) -> Result<kor_kir::Omega, ExitCode> {
         .current_dir(parent)
         .stdin(std::process::Stdio::null())
         .env("KOR1_NO_CACHE", "1")
+        .env("KOR_TARGET", host_target())
         .output();
     let loaded = match emitted {
         Ok(out) if out.status.success() => load_decoded_kbc(&temp_kbc.to_string_lossy()),

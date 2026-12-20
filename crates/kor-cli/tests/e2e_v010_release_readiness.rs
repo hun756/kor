@@ -110,6 +110,15 @@ fn run_kor(args: &[&str], cwd: &Path) -> (i32, String, String) {
 }
 
 fn run_worker(args: &[&str], cwd: &Path, release: bool) -> (i32, String, String) {
+    run_worker_env(args, cwd, release, &[])
+}
+
+fn run_worker_env(
+    args: &[&str],
+    cwd: &Path,
+    release: bool,
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut command = Command::new(build_kor1_stage1());
     command
         .args(args)
@@ -120,6 +129,9 @@ fn run_worker(args: &[&str], cwd: &Path, release: bool) -> (i32, String, String)
         command.env("KOR_RELEASE", "1");
     } else {
         command.env_remove("KOR_RELEASE");
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
     }
     let out = command.output().expect("spawn kor1 worker");
     (
@@ -346,12 +358,12 @@ fn kor_build_release_erases_dbg_to_zero_nodes_native_and_wasm32() {
     );
     assert_eq!(code, 0, "release emit failed: {out} {err}");
     assert!(
-        kbc_contains(&debug_kbc, b"kor_rt_dbg_emit"),
-        "debug KBC must call kor_rt_dbg_emit"
+        kbc_contains(&debug_kbc, b"rt_context__dbgEmit"),
+        "debug KBC must call rt_context__dbgEmit"
     );
     assert!(
-        !kbc_contains(&release_kbc, b"kor_rt_dbg_emit"),
-        "release KBC must contain zero kor_rt_dbg_emit references"
+        !kbc_contains(&release_kbc, b"rt_context__dbgEmit"),
+        "release KBC must contain zero rt_context__dbgEmit references"
     );
 
     for (label, kbc, want) in [("debug", &debug_kbc, 1), ("release", &release_kbc, 0)] {
@@ -371,14 +383,35 @@ fn kor_build_release_erases_dbg_to_zero_nodes_native_and_wasm32() {
     }
 
     assert!(node_available(), "node is required for the wasm32 check");
-    for (label, kbc, want) in [("debug", &debug_kbc, 1i64), ("release", &release_kbc, 0i64)] {
+    for (label, release, want) in [("debug", false, 1i64), ("release", true, 0i64)] {
+        // Sprint 68: PAL selection happens during emit (kor.ws target
+        // mapping), so a wasm32 image needs a wasm32-targeted KBC emit.
+        let wasm_kbc = dir.join(format!("{label}_wasm.kbc"));
+        let (code, out, err) = run_worker_env(
+            &["emit", &entry_s, "-o", wasm_kbc.to_str().unwrap()],
+            &dir,
+            release,
+            &[("KOR_TARGET", "wasm32")],
+        );
+        assert_eq!(code, 0, "{label} wasm emit failed: {out} {err}");
+        if release {
+            assert!(
+                !kbc_contains(&wasm_kbc, b"rt_context__dbgEmit"),
+                "release wasm KBC must contain zero rt_context__dbgEmit references"
+            );
+        } else {
+            assert!(
+                kbc_contains(&wasm_kbc, b"rt_context__dbgEmit"),
+                "debug wasm KBC must call rt_context__dbgEmit"
+            );
+        }
         let wasm = dir.join(format!("{label}.wasm"));
         let wasm_s = wasm.to_string_lossy().to_string();
         let (code, out, err) = run_kor(
             &[
                 "ir",
                 "build",
-                kbc.to_str().unwrap(),
+                wasm_kbc.to_str().unwrap(),
                 "-o",
                 &wasm_s,
                 "--target",

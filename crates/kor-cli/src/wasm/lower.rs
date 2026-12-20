@@ -311,6 +311,7 @@ enum ExternKind {
     CtxPop,
     CtxCur,
     CtxDepth,
+    Redirect,
     TrapAt,
     TrapIf,
     IntrinMemCopy,
@@ -341,6 +342,14 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_ctx_pop" => ExternKind::CtxPop,
         "kor_rt_ctx_cur" => ExternKind::CtxCur,
         "kor_rt_ctx_depth" => ExternKind::CtxDepth,
+        "pal_wasm_alloc" => ExternKind::Alloc,
+        "pal_wasm_free" => ExternKind::Free,
+        "pal_wasm_realloc" => ExternKind::Realloc,
+        "pal_wasm_stdout_write"
+        | "pal_wasm_stderr_write"
+        | "pal_wasm_stdin_read"
+        | "pal_wasm_panic_write" => ExternKind::Stub,
+        "pal_wasm_exit" | "pal_wasm_trap" => ExternKind::TrapAt,
         // Implemented as zero-returning runtime shims in this backend.
         "kor_rt_diag_emit"
         | "kor_rt_dbg_emit"
@@ -397,6 +406,7 @@ struct Ctx<'a> {
     scratch: HashMap<ValType, [u32; 2]>,
     extern_funcs: &'a HashMap<usize, u32>,
     extern_kinds: &'a [ExternKind],
+    extern_lambdas: &'a [Option<usize>],
     delta_offsets: &'a [u32],
     indirect_sigs: &'a HashMap<KirTypeId, u32>,
 }
@@ -868,6 +878,46 @@ impl<'a> Ctx<'a> {
             .get(callee)
             .copied()
             .ok_or_else(|| unsupported_op("unknown extern callee"))?;
+        if let Some(lambda_idx) = self.extern_lambdas.get(callee).copied().flatten() {
+            let ext_id = kor_kir::KirExternId::from_usize(callee)
+                .ok_or_else(|| unsupported_op("unknown extern callee"))?;
+            let ext = self
+                .omega
+                .externs
+                .get(ext_id)
+                .ok_or_else(|| unsupported_op("unknown extern callee"))?;
+            let (params, sig_results) = fn_sig_parts(self.omega, ext.sig)?;
+            if params.len() != args.len() || sig_results.len() != results.len() {
+                return Err(unsupported_op("redirect extern call arity mismatch"));
+            }
+            for (param_ty, arg) in params.iter().zip(args.iter()) {
+                if is_state(self.omega, *param_ty) || is_void(self.omega, *param_ty) {
+                    continue;
+                }
+                match self.omega.types.get(*param_ty) {
+                    Some(KirType::Slice { .. }) => {
+                        for i in 0..2 {
+                            self.get_comp(*arg, i)?;
+                        }
+                    }
+                    _ => self.push_scalar(*arg)?,
+                }
+            }
+            call(&mut self.code, lambda_idx as u32);
+            for (result, result_ty) in results.iter().zip(sig_results.iter()).rev() {
+                if is_state(self.omega, *result_ty) || is_void(self.omega, *result_ty) {
+                    continue;
+                }
+                match self.omega.types.get(*result_ty) {
+                    Some(KirType::Slice { .. }) => {
+                        self.set_comp(*result, 1)?;
+                        self.set_comp(*result, 0)?;
+                    }
+                    _ => self.set_comp(*result, 0)?,
+                }
+            }
+            return Ok(false);
+        }
         match kind {
             ExternKind::TrapAt => {
                 unreachable(&mut self.code);
@@ -968,6 +1018,7 @@ impl<'a> Ctx<'a> {
 struct Shared<'a> {
     extern_funcs: &'a HashMap<usize, u32>,
     extern_kinds: &'a [ExternKind],
+    extern_lambdas: &'a [Option<usize>],
     delta_offsets: &'a [u32],
     indirect_sigs: &'a HashMap<KirTypeId, u32>,
 }
@@ -999,6 +1050,7 @@ fn lower_lambda(omega: &Omega, lambda_id: KirLambdaId, shared: &Shared<'_>) -> W
         scratch: HashMap::new(),
         extern_funcs: shared.extern_funcs,
         extern_kinds: shared.extern_kinds,
+        extern_lambdas: shared.extern_lambdas,
         delta_offsets: shared.delta_offsets,
         indirect_sigs: shared.indirect_sigs,
     };
@@ -1144,19 +1196,47 @@ fn collect_indirect_sigs(omega: &Omega, root: KirRegionId, out: &mut Vec<KirType
 /// Build a complete wasm module from a decoded KBC3 `Omega` graph.
 pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
     // 1. Classify externs (unsupported native host symbols fail here).
+    // Synthetic runtime externs whose names match a KIR lambda redirect to
+    // that lambda directly (no host import, no shim symbol).
+    let mut lambda_names: HashMap<&str, usize> = HashMap::new();
+    for (lambda_id, lambda) in omega.lambdas.iter() {
+        lambda_names
+            .entry(lambda.name.as_str())
+            .or_insert(lambda_id.into_usize());
+    }
     let mut extern_kinds: Vec<ExternKind> = Vec::new();
+    let mut extern_lambdas: Vec<Option<usize>> = Vec::new();
     for (_, ext) in omega.externs.iter() {
-        extern_kinds.push(classify_extern(&ext.name)?);
+        if let Some(&lambda_idx) = lambda_names.get(ext.name.as_str()) {
+            extern_kinds.push(ExternKind::Redirect);
+            extern_lambdas.push(Some(lambda_idx));
+        } else {
+            extern_kinds.push(classify_extern(&ext.name)?);
+            extern_lambdas.push(None);
+        }
     }
 
     // 2. Rodata layout with delta relocations patched to table indices.
     let mut delta_offsets = vec![0u32; omega.deltas.len()];
     let mut rodata: Vec<u8> = Vec::new();
     for (delta_id, delta) in omega.deltas.iter() {
-        let start = align_up(rodata.len() as u32, delta.align.max(1));
+        let pal_state = delta.bytes.starts_with(b"__kor_pal_state_v1__");
+        let align = if pal_state {
+            delta.align.max(16)
+        } else {
+            delta.align.max(1)
+        };
+        let start = align_up(rodata.len() as u32, align);
         rodata.resize(start as usize, 0);
         delta_offsets[delta_id.into_usize()] = start;
-        rodata.extend_from_slice(&delta.bytes);
+        // The PAL state marker string is a compile-time sentinel for a
+        // writable zero-initialized state block (argv/TLS slots); keep the
+        // same shape as the native lowerer.
+        if pal_state {
+            rodata.resize(rodata.len() + delta.bytes.len(), 0);
+        } else {
+            rodata.extend_from_slice(&delta.bytes);
+        }
         for (byte_offset, lambda) in &delta.relocs {
             let pos = (start + *byte_offset) as usize;
             if rodata.len() < pos + 4 {
@@ -1227,7 +1307,8 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             ExternKind::CtxPop => runtime_base + runtime::IDX_CTX_POP as u32,
             ExternKind::CtxCur => runtime_base + runtime::IDX_CTX_CUR as u32,
             ExternKind::CtxDepth => runtime_base + runtime::IDX_CTX_DEPTH as u32,
-            ExternKind::TrapAt
+            ExternKind::Redirect
+            | ExternKind::TrapAt
             | ExternKind::TrapIf
             | ExternKind::IntrinMemCopy
             | ExternKind::IntrinMemMove
@@ -1281,6 +1362,7 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
     let shared = Shared {
         extern_funcs: &extern_funcs,
         extern_kinds: &extern_kinds,
+        extern_lambdas: &extern_lambdas,
         delta_offsets: &delta_offsets,
         indirect_sigs: &indirect_sigs,
     };
@@ -1340,8 +1422,6 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
         ("memory".to_string(), 0x02, 0),
         ("kor_wasm_alloc".to_string(), 0x00, alloc_idx),
         ("kor_wasm_free".to_string(), 0x00, free_idx),
-        ("kor_rt_alloc".to_string(), 0x00, alloc_idx),
-        ("kor_rt_free".to_string(), 0x00, free_idx),
         ("kor_kabi_alloc".to_string(), 0x00, alloc_idx),
         ("kor_kabi_free".to_string(), 0x00, free_idx),
     ];

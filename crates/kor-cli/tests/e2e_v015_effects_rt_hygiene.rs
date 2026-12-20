@@ -480,12 +480,18 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
         }
     }
     assert_eq!(
-        extern_count, 27,
-        "expected the reduced audited runtime extern table"
+        extern_count, 0,
+        "Sprint 68 moved the runtime extern table into sys.pal*; sys.rt is a pure facade"
     );
     assert!(
-        !rt.contains("raw extern \"C\""),
-        "rt.kr must not contain a bare `raw extern \"C\"` declaration"
+        !rt.contains("extern \"C\""),
+        "rt.kr must contain zero extern declarations"
+    );
+    assert!(
+        rt.contains("import sys.pal")
+            && rt.contains("import rt.context")
+            && rt.contains("import rt.panic"),
+        "sys.rt must be a thin facade over sys.pal + rt.*"
     );
 
     let writable: [(&str, &str, &str); 5] = [
@@ -507,13 +513,12 @@ fn no_sys_rt_backdoor_zero_untrusted_rt_extern_and_modular_effects() {
         );
     }
     assert!(
-        rt.contains("@trust_effects(Clock, Suspend) extern \"C\" func kor_rt_sleep_ms"),
-        "kor_rt_sleep_ms must declare Clock + Suspend trust"
+        rt.contains("export func kor_rt_sleep_ms(ms: u64)"),
+        "kor_rt_sleep_ms facade must remain available"
     );
     assert!(
-        rt.contains("@trust_effects() extern \"C\" func kor_rt_trap_at")
-            || rt.contains("@trust_effects() extern \"C\" func kor_rt_trap_at("),
-        "kor_rt_trap_at must be audited with empty trust"
+        rt.contains("export func kor_rt_trap_at("),
+        "kor_rt_trap_at facade must remain available"
     );
     assert!(rt.contains(": never"), "kor_rt_trap_at must return never");
     for removed in [

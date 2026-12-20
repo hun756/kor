@@ -1500,7 +1500,9 @@ fn builds_standalone_kor1_workspace_and_parses_the_whole_corpus() {
     // std.flat_map, std.frozen_map and std.slot_map joined the std layer.
     // 175 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
     // std.hash.blake3 joined the workspace manifest.
-    assert_eq!(ws_tokens.get(2), Some(&"175"), "{ws_stdout}");
+    // 180 after Sprint 68 (v0.2.0): sys.pal, rt.{context,panic,start} and
+    // the parser_decl_items split joined the workspace manifest.
+    assert_eq!(ws_tokens.get(2), Some(&"180"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(3), Some(&"17"), "{ws_stdout}");
     assert_eq!(ws_tokens.get(4), Some(&"0"), "{ws_stdout}");
 
@@ -1664,7 +1666,9 @@ fn checks_workspaces_with_kor1_sema() {
     // set (the remaining Wave-1 std modules stay fixture-only).
     // 171 after Sprint 67 (v0.2.0-rc.1): core.intrinsics and
     // std.hash.blake3 joined the transitively loaded set.
-    assert_eq!(tokens.get(1), Some(&"171"), "{stdout}");
+    // 175 after Sprint 68 (v0.2.0 final): sys.pal + rt.context/rt.panic/rt.start
+    // joined the runtime auto-load path (sys.rt imports them).
+    assert_eq!(tokens.get(1), Some(&"175"), "{stdout}");
     assert!(
         tokens
             .get(2)
@@ -2951,8 +2955,8 @@ fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
         ),
         "{fmt_text}"
     );
-    let fs_text = fmt_once(&kor1_root().join("kor1/sys/fs.kr"));
-    assert!(fs_text.contains("u8 ro*"), "{fs_text}");
+    let pal_text = fmt_once(&kor1_root().join("kor1/sys/pal.kr"));
+    assert!(pal_text.contains("u8 ro*"), "{pal_text}");
 
     // A deliberately messy 0.0.2 file: format, then prove the comments and the
     // 0.0.2 syntax survived and the formatted program still runs.

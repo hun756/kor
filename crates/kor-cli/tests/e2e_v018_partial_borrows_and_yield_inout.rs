@@ -520,7 +520,7 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
         "check_hygiene.py failed: {hygiene_text}"
     );
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=179"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=187"),
         "unexpected hygiene output: {hygiene_text}"
     );
 

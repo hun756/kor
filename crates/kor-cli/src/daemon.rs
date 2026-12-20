@@ -141,6 +141,22 @@ fn gen_token(port: u16) -> String {
 
 /// Locates the kor1 worker binary: `$KOR1_BIN`, else the newest
 /// cached Stage-1 build under `target/kor1-cache`.
+pub(crate) fn kor1_tree() -> Option<PathBuf> {
+    let root = repo_root()?;
+    let tree = root.join("kor1");
+    if tree.is_dir() { Some(tree) } else { None }
+}
+
+/// Builds a worker command with the repo's `kor1` tree exported so a
+/// workspace-less temp project can resolve the self-hosted stdlib/runtime.
+pub(crate) fn worker_command(worker: &Path) -> Command {
+    let mut command = Command::new(worker);
+    if let Some(tree) = kor1_tree() {
+        command.env("KOR1_TREE", tree);
+    }
+    command
+}
+
 pub(crate) fn find_worker() -> Option<PathBuf> {
     if let Ok(value) = std::env::var("KOR1_BIN")
         && Path::new(&value).is_file()
@@ -398,8 +414,18 @@ fn run_supervisor() -> Result<(), String> {
         "kor1 worker binary not found; set KOR1_BIN or run `cargo xtask bootstrap` first"
             .to_string()
     })?;
-    let mut child = Command::new(&worker_bin)
+    let mut child = worker_command(&worker_bin)
         .arg("daemon-worker")
+        .env(
+            "KOR_TARGET",
+            if cfg!(windows) {
+                "windows"
+            } else if cfg!(target_os = "linux") {
+                "linux"
+            } else {
+                "canonical"
+            },
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

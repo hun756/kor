@@ -306,6 +306,8 @@ pub(crate) struct LowerCatalog {
     trap_extern: Option<FuncId>,
     trap_sig: cranelift_codegen::ir::Signature,
     trap_names: Vec<Option<(cranelift_module::DataId, u32)>>,
+    extern_lambda: Vec<Option<KirLambdaId>>,
+    trap_lambda: Option<KirLambdaId>,
 }
 
 fn lower_one(
@@ -408,14 +410,38 @@ pub(crate) fn lower_module<M: Module>(
     let frontend_config = module.target_config();
     let pointer_type = frontend_config.pointer_type();
     let pointer_bits = u16::try_from(pointer_type.bytes().saturating_mul(8)).unwrap_or(64);
+    let mut lambda_by_name: HashMap<&str, KirLambdaId> = HashMap::new();
+    for (lambda_id, lambda) in omega.lambdas.iter() {
+        lambda_by_name
+            .entry(lambda.name.as_str())
+            .or_insert(lambda_id);
+    }
+    let trap_lambda = lambda_by_name.get("rt_panic__trapAtR").copied();
     let mut extern_ids = Vec::with_capacity(omega.externs.len());
     let mut extern_signatures = Vec::with_capacity(omega.externs.len());
+    let mut extern_lambda: Vec<Option<KirLambdaId>> = Vec::with_capacity(omega.externs.len());
     // Sprint 40 Faz 0.1: in CGU mode only externs the CGU actually
     // calls are declared; the rest share one dummy import slot.
     let mut dummy_extern: Option<FuncId> = None;
     let dummy_sig = cranelift_codegen::ir::Signature::new(call_conv);
     for (extern_id, extern_func) in omega.externs.iter() {
         let idx = extern_id.into_usize();
+        if let Some(&lambda_id) = lambda_by_name.get(extern_func.name.as_str()) {
+            if dummy_extern.is_none() {
+                dummy_extern = Some(define_dummy_func(
+                    module,
+                    "__kor_cgu_unused_extern_9f3a",
+                    &dummy_sig,
+                )?);
+            }
+            if let Some(id) = dummy_extern {
+                extern_ids.push(id);
+            }
+            extern_signatures.push(dummy_sig.clone());
+            extern_lambda.push(Some(lambda_id));
+            continue;
+        }
+        extern_lambda.push(None);
         if mem_intrinsic_of(&extern_func.name).is_some() {
             if dummy_extern.is_none() {
                 dummy_extern = Some(define_dummy_func(
@@ -447,8 +473,18 @@ pub(crate) fn lower_module<M: Module>(
             continue;
         }
         let signature = build_signature_of(omega, extern_func.sig, call_conv, pointer_type)?;
+        let symbol_name = if trap_lambda.is_none() {
+            match extern_func.name.as_str() {
+                "rt_panic__trapAtR" => "kor_rt_trap_at",
+                "rt_panic__trapIfR" => "kor_rt_trap_if",
+                "rt_panic__trapIf2" => "kor_rt_trap_if2",
+                _ => extern_func.name.as_str(),
+            }
+        } else {
+            extern_func.name.as_str()
+        };
         let id = module
-            .declare_function(&extern_func.name, Linkage::Import, &signature)
+            .declare_function(symbol_name, Linkage::Import, &signature)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         extern_ids.push(id);
         extern_signatures.push(signature);
@@ -483,9 +519,11 @@ pub(crate) fn lower_module<M: Module>(
                 }
                 continue;
             }
+            let pal_state_import = delta.bytes.starts_with(b"__kor_pal_state_v1__");
             let id = module
                 .declare_data(&delta.name, Linkage::Import, false, false)
                 .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
+            let _ = pal_state_import;
             data_ids.push(id);
             continue;
         }
@@ -494,13 +532,29 @@ pub(crate) fn lower_module<M: Module>(
         } else {
             Linkage::Local
         };
+        let pal_state = delta.bytes.starts_with(b"__kor_pal_state_v1__");
         let id = module
-            .declare_data(&delta.name, linkage, false, false)
+            .declare_data(&delta.name, linkage, pal_state, false)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         let mut description = DataDescription::new();
-        description.define(delta.bytes.clone().into_boxed_slice());
+        // The PAL state marker string is only a compile-time sentinel: the
+        // linked buffer starts zeroed and is mutated at runtime (argv/TLS
+        // slots). Defining the literal text would poison offsets 0/8/16.
+        let initial_bytes = if pal_state {
+            vec![0u8; delta.bytes.len()].into_boxed_slice()
+        } else {
+            delta.bytes.clone().into_boxed_slice()
+        };
+        description.define(initial_bytes);
         if delta.align > 1 && delta.align.is_power_of_two() {
-            description.set_align(u64::from(delta.align));
+            let align = if pal_state {
+                delta.align.max(16)
+            } else {
+                delta.align
+            };
+            description.set_align(u64::from(align));
+        } else if pal_state {
+            description.set_align(16);
         }
         for (offset, lambda) in &delta.relocs {
             let Some(func_id) = func_ids.get(lambda.into_usize()) else {
@@ -546,9 +600,13 @@ pub(crate) fn lower_module<M: Module>(
     trap_sig
         .params
         .push(cranelift_codegen::ir::AbiParam::new(pointer_type));
-    let trap_extern = module
-        .declare_function("kor_rt_trap_at", Linkage::Import, &trap_sig)
-        .ok();
+    let trap_extern = if trap_lambda.is_some() {
+        None
+    } else {
+        module
+            .declare_function("kor_rt_trap_at", Linkage::Import, &trap_sig)
+            .ok()
+    };
     let mut trap_names: Vec<Option<(cranelift_module::DataId, u32)>> =
         vec![None; omega.lambdas.len()];
     {
@@ -587,6 +645,8 @@ pub(crate) fn lower_module<M: Module>(
         trap_extern,
         trap_sig,
         trap_names,
+        extern_lambda,
+        trap_lambda,
     };
 
     let mut indices: Vec<usize> = match only {
@@ -1039,6 +1099,12 @@ impl FunctionLowerer<'_, '_, '_> {
     fn trap_func_ref(&mut self) -> Option<FuncRef> {
         if let Some(existing) = self.trap_ref {
             return Some(existing);
+        }
+        if let Some(lambda_id) = self.catalog.trap_lambda
+            && let Ok(imported) = self.func_ref(lambda_id)
+        {
+            self.trap_ref = Some(imported);
+            return Some(imported);
         }
         let func_id = self.catalog.trap_extern?;
         let imported = import_func_ref(self.builder.func, func_id, self.catalog.trap_sig.clone());

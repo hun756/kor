@@ -262,7 +262,16 @@ impl FunctionLowerer<'_, '_, '_> {
                 "extern callee has no signature".into(),
             ));
         };
-        let func_ref = self.extern_ref(callee)?;
+        let redirect = self
+            .catalog
+            .extern_lambda
+            .get(callee.into_usize())
+            .copied()
+            .flatten();
+        let func_ref = match redirect {
+            Some(lambda_id) => self.func_ref(lambda_id)?,
+            None => self.extern_ref(callee)?,
+        };
         let mut call_args = Vec::new();
         let mut state_arg = None;
         for (arg, param) in args.iter().zip(params.iter()) {
