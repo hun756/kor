@@ -497,7 +497,7 @@ fn for_in_slice_and_list_runs_native_and_wasm32_zero_overhead() {
     );
     assert_eq!(code, 0, "pure for emit failed: {out} {err}");
     assert!(!bytes.is_empty(), "pure for emit produced no KBC");
-    for symbol in [b"kor_rt_alloc".as_slice(), b"kor_rt_free".as_slice()] {
+    for symbol in [b"__kor_pal_alloc".as_slice(), b"__kor_pal_free".as_slice()] {
         assert!(
             !bytes.windows(symbol.len()).any(|window| window == symbol),
             "pure slice `for` emitted heap symbol {:?}",
