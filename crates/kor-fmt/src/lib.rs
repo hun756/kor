@@ -866,13 +866,13 @@ mod tests {
 
     #[test]
     fn unary_bang_and_effect_clause_keep_their_spaces() {
-        let source = "export func f(flag: bool): bool ! Alloc {\nconst b = !flag\nreturn !b\n}\n";
+        let source = "export func f(flag: bool): bool uses { Alloc.Heap } {\nconst b = !flag\nreturn !b\n}\n";
         let text = formatted(source).unwrap_or_default();
         assert!(
             !text.is_empty(),
             "signature with an effect clause must format"
         );
-        assert!(text.contains("): bool ! Alloc {"), "{text}");
+        assert!(text.contains("): bool uses {\n    Alloc.Heap\n}"), "{text}");
         assert!(text.contains("const b = !flag"), "{text}");
         assert!(text.contains("return !b"), "{text}");
     }
@@ -914,13 +914,13 @@ mod tests {
 
     #[test]
     fn long_param_and_arg_lists_wrap_cleanly_and_keep_single_struct_arg_compact() {
-        let source = "func lowerExpr(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, minPrec: i32, want: u32, exprPos: bool): EVal ! Alloc {\nprog.items.push(SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx })\nemitCall(ctx, firstArg, secondArg, thirdArg, fourthArg, fifthArg, sixthArg, seventhArg)\nreturn shortCall(a, b)\n}\n";
+        let source = "func lowerExpr(inout m: KirModule, inout c: LCtx, inout interner: Interner, inout pos: usize, minPrec: i32, want: u32, exprPos: bool): EVal uses { Alloc.Heap } {\nprog.items.push(SemaItem { modIdx: it.modIdx, kind: it.kind, vis: it.vis, nameSym: it.nameSym, ownerItemIdx: it.ownerItemIdx })\nemitCall(ctx, firstArg, secondArg, thirdArg, fourthArg, fifthArg, sixthArg, seventhArg)\nreturn shortCall(a, b)\n}\n";
         let text = formatted(source).unwrap_or_default();
         assert!(
             text.contains("func lowerExpr(\n    inout m: KirModule,\n    inout c: LCtx,"),
             "{text}"
         );
-        assert!(text.contains("): EVal ! Alloc {\n"), "{text}");
+        assert!(text.contains("): EVal uses {\n    Alloc.Heap\n}"), "{text}");
         assert!(
             text.contains("    prog.items.push(SemaItem {\n        modIdx: it.modIdx,"),
             "{text}"

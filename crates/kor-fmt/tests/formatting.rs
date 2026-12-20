@@ -17,8 +17,8 @@ fn parse_errors(source: &str) -> usize {
 
 #[test]
 fn formats_a_messy_file_to_canonical_shape() {
-    let source = "@profile(.native)\nmodule app.main\nimport phys.units {Meter,Speed}\nstruct Point{\nx:i32\ny:i32\n}\nexport func main():i32{\nconst p=Point{x:1,y:2}\nreturn p.x+p.y\n}\n";
-    let expected = "@profile(.native)\nmodule app.main\n\nimport phys.units { Meter, Speed }\n\nstruct Point {\n    x: i32\n    y: i32\n}\n\nexport func main(): i32 {\n    const p = Point { x: 1, y: 2 }\n    return p.x + p.y\n}\n";
+    let source = "module app.main\nimport phys.units {Meter,Speed}\nstruct Point{\nx:i32\ny:i32\n}\nexport func main():i32{\nconst p=Point{x:1,y:2}\nreturn p.x+p.y\n}\n";
+    let expected = "module app.main\n\nimport phys.units { Meter, Speed }\n\nstruct Point {\n    x: i32\n    y: i32\n}\n\nexport func main(): i32 {\n    const p = Point { x: 1, y: 2 }\n    return p.x + p.y\n}\n";
     assert_eq!(format(source), expected);
 }
 
@@ -81,8 +81,8 @@ fn comments_survive_in_order() {
 }
 #[test]
 fn formats_units_raw_extern_and_generics_canonically() {
-    let source = "module app.main\nimport phys.units {Speed}\nexport unit Second:f64\nexport affine unit Position delta Second:f64\nmeta const CAP:usize=4\nexport raw extern \"C\" func put(p:u8 ro*):i32!Io\nexport func area<T>(x:T):T{\nreturn raw{x}\n}\n";
-    let expected = "module app.main\n\nimport phys.units { Speed }\n\nexport unit Second: f64\n\nexport affine unit Position delta Second: f64\n\nmeta const CAP: usize = 4\n\nexport raw extern \"C\" func put(p: u8 ro*): i32 ! Io\n\nexport func area<T>(x: T): T {\n    return raw {\n        x\n    }\n}\n";
+    let source = "module app.main\nimport phys.units {Speed}\nexport unit Second:f64\nexport affine unit Position delta Second:f64\nmeta const CAP:usize=4\nexport raw extern \"C\" func put(p:u8 ro*):i32 uses{Io.Console}\nexport func area<T>(x:T):T{\nreturn raw{x}\n}\n";
+    let expected = "module app.main\n\nimport phys.units { Speed }\n\nexport unit Second: f64\n\nexport affine unit Position delta Second: f64\n\nmeta const CAP: usize = 4\n\nexport raw extern \"C\" func put(p: u8 ro*): i32 uses {\n    Io.Console\n}\n\nexport func area<T>(x: T): T {\n    return raw {\n        x\n    }\n}\n";
     assert_eq!(format(source), expected);
 }
 
