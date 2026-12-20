@@ -62,7 +62,6 @@ pub fn completion(engine: &mut WorkspaceEngine, path: &Path, position: LspPositi
             "return",
             "defer",
             "errdefer",
-            "okdefer",
             "switch",
             "raw",
             "struct",

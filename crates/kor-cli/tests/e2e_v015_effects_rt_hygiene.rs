@@ -267,8 +267,7 @@ fn meta_const_switch_and_unary_bitnot_bit_exact_native_and_wasm32() {
 #[test]
 fn rt_eprintln_newline_and_blake3_bounds_trap_verified() {
     let dir = stage_root("rt-hygiene");
-    let eprintln_src = r#"@profile(.native)
-module main
+    let eprintln_src = r#"module main
 
 import sys.rt { Str, eprintln }
 
@@ -290,8 +289,7 @@ export func main(): i32 uses { Io.Console } {
         "v015-err\n",
         "eprintln(msg) must terminate stderr output with a newline"
     );
-    let bounds_src = r#"@profile(.native)
-module main
+    let bounds_src = r#"module main
 
 import std.hash.blake3 { blake3Digest }
 
@@ -320,8 +318,7 @@ export func main(): i32 {
 fn effects_with_strip_causal_chain_skips_attenuated_edge() {
     let dir = stage_root("effects-strip-chain");
     let root = kor1_root();
-    let chain_src = r#"@profile(.native)
-module main
+    let chain_src = r#"module main
 
 import std.fs { DirReadOnly }
 
@@ -345,7 +342,7 @@ export func broker(inout ro: DirReadOnly): i32 forbids { Blocking } {
     return v
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
@@ -368,10 +365,9 @@ func main(): i32 ! Alloc {
         "causal chain traversed the attenuated `with` edge instead of fsOther: {text}"
     );
 
-    let legacy_src = r#"@profile(.native)
-module main
+    let legacy_src = r#"module main
 
-func legacyClockRand(): i32 ! Clock + Rand {
+func legacyClockRand(): i32 uses { Clock, Rand } {
     return 42
 }
 
@@ -379,7 +375,7 @@ export func probe(): i32 forbids { Nondeterministic } {
     return legacyClockRand()
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
@@ -399,7 +395,7 @@ func main(): i32 ! Alloc {
     assert!(text2.contains("E0274"), "expected legacy E0274: {text2}");
     assert!(
         text2.contains("Clock"),
-        "legacy ! Clock collision fix must infer Clock: {text2}"
+        "legacy uses {{ Clock }} collision fix must infer Clock: {text2}"
     );
     let _ = run_native_fixture("effects_legacy_clock_rand_and_with_strip_chain", &dir);
     let _ = std::fs::remove_dir_all(&dir);

@@ -118,8 +118,7 @@ fn kor_run(src: &Path) -> (bool, String) {
     run_output(&mut cmd)
 }
 
-const WITH_FS_BAD: &str = r#"@profile(.native)
-module main
+const WITH_FS_BAD: &str = r#"module main
 
 import std.fs { DirReadOnly }
 
@@ -129,13 +128,12 @@ func writeThrough(inout ro: DirReadOnly): i64 {
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
 
-const WITH_FS_OUTER_OK: &str = r#"@profile(.native)
-module main
+const WITH_FS_OUTER_OK: &str = r#"module main
 
 import std.fs { DirReadOnly }
 
@@ -150,7 +148,7 @@ func checkScope(inout ro: DirReadOnly): i64 {
     return ro.writeText("x", "y")
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Fs.Write } {
     let ro = DirReadOnly.at(".")
     if checkScope(inout ro) != 0 {
         return -1
@@ -185,30 +183,28 @@ fn with_family_closure_reports_e0277_without_leaking_to_outer_scope() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const ARENA_ESCAPE_BAD: &str = r#"@profile(.native)
-module main
+const ARENA_ESCAPE_BAD: &str = r#"module main
 
 import std.arena { Arena }
 
-func leak(): str ! Alloc {
+func leak(): str uses { Alloc.Heap } {
     let arena = Arena.withCapacity(256)
     with alloc = arena {
         return arena.allocStr("escape")
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
 
-const ARENA_COPY_OK: &str = r#"@profile(.native)
-module main
+const ARENA_COPY_OK: &str = r#"module main
 
 import std.arena { Arena }
 import std.context { ctxDepth }
 
-func copyOut(inout outer: Arena): str ! Alloc {
+func copyOut(inout outer: Arena): str uses { Alloc.Heap } {
     let local = Arena.withCapacity(256)
     with alloc = local {
         const s = local.allocStr("copy")
@@ -216,7 +212,7 @@ func copyOut(inout outer: Arena): str ! Alloc {
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let outer = Arena.withCapacity(256)
     let s = copyOut(inout outer)
     if s.len != 4 {
@@ -254,8 +250,7 @@ fn with_arena_escape_reports_e0365_and_valid_copy_passes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const CONTEXT_UNWIND_PROGRAM: &str = r#"@profile(.native)
-module main
+const CONTEXT_UNWIND_PROGRAM: &str = r#"module main
 
 import std.arena { Arena }
 import std.context { DiagCapture, ctxDepth }
@@ -268,7 +263,7 @@ func boom(): void ! Boom {
     throw Boom.Bang
 }
 
-func risky(): i32 ! Alloc + Boom {
+func risky(): i32 ! Boom uses { Alloc.Heap } {
     let arena = Arena.withCapacity(128)
     with alloc = arena {
         try boom()
@@ -276,7 +271,7 @@ func risky(): i32 ! Alloc + Boom {
     return 7
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let cap = DiagCapture.new()
     with diag = cap {
         diag.warn("gain", 1.5)
@@ -314,8 +309,7 @@ fn with_context_unwind_on_throw_and_diag_capture_runtime() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const KIND_WRITER_OK: &str = r#"@profile(.native)
-module main
+const KIND_WRITER_OK: &str = r#"module main
 
 export enum BufErr {
     Full
@@ -336,7 +330,7 @@ export func writeJson<W: IWriter, Err: error = never, E: effects = { Fs.Read }>(
     dst.writeBytes(msg)
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let fb = FixedBuf { count: 0 }
     writeJson(inout fb, "hi".bytes)
     if fb.count != 2 {
@@ -346,8 +340,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const KIND_WRITER_FORBIDS_BAD: &str = r#"@profile(.native)
-module main
+const KIND_WRITER_FORBIDS_BAD: &str = r#"module main
 
 export enum BufErr {
     Full
@@ -374,7 +367,7 @@ func forbidden(): i32 forbids { Blocking } {
     return fb.count.toI32()
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
@@ -402,14 +395,13 @@ fn generic_error_and_effects_kind_enforces_forbids_at_callsite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const AUDIT_PROGRAM: &str = r#"@profile(.native)
-module main
+const AUDIT_PROGRAM: &str = r#"module main
 
 export raw extern "C" func raw_untrusted(x: i32): i32
 
 export raw @trust_effects(Fs.Read) extern "C" func trust_read(pathPtr: u8 ro*, pathLen: usize): i64
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;

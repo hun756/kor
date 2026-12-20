@@ -209,8 +209,7 @@ fn wasm32_emits_bulk_memory_copy_fill_with_zero_rt_mem_imports() {
     let root = kor1_root();
     let dir = stage_root("bulk-mem");
     let src_path = dir.join("bulk_mem.kr");
-    let src = r#"@profile(.native)
-module main
+    let src = r#"module main
 
 import core.intrinsics { memCopy, memMove, memSet }
 
@@ -503,7 +502,7 @@ fn sys_rt_extern_count_reduced_and_check_types_split_verified() {
     );
     assert!(hygiene.status.success(), "hygiene failed: {hygiene_text}");
     assert!(
-        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=189 rt_externs=0"),
+        hygiene_text.contains("KOR1_SOURCE_HYGIENE_OK files=191 rt_externs=0"),
         "unexpected hygiene output: {hygiene_text}"
     );
 }

@@ -333,7 +333,7 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "__kor_intrin_wasm_memory_size" => ExternKind::IntrinWasmMemorySize,
         "__kor_intrin_wasm_memory_grow" => ExternKind::IntrinWasmMemoryGrow,
         // Sprint 51: real fixed-depth KorContext stack in linear memory.
-        "kor_rt_ctx_push" | "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
+        "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
         "kor_rt_ctx_pop" => ExternKind::CtxPop,
         "kor_rt_ctx_cur" => ExternKind::CtxCur,
         "pal_wasm_alloc" => ExternKind::Alloc,

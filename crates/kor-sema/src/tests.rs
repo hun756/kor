@@ -129,14 +129,14 @@ fn rejects_non_numeric_binding_type() {
 
 #[test]
 fn accepts_struct_field_and_disjoint_inout_access() {
-    let source = "@profile(.native)\nmodule geom.point\n\nexport struct Point {\n    export x: i32\n    export y: i32\n}\n\nexport func swapI32(inout a: i32, inout b: i32) {\n    const tmp = a\n    a = b\n    b = tmp\n}\n\nexport func translate(inout p: Point, dx: i32, dy: i32) {\n    p.x += dx\n    p.y += dy\n}\n\nexport func main(): i32 {\n    let p = Point { x: 10, y: 30 }\n    swapI32(inout p.x, inout p.y)\n    translate(inout p, 2, 10)\n    return p.x + p.y\n}\n";
+    let source = "module geom.point\n\nexport struct Point {\n    export x: i32\n    export y: i32\n}\n\nexport func swapI32(inout a: i32, inout b: i32) {\n    const tmp = a\n    a = b\n    b = tmp\n}\n\nexport func translate(inout p: Point, dx: i32, dy: i32) {\n    p.x += dx\n    p.y += dy\n}\n\nexport func main(): i32 {\n    let p = Point { x: 10, y: 30 }\n    swapI32(inout p.x, inout p.y)\n    translate(inout p, 2, 10)\n    return p.x + p.y\n}\n";
     let (_, diagnostics) = check(source);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
 }
 
 #[test]
 fn accepts_linear_move_and_consume() {
-    let source = "@profile(.native)\nmodule tx.linear_demo\n\nexport linear class DbTx {\n    export id: i32\n}\n\nexport func commitTx(move tx: DbTx): i32 {\n    const res = tx.id + 100\n    consume(move tx)\n    return res\n}\n\nexport func main(): i32 {\n    const tx = DbTx { id: 42 }\n    return commitTx(move tx)\n}\n";
+    let source = "module tx.linear_demo\n\nexport linear class DbTx {\n    export id: i32\n}\n\nexport func commitTx(move tx: DbTx): i32 {\n    const res = tx.id + 100\n    consume(move tx)\n    return res\n}\n\nexport func main(): i32 {\n    const tx = DbTx { id: 42 }\n    return commitTx(move tx)\n}\n";
     let (_, diagnostics) = check(source);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
 }
@@ -252,7 +252,7 @@ fn codes(diagnostics: &DiagnosticBag) -> Vec<(kor_diag::DiagCode, String)> {
 
 const TREE_MODULE: Source<'_> = Source {
     path: "syntax.tree",
-    code: "@profile(.native)\nmodule syntax.tree\n\nexport linear class SyntaxTree {\n    export tokens: usize\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport func parseFile(n: usize): SyntaxTree {\n    return SyntaxTree { tokens: n }\n}\n",
+    code: "module syntax.tree\n\nexport linear class SyntaxTree {\n    export tokens: usize\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport func parseFile(n: usize): SyntaxTree {\n    return SyntaxTree { tokens: n }\n}\n",
     imports: &[],
 };
 
@@ -260,7 +260,7 @@ const TREE_MODULE: Source<'_> = Source {
 fn resolves_methods_on_transitively_imported_aggregate() {
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport syntax.tree { parseFile }\n\nexport func run(): usize {\n    const tree = parseFile(4)\n    const n = tree.tokens\n    (move tree).free()\n    return n\n}\n",
+        code: "module app\n\nimport syntax.tree { parseFile }\n\nexport func run(): usize {\n    const tree = parseFile(4)\n    const n = tree.tokens\n    (move tree).free()\n    return n\n}\n",
         imports: &[("syntax.tree", &["parseFile"])],
     };
     let (_, diagnostics) = check_workspace(&[TREE_MODULE, app]);
@@ -271,12 +271,12 @@ fn resolves_methods_on_transitively_imported_aggregate() {
 fn resolves_methods_on_transitively_imported_generic_app() {
     let container = Source {
         path: "container",
-        code: "@profile(.native)\nmodule container\n\nexport struct Box<T> {\n    export inner: T\n    export tag: usize\n\n    export func kind(): usize => this.tag\n}\n\nexport func makeBox(): Box<u32> {\n    return Box<u32> { inner: 7, tag: 3 }\n}\n",
+        code: "module container\n\nexport struct Box<T> {\n    export inner: T\n    export tag: usize\n\n    export func kind(): usize => this.tag\n}\n\nexport func makeBox(): Box<u32> {\n    return Box<u32> { inner: 7, tag: 3 }\n}\n",
         imports: &[],
     };
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport container { makeBox }\n\nexport func run(): usize {\n    const b = makeBox()\n    return b.kind()\n}\n",
+        code: "module app\n\nimport container { makeBox }\n\nexport func run(): usize {\n    const b = makeBox()\n    return b.kind()\n}\n",
         imports: &[("container", &["makeBox"])],
     };
     let (_, diagnostics) = check_workspace(&[container, app]);
@@ -287,7 +287,7 @@ fn resolves_methods_on_transitively_imported_generic_app() {
 fn transitively_imported_type_name_stays_unlexical() {
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport syntax.tree { parseFile }\n\nexport func run(): usize {\n    const tree = parseFile(4)\n    const other = SyntaxTree { tokens: 1 }\n    const n = tree.tokens + other.tokens\n    (move tree).free()\n    (move other).free()\n    return n\n}\n",
+        code: "module app\n\nimport syntax.tree { parseFile }\n\nexport func run(): usize {\n    const tree = parseFile(4)\n    const other = SyntaxTree { tokens: 1 }\n    const n = tree.tokens + other.tokens\n    (move tree).free()\n    (move other).free()\n    return n\n}\n",
         imports: &[("syntax.tree", &["parseFile"])],
     };
     let (_, diagnostics) = check_workspace(&[TREE_MODULE, app]);
@@ -302,17 +302,17 @@ fn transitively_imported_type_name_stays_unlexical() {
 fn resolves_methods_through_a_three_module_chain() {
     let leaf = Source {
         path: "leaf",
-        code: "@profile(.native)\nmodule leaf\n\nexport struct Widget {\n    export size: usize\n\n    export func area(): usize => this.size * this.size\n}\n\nexport func build(): Widget {\n    return Widget { size: 3 }\n}\n",
+        code: "module leaf\n\nexport struct Widget {\n    export size: usize\n\n    export func area(): usize => this.size * this.size\n}\n\nexport func build(): Widget {\n    return Widget { size: 3 }\n}\n",
         imports: &[],
     };
     let middle = Source {
         path: "middle",
-        code: "@profile(.native)\nmodule middle\n\nimport leaf { build }\n\nexport func make(): Widget {\n    return build()\n}\n",
+        code: "module middle\n\nimport leaf { build }\n\nexport func make(): Widget {\n    return build()\n}\n",
         imports: &[("leaf", &["build"])],
     };
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport middle { make }\n\nexport func run(): usize {\n    const w = make()\n    return w.area()\n}\n",
+        code: "module app\n\nimport middle { make }\n\nexport func run(): usize {\n    const w = make()\n    return w.area()\n}\n",
         imports: &[("middle", &["make"])],
     };
     let (_, diagnostics) = check_workspace(&[leaf, middle, app]);
@@ -323,12 +323,12 @@ fn resolves_methods_through_a_three_module_chain() {
 fn hides_private_members_of_transitively_imported_type() {
     let leaf = Source {
         path: "leaf",
-        code: "@profile(.native)\nmodule leaf\n\nexport struct Widget {\n    secret: usize\n    export size: usize\n\n    func peek(): usize => this.secret\n    export func area(): usize => this.size * this.size\n}\n\nexport func build(): Widget {\n    return Widget { secret: 1, size: 3 }\n}\n",
+        code: "module leaf\n\nexport struct Widget {\n    secret: usize\n    export size: usize\n\n    func peek(): usize => this.secret\n    export func area(): usize => this.size * this.size\n}\n\nexport func build(): Widget {\n    return Widget { secret: 1, size: 3 }\n}\n",
         imports: &[],
     };
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport leaf { build }\n\nexport func run(): usize {\n    const w = build()\n    const hidden = w.secret\n    const also = w.peek()\n    return hidden + also + w.area()\n}\n",
+        code: "module app\n\nimport leaf { build }\n\nexport func run(): usize {\n    const w = build()\n    const hidden = w.secret\n    const also = w.peek()\n    return hidden + also + w.area()\n}\n",
         imports: &[("leaf", &["build"])],
     };
     let (_, diagnostics) = check_workspace(&[leaf, app]);
@@ -343,7 +343,7 @@ fn hides_private_members_of_transitively_imported_type() {
 
 const LEAK_MODULE: Source<'_> = Source {
     path: "leak.demo",
-    code: "@profile(.native)\nmodule leak.demo\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n",
+    code: "module leak.demo\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n",
     imports: &[],
 };
 
@@ -351,7 +351,7 @@ const LEAK_MODULE: Source<'_> = Source {
 fn rejects_overwrite_of_live_linear_field() {
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport leak.demo { Holder, Res }\n\nexport func fill(inout h: Holder, move next: Res) {\n    h.slot = move next\n}\n",
+        code: "module app\n\nimport leak.demo { Holder, Res }\n\nexport func fill(inout h: Holder, move next: Res) {\n    h.slot = move next\n}\n",
         imports: &[("leak.demo", &["Holder", "Res"])],
     };
     let (_, diagnostics) = check_workspace(&[LEAK_MODULE, app]);
@@ -366,7 +366,7 @@ fn rejects_overwrite_of_live_linear_field() {
 fn allows_reassignment_after_explicit_field_move() {
     let app = Source {
         path: "app",
-        code: "@profile(.native)\nmodule app\n\nimport leak.demo { Holder, Res }\n\nexport func swap(inout h: Holder, move next: Res) {\n    (move h.slot).free()\n    h.slot = move next\n}\n",
+        code: "module app\n\nimport leak.demo { Holder, Res }\n\nexport func swap(inout h: Holder, move next: Res) {\n    (move h.slot).free()\n    h.slot = move next\n}\n",
         imports: &[("leak.demo", &["Holder", "Res"])],
     };
     let (_, diagnostics) = check_workspace(&[LEAK_MODULE, app]);
@@ -381,7 +381,7 @@ fn allows_reassignment_after_explicit_field_move() {
 /// frame only learns about if arm ownership reaches it.
 #[test]
 fn allows_field_refill_after_every_switch_arm_moved_it() {
-    let source = "@profile(.native)\nmodule flow.switchrefill\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => (move h.slot).free()\n    }\n    h.slot = move n\n}\n";
+    let source = "module flow.switchrefill\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => (move h.slot).free()\n    }\n    h.slot = move n\n}\n";
     let (_, diagnostics) = check(source);
     assert!(
         !has_code(&diagnostics, DiagCode::UnconsumedLinearResource),
@@ -394,7 +394,7 @@ fn allows_field_refill_after_every_switch_arm_moved_it() {
 /// refill after the switch must not be accepted.
 #[test]
 fn rejects_field_refill_after_partial_switch_move() {
-    let source = "@profile(.native)\nmodule flow.switchpartial\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, move other: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => consume(move other)\n    }\n    h.slot = move n\n}\n";
+    let source = "module flow.switchpartial\n\nexport linear class Res {\n    export id: i32\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport struct Holder {\n    export slot: Res\n}\n\nexport enum Mode: u8 {\n    A,\n    B\n}\n\nexport func g(inout h: Holder, move n: Res, move other: Res, mode: Mode) {\n    switch mode {\n        .A => (move h.slot).free()\n        .B => consume(move other)\n    }\n    h.slot = move n\n}\n";
     let (_, diagnostics) = check(source);
     assert!(
         has_code(&diagnostics, DiagCode::UnconsumedLinearResource),
@@ -407,7 +407,7 @@ fn rejects_field_refill_after_partial_switch_move() {
 /// refill after the `if` is not provably sound and must be reported.
 #[test]
 fn rejects_field_refill_after_conditional_move() {
-    let source = "@profile(.native)\nmodule flow.conditional\n\nexport linear class Cell {\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport linear class Bag {\n    export a: Cell\n    export b: Cell\n\n    export move func free() {\n        (move this.a).free()\n        (move this.b).free()\n        consume(move this)\n    }\n}\n\nexport func refill(inout bag: Bag, move na: Cell, c: bool) {\n    if c {\n        (move bag.a).free()\n    }\n    bag.a = move na\n}\n";
+    let source = "module flow.conditional\n\nexport linear class Cell {\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport linear class Bag {\n    export a: Cell\n    export b: Cell\n\n    export move func free() {\n        (move this.a).free()\n        (move this.b).free()\n        consume(move this)\n    }\n}\n\nexport func refill(inout bag: Bag, move na: Cell, c: bool) {\n    if c {\n        (move bag.a).free()\n    }\n    bag.a = move na\n}\n";
     let (_, diagnostics) = check(source);
     assert!(
         has_code(&diagnostics, DiagCode::UnconsumedLinearResource),
@@ -427,7 +427,7 @@ fn rejects_field_refill_after_conditional_move() {
 /// `kor1/std/interner.kr` idiom.
 #[test]
 fn allows_field_refill_after_unconditional_move() {
-    let source = "@profile(.native)\nmodule flow.unconditional\n\nexport linear class Cell {\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport linear class Bag {\n    export a: Cell\n\n    export move func free() {\n        (move this.a).free()\n        consume(move this)\n    }\n}\n\nexport func refill(inout bag: Bag, move na: Cell) {\n    (move bag.a).free()\n    bag.a = move na\n}\n";
+    let source = "module flow.unconditional\n\nexport linear class Cell {\n    export move func free() {\n        consume(move this)\n    }\n}\n\nexport linear class Bag {\n    export a: Cell\n\n    export move func free() {\n        (move this.a).free()\n        consume(move this)\n    }\n}\n\nexport func refill(inout bag: Bag, move na: Cell) {\n    (move bag.a).free()\n    bag.a = move na\n}\n";
     let (_, diagnostics) = check(source);
     assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
 }
@@ -437,7 +437,7 @@ fn allows_field_refill_after_unconditional_move() {
 #[test]
 fn switch_arms_adopt_the_expected_integer_type() {
     let (module, diagnostics) = check(
-        "@profile(.native)\nmodule flow.coerce\n\nexport enum TokKind: u8 {\n    Ident,\n    Punct\n}\n\nexport func code(k: TokKind, n: u8): u8 => switch k {\n    .Ident => n\n    .Punct => 0\n}\n\nexport func byte(k: TokKind): u8 => switch k {\n    .Ident => 1\n    .Punct => 2\n}\n",
+        "module flow.coerce\n\nexport enum TokKind: u8 {\n    Ident,\n    Punct\n}\n\nexport func code(k: TokKind, n: u8): u8 => switch k {\n    .Ident => n\n    .Punct => 0\n}\n\nexport func byte(k: TokKind): u8 => switch k {\n    .Ident => 1\n    .Punct => 2\n}\n",
     );
     assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
     let literals = module
@@ -459,7 +459,7 @@ fn switch_arms_adopt_the_expected_integer_type() {
 #[test]
 fn switch_arms_in_annotated_binding_adopt_the_declared_type() {
     let (_, diagnostics) = check(
-        "@profile(.native)\nmodule flow.coerce2\n\nexport enum TokKind: u8 {\n    Ident,\n    Punct\n}\n\nexport func code(k: TokKind, n: u32): u32 {\n    const v: u32 = switch k {\n        .Ident => n\n        .Punct => 0\n    }\n    return v\n}\n",
+        "module flow.coerce2\n\nexport enum TokKind: u8 {\n    Ident,\n    Punct\n}\n\nexport func code(k: TokKind, n: u32): u32 {\n    const v: u32 = switch k {\n        .Ident => n\n        .Punct => 0\n    }\n    return v\n}\n",
     );
     assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
 }
@@ -467,7 +467,7 @@ fn switch_arms_in_annotated_binding_adopt_the_declared_type() {
 #[test]
 fn if_branch_adopts_sibling_concrete_integer_type() {
     let (module, diagnostics) = check(
-        "@profile(.native)\nmodule flow.ifint\n\nexport func pick(c: bool, n: u32): u32 {\n    const r = if c { n } else { 0 }\n    return r\n}\n\nexport func pickBackwards(c: bool, n: usize): usize {\n    const r = if c { 0 } else { n }\n    return r\n}\n",
+        "module flow.ifint\n\nexport func pick(c: bool, n: u32): u32 {\n    const r = if c { n } else { 0 }\n    return r\n}\n\nexport func pickBackwards(c: bool, n: usize): usize {\n    const r = if c { 0 } else { n }\n    return r\n}\n",
     );
     assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
     // Neither branch may keep the default i32 literal type.
@@ -485,7 +485,7 @@ fn if_branch_adopts_sibling_concrete_integer_type() {
 #[test]
 fn if_branch_literal_out_of_sibling_range_is_rejected() {
     let (_, diagnostics) = check(
-        "@profile(.native)\nmodule flow.ifrange\n\nexport func pick(c: bool, n: u8): u8 {\n    const r = if c { n } else { 300 }\n    return r\n}\n",
+        "module flow.ifrange\n\nexport func pick(c: bool, n: u8): u8 {\n    const r = if c { n } else { 300 }\n    return r\n}\n",
     );
     assert!(
         has_code(&diagnostics, DiagCode::IfBranchTypeMismatch),
@@ -497,7 +497,7 @@ fn if_branch_literal_out_of_sibling_range_is_rejected() {
 #[test]
 fn if_branches_with_two_concrete_integer_types_still_mismatch() {
     let (_, diagnostics) = check(
-        "@profile(.native)\nmodule flow.ifmix\n\nexport func pick(c: bool, a: u32, b: i32): i32 {\n    const r = if c { a } else { b }\n    return r\n}\n",
+        "module flow.ifmix\n\nexport func pick(c: bool, a: u32, b: i32): i32 {\n    const r = if c { a } else { b }\n    return r\n}\n",
     );
     assert!(
         has_code(&diagnostics, DiagCode::IfBranchTypeMismatch),

@@ -120,14 +120,12 @@ const CTX_WS: &str = r#"workspace "ctxws" {
 }
 "#;
 
-const CTX_EXTRA: &str = r#"@profile(.native)
-module lib.extra
+const CTX_EXTRA: &str = r#"module lib.extra
 
 export pure func helper(): i32 => 2
 "#;
 
-const CTX_CORE: &str = r#"@profile(.native)
-module lib.core
+const CTX_CORE: &str = r#"module lib.core
 
 import lib.extra { helper }
 
@@ -149,8 +147,7 @@ export func token_score(t: Token): u64 => t.handle + t.doubled
 export pure func base(): i32 => helper() + 38
 "#;
 
-const CTX_MAIN: &str = r#"@profile(.native)
-module app.main
+const CTX_MAIN: &str = r#"module app.main
 
 import lib.core { Point, base }
 
@@ -160,7 +157,7 @@ export func compute(p: Point): f64 forbids { Blocking } {
 
 export pure func answer(): i32 => base() + 2
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return answer()
 }
 "#;
@@ -268,20 +265,18 @@ fn kor_context_for_agent_emits_deterministic_schema_and_layout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const AUDIT_V1: &str = r#"@profile(.native)
-module main
+const AUDIT_V1: &str = r#"module main
 
 export func work(): i32 uses { Fs.Read } {
     return 42
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return work()
 }
 "#;
 
-const AUDIT_V2_EXPAND_AND_RAW: &str = r#"@profile(.native)
-module main
+const AUDIT_V2_EXPAND_AND_RAW: &str = r#"module main
 
 export func work(): i32 uses { Fs.Read, Io.Console } {
     return 42
@@ -294,19 +289,18 @@ export func fresh(): i32 {
     return 42
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return work()
 }
 "#;
 
-const AUDIT_V2_REDUCE: &str = r#"@profile(.native)
-module main
+const AUDIT_V2_REDUCE: &str = r#"module main
 
 export pure func work(): i32 {
     return 42
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return work()
 }
 "#;
@@ -401,8 +395,7 @@ fn kor_audit_diff_allows_effect_reduction_as_compatible() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const REJECT_UNKNOWN_RT: &str = r#"@profile(.native)
-module main
+const REJECT_UNKNOWN_RT: &str = r#"module main
 
 export raw @trust_effects(Fs.Read) extern "C" func kor_rt_fake_native_op(): i64
 
@@ -412,7 +405,7 @@ export func use(): i64 {
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     if use() != 0 {
         return 1
     }

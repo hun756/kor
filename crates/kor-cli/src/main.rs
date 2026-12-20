@@ -117,12 +117,12 @@ fn run_new(arguments: &[String]) -> ExitCode {
     let (src_rel, src_body) = if lib {
         (
             "src/lib.kr",
-            "@profile(.native)\nmodule __MODULE__\n\n/// A point with two coordinates.\n@kabi\nexport struct Point {\n    export x: i64\n    export y: i64\n}\n\n@kabi\nexport func answer(): i64 => 42\n\n@kabi\nexport func add(a: i64, b: i64): i64 forbids { Blocking, Unbounded, Foreign } => a + b\n\n/// Sum the coordinates of a point.\n@kabi\nexport func sum_point(p: Point): i64 forbids { Blocking, Unbounded, Foreign } => p.x + p.y\n",
+            "module __MODULE__\n\n/// A point with two coordinates.\n@kabi\nexport struct Point {\n    export x: i64\n    export y: i64\n}\n\n@kabi\nexport func answer(): i64 => 42\n\n@kabi\nexport func add(a: i64, b: i64): i64 forbids { Blocking, Unbounded, Foreign } => a + b\n\n/// Sum the coordinates of a point.\n@kabi\nexport func sum_point(p: Point): i64 forbids { Blocking, Unbounded, Foreign } => p.x + p.y\n",
         )
     } else {
         (
             "src/main.kr",
-            "@profile(.native)\nmodule main\n\nimport std.io { println }\n\n/// Add two integers.\nexport pure func add(a: i32, b: i32): i32 forbids { Blocking, Unbounded, Foreign } {\n    return a + b\n}\n\n@test\nfunc test_add() {\n    assert(add(20, 22) == 42)\n}\n\nfunc main(): i32 ! Alloc + Io {\n    println($\"hello from __NAME__\")\n    return add(20, 22)\n}\n",
+            "module main\n\nimport std.io { println }\n\n/// Add two integers.\nexport pure func add(a: i32, b: i32): i32 forbids { Blocking, Unbounded, Foreign } {\n    return a + b\n}\n\n@test\nfunc test_add() {\n    assert(add(20, 22) == 42)\n}\n\nfunc main(): i32 uses { Alloc.Heap, Io.Console } {\n    println($\"hello from __NAME__\")\n    return add(20, 22)\n}\n",
         )
     };
     let pkg = format!(

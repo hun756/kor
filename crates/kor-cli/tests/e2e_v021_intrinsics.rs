@@ -111,8 +111,7 @@ fn node_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-const WASM_MEMORY_SRC: &str = r#"@profile(.native)
-module main
+const WASM_MEMORY_SRC: &str = r#"module main
 
 import core.intrinsics { wasmMemoryGrow, wasmMemorySize }
 
@@ -132,8 +131,7 @@ export func main(): i32 {
 }
 "#;
 
-const TRAP_SRC: &str = r#"@profile(.native)
-module main
+const TRAP_SRC: &str = r#"module main
 
 import core.intrinsics { trap }
 
@@ -145,8 +143,7 @@ export func main(): i32 {
 }
 "#;
 
-const STATIC_SRC: &str = r#"@profile(.native)
-module main
+const STATIC_SRC: &str = r#"module main
 
 private struct St {
     a: u64

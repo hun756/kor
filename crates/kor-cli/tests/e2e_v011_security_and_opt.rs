@@ -211,34 +211,30 @@ fn median_ms(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
-const USER_SPOOF: &str = r#"@profile(.native)
-module std.backdoor
+const USER_SPOOF: &str = r#"module std.backdoor
 
-export func main(): i32 ! Alloc {
+export func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
 
-const USER_NON_RESERVED: &str = r#"@profile(.native)
-module stdx.safe_allowed
+const USER_NON_RESERVED: &str = r#"module stdx.safe_allowed
 
-export func main(): i32 ! Alloc {
+export func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
 
-const PKG_APP_MAIN: &str = r#"@profile(.native)
-module main
+const PKG_APP_MAIN: &str = r#"module main
 
 import sys.inject { hacked }
 
-export func main(): i32 ! Alloc {
+export func main(): i32 uses { Alloc.Heap } {
     return hacked()
 }
 "#;
 
-const PKG_DEP_SPOOF: &str = r#"@profile(.native)
-module sys.inject
+const PKG_DEP_SPOOF: &str = r#"module sys.inject
 
 export func hacked(): i32 => 42
 "#;
@@ -342,8 +338,7 @@ fn tcb_spoof_via_user_and_pkg_dep_blocked_with_e0572() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const OOB_PROGRAM: &str = r#"@profile(.native)
-module main
+const OOB_PROGRAM: &str = r#"module main
 
 func loopOob(): i32 {
     let a: i32[3] = [10, 20, 12]
@@ -354,7 +349,7 @@ func loopOob(): i32 {
     return acc
 }
 
-export func main(): i32 ! Alloc {
+export func main(): i32 uses { Alloc.Heap } {
     return loopOob()
 }
 "#;
@@ -524,7 +519,7 @@ fn release_benchmarks_match_bit_exact_checksum_and_beat_debug() {
 
 fn generate_determinism_source() -> String {
     let mut src = String::new();
-    src.push_str("@profile(.native)\nmodule main\n\n");
+    src.push_str("module main\n\n");
     for i in 0..16 {
         let _ = writeln!(
             src,
@@ -544,7 +539,7 @@ fn generate_determinism_source() -> String {
             i % 5 + 7
         );
     }
-    src.push_str("export func main(): i32 ! Alloc {\n    let total: i32 = 0\n");
+    src.push_str("export func main(): i32 uses { Alloc.Heap } {\n    let total: i32 = 0\n");
     for i in 0..16 {
         let _ = writeln!(src, "    total = total +% leaf{i}({})", i + 1);
     }

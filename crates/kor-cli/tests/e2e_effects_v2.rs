@@ -109,12 +109,11 @@ fn kor_check(src: &Path) -> (bool, String) {
     run_output(&mut cmd)
 }
 
-const CHAIN_PROGRAM: &str = r#"@profile(.native)
-module main
+const CHAIN_PROGRAM: &str = r#"module main
 
 import sys.rt { println }
 
-func dumpLog(): void ! Io {
+func dumpLog(): void {
     println("log")
 }
 
@@ -127,7 +126,7 @@ export func mixAudio(): i32 forbids { Blocking } {
     return resample()
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return mixAudio()
 }
 "#;
@@ -159,20 +158,19 @@ fn effects_v2_forbids_prints_multi_hop_causal_chain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const CEILING_PROGRAM: &str = r#"@profile(.native)
-module main uses { Alloc.Heap }
+const CEILING_PROGRAM: &str = r#"module main uses { Alloc.Heap }
 
 import std.fs { writeText }
 
-func helper(): i64 ! Fs {
+func helper(): i64 uses { Fs.Read, Fs.Write } {
     return writeText("fxceil_e2e.txt", "x")
 }
 
-export func pub(): i64 ! Alloc + Fs {
+export func pub(): i64 {
     return helper()
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
@@ -191,8 +189,7 @@ fn effects_v2_export_ceiling_violation_reports_e0573_with_chain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const FOREIGN_BARE_PROGRAM: &str = r#"@profile(.native)
-module main
+const FOREIGN_BARE_PROGRAM: &str = r#"module main
 
 raw extern "C" func __kor_pal_file_size(pathPtr: u8 ro*, pathLen: usize): i64
 
@@ -203,18 +200,17 @@ export func probe(): i64 forbids { Foreign } {
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
 
-const FOREIGN_TRUSTED_FOREIGN_OK: &str = r#"@profile(.native)
-module main
+const FOREIGN_TRUSTED_FOREIGN_OK: &str = r#"module main
 
 export raw @trust_effects(Fs.Read) extern "C" func __kor_pal_file_size(
     pathPtr: u8 ro*,
     pathLen: usize
-): i64 ! Fs
+): i64 uses { Fs.Read, Fs.Write }
 
 export func probe(): i64 forbids { Foreign } {
     let path: str = "x.txt"
@@ -224,18 +220,17 @@ export func probe(): i64 forbids { Foreign } {
     return size
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
 
-const FOREIGN_TRUSTED_BLOCKING_BAD: &str = r#"@profile(.native)
-module main
+const FOREIGN_TRUSTED_BLOCKING_BAD: &str = r#"module main
 
 export raw @trust_effects(Fs.Read) extern "C" func __kor_pal_file_size(
     pathPtr: u8 ro*,
     pathLen: usize
-): i64 ! Fs
+): i64 uses { Fs.Read, Fs.Write }
 
 export func probe(): i64 forbids { Blocking } {
     let path: str = "x.txt"
@@ -245,7 +240,7 @@ export func probe(): i64 forbids { Blocking } {
     return size
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 0
 }
 "#;
@@ -279,8 +274,7 @@ fn effects_v2_foreign_extern_blocked_unless_raw_trust_effects() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const DIAG_DBG_PROGRAM: &str = r#"@profile(.native)
-module main
+const DIAG_DBG_PROGRAM: &str = r#"module main
 
 import sys.rt { println, printI32 }
 
@@ -294,7 +288,7 @@ export func noted(): i32 forbids { Blocking, Unbounded, Foreign, Nondeterministi
     return answer()
 }
 
-func main(): i32 ! Alloc + Io {
+func main(): i32 uses { Alloc.Heap, Io.Console } {
     let v = noted()
     printI32(v)
     println("")

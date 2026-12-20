@@ -75,8 +75,7 @@ fn build_kor1_stage1() -> &'static PathBuf {
     })
 }
 
-const SAMPLE: &str = r#"@profile(.native)
-module sample
+const SAMPLE: &str = r#"module sample
 
 @kabi
 export enum Color: u8 {
@@ -154,7 +153,7 @@ export func token_take(inout t: Token): u64 {
     return t.peek()
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;

@@ -299,8 +299,7 @@ fn kor_new_bin_and_lib_templates_pass_full_v010_toolchain() {
     let _ = std::fs::remove_dir_all(&parent);
 }
 
-const DBG_COUNTER_PROGRAM: &str = r#"@profile(.native)
-module main
+const DBG_COUNTER_PROGRAM: &str = r#"module main
 
 export struct Counter {
     export n: i32
@@ -311,15 +310,14 @@ func bump(inout c: Counter): i32 {
     return c.n
 }
 
-export func main(): i32 ! Alloc {
+export func main(): i32 uses { Alloc.Heap } {
     let c = Counter { n: 0 }
     dbg("probe", bump(inout c))
     return c.n
 }
 "#;
 
-const DBG_FORBIDDEN_PROGRAM: &str = r#"@profile(.native)
-module main
+const DBG_FORBIDDEN_PROGRAM: &str = r#"module main
 
 func secret(key: i32): i32 forbids { Observability } {
     dbg("secret", key)
@@ -465,8 +463,7 @@ fn kor_build_release_erases_dbg_to_zero_nodes_native_and_wasm32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const TEST_RUNNER_PROGRAM: &str = r#"@profile(.native)
-module main
+const TEST_RUNNER_PROGRAM: &str = r#"module main
 
 enum MyErr {
     Boom
@@ -487,7 +484,7 @@ func test_pass_one() {
     expectEq(20 + 22, 42)
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
@@ -551,16 +548,14 @@ edition = "2026"
 entry = "src/math_core/vec.kr"
 "#;
 
-const SCHEMA_CORE_SRC: &str = r#"@profile(.native)
-module math_core.vec
+const SCHEMA_CORE_SRC: &str = r#"module math_core.vec
 
 /// Dot product of two scalars, exported to C.
 @kabi
 export func dot(a: i32, b: i32): i32 => a * b + 2
 "#;
 
-const SCHEMA_APP_SRC: &str = r#"@profile(.native)
-module main
+const SCHEMA_APP_SRC: &str = r#"module main
 
 import math_core.vec { dot }
 

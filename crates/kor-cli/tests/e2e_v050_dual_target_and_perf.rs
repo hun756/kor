@@ -505,8 +505,7 @@ fn dual_target_flagship_kernel_matches_bit_exact_native_dll_and_wasm32_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const AUDIT_STR_SWITCH_SRC: &str = r#"@profile(.native)
-module app.main
+const AUDIT_STR_SWITCH_SRC: &str = r#"module app.main
 
 func pick(tag: str): i32 => switch tag {
     "player" => 10,
@@ -524,7 +523,7 @@ func rawAnswer(): i32 {
     return 0
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     if pick("player") != 10 || pick("boss") != 25 || pick("x") != 1 {
         return 1
     }
@@ -612,8 +611,7 @@ fn kor_audit_diff_normalizes_paths_across_different_working_dirs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const SWITCH_MAIN_SRC: &str = r#"@profile(.native)
-module main
+const SWITCH_MAIN_SRC: &str = r#"module main
 
 import std.string { String }
 
@@ -641,7 +639,7 @@ func statementSwitch(s: String): i32 {
     return out
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     if tagWeight("player") != 10 || tagWeight("boss") != 25 || tagWeight("elite") != 25 || tagWeight("npc") != 1 {
         return -1
     }
@@ -726,8 +724,7 @@ fn str_and_string_switch_runs_native_and_wasm32() {
 
 const PARALLEL_WS: &str = "workspace \"pws\" {\n    layer lib {\n        modules = [\"lib.a\", \"lib.b\", \"lib.c\", \"lib.d\"]\n        allow = []\n    }\n    layer app {\n        modules = [\"app.main\"]\n        allow = [\"lib\"]\n    }\n}\n";
 
-const PARALLEL_MAIN: &str = r#"@profile(.native)
-module app.main
+const PARALLEL_MAIN: &str = r#"module app.main
 
 import lib.a { fa }
 import lib.b { fb }
@@ -739,7 +736,7 @@ func route(k: str): i32 => switch k {
     _ => 0
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     if route("a") != 1 || route("z") != 0 {
         return 1
     }
@@ -748,7 +745,7 @@ func main(): i32 ! Alloc {
 "#;
 
 fn lib_mod(name: &str, fn_name: &str, value: i32) -> String {
-    format!("@profile(.native)\nmodule lib.{name}\n\nexport func {fn_name}(): i32 => {value}\n")
+    format!("module lib.{name}\n\nexport func {fn_name}(): i32 => {value}\n")
 }
 
 #[test]

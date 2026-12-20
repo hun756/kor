@@ -55,7 +55,6 @@ impl HirLowerer<'_> {
         } else if let Some(defer) = stmt.defer_stmt() {
             let defer_kind = match defer.kind().map(|token| token.kind()) {
                 Some(SyntaxKind::Errdefer) => DeferKind::Errdefer,
-                Some(SyntaxKind::Okdefer) => DeferKind::Okdefer,
                 _ => DeferKind::Defer,
             };
             HirStmtKind::Defer {

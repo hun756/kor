@@ -122,8 +122,7 @@ fn node_available() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-const OPTION_SLICE_PROGRAM: &str = r#"@profile(.native)
-module main
+const OPTION_SLICE_PROGRAM: &str = r#"module main
 
 func pickStr(flag: bool, s: str): str? {
     if flag {
@@ -249,8 +248,7 @@ const DOC_WS: &str = r#"workspace "docws" {
 }
 "#;
 
-const DOC_CORE: &str = r#"@profile(.native)
-module lib.core
+const DOC_CORE: &str = r#"module lib.core
 
 raw @trust_effects(Fs.Read) extern "C" func demo_read(p: u8 ro*, n: usize): i32
 
@@ -277,8 +275,7 @@ export func probe(p: str): i32 uses { Fs.Read } {
 }
 "#;
 
-const DOC_MAIN: &str = r#"@profile(.native)
-module app.main
+const DOC_MAIN: &str = r#"module app.main
 
 import lib.core { Token, token_score }
 
@@ -534,8 +531,7 @@ const LSP_WS: &str = r#"workspace "lspws" {
 }
 "#;
 
-const LSP_MAIN: &str = r#"@profile(.native)
-module app.main
+const LSP_MAIN: &str = r#"module app.main
 
 raw @trust_effects(Fs.Read) extern "C" func demo_read(p: u8 ro*, n: usize): i32
 
@@ -646,8 +642,7 @@ const DIAG_WS: &str = r#"workspace "diagws" {
 }
 "#;
 
-const DIAG_LEAF: &str = r#"@profile(.native)
-module lib.leaf
+const DIAG_LEAF: &str = r#"module lib.leaf
 
 raw @trust_effects(Fs.Read) extern "C" func demo_read(p: u8 ro*, n: usize): i32
 
@@ -659,8 +654,7 @@ export func probe(p: str): i32 {
 }
 "#;
 
-const DIAG_MAIN: &str = r#"@profile(.native)
-module app.main
+const DIAG_MAIN: &str = r#"module app.main
 
 import lib.leaf { probe }
 

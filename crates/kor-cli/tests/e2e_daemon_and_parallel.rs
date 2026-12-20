@@ -270,10 +270,9 @@ fn daemon_ws_project(label: &str) -> (PathBuf, PathBuf, String) {
         "workspace \"dws\" {\n    layer lib {\n        modules = [\"lib.core\"]\n        allow = []\n    }\n    layer app {\n        modules = [\"app.main\"]\n        allow = [\"lib\"]\n    }\n}\n",
     )
     .unwrap();
-    let lib_src =
-        "module lib.core\n\nexport func add(a: i32, b: i32): i32 ! Alloc {\n    return a + b\n}\n";
+    let lib_src = "module lib.core\n\nexport func add(a: i32, b: i32): i32 uses { Alloc.Heap } {\n    return a + b\n}\n";
     std::fs::write(dir.join("lib/core.kr"), lib_src).unwrap();
-    let main_src = "@profile(.native)\nmodule app.main\n\nimport lib.core { add }\n\nfunc main(): i32 ! Alloc {\n    return add(20, 22)\n}\n";
+    let main_src = "module app.main\n\nimport lib.core { add }\n\nfunc main(): i32 uses { Alloc.Heap } {\n    return add(20, 22)\n}\n";
     let main_path = dir.join("app/main.kr");
     std::fs::write(&main_path, main_src).unwrap();
     (dir, main_path, lib_src.to_string())

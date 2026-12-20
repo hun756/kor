@@ -34,19 +34,21 @@ impl fmt::Debug for JitCompiledModule {
 pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, CodegenError> {
     let isa = host_isa_for(omega)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    builder.symbol("kor_rt_alloc", kor_rt_alloc as *const () as *const u8);
-    builder.symbol("kor_rt_realloc", kor_rt_realloc as *const () as *const u8);
-    builder.symbol("kor_rt_free", kor_rt_free as *const () as *const u8);
+    // Legacy allocator aliases still called directly by pre-migration
+    // conformance fixtures (SP75-A owns moving tests/conformance/** to
+    // sys.pal; dropped in Checkpoint B).
+    builder.symbol("kor_rt_alloc", pal_alloc as *const () as *const u8);
+    builder.symbol("kor_rt_realloc", pal_realloc as *const () as *const u8);
+    builder.symbol("kor_rt_free", pal_free as *const () as *const u8);
     // Sprint 43: infallible aliases the synthesized library thunks
     // bind to (kor1/bind/thunk.kr declares them without `! Alloc`).
-    builder.symbol("kor_kabi_alloc", kor_rt_alloc as *const () as *const u8);
-    builder.symbol("kor_kabi_free", kor_rt_free as *const () as *const u8);
+    builder.symbol("kor_kabi_alloc", pal_alloc as *const () as *const u8);
+    builder.symbol("kor_kabi_free", pal_free as *const () as *const u8);
     // Sprint 44: panic/trap report entry (kor1 kir emits calls to it).
     builder.symbol("kor_rt_trap_at", kor_rt_trap_at as *const () as *const u8);
     builder.symbol("kor_rt_trap_if", kor_rt_trap_if as *const () as *const u8);
     builder.symbol("kor_rt_trap_if2", kor_rt_trap_if2 as *const () as *const u8);
     // Sprint 47: TLS KorContext handler stack.
-    builder.symbol("kor_rt_ctx_push", kor_rt_ctx_push as *const () as *const u8);
     builder.symbol(
         "kor_rt_ctx_push_ptr",
         kor_rt_ctx_push_ptr as *const () as *const u8,
@@ -59,27 +61,15 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_test_write_stdout",
         pal_write_stdout as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_alloc_aligned",
-        kor_alloc_aligned as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_realloc_aligned",
-        kor_realloc_aligned as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_free_aligned",
-        kor_free_aligned as *const () as *const u8,
-    );
+    builder.symbol("kor_alloc_aligned", pal_alloc as *const () as *const u8);
+    builder.symbol("kor_realloc_aligned", pal_realloc as *const () as *const u8);
+    builder.symbol("kor_free_aligned", pal_free as *const () as *const u8);
     builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
     builder.symbol("memmove", libc_memmove as *const () as *const u8);
     builder.symbol("memset", libc_memset as *const () as *const u8);
-    builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
-    builder.symbol(
-        "__kor_pal_realloc",
-        jit_pal_realloc as *const () as *const u8,
-    );
-    builder.symbol("__kor_pal_free", jit_pal_free as *const () as *const u8);
+    builder.symbol("__kor_pal_alloc", pal_alloc as *const () as *const u8);
+    builder.symbol("__kor_pal_realloc", pal_realloc as *const () as *const u8);
+    builder.symbol("__kor_pal_free", pal_free as *const () as *const u8);
     builder.symbol(
         "__kor_pal_write_fd",
         jit_pal_write_fd as *const () as *const u8,
@@ -434,7 +424,8 @@ std::thread_local! {
         const { std::cell::RefCell::new(KorCtxStack::new()) };
 }
 
-pub(crate) extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
+pub(crate) extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
+    let handle = handle as usize as u64;
     KOR_CTX.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.len >= KOR_CTX_MAX {
@@ -446,10 +437,6 @@ pub(crate) extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
         st.len = idx + 1;
         st.len as u32
     })
-}
-
-pub(crate) extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
-    kor_rt_ctx_push(channel, handle as usize as u64)
 }
 
 pub(crate) extern "C" fn kor_rt_ctx_pop(channel: u32) {
@@ -565,7 +552,7 @@ fn allocation_layout(bytes: usize, align: usize) -> Option<std::alloc::Layout> {
     std::alloc::Layout::from_size_align(bytes.max(1), align).ok()
 }
 
-unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
+unsafe extern "C" fn pal_alloc(bytes: usize, align: usize) -> *mut u8 {
     let Some(layout) = allocation_layout(bytes, align) else {
         return std::ptr::null_mut();
     };
@@ -573,7 +560,7 @@ unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
     unsafe { std::alloc::alloc(layout) }
 }
 
-unsafe extern "C" fn kor_rt_realloc(
+unsafe extern "C" fn pal_realloc(
     ptr: *mut u8,
     old_bytes: usize,
     new_bytes: usize,
@@ -581,11 +568,11 @@ unsafe extern "C" fn kor_rt_realloc(
 ) -> *mut u8 {
     if ptr.is_null() || old_bytes == 0 {
         // SAFETY: the caller is forwarding a valid allocation request.
-        return unsafe { kor_rt_alloc(new_bytes, align) };
+        return unsafe { pal_alloc(new_bytes, align) };
     }
     if new_bytes == 0 {
         // SAFETY: the pointer and size describe the live allocation.
-        unsafe { kor_rt_free(ptr, old_bytes, align) };
+        unsafe { pal_free(ptr, old_bytes, align) };
         return std::ptr::null_mut();
     }
     let Some(layout) = allocation_layout(old_bytes, align) else {
@@ -595,7 +582,7 @@ unsafe extern "C" fn kor_rt_realloc(
     unsafe { std::alloc::realloc(ptr, layout, new_bytes) }
 }
 
-unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
+unsafe extern "C" fn pal_free(ptr: *mut u8, bytes: usize, align: usize) {
     if ptr.is_null() || bytes == 0 {
         return;
     }
@@ -657,9 +644,6 @@ unsafe extern "C" fn kor_rt_trap_at(
     std::process::exit(101);
 }
 
-/// Sprint 45: conditional trap report — prints and exits only when
-/// `cond` is non-zero. Lets kir guards stay a single cold call with
-/// no gamma scaffolding at every bounds/unwrap/assert site.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn kor_rt_trap_if(
     cond: bool,
@@ -683,10 +667,6 @@ unsafe extern "C" fn kor_rt_trap_if(
     }
 }
 
-/// Sprint 45: compact conditional trap. `loc` is one rodata blob
-/// holding `"<file>\0<fn>"`; the split happens here so guard sites
-/// stay a single cold call with deduplicated location strings.
-#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn kor_rt_trap_if2(cond: bool, packed: u64, loc_ptr: *const u8) {
     if !cond {
         return;
@@ -725,29 +705,6 @@ unsafe extern "C" fn kor_rt_trap_if2(cond: bool, packed: u64, loc_ptr: *const u8
     use std::io::Write;
     let _ = std::io::stderr().flush();
     std::process::exit(101);
-}
-
-/// Aligned-allocation aliases with the `(size, align)` ABI. `std::alloc::Layout`
-/// guarantees the alignment on every host OS (including Windows MSVC targets,
-/// where it does not go through `_aligned_malloc`).
-unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
-    // SAFETY: forwards to the aligned runtime entry with the same layout.
-    unsafe { kor_rt_alloc(size, align) }
-}
-
-unsafe extern "C" fn kor_realloc_aligned(
-    ptr: *mut u8,
-    old_size: usize,
-    new_size: usize,
-    align: usize,
-) -> *mut u8 {
-    // SAFETY: forwards to the aligned runtime entry with the same layout.
-    unsafe { kor_rt_realloc(ptr, old_size, new_size, align) }
-}
-
-unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
-    // SAFETY: forwards to the aligned runtime entry with the same layout.
-    unsafe { kor_rt_free(ptr, size, align) }
 }
 
 unsafe extern "C" fn libc_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
@@ -2973,20 +2930,6 @@ fn jit_pthread_once(once: *mut u64, init: *const u8) -> i32 {
     0
 }
 
-unsafe extern "C" fn jit_pal_alloc(bytes: usize, align: usize) -> *mut u8 {
-    unsafe { kor_rt_alloc(bytes, align) }
-}
-unsafe extern "C" fn jit_pal_realloc(
-    ptr: *mut u8,
-    old_bytes: usize,
-    new_bytes: usize,
-    align: usize,
-) -> *mut u8 {
-    unsafe { kor_rt_realloc(ptr, old_bytes, new_bytes, align) }
-}
-unsafe extern "C" fn jit_pal_free(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe { kor_rt_free(ptr, bytes, align) }
-}
 unsafe extern "C" fn jit_pal_write_fd(fd: i32, ptr: *const u8, len: usize) -> i32 {
     jit_write_fd(fd, ptr, len)
 }
@@ -3182,8 +3125,7 @@ extern "C" fn jit_sched_yield() -> i32 {
 // `link.rs` free of any unsafe marker for the layer policy check.
 pub(crate) const RUNTIME_SHIM: &str = r#"use std::io::{Read, Write};
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
+unsafe fn pal_alloc(bytes: usize, align: usize) -> *mut u8 {
     let align = align.max(1).next_power_of_two();
     let Ok(layout) = std::alloc::Layout::from_size_align(bytes.max(1), align) else {
         return std::ptr::null_mut();
@@ -3191,18 +3133,17 @@ pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
     unsafe { std::alloc::alloc(layout) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_realloc(
+unsafe fn pal_realloc(
     ptr: *mut u8,
     old_bytes: usize,
     new_bytes: usize,
     align: usize,
 ) -> *mut u8 {
     if ptr.is_null() || old_bytes == 0 {
-        return unsafe { kor_rt_alloc(new_bytes, align) };
+        return unsafe { pal_alloc(new_bytes, align) };
     }
     if new_bytes == 0 {
-        unsafe { kor_rt_free(ptr, old_bytes, align) };
+        unsafe { pal_free(ptr, old_bytes, align) };
         return std::ptr::null_mut();
     }
     let align = align.max(1).next_power_of_two();
@@ -3212,8 +3153,7 @@ pub unsafe extern "C" fn kor_rt_realloc(
     unsafe { std::alloc::realloc(ptr, layout, new_bytes) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
+unsafe fn pal_free(ptr: *mut u8, bytes: usize, align: usize) {
     if ptr.is_null() || bytes == 0 {
         return;
     }
@@ -3224,15 +3164,38 @@ pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
     unsafe { std::alloc::dealloc(ptr, layout) };
 }
 
+// Legacy allocator aliases still called directly by pre-migration
+// conformance fixtures (SP75-A owns moving tests/conformance/** to
+// sys.pal; dropped in Checkpoint B).
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_alloc(bytes: usize, align: usize) -> *mut u8 {
+    unsafe { pal_alloc(bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_realloc(
+    ptr: *mut u8,
+    old_bytes: usize,
+    new_bytes: usize,
+    align: usize,
+) -> *mut u8 {
+    unsafe { pal_realloc(ptr, old_bytes, new_bytes, align) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kor_rt_free(ptr: *mut u8, bytes: usize, align: usize) {
+    unsafe { pal_free(ptr, bytes, align) }
+}
+
 // Sprint 43: infallible aliases for synthesized library thunks.
 #[no_mangle]
 pub unsafe extern "C" fn kor_kabi_alloc(bytes: usize, align: usize) -> *mut u8 {
-    unsafe { kor_rt_alloc(bytes, align) }
+    unsafe { pal_alloc(bytes, align) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_kabi_free(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe { kor_rt_free(ptr, bytes, align) }
+    unsafe { pal_free(ptr, bytes, align) }
 }
 
 // Sprint 44: runtime panic/trap report (stderr line, then exit 101).
@@ -3277,7 +3240,6 @@ pub unsafe extern "C" fn kor_rt_trap_at(
     std::process::exit(101);
 }
 
-// Sprint 45: conditional trap report (cold guard call).
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn kor_rt_trap_if(
@@ -3298,16 +3260,8 @@ pub unsafe extern "C" fn kor_rt_trap_if(
     }
 }
 
-/// Sprint 45: compact conditional trap. `loc` is one rodata blob
-/// holding `"<file>\0<fn>"`; the split happens here so guard sites
-/// stay a single cold call with deduplicated location strings.
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn kor_rt_trap_if2(
-    cond: bool,
-    packed: u64,
-    loc_ptr: *const u8,
-) {
+pub unsafe extern "C" fn kor_rt_trap_if2(cond: bool, packed: u64, loc_ptr: *const u8) {
     if !cond {
         return;
     }
@@ -3342,7 +3296,6 @@ pub unsafe extern "C" fn kor_rt_trap_if2(
     } else {
         eprintln!("kor panic[T{code}]: {reason} at {file}:{line}:{col} in {func}");
     }
-    use std::io::Write;
     let _ = std::io::stderr().flush();
     std::process::exit(101);
 }
@@ -3393,7 +3346,8 @@ std::thread_local! {
 }
 
 #[no_mangle]
-pub extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
+pub extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
+    let handle = handle as usize as u64;
     KOR_CTX.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.len >= KOR_CTX_MAX {
@@ -3405,11 +3359,6 @@ pub extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
         st.len = idx + 1;
         st.len as u32
     })
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_ctx_push_ptr(channel: u32, handle: *const u8) -> u32 {
-    kor_rt_ctx_push(channel, handle as usize as u64)
 }
 
 #[no_mangle]
@@ -3526,7 +3475,7 @@ fn pal_cpu_count() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_alloc_aligned(size: usize, align: usize) -> *mut u8 {
-    unsafe { kor_rt_alloc(size, align) }
+    unsafe { pal_alloc(size, align) }
 }
 
 #[no_mangle]
@@ -3536,12 +3485,12 @@ pub unsafe extern "C" fn kor_realloc_aligned(
     new_size: usize,
     align: usize,
 ) -> *mut u8 {
-    unsafe { kor_rt_realloc(ptr, old_size, new_size, align) }
+    unsafe { pal_realloc(ptr, old_size, new_size, align) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
-    unsafe { kor_rt_free(ptr, size, align) }
+    unsafe { pal_free(ptr, size, align) }
 }
 
 unsafe fn pal_write_stdout(ptr: *const u8, len: usize) {
@@ -3851,17 +3800,17 @@ fn pal_list_kr_files(
 // Sprint 68 canonical portable PAL host primitives (AOT shim copy).
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_alloc(bytes: usize, align: usize) -> *mut u8 {
-    unsafe { kor_rt_alloc(bytes, align) }
+    unsafe { pal_alloc(bytes, align) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_realloc(ptr: *mut u8, old_bytes: usize, new_bytes: usize, align: usize) -> *mut u8 {
-    unsafe { kor_rt_realloc(ptr, old_bytes, new_bytes, align) }
+    unsafe { pal_realloc(ptr, old_bytes, new_bytes, align) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_free(ptr: *mut u8, bytes: usize, align: usize) {
-    unsafe { kor_rt_free(ptr, bytes, align) }
+    unsafe { pal_free(ptr, bytes, align) }
 }
 
 #[no_mangle]

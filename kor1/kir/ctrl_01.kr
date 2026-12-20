@@ -79,7 +79,7 @@ import kir.emit_mem {
     cmpOp,
     shiftOp
 }
-import kir.emit_str { simdBinary, slotStoreE, stackSlot }
+import kir.emit_str { simdBinary, simdSplat, slotStoreE, stackSlot }
 import kir.emit_low { strSliceEq }
 import kir.pat { Arm, NO_OP, Pat }
 import kir.tymap { applySubst, valueTyKir }
@@ -169,13 +169,34 @@ export func applyBinary(
             7
         } else if strEq(op, "^") {
             8
+        } else if strEq(op, "<<") {
+            9
+        } else if strEq(op, ">>") {
+            10
         } else {
             0xFFFFFFFF
         }
-        if code != 0xFFFFFFFF && rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_SIMD {
-            let a = simdValueOf(inout m, inout c, lhs, lhs.ty)
-            let b = simdValueOf(inout m, inout c, rhs, lhs.ty)
-            return valE(lhs.ty, simdBinary(inout m, inout c, a, b, code, lhs.ty))
+        const elemKir = if lhs.ty.toUsize() < m.types.len() {
+            m.types.asSlice()[lhs.ty.toUsize()].a
+        } else {
+            NO_TY
+        }
+        // Sprint 75: KIR SimdBinary ops 9/10 are integer-lane only; reject
+        // float vectors here just like the kor-kir verifier does.
+        const shiftOpCode = code == 9 || code == 10
+        if code != 0xFFFFFFFF && ! (shiftOpCode && isFloatTy(inout m, elemKir)) {
+            let b: u32 = NO_VAL
+            if rhs.ty != NO_TY && typeTagOf(m, rhs.ty) == KTY_SIMD {
+                b = simdValueOf(inout m, inout c, rhs, lhs.ty)
+            } else if shiftOpCode {
+                // Scalar shift count: splat it into the lane type so both
+                // Cranelift and wasm32 hit their single-instruction fast path.
+                b = simdSplat(inout m, inout c, lhs.ty, coerce(inout m, inout c, rhs, elemKir))
+            }
+            if b != NO_VAL {
+                const a = simdValueOf(inout m, inout c, lhs, lhs.ty)
+                return valE(lhs.ty, simdBinary(inout m, inout c, a, b, code, lhs.ty))
+            }
         }
     }
     // An operand pair with no agreed type would leave the emitter without a
@@ -483,7 +504,7 @@ export func callScopeMethod(
     c.flow.state = valOf(inout m, node, 1)
 }
 
-// `become` cleanup: every registered defer/errdefer/okdefer body runs LIFO
+// `become` cleanup: every registered defer/errdefer body runs LIFO
 // (unconditionally — the frame is replaced by the tail call), then all live
 // owned RAII locals are dropped. Arguments were already evaluated into SSA
 // values by the caller, so cleanup cannot clobber them.

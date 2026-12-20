@@ -183,7 +183,6 @@ pub fn check_module_with_imports(
         defer_depth: 0,
         defer_consumed: BTreeSet::new(),
         errdefer_consumed: BTreeSet::new(),
-        okdefer_consumed: BTreeSet::new(),
         try_depth: 0,
         catch_depth: 0,
         loop_depth: 0,
@@ -359,7 +358,6 @@ struct Checker<'a> {
     defer_depth: usize,
     defer_consumed: BTreeSet<SymId>,
     errdefer_consumed: BTreeSet<SymId>,
-    okdefer_consumed: BTreeSet<SymId>,
     try_depth: usize,
     catch_depth: usize,
     loop_depth: usize,
@@ -503,7 +501,6 @@ impl Checker<'_> {
         self.defer_depth = 0;
         self.defer_consumed.clear();
         self.errdefer_consumed.clear();
-        self.okdefer_consumed.clear();
         self.try_depth = 0;
         self.catch_depth = 0;
         self.loop_depth = 0;
@@ -599,8 +596,7 @@ impl Checker<'_> {
                 continue;
             }
             let consumed = matches!(local.state, OwnershipState::Moved(_))
-                || self.defer_consumed.contains(name)
-                || self.okdefer_consumed.contains(name);
+                || self.defer_consumed.contains(name);
             if self.is_linear_ty(&local.ty) && !consumed {
                 self.error(
                     DiagCode::UnconsumedLinearResource,

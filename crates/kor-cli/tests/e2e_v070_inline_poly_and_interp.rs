@@ -173,8 +173,7 @@ const bytes = fs.readFileSync(process.argv[2]);
 })().catch((err) => { console.log('ERR ' + err); process.exit(2); });
 "##;
 
-const INLINE_POLY_POLYLIST_SRC: &str = r#"@profile(.native)
-module main
+const INLINE_POLY_POLYLIST_SRC: &str = r#"module main
 
 import std.arena { Arena }
 import std.list { PolyList }
@@ -239,7 +238,7 @@ func graph(inout arena: Arena, inout logs: i32[]): i32 uses { Alloc.Frame } forb
     return 42
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
     let arena = Arena.withCapacity(1024)
     let logs = [0]
     const r = graph(inout arena, inout logs)
@@ -248,8 +247,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const POLY_INLINE_OVERFLOW_SRC: &str = r#"@profile(.native)
-module main
+const POLY_INLINE_OVERFLOW_SRC: &str = r#"module main
 
 export interface I {
     func read(): i32
@@ -266,15 +264,14 @@ export struct BigNode: I {
     export func read(): i32 => 1
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let b = BigNode { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 }
     let p: poly<I, inline: 32> = move b
     return p.read()
 }
 "#;
 
-const INTERP_SINK_SRC: &str = r#"@profile(.native)
-module main
+const INTERP_SINK_SRC: &str = r#"module main
 
 import std.io { FixedStringSink }
 
@@ -283,7 +280,7 @@ func fill(inout sink: FixedStringSink, id: i32, a: i32, b: i32, ok: bool) forbid
     sink.writeFmt($$"{\"code\": {{id}}, \"ok\": {{ok}}}")
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let sink = FixedStringSink.new()
     fill(inout sink, 42, 20, 22, true)
     if sink.asStr() != "id=42, sum=42{\"code\": 42, \"ok\": true}" { return -1 }
@@ -294,8 +291,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const INTERP_FORBIDS_BAD_SRC: &str = r#"@profile(.native)
-module main
+const INTERP_FORBIDS_BAD_SRC: &str = r#"module main
 
 import std.string { String }
 
@@ -304,13 +300,12 @@ func constrained(x: i32): String forbids { Unbounded } {
     return s
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
 
-const INTERP_SINK_ALLOWED_SRC: &str = r#"@profile(.native)
-module main
+const INTERP_SINK_ALLOWED_SRC: &str = r#"module main
 
 import std.io { FixedStringSink }
 
@@ -318,7 +313,7 @@ func fill(inout sink: FixedStringSink, x: i32) forbids { Unbounded } {
     sink.writeFmt($"x={x}")
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let sink = FixedStringSink.new()
     fill(inout sink, 42)
     if sink.asStr() != "x=42" { return -1 }

@@ -117,8 +117,7 @@ fn run_node(script: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-const SAMPLE_LIB: &str = r#"@profile(.native)
-module samplelib
+const SAMPLE_LIB: &str = r#"module samplelib
 
 @kabi
 export enum EngineErr: u8 {
@@ -255,12 +254,11 @@ const expectedHash = BigInt(process.argv[3]);
 })().catch((err) => { console.log('ERR', err.message); process.exit(2); });
 "##;
 
-const SIMD_KERNEL: &str = r#"@profile(.native)
-module main
+const SIMD_KERNEL: &str = r#"module main
 
 import sys.simd { Simd }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let a = Simd<i32, 4>.splat(10)
     let b = Simd<i32, 4>.splat(3)
     let c = (a + b) * (a - b)
@@ -288,8 +286,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const MAIN42: &str = r#"@profile(.native)
-module main
+const MAIN42: &str = r#"module main
 
 func sumTo(n: i32): i32 {
     let acc: i32 = 0
@@ -308,7 +305,7 @@ func pick(x: i32): i32 {
     return 7
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let s = sumTo(8)
     if s != 36 {
         return -1
@@ -328,17 +325,16 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const REJECT_SRC: &str = r#"@profile(.native)
-module main
+const REJECT_SRC: &str = r#"module main
 
 export raw @trust_effects(Fs.Read) extern "C" func kor_rt_fs_list_dir(
     pathPtr: u8 ro*,
     pathLen: usize,
     outPtr: u8 ro*,
     outCap: usize
-): i64 ! Fs
+): i64 uses { Fs.Read }
 
-func main(): i32 ! Alloc + Fs {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let n: i64 = raw {
         kor_rt_fs_list_dir(ptrNull<u8>(), 0, ptrNull<u8>(), 0)
     }

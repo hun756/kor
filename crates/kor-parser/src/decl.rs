@@ -720,6 +720,19 @@ impl Parser<'_> {
     fn parse_attr(&mut self) {
         self.builder.start_node(SyntaxKind::Attr.into());
         self.expect(SyntaxKind::At);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Ident {
+            let retired = match self.current().text {
+                "profile" => {
+                    Some("@profile removed; modules are portable by default — use uses/forbids")
+                }
+                "arith" => Some("@arith removed; use explicit +%, -%, *%, +|, -|, *|, +?, -?, *?"),
+                _ => None,
+            };
+            if let Some(message) = retired {
+                self.error_here(DiagCode::UnexpectedToken, message);
+            }
+        }
         self.expect(SyntaxKind::Ident);
         self.consume_trivia();
         if self.peek() == SyntaxKind::LParen {
@@ -911,17 +924,155 @@ impl Parser<'_> {
 
     fn parse_effect_clause(&mut self) {
         self.builder.start_node(SyntaxKind::EffectClause.into());
-        self.expect(SyntaxKind::Bang);
-        self.parse_effect_atom();
-        loop {
+        if self.peek() == SyntaxKind::Bang {
+            if self.bang_effect_is_legacy() {
+                self.error_here(
+                    DiagCode::UnexpectedToken,
+                    "use 'uses { ... }' for effects and '|'-separated error unions after '!'",
+                );
+            }
+            self.bump();
+            self.parse_effect_atom();
+            loop {
+                self.consume_trivia();
+                if matches!(
+                    self.peek(),
+                    SyntaxKind::Plus | SyntaxKind::Minus | SyntaxKind::Pipe
+                ) {
+                    self.bump();
+                    self.parse_effect_atom();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Uses {
+            self.bump();
+            self.parse_constraint_expr();
             self.consume_trivia();
-            if matches!(self.peek(), SyntaxKind::Plus | SyntaxKind::Minus) {
-                self.bump();
-                self.parse_effect_atom();
+        }
+        if self.peek() == SyntaxKind::Forbids {
+            self.bump();
+            self.parse_constraint_expr();
+            self.consume_trivia();
+        }
+        self.builder.finish_node();
+    }
+
+    fn parse_constraint_expr(&mut self) {
+        self.consume_trivia();
+        self.builder.start_node(SyntaxKind::ConstraintExpr.into());
+        if self.peek() == SyntaxKind::LBrace {
+            self.bump();
+            loop {
+                self.consume_trivia();
+                if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                    break;
+                }
+                let before = self.position;
+                self.parse_constraint_atom();
+                self.consume_trivia();
+                if self.peek() == SyntaxKind::Comma {
+                    self.bump();
+                } else if self.peek() != SyntaxKind::RBrace {
+                    break;
+                }
+                if self.position == before {
+                    self.bump();
+                }
+            }
+            self.expect(SyntaxKind::RBrace);
+        } else {
+            self.parse_constraint_atom();
+        }
+        self.builder.finish_node();
+    }
+
+    fn bang_effect_is_legacy(&self) -> bool {
+        let mut position = self.position;
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        if self.tokens.get(position).map(|token| token.kind) != Some(SyntaxKind::Bang) {
+            return false;
+        }
+        position += 1;
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        let Some(atom) = self.tokens.get(position) else {
+            return false;
+        };
+        if atom.kind != SyntaxKind::Ident {
+            return false;
+        }
+        let legacy_name = matches!(
+            atom.text,
+            "Alloc"
+                | "Fs"
+                | "Io"
+                | "Net"
+                | "Env"
+                | "Clock"
+                | "Rand"
+                | "Thread"
+                | "Fiber"
+                | "MainThread"
+        );
+        // Skip the first (possibly dotted) atom and see which separator follows.
+        position += 1;
+        loop {
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            if self.tokens.get(position).map(|token| token.kind) != Some(SyntaxKind::Dot) {
+                break;
+            }
+            position += 1;
+            while self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind.is_trivia())
+            {
+                position += 1;
+            }
+            if self.tokens.get(position).map(|token| token.kind) == Some(SyntaxKind::Ident) {
+                position += 1;
             } else {
                 break;
             }
         }
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        legacy_name
+            || matches!(
+                self.tokens.get(position).map(|token| token.kind),
+                Some(SyntaxKind::Plus | SyntaxKind::Minus)
+            )
+    }
+
+    fn parse_constraint_atom(&mut self) {
+        self.consume_trivia();
+        self.builder.start_node(SyntaxKind::ConstraintAtom.into());
+        self.parse_qual_ident();
         self.builder.finish_node();
     }
 
@@ -933,8 +1084,12 @@ impl Parser<'_> {
 
     /// A signature `!` is an effect clause only when it is followed by an
     /// effect name; otherwise `!` starts an expression and must not be eaten.
+    /// Modern `uses` / `forbids` trailers always introduce an effect clause.
     fn looks_like_effect_clause(&self) -> bool {
-        self.peek() == SyntaxKind::Bang && self.peek_significant(1) == Some(SyntaxKind::Ident)
+        self.peek() == SyntaxKind::Uses
+            || self.peek() == SyntaxKind::Forbids
+            || (self.peek() == SyntaxKind::Bang
+                && self.peek_significant(1) == Some(SyntaxKind::Ident))
     }
 
     pub(super) fn parse_type_ref(&mut self) {

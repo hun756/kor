@@ -223,8 +223,7 @@ const bytes = fs.readFileSync(process.argv[2]);
 })().catch((err) => { console.log('ERR ' + err); process.exit(2); });
 "##;
 
-const POLY_SRC: &str = r#"@profile(.native)
-module main
+const POLY_SRC: &str = r#"module main
 
 export enum WErr { Full }
 
@@ -273,7 +272,7 @@ func clean(inout w: poly<IWBytes<never, {}> forbids { Blocking, Unbounded, Forei
     w.writeBytes(data)
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let m = M { count: 40 }
     let p: poly<IW<never, {}>> = m
     let q: poly<IW<WErr, {}>> = p
@@ -297,8 +296,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const POLY_BLOCKING_SRC: &str = r#"@profile(.native)
-module main
+const POLY_BLOCKING_SRC: &str = r#"module main
 
 import sys.rt { println }
 
@@ -315,26 +313,24 @@ export struct BlockingNode: IAudioNode {
 
 func run(p: poly<IAudioNode forbids { Blocking }>): i32 => p.process(1)
 
-func main(): i32 ! Alloc + Io {
+func main(): i32 uses { Alloc.Heap, Io.Console } {
     let n = BlockingNode {}
     return run(n)
 }
 "#;
 
-const POLY_NON_OBJECT_SAFE_SRC: &str = r#"@profile(.native)
-module main
+const POLY_NON_OBJECT_SAFE_SRC: &str = r#"module main
 
 export interface Bad {
     func map<T>(x: T): T
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
 
-const CLOSURES_WITH_SRC: &str = r#"@profile(.native)
-module main
+const CLOSURES_WITH_SRC: &str = r#"module main
 
 import std.arena { Arena }
 import std.context { ctxDepth }
@@ -348,7 +344,7 @@ func boom(): void ! Boom {
     throw Boom.Bang
 }
 
-func unwindWith(): i32 ! Alloc + Boom {
+func unwindWith(): i32 ! Boom uses { Alloc.Heap } {
     let arena = Arena.withCapacity(128)
     with alloc = arena {
         if ctxDepth() != 1 { return -1 }
@@ -357,7 +353,7 @@ func unwindWith(): i32 ! Alloc + Boom {
     }
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let k: i32 = 20
     let f: fn(i32): i32 uses { Fs.Read } = (x: i32) => x + k + 2
     if apply<{ Fs.Read }>(f, 20) != 42 { return -1 }
@@ -380,8 +376,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const FOR_IN_SRC: &str = r#"@profile(.native)
-module main
+const FOR_IN_SRC: &str = r#"module main
 
 import std.arena { Arena }
 import std.list { List, UnmanagedList }
@@ -392,7 +387,7 @@ pure func sumSlice(s: i32[]): i32 {
     return acc
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
     let a: i32[3] = [10, 20, 12]
     if sumSlice(a) != 42 { return -1 }
 
@@ -420,8 +415,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const PURE_FOR_SRC: &str = r#"@profile(.native)
-module main
+const PURE_FOR_SRC: &str = r#"module main
 
 pure func sumSlice(s: i32[]): i32 {
     let acc: i32 = 0
@@ -429,7 +423,7 @@ pure func sumSlice(s: i32[]): i32 {
     return acc
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let a: i32[3] = [10, 20, 12]
     return sumSlice(a)
 }

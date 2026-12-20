@@ -14,6 +14,12 @@ KOR1 = ROOT / "kor1"
 RT_KR = KOR1 / "sys" / "rt.kr"
 GENERATED_EXEMPT = {"kor1/syntax/ast_gen.kr"}
 PAL_EXPORT_FILES = ("pal.kr", "pal_linux.kr", "pal_wasm.kr", "pal_windows.kr")
+# Negative fixtures that intentionally spell the retired syntax to assert E0101.
+RETIRED_SYNTAX_EXEMPT = {
+    "tests/conformance/0.0.4/compile_fail/profile_attr_removed_e0101/main.kr",
+    "tests/conformance/0.0.4/compile_fail/legacy_v1_effect_removed_e0101/main.kr",
+    "tests/conformance/0.0.4/compile_fail/arith_attr_removed_e0101/main.kr",
+}
 
 
 def fail(message: str) -> None:
@@ -126,6 +132,18 @@ def extract_pal_exports(text: str) -> dict[str, tuple[str, frozenset[str]]]:
     return exports
 
 
+def retired_syntax_hits(path: Path) -> list[str]:
+    relative = path.relative_to(ROOT).as_posix()
+    if relative in RETIRED_SYNTAX_EXEMPT:
+        return []
+    hits = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        code = line.split("//", 1)[0]
+        if "@profile(" in code or "@arith(" in code or legacy_v1_hit(line):
+            hits.append(f"{relative}:{number}: {line.strip()}")
+    return hits
+
+
 def new_conformance_files(base_ref: str | None) -> list[Path]:
     """Return newly added .kr fixtures (working tree, and vs base_ref if given)."""
     rels: set[str] = set()
@@ -135,7 +153,15 @@ def new_conformance_files(base_ref: str | None) -> list[Path]:
     ]
     if base_ref:
         cmds.append(
-            ["git", "diff", "--name-only", "--diff-filter=A", f"{base_ref}...HEAD", "--", "tests/conformance/"]
+            [
+                "git",
+                "diff",
+                "--name-only",
+                "--diff-filter=A",
+                f"{base_ref}...HEAD",
+                "--",
+                "tests/conformance/",
+            ]
         )
     for cmd in cmds:
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
@@ -352,19 +378,33 @@ def main() -> None:
     if profile_hits:
         fail("forbidden @profile attribute in kor1:\n" + "\n".join(profile_hits))
 
-    # 3d. Newly added conformance fixtures must not reintroduce retired
-    # `@profile(...)` or legacy v1 `! Eff + Eff` effect syntax.
-    new_fixture_hits = []
-    for path in new_conformance_files(args.base):
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            code = line.split("//", 1)[0]
-            if "@profile(" in code or legacy_v1_hit(line):
-                new_fixture_hits.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
-    if new_fixture_hits:
+    # 3d. Permanently ban retired `@profile(...)` / `@arith(...)` and legacy
+    # v1 `! Eff + Eff` effect syntax across kor1, the CLI init templates and
+    # the whole conformance corpus (only the three negative E0101 fixtures
+    # are exempt by exact path).
+    retired_targets = [*kr_files, ROOT / "crates" / "kor-cli" / "src" / "main.rs"]
+    retired_targets.extend(
+        sorted((ROOT / "tests" / "conformance").rglob("*.kr"))
+    )
+    retired_hits = []
+    for path in retired_targets:
+        if not path.is_file():
+            continue
+        retired_hits.extend(retired_syntax_hits(path))
+    if retired_hits:
         fail(
-            "retired @profile(...) or legacy v1 `! Eff + Eff` syntax in new conformance fixture(s):\n"
-            + "\n".join(new_fixture_hits)
+            "retired @profile/@arith attribute or legacy v1 `! Eff + Eff` effect syntax:\n"
+            + "\n".join(retired_hits)
         )
+    if args.base:
+        base_hits = []
+        for path in new_conformance_files(args.base):
+            base_hits.extend(retired_syntax_hits(path))
+        if base_hits:
+            fail(
+                "retired @profile(...)/@arith(...) or legacy v1 syntax in new conformance fixture(s):\n"
+                + "\n".join(base_hits)
+            )
 
     # 4. Hand-written kor1 files stay within 2000 lines (generated ast_gen exempt).
     # parser_decl.kr and its split sibling parser_decl_items.kr stay <= 1400.

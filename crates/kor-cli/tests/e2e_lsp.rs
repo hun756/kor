@@ -198,10 +198,10 @@ fn lsp_stdio_end_to_end() {
     .unwrap();
     std::fs::write(
         ws.join("lib/core.kr"),
-        "module lib.core\n\nexport func add(a: i32, b: i32): i32 ! Alloc {\n    return a + b\n}\n",
+        "module lib.core\n\nexport func add(a: i32, b: i32): i32 uses { Alloc.Heap } {\n    return a + b\n}\n",
     )
     .unwrap();
-    let bad = "@profile(.native)\nmodule app.main\n\nimport lib.core { add }\n\nfunc main(): i32 ! Alloc {\n    let v = add(1, \"x\")\n    return v\n}\n";
+    let bad = "module app.main\n\nimport lib.core { add }\n\nfunc main(): i32 uses { Alloc.Heap } {\n    let v = add(1, \"x\")\n    return v\n}\n";
     let good = bad.replace("add(1, \"x\")", "add(1, 2) + add(1, 1) - 1");
     let main_path = ws.join("app/main.kr");
     std::fs::write(&main_path, bad).unwrap();
@@ -249,7 +249,7 @@ fn lsp_stdio_end_to_end() {
     let first = &diags[0];
     assert_eq!(
         first["range"]["start"]["line"],
-        serde_json::json!(6),
+        serde_json::json!(5),
         "{first}"
     );
 
@@ -275,10 +275,10 @@ fn lsp_stdio_end_to_end() {
             .is_empty()
     );
 
-    // Hover over the `add` call identifier (line 6, character 13).
+    // Hover over the `add` call identifier (line 5, character 13).
     client.send(serde_json::json!({
         "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
-        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 13}}
+        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 13}}
     }));
     let hover = client.wait_for("hover result", |m| {
         m.get("id") == Some(&serde_json::json!(2))
@@ -293,7 +293,7 @@ fn lsp_stdio_end_to_end() {
     // Definition jumps across modules into lib/core.kr.
     client.send(serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
-        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 13}}
+        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 13}}
     }));
     let def = client.wait_for("definition result", |m| {
         m.get("id") == Some(&serde_json::json!(3))
@@ -337,7 +337,7 @@ fn kor1_check_pretty_rich_diagnostics() {
     let dir = std::env::temp_dir().join(format!("kor-e2e-pretty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let bad_lf = "@profile(.native)\nmodule main\n\nfunc main(): i32 ! Alloc {\n    let label: i32 = \"x\"\n    let v = label + 1\n    return v\n}\n";
+    let bad_lf = "module main\n\nfunc main(): i32 uses { Alloc.Heap } {\n    let label: i32 = \"x\"\n    let v = label + 1\n    return v\n}\n";
     let lf_path = dir.join("lf.kr");
     std::fs::write(&lf_path, bad_lf).unwrap();
     let crlf_path = dir.join("crlf.kr");
@@ -354,7 +354,7 @@ fn kor1_check_pretty_rich_diagnostics() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("error[E0201]"), "pretty output: {stdout}");
         assert!(stdout.contains("-->"), "pretty output: {stdout}");
-        assert!(stdout.contains(":5:"), "pretty output: {stdout}");
+        assert!(stdout.contains(":4:"), "pretty output: {stdout}");
         assert!(stdout.contains('^'), "pretty output: {stdout}");
         assert!(stdout.contains("let label"), "pretty output: {stdout}");
     }

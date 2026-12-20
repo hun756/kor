@@ -274,7 +274,6 @@ pub enum HirStmtKind {
 pub enum DeferKind {
     Defer,
     Errdefer,
-    Okdefer,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,4 +1,4 @@
-//! LIFO `defer` / `errdefer` / `okdefer` unwinding and cleanup emission.
+//! LIFO `defer` / `errdefer` unwinding and cleanup emission.
 
 use kor_hir::DeferKind;
 
@@ -128,7 +128,6 @@ fn emit_hook_batch(
         let wanted = match hook.kind {
             DeferKind::Defer => true,
             DeferKind::Errdefer => failure,
-            DeferKind::Okdefer => !failure,
         };
         if wanted {
             let _ = lower_expr(lowerer, hook.body)?;
