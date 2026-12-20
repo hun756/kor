@@ -90,6 +90,56 @@ impl Checker<'_> {
         self.unify_branches(ty, fallback_ty, span)
     }
 
+    pub(crate) fn null_condition(&self, cond: HirExprId) -> Option<(SymId, bool)> {
+        let HirExprKind::Binary {
+            op: op @ (kor_hir::BinaryOp::Eq | kor_hir::BinaryOp::Ne),
+            lhs,
+            rhs,
+        } = self.hir.exprs.get(cond).map(|node| &node.kind)?
+        else {
+            return None;
+        };
+        let is_eq = *op == kor_hir::BinaryOp::Eq;
+        let local_name = |expr: HirExprId| match self.hir.exprs.get(expr).map(|node| &node.kind) {
+            Some(HirExprKind::LocalRef(name)) => Some(*name),
+            _ => None,
+        };
+        if self.is_null_expr(*rhs) {
+            local_name(*lhs).map(|name| (name, is_eq))
+        } else if self.is_null_expr(*lhs) {
+            local_name(*rhs).map(|name| (name, is_eq))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn narrow_option_pointer_local(
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+        name: SymId,
+    ) {
+        if let Some(local) = locals.get_mut(&name)
+            && let Ty::Option(inner) = &local.ty
+            && matches!(inner.as_ref(), Ty::Ptr { .. })
+        {
+            local.ty = (**inner).clone();
+        }
+    }
+
+    fn propagate_narrowed_local(
+        &self,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+        source: &BTreeMap<SymId, LocalInfo>,
+        name: SymId,
+    ) {
+        if let Some(child) = source.get(&name)
+            && matches!(child.ty, Ty::Ptr { .. })
+            && let Some(parent) = locals.get_mut(&name)
+            && matches!(parent.ty, Ty::Option(_))
+        {
+            parent.ty = child.ty.clone();
+        }
+    }
+
     pub(super) fn check_if(
         &mut self,
         cond: HirExprId,
@@ -100,6 +150,7 @@ impl Checker<'_> {
     ) -> Ty {
         let then_block = branches.then_block;
         let else_branch = branches.else_branch;
+        let null_test = self.null_condition(cond);
         let cond_ty = self.check_expr(cond, Some(Ty::Bool), locals);
         if cond_ty != Ty::Bool && cond_ty != Ty::Error {
             self.error(
@@ -109,19 +160,27 @@ impl Checker<'_> {
             );
         }
         let mut then_locals = locals.clone();
+        let mut else_locals_base = locals.clone();
+        if let Some((name, is_eq)) = null_test {
+            if is_eq {
+                Self::narrow_option_pointer_local(&mut else_locals_base, name);
+            } else {
+                Self::narrow_option_pointer_local(&mut then_locals, name);
+            }
+        }
         let mut then_ty = self.check_block(then_block, expected.clone(), &mut then_locals);
         let (mut else_ty, mut else_locals) = match else_branch {
             Some(HirElse::Block(block)) => {
-                let mut else_locals = locals.clone();
+                let mut else_locals = else_locals_base;
                 let else_ty = self.check_block(block, expected.clone(), &mut else_locals);
                 (else_ty, else_locals)
             }
             Some(HirElse::If(if_expr)) => {
-                let mut else_locals = locals.clone();
+                let mut else_locals = else_locals_base;
                 let else_ty = self.check_expr(*if_expr, expected.clone(), &mut else_locals);
                 (else_ty, else_locals)
             }
-            None => (Ty::Void, locals.clone()),
+            None => (Ty::Void, else_locals_base),
         };
         if expected.is_none() && then_ty != else_ty {
             let then_literal = self.block_int_literal(then_block);
@@ -136,6 +195,13 @@ impl Checker<'_> {
                 self.coerce_int_literal(else_literal, &then_ty, &mut else_locals)
             {
                 else_ty = coerced;
+            }
+        }
+        if let Some((name, is_eq)) = null_test {
+            if then_ty == Ty::Never && is_eq {
+                self.propagate_narrowed_local(locals, &else_locals, name);
+            } else if else_ty == Ty::Never && !is_eq {
+                self.propagate_narrowed_local(locals, &then_locals, name);
             }
         }
         self.merge_linear_branches(locals, &then_locals, &else_locals, span);

@@ -1,13 +1,18 @@
 //! Direct, method, generic, extern and plan-driven call lowering.
 
-use super::aggregate::{coerce_move_receiver, lower_place_ptr, lower_tagged_variant};
+use super::aggregate::{
+    coerce_move_receiver, lower_place_ptr, lower_tagged_variant, read_pointee,
+};
 use super::intrinsics::{lower_consume_intrinsic, lower_intrinsic_call};
 use super::slices::mono_len_value;
 use super::{lower_expr, mono_kir};
-use crate::lower::memory::{alloc_kir_slot, state_value};
+use crate::lower::memory::{
+    alloc_kir_slot, copy_aggregate, state_value, store, void,
+};
 use crate::lower::mono::{MonoArg, MonoCallKey, MonoTy};
 use crate::lower::types::{
-    build_error, kir_field_from_mono, kir_type_from_mono, mono_substituted, resolve,
+    build_error, kir_field_from_mono, kir_type_from_mono, mono_size_align, mono_substituted,
+    monoty_is_aggregate_like, resolve,
 };
 use crate::lower::{FuncPlan, LowerError, Lowerer};
 use kor_base::SymId;
@@ -43,6 +48,15 @@ pub(super) fn method_returns_optional(
 ) -> bool {
     let target = strip_move(lowerer, receiver);
     let receiver_ty = lowerer.expr_ty(target);
+    let method_name = resolve(lowerer.interner, method);
+    if matches!(method_name.as_str(), "withAddr" | "wrappingAdd")
+        && matches!(receiver_ty, MonoTy::Ptr { .. })
+    {
+        return true;
+    }
+    if method_name == "fromAddr" && is_ptr_module_receiver(lowerer, target) {
+        return true;
+    }
     match &receiver_ty {
         MonoTy::Aggregate(gid) => {
             if let Some(entry) = lowerer.mono.concrete_method_lambdas.get(&(*gid, method)) {
@@ -331,6 +345,230 @@ pub(super) fn lower_call(
     emit_plan_call(lowerer, &plan, args, None)
 }
 
+fn strip_option(ty: MonoTy) -> MonoTy {
+    match ty {
+        MonoTy::Option(inner) => *inner,
+        other => other,
+    }
+}
+
+/// Wraps a raw pointer into `T*?`, yielding `null` for the zero address.
+fn wrap_nonnull_optional(
+    lowerer: &mut Lowerer<'_>,
+    value: KirValId,
+    inner: &MonoTy,
+) -> Result<KirValId, LowerError> {
+    let opt_mono = MonoTy::Option(Box::new(inner.clone()));
+    let opt_ty = mono_kir(lowerer, &opt_mono)?;
+    let bool_ty = lowerer.builder.ty_bool();
+    let is_null = lowerer
+        .builder
+        .emit_op(KirOp::PtrIsNull(value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let false_value = lowerer
+        .builder
+        .emit_const_bool(false)
+        .map_err(build_error)?;
+    let is_some = lowerer
+        .builder
+        .emit_op(KirOp::CmpEq(is_null, false_value), vec![bool_ty])
+        .map_err(build_error)?[0];
+    let branch_state = state_value(lowerer)?;
+    let slots = crate::lower::control::capture_slots(lowerer);
+    let saved_defers = lowerer.defers.clone();
+
+    let (then_region, _params, saved) =
+        crate::lower::control::begin_branch(lowerer, &slots)?;
+    let some = lowerer
+        .builder
+        .emit_op(
+            KirOp::OptionSome {
+                val: value,
+                opt_ty,
+            },
+            vec![opt_ty],
+        )
+        .map_err(build_error)?[0];
+    let then_state = state_value(lowerer)?;
+    crate::lower::control::restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers.clone();
+    lowerer
+        .builder
+        .finish_region(then_region, vec![some, then_state])
+        .map_err(build_error)?;
+
+    let (else_region, _params, saved) =
+        crate::lower::control::begin_branch(lowerer, &slots)?;
+    let none = lowerer
+        .builder
+        .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
+        .map_err(build_error)?[0];
+    let else_state = state_value(lowerer)?;
+    crate::lower::control::restore_branch(lowerer, saved);
+    lowerer.defers = saved_defers;
+    lowerer
+        .builder
+        .finish_region(else_region, vec![none, else_state])
+        .map_err(build_error)?;
+
+    crate::lower::control::emit_gamma_typed(
+        lowerer,
+        is_some,
+        branch_state,
+        &slots,
+        vec![then_region, else_region],
+        opt_ty,
+    )
+}
+
+fn is_ptr_module_receiver(lowerer: &Lowerer<'_>, receiver: HirExprId) -> bool {
+    matches!(
+        lowerer.hir.exprs.get(receiver).map(|expr| &expr.kind),
+        Some(HirExprKind::LocalRef(name))
+            if resolve(lowerer.interner, *name) == "ptr" && !lowerer.env.contains_key(name)
+    )
+}
+
+fn lower_pointer_builtin_method(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    target: HirExprId,
+    method: &str,
+    args: &[HirExprId],
+) -> Result<Option<KirValId>, LowerError> {
+    let receiver_ty = lowerer.expr_ty(target);
+    let MonoTy::Ptr {
+        inner, mutable, ..
+    } = receiver_ty
+    else {
+        return Ok(None);
+    };
+    match method {
+        "addr" => {
+            let receiver = lower_expr(lowerer, target)?;
+            let dst_ty = lowerer.builder.ty(KirType::Usize);
+            Ok(Some(
+                lowerer
+                    .builder
+                    .emit_op(
+                        KirOp::IntCast {
+                            val: receiver,
+                            dst_ty,
+                        },
+                        vec![dst_ty],
+                    )
+                    .map_err(build_error)?[0],
+            ))
+        }
+        "withAddr" => {
+            let _ = lower_expr(lowerer, target)?;
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("withAddr expects one address argument"));
+            };
+            let addr = lower_expr(lowerer, *arg)?;
+            let dst_mono = strip_option(lowerer.expr_ty(expr));
+            let dst_ty = mono_kir(lowerer, &dst_mono)?;
+            let pointer = lowerer
+                .builder
+                .emit_op(
+                    KirOp::IntCast {
+                        val: addr,
+                        dst_ty,
+                    },
+                    vec![dst_ty],
+                )
+                .map_err(build_error)?[0];
+            Ok(Some(wrap_nonnull_optional(lowerer, pointer, &dst_mono)?))
+        }
+        "wrappingAdd" => {
+            let receiver = lower_expr(lowerer, target)?;
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("wrappingAdd expects one offset argument"));
+            };
+            let index = lower_expr(lowerer, *arg)?;
+            let stride = mono_size_align(lowerer.arena, &inner).0.max(1);
+            let dst_mono = strip_option(lowerer.expr_ty(expr));
+            let dst_ty = mono_kir(lowerer, &dst_mono)?;
+            let pointer = lowerer
+                .builder
+                .emit_op(
+                    KirOp::ElemPtr {
+                        base_ptr: receiver,
+                        index,
+                        elem_stride: stride,
+                    },
+                    vec![dst_ty],
+                )
+                .map_err(build_error)?[0];
+            Ok(Some(wrap_nonnull_optional(lowerer, pointer, &dst_mono)?))
+        }
+        "writeInit" => {
+            let pointer = lower_expr(lowerer, target)?;
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("writeInit expects a value argument"));
+            };
+            let value = lower_expr(lowerer, *arg)?;
+            let value_ty = lowerer.expr_ty(*arg);
+            if monoty_is_aggregate_like(lowerer.arena, &value_ty) {
+                copy_aggregate(lowerer, pointer, value, &value_ty, true, true)?;
+            } else {
+                store(lowerer, pointer, value)?;
+            }
+            Ok(Some(void(lowerer)?))
+        }
+        "readMove" => {
+            let pointer = lower_expr(lowerer, target)?;
+            let value_ty = lowerer.expr_ty(expr);
+            Ok(Some(read_pointee(lowerer, pointer, &value_ty)?))
+        }
+        "dropInPlace" => {
+            let _ = lower_expr(lowerer, target)?;
+            let _ = mutable;
+            Ok(Some(void(lowerer)?))
+        }
+        "cast" | "castMut" => {
+            let pointer = lower_expr(lowerer, target)?;
+            let dst_mono = lowerer.expr_ty(expr);
+            let dst_ty = mono_kir(lowerer, &dst_mono)?;
+            Ok(Some(
+                lowerer
+                    .builder
+                    .emit_op(
+                        KirOp::IntCast {
+                            val: pointer,
+                            dst_ty,
+                        },
+                        vec![dst_ty],
+                    )
+                    .map_err(build_error)?[0],
+            ))
+        }
+        "asSlice" | "asMutSlice" => {
+            let pointer = lower_expr(lowerer, target)?;
+            let Some(arg) = args.first() else {
+                return Err(LowerError::new("slice bridge expects a length argument"));
+            };
+            let len = lower_expr(lowerer, *arg)?;
+            let slice_mono = lowerer.expr_ty(expr);
+            let slice_ty = mono_kir(lowerer, &slice_mono)?;
+            Ok(Some(
+                lowerer
+                    .builder
+                    .emit_op(
+                        KirOp::SliceMake {
+                            ptr: pointer,
+                            len,
+                            slice_ty,
+                        },
+                        vec![slice_ty],
+                    )
+                    .map_err(build_error)?[0],
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn lower_method_call(
     lowerer: &mut Lowerer<'_>,
     expr: HirExprId,
@@ -342,6 +580,32 @@ pub(super) fn lower_method_call(
         return lower_tagged_variant(lowerer, enum_id, variant_index as usize, args);
     }
     let target = strip_move(lowerer, receiver);
+    let method_name = resolve(lowerer.interner, method);
+    if method_name == "fromAddr" && is_ptr_module_receiver(lowerer, target) {
+        let Some(arg) = args.first() else {
+            return Err(LowerError::new("ptr.fromAddr expects one address argument"));
+        };
+        let addr = lower_expr(lowerer, *arg)?;
+        let dst_mono = strip_option(lowerer.expr_ty(expr));
+        let dst_ty = mono_kir(lowerer, &dst_mono)?;
+        let pointer = lowerer
+            .builder
+            .emit_op(
+                KirOp::IntCast {
+                    val: addr,
+                    dst_ty,
+                },
+                vec![dst_ty],
+            )
+            .map_err(build_error)?[0];
+        return wrap_nonnull_optional(lowerer, pointer, &dst_mono);
+    }
+    if matches!(lowerer.expr_ty(target), MonoTy::Ptr { .. })
+        && let Some(value) =
+            lower_pointer_builtin_method(lowerer, expr, target, &method_name, args)?
+    {
+        return Ok(value);
+    }
     if resolve(lowerer.interner, method) == "truncToI32" {
         let value = lower_expr(lowerer, target)?;
         let i32_ty = lowerer.builder.ty_i32();

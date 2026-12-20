@@ -378,6 +378,13 @@ impl Checker<'_> {
         self.type_flag(ty, true, &mut visited)
     }
 
+    /// Structural `Trivial` guard used by raw pointer dereference/indexing:
+    /// values without ownership or drop obligations (primitives, pointers,
+    /// structs/arrays of Trivial fields).
+    pub(crate) fn is_trivial_ty(&self, ty: &Ty) -> bool {
+        !self.is_move_only_ty(ty)
+    }
+
     fn type_flag(&self, ty: &Ty, linear: bool, visited: &mut BTreeSet<TypeId>) -> bool {
         match ty {
             Ty::Array { elem, .. } => return self.type_flag(elem, linear, visited),

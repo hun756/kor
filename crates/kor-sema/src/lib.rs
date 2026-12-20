@@ -183,6 +183,7 @@ pub fn check_module_with_imports(
         defer_depth: 0,
         defer_consumed: BTreeSet::new(),
         errdefer_consumed: BTreeSet::new(),
+        pointer_consumed: BTreeSet::new(),
         try_depth: 0,
         catch_depth: 0,
         loop_depth: 0,
@@ -358,6 +359,8 @@ struct Checker<'a> {
     defer_depth: usize,
     defer_consumed: BTreeSet<SymId>,
     errdefer_consumed: BTreeSet<SymId>,
+    /// Local roots whose pointee slot was consumed by `readMove`/`dropInPlace`.
+    pointer_consumed: BTreeSet<SymId>,
     try_depth: usize,
     catch_depth: usize,
     loop_depth: usize,
@@ -501,6 +504,7 @@ impl Checker<'_> {
         self.defer_depth = 0;
         self.defer_consumed.clear();
         self.errdefer_consumed.clear();
+        self.pointer_consumed.clear();
         self.try_depth = 0;
         self.catch_depth = 0;
         self.loop_depth = 0;
@@ -675,6 +679,23 @@ impl Checker<'_> {
         }
         if let Ty::Option(inner) = &expected
             && **inner == actual
+        {
+            return;
+        }
+        if let (
+            Ty::Ptr {
+                inner: expected_inner,
+                mutable: false,
+                many: expected_many,
+            },
+            Ty::Ptr {
+                inner: actual_inner,
+                mutable: true,
+                many: actual_many,
+            },
+        ) = (&expected, &actual)
+            && expected_inner == actual_inner
+            && expected_many == actual_many
         {
             return;
         }

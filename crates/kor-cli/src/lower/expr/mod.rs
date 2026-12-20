@@ -178,7 +178,7 @@ pub(super) fn mono_kir(lowerer: &mut Lowerer<'_>, ty: &MonoTy) -> Result<KirType
     kir_type_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, ty)
 }
 
-fn wrap_optional_value(
+pub(super) fn wrap_optional_value(
     lowerer: &mut Lowerer<'_>,
     value: KirValId,
     inner: &MonoTy,

@@ -175,6 +175,9 @@ impl Checker<'_> {
                         "guard else block must diverge with return or throw",
                     );
                 }
+                if let Some((name, false)) = self.null_condition(*cond) {
+                    Self::narrow_option_pointer_local(locals, name);
+                }
                 Ty::Void
             }
             HirStmtKind::GuardConst {

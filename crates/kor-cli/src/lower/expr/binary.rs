@@ -128,6 +128,9 @@ pub(crate) fn try_lower_scalar_lift(
                 | BinaryOp::DivChecked,
             ..
         } => {}
+        HirExprKind::Binary { op, lhs, .. }
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                && matches!(lowerer.expr_ty(*lhs), MonoTy::Ptr { .. }) => {}
         _ => return lower_lifted_scalar(lowerer, node, inner).map(Some),
     }
     Ok(None)
@@ -180,6 +183,51 @@ fn lower_lifted_scalar(
         }
         HirExprKind::FieldAccess { base, field } => lower_field_access(lowerer, *base, *field)?,
         HirExprKind::Binary { op, lhs, rhs } => lower_binary_as(lowerer, *op, *lhs, *rhs, inner)?,
+        HirExprKind::Deref(base) => {
+            let pointer = lower_expr(lowerer, *base)?;
+            super::aggregate::read_pointee(lowerer, pointer, inner)?
+        }
+        HirExprKind::Index { base, index } => {
+            if let MonoTy::Ptr {
+                inner: elem, mutable, ..
+            } = lowerer.expr_ty(*base)
+            {
+                let element = (*elem).clone();
+                let base_ptr = lower_expr(lowerer, *base)?;
+                let index_value = lower_expr(lowerer, *index)?;
+                let elem_kir = crate::lower::types::kir_field_from_mono(
+                    &mut lowerer.builder,
+                    lowerer.arena,
+                    lowerer.mono,
+                    &element,
+                )?;
+                let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                    pointee: elem_kir,
+                    mutable,
+                });
+                let ptr = lowerer
+                    .builder
+                    .emit_op(
+                        KirOp::ElemPtr {
+                            base_ptr,
+                            index: index_value,
+                            elem_stride: crate::lower::types::mono_size_align(
+                                lowerer.arena,
+                                &element,
+                            )
+                            .0
+                            .max(1),
+                        },
+                        vec![ptr_ty],
+                    )
+                    .map_err(build_error)?[0];
+                super::aggregate::read_pointee(lowerer, ptr, inner)?
+            } else {
+                return Err(LowerError::new(
+                    "implicit option lift is not lowered for this expression",
+                ));
+            }
+        }
         _ => {
             return Err(LowerError::new(
                 "implicit option lift is not lowered for this expression",
@@ -235,6 +283,16 @@ pub(super) fn lower_binary(
     {
         return Ok(value);
     }
+    if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+        && matches!(lowerer.expr_ty(lhs), MonoTy::Ptr { .. })
+    {
+        let value = lower_pointer_arith(lowerer, op, lhs, rhs, expr)?;
+        let ty = lowerer.expr_ty(expr);
+        if let MonoTy::Option(inner) = &ty {
+            return super::wrap_optional_value(lowerer, value, inner);
+        }
+        return Ok(value);
+    }
     let lhs_value = lower_expr(lowerer, lhs)?;
     let rhs_value = lower_expr(lowerer, rhs)?;
     if let Some(value) = lower_float_op(lowerer, expr, op, lhs, lhs_value, rhs_value)? {
@@ -243,6 +301,52 @@ pub(super) fn lower_binary(
     let op = scalar_kir_op(op, lhs_value, rhs_value)?;
     let ty = lowerer.expr_ty(expr);
     emit_binary_value(lowerer, op, &ty)
+}
+
+fn lower_pointer_arith(
+    lowerer: &mut Lowerer<'_>,
+    op: BinaryOp,
+    lhs: HirExprId,
+    rhs: HirExprId,
+    expr: HirExprId,
+) -> Result<KirValId, LowerError> {
+    let MonoTy::Ptr { inner, .. } = lowerer.expr_ty(lhs) else {
+        return Err(LowerError::new("pointer arithmetic requires a pointer base"));
+    };
+    let base_ptr = lower_expr(lowerer, lhs)?;
+    let index = lower_expr(lowerer, rhs)?;
+    let usize_ty = lowerer.builder.ty(KirType::Usize);
+    let index = if op == BinaryOp::Sub {
+        let zero = lowerer
+            .builder
+            .emit_const_int(usize_ty, 0)
+            .map_err(build_error)?;
+        lowerer
+            .builder
+            .emit_op(KirOp::SubWrap(zero, index), vec![usize_ty])
+            .map_err(build_error)?[0]
+    } else {
+        index
+    };
+    let stride = crate::lower::types::mono_size_align(lowerer.arena, &inner)
+        .0
+        .max(1);
+    let result_ty = match lowerer.expr_ty(expr) {
+        MonoTy::Option(inner) => *inner,
+        other => other,
+    };
+    let dst_ty = mono_kir(lowerer, &result_ty)?;
+    Ok(lowerer
+        .builder
+        .emit_op(
+            KirOp::ElemPtr {
+                base_ptr,
+                index,
+                elem_stride: stride,
+            },
+            vec![dst_ty],
+        )
+        .map_err(build_error)?[0])
 }
 
 fn is_assign_op(op: BinaryOp) -> bool {
