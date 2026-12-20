@@ -78,7 +78,15 @@ import lsp.json {
 }
 import fmt.format { formatSource }
 import query.db { QueryDb }
-import query.cache { kriPalIfaceHash }
+import query.cache {
+    KriFileRec,
+    kriDecode,
+    kriEncode,
+    kriEncodeWithPal,
+    kriHashEq,
+    kriPalIfaceHash,
+    kriPalIfaceHash32
+}
 import app.selftest_core {
     checkSema,
     checkSemaBodies,
@@ -414,9 +422,52 @@ func palIfaceFileHash(dir: Str, leaf: Str): u64 uses { Alloc.Heap, Fs.Read } {
     return kriPalIfaceHash(src)
 }
 
+func palIfaceFileHash32(dir: Str, leaf: Str): List<u8> uses { Alloc.Heap, Fs.Read } {
+    let path = StrBuf.new()
+    defer {
+        (move path).free()
+    }
+    path.writeBytes(dir)
+    path.writeBytes("/")
+    path.writeBytes(leaf)
+    const buf = readFile(path.asStr()) catch ByteBuf.withLen(0)
+    defer {
+        (move buf).free()
+    }
+    const src = buf.asSlice()
+    if src.len == 0 {
+        return List<u8>.new()
+    }
+    return kriPalIfaceHash32(src)
+}
+
+func palHash32EqSrc(a: Str, b: Str): bool uses { Alloc.Heap } {
+    let ha = kriPalIfaceHash32(a)
+    defer {
+        (move ha).free()
+    }
+    let hb = kriPalIfaceHash32(b)
+    defer {
+        (move hb).free()
+    }
+    return kriHashEq(ha.asSlice(), hb.asSlice())
+}
+
+func palIfaceFileEq32(dir: Str, leaf: Str, expected: List<u8>): bool uses { Alloc.Heap, Fs.Read } {
+    let h = palIfaceFileHash32(dir, leaf)
+    defer {
+        (move h).free()
+    }
+    if h.len() != 32 || expected.len() != 32 {
+        return false
+    }
+    return kriHashEq(expected.asSlice(), h.asSlice())
+}
+
 // v0.2.1: first working test of the PAL export-signature lock. The target
 // PALs declare the same exports as canonical `sys.pal` in different order,
 // with different bodies/private items; only export signatures may compare.
+// S2 refines non-function exports to member signatures and uses BLAKE3-256.
 export func checkPalIfaceHash(): i32 uses { Alloc.Heap, Fs.Read } {
     const canonical = "module sys.pal\nexport type Str = u8[]\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { return null }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 0 }\n"
     const windows = "module sys.pal\n// windows target\nprivate meta const WIDE_STACK_CAP: usize = 4096\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { let n = out.len; return n }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { let p = ptr }\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { const k = bytes + align; return null }\nexport type Str = u8[]\n"
@@ -448,6 +499,52 @@ export func checkPalIfaceHash(): i32 uses { Alloc.Heap, Fs.Read } {
     if hc == hwm {
         return 6
     }
+    let hc32 = kriPalIfaceHash32(canonical)
+    defer {
+        (move hc32).free()
+    }
+    if hc32.len() != 32 {
+        return 11
+    }
+    let acc = hc
+    for i in 0..8 {
+        if (acc & 0xFF).toU8() != hc32.asSlice()[i] {
+            return 12
+        }
+        acc = acc >> 8
+    }
+    if !palHash32EqSrc(canonical, windows) {
+        return 13
+    }
+    if palHash32EqSrc(canonical, altered) {
+        return 14
+    }
+    if palHash32EqSrc(canonical, wrongModule) {
+        return 15
+    }
+    const structBase = "module sys.pal\nexport struct Box {\n    export id: i32\n    private secret: i32\n    export func get(): i32 { return this.id }\n    export func set(v: i32) { this.id = v }\n    private func helper(): i32 { return 1 }\n}\n"
+    const structBody = "module sys.pal\nexport struct Box {\n    export id: i32\n    private secret: u64\n    export func get(): i32 { const t = this.id + 1; return t }\n    export func set(v: i32) { const k = v * 2; this.id = k }\n    private func helper(): i32 { return 9 }\n}\n"
+    if !palHash32EqSrc(structBase, structBody) {
+        return 16
+    }
+    const structField = "module sys.pal\nexport struct Box {\n    export id: u64\n    private secret: i32\n    export func get(): i32 { return this.id }\n    export func set(v: i32) { this.id = v }\n    private func helper(): i32 { return 1 }\n}\n"
+    if palHash32EqSrc(structBase, structField) {
+        return 17
+    }
+    const structSig = "module sys.pal\nexport struct Box {\n    export id: i32\n    private secret: i32\n    export func get(): i64 { return this.id }\n    export func set(v: i32) { this.id = v }\n    private func helper(): i32 { return 1 }\n}\n"
+    if palHash32EqSrc(structBase, structSig) {
+        return 18
+    }
+    const enumBase = "module sys.pal\nexport enum Color { Red, Green }\n"
+    const enumChanged = "module sys.pal\nexport enum Color { Red, Blue }\n"
+    if palHash32EqSrc(enumBase, enumChanged) {
+        return 19
+    }
+    const ifaceBase = "module sys.pal\nexport interface IThing {\n    type Effects: effects\n    export func ping(x: i32): i32\n}\n"
+    const ifaceChanged = "module sys.pal\nexport interface IThing {\n    type Effects: effects\n    export func ping(x: i32): i64\n}\n"
+    if palHash32EqSrc(ifaceBase, ifaceChanged) {
+        return 20
+    }
     let palDir = "kor1/sys"
     if !isDir(palDir) {
         palDir = "../../kor1/sys"
@@ -467,6 +564,119 @@ export func checkPalIfaceHash(): i32 uses { Alloc.Heap, Fs.Read } {
     const hWasm = palIfaceFileHash(palDir, "pal_wasm.kr")
     if hPal != hWasm {
         return 10
+    }
+    let hPal32 = palIfaceFileHash32(palDir, "pal.kr")
+    defer {
+        (move hPal32).free()
+    }
+    if hPal32.len() != 32 {
+        return 21
+    }
+    if !palIfaceFileEq32(palDir, "pal_windows.kr", hPal32) {
+        return 22
+    }
+    if !palIfaceFileEq32(palDir, "pal_linux.kr", hPal32) {
+        return 23
+    }
+    if !palIfaceFileEq32(palDir, "pal_wasm.kr", hPal32) {
+        return 24
+    }
+    return 0
+}
+
+// S2: pure `kriEncode -> kriDecode` round-trip over the KRI3 container,
+// covering persisted 32-byte `pal_iface_hash`, the single-file payload
+// envelope, and clean rejection of a stale v2 container as a cache miss.
+export func checkKriV3Roundtrip(): i32 uses { Alloc.Heap } {
+    const palSrc = "module sys.pal\nexport type Str = u8[]\nexport pure func ping(): i32 => 7\n"
+    let pal = kriPalIfaceHash32(palSrc)
+    defer {
+        (move pal).free()
+    }
+    if pal.len() != 32 {
+        return 1
+    }
+    let manifest = List<u8>.withCapacity(32)
+    defer {
+        (move manifest).free()
+    }
+    let ws = List<u8>.withCapacity(32)
+    defer {
+        (move ws).free()
+    }
+    for i in 0..32 {
+        manifest.push((i + 1).toU8())
+        ws.push((255 - i).toU8())
+    }
+    let files = List<KriFileRec>.new()
+    defer {
+        (move files).free()
+    }
+    let encoded = kriEncodeWithPal(manifest.asSlice(), ws.asSlice(), pal.asSlice(), files)
+    defer {
+        (move encoded).free()
+    }
+    if encoded.asSlice()[3] != 0x33 || encoded.asSlice()[4] != 3 {
+        return 2
+    }
+    let cache = kriDecode(encoded.asSlice())
+    defer {
+        (move cache.manifestHash).free()
+        (move cache.workspaceSigHash).free()
+        (move cache.files).free()
+    }
+    if !cache.ok {
+        return 3
+    }
+    for i in 0..32 {
+        if cache.palIfaceHash[i] != pal.asSlice()[i] {
+            return 4
+        }
+        if cache.manifestHash.asSlice()[i] != manifest.asSlice()[i] || cache.workspaceSigHash.asSlice()[i] != ws.asSlice()[i] {
+            return 5
+        }
+    }
+    if cache.files.len() != 0 {
+        return 6
+    }
+    // Old KRI2 container: magic '2' and format version 2 must miss cleanly.
+    let staleBytes = List<u8>.withCapacity(encoded.len())
+    defer {
+        (move staleBytes).free()
+    }
+    for bi in 0..encoded.len() {
+        staleBytes.push(encoded.asSlice()[bi])
+    }
+    const _s0 = staleBytes.set(3, 0x32)
+    const _s1 = staleBytes.set(4, 2)
+    let stale = kriDecode(staleBytes.asSlice())
+    defer {
+        (move stale.manifestHash).free()
+        (move stale.workspaceSigHash).free()
+        (move stale.files).free()
+    }
+    if stale.ok {
+        return 7
+    }
+    // Backward-compatible 3-argument encoder still emits a valid KRI3
+    // container with a zeroed pal_iface_hash.
+    let compatBytes = kriEncode(manifest.asSlice(), ws.asSlice(), files)
+    defer {
+        (move compatBytes).free()
+    }
+    let compat = kriDecode(compatBytes.asSlice())
+    defer {
+        (move compat.manifestHash).free()
+        (move compat.workspaceSigHash).free()
+        (move compat.files).free()
+    }
+    if !compat.ok {
+        return 8
+    }
+    for i in 0..32 {
+        if compat.palIfaceHash[i] != 0 {
+            return 9
+        }
     }
     return 0
 }
@@ -1058,6 +1268,10 @@ export func selftest(): i32 uses { Alloc.Heap, Fs.Read, Fs.Write, Io.Console, Sp
     }
     if checkPalIfaceHash() != 0 {
         return 82
+    }
+    const v3rt = checkKriV3Roundtrip()
+    if v3rt != 0 {
+        return 200 + v3rt
     }
     if checkRecovery() != 0 {
         return 85
