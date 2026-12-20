@@ -1,14 +1,10 @@
 //! Direct, method, generic, extern and plan-driven call lowering.
 
-use super::aggregate::{
-    coerce_move_receiver, lower_place_ptr, lower_tagged_variant, read_pointee,
-};
+use super::aggregate::{coerce_move_receiver, lower_place_ptr, lower_tagged_variant, read_pointee};
 use super::intrinsics::{lower_consume_intrinsic, lower_intrinsic_call};
 use super::slices::mono_len_value;
 use super::{lower_expr, mono_kir};
-use crate::lower::memory::{
-    alloc_kir_slot, copy_aggregate, state_value, store, void,
-};
+use crate::lower::memory::{alloc_kir_slot, copy_aggregate, state_value, store, void};
 use crate::lower::mono::{MonoArg, MonoCallKey, MonoTy};
 use crate::lower::types::{
     build_error, kir_field_from_mono, kir_type_from_mono, mono_size_align, mono_substituted,
@@ -377,17 +373,10 @@ fn wrap_nonnull_optional(
     let slots = crate::lower::control::capture_slots(lowerer);
     let saved_defers = lowerer.defers.clone();
 
-    let (then_region, _params, saved) =
-        crate::lower::control::begin_branch(lowerer, &slots)?;
+    let (then_region, _params, saved) = crate::lower::control::begin_branch(lowerer, &slots)?;
     let some = lowerer
         .builder
-        .emit_op(
-            KirOp::OptionSome {
-                val: value,
-                opt_ty,
-            },
-            vec![opt_ty],
-        )
+        .emit_op(KirOp::OptionSome { val: value, opt_ty }, vec![opt_ty])
         .map_err(build_error)?[0];
     let then_state = state_value(lowerer)?;
     crate::lower::control::restore_branch(lowerer, saved);
@@ -397,8 +386,7 @@ fn wrap_nonnull_optional(
         .finish_region(then_region, vec![some, then_state])
         .map_err(build_error)?;
 
-    let (else_region, _params, saved) =
-        crate::lower::control::begin_branch(lowerer, &slots)?;
+    let (else_region, _params, saved) = crate::lower::control::begin_branch(lowerer, &slots)?;
     let none = lowerer
         .builder
         .emit_op(KirOp::OptionNone { opt_ty }, vec![opt_ty])
@@ -437,10 +425,7 @@ fn lower_pointer_builtin_method(
     args: &[HirExprId],
 ) -> Result<Option<KirValId>, LowerError> {
     let receiver_ty = lowerer.expr_ty(target);
-    let MonoTy::Ptr {
-        inner, mutable, ..
-    } = receiver_ty
-    else {
+    let MonoTy::Ptr { inner, mutable, .. } = receiver_ty else {
         return Ok(None);
     };
     match method {
@@ -470,13 +455,7 @@ fn lower_pointer_builtin_method(
             let dst_ty = mono_kir(lowerer, &dst_mono)?;
             let pointer = lowerer
                 .builder
-                .emit_op(
-                    KirOp::IntCast {
-                        val: addr,
-                        dst_ty,
-                    },
-                    vec![dst_ty],
-                )
+                .emit_op(KirOp::IntCast { val: addr, dst_ty }, vec![dst_ty])
                 .map_err(build_error)?[0];
             Ok(Some(wrap_nonnull_optional(lowerer, pointer, &dst_mono)?))
         }
@@ -590,13 +569,7 @@ pub(super) fn lower_method_call(
         let dst_ty = mono_kir(lowerer, &dst_mono)?;
         let pointer = lowerer
             .builder
-            .emit_op(
-                KirOp::IntCast {
-                    val: addr,
-                    dst_ty,
-                },
-                vec![dst_ty],
-            )
+            .emit_op(KirOp::IntCast { val: addr, dst_ty }, vec![dst_ty])
             .map_err(build_error)?[0];
         return wrap_nonnull_optional(lowerer, pointer, &dst_mono);
     }

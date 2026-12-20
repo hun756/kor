@@ -469,7 +469,8 @@ impl Checker<'_> {
 
         let receiver_ty = self.check_expr(target, None, locals);
         if matches!(receiver_ty, Ty::Ptr { .. })
-            && let Some(ty) = self.check_pointer_method(target, &method_name, &receiver_ty, site, locals)
+            && let Some(ty) =
+                self.check_pointer_method(target, &method_name, &receiver_ty, site, locals)
         {
             return ty;
         }
@@ -744,7 +745,11 @@ impl Checker<'_> {
                     return Some(Ty::Error);
                 }
                 if !site.args.is_empty() {
-                    self.error(DiagCode::TypeMismatch, span, "readMove expects no arguments");
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "readMove expects no arguments",
+                    );
                 }
                 if let Some(root) = self.simple_local_root(target)
                     && !self.pointer_consumed.insert(root)
@@ -795,10 +800,8 @@ impl Checker<'_> {
                 if !site.args.is_empty() {
                     self.error(DiagCode::TypeMismatch, span, "cast expects no arguments");
                 }
-                self.instantiated_calls.insert(
-                    site.expr_id,
-                    vec![GenericArgVal::Ty(target_ty.clone())],
-                );
+                self.instantiated_calls
+                    .insert(site.expr_id, vec![GenericArgVal::Ty(target_ty.clone())]);
                 Some(Ty::Ptr {
                     inner: Box::new(target_ty),
                     mutable,
@@ -1117,7 +1120,31 @@ impl Checker<'_> {
         if !info.error_effects.is_empty() {
             self.observed_errors
                 .extend(info.error_effects.iter().copied());
-            if self.catch_depth == 0 {
+        }
+        if self.in_destroy_contract {
+            let error_violation = !info.error_effects.is_empty() && self.catch_depth == 0;
+            let effect_violation = info.allowed.iter().any(|symbol| {
+                let name = self.resolve(*symbol);
+                matches!(
+                    name.as_str(),
+                    "Alloc.Heap"
+                        | "Alloc"
+                        | "Unbounded"
+                        | "Blocking"
+                        | "Suspend"
+                        | "Spawn"
+                        | "Io.Console"
+                ) || name.starts_with("Alloc.")
+            });
+            if error_violation || effect_violation {
+                self.error(
+                    DiagCode::EffectPropertyForbidden,
+                    span,
+                    "destroy contract requires `! never` and forbids { Alloc.Heap, Unbounded, Blocking, Suspend, Spawn }",
+                );
+            }
+        } else {
+            if !info.error_effects.is_empty() && self.catch_depth == 0 {
                 if self.try_depth > 0 {
                     for effect in &info.error_effects {
                         if !self.error_effects.contains(effect) {
@@ -1136,25 +1163,25 @@ impl Checker<'_> {
                     );
                 }
             }
-        }
-        let non_error_allowed = info
-            .allowed
-            .difference(&info.error_symbols)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        if non_error_allowed.difference(&self.allowed).next().is_some() {
-            self.error(
-                DiagCode::UnhandledEffect,
-                span,
-                "callee requires an effect not declared by the caller",
-            );
-        }
-        if info.allowed.intersection(&self.forbidden).next().is_some() {
-            self.error(
-                DiagCode::EffectCeilingBreach,
-                span,
-                "callee effect violates the caller's negative ceiling",
-            );
+            let non_error_allowed = info
+                .allowed
+                .difference(&info.error_symbols)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if non_error_allowed.difference(&self.allowed).next().is_some() {
+                self.error(
+                    DiagCode::UnhandledEffect,
+                    span,
+                    "callee requires an effect not declared by the caller",
+                );
+            }
+            if info.allowed.intersection(&self.forbidden).next().is_some() {
+                self.error(
+                    DiagCode::EffectCeilingBreach,
+                    span,
+                    "callee effect violates the caller's negative ceiling",
+                );
+            }
         }
         if args.len() != info.params.len() {
             self.error(

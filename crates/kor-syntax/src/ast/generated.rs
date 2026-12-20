@@ -128,118 +128,121 @@ pub enum SyntaxKind {
     Unit = 114,
     Affine = 115,
     Delta = 116,
-    Uses = 117,
-    Forbids = 118,
-    Fn = 119,
-    This = 120,
-    Switch = 121,
-    Error = 122,
-    SourceFile = 123,
-    ModuleDecl = 124,
-    ImportDecl = 125,
-    Item = 126,
-    Attr = 127,
-    QualIdent = 128,
-    ImportList = 129,
-    ImportItem = 130,
-    AttrArgs = 131,
-    Expr = 132,
-    FuncDecl = 133,
-    ExternFuncDecl = 134,
-    TypeAliasDecl = 135,
-    StructDecl = 136,
-    ClassDecl = 137,
-    InterfaceDecl = 138,
-    EnumDecl = 139,
-    UnitDecl = 140,
-    AffineUnitDecl = 141,
-    MetaConstDecl = 142,
-    LetStmt = 143,
-    ConstStmt = 144,
-    ExprStmt = 145,
-    Visibility = 146,
-    TypeRef = 147,
-    UnitExpr = 148,
-    UnitFactor = 149,
-    GenericParamList = 150,
-    ConformanceList = 151,
-    FieldDecl = 152,
-    TypeBoundList = 153,
-    InterfaceMember = 154,
-    AssociatedDecl = 155,
-    InterfaceMethod = 156,
-    Kind = 157,
-    ConstraintExpr = 158,
-    ConstraintAtom = 159,
-    FieldProj = 160,
-    ParamList = 161,
-    ReturnType = 162,
-    EffectClause = 163,
-    GenericParam = 164,
-    ConstGenericParam = 165,
-    TypeGenericParam = 166,
-    TypeBound = 167,
-    TypeArgList = 168,
-    GenericArg = 169,
-    Literal = 170,
-    AssocBoundArg = 171,
-    AssocEqArg = 172,
-    EnumVariant = 173,
-    VariantPayload = 174,
-    StructLitExpr = 175,
-    StructFieldInit = 176,
-    Block = 177,
-    ArrowBody = 178,
-    Param = 179,
-    EffectAtom = 180,
-    FnType = 181,
-    FnParam = 182,
-    ErrorUnion = 183,
-    TypeSuffix = 184,
-    PtrSuffix = 185,
-    OptSuffix = 186,
-    SliceSuffix = 187,
-    ArraySuffix = 188,
-    Stmt = 189,
-    ReturnStmt = 190,
-    GuardStmt = 191,
-    DeferStmt = 192,
-    BreakStmt = 193,
-    ContinueStmt = 194,
-    IfConstBinding = 195,
-    IdentRef = 196,
-    DotVariant = 197,
-    ParenExpr = 198,
-    PrefixExpr = 199,
-    BinaryExpr = 200,
-    CallExpr = 201,
-    FieldExpr = 202,
-    PostfixDerefExpr = 203,
-    IndexExpr = 204,
-    RangeExpr = 205,
-    ArrayLitExpr = 206,
-    IfExpr = 207,
-    WhileExpr = 208,
-    LoopExpr = 209,
-    ForExpr = 210,
-    ThrowExpr = 211,
-    CatchExpr = 212,
-    ThisExpr = 213,
-    SwitchExpr = 214,
-    TypeInstExpr = 215,
-    RawBlockExpr = 216,
-    ArgList = 217,
-    ElseBranch = 218,
-    SwitchArm = 219,
-    Pattern = 220,
-    WildcardPattern = 221,
-    RangePattern = 222,
-    VariantPattern = 223,
-    LiteralPattern = 224,
-    IdentPattern = 225,
-    PatternBound = 226,
-    PatternBinding = 227,
-    Eof = 228,
+    Destroy = 117,
+    Pure = 118,
+    Uses = 119,
+    Forbids = 120,
+    Fn = 121,
+    This = 122,
+    Switch = 123,
+    Error = 124,
+    SourceFile = 125,
+    ModuleDecl = 126,
+    ImportDecl = 127,
+    Item = 128,
+    Attr = 129,
+    QualIdent = 130,
+    ImportList = 131,
+    ImportItem = 132,
+    AttrArgs = 133,
+    Expr = 134,
+    FuncDecl = 135,
+    ExternFuncDecl = 136,
+    TypeAliasDecl = 137,
+    StructDecl = 138,
+    ClassDecl = 139,
+    InterfaceDecl = 140,
+    EnumDecl = 141,
+    UnitDecl = 142,
+    AffineUnitDecl = 143,
+    MetaConstDecl = 144,
+    LetStmt = 145,
+    ConstStmt = 146,
+    ExprStmt = 147,
+    Visibility = 148,
+    TypeRef = 149,
+    UnitExpr = 150,
+    UnitFactor = 151,
+    GenericParamList = 152,
+    ConformanceList = 153,
+    FieldDecl = 154,
+    DestroyDecl = 155,
+    Block = 156,
+    TypeBoundList = 157,
+    InterfaceMember = 158,
+    AssociatedDecl = 159,
+    InterfaceMethod = 160,
+    Kind = 161,
+    ConstraintExpr = 162,
+    ConstraintAtom = 163,
+    FieldProj = 164,
+    ParamList = 165,
+    ReturnType = 166,
+    EffectClause = 167,
+    GenericParam = 168,
+    ConstGenericParam = 169,
+    TypeGenericParam = 170,
+    TypeBound = 171,
+    TypeArgList = 172,
+    GenericArg = 173,
+    Literal = 174,
+    AssocBoundArg = 175,
+    AssocEqArg = 176,
+    EnumVariant = 177,
+    VariantPayload = 178,
+    StructLitExpr = 179,
+    StructFieldInit = 180,
+    ArrowBody = 181,
+    Param = 182,
+    EffectAtom = 183,
+    FnType = 184,
+    FnParam = 185,
+    ErrorUnion = 186,
+    TypeSuffix = 187,
+    PtrSuffix = 188,
+    OptSuffix = 189,
+    SliceSuffix = 190,
+    ArraySuffix = 191,
+    Stmt = 192,
+    ReturnStmt = 193,
+    GuardStmt = 194,
+    DeferStmt = 195,
+    BreakStmt = 196,
+    ContinueStmt = 197,
+    IfConstBinding = 198,
+    IdentRef = 199,
+    DotVariant = 200,
+    ParenExpr = 201,
+    PrefixExpr = 202,
+    BinaryExpr = 203,
+    CallExpr = 204,
+    FieldExpr = 205,
+    PostfixDerefExpr = 206,
+    IndexExpr = 207,
+    RangeExpr = 208,
+    ArrayLitExpr = 209,
+    IfExpr = 210,
+    WhileExpr = 211,
+    LoopExpr = 212,
+    ForExpr = 213,
+    ThrowExpr = 214,
+    CatchExpr = 215,
+    ThisExpr = 216,
+    SwitchExpr = 217,
+    TypeInstExpr = 218,
+    RawBlockExpr = 219,
+    ArgList = 220,
+    ElseBranch = 221,
+    SwitchArm = 222,
+    Pattern = 223,
+    WildcardPattern = 224,
+    RangePattern = 225,
+    VariantPattern = 226,
+    LiteralPattern = 227,
+    IdentPattern = 228,
+    PatternBound = 229,
+    PatternBinding = 230,
+    Eof = 231,
 }
 
 #[rustfmt::skip]
@@ -376,118 +379,121 @@ impl rowan::Language for KorLanguage {
             114 => SyntaxKind::Unit,
             115 => SyntaxKind::Affine,
             116 => SyntaxKind::Delta,
-            117 => SyntaxKind::Uses,
-            118 => SyntaxKind::Forbids,
-            119 => SyntaxKind::Fn,
-            120 => SyntaxKind::This,
-            121 => SyntaxKind::Switch,
-            122 => SyntaxKind::Error,
-            123 => SyntaxKind::SourceFile,
-            124 => SyntaxKind::ModuleDecl,
-            125 => SyntaxKind::ImportDecl,
-            126 => SyntaxKind::Item,
-            127 => SyntaxKind::Attr,
-            128 => SyntaxKind::QualIdent,
-            129 => SyntaxKind::ImportList,
-            130 => SyntaxKind::ImportItem,
-            131 => SyntaxKind::AttrArgs,
-            132 => SyntaxKind::Expr,
-            133 => SyntaxKind::FuncDecl,
-            134 => SyntaxKind::ExternFuncDecl,
-            135 => SyntaxKind::TypeAliasDecl,
-            136 => SyntaxKind::StructDecl,
-            137 => SyntaxKind::ClassDecl,
-            138 => SyntaxKind::InterfaceDecl,
-            139 => SyntaxKind::EnumDecl,
-            140 => SyntaxKind::UnitDecl,
-            141 => SyntaxKind::AffineUnitDecl,
-            142 => SyntaxKind::MetaConstDecl,
-            143 => SyntaxKind::LetStmt,
-            144 => SyntaxKind::ConstStmt,
-            145 => SyntaxKind::ExprStmt,
-            146 => SyntaxKind::Visibility,
-            147 => SyntaxKind::TypeRef,
-            148 => SyntaxKind::UnitExpr,
-            149 => SyntaxKind::UnitFactor,
-            150 => SyntaxKind::GenericParamList,
-            151 => SyntaxKind::ConformanceList,
-            152 => SyntaxKind::FieldDecl,
-            153 => SyntaxKind::TypeBoundList,
-            154 => SyntaxKind::InterfaceMember,
-            155 => SyntaxKind::AssociatedDecl,
-            156 => SyntaxKind::InterfaceMethod,
-            157 => SyntaxKind::Kind,
-            158 => SyntaxKind::ConstraintExpr,
-            159 => SyntaxKind::ConstraintAtom,
-            160 => SyntaxKind::FieldProj,
-            161 => SyntaxKind::ParamList,
-            162 => SyntaxKind::ReturnType,
-            163 => SyntaxKind::EffectClause,
-            164 => SyntaxKind::GenericParam,
-            165 => SyntaxKind::ConstGenericParam,
-            166 => SyntaxKind::TypeGenericParam,
-            167 => SyntaxKind::TypeBound,
-            168 => SyntaxKind::TypeArgList,
-            169 => SyntaxKind::GenericArg,
-            170 => SyntaxKind::Literal,
-            171 => SyntaxKind::AssocBoundArg,
-            172 => SyntaxKind::AssocEqArg,
-            173 => SyntaxKind::EnumVariant,
-            174 => SyntaxKind::VariantPayload,
-            175 => SyntaxKind::StructLitExpr,
-            176 => SyntaxKind::StructFieldInit,
-            177 => SyntaxKind::Block,
-            178 => SyntaxKind::ArrowBody,
-            179 => SyntaxKind::Param,
-            180 => SyntaxKind::EffectAtom,
-            181 => SyntaxKind::FnType,
-            182 => SyntaxKind::FnParam,
-            183 => SyntaxKind::ErrorUnion,
-            184 => SyntaxKind::TypeSuffix,
-            185 => SyntaxKind::PtrSuffix,
-            186 => SyntaxKind::OptSuffix,
-            187 => SyntaxKind::SliceSuffix,
-            188 => SyntaxKind::ArraySuffix,
-            189 => SyntaxKind::Stmt,
-            190 => SyntaxKind::ReturnStmt,
-            191 => SyntaxKind::GuardStmt,
-            192 => SyntaxKind::DeferStmt,
-            193 => SyntaxKind::BreakStmt,
-            194 => SyntaxKind::ContinueStmt,
-            195 => SyntaxKind::IfConstBinding,
-            196 => SyntaxKind::IdentRef,
-            197 => SyntaxKind::DotVariant,
-            198 => SyntaxKind::ParenExpr,
-            199 => SyntaxKind::PrefixExpr,
-            200 => SyntaxKind::BinaryExpr,
-            201 => SyntaxKind::CallExpr,
-            202 => SyntaxKind::FieldExpr,
-            203 => SyntaxKind::PostfixDerefExpr,
-            204 => SyntaxKind::IndexExpr,
-            205 => SyntaxKind::RangeExpr,
-            206 => SyntaxKind::ArrayLitExpr,
-            207 => SyntaxKind::IfExpr,
-            208 => SyntaxKind::WhileExpr,
-            209 => SyntaxKind::LoopExpr,
-            210 => SyntaxKind::ForExpr,
-            211 => SyntaxKind::ThrowExpr,
-            212 => SyntaxKind::CatchExpr,
-            213 => SyntaxKind::ThisExpr,
-            214 => SyntaxKind::SwitchExpr,
-            215 => SyntaxKind::TypeInstExpr,
-            216 => SyntaxKind::RawBlockExpr,
-            217 => SyntaxKind::ArgList,
-            218 => SyntaxKind::ElseBranch,
-            219 => SyntaxKind::SwitchArm,
-            220 => SyntaxKind::Pattern,
-            221 => SyntaxKind::WildcardPattern,
-            222 => SyntaxKind::RangePattern,
-            223 => SyntaxKind::VariantPattern,
-            224 => SyntaxKind::LiteralPattern,
-            225 => SyntaxKind::IdentPattern,
-            226 => SyntaxKind::PatternBound,
-            227 => SyntaxKind::PatternBinding,
-            228 => SyntaxKind::Eof,
+            117 => SyntaxKind::Destroy,
+            118 => SyntaxKind::Pure,
+            119 => SyntaxKind::Uses,
+            120 => SyntaxKind::Forbids,
+            121 => SyntaxKind::Fn,
+            122 => SyntaxKind::This,
+            123 => SyntaxKind::Switch,
+            124 => SyntaxKind::Error,
+            125 => SyntaxKind::SourceFile,
+            126 => SyntaxKind::ModuleDecl,
+            127 => SyntaxKind::ImportDecl,
+            128 => SyntaxKind::Item,
+            129 => SyntaxKind::Attr,
+            130 => SyntaxKind::QualIdent,
+            131 => SyntaxKind::ImportList,
+            132 => SyntaxKind::ImportItem,
+            133 => SyntaxKind::AttrArgs,
+            134 => SyntaxKind::Expr,
+            135 => SyntaxKind::FuncDecl,
+            136 => SyntaxKind::ExternFuncDecl,
+            137 => SyntaxKind::TypeAliasDecl,
+            138 => SyntaxKind::StructDecl,
+            139 => SyntaxKind::ClassDecl,
+            140 => SyntaxKind::InterfaceDecl,
+            141 => SyntaxKind::EnumDecl,
+            142 => SyntaxKind::UnitDecl,
+            143 => SyntaxKind::AffineUnitDecl,
+            144 => SyntaxKind::MetaConstDecl,
+            145 => SyntaxKind::LetStmt,
+            146 => SyntaxKind::ConstStmt,
+            147 => SyntaxKind::ExprStmt,
+            148 => SyntaxKind::Visibility,
+            149 => SyntaxKind::TypeRef,
+            150 => SyntaxKind::UnitExpr,
+            151 => SyntaxKind::UnitFactor,
+            152 => SyntaxKind::GenericParamList,
+            153 => SyntaxKind::ConformanceList,
+            154 => SyntaxKind::FieldDecl,
+            155 => SyntaxKind::DestroyDecl,
+            156 => SyntaxKind::Block,
+            157 => SyntaxKind::TypeBoundList,
+            158 => SyntaxKind::InterfaceMember,
+            159 => SyntaxKind::AssociatedDecl,
+            160 => SyntaxKind::InterfaceMethod,
+            161 => SyntaxKind::Kind,
+            162 => SyntaxKind::ConstraintExpr,
+            163 => SyntaxKind::ConstraintAtom,
+            164 => SyntaxKind::FieldProj,
+            165 => SyntaxKind::ParamList,
+            166 => SyntaxKind::ReturnType,
+            167 => SyntaxKind::EffectClause,
+            168 => SyntaxKind::GenericParam,
+            169 => SyntaxKind::ConstGenericParam,
+            170 => SyntaxKind::TypeGenericParam,
+            171 => SyntaxKind::TypeBound,
+            172 => SyntaxKind::TypeArgList,
+            173 => SyntaxKind::GenericArg,
+            174 => SyntaxKind::Literal,
+            175 => SyntaxKind::AssocBoundArg,
+            176 => SyntaxKind::AssocEqArg,
+            177 => SyntaxKind::EnumVariant,
+            178 => SyntaxKind::VariantPayload,
+            179 => SyntaxKind::StructLitExpr,
+            180 => SyntaxKind::StructFieldInit,
+            181 => SyntaxKind::ArrowBody,
+            182 => SyntaxKind::Param,
+            183 => SyntaxKind::EffectAtom,
+            184 => SyntaxKind::FnType,
+            185 => SyntaxKind::FnParam,
+            186 => SyntaxKind::ErrorUnion,
+            187 => SyntaxKind::TypeSuffix,
+            188 => SyntaxKind::PtrSuffix,
+            189 => SyntaxKind::OptSuffix,
+            190 => SyntaxKind::SliceSuffix,
+            191 => SyntaxKind::ArraySuffix,
+            192 => SyntaxKind::Stmt,
+            193 => SyntaxKind::ReturnStmt,
+            194 => SyntaxKind::GuardStmt,
+            195 => SyntaxKind::DeferStmt,
+            196 => SyntaxKind::BreakStmt,
+            197 => SyntaxKind::ContinueStmt,
+            198 => SyntaxKind::IfConstBinding,
+            199 => SyntaxKind::IdentRef,
+            200 => SyntaxKind::DotVariant,
+            201 => SyntaxKind::ParenExpr,
+            202 => SyntaxKind::PrefixExpr,
+            203 => SyntaxKind::BinaryExpr,
+            204 => SyntaxKind::CallExpr,
+            205 => SyntaxKind::FieldExpr,
+            206 => SyntaxKind::PostfixDerefExpr,
+            207 => SyntaxKind::IndexExpr,
+            208 => SyntaxKind::RangeExpr,
+            209 => SyntaxKind::ArrayLitExpr,
+            210 => SyntaxKind::IfExpr,
+            211 => SyntaxKind::WhileExpr,
+            212 => SyntaxKind::LoopExpr,
+            213 => SyntaxKind::ForExpr,
+            214 => SyntaxKind::ThrowExpr,
+            215 => SyntaxKind::CatchExpr,
+            216 => SyntaxKind::ThisExpr,
+            217 => SyntaxKind::SwitchExpr,
+            218 => SyntaxKind::TypeInstExpr,
+            219 => SyntaxKind::RawBlockExpr,
+            220 => SyntaxKind::ArgList,
+            221 => SyntaxKind::ElseBranch,
+            222 => SyntaxKind::SwitchArm,
+            223 => SyntaxKind::Pattern,
+            224 => SyntaxKind::WildcardPattern,
+            225 => SyntaxKind::RangePattern,
+            226 => SyntaxKind::VariantPattern,
+            227 => SyntaxKind::LiteralPattern,
+            228 => SyntaxKind::IdentPattern,
+            229 => SyntaxKind::PatternBound,
+            230 => SyntaxKind::PatternBinding,
+            231 => SyntaxKind::Eof,
             _ => SyntaxKind::Error,
         }
     }
@@ -616,6 +622,8 @@ impl SyntaxKind {
             "unit" => Some(Self::Unit),
             "affine" => Some(Self::Affine),
             "delta" => Some(Self::Delta),
+            "destroy" => Some(Self::Destroy),
+            "pure" => Some(Self::Pure),
             "uses" => Some(Self::Uses),
             "forbids" => Some(Self::Forbids),
             "fn" => Some(Self::Fn),
@@ -1227,6 +1235,10 @@ impl FuncDecl {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Raw))
     }
 
+    pub fn pures(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Pure))
+    }
+
     pub fn static_s(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Static))
     }
@@ -1476,6 +1488,10 @@ impl StructDecl {
         self.syntax.children().filter_map(FuncDecl::cast)
     }
 
+    pub fn destroy_decls(&self) -> impl Iterator<Item = DestroyDecl> + '_ {
+        self.syntax.children().filter_map(DestroyDecl::cast)
+    }
+
     pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RBrace))
     }
@@ -1557,6 +1573,10 @@ impl ClassDecl {
 
     pub fn func_decls(&self) -> impl Iterator<Item = FuncDecl> + '_ {
         self.syntax.children().filter_map(FuncDecl::cast)
+    }
+
+    pub fn destroy_decls(&self) -> impl Iterator<Item = DestroyDecl> + '_ {
+        self.syntax.children().filter_map(DestroyDecl::cast)
     }
 
     pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
@@ -2452,6 +2472,96 @@ impl FieldDecl {
 
 #[rustfmt::skip]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DestroyDecl {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for DestroyDecl {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for DestroyDecl {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::DestroyDecl)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl DestroyDecl {
+    pub fn destroy(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::Destroy))
+    }
+
+    pub fn body(&self) -> Option<Block> {
+        self.syntax.children().find_map(Block::cast)
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Block {
+    syntax: SyntaxNode<KorLanguage>,
+}
+
+#[rustfmt::skip]
+impl std::ops::Deref for Block {
+    type Target = SyntaxNode<KorLanguage>;
+    fn deref(&self) -> &Self::Target { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl rowan::ast::AstNode for Block {
+    type Language = KorLanguage;
+
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::Block)
+    }
+
+    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
+        if Self::can_cast(node.kind()) {
+            Some(Self { syntax: node })
+        } else {
+            None
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
+}
+
+#[rustfmt::skip]
+impl Block {
+    pub fn l_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::LBrace))
+    }
+
+    pub fn stmts(&self) -> impl Iterator<Item = Stmt> + '_ {
+        self.syntax.children().filter_map(Stmt::cast)
+    }
+
+    pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RBrace))
+    }
+
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TypeBoundList {
     syntax: SyntaxNode<KorLanguage>,
 }
@@ -2642,6 +2752,10 @@ impl InterfaceMethod {
 
     pub fn raws(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
         self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Raw))
+    }
+
+    pub fn pures(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
+        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).filter(|token| matches!(token.kind(), SyntaxKind::Pure))
     }
 
     pub fn static_s(&self) -> impl Iterator<Item = SyntaxToken<KorLanguage>> + '_ {
@@ -3654,53 +3768,6 @@ impl StructFieldInit {
 
     pub fn value(&self) -> Option<Expr> {
         self.syntax.children().find_map(Expr::cast)
-    }
-
-}
-
-#[rustfmt::skip]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Block {
-    syntax: SyntaxNode<KorLanguage>,
-}
-
-#[rustfmt::skip]
-impl std::ops::Deref for Block {
-    type Target = SyntaxNode<KorLanguage>;
-    fn deref(&self) -> &Self::Target { &self.syntax }
-}
-
-#[rustfmt::skip]
-impl rowan::ast::AstNode for Block {
-    type Language = KorLanguage;
-
-    fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(kind, SyntaxKind::Block)
-    }
-
-    fn cast(node: SyntaxNode<KorLanguage>) -> Option<Self> {
-        if Self::can_cast(node.kind()) {
-            Some(Self { syntax: node })
-        } else {
-            None
-        }
-    }
-
-    fn syntax(&self) -> &SyntaxNode<KorLanguage> { &self.syntax }
-}
-
-#[rustfmt::skip]
-impl Block {
-    pub fn l_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
-        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::LBrace))
-    }
-
-    pub fn stmts(&self) -> impl Iterator<Item = Stmt> + '_ {
-        self.syntax.children().filter_map(Stmt::cast)
-    }
-
-    pub fn r_brace(&self) -> Option<SyntaxToken<KorLanguage>> {
-        self.syntax.children_with_tokens().filter_map(|element| element.into_token()).find(|token| matches!(token.kind(), SyntaxKind::RBrace))
     }
 
 }

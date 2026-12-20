@@ -200,6 +200,7 @@ pub fn check_module_with_imports(
         external_private_fields: BTreeSet::new(),
         external_private_methods: BTreeSet::new(),
         in_raw_context: false,
+        in_destroy_contract: false,
         externs: BTreeMap::new(),
         type_aliases,
         module_type_aliases: BTreeMap::new(),
@@ -249,6 +250,20 @@ pub fn check_module_with_imports(
             let info = function_info(method, &owner_generics, &method_ctx);
             checker.methods.insert((item.name, method.name), info);
         }
+    }
+    let destroy_methods = hir
+        .types
+        .iter()
+        .filter_map(|(_, decl)| {
+            let destroy_id = decl.destroy?;
+            let function = hir.functions.get(destroy_id)?;
+            Some((decl.name, function.name))
+        })
+        .collect::<Vec<_>>();
+    for (owner, name) in destroy_methods {
+        checker
+            .methods
+            .insert((owner, name), destroy_contract_info(interner));
     }
     checker.check_conformances(item_tree);
     let function_snapshot = hir
@@ -304,6 +319,27 @@ pub fn check_module_with_imports(
         },
         checker.diagnostics,
     )
+}
+
+fn destroy_contract_info(interner: &Interner) -> FunctionInfo {
+    let forbidden = ["Alloc.Heap", "Unbounded", "Blocking", "Suspend", "Spawn"]
+        .into_iter()
+        .map(|name| interner.intern(name))
+        .collect::<BTreeSet<_>>();
+    FunctionInfo {
+        is_raw: false,
+        is_extern: false,
+        params: Vec::new(),
+        param_modes: Vec::new(),
+        ret: Ty::Void,
+        allowed: BTreeSet::new(),
+        forbidden,
+        error_effects: Vec::new(),
+        error_symbols: BTreeSet::new(),
+        profiles: ProfileSet::default(),
+        receiver_mode: Some(ReceiverMode::Inout),
+        generic_params: Vec::new(),
+    }
 }
 
 fn is_c_abi_ty(ty: &Ty) -> bool {
@@ -381,6 +417,8 @@ struct Checker<'a> {
     external_private_fields: BTreeSet<(SymId, SymId)>,
     external_private_methods: BTreeSet<(SymId, SymId)>,
     in_raw_context: bool,
+    /// True while checking the body of a `destroy` block.
+    in_destroy_contract: bool,
     externs: BTreeMap<SymId, TypedExtern>,
     type_aliases: BTreeMap<SymId, Ty>,
     module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
@@ -518,6 +556,21 @@ impl Checker<'_> {
         self.loop_depth = 0;
         self.observed_errors.clear();
         self.in_raw_context = info.is_raw;
+        self.in_destroy_contract = function.is_destroy;
+        if function.is_destroy
+            && let Some(owner) = function.owner_type
+            && let Some(type_id) = self.type_ids.get(&owner).copied()
+            && self
+                .types
+                .get(type_id)
+                .is_some_and(|type_info| type_info.kind == kor_hir::TypeDeclKind::Struct)
+        {
+            self.error(
+                DiagCode::DestroyOnValueStruct,
+                function.span,
+                "a value struct cannot declare a destroy block",
+            );
+        }
 
         if self.allowed.intersection(&self.forbidden).next().is_some() {
             self.error(

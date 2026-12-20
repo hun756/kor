@@ -131,6 +131,12 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Ident if self.current().text == "pure" => {
+                self.parse_function_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
+                self.builder.finish_node();
+            }
             _ => {
                 self.error_here(DiagCode::MalformedAttribute, "expected an attributed item");
                 self.builder
@@ -417,11 +423,14 @@ impl Parser<'_> {
         while matches!(
             self.peek(),
             SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
-        ) {
+        ) || self.at_soft_pure()
+        {
             if self.peek() == SyntaxKind::Inout
                 && self.peek_significant(1) == Some(SyntaxKind::LParen)
             {
                 self.parse_field_proj();
+            } else if self.at_soft_pure() {
+                self.bump_as(SyntaxKind::Pure);
             } else {
                 self.bump();
             }
@@ -618,7 +627,12 @@ impl Parser<'_> {
                 break;
             }
             let before = self.position;
-            if self.body_item_is_func() {
+            if self.peek() == SyntaxKind::Ident
+                && self.current().text == "destroy"
+                && self.peek_significant(1) == Some(SyntaxKind::LBrace)
+            {
+                self.parse_destroy_decl();
+            } else if self.body_item_is_func() {
                 self.function_decl();
             } else {
                 self.parse_field_decl();
@@ -681,6 +695,9 @@ impl Parser<'_> {
                         }
                     }
                 }
+                SyntaxKind::Ident if token.text == "pure" => {
+                    position += 1;
+                }
                 SyntaxKind::Func => return true,
                 _ => return false,
             }
@@ -708,6 +725,18 @@ impl Parser<'_> {
         }
         self.finish_statement();
         self.builder.finish_node();
+    }
+
+    fn parse_destroy_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::DestroyDecl.into());
+        self.bump_as(SyntaxKind::Destroy);
+        self.consume_trivia();
+        self.parse_block();
+        self.builder.finish_node();
+    }
+
+    fn at_soft_pure(&self) -> bool {
+        self.peek() == SyntaxKind::Ident && self.current().text == "pure"
     }
 
     fn parse_attributes(&mut self) {
@@ -823,11 +852,14 @@ impl Parser<'_> {
         while matches!(
             self.peek(),
             SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
-        ) {
+        ) || self.at_soft_pure()
+        {
             if self.peek() == SyntaxKind::Inout
                 && self.peek_significant(1) == Some(SyntaxKind::LParen)
             {
                 self.parse_field_proj();
+            } else if self.at_soft_pure() {
+                self.bump_as(SyntaxKind::Pure);
             } else {
                 self.bump();
             }

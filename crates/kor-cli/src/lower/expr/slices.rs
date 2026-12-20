@@ -231,20 +231,13 @@ pub(super) fn lower_index_ptr(
 ) -> Result<(KirValId, MonoTy), LowerError> {
     let base_ty = lowerer.expr_ty(base);
     let usize_ty = lowerer.builder.ty(KirType::Usize);
-    if let MonoTy::Ptr {
-        inner, mutable, ..
-    } = &base_ty
-    {
+    if let MonoTy::Ptr { inner, mutable, .. } = &base_ty {
         let elem_ty = (**inner).clone();
         let mutable = *mutable;
         let base_ptr = lower_expr(lowerer, base)?;
         let index_value = lower_expr(lowerer, index)?;
-        let elem_kir = kir_field_from_mono(
-            &mut lowerer.builder,
-            lowerer.arena,
-            lowerer.mono,
-            &elem_ty,
-        )?;
+        let elem_kir =
+            kir_field_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &elem_ty)?;
         let ptr_ty = lowerer.builder.ty(KirType::Ptr {
             pointee: elem_kir,
             mutable,
@@ -375,7 +368,11 @@ pub(crate) fn lower_index(
         MonoTy::Array { elem, .. }
         | MonoTy::Slice { elem, .. }
         | MonoTy::Ptr { inner: elem, .. } => *elem,
-        _ => return Err(LowerError::new("indexed value is not an array, slice or pointer")),
+        _ => {
+            return Err(LowerError::new(
+                "indexed value is not an array, slice or pointer",
+            ));
+        }
     };
     let (ptr, _) = lower_index_ptr(lowerer, base, index)?;
     load(lowerer, ptr, elem_ty)

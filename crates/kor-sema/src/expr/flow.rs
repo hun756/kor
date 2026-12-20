@@ -53,6 +53,14 @@ impl Checker<'_> {
             );
         }
         let err_ty = self.check_expr(value, None, locals);
+        if self.in_destroy_contract {
+            self.error(
+                DiagCode::EffectPropertyForbidden,
+                span,
+                "throw is forbidden in destroy; the contract is `! never`",
+            );
+            return Ty::Never;
+        }
         match err_ty {
             Ty::Enum(id) => {
                 if !self.error_effects.contains(&id) {

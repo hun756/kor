@@ -76,9 +76,7 @@ impl Checker<'_> {
             return ty;
         }
         let lhs_ty = self.check_expr(lhs, None, locals);
-        if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-            && matches!(lhs_ty, Ty::Ptr { .. })
-        {
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub) && matches!(lhs_ty, Ty::Ptr { .. }) {
             return self.check_pointer_arith(lhs_ty, rhs, span, locals);
         }
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
@@ -93,7 +91,9 @@ impl Checker<'_> {
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
         let Ty::Ptr {
-            inner, mutable, many,
+            inner,
+            mutable,
+            many,
         } = lhs_ty
         else {
             return Ty::Error;
@@ -137,8 +137,7 @@ impl Checker<'_> {
     }
 
     fn pointer_index_place(&self, expr: HirExprId) -> bool {
-        let Some(HirExprKind::Index { base, .. }) =
-            self.hir.exprs.get(expr).map(|node| &node.kind)
+        let Some(HirExprKind::Index { base, .. }) = self.hir.exprs.get(expr).map(|node| &node.kind)
         else {
             return false;
         };
@@ -177,9 +176,7 @@ impl Checker<'_> {
                 }
                 false
             }
-            Some(HirExprKind::FieldAccess { base, .. }) => {
-                self.pointer_write_violation(base, span)
-            }
+            Some(HirExprKind::FieldAccess { base, .. }) => self.pointer_write_violation(base, span),
             _ => false,
         }
     }

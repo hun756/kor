@@ -63,6 +63,17 @@ impl Parser<'_> {
         }
     }
 
+    /// Emits the current token under a contextual keyword kind while keeping
+    /// its source text intact (lossless CST).
+    fn bump_as(&mut self, kind: SyntaxKind) {
+        let token = &self.tokens[self.position];
+        if token.kind != SyntaxKind::Eof {
+            let text = token.text;
+            self.builder.token(kind.into(), text);
+            self.position += 1;
+        }
+    }
+
     fn consume_trivia(&mut self) {
         while self.peek().is_trivia() {
             self.bump();

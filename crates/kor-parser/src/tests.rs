@@ -1493,6 +1493,20 @@ fn lossless_cst_over_every_unary_bang_form() {
 }
 
 #[test]
+fn destroy_blocks_and_pure_functions_parse_losslessly() {
+    let source = "export class Lease {\n    export id: i32\n    destroy {\n        noteRelease(this.id)\n    }\n}\npure func noteRelease(id: i32) {}\nexport pure func dropLocal(move x: i32): i32 => x\n";
+    let mut diagnostics = DiagnosticBag::default();
+    let root = parse(source, FileId(0), &mut diagnostics);
+    assert!(!diagnostics.has_errors(), "{:?}", diagnostics.items());
+    assert_eq!(root.to_string(), source);
+    let source_file = ast::SourceFile::cast(root).unwrap();
+    let decl = source_file.items().next().unwrap().class_decl().unwrap();
+    assert_eq!(decl.destroy_decls().count(), 1);
+    assert!(source_file.items().nth(1).unwrap().func_decl().is_some());
+    assert!(source_file.items().nth(2).unwrap().func_decl().is_some());
+}
+
+#[test]
 fn multi_pointer_and_optional_pointer_suffixes_parse_losslessly() {
     let source = "func f(a: u8[*], b: u8 ro[*], c: u8[*]?, d: u8*?, e: u8 ro*) {}\n";
     let mut diagnostics = DiagnosticBag::default();

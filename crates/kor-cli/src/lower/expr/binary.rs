@@ -189,7 +189,9 @@ fn lower_lifted_scalar(
         }
         HirExprKind::Index { base, index } => {
             if let MonoTy::Ptr {
-                inner: elem, mutable, ..
+                inner: elem,
+                mutable,
+                ..
             } = lowerer.expr_ty(*base)
             {
                 let element = (*elem).clone();
@@ -311,7 +313,9 @@ fn lower_pointer_arith(
     expr: HirExprId,
 ) -> Result<KirValId, LowerError> {
     let MonoTy::Ptr { inner, .. } = lowerer.expr_ty(lhs) else {
-        return Err(LowerError::new("pointer arithmetic requires a pointer base"));
+        return Err(LowerError::new(
+            "pointer arithmetic requires a pointer base",
+        ));
     };
     let base_ptr = lower_expr(lowerer, lhs)?;
     let index = lower_expr(lowerer, rhs)?;

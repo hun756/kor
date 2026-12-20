@@ -44,6 +44,12 @@ impl Parser<'_> {
             | SyntaxKind::Move
             | SyntaxKind::Raw
             | SyntaxKind::Static => self.function_decl(),
+            SyntaxKind::Ident
+                if self.current().text == "pure"
+                    && self.peek_significant(1) == Some(SyntaxKind::Func) =>
+            {
+                self.function_decl();
+            }
             SyntaxKind::Unit | SyntaxKind::Affine => self.attributed_item(),
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
                 if self.peek_significant(1) == Some(SyntaxKind::Raw)

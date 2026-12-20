@@ -69,6 +69,7 @@ impl HirLowerer<'_> {
             .map(|field| self.lower_field_decl(&field))
             .collect::<Vec<_>>();
         let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
+        let destroy = self.lower_destroy_decl(decl.destroy_decls().next(), name, module_profiles);
         let summary = TypeDeclSummary {
             name,
             kind: TypeDeclKind::Struct,
@@ -87,6 +88,7 @@ impl HirLowerer<'_> {
             conforms_to,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
             methods: methods.into_iter().map(|(_, id)| id).collect(),
+            destroy,
             span,
         });
         summary
@@ -109,6 +111,7 @@ impl HirLowerer<'_> {
             .map(|field| self.lower_field_decl(&field))
             .collect::<Vec<_>>();
         let methods = self.lower_methods(decl.func_decls(), name, module_profiles);
+        let destroy = self.lower_destroy_decl(decl.destroy_decls().next(), name, module_profiles);
         let summary = TypeDeclSummary {
             name,
             kind,
@@ -127,6 +130,7 @@ impl HirLowerer<'_> {
             conforms_to,
             fields: fields.into_iter().map(|(_, field)| field).collect(),
             methods: methods.into_iter().map(|(_, id)| id).collect(),
+            destroy,
             span,
         });
         summary
@@ -147,6 +151,33 @@ impl HirLowerer<'_> {
                 (summary, id)
             })
             .collect()
+    }
+
+    fn lower_destroy_decl(
+        &mut self,
+        decl: Option<ast::DestroyDecl>,
+        owner: SymId,
+        module_profiles: ProfileSet,
+    ) -> Option<HirFuncId> {
+        let decl = decl?;
+        let span = span_of(decl.syntax());
+        let body = self.block_or_empty(decl.body(), span);
+        let name = self.interner.intern("destroy");
+        Some(self.module.functions.alloc(HirFunc {
+            name,
+            generic_params: Vec::new(),
+            params: Vec::new(),
+            ret_ty: None,
+            effects: crate::item::EffectRowSummary::default(),
+            is_raw: false,
+            is_destroy: true,
+            visibility: Visibility::Private,
+            profiles: module_profiles,
+            owner_type: Some(owner),
+            receiver_mode: Some(ReceiverMode::Inout),
+            body,
+            span,
+        }))
     }
 
     fn receiver_mode_of(&self, func: &ast::FuncDecl) -> ReceiverMode {
@@ -487,6 +518,7 @@ impl HirLowerer<'_> {
             ret_ty,
             effects,
             is_raw,
+            is_destroy: false,
             visibility,
             profiles,
             owner_type,
