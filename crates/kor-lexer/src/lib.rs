@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn lexes_attributes_and_longest_match_operators() {
         assert_eq!(
-            significant_kinds("@profile(.native | .gpu) => x +% y .* z?.q"),
+            significant_kinds("@layout(.native | .gpu) => x +% y .* z?.q"),
             vec![
                 SyntaxKind::At,
                 SyntaxKind::Ident,
