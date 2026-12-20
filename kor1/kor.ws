@@ -13,8 +13,8 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer sys {
-        modules = ["sys.rt", "sys.pal", "sys.fs", "sys.backend", "sys.sync", "sys.simd", "rt.context", "rt.panic", "rt.start"]
-        allow = []
+        modules = ["sys.rt", "sys.pal", "sys.pal.contract", "sys.fs", "sys.backend", "sys.sync", "sys.simd", "rt.context", "rt.panic", "rt.start"]
+        allow = ["core"]
     }
     layer std {
         modules = ["std.list", "std.str", "std.interner", "std.map", "std.fmt", "std.text", "std.string", "std.json", "std.sim", "std.path", "std.fs", "std.time", "std.arena", "std.context", "std.alloc", "std.list_sort", "std.slice", "std.deque", "std.flat_map", "std.frozen_map", "std.slot_map", "std.hash.blake3"]
@@ -57,7 +57,7 @@ workspace "kor1" {
         ceilings = ["-Io", "-Fs"]
     }
     layer app {
-        modules = ["app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "bind.kabi", "bind.emit", "bind.run", "app.loader", "app.loader_db", "app.loader_emit", "app.loader_pkg", "app.loader_cache", "app.loader_extra", "app.loader_top", "app.selftest_core", "app.selftest_misc"]
+        modules = ["app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "app.fs_walk", "bind.kabi", "bind.emit", "bind.run", "app.loader", "app.loader_db", "app.loader_emit", "app.loader_pkg", "app.loader_cache", "app.loader_extra", "app.loader_top", "app.selftest_core", "app.selftest_misc"]
         allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {
