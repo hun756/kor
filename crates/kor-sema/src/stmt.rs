@@ -17,6 +17,8 @@ impl Checker<'_> {
         expected: Option<Ty>,
         locals: &mut BTreeMap<SymId, LocalInfo>,
     ) -> Ty {
+        let errdefer_snapshot = self.errdefer_consumed.clone();
+        let defer_used_snapshot = self.defer_used.clone();
         let mut last = Ty::Void;
         let hir = self.hir;
         for stmt_id in &block.stmts {
@@ -25,6 +27,8 @@ impl Checker<'_> {
             };
             last = self.check_stmt(stmt, expected.clone(), locals);
         }
+        self.errdefer_consumed = errdefer_snapshot;
+        self.defer_used = defer_used_snapshot;
         last
     }
 
@@ -236,9 +240,18 @@ impl Checker<'_> {
             }
             HirStmtKind::Defer { kind, body, span } => {
                 let mut defer_locals = locals.clone();
+                let saved_refs = std::mem::take(&mut self.defer_referenced);
                 self.defer_depth += 1;
                 let _ = self.check_expr(*body, None, &mut defer_locals);
                 self.defer_depth -= 1;
+                let referenced = std::mem::replace(&mut self.defer_referenced, saved_refs);
+                for name in &referenced {
+                    if locals.get(name).is_some_and(|local| {
+                        self.is_linear_ty(&local.ty) || self.is_move_only_ty(&local.ty)
+                    }) {
+                        self.defer_used.insert(*name);
+                    }
+                }
                 for (name, local) in locals.iter() {
                     if !self.is_linear_ty(&local.ty) {
                         continue;

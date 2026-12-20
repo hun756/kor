@@ -40,6 +40,11 @@ impl Checker<'_> {
                     Ty::Error
                 }
                 Some(local) => {
+                    if self.defer_depth > 0
+                        && (self.is_linear_ty(&local.ty) || self.is_move_only_ty(&local.ty))
+                    {
+                        self.defer_referenced.insert(name);
+                    }
                     if let Some(crate::ownership::SliceProvenance::Local(owners)) =
                         &local.provenance
                     {

@@ -183,6 +183,8 @@ pub fn check_module_with_imports(
         defer_depth: 0,
         defer_consumed: BTreeSet::new(),
         errdefer_consumed: BTreeSet::new(),
+        defer_used: BTreeSet::new(),
+        defer_referenced: BTreeSet::new(),
         pointer_consumed: BTreeSet::new(),
         try_depth: 0,
         catch_depth: 0,
@@ -359,6 +361,10 @@ struct Checker<'a> {
     defer_depth: usize,
     defer_consumed: BTreeSet<SymId>,
     errdefer_consumed: BTreeSet<SymId>,
+    /// Linear bindings referenced by a defer/errdefer live in the current scope.
+    defer_used: BTreeSet<SymId>,
+    /// Bindings observed inside the defer body currently being checked.
+    defer_referenced: BTreeSet<SymId>,
     /// Local roots whose pointee slot was consumed by `readMove`/`dropInPlace`.
     pointer_consumed: BTreeSet<SymId>,
     try_depth: usize,
@@ -504,6 +510,8 @@ impl Checker<'_> {
         self.defer_depth = 0;
         self.defer_consumed.clear();
         self.errdefer_consumed.clear();
+        self.defer_used.clear();
+        self.defer_referenced.clear();
         self.pointer_consumed.clear();
         self.try_depth = 0;
         self.catch_depth = 0;

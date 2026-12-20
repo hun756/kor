@@ -162,15 +162,17 @@ impl Checker<'_> {
         {
             if self.defer_consumed.contains(&path.root)
                 || self.errdefer_consumed.contains(&path.root)
+                || self.defer_used.contains(&path.root)
             {
                 self.error(
                     DiagCode::UseAfterMove,
                     span,
                     format!(
-                        "linear value `{}` is already scheduled for deferred cleanup",
+                        "linear value `{}` is already referenced by a live defer/errdefer",
                         self.resolve(path.root)
                     ),
                 );
+                local.state = OwnershipState::Moved(span);
                 return;
             }
             if let Some(PlaceSegment::Field(field)) = path.segments.first() {
