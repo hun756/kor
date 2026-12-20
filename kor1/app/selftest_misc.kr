@@ -42,6 +42,15 @@ import syntax.ast {
 import hir.types { HirItem, HirModule }
 import hir.lower { lowerToHir }
 import ws.manifest { parseWorkspace }
+import ws.pkg {
+    PKG_CONTRACT_RUNTIME_HOSTED,
+    PKG_CONTRACT_RUNTIME_NONE,
+    PKG_CONTRACT_RUNTIME_UNSET,
+    PKG_CONTRACT_TRAP_ABORT,
+    PKG_CONTRACT_TRAP_HOOK,
+    PKG_CONTRACT_TRAP_UNSET,
+    parsePackage
+}
 import sema.diag {
     DiagSpan,
     lineColOf,
@@ -69,6 +78,7 @@ import lsp.json {
 }
 import fmt.format { formatSource }
 import query.db { QueryDb }
+import query.cache { kriPalIfaceHash }
 import app.selftest_core {
     checkSema,
     checkSemaBodies,
@@ -301,6 +311,162 @@ export func checkWorkspaceManifest(): i32 uses { Alloc.Heap } {
     }
     if manifest.errorCount != 0 {
         return 4
+    }
+    return 0
+}
+
+export func checkPkgContract(): i32 uses { Alloc.Heap } {
+    let interner = Interner.new()
+    defer {
+        (move interner).free()
+    }
+    // Legacy manifest without [contract]: all existing fields still parse.
+    const legacy = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.kr\"\n\n[dependencies]\nutil = { path = \"../util\", ceilings = [\"-Blocking\", \"-Io\"] }\n"
+    const lm = parsePackage(legacy, inout interner)
+    defer {
+        (move lm).free()
+    }
+    if lm.errorCount != 0 {
+        return 1
+    }
+    if !strEq(interner.resolve(lm.nameSym), "demo") || !strEq(interner.resolve(lm.versionSym), "0.1.0") || !strEq(interner.resolve(lm.editionSym), "2026") || !strEq(interner.resolve(lm.entrySym), "main.kr") {
+        return 2
+    }
+    if lm.deps.len() != 1 || lm.ceilSyms.len() != 2 {
+        return 3
+    }
+    if !strEq(interner.resolve(lm.deps.asSlice()[0].nameSym), "util") || !strEq(interner.resolve(lm.deps.asSlice()[0].pathSym), "../util") {
+        return 4
+    }
+    if lm.deps.asSlice()[0].ceilCount != 2 || !strEq(interner.resolve(lm.ceilSyms.asSlice()[0]), "-Blocking") || !strEq(interner.resolve(lm.ceilSyms.asSlice()[1]), "-Io") {
+        return 5
+    }
+    if lm.contractRuntime != PKG_CONTRACT_RUNTIME_UNSET || lm.contractTrap != PKG_CONTRACT_TRAP_UNSET || lm.contractForbids.len() != 0 || lm.contractRequires.len() != 0 {
+        return 6
+    }
+    // Full contract with comments, unknown key, and a section after it.
+    const full = "[package]\nname = \"app\"\nversion = \"0.2.1\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n\n[contract]\n# deterministic trap policy\nruntime = \"none\" # no host runtime\ntrap = \"hook\"\nforbids = [\"Blocking\", \"Unbounded\", \"Foreign\"]\nrequires = [\"simd128\"]\nunknownKey = { ignored = true }\n\n[dependencies]\nutil = { path = \"../util\", ceilings = [\"-Io\"] }\n"
+    const fm = parsePackage(full, inout interner)
+    defer {
+        (move fm).free()
+    }
+    if fm.errorCount != 0 {
+        return 7
+    }
+    if fm.contractRuntime != PKG_CONTRACT_RUNTIME_NONE || fm.contractTrap != PKG_CONTRACT_TRAP_HOOK {
+        return 8
+    }
+    if fm.contractForbids.len() != 3 || !strEq(interner.resolve(fm.contractForbids.asSlice()[0]), "Blocking") || !strEq(interner.resolve(fm.contractForbids.asSlice()[1]), "Unbounded") || !strEq(interner.resolve(fm.contractForbids.asSlice()[2]), "Foreign") {
+        return 9
+    }
+    if fm.contractRequires.len() != 1 || !strEq(interner.resolve(fm.contractRequires.asSlice()[0]), "simd128") {
+        return 10
+    }
+    if fm.deps.len() != 1 || fm.ceilSyms.len() != 1 || !strEq(interner.resolve(fm.nameSym), "app") {
+        return 11
+    }
+    // Hosted/abort variant with [contract] before [package].
+    const hosted = "[contract]\nruntime = \"hosted\"\ntrap = \"abort\"\nforbids = []\n\n[package]\nname = \"svc\"\nversion = \"1.0.0\"\nedition = \"2026\"\nentry = \"main.kr\"\n"
+    const hm = parsePackage(hosted, inout interner)
+    defer {
+        (move hm).free()
+    }
+    if hm.errorCount != 0 || hm.contractRuntime != PKG_CONTRACT_RUNTIME_HOSTED || hm.contractTrap != PKG_CONTRACT_TRAP_ABORT {
+        return 12
+    }
+    if hm.contractForbids.len() != 0 || !strEq(interner.resolve(hm.nameSym), "svc") {
+        return 13
+    }
+    // Invalid enum values, list element, and missing array all add one error.
+    const bad = "[contract]\nruntime = \"freestanding\"\ntrap = \"panic\"\nforbids = [\"Blocking\", 7]\nrequires = \"simd128\"\n"
+    const bm = parsePackage(bad, inout interner)
+    defer {
+        (move bm).free()
+    }
+    if bm.errorCount != 4 {
+        return 14
+    }
+    if bm.contractRuntime != PKG_CONTRACT_RUNTIME_UNSET || bm.contractTrap != PKG_CONTRACT_TRAP_UNSET {
+        return 15
+    }
+    return 0
+}
+
+// Reads one shipping PAL source through the real filesystem so the lock test
+// covers the four target modules, not just synthetic snippets. Returns 0 when
+// the file cannot be read or is empty.
+func palIfaceFileHash(dir: Str, leaf: Str): u64 uses { Alloc.Heap, Fs.Read } {
+    let path = StrBuf.new()
+    defer {
+        (move path).free()
+    }
+    path.writeBytes(dir)
+    path.writeBytes("/")
+    path.writeBytes(leaf)
+    const buf = readFile(path.asStr()) catch ByteBuf.withLen(0)
+    defer {
+        (move buf).free()
+    }
+    const src = buf.asSlice()
+    if src.len == 0 {
+        return 0
+    }
+    return kriPalIfaceHash(src)
+}
+
+// v0.2.1: first working test of the PAL export-signature lock. The target
+// PALs declare the same exports as canonical `sys.pal` in different order,
+// with different bodies/private items; only export signatures may compare.
+export func checkPalIfaceHash(): i32 uses { Alloc.Heap, Fs.Read } {
+    const canonical = "module sys.pal\nexport type Str = u8[]\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { return null }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 0 }\n"
+    const windows = "module sys.pal\n// windows target\nprivate meta const WIDE_STACK_CAP: usize = 4096\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { let n = out.len; return n }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { let p = ptr }\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { const k = bytes + align; return null }\nexport type Str = u8[]\n"
+    const linux = "module sys.pal\n// linux target\nexport type Str = u8[]\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 1 }\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { return null }\n"
+    const wasm = "module sys.pal\n// wasm target\nprivate meta const PAGE_SIZE: usize = 65536\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { return null }\nexport type Str = u8[]\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 2 }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\n"
+    const altered = "module sys.pal\nexport type Str = u8[]\nexport func alloc(bytes: u64, align: usize): u8*? uses { Alloc.Heap } { return null }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 0 }\n"
+    const wrongModule = "module sys.pal_windows\nexport type Str = u8[]\nexport func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } { return null }\nexport pure func dealloc(ptr: u8*, bytes: usize, align: usize) { }\nexport func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } { return 0 }\n"
+    const hc = kriPalIfaceHash(canonical)
+    if hc == 0 {
+        return 1
+    }
+    const hw = kriPalIfaceHash(windows)
+    if hc != hw {
+        return 2
+    }
+    const hl = kriPalIfaceHash(linux)
+    if hc != hl {
+        return 3
+    }
+    const hwa = kriPalIfaceHash(wasm)
+    if hc != hwa {
+        return 4
+    }
+    const ha = kriPalIfaceHash(altered)
+    if hc == ha {
+        return 5
+    }
+    const hwm = kriPalIfaceHash(wrongModule)
+    if hc == hwm {
+        return 6
+    }
+    let palDir = "kor1/sys"
+    if !isDir(palDir) {
+        palDir = "../../kor1/sys"
+    }
+    const hPal = palIfaceFileHash(palDir, "pal.kr")
+    if hPal == 0 {
+        return 7
+    }
+    const hWin = palIfaceFileHash(palDir, "pal_windows.kr")
+    if hPal != hWin {
+        return 8
+    }
+    const hLin = palIfaceFileHash(palDir, "pal_linux.kr")
+    if hPal != hLin {
+        return 9
+    }
+    const hWasm = palIfaceFileHash(palDir, "pal_wasm.kr")
+    if hPal != hWasm {
+        return 10
     }
     return 0
 }
@@ -886,6 +1052,12 @@ export func selftest(): i32 uses { Alloc.Heap, Fs.Read, Fs.Write, Io.Console, Sp
     }
     if checkWorkspaceManifest() != 0 {
         return 80
+    }
+    if checkPkgContract() != 0 {
+        return 81
+    }
+    if checkPalIfaceHash() != 0 {
+        return 82
     }
     if checkRecovery() != 0 {
         return 85
