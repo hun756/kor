@@ -44,6 +44,68 @@ import std.str { Str, strEq, startsWith }
 import std.list { List }
 import ws.manifest { WsManifest }
 import sema.check_impl { genOwnerModOf, substGenDefaultTy, resolveFxSymMask }
+import sema.assoc { AssocMask, resolveProjection }
+
+func findFxGenericContext(
+    prog: SemaProgram,
+    ownerStart: usize,
+    ownerCount: usize,
+    itemStart: usize,
+    itemCount: usize
+): u32 {
+    const items = prog.items.asSlice()
+    if itemCount > 0 {
+        for i in 0..items.len {
+            const it = items[i]
+            if it.genericStart == itemStart && it.genericCount == itemCount {
+                return i.toU32()
+            }
+        }
+    }
+    if ownerCount > 0 {
+        for i in 0..items.len {
+            const it = items[i]
+            if it.genericStart == ownerStart && it.genericCount == ownerCount {
+                return i.toU32()
+            }
+        }
+    }
+    return NONE_ITEM
+}
+
+func resolveFnFxAtom(
+    inout interner: Interner,
+    prog: SemaProgram,
+    firstSym: u32,
+    secondSym: u32,
+    ownerStart: usize,
+    ownerCount: usize,
+    itemStart: usize,
+    itemCount: usize
+): AssocMask {
+    if firstSym == 0 {
+        return AssocMask { eff: 0, propBits: 0, found: false }
+    }
+    if secondSym != 0 {
+        const ctx = findFxGenericContext(prog, ownerStart, ownerCount, itemStart, itemCount)
+        if ctx == NONE_ITEM {
+            return AssocMask { eff: 0, propBits: 0, found: false }
+        }
+        return resolveProjection(inout interner, prog, ctx, firstSym, secondSym)
+    }
+    const mask = resolveFxSymMask(
+        prog,
+        firstSym,
+        ownerStart,
+        ownerCount,
+        itemStart,
+        itemCount
+    )
+    if mask != 0 {
+        return AssocMask { eff: mask, propBits: 0, found: true }
+    }
+    return AssocMask { eff: 0, propBits: 0, found: false }
+}
 
 export func resolveTypeRefSpec(
     inout prog: SemaProgram,
@@ -154,18 +216,41 @@ export func resolveTypeRefSpec(
             }
         }
         let usesMask: u64 = spec.fnUsesMask
-        if spec.fnUsesSym != 0 {
-            usesMask = usesMask | resolveFxSymMask(
-                prog,
-                spec.fnUsesSym,
-                ownerGenericStart,
-                ownerGenericCount,
-                itemGenericStart,
-                itemGenericCount
-            )
+        for ui in 0..spec.fnUsesSymCount {
+            const sIdx = spec.fnUsesSymStart + ui
+            if sIdx < prog.fnFxSymA.len() && sIdx < prog.fnFxSymB.len() {
+                const rU = resolveFnFxAtom(
+                    inout interner,
+                    prog,
+                    prog.fnFxSymA.asSlice()[sIdx],
+                    prog.fnFxSymB.asSlice()[sIdx],
+                    ownerGenericStart,
+                    ownerGenericCount,
+                    itemGenericStart,
+                    itemGenericCount
+                )
+                usesMask = usesMask | rU.eff
+            }
         }
         let forbMask: u64 = spec.fnForbidsMask
         let forbProp: u32 = spec.fnForbidsProp
+        for fi in 0..spec.fnForbidsSymCount {
+            const fIdx = spec.fnForbidsSymStart + fi
+            if fIdx < prog.fnFxSymA.len() && fIdx < prog.fnFxSymB.len() {
+                const rF = resolveFnFxAtom(
+                    inout interner,
+                    prog,
+                    prog.fnFxSymA.asSlice()[fIdx],
+                    prog.fnFxSymB.asSlice()[fIdx],
+                    ownerGenericStart,
+                    ownerGenericCount,
+                    itemGenericStart,
+                    itemGenericCount
+                )
+                forbMask = forbMask | rF.eff
+                forbProp = forbProp | rF.propBits
+            }
+        }
         return prog.pool.internFnType(
             fargs.asSlice(),
             spec.fnParamModes,
