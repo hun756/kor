@@ -1108,13 +1108,36 @@ fn link_static_archive(
     }
     #[cfg(unix)]
     {
-        let mut command = Command::new("ar");
-        command.arg("rcs").arg(output);
+        // GNU ar's command-line form nests a static archive argument as an
+        // opaque member instead of merging its objects. Use an MRI script so
+        // the runtime shim members are flattened into the output archive.
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let _ = std::fs::remove_file(output);
+        let mut script = String::new();
+        script.push_str("CREATE ");
+        script.push_str(&output.display().to_string());
+        script.push('\n');
         for object in object_files {
-            command.arg(object);
+            script.push_str("ADDMOD ");
+            script.push_str(&object.display().to_string());
+            script.push('\n');
         }
-        command.arg(shim_lib);
-        return command.output();
+        script.push_str("ADDLIB ");
+        script.push_str(&shim_lib.display().to_string());
+        script.push('\n');
+        script.push_str("SAVE\nEND\n");
+        let mut command = Command::new("ar");
+        command
+            .arg("-M")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes())?;
+        }
+        return child.wait_with_output();
     }
     #[allow(unreachable_code)]
     {
