@@ -48,11 +48,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_rt_now_ns", kor_rt_now_ns as *const () as *const u8);
     builder.symbol("kor_rt_wall_ms", kor_rt_wall_ms as *const () as *const u8);
     builder.symbol("kor_rt_sleep_ms", kor_rt_sleep_ms as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_diag_emit",
-        kor_rt_diag_emit as *const () as *const u8,
-    );
-    // Sprint 47: TLS KorContext handler stack + DiagCapture shims.
+    // Sprint 47: TLS KorContext handler stack.
     builder.symbol("kor_rt_ctx_push", kor_rt_ctx_push as *const () as *const u8);
     builder.symbol(
         "kor_rt_ctx_push_ptr",
@@ -60,27 +56,6 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol("kor_rt_ctx_pop", kor_rt_ctx_pop as *const () as *const u8);
     builder.symbol("kor_rt_ctx_cur", kor_rt_ctx_cur as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_ctx_depth",
-        kor_rt_ctx_depth as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_new",
-        kor_rt_diag_capture_new as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_free",
-        kor_rt_diag_capture_free as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_count",
-        kor_rt_diag_capture_count as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_slot",
-        kor_rt_diag_capture_slot as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_dbg_emit", kor_rt_dbg_emit as *const () as *const u8);
     builder.symbol(
         "kor_rt_fs_remove",
         kor_rt_fs_remove as *const () as *const u8,
@@ -115,15 +90,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_rt_write_stdout",
         kor_rt_write_stdout as *const () as *const u8,
     );
-    builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
-    builder.symbol("kor_rt_memmove", kor_rt_memmove as *const () as *const u8);
     builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
     builder.symbol("memmove", libc_memmove as *const () as *const u8);
     builder.symbol("memset", libc_memset as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_write_stderr",
-        kor_rt_write_stderr as *const () as *const u8,
-    );
     builder.symbol(
         "kor_rt_print_i32",
         kor_rt_print_i32 as *const () as *const u8,
@@ -192,25 +161,15 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol("kor_rt_is_dir", kor_rt_is_dir as *const () as *const u8);
     builder.symbol(
-        "kor_rt_stdin_read",
-        kor_rt_stdin_read as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_stdout_write",
-        kor_rt_stdout_write as *const () as *const u8,
-    );
-    builder.symbol(
         "kor_rt_list_kr_files",
         kor_rt_list_kr_files as *const () as *const u8,
     );
-    builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
     builder.symbol(
         "kor_rt_cpu_count",
         kor_rt_cpu_count as *const () as *const u8,
     );
     builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
     builder.symbol("kor_rt_cwd", kor_rt_cwd as *const () as *const u8);
-    builder.symbol("kor_rt_str_dup", kor_rt_str_dup as *const () as *const u8);
     builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
     builder.symbol(
         "__kor_pal_realloc",
@@ -546,19 +505,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     Ok(JitCompiledModule { module })
 }
 
-/// Monotonic milliseconds since process start (Sprint 39 Faz 0.2
-/// phase timing). Pure: no effect, safe under any layer ceiling.
-pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
 // Sprint 47: fixed-depth TLS KorContext handler stack. A foreign thread
 // starts at depth 0; overflow and mismatched pops trap deterministically.
 pub(crate) const KOR_CTX_MAX: usize = 32;
-const KOR_CTX_DIAG: u32 = 3;
-const KOR_DIAG_RING: usize = 256;
 
 struct KorCtxStack {
     channels: [u32; KOR_CTX_MAX],
@@ -579,12 +528,6 @@ impl KorCtxStack {
 std::thread_local! {
     static KOR_CTX: std::cell::RefCell<KorCtxStack> =
         const { std::cell::RefCell::new(KorCtxStack::new()) };
-}
-
-#[repr(C)]
-struct KorDiagCapture {
-    slots: [u64; KOR_DIAG_RING],
-    count: u64,
 }
 
 pub(crate) extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
@@ -630,97 +573,6 @@ pub(crate) extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
         }
         0
     })
-}
-
-pub(crate) extern "C" fn kor_rt_ctx_depth() -> u32 {
-    KOR_CTX.with(|cell| cell.borrow().len as u32)
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_new() -> u64 {
-    let state = Box::new(KorDiagCapture {
-        slots: [0u64; KOR_DIAG_RING],
-        count: 0,
-    });
-    Box::into_raw(state) as usize as u64
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_free(handle: u64) {
-    if handle != 0 {
-        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
-        unsafe {
-            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
-        }
-    }
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
-    if handle == 0 {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
-    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
-}
-
-/// Sprint 46: observability ring sink. Zero allocation, fixed-size
-/// static ring of (tag hash, value) slots; writes nothing anywhere
-/// (pure sink) so `diag.warn` is hermetic and inlinable. Returns void.
-/// Sprint 47: when a DiagCapture handler is on the TLS stack, records
-/// route into its ring instead (still zero allocation).
-pub(crate) extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
-    const RING: usize = 256;
-    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    if !tag_ptr.is_null() && tag_len > 0 {
-        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    let bits = val.to_bits() ^ hash;
-    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
-    if cap_obj != 0 {
-        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
-        // object, whose first u64 field is the KorDiagCapture handle.
-        let cap = unsafe { *((cap_obj as usize) as *const u64) };
-        if cap != 0 {
-            // SAFETY: cap is a live KorDiagCapture pointer.
-            unsafe {
-                let state = &mut *((cap as usize) as *mut KorDiagCapture);
-                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
-                state.slots[idx] = bits;
-                state.count += 1;
-            }
-            return;
-        }
-    }
-    if let Ok(mut slots) = SLOTS.lock() {
-        let idx = (hash as usize) & (RING - 1);
-        slots[idx] = bits;
-    }
-}
-
-/// Sprint 46: debug-only stderr line. Emitted calls are stripped at
-/// compile time in release mode (KOR_RELEASE=1); this shim is the
-/// debug-path sink.
-pub(crate) extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
-    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        ""
-    } else {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) })
-            .unwrap_or_default()
-    };
-    eprintln!("[kor-dbg] {msg} {val}");
 }
 
 /// Sprint 45: monotonic nanoseconds since process start.
@@ -1014,23 +866,6 @@ unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
     unsafe { kor_rt_free(ptr, size, align) }
 }
 
-unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
-    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
-}
-
-unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
-    if dst.is_null() || src.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
-    // ptr::copy matches memmove and handles overlap direction-safely.
-    unsafe { std::ptr::copy(src, dst, len) };
-}
-
 unsafe extern "C" fn libc_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if !dst.is_null() && !src.is_null() && len > 0 {
         // SAFETY: the backend emits memcpy only for non-overlapping buffers.
@@ -1067,49 +902,8 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let _ = std::io::Write::flush(&mut stdout);
 }
 
-unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stderr = std::io::stderr().lock();
-    let _ = std::io::Write::write_all(&mut stderr, bytes);
-    let _ = std::io::Write::flush(&mut stderr);
-}
-
 unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
-}
-
-// Sprint 35 stdio shims for the native `kor1 lsp` JSON-RPC loop (JIT
-// copy; the AOT RUNTIME_SHIM further down carries the same pair).
-unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
-    if ptr.is_null() || cap == 0 {
-        return 0;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `cap` bytes.
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    let mut stdin = std::io::stdin().lock();
-    match std::io::Read::read(&mut stdin, buf) {
-        Ok(n) => n as isize,
-        Err(_) => -1,
-    }
-}
-
-unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() {
-        return if len == 0 { 0 } else { -1 };
-    }
-    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stdout = std::io::stdout().lock();
-    match std::io::Write::write_all(&mut stdout, bytes)
-        .and_then(|()| std::io::Write::flush(&mut stdout))
-    {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
 }
 
 // Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
@@ -1410,32 +1204,6 @@ unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, raw.len()) };
     }
     need
-}
-
-// Allocates `max(len + 1, 32)` bytes (matching String's heap layout and
-// `kor_rt_free(ptr, cap, 8)`), copies `src_len` bytes and NUL-terminates.
-// Returns null on allocation failure or null source.
-unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
-    if src_ptr.is_null() && src_len > 0 {
-        return std::ptr::null_mut();
-    }
-    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
-    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: layout has non-zero size and valid alignment.
-    let out = unsafe { std::alloc::alloc(layout) };
-    if out.is_null() {
-        return std::ptr::null_mut();
-    }
-    if src_len > 0 {
-        // SAFETY: src_ptr readable for src_len bytes; out has cap >= src_len+1
-        // bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
-    }
-    // SAFETY: out has cap > src_len bytes.
-    unsafe { *out.add(src_len) = 0 };
-    out
 }
 
 unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
@@ -3744,13 +3512,6 @@ pub unsafe extern "C" fn kor_test_write_stdout(ptr: *const u8, len: usize) {
 }
 
 #[no_mangle]
-pub extern "C" fn kor_rt_now_ms() -> i64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
-#[no_mangle]
 pub extern "C" fn kor_rt_now_ns() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
@@ -3771,8 +3532,6 @@ pub extern "C" fn kor_rt_sleep_ms(ms: u64) {
 }
 
 const KOR_CTX_MAX: usize = 32;
-const KOR_CTX_DIAG: u32 = 3;
-const KOR_DIAG_RING: usize = 256;
 
 struct KorCtxStack {
     channels: [u32; KOR_CTX_MAX],
@@ -3793,12 +3552,6 @@ impl KorCtxStack {
 std::thread_local! {
     static KOR_CTX: std::cell::RefCell<KorCtxStack> =
         const { std::cell::RefCell::new(KorCtxStack::new()) };
-}
-
-#[repr(C)]
-struct KorDiagCapture {
-    slots: [u64; KOR_DIAG_RING],
-    count: u64,
 }
 
 #[no_mangle]
@@ -3848,95 +3601,6 @@ pub extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
         }
         0
     })
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_ctx_depth() -> u32 {
-    KOR_CTX.with(|cell| cell.borrow().len as u32)
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_new() -> u64 {
-    let state = Box::new(KorDiagCapture {
-        slots: [0u64; KOR_DIAG_RING],
-        count: 0,
-    });
-    Box::into_raw(state) as usize as u64
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_free(handle: u64) {
-    if handle != 0 {
-        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
-        unsafe {
-            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
-    if handle == 0 {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
-    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
-    const RING: usize = 256;
-    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    if !tag_ptr.is_null() && tag_len > 0 {
-        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    let bits = val.to_bits() ^ hash;
-    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
-    if cap_obj != 0 {
-        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
-        // object, whose first u64 field is the KorDiagCapture handle.
-        let cap = unsafe { *((cap_obj as usize) as *const u64) };
-        if cap != 0 {
-            // SAFETY: cap is a live KorDiagCapture pointer.
-            unsafe {
-                let state = &mut *((cap as usize) as *mut KorDiagCapture);
-                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
-                state.slots[idx] = bits;
-                state.count += 1;
-            }
-            return;
-        }
-    }
-    if let Ok(mut slots) = SLOTS.lock() {
-        let idx = (hash as usize) & (RING - 1);
-        slots[idx] = bits;
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
-    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        ""
-    } else {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) }).unwrap_or_default()
-    };
-    eprintln!("[kor-dbg] {msg} {val}");
 }
 
 fn kor_fs_err_code(error: &std::io::Error) -> i32 {
@@ -4047,25 +3711,6 @@ pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usiz
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
-    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
-    if dst.is_null() || src.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
-    // ptr::copy matches memmove and handles overlap direction-safely.
-    unsafe { std::ptr::copy(src, dst, len) };
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -4077,45 +3722,8 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(bytes);
-    let _ = stderr.flush();
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
     println!("{value}");
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
-    if ptr.is_null() || cap == 0 {
-        return 0;
-    }
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    let mut stdin = std::io::stdin().lock();
-    match stdin.read(buf) {
-        Ok(n) => n as isize,
-        Err(_) => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() {
-        return if len == 0 { 0 } else { -1 };
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
 }
 
 // Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
@@ -4382,26 +3990,6 @@ pub unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, raw.len()) };
     }
     need
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
-    if src_ptr.is_null() && src_len > 0 {
-        return std::ptr::null_mut();
-    }
-    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
-    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
-        return std::ptr::null_mut();
-    };
-    let out = unsafe { std::alloc::alloc(layout) };
-    if out.is_null() {
-        return std::ptr::null_mut();
-    }
-    if src_len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
-    }
-    unsafe { *out.add(src_len) = 0 };
-    out
 }
 
 #[no_mangle]
