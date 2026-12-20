@@ -1,8 +1,12 @@
 module std.fs
 
-import sys.rt { rtFsRemove, rtFsRename, rtFsListDir }
 import sys.fs { ByteBuf, fileExists, makeDirs, readFile, writeFile }
-import sys.pal { fileSize, listDir as palListDir }
+import sys.pal {
+    fileSize,
+    listDir as palListDir,
+    remove as palRemove,
+    rename as palRename
+}
 import sys.pal.contract { PalErr }
 import std.string { String }
 import std.list { List }
@@ -37,17 +41,14 @@ func errOfCode(code: i64): FsErr {
     return FsErr.IoFailure
 }
 
-func codeOfSysErr(code: i64): i64 {
-    if code == FS_CODE_OK {
-        return FS_CODE_OK
-    }
-    if code == -1 {
+func codeOfPal(e: PalErr): i64 {
+    if e == PalErr.NotFound {
         return FS_CODE_NOT_FOUND
     }
-    if code == -2 {
+    if e == PalErr.PermissionDenied {
         return FS_CODE_PERMISSION
     }
-    if code == -3 {
+    if e == PalErr.AlreadyExists || e == PalErr.BufferTooSmall {
         return FS_CODE_EXISTS
     }
     return FS_CODE_IO
@@ -75,11 +76,11 @@ func throwForSize(size: i64): void ! FsErr {
     }
 }
 
-export func exists(path: str): bool uses { Fs.Read, Fs.Write } {
+export func exists(path: str): bool uses { Fs.Read } {
     return fileExists(path)
 }
 
-export func readText(path: str): String ! FsErr uses { Alloc.Heap, Fs.Read, Fs.Write } {
+export func readText(path: str): String ! FsErr uses { Alloc.Heap, Fs.Read } {
     if !fileExists(path) {
         throw FsErr.NotFound
     }
@@ -107,7 +108,7 @@ export func readText(path: str): String ! FsErr uses { Alloc.Heap, Fs.Read, Fs.W
     return out
 }
 
-export func readBytes(path: str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read, Fs.Write } {
+export func readBytes(path: str): ByteBuf ! FsErr uses { Alloc.Heap, Fs.Read } {
     if !fileExists(path) {
         throw FsErr.NotFound
     }
@@ -145,17 +146,29 @@ export func mkdirAll(path: str): i64 uses { Fs.Read, Fs.Write } {
 }
 
 export func removeFile(path: str): i64 uses { Fs.Read, Fs.Write } {
-    let rc = raw {
-        rtFsRemove(path.ptr, path.len)
+    let failed = false
+    let err: PalErr = PalErr.Io
+    palRemove(path) catch (e) => {
+        failed = true
+        err = e
     }
-    return codeOfSysErr(rc.toI64())
+    if failed {
+        return codeOfPal(err)
+    }
+    return FS_CODE_OK
 }
 
 export func rename(src: str, dst: str): i64 uses { Fs.Read, Fs.Write } {
-    let rc = raw {
-        rtFsRename(src.ptr, src.len, dst.ptr, dst.len)
+    let failed = false
+    let err: PalErr = PalErr.Io
+    palRename(src, dst) catch (e) => {
+        failed = true
+        err = e
     }
-    return codeOfSysErr(rc.toI64())
+    if failed {
+        return codeOfPal(err)
+    }
+    return FS_CODE_OK
 }
 
 export func writeAtomic(path: str, content: str): i64 uses { Alloc.Heap, Fs.Read, Fs.Write } {
@@ -167,15 +180,16 @@ export func writeAtomic(path: str, content: str): i64 uses { Alloc.Heap, Fs.Read
         (move tmp).free()
         return wrc
     }
-    let rc = raw {
-        rtFsRename(tmp.asStr().ptr, tmp.asStr().len, path.ptr, path.len)
+    let failed = false
+    let err: PalErr = PalErr.Io
+    palRename(tmp.asStr(), path) catch (e) => {
+        failed = true
+        err = e
     }
-    if rc != 0 {
-        let _rm = raw {
-            rtFsRemove(tmp.asStr().ptr, tmp.asStr().len)
-        }
+    if failed {
+        palRemove(tmp.asStr()) catch (e) => {}
         (move tmp).free()
-        return codeOfSysErr(rc.toI64())
+        return codeOfPal(err)
     }
     (move tmp).free()
     return FS_CODE_OK

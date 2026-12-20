@@ -1,11 +1,12 @@
 module std.hash.blake3
 
 import std.alloc { trapBounds }
+import sys.simd { Simd }
 
-// Pure KOR BLAKE3-256: 0 extern "C", 0 heap allocation.
-// Compression runs on scalar register locals with the seven official rounds
-// fully unrolled; the tree walk follows the official BLAKE3 chunk/parent
-// structure (chunk size 1024, block 64).
+// Pure KOR BLAKE3-256: 0 FFI, 0 heap allocation. Compression follows the
+// official chunk/parent structure (chunk 1024, block 64): scalar handles
+// partial chunks and arbitrary tree shapes; complete four-chunk subtrees
+// (4096 bytes) compress all four lanes in parallel with Simd<u32, 4>.
 
 export meta const BLAKE3_DIGEST_LEN: usize = 32
 meta const B3_CHUNK_LEN: usize = 1024
@@ -14,6 +15,23 @@ meta const B3_CHUNK_START: u32 = 1
 meta const B3_CHUNK_END: u32 = 2
 meta const B3_PARENT: u32 = 4
 meta const B3_ROOT: u32 = 8
+
+meta const B3_IV0: u32 = 0x6A09E667
+meta const B3_IV1: u32 = 0xBB67AE85
+meta const B3_IV2: u32 = 0x3C6EF372
+meta const B3_IV3: u32 = 0xA54FF53A
+meta const B3_IV4: u32 = 0x510E527F
+meta const B3_IV5: u32 = 0x9B05688C
+meta const B3_IV6: u32 = 0x1F83D9AB
+meta const B3_IV7: u32 = 0x5BE0CD19
+
+// Rotations are right rotations by 16, 12, 8 and 7 bits. The left half of
+// each rotation is a wrapping lane multiply; the right half uses lane shifts
+// because this compiler's Simd operators do not lower "<<" / ">>" yet.
+meta const B3_ROT16_MUL: u32 = 65536
+meta const B3_ROT12_MUL: u32 = 1048576
+meta const B3_ROT8_MUL: u32 = 16777216
+meta const B3_ROT7_MUL: u32 = 33554432
 
 struct Hash8 {
     w0: u32
@@ -26,294 +44,102 @@ struct Hash8 {
     w7: u32
 }
 
-func hashIv(): Hash8 => Hash8 {
-    w0: 0x6A09E667,
-    w1: 0xBB67AE85,
-    w2: 0x3C6EF372,
-    w3: 0xA54FF53A,
-    w4: 0x510E527F,
-    w5: 0x9B05688C,
-    w6: 0x1F83D9AB,
-    w7: 0x5BE0CD19
+struct B3Block {
+    m0: u32
+    m1: u32
+    m2: u32
+    m3: u32
+    m4: u32
+    m5: u32
+    m6: u32
+    m7: u32
+    m8: u32
+    m9: u32
+    m10: u32
+    m11: u32
+    m12: u32
+    m13: u32
+    m14: u32
+    m15: u32
 }
 
-@inline(.always)
-func hashCompressChunk(data: u8[], base: usize, avail: usize, blockLen: u32, cv: Hash8, counter: u64, flags: u32): Hash8 {
-    const p: u8 ro* = raw {
-        data.ptr
-    }
-    let m0: u32 = 0
-    let m1: u32 = 0
-    let m2: u32 = 0
-    let m3: u32 = 0
-    let m4: u32 = 0
-    let m5: u32 = 0
-    let m6: u32 = 0
-    let m7: u32 = 0
-    let m8: u32 = 0
-    let m9: u32 = 0
-    let m10: u32 = 0
-    let m11: u32 = 0
-    let m12: u32 = 0
-    let m13: u32 = 0
-    let m14: u32 = 0
-    let m15: u32 = 0
-    if avail >= 4 {
-        m0 = raw { ptrRead(ptrAdd(p, base + 0)).toU32() } | raw { ptrRead(ptrAdd(p, base + 1)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 2)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 3)).toU32() } << 24
-    } else {
-        if avail > 0 {
-            m0 = m0 | raw { ptrRead(ptrAdd(p, base + 0)).toU32() } << 0
-        }
-        if avail > 1 {
-            m0 = m0 | raw { ptrRead(ptrAdd(p, base + 1)).toU32() } << 8
-        }
-        if avail > 2 {
-            m0 = m0 | raw { ptrRead(ptrAdd(p, base + 2)).toU32() } << 16
-        }
-        if avail > 3 {
-            m0 = m0 | raw { ptrRead(ptrAdd(p, base + 3)).toU32() } << 24
-        }
-    }
-    if avail >= 8 {
-        m1 = raw { ptrRead(ptrAdd(p, base + 4)).toU32() } | raw { ptrRead(ptrAdd(p, base + 5)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 6)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 7)).toU32() } << 24
-    } else {
-        if avail > 4 {
-            m1 = m1 | raw { ptrRead(ptrAdd(p, base + 4)).toU32() } << 0
-        }
-        if avail > 5 {
-            m1 = m1 | raw { ptrRead(ptrAdd(p, base + 5)).toU32() } << 8
-        }
-        if avail > 6 {
-            m1 = m1 | raw { ptrRead(ptrAdd(p, base + 6)).toU32() } << 16
-        }
-        if avail > 7 {
-            m1 = m1 | raw { ptrRead(ptrAdd(p, base + 7)).toU32() } << 24
-        }
-    }
-    if avail >= 12 {
-        m2 = raw { ptrRead(ptrAdd(p, base + 8)).toU32() } | raw { ptrRead(ptrAdd(p, base + 9)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 10)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 11)).toU32() } << 24
-    } else {
-        if avail > 8 {
-            m2 = m2 | raw { ptrRead(ptrAdd(p, base + 8)).toU32() } << 0
-        }
-        if avail > 9 {
-            m2 = m2 | raw { ptrRead(ptrAdd(p, base + 9)).toU32() } << 8
-        }
-        if avail > 10 {
-            m2 = m2 | raw { ptrRead(ptrAdd(p, base + 10)).toU32() } << 16
-        }
-        if avail > 11 {
-            m2 = m2 | raw { ptrRead(ptrAdd(p, base + 11)).toU32() } << 24
-        }
-    }
-    if avail >= 16 {
-        m3 = raw { ptrRead(ptrAdd(p, base + 12)).toU32() } | raw { ptrRead(ptrAdd(p, base + 13)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 14)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 15)).toU32() } << 24
-    } else {
-        if avail > 12 {
-            m3 = m3 | raw { ptrRead(ptrAdd(p, base + 12)).toU32() } << 0
-        }
-        if avail > 13 {
-            m3 = m3 | raw { ptrRead(ptrAdd(p, base + 13)).toU32() } << 8
-        }
-        if avail > 14 {
-            m3 = m3 | raw { ptrRead(ptrAdd(p, base + 14)).toU32() } << 16
-        }
-        if avail > 15 {
-            m3 = m3 | raw { ptrRead(ptrAdd(p, base + 15)).toU32() } << 24
-        }
-    }
-    if avail >= 20 {
-        m4 = raw { ptrRead(ptrAdd(p, base + 16)).toU32() } | raw { ptrRead(ptrAdd(p, base + 17)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 18)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 19)).toU32() } << 24
-    } else {
-        if avail > 16 {
-            m4 = m4 | raw { ptrRead(ptrAdd(p, base + 16)).toU32() } << 0
-        }
-        if avail > 17 {
-            m4 = m4 | raw { ptrRead(ptrAdd(p, base + 17)).toU32() } << 8
-        }
-        if avail > 18 {
-            m4 = m4 | raw { ptrRead(ptrAdd(p, base + 18)).toU32() } << 16
-        }
-        if avail > 19 {
-            m4 = m4 | raw { ptrRead(ptrAdd(p, base + 19)).toU32() } << 24
-        }
-    }
-    if avail >= 24 {
-        m5 = raw { ptrRead(ptrAdd(p, base + 20)).toU32() } | raw { ptrRead(ptrAdd(p, base + 21)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 22)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 23)).toU32() } << 24
-    } else {
-        if avail > 20 {
-            m5 = m5 | raw { ptrRead(ptrAdd(p, base + 20)).toU32() } << 0
-        }
-        if avail > 21 {
-            m5 = m5 | raw { ptrRead(ptrAdd(p, base + 21)).toU32() } << 8
-        }
-        if avail > 22 {
-            m5 = m5 | raw { ptrRead(ptrAdd(p, base + 22)).toU32() } << 16
-        }
-        if avail > 23 {
-            m5 = m5 | raw { ptrRead(ptrAdd(p, base + 23)).toU32() } << 24
-        }
-    }
-    if avail >= 28 {
-        m6 = raw { ptrRead(ptrAdd(p, base + 24)).toU32() } | raw { ptrRead(ptrAdd(p, base + 25)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 26)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 27)).toU32() } << 24
-    } else {
-        if avail > 24 {
-            m6 = m6 | raw { ptrRead(ptrAdd(p, base + 24)).toU32() } << 0
-        }
-        if avail > 25 {
-            m6 = m6 | raw { ptrRead(ptrAdd(p, base + 25)).toU32() } << 8
-        }
-        if avail > 26 {
-            m6 = m6 | raw { ptrRead(ptrAdd(p, base + 26)).toU32() } << 16
-        }
-        if avail > 27 {
-            m6 = m6 | raw { ptrRead(ptrAdd(p, base + 27)).toU32() } << 24
-        }
-    }
-    if avail >= 32 {
-        m7 = raw { ptrRead(ptrAdd(p, base + 28)).toU32() } | raw { ptrRead(ptrAdd(p, base + 29)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 30)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 31)).toU32() } << 24
-    } else {
-        if avail > 28 {
-            m7 = m7 | raw { ptrRead(ptrAdd(p, base + 28)).toU32() } << 0
-        }
-        if avail > 29 {
-            m7 = m7 | raw { ptrRead(ptrAdd(p, base + 29)).toU32() } << 8
-        }
-        if avail > 30 {
-            m7 = m7 | raw { ptrRead(ptrAdd(p, base + 30)).toU32() } << 16
-        }
-        if avail > 31 {
-            m7 = m7 | raw { ptrRead(ptrAdd(p, base + 31)).toU32() } << 24
-        }
-    }
-    if avail >= 36 {
-        m8 = raw { ptrRead(ptrAdd(p, base + 32)).toU32() } | raw { ptrRead(ptrAdd(p, base + 33)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 34)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 35)).toU32() } << 24
-    } else {
-        if avail > 32 {
-            m8 = m8 | raw { ptrRead(ptrAdd(p, base + 32)).toU32() } << 0
-        }
-        if avail > 33 {
-            m8 = m8 | raw { ptrRead(ptrAdd(p, base + 33)).toU32() } << 8
-        }
-        if avail > 34 {
-            m8 = m8 | raw { ptrRead(ptrAdd(p, base + 34)).toU32() } << 16
-        }
-        if avail > 35 {
-            m8 = m8 | raw { ptrRead(ptrAdd(p, base + 35)).toU32() } << 24
-        }
-    }
-    if avail >= 40 {
-        m9 = raw { ptrRead(ptrAdd(p, base + 36)).toU32() } | raw { ptrRead(ptrAdd(p, base + 37)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 38)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 39)).toU32() } << 24
-    } else {
-        if avail > 36 {
-            m9 = m9 | raw { ptrRead(ptrAdd(p, base + 36)).toU32() } << 0
-        }
-        if avail > 37 {
-            m9 = m9 | raw { ptrRead(ptrAdd(p, base + 37)).toU32() } << 8
-        }
-        if avail > 38 {
-            m9 = m9 | raw { ptrRead(ptrAdd(p, base + 38)).toU32() } << 16
-        }
-        if avail > 39 {
-            m9 = m9 | raw { ptrRead(ptrAdd(p, base + 39)).toU32() } << 24
-        }
-    }
-    if avail >= 44 {
-        m10 = raw { ptrRead(ptrAdd(p, base + 40)).toU32() } | raw { ptrRead(ptrAdd(p, base + 41)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 42)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 43)).toU32() } << 24
-    } else {
-        if avail > 40 {
-            m10 = m10 | raw { ptrRead(ptrAdd(p, base + 40)).toU32() } << 0
-        }
-        if avail > 41 {
-            m10 = m10 | raw { ptrRead(ptrAdd(p, base + 41)).toU32() } << 8
-        }
-        if avail > 42 {
-            m10 = m10 | raw { ptrRead(ptrAdd(p, base + 42)).toU32() } << 16
-        }
-        if avail > 43 {
-            m10 = m10 | raw { ptrRead(ptrAdd(p, base + 43)).toU32() } << 24
-        }
-    }
-    if avail >= 48 {
-        m11 = raw { ptrRead(ptrAdd(p, base + 44)).toU32() } | raw { ptrRead(ptrAdd(p, base + 45)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 46)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 47)).toU32() } << 24
-    } else {
-        if avail > 44 {
-            m11 = m11 | raw { ptrRead(ptrAdd(p, base + 44)).toU32() } << 0
-        }
-        if avail > 45 {
-            m11 = m11 | raw { ptrRead(ptrAdd(p, base + 45)).toU32() } << 8
-        }
-        if avail > 46 {
-            m11 = m11 | raw { ptrRead(ptrAdd(p, base + 46)).toU32() } << 16
-        }
-        if avail > 47 {
-            m11 = m11 | raw { ptrRead(ptrAdd(p, base + 47)).toU32() } << 24
-        }
-    }
-    if avail >= 52 {
-        m12 = raw { ptrRead(ptrAdd(p, base + 48)).toU32() } | raw { ptrRead(ptrAdd(p, base + 49)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 50)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 51)).toU32() } << 24
-    } else {
-        if avail > 48 {
-            m12 = m12 | raw { ptrRead(ptrAdd(p, base + 48)).toU32() } << 0
-        }
-        if avail > 49 {
-            m12 = m12 | raw { ptrRead(ptrAdd(p, base + 49)).toU32() } << 8
-        }
-        if avail > 50 {
-            m12 = m12 | raw { ptrRead(ptrAdd(p, base + 50)).toU32() } << 16
-        }
-        if avail > 51 {
-            m12 = m12 | raw { ptrRead(ptrAdd(p, base + 51)).toU32() } << 24
-        }
-    }
-    if avail >= 56 {
-        m13 = raw { ptrRead(ptrAdd(p, base + 52)).toU32() } | raw { ptrRead(ptrAdd(p, base + 53)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 54)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 55)).toU32() } << 24
-    } else {
-        if avail > 52 {
-            m13 = m13 | raw { ptrRead(ptrAdd(p, base + 52)).toU32() } << 0
-        }
-        if avail > 53 {
-            m13 = m13 | raw { ptrRead(ptrAdd(p, base + 53)).toU32() } << 8
-        }
-        if avail > 54 {
-            m13 = m13 | raw { ptrRead(ptrAdd(p, base + 54)).toU32() } << 16
-        }
-        if avail > 55 {
-            m13 = m13 | raw { ptrRead(ptrAdd(p, base + 55)).toU32() } << 24
-        }
-    }
-    if avail >= 60 {
-        m14 = raw { ptrRead(ptrAdd(p, base + 56)).toU32() } | raw { ptrRead(ptrAdd(p, base + 57)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 58)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 59)).toU32() } << 24
-    } else {
-        if avail > 56 {
-            m14 = m14 | raw { ptrRead(ptrAdd(p, base + 56)).toU32() } << 0
-        }
-        if avail > 57 {
-            m14 = m14 | raw { ptrRead(ptrAdd(p, base + 57)).toU32() } << 8
-        }
-        if avail > 58 {
-            m14 = m14 | raw { ptrRead(ptrAdd(p, base + 58)).toU32() } << 16
-        }
-        if avail > 59 {
-            m14 = m14 | raw { ptrRead(ptrAdd(p, base + 59)).toU32() } << 24
-        }
-    }
-    if avail >= 64 {
-        m15 = raw { ptrRead(ptrAdd(p, base + 60)).toU32() } | raw { ptrRead(ptrAdd(p, base + 61)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, base + 62)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, base + 63)).toU32() } << 24
-    } else {
-        if avail > 60 {
-            m15 = m15 | raw { ptrRead(ptrAdd(p, base + 60)).toU32() } << 0
-        }
-        if avail > 61 {
-            m15 = m15 | raw { ptrRead(ptrAdd(p, base + 61)).toU32() } << 8
-        }
-        if avail > 62 {
-            m15 = m15 | raw { ptrRead(ptrAdd(p, base + 62)).toU32() } << 16
-        }
-        if avail > 63 {
-            m15 = m15 | raw { ptrRead(ptrAdd(p, base + 63)).toU32() } << 24
-        }
-    }
+struct B3Vec8 {
+    v0: Simd<u32, 4>
+    v1: Simd<u32, 4>
+    v2: Simd<u32, 4>
+    v3: Simd<u32, 4>
+    v4: Simd<u32, 4>
+    v5: Simd<u32, 4>
+    v6: Simd<u32, 4>
+    v7: Simd<u32, 4>
+}
+
+struct B3Block4 {
+    m0: Simd<u32, 4>
+    m1: Simd<u32, 4>
+    m2: Simd<u32, 4>
+    m3: Simd<u32, 4>
+    m4: Simd<u32, 4>
+    m5: Simd<u32, 4>
+    m6: Simd<u32, 4>
+    m7: Simd<u32, 4>
+    m8: Simd<u32, 4>
+    m9: Simd<u32, 4>
+    m10: Simd<u32, 4>
+    m11: Simd<u32, 4>
+    m12: Simd<u32, 4>
+    m13: Simd<u32, 4>
+    m14: Simd<u32, 4>
+    m15: Simd<u32, 4>
+}
+
+struct B3Quad {
+    a: Simd<u32, 4>
+    b: Simd<u32, 4>
+    c: Simd<u32, 4>
+    d: Simd<u32, 4>
+}
+
+func hashIv(): Hash8 => Hash8 {
+    w0: B3_IV0,
+    w1: B3_IV1,
+    w2: B3_IV2,
+    w3: B3_IV3,
+    w4: B3_IV4,
+    w5: B3_IV5,
+    w6: B3_IV6,
+    w7: B3_IV7
+}
+
+func b3IvVec8(): B3Vec8 => B3Vec8 {
+    v0: Simd<u32, 4>.splat(B3_IV0),
+    v1: Simd<u32, 4>.splat(B3_IV1),
+    v2: Simd<u32, 4>.splat(B3_IV2),
+    v3: Simd<u32, 4>.splat(B3_IV3),
+    v4: Simd<u32, 4>.splat(B3_IV4),
+    v5: Simd<u32, 4>.splat(B3_IV5),
+    v6: Simd<u32, 4>.splat(B3_IV6),
+    v7: Simd<u32, 4>.splat(B3_IV7)
+}
+
+// One scalar compression for a 64-byte block (or a zero-padded partial tail).
+func hashCompress(cv: Hash8, msg: B3Block, counter: u64, blockLen: u32, flags: u32): Hash8 {
+    let m0: u32 = msg.m0
+    let m1: u32 = msg.m1
+    let m2: u32 = msg.m2
+    let m3: u32 = msg.m3
+    let m4: u32 = msg.m4
+    let m5: u32 = msg.m5
+    let m6: u32 = msg.m6
+    let m7: u32 = msg.m7
+    let m8: u32 = msg.m8
+    let m9: u32 = msg.m9
+    let m10: u32 = msg.m10
+    let m11: u32 = msg.m11
+    let m12: u32 = msg.m12
+    let m13: u32 = msg.m13
+    let m14: u32 = msg.m14
+    let m15: u32 = msg.m15
     let v0: u32 = cv.w0
     let v1: u32 = cv.w1
     let v2: u32 = cv.w2
@@ -322,687 +148,134 @@ func hashCompressChunk(data: u8[], base: usize, avail: usize, blockLen: u32, cv:
     let v5: u32 = cv.w5
     let v6: u32 = cv.w6
     let v7: u32 = cv.w7
-    let v8: u32 = 0x6A09E667
-    let v9: u32 = 0xBB67AE85
-    let v10: u32 = 0x3C6EF372
-    let v11: u32 = 0xA54FF53A
+    let v8: u32 = B3_IV0
+    let v9: u32 = B3_IV1
+    let v10: u32 = B3_IV2
+    let v11: u32 = B3_IV3
     let v12: u32 = (counter & 0xFFFFFFFF).toU32()
     let v13: u32 = (counter >> 32).toU32()
     let v14: u32 = blockLen
     let v15: u32 = flags
     let tx: u32 = 0
-    v0 = v0 +% v4 +% m0
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m1
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m2
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m3
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m4
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m5
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m6
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m7
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m8
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m9
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m10
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m11
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m12
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m13
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m14
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m15
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m2
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m6
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m3
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m10
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m7
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m0
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m4
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m13
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m1
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m11
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m12
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m5
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m9
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m14
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m15
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m8
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m3
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m4
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m10
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m12
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m13
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m2
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m7
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m14
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m6
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m5
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m9
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m0
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m11
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m15
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m8
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m1
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m10
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m7
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m12
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m9
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m14
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m3
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m13
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m15
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m4
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m0
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m11
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m2
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m5
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m8
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m1
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m6
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m12
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m13
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m9
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m11
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m15
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m10
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m14
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m8
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m7
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m2
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m5
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m3
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m0
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m1
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m6
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m4
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m9
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m14
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m11
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m5
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m8
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m12
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m15
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m1
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m13
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m3
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m0
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m10
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m2
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m6
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m4
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m7
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m11
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m15
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m5
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m0
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m1
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m9
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m8
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m6
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m14
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m10
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m2
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m12
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m3
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m4
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m7
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m13
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
+    for round in 0..7 {
+        // Column quarter-rounds.
+        v0 = v0 +% v4 +% m0
+        tx = v12 ^ v0
+        v12 = (tx >> 16) | (tx << 16)
+        v8 = v8 +% v12
+        tx = v4 ^ v8
+        v4 = (tx >> 12) | (tx << 20)
+        v0 = v0 +% v4 +% m1
+        tx = v12 ^ v0
+        v12 = (tx >> 8) | (tx << 24)
+        v8 = v8 +% v12
+        tx = v4 ^ v8
+        v4 = (tx >> 7) | (tx << 25)
+        v1 = v1 +% v5 +% m2
+        tx = v13 ^ v1
+        v13 = (tx >> 16) | (tx << 16)
+        v9 = v9 +% v13
+        tx = v5 ^ v9
+        v5 = (tx >> 12) | (tx << 20)
+        v1 = v1 +% v5 +% m3
+        tx = v13 ^ v1
+        v13 = (tx >> 8) | (tx << 24)
+        v9 = v9 +% v13
+        tx = v5 ^ v9
+        v5 = (tx >> 7) | (tx << 25)
+        v2 = v2 +% v6 +% m4
+        tx = v14 ^ v2
+        v14 = (tx >> 16) | (tx << 16)
+        v10 = v10 +% v14
+        tx = v6 ^ v10
+        v6 = (tx >> 12) | (tx << 20)
+        v2 = v2 +% v6 +% m5
+        tx = v14 ^ v2
+        v14 = (tx >> 8) | (tx << 24)
+        v10 = v10 +% v14
+        tx = v6 ^ v10
+        v6 = (tx >> 7) | (tx << 25)
+        v3 = v3 +% v7 +% m6
+        tx = v15 ^ v3
+        v15 = (tx >> 16) | (tx << 16)
+        v11 = v11 +% v15
+        tx = v7 ^ v11
+        v7 = (tx >> 12) | (tx << 20)
+        v3 = v3 +% v7 +% m7
+        tx = v15 ^ v3
+        v15 = (tx >> 8) | (tx << 24)
+        v11 = v11 +% v15
+        tx = v7 ^ v11
+        v7 = (tx >> 7) | (tx << 25)
+        // Diagonal quarter-rounds.
+        v0 = v0 +% v5 +% m8
+        tx = v15 ^ v0
+        v15 = (tx >> 16) | (tx << 16)
+        v10 = v10 +% v15
+        tx = v5 ^ v10
+        v5 = (tx >> 12) | (tx << 20)
+        v0 = v0 +% v5 +% m9
+        tx = v15 ^ v0
+        v15 = (tx >> 8) | (tx << 24)
+        v10 = v10 +% v15
+        tx = v5 ^ v10
+        v5 = (tx >> 7) | (tx << 25)
+        v1 = v1 +% v6 +% m10
+        tx = v12 ^ v1
+        v12 = (tx >> 16) | (tx << 16)
+        v11 = v11 +% v12
+        tx = v6 ^ v11
+        v6 = (tx >> 12) | (tx << 20)
+        v1 = v1 +% v6 +% m11
+        tx = v12 ^ v1
+        v12 = (tx >> 8) | (tx << 24)
+        v11 = v11 +% v12
+        tx = v6 ^ v11
+        v6 = (tx >> 7) | (tx << 25)
+        v2 = v2 +% v7 +% m12
+        tx = v13 ^ v2
+        v13 = (tx >> 16) | (tx << 16)
+        v8 = v8 +% v13
+        tx = v7 ^ v8
+        v7 = (tx >> 12) | (tx << 20)
+        v2 = v2 +% v7 +% m13
+        tx = v13 ^ v2
+        v13 = (tx >> 8) | (tx << 24)
+        v8 = v8 +% v13
+        tx = v7 ^ v8
+        v7 = (tx >> 7) | (tx << 25)
+        v3 = v3 +% v4 +% m14
+        tx = v14 ^ v3
+        v14 = (tx >> 16) | (tx << 16)
+        v9 = v9 +% v14
+        tx = v4 ^ v9
+        v4 = (tx >> 12) | (tx << 20)
+        v3 = v3 +% v4 +% m15
+        tx = v14 ^ v3
+        v14 = (tx >> 8) | (tx << 24)
+        v9 = v9 +% v14
+        tx = v4 ^ v9
+        v4 = (tx >> 7) | (tx << 25)
+        // Official message permutation as two in-place cycles.
+        tx = m0
+        m0 = m2
+        m2 = m3
+        m3 = m10
+        m10 = m12
+        m12 = m9
+        m9 = m11
+        m11 = m5
+        m5 = tx
+        tx = m1
+        m1 = m6
+        m6 = m4
+        m4 = m7
+        m7 = m13
+        m13 = m14
+        m14 = m15
+        m15 = m8
+        m8 = tx
+    }
     return Hash8 {
         w0: v0 ^ v8,
         w1: v1 ^ v9,
@@ -1015,726 +288,50 @@ func hashCompressChunk(data: u8[], base: usize, avail: usize, blockLen: u32, cv:
     }
 }
 
-@inline(.always)
 func hashCompressParent(left: Hash8, right: Hash8, root: bool): Hash8 {
-    let m0: u32 = left.w0
-    let m1: u32 = left.w1
-    let m2: u32 = left.w2
-    let m3: u32 = left.w3
-    let m4: u32 = left.w4
-    let m5: u32 = left.w5
-    let m6: u32 = left.w6
-    let m7: u32 = left.w7
-    let m8: u32 = right.w0
-    let m9: u32 = right.w1
-    let m10: u32 = right.w2
-    let m11: u32 = right.w3
-    let m12: u32 = right.w4
-    let m13: u32 = right.w5
-    let m14: u32 = right.w6
-    let m15: u32 = right.w7
+    const msg = B3Block {
+        m0: left.w0, m1: left.w1, m2: left.w2, m3: left.w3,
+        m4: left.w4, m5: left.w5, m6: left.w6, m7: left.w7,
+        m8: right.w0, m9: right.w1, m10: right.w2, m11: right.w3,
+        m12: right.w4, m13: right.w5, m14: right.w6, m15: right.w7
+    }
     let flags: u32 = B3_PARENT
     if root {
         flags = flags | B3_ROOT
     }
-    let v0: u32 = 0x6A09E667
-    let v1: u32 = 0xBB67AE85
-    let v2: u32 = 0x3C6EF372
-    let v3: u32 = 0xA54FF53A
-    let v4: u32 = 0x510E527F
-    let v5: u32 = 0x9B05688C
-    let v6: u32 = 0x1F83D9AB
-    let v7: u32 = 0x5BE0CD19
-    let v8: u32 = 0x6A09E667
-    let v9: u32 = 0xBB67AE85
-    let v10: u32 = 0x3C6EF372
-    let v11: u32 = 0xA54FF53A
-    let v12: u32 = 0
-    let v13: u32 = 0
-    let v14: u32 = 64
-    let v15: u32 = flags
-    let tx: u32 = 0
-    v0 = v0 +% v4 +% m0
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m1
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m2
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m3
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m4
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m5
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m6
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m7
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m8
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m9
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m10
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m11
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m12
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m13
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m14
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m15
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m2
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m6
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m3
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m10
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m7
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m0
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m4
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m13
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m1
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m11
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m12
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m5
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m9
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m14
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m15
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m8
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m3
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m4
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m10
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m12
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m13
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m2
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m7
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m14
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m6
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m5
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m9
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m0
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m11
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m15
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m8
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m1
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m10
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m7
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m12
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m9
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m14
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m3
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m13
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m15
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m4
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m0
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m11
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m2
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m5
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m8
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m1
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m6
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m12
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m13
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m9
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m11
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m15
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m10
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m14
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m8
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m7
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m2
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m5
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m3
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m0
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m1
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m6
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m4
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m9
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m14
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m11
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m5
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m8
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m12
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m15
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m1
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m13
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m3
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m0
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m10
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m2
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m6
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m4
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m7
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v4 +% m11
-    tx = v12 ^ v0
-    v12 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v4 +% m15
-    tx = v12 ^ v0
-    v12 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v12
-    tx = v4 ^ v8
-    v4 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v5 +% m5
-    tx = v13 ^ v1
-    v13 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v5 +% m0
-    tx = v13 ^ v1
-    v13 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v13
-    tx = v5 ^ v9
-    v5 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v6 +% m1
-    tx = v14 ^ v2
-    v14 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v6 +% m9
-    tx = v14 ^ v2
-    v14 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v14
-    tx = v6 ^ v10
-    v6 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v7 +% m8
-    tx = v15 ^ v3
-    v15 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v7 +% m6
-    tx = v15 ^ v3
-    v15 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v15
-    tx = v7 ^ v11
-    v7 = (tx >> 7) | (tx << 25)
-    v0 = v0 +% v5 +% m14
-    tx = v15 ^ v0
-    v15 = (tx >> 16) | (tx << 16)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 12) | (tx << 20)
-    v0 = v0 +% v5 +% m10
-    tx = v15 ^ v0
-    v15 = (tx >> 8) | (tx << 24)
-    v10 = v10 +% v15
-    tx = v5 ^ v10
-    v5 = (tx >> 7) | (tx << 25)
-    v1 = v1 +% v6 +% m2
-    tx = v12 ^ v1
-    v12 = (tx >> 16) | (tx << 16)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 12) | (tx << 20)
-    v1 = v1 +% v6 +% m12
-    tx = v12 ^ v1
-    v12 = (tx >> 8) | (tx << 24)
-    v11 = v11 +% v12
-    tx = v6 ^ v11
-    v6 = (tx >> 7) | (tx << 25)
-    v2 = v2 +% v7 +% m3
-    tx = v13 ^ v2
-    v13 = (tx >> 16) | (tx << 16)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 12) | (tx << 20)
-    v2 = v2 +% v7 +% m4
-    tx = v13 ^ v2
-    v13 = (tx >> 8) | (tx << 24)
-    v8 = v8 +% v13
-    tx = v7 ^ v8
-    v7 = (tx >> 7) | (tx << 25)
-    v3 = v3 +% v4 +% m7
-    tx = v14 ^ v3
-    v14 = (tx >> 16) | (tx << 16)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 12) | (tx << 20)
-    v3 = v3 +% v4 +% m13
-    tx = v14 ^ v3
-    v14 = (tx >> 8) | (tx << 24)
-    v9 = v9 +% v14
-    tx = v4 ^ v9
-    v4 = (tx >> 7) | (tx << 25)
-    return Hash8 {
-        w0: v0 ^ v8,
-        w1: v1 ^ v9,
-        w2: v2 ^ v10,
-        w3: v3 ^ v11,
-        w4: v4 ^ v12,
-        w5: v5 ^ v13,
-        w6: v6 ^ v14,
-        w7: v7 ^ v15
+    return hashCompress(hashIv(), msg, 0, B3_BLOCK_LEN.toU32(), flags)
+}
+
+// Little-endian block load; bytes past `avail` stay zero for partial tails.
+func hashLoadBlock(data: u8[], base: usize, avail: usize): B3Block {
+    const p: u8 ro* = raw {
+        data.ptr
+    }
+    let w: u32[16] = [0; 16]
+    for i in 0..16 {
+        const off = i * 4
+        const at = base + off
+        if avail >= off + 4 {
+            w[i] = raw { ptrRead(ptrAdd(p, at)).toU32() } | raw { ptrRead(ptrAdd(p, at + 1)).toU32() } << 8 | raw { ptrRead(ptrAdd(p, at + 2)).toU32() } << 16 | raw { ptrRead(ptrAdd(p, at + 3)).toU32() } << 24
+        } else {
+            let word: u32 = 0
+            if avail > off {
+                word = word | raw { ptrRead(ptrAdd(p, at)).toU32() }
+            }
+            if avail > off + 1 {
+                word = word | raw { ptrRead(ptrAdd(p, at + 1)).toU32() } << 8
+            }
+            if avail > off + 2 {
+                word = word | raw { ptrRead(ptrAdd(p, at + 2)).toU32() } << 16
+            }
+            w[i] = word
+        }
+    }
+    return B3Block {
+        m0: w[0], m1: w[1], m2: w[2], m3: w[3],
+        m4: w[4], m5: w[5], m6: w[6], m7: w[7],
+        m8: w[8], m9: w[9], m10: w[10], m11: w[11],
+        m12: w[12], m13: w[13], m14: w[14], m15: w[15]
     }
 }
 
@@ -1754,15 +351,8 @@ func hashChunk(
         } else {
             0
         }
-        cv = hashCompressChunk(
-            data,
-            base + pos,
-            B3_BLOCK_LEN,
-            B3_BLOCK_LEN.toU32(),
-            cv,
-            counter,
-            startFlag
-        )
+        const msg = hashLoadBlock(data, base + pos, B3_BLOCK_LEN)
+        cv = hashCompress(cv, msg, counter, B3_BLOCK_LEN.toU32(), startFlag)
         blocks += 1
         pos += B3_BLOCK_LEN
     }
@@ -1774,7 +364,281 @@ func hashChunk(
     if root {
         flags = flags | B3_ROOT
     }
-    return hashCompressChunk(data, base + pos, tail, tail.toU32(), cv, counter, flags)
+    const tailMsg = hashLoadBlock(data, base + pos, tail)
+    return hashCompress(cv, tailMsg, counter, tail.toU32(), flags)
+}
+
+// Transpose four 4-word rows (one per chunk) into four chunk-lane vectors.
+func b3Transpose4(view: u32[], o0: usize, o1: usize, o2: usize, o3: usize): B3Quad {
+    const x0 = Simd<u32, 4>.load(view, o0)
+    const x1 = Simd<u32, 4>.load(view, o1)
+    const x2 = Simd<u32, 4>.load(view, o2)
+    const x3 = Simd<u32, 4>.load(view, o3)
+    const a0 = x0.shuffle4(x1, 0, 4, 1, 5)
+    const a1 = x0.shuffle4(x1, 2, 6, 3, 7)
+    const b0 = x2.shuffle4(x3, 0, 4, 1, 5)
+    const b1 = x2.shuffle4(x3, 2, 6, 3, 7)
+    return B3Quad {
+        a: a0.shuffle4(b0, 0, 1, 4, 5),
+        b: a0.shuffle4(b0, 2, 3, 6, 7),
+        c: a1.shuffle4(b1, 0, 1, 4, 5),
+        d: a1.shuffle4(b1, 2, 3, 6, 7)
+    }
+}
+
+func hashLoadBlock4(view: u32[], baseElem: usize): B3Block4 {
+    const o1 = baseElem + 256
+    const o2 = baseElem + 512
+    const o3 = baseElem + 768
+    const g0 = b3Transpose4(view, baseElem, o1, o2, o3)
+    const g1 = b3Transpose4(view, baseElem + 4, o1 + 4, o2 + 4, o3 + 4)
+    const g2 = b3Transpose4(view, baseElem + 8, o1 + 8, o2 + 8, o3 + 8)
+    const g3 = b3Transpose4(view, baseElem + 12, o1 + 12, o2 + 12, o3 + 12)
+    return B3Block4 {
+        m0: g0.a,
+        m1: g0.b,
+        m2: g0.c,
+        m3: g0.d,
+        m4: g1.a,
+        m5: g1.b,
+        m6: g1.c,
+        m7: g1.d,
+        m8: g2.a,
+        m9: g2.b,
+        m10: g2.c,
+        m11: g2.d,
+        m12: g3.a,
+        m13: g3.b,
+        m14: g3.c,
+        m15: g3.d
+    }
+}
+
+// Four-chunk compression: lane c carries chunk c's state and message word.
+func hashCompressSimd(cv: B3Vec8, msg: B3Block4, ctrLo: Simd<u32, 4>, ctrHi: Simd<u32, 4>, blockLen: u32, flags: u32): B3Vec8 {
+    let m0 = msg.m0
+    let m1 = msg.m1
+    let m2 = msg.m2
+    let m3 = msg.m3
+    let m4 = msg.m4
+    let m5 = msg.m5
+    let m6 = msg.m6
+    let m7 = msg.m7
+    let m8 = msg.m8
+    let m9 = msg.m9
+    let m10 = msg.m10
+    let m11 = msg.m11
+    let m12 = msg.m12
+    let m13 = msg.m13
+    let m14 = msg.m14
+    let m15 = msg.m15
+    let v0 = cv.v0
+    let v1 = cv.v1
+    let v2 = cv.v2
+    let v3 = cv.v3
+    let v4 = cv.v4
+    let v5 = cv.v5
+    let v6 = cv.v6
+    let v7 = cv.v7
+    let v8 = Simd<u32, 4>.splat(B3_IV0)
+    let v9 = Simd<u32, 4>.splat(B3_IV1)
+    let v10 = Simd<u32, 4>.splat(B3_IV2)
+    let v11 = Simd<u32, 4>.splat(B3_IV3)
+    let v12 = ctrLo
+    let v13 = ctrHi
+    let v14 = Simd<u32, 4>.splat(blockLen)
+    let v15 = Simd<u32, 4>.splat(flags)
+    let tx: Simd<u32, 4> = Simd<u32, 4>.splat(0)
+    for round in 0..7 {
+        // Column quarter-rounds.
+        v0 = v0 + v4 + m0
+        tx = v12 ^ v0
+        v12 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v8 = v8 + v12
+        tx = v4 ^ v8
+        v4 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v0 = v0 + v4 + m1
+        tx = v12 ^ v0
+        v12 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v8 = v8 + v12
+        tx = v4 ^ v8
+        v4 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v1 = v1 + v5 + m2
+        tx = v13 ^ v1
+        v13 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v9 = v9 + v13
+        tx = v5 ^ v9
+        v5 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v1 = v1 + v5 + m3
+        tx = v13 ^ v1
+        v13 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v9 = v9 + v13
+        tx = v5 ^ v9
+        v5 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v2 = v2 + v6 + m4
+        tx = v14 ^ v2
+        v14 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v10 = v10 + v14
+        tx = v6 ^ v10
+        v6 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v2 = v2 + v6 + m5
+        tx = v14 ^ v2
+        v14 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v10 = v10 + v14
+        tx = v6 ^ v10
+        v6 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v3 = v3 + v7 + m6
+        tx = v15 ^ v3
+        v15 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v11 = v11 + v15
+        tx = v7 ^ v11
+        v7 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v3 = v3 + v7 + m7
+        tx = v15 ^ v3
+        v15 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v11 = v11 + v15
+        tx = v7 ^ v11
+        v7 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        // Diagonal quarter-rounds.
+        v0 = v0 + v5 + m8
+        tx = v15 ^ v0
+        v15 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v10 = v10 + v15
+        tx = v5 ^ v10
+        v5 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v0 = v0 + v5 + m9
+        tx = v15 ^ v0
+        v15 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v10 = v10 + v15
+        tx = v5 ^ v10
+        v5 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v1 = v1 + v6 + m10
+        tx = v12 ^ v1
+        v12 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v11 = v11 + v12
+        tx = v6 ^ v11
+        v6 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v1 = v1 + v6 + m11
+        tx = v12 ^ v1
+        v12 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v11 = v11 + v12
+        tx = v6 ^ v11
+        v6 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v2 = v2 + v7 + m12
+        tx = v13 ^ v2
+        v13 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v8 = v8 + v13
+        tx = v7 ^ v8
+        v7 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v2 = v2 + v7 + m13
+        tx = v13 ^ v2
+        v13 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v8 = v8 + v13
+        tx = v7 ^ v8
+        v7 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        v3 = v3 + v4 + m14
+        tx = v14 ^ v3
+        v14 = (tx * Simd<u32, 4>.splat(B3_ROT16_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 16).replace(1, tx.extract(1) >> 16).replace(2, tx.extract(2) >> 16).replace(3, tx.extract(3) >> 16)
+        v9 = v9 + v14
+        tx = v4 ^ v9
+        v4 = (tx * Simd<u32, 4>.splat(B3_ROT12_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 12).replace(1, tx.extract(1) >> 12).replace(2, tx.extract(2) >> 12).replace(3, tx.extract(3) >> 12)
+        v3 = v3 + v4 + m15
+        tx = v14 ^ v3
+        v14 = (tx * Simd<u32, 4>.splat(B3_ROT8_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 8).replace(1, tx.extract(1) >> 8).replace(2, tx.extract(2) >> 8).replace(3, tx.extract(3) >> 8)
+        v9 = v9 + v14
+        tx = v4 ^ v9
+        v4 = (tx * Simd<u32, 4>.splat(B3_ROT7_MUL)) | Simd<u32, 4>.splat(tx.extract(0) >> 7).replace(1, tx.extract(1) >> 7).replace(2, tx.extract(2) >> 7).replace(3, tx.extract(3) >> 7)
+        // Official message permutation as two in-place cycles.
+        tx = m0
+        m0 = m2
+        m2 = m3
+        m3 = m10
+        m10 = m12
+        m12 = m9
+        m9 = m11
+        m11 = m5
+        m5 = tx
+        tx = m1
+        m1 = m6
+        m6 = m4
+        m4 = m7
+        m7 = m13
+        m13 = m14
+        m14 = m15
+        m15 = m8
+        m8 = tx
+    }
+    return B3Vec8 {
+        v0: v0 ^ v8,
+        v1: v1 ^ v9,
+        v2: v2 ^ v10,
+        v3: v3 ^ v11,
+        v4: v4 ^ v12,
+        v5: v5 ^ v13,
+        v6: v6 ^ v14,
+        v7: v7 ^ v15
+    }
+}
+
+// Complete 4096-byte subtree: four chunks in parallel, then parent pair + root.
+func hashFourChunks(data: u8[], base: usize, counter: u64, root: bool): Hash8 {
+    const p: u8 ro* = raw {
+        data.ptr
+    }
+    const view: u32[] = raw {
+        ptrSlice<u32>(ptrCast<u32>(p), data.len / 4)
+    }
+    const c1 = counter + 1
+    const c2 = counter + 2
+    const c3 = counter + 3
+    const ctrLo = Simd<u32, 4>.splat((counter & 0xFFFFFFFF).toU32()).replace(1, (c1 & 0xFFFFFFFF).toU32()).replace(2, (c2 & 0xFFFFFFFF).toU32()).replace(3, (c3 & 0xFFFFFFFF).toU32())
+    const ctrHi = Simd<u32, 4>.splat((counter >> 32).toU32()).replace(1, (c1 >> 32).toU32()).replace(2, (c2 >> 32).toU32()).replace(3, (c3 >> 32).toU32())
+    let cv = b3IvVec8()
+    const baseElem = base / 4
+    let block: usize = 0
+    while block < 16 {
+        const msg = hashLoadBlock4(view, baseElem + block * 16)
+        let flags: u32 = 0
+        if block == 0 {
+            flags = B3_CHUNK_START
+        }
+        if block == 15 {
+            flags = flags | B3_CHUNK_END
+        }
+        cv = hashCompressSimd(cv, msg, ctrLo, ctrHi, B3_BLOCK_LEN.toU32(), flags)
+        block += 1
+    }
+    const pmsg = B3Block4 {
+        m0: cv.v0.shuffle4(cv.v0, 0, 2, 0, 2),
+        m1: cv.v1.shuffle4(cv.v1, 0, 2, 0, 2),
+        m2: cv.v2.shuffle4(cv.v2, 0, 2, 0, 2),
+        m3: cv.v3.shuffle4(cv.v3, 0, 2, 0, 2),
+        m4: cv.v4.shuffle4(cv.v4, 0, 2, 0, 2),
+        m5: cv.v5.shuffle4(cv.v5, 0, 2, 0, 2),
+        m6: cv.v6.shuffle4(cv.v6, 0, 2, 0, 2),
+        m7: cv.v7.shuffle4(cv.v7, 0, 2, 0, 2),
+        m8: cv.v0.shuffle4(cv.v0, 1, 3, 1, 3),
+        m9: cv.v1.shuffle4(cv.v1, 1, 3, 1, 3),
+        m10: cv.v2.shuffle4(cv.v2, 1, 3, 1, 3),
+        m11: cv.v3.shuffle4(cv.v3, 1, 3, 1, 3),
+        m12: cv.v4.shuffle4(cv.v4, 1, 3, 1, 3),
+        m13: cv.v5.shuffle4(cv.v5, 1, 3, 1, 3),
+        m14: cv.v6.shuffle4(cv.v6, 1, 3, 1, 3),
+        m15: cv.v7.shuffle4(cv.v7, 1, 3, 1, 3)
+    }
+    const zero = Simd<u32, 4>.splat(0)
+    const pout = hashCompressSimd(b3IvVec8(), pmsg, zero, zero, B3_BLOCK_LEN.toU32(), B3_PARENT)
+    const rootMsg = B3Block {
+        m0: pout.v0.extract(0), m1: pout.v1.extract(0), m2: pout.v2.extract(0), m3: pout.v3.extract(0),
+        m4: pout.v4.extract(0), m5: pout.v5.extract(0), m6: pout.v6.extract(0), m7: pout.v7.extract(0),
+        m8: pout.v0.extract(1), m9: pout.v1.extract(1), m10: pout.v2.extract(1), m11: pout.v3.extract(1),
+        m12: pout.v4.extract(1), m13: pout.v5.extract(1), m14: pout.v6.extract(1), m15: pout.v7.extract(1)
+    }
+    let rflags: u32 = B3_PARENT
+    if root {
+        rflags = rflags | B3_ROOT
+    }
+    return hashCompress(hashIv(), rootMsg, 0, B3_BLOCK_LEN.toU32(), rflags)
 }
 
 func hashLeftSubtreeLen(len: usize): usize {
@@ -1795,6 +659,9 @@ func hashTree(
 ): Hash8 {
     if len <= B3_CHUNK_LEN {
         return hashChunk(data, base, len, counter, root)
+    }
+    if len == 4 * B3_CHUNK_LEN {
+        return hashFourChunks(data, base, counter, root)
     }
     const split = hashLeftSubtreeLen(len)
     const left = hashTree(data, base, split, counter, false)

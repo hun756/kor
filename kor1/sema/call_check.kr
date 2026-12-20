@@ -51,7 +51,7 @@ import sema.check_top { resolveTypeRefNode }
 import sema.scan { intLitU32, nextSig, tokText }
 import sema.scan_spec { pushTypeSpec }
 import sema.check_impl { evalAssertPred, tyContainsTypeParam }
-import sema.model { ParamMode, SemaProgram, findTypeItem, fxCallKey, isSubclassOf, resolveBaseTy }
+import sema.model { GENK_ERROR, GEN_NEVER_SPEC, GEN_NO_DEFAULT, ParamMode, SemaItem, SemaProgram, findTypeItem, fxCallKey, isSubclassOf, resolveBaseTy }
 import sema.check_types { isLinearDecl, isPinnedDeclSubst, needsDropDeclSubst }
 import sema.ty {
     ARRAY_LEN_PARAM,
@@ -82,6 +82,7 @@ import sema.effect_audit {
     checkExplicitGenericBounds,
     checkClosureAgainstFnTy,
     checkFnSigCompat,
+    checkNamedFnEffectsCompat,
     cbRegionTy,
     exprRootsSym,
     firstSigTok,
@@ -736,6 +737,134 @@ export func fxAllocStripForCall(
     return 0
 }
 
+func effectiveOwnerErrArg(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    it: SemaItem,
+    callee: EInfo,
+    idx: usize
+): TyId uses { Alloc.Heap } {
+    if it.ownerItemIdx == NONE_ITEM || it.ownerItemIdx.toUsize() >= prog.items.len() {
+        return TY_UNKNOWN
+    }
+    const owner = prog.items.asSlice()[it.ownerItemIdx.toUsize()]
+    if idx >= owner.genericCount {
+        return TY_UNKNOWN
+    }
+    let recvTy: TyId = TY_UNKNOWN
+    if callee.member != 0 && callee.sym != 0 {
+        const slot = findLocal(c, callee.sym)
+        if slot >= 0 && slot < c.localTop {
+            recvTy = c.locals.asSlice()[slot].tyId
+        }
+    }
+    if recvTy == TY_UNKNOWN && callee.ty != TY_NONE && callee.ty != TY_UNKNOWN {
+        recvTy = callee.ty
+    }
+    let appTy: TyId = recvTy
+    if recvTy != TY_NONE && recvTy != TY_UNKNOWN && recvTy != TY_ERROR {
+        const rn = prog.pool.get(recvTy)
+        if rn.kind == .Poly && rn.inner != TY_NONE && rn.inner != TY_UNKNOWN && rn.inner != TY_ERROR {
+            appTy = rn.inner
+        }
+    }
+    let recvMatchesOwner = false
+    if appTy != TY_NONE && appTy != TY_UNKNOWN && appTy != TY_ERROR {
+        const an = prog.pool.get(appTy)
+        if an.kind == .GenericApp && an.data == it.ownerItemIdx {
+            recvMatchesOwner = true
+            const argc = prog.pool.genericArgCount(appTy)
+            if idx < argc {
+                const actual = prog.pool.genericArgAt(appTy, idx)
+                if actual == TY_VOID || actual == TY_NONE {
+                    return TY_NONE
+                }
+                if actual != TY_UNKNOWN && actual != TY_ERROR {
+                    return actual
+                }
+            }
+        } else if an.kind == .Aggregate && an.data == it.ownerItemIdx {
+            recvMatchesOwner = true
+        }
+    }
+    if !recvMatchesOwner {
+        return TY_UNKNOWN
+    }
+    const flat = owner.genericStart + idx
+    if flat >= prog.genKind.len() {
+        return TY_UNKNOWN
+    }
+    if prog.genKind.asSlice()[flat] != GENK_ERROR {
+        return TY_UNKNOWN
+    }
+    if flat < prog.genDefaultSpec.len() && prog.genDefaultSpec.asSlice()[flat] == GEN_NEVER_SPEC {
+        return TY_NONE
+    }
+    if flat < prog.genDefaultSpec.len() && prog.genDefaultSpec.asSlice()[flat] != GEN_NO_DEFAULT && flat < prog.genDefaultTy.len() {
+        const dv = prog.genDefaultTy.asSlice()[flat]
+        if dv == TY_NONE {
+            return TY_NONE
+        }
+        if dv != TY_VOID && dv != TY_UNKNOWN && dv != TY_ERROR {
+            return dv
+        }
+    }
+    return TY_UNKNOWN
+}
+
+func effectiveCallErrTy(
+    inout prog: SemaProgram,
+    inout c: BCtx,
+    itemIdx: u32,
+    callee: EInfo,
+    explicitArgs: TyId[]
+): TyId uses { Alloc.Heap } {
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= prog.items.len() {
+        return TY_UNKNOWN
+    }
+    const it = prog.items.asSlice()[itemIdx.toUsize()]
+    if it.errTy == TY_NONE || it.errTy == TY_VOID || it.errTy == TY_UNKNOWN {
+        return it.errTy
+    }
+    const en = prog.pool.get(it.errTy)
+    if en.kind != .TypeParam {
+        return it.errTy
+    }
+    const idx = en.data.toUsize()
+    let ownerCount: usize = 0
+    if it.ownerItemIdx != NONE_ITEM && it.ownerItemIdx.toUsize() < prog.items.len() {
+        ownerCount = prog.items.asSlice()[it.ownerItemIdx.toUsize()].genericCount
+    }
+    if idx < ownerCount {
+        const ownerArg = effectiveOwnerErrArg(inout prog, inout c, it, callee, idx)
+        if ownerArg != TY_UNKNOWN && ownerArg != TY_ERROR {
+            return ownerArg
+        }
+        return it.errTy
+    }
+    const paramIdx = idx - ownerCount
+    if paramIdx < explicitArgs.len() {
+        const actual = explicitArgs[paramIdx]
+        if actual == TY_NONE || actual == TY_VOID {
+            return TY_NONE
+        }
+        return actual
+    }
+    const flat = it.genericStart + paramIdx
+    if flat < prog.genKind.len() && prog.genKind.asSlice()[flat] == GENK_ERROR {
+        if flat < prog.genDefaultSpec.len() && prog.genDefaultSpec.asSlice()[flat] == GEN_NEVER_SPEC {
+            return TY_NONE
+        }
+        if flat < prog.genDefaultTy.len() {
+            const dv = prog.genDefaultTy.asSlice()[flat]
+            if dv != 0 {
+                return dv
+            }
+        }
+    }
+    return it.errTy
+}
+
 export func walkCallNode(
     inout prog: SemaProgram,
     inout interner: Interner,
@@ -746,6 +875,10 @@ export func walkCallNode(
     callNode: u32,
     inout hook: poly<ExprWalkHook>): EInfo uses { Alloc.Heap } {
     let itemIdx = resolveCallee(c, callee)
+    let callGenArgs = List<TyId>.new()
+    defer {
+        (move callGenArgs).free()
+    }
     if callee.sym != 0 && callee.member == 0 && kindOf(c, callee.ty) == TyKind.Closure {
         let cidL = poolGet(c, callee.ty).data
         if cidL.toUsize() < prog.cloIsLinear.len() && prog.cloIsLinear.asSlice()[cidL.toUsize()] {
@@ -831,7 +964,7 @@ export func walkCallNode(
     // may not have been body-walked yet (entry module first), so
     // gating on already-registered asserts misses cross-module
     // instantiations; evalStaticAsserts filters by owner anyway.
-    if callee.member == 0 && itemIdx != NO_ITEM && prog.items.asSlice()[itemIdx.toUsize()].genericCount > 0 && prog.items.asSlice()[itemIdx.toUsize()].ownerItemIdx == NO_ITEM {
+    if itemIdx != NO_ITEM && prog.items.asSlice()[itemIdx.toUsize()].genericCount > 0 && (callee.member != 0 || prog.items.asSlice()[itemIdx.toUsize()].ownerItemIdx == NO_ITEM) {
         if argListId != NO_NODE {
             let calleeNodeF: u32 = NO_NODE
             for niF in 0..c.nodes.len {
@@ -846,15 +979,16 @@ export func walkCallNode(
                 const cnF = c.nodes[calleeNodeF.toUsize()]
                 const cEndF = cnF.firstTok + cnF.tokCount
                 let ltF: usize = cEndF
-                let scanF = cnF.firstTok
-                while scanF < cEndF && scanF < c.toks.len {
-                    if tokIs(c.src, c.toks, scanF, "<") {
-                        ltF = scanF
-                        break
+                let parseEndF: usize = cEndF
+                if cnF.kind == NodeKind.TypeInstExpr {
+                    const talIdF = findChildKind(c.nodes, calleeNodeF, NodeKind.TypeArgList)
+                    if talIdF != NO_NODE {
+                        const talNF = c.nodes[talIdF.toUsize()]
+                        ltF = talNF.firstTok
+                        parseEndF = talNF.firstTok + talNF.tokCount
                     }
-                    scanF += 1
                 }
-                if ltF < cEndF {
+                if ltF < parseEndF {
                     let posF = List<usize>.withCapacity(1)
                     defer {
                         (move posF).free()
@@ -865,10 +999,6 @@ export func walkCallNode(
                         (move carryF).free()
                     }
                     carryF.push(0)
-                    let argsF = List<TyId>.new()
-                    defer {
-                        (move argsF).free()
-                    }
                     while true {
                         if carryF.asSlice()[0] > 0 {
                             let _ = carryF.set(0, carryF.asSlice()[0] - 1)
@@ -876,7 +1006,7 @@ export func walkCallNode(
                         }
                         let ppF: usize = posF.asSlice()[0]
                         skipTrivia(c.toks, inout ppF)
-                        if ppF >= cEndF || ppF >= c.toks.len {
+                        if ppF >= parseEndF || ppF >= c.toks.len {
                             let _ = posF.set(0, ppF)
                             break
                         }
@@ -889,8 +1019,8 @@ export func walkCallNode(
                             let _ = carryF.set(0, carryF.asSlice()[0] + 1)
                             break
                         }
-                        const atyF = resolveAssertTyCursor(inout prog, inout interner, inout c, inout posF, inout carryF, cEndF)
-                        argsF.push(atyF)
+                        const atyF = resolveAssertTyCursor(inout prog, inout interner, inout c, inout posF, inout carryF, parseEndF)
+                        callGenArgs.push(atyF)
                         if carryF.asSlice()[0] > 0 {
                             let _ = carryF.set(0, carryF.asSlice()[0] - 1)
                             break
@@ -913,22 +1043,26 @@ export func walkCallNode(
                         let _ = posF.set(0, pcF)
                         break
                     }
-                    if argsF.len() > 0 {
+                    if callGenArgs.len() > 0 {
                         checkExplicitGenericBounds(
                             inout prog,
                             inout interner,
                             inout c,
                             itemIdx,
-                            argsF.asSlice(),
-                            callee.sym,
+                            callGenArgs.asSlice(),
+                            if callee.member != 0 {
+                                callee.member
+                            } else {
+                                callee.sym
+                            },
                             at
                         )
                         prog.instOwners.push(itemIdx)
                         prog.instKinds.push(1)
                         prog.instArgStart.push(prog.instArgs.len())
-                        prog.instArgCount.push(argsF.len())
-                        for giF in 0..argsF.len() {
-                            prog.instArgs.push(argsF.asSlice()[giF])
+                        prog.instArgCount.push(callGenArgs.len())
+                        for giF in 0..callGenArgs.len() {
+                            prog.instArgs.push(callGenArgs.asSlice()[giF])
                         }
                     }
                 }
@@ -1299,6 +1433,7 @@ export func walkCallNode(
                                 fitModes = fitModes | (pmv << (qi.toU64() * 2))
                             }
                             checkFnSigCompat(inout prog, inout c, ptyC, tmpTys2.asSlice(), fitModes, fitRet, fitEff, at, arg.sym)
+                            checkNamedFnEffectsCompat(inout prog, inout c, ptyC, fit.fxUses, fitEff, at, arg.sym)
                         } else {
                             checkCallArg(inout prog, inout interner, inout c, itemIdx, mappedP.toUsize(), arg, at)
                         }
@@ -1489,7 +1624,7 @@ export func walkCallNode(
             at
         )
     }
-    return finishCall(
+    let callOut = finishCall(
         inout prog,
         inout interner,
         inout c,
@@ -1498,6 +1633,13 @@ export func walkCallNode(
         argc,
         at
     )
+    if itemIdx != NO_ITEM && callOut.fallible {
+        const effErr = effectiveCallErrTy(inout prog, inout c, itemIdx, callee, callGenArgs.asSlice())
+        if effErr == TY_NONE || effErr == TY_VOID || effErr == TY_UNKNOWN {
+            callOut.fallible = false
+        }
+    }
+    return callOut
 }
 
 export func walkVarNode(

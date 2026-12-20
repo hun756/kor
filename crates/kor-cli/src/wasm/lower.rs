@@ -303,14 +303,9 @@ enum ExternKind {
     Alloc,
     Free,
     Realloc,
-    Memset,
-    Memcpy,
-    Memzero,
-    Memeq,
     CtxPush,
     CtxPop,
     CtxCur,
-    CtxDepth,
     Redirect,
     TrapAt,
     TrapIf,
@@ -330,10 +325,6 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_alloc" | "kor_kabi_alloc" | "kor_wasm_alloc" => ExternKind::Alloc,
         "kor_rt_free" | "kor_kabi_free" | "kor_wasm_free" => ExternKind::Free,
         "kor_rt_realloc" => ExternKind::Realloc,
-        "kor_rt_memset" => ExternKind::Memset,
-        "kor_rt_memcpy" | "kor_rt_memmove" => ExternKind::Memcpy,
-        "kor_rt_memzero" => ExternKind::Memzero,
-        "kor_rt_memeq" => ExternKind::Memeq,
         "kor_rt_trap_at" => ExternKind::TrapAt,
         "kor_rt_trap_if" | "kor_rt_trap_if2" => ExternKind::TrapIf,
         "__kor_intrin_mem_copy" => ExternKind::IntrinMemCopy,
@@ -345,7 +336,6 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "kor_rt_ctx_push" | "kor_rt_ctx_push_ptr" => ExternKind::CtxPush,
         "kor_rt_ctx_pop" => ExternKind::CtxPop,
         "kor_rt_ctx_cur" => ExternKind::CtxCur,
-        "kor_rt_ctx_depth" => ExternKind::CtxDepth,
         "pal_wasm_alloc" => ExternKind::Alloc,
         "pal_wasm_free" => ExternKind::Free,
         "pal_wasm_realloc" => ExternKind::Realloc,
@@ -357,13 +347,6 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         | "kor_wasm_fd_read"
         | "kor_wasm_panic_write" => ExternKind::Stub,
         "pal_wasm_exit" | "pal_wasm_trap" => ExternKind::TrapAt,
-        // Implemented as zero-returning runtime shims in this backend.
-        "kor_rt_diag_emit"
-        | "kor_rt_dbg_emit"
-        | "kor_rt_diag_capture_new"
-        | "kor_rt_diag_capture_free"
-        | "kor_rt_diag_capture_count"
-        | "kor_rt_diag_capture_slot" => ExternKind::Stub,
         _ => return Err(unsupported_symbol(name)),
     })
 }
@@ -1329,14 +1312,9 @@ pub(crate) fn build_wasm(omega: &Omega, mode: WasmMode) -> WResult<Vec<u8>> {
             ExternKind::Alloc => runtime_base + runtime::IDX_ALLOC as u32,
             ExternKind::Free => runtime_base + runtime::IDX_FREE as u32,
             ExternKind::Realloc => runtime_base + runtime::IDX_REALLOC as u32,
-            ExternKind::Memset => runtime_base + runtime::IDX_MEMSET as u32,
-            ExternKind::Memcpy => runtime_base + runtime::IDX_MEMCPY as u32,
-            ExternKind::Memzero => runtime_base + runtime::IDX_MEMZERO as u32,
-            ExternKind::Memeq => runtime_base + runtime::IDX_MEMEQ as u32,
             ExternKind::CtxPush => runtime_base + runtime::IDX_CTX_PUSH as u32,
             ExternKind::CtxPop => runtime_base + runtime::IDX_CTX_POP as u32,
             ExternKind::CtxCur => runtime_base + runtime::IDX_CTX_CUR as u32,
-            ExternKind::CtxDepth => runtime_base + runtime::IDX_CTX_DEPTH as u32,
             ExternKind::Redirect
             | ExternKind::TrapAt
             | ExternKind::TrapIf

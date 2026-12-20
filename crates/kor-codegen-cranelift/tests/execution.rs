@@ -2279,6 +2279,298 @@ fn kbc_delta_extensions_roundtrip() {
     assert_eq!(delta.bytes, vec![0u8; 8]);
 }
 
+fn push_simd_shift_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    elem_ty: KirTypeId,
+    simd_ty: KirTypeId,
+    op: u8,
+    lhs_value: i128,
+    rhs_value: i128,
+) {
+    let i32_ty = builder.ty_i32();
+    let region = builder.begin_region(vec![]).unwrap();
+    let lhs_scalar = builder.emit_const_int(elem_ty, lhs_value).unwrap();
+    let rhs_scalar = builder.emit_const_int(elem_ty, rhs_value).unwrap();
+    let lhs = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty,
+                val: lhs_scalar,
+            },
+            vec![simd_ty],
+        )
+        .unwrap()[0];
+    let rhs = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty,
+                val: rhs_scalar,
+            },
+            vec![simd_ty],
+        )
+        .unwrap()[0];
+    let shifted = builder
+        .emit_op(KirOp::SimdBinary { lhs, rhs, op }, vec![simd_ty])
+        .unwrap()[0];
+    let extracted = builder
+        .emit_op(
+            KirOp::SimdExtract {
+                vec: shifted,
+                lane: 0,
+            },
+            vec![elem_ty],
+        )
+        .unwrap()[0];
+    let result = if elem_ty == i32_ty {
+        extracted
+    } else {
+        builder
+            .emit_op(
+                KirOp::IntCast {
+                    val: extracted,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0]
+    };
+    builder.finish_region(region, vec![result]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, region);
+}
+
+fn push_simd_rotate_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    i32_ty: KirTypeId,
+    u32_ty: KirTypeId,
+    u32x4: KirTypeId,
+    value: u32,
+) {
+    let region = builder.begin_region(vec![]).unwrap();
+    let x_scalar = builder.emit_const_int(u32_ty, i128::from(value)).unwrap();
+    let x = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: x_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shr_amt_scalar = builder.emit_const_int(u32_ty, 12).unwrap();
+    let shr_amt = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: shr_amt_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shl_amt_scalar = builder.emit_const_int(u32_ty, 20).unwrap();
+    let shl_amt = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: shl_amt_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shifted_right = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: x,
+                rhs: shr_amt,
+                op: 10,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shifted_left = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: x,
+                rhs: shl_amt,
+                op: 9,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let rotated = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: shifted_right,
+                rhs: shifted_left,
+                op: 7,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let extracted = builder
+        .emit_op(
+            KirOp::SimdExtract {
+                vec: rotated,
+                lane: 0,
+            },
+            vec![u32_ty],
+        )
+        .unwrap()[0];
+    let result = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: extracted,
+                dst_ty: i32_ty,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![result]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, region);
+}
+
+fn simd_u32x4_lanes(
+    builder: &mut KirBuilder,
+    u32_ty: KirTypeId,
+    u32x4: KirTypeId,
+    lanes: [i128; 4],
+) -> KirValId {
+    let first_scalar = builder.emit_const_int(u32_ty, lanes[0]).unwrap();
+    let mut vec = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: first_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    for (lane, value) in lanes.iter().enumerate().skip(1) {
+        let scalar = builder.emit_const_int(u32_ty, *value).unwrap();
+        vec = builder
+            .emit_op(
+                KirOp::SimdReplace {
+                    vec,
+                    val: scalar,
+                    lane: u8::try_from(lane).unwrap(),
+                },
+                vec![u32x4],
+            )
+            .unwrap()[0];
+    }
+    vec
+}
+
+fn push_simd_lane_shift_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    u32_ty: KirTypeId,
+    u32x4: KirTypeId,
+    op: u8,
+    lhs_lanes: [i128; 4],
+    rhs_lanes: [i128; 4],
+) {
+    let i32_ty = builder.ty_i32();
+    let region = builder.begin_region(vec![]).unwrap();
+    let lhs = simd_u32x4_lanes(builder, u32_ty, u32x4, lhs_lanes);
+    let rhs = simd_u32x4_lanes(builder, u32_ty, u32x4, rhs_lanes);
+    let shifted = builder
+        .emit_op(KirOp::SimdBinary { lhs, rhs, op }, vec![u32x4])
+        .unwrap()[0];
+    let extracted = builder
+        .emit_op(
+            KirOp::SimdExtract {
+                vec: shifted,
+                lane: 3,
+            },
+            vec![u32_ty],
+        )
+        .unwrap()[0];
+    let result = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: extracted,
+                dst_ty: i32_ty,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    builder.finish_region(region, vec![result]).unwrap();
+    let sig = builder.ty_fn_sig(vec![], vec![i32_ty]);
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, region);
+}
+
+fn simd_shift_module() -> Omega {
+    let mut builder = KirBuilder::new("simd-shift");
+    let i32_ty = builder.ty_i32();
+    let u32_ty = builder.ty(KirType::U32);
+    let i32x4 = builder.ty(KirType::Simd {
+        elem: i32_ty,
+        lanes: 4,
+    });
+    let u32x4 = builder.ty(KirType::Simd {
+        elem: u32_ty,
+        lanes: 4,
+    });
+    push_simd_shift_lambda(&mut builder, "u32_shl", u32_ty, u32x4, 9, 0x8000_0001, 4);
+    push_simd_shift_lambda(&mut builder, "u32_shru", u32_ty, u32x4, 10, 0x8000_0001, 4);
+    push_simd_shift_lambda(&mut builder, "i32_shl", i32_ty, i32x4, 9, -16, 2);
+    push_simd_shift_lambda(&mut builder, "i32_shru", i32_ty, i32x4, 10, -16, 4);
+    push_simd_rotate_lambda(
+        &mut builder,
+        "u32_rotr12",
+        i32_ty,
+        u32_ty,
+        u32x4,
+        0x1234_5678,
+    );
+    push_simd_lane_shift_lambda(
+        &mut builder,
+        "u32_lane_shl",
+        u32_ty,
+        u32x4,
+        9,
+        [3, 5, 7, 9],
+        [1, 2, 3, 4],
+    );
+    push_simd_lane_shift_lambda(
+        &mut builder,
+        "u32_lane_shru",
+        u32_ty,
+        u32x4,
+        10,
+        [0x10, 0x20, 0x30, 0x40],
+        [1, 2, 3, 4],
+    );
+    builder.finish()
+}
+
+#[test]
+fn simd_shifts_jit_and_aot_execute() {
+    let omega = simd_shift_module();
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    let object = emit_object(&omega).unwrap();
+    assert!(!object.is_empty());
+    let jit = compile_jit(&omega).unwrap();
+    assert_eq!(jit.call_i32_0("u32_shl").unwrap(), 16);
+    assert_eq!(jit.call_i32_0("u32_shru").unwrap(), 0x0800_0000);
+    assert_eq!(jit.call_i32_0("i32_shl").unwrap(), -64);
+    assert_eq!(jit.call_i32_0("i32_shru").unwrap(), 0x0fff_ffff);
+    let value = 0x1234_5678u32;
+    assert_eq!(
+        jit.call_i32_0("u32_rotr12").unwrap(),
+        value.rotate_right(12) as i32
+    );
+    assert_eq!(jit.call_i32_0("u32_lane_shl").unwrap(), 9 << 4);
+    assert_eq!(jit.call_i32_0("u32_lane_shru").unwrap(), 0x40 >> 4);
+}
+
 fn many_lambdas_module(count: usize) -> Omega {
     let mut builder = KirBuilder::new("many");
     let i32_ty = builder.ty_i32();

@@ -196,6 +196,59 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    fn rhs_is_splat(&self, rhs: KirValId) -> bool {
+        self.omega
+            .values
+            .get(rhs)
+            .and_then(|value| value.producer)
+            .and_then(|node| self.omega.nodes.get(node))
+            .is_some_and(|node| matches!(node.op, KirOp::SimdSplat { .. }))
+    }
+
+    fn simd_shift_opcode(shape: &SimdShape, op: u8) -> WResult<u32> {
+        if shape.float {
+            return Err(unsupported_op("SIMD shift on float vector"));
+        }
+        Ok(match (shape.elem_bits, op) {
+            (8, 9) => 107,
+            (8, 10) => 109,
+            (16, 9) => 139,
+            (16, 10) => 141,
+            (32, 9) => 171,
+            (32, 10) => 173,
+            (64, 9) => 203,
+            (64, 10) => 205,
+            _ => return Err(unsupported_op("invalid SIMD shift shape or op")),
+        })
+    }
+
+    fn lower_simd_shift(
+        &mut self,
+        shape: &SimdShape,
+        lhs: KirValId,
+        rhs: KirValId,
+        op: u8,
+        result: KirValId,
+    ) -> WResult<()> {
+        let opcode = Self::simd_shift_opcode(shape, op)?;
+        // Wasm SIMD shifts take one i32 shift count per vector, so a splatted
+        // amount (the BLAKE3 use) lowers to a single vector shift. Lane 0 of a
+        // splat carries the count; i64 counts are wrapped to i32 and wasm masks
+        // the count modulo the lane width.
+        if self.rhs_is_splat(rhs) {
+            let extract_op = Self::extract_opcode(shape)?;
+            self.push_scalar(lhs)?;
+            self.push_scalar(rhs)?;
+            simd_lane(&mut self.code, extract_op, 0);
+            if shape.elem_wt == ValType::I64 {
+                self.code.push(0xa7); // i32.wrap_i64
+            }
+            simd(&mut self.code, opcode);
+            return self.set_comp(result, 0);
+        }
+        self.simd_binary_scalarized(shape, op, lhs, rhs, result)
+    }
+
     fn lower_simd_binary(
         &mut self,
         lhs: KirValId,
@@ -205,6 +258,9 @@ impl<'a> Ctx<'a> {
     ) -> WResult<()> {
         let result = single(results)?;
         let shape = self.result_simd_shape(result)?;
+        if matches!(op, 9 | 10) {
+            return self.lower_simd_shift(&shape, lhs, rhs, op, result);
+        }
         self.push_scalar(lhs)?;
         self.push_scalar(rhs)?;
         if (6..=8).contains(&op) {
@@ -321,6 +377,31 @@ impl<'a> Ctx<'a> {
                         _ => 0x56,
                     });
                 self.code.push(0x1b);
+                self.set_scratch(wt, 0)
+            }
+            9 | 10 => {
+                let shift_op = match (wt, op) {
+                    (ValType::I64, 9) => 0x86, // i64.shl
+                    (ValType::I64, _) => 0x88, // i64.shr_u
+                    (_, 9) => 0x74,            // i32.shl
+                    _ => 0x76,                 // i32.shr_u
+                };
+                self.get_scratch(wt, 0)?;
+                self.get_scratch(wt, 1)?;
+                // Scalar i32 shifts mask modulo 32, so narrow lanes need
+                // their shift count reduced modulo the lane width.
+                match shape.elem_bits {
+                    8 => {
+                        i32_const(&mut self.code, 7);
+                        self.code.push(0x71); // i32.and
+                    }
+                    16 => {
+                        i32_const(&mut self.code, 15);
+                        self.code.push(0x71); // i32.and
+                    }
+                    _ => {}
+                }
+                self.code.push(shift_op);
                 self.set_scratch(wt, 0)
             }
             _ => Err(unsupported_op("invalid scalarized SIMD op")),

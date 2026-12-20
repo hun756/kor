@@ -332,3 +332,206 @@ func main(): i32 ! Alloc + Io {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kor_pkg_contract_and_modules_sections_valid_manifest_passes_check() {
+    let root = kor1_root();
+    let dir = stage_root("pkg-contract-valid");
+    let app = dir.join("app");
+    let core = dir.join("math_core");
+    write_math_core_pkg(&core, MATH_CORE_CLEAN);
+    write(
+        &app.join("kor.pkg"),
+        concat!(
+            "[package]\n",
+            "name = \"my_app\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2026\"\n",
+            "entry = \"src/main.kr\"\n\n",
+            "[contract]\n",
+            "runtime = \"none\"\n",
+            "trap = \"abort\"\n",
+            "forbids = [\"Blocking\", \"Unbounded\"]\n",
+            "requires = [\"simd128\"]\n\n",
+            "[modules.\"my_app.main\"]\n",
+            "path = \"src/main.kr\"\n",
+            "interface = \"app.entry\"\n",
+            "when = { feature = \"simd128\" }\n",
+            "forbids = [\"Blocking\"]\n",
+            "requires = [\"simd128\"]\n\n",
+            "[modules.\"math_core.vec\"]\n",
+            "path = \"../math_core/src/math_core/vec.kr\"\n",
+            "interface = \"math.vec\"\n\n",
+            "[dependencies]\n",
+            "math_core = { path = \"../math_core\", ceilings = [\"-Blocking\"] }\n"
+        ),
+    );
+    write(&app.join("src/main.kr"), APP_MAIN);
+    let app_s = app.to_string_lossy().to_string();
+    let entry_s = app.join("src/main.kr").to_string_lossy().to_string();
+
+    let (code, out, err) = run_kor(&["check", &entry_s], &root);
+    assert_eq!(
+        code, 0,
+        "valid contract/modules manifest must pass check: {out} {err}"
+    );
+    assert!(out.contains("KOR1_CHECK_OK"), "{out}");
+
+    let (code, out, err) = run_kor(&["pkg", "lock", &app_s], &root);
+    assert_eq!(
+        code, 0,
+        "valid contract/modules manifest must pass pkg lock: {out} {err}"
+    );
+    assert!(out.contains("KOR1_PKG_LOCK_OK"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kor_pkg_contract_runtime_none_rejects_hosted_imports() {
+    let root = kor1_root();
+    let dir = stage_root("pkg-contract-runtime-none");
+    let app = dir.join("app");
+    write(
+        &app.join("kor.pkg"),
+        "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n\n[contract]\nruntime = \"none\"\ntrap = \"abort\"\n",
+    );
+    write(
+        &app.join("src/main.kr"),
+        r#"@profile(.native)
+module main
+
+import std.io { println }
+
+export func main(): i32 ! Io {
+    println("hosted")
+    return 0
+}
+"#,
+    );
+    let entry_s = app.join("src/main.kr").to_string_lossy().to_string();
+    let (code, out, err) = run_kor(&["check", &entry_s], &root);
+    assert_eq!(
+        code, 1,
+        "runtime = none must reject hosted std import: {out} {err}"
+    );
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("E0572"), "missing E0572: {combined}");
+    assert!(combined.contains("runtime = 'none'"), "{combined}");
+    assert!(combined.contains("std.io"), "{combined}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kor_pkg_contract_forbids_blocks_blocking_effect_with_e0572() {
+    let root = kor1_root();
+    let dir = stage_root("pkg-contract-forbids");
+    let app = dir.join("app");
+    write(
+        &app.join("kor.pkg"),
+        "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n\n[contract]\nruntime = \"hosted\"\ntrap = \"abort\"\nforbids = [\"Blocking\"]\n",
+    );
+    write(
+        &app.join("src/main.kr"),
+        r#"@profile(.native)
+module main
+
+import std.io { println }
+
+export func main(): i32 ! Io {
+    println("blocked")
+    return 0
+}
+"#,
+    );
+    let entry_s = app.join("src/main.kr").to_string_lossy().to_string();
+    let (code, out, err) = run_kor(&["check", &entry_s], &root);
+    assert_eq!(code, 1, "forbids Blocking must fail check: {out} {err}");
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("E0572"), "missing E0572: {combined}");
+    assert!(
+        combined.contains("package contract forbids 'Blocking'"),
+        "missing contract forbids message: {combined}"
+    );
+    assert!(combined.contains("transitively uses"), "{combined}");
+
+    let exe = dir.join("app.exe");
+    let exe_s = exe.to_string_lossy().to_string();
+    let (code, out, err) = run_kor(&["build", &entry_s, "-o", &exe_s], &root);
+    assert_ne!(code, 0, "forbids Blocking must fail build: {out} {err}");
+    let combined = format!("{out}{err}");
+    assert!(
+        combined.contains("E0572"),
+        "missing build E0572: {combined}"
+    );
+    assert!(!exe.exists(), "denied build must not produce an executable");
+
+    // Root contract forbids are intersected into dependency package ceilings.
+    let dep_app = dir.join("app_forbid_dep");
+    let dep_core = dir.join("math_core_forbid");
+    write_math_core_pkg(&dep_core, MATH_CORE_BLOCKING);
+    write(
+        &dep_app.join("kor.pkg"),
+        "[package]\nname = \"my_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n\n[contract]\nruntime = \"hosted\"\ntrap = \"abort\"\nforbids = [\"Blocking\"]\n\n[dependencies]\nmath_core = { path = \"../math_core_forbid\" }\n",
+    );
+    write(&dep_app.join("src/main.kr"), APP_MAIN);
+    let dep_entry = dep_app.join("src/main.kr").to_string_lossy().to_string();
+    let (code, out, err) = run_kor(&["check", &dep_entry], &root);
+    assert_eq!(
+        code, 1,
+        "contract forbids must constrain dependency ceiling: {out} {err}"
+    );
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("E0572"), "missing dep E0572: {combined}");
+    assert!(combined.contains("math_core"), "{combined}");
+    assert!(combined.contains("Blocking"), "{combined}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kor_pkg_core_package_and_core_module_cannot_import_sys_pal() {
+    let root = kor1_root();
+    let dir = stage_root("pkg-contract-core-pal");
+    let pal_import = r#"@profile(.native)
+module main
+
+import sys.pal { hostName }
+
+export func main(): i32 {
+    return 0
+}
+"#;
+    let core_pkg = dir.join("core_pkg");
+    write(
+        &core_pkg.join("kor.pkg"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n",
+    );
+    write(&core_pkg.join("src/main.kr"), pal_import);
+    let core_entry = core_pkg.join("src/main.kr").to_string_lossy().to_string();
+    let (code, out, err) = run_kor(&["check", &core_entry], &root);
+    assert_eq!(code, 1, "core package PAL import must fail: {out} {err}");
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("E0570"), "missing E0570: {combined}");
+    assert!(combined.contains("sys.pal"), "{combined}");
+    assert!(combined.contains("PAL-free"), "{combined}");
+
+    let core_mod_pkg = dir.join("core_mod");
+    write(
+        &core_mod_pkg.join("kor.pkg"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.kr\"\n",
+    );
+    write(
+        &core_mod_pkg.join("src/main.kr"),
+        &pal_import.replace("module main", "module core.child"),
+    );
+    let core_mod_entry = core_mod_pkg
+        .join("src/main.kr")
+        .to_string_lossy()
+        .to_string();
+    let (code, out, err) = run_kor(&["check", &core_mod_entry], &root);
+    assert_eq!(code, 1, "core.* PAL import must fail: {out} {err}");
+    let combined = format!("{out}{err}");
+    assert!(combined.contains("E0570"), "missing E0570: {combined}");
+    assert!(combined.contains("core.child"), "{combined}");
+    assert!(combined.contains("sys.pal"), "{combined}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

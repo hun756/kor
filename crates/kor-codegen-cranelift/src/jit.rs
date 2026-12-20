@@ -45,14 +45,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     builder.symbol("kor_rt_trap_at", kor_rt_trap_at as *const () as *const u8);
     builder.symbol("kor_rt_trap_if", kor_rt_trap_if as *const () as *const u8);
     builder.symbol("kor_rt_trap_if2", kor_rt_trap_if2 as *const () as *const u8);
-    builder.symbol("kor_rt_now_ns", kor_rt_now_ns as *const () as *const u8);
-    builder.symbol("kor_rt_wall_ms", kor_rt_wall_ms as *const () as *const u8);
-    builder.symbol("kor_rt_sleep_ms", kor_rt_sleep_ms as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_diag_emit",
-        kor_rt_diag_emit as *const () as *const u8,
-    );
-    // Sprint 47: TLS KorContext handler stack + DiagCapture shims.
+    // Sprint 47: TLS KorContext handler stack.
     builder.symbol("kor_rt_ctx_push", kor_rt_ctx_push as *const () as *const u8);
     builder.symbol(
         "kor_rt_ctx_push_ptr",
@@ -60,44 +53,11 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol("kor_rt_ctx_pop", kor_rt_ctx_pop as *const () as *const u8);
     builder.symbol("kor_rt_ctx_cur", kor_rt_ctx_cur as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_ctx_depth",
-        kor_rt_ctx_depth as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_new",
-        kor_rt_diag_capture_new as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_free",
-        kor_rt_diag_capture_free as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_count",
-        kor_rt_diag_capture_count as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_diag_capture_slot",
-        kor_rt_diag_capture_slot as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_dbg_emit", kor_rt_dbg_emit as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_fs_remove",
-        kor_rt_fs_remove as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_fs_rename",
-        kor_rt_fs_rename as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_fs_list_dir",
-        kor_rt_fs_list_dir as *const () as *const u8,
-    );
     // Sprint 44: test-harness stdout alias (harness source declares
     // this name to avoid clashing with a user sys.rt import).
     builder.symbol(
         "kor_test_write_stdout",
-        kor_rt_write_stdout as *const () as *const u8,
+        pal_write_stdout as *const () as *const u8,
     );
     builder.symbol(
         "kor_alloc_aligned",
@@ -111,106 +71,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_free_aligned",
         kor_free_aligned as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_rt_write_stdout",
-        kor_rt_write_stdout as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_memset", kor_rt_memset as *const () as *const u8);
-    builder.symbol("kor_rt_memmove", kor_rt_memmove as *const () as *const u8);
     builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
     builder.symbol("memmove", libc_memmove as *const () as *const u8);
     builder.symbol("memset", libc_memset as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_write_stderr",
-        kor_rt_write_stderr as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_print_i32",
-        kor_rt_print_i32 as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_blake3", kor_rt_blake3 as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_env_is_set",
-        kor_rt_env_is_set as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_mkdir_all",
-        kor_rt_mkdir_all as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_mutex_new",
-        kor_rt_mutex_new as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_mutex_lock",
-        kor_rt_mutex_lock as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_mutex_unlock",
-        kor_rt_mutex_unlock as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_mutex_free",
-        kor_rt_mutex_free as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_thread_spawn",
-        kor_rt_thread_spawn as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_thread_join",
-        kor_rt_thread_join as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_thread_yield",
-        kor_rt_thread_yield as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_thread_hw_threads",
-        kor_rt_thread_hw_threads as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_argc", kor_rt_argc as *const () as *const u8);
-    builder.symbol("kor_rt_argv_len", kor_rt_argv_len as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_argv_copy",
-        kor_rt_argv_copy as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_file_size",
-        kor_rt_file_size as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_file_read_into",
-        kor_rt_file_read_into as *const () as *const u8,
-    );
-    // Registered ahead of its first `.kr` declaration: `kor1/sys/fs.kr` exposes
-    // only size/read_into today, and the AOT link shim already exports this
-    // symbol, so the JIT must match it to keep both backends interchangeable.
-    builder.symbol(
-        "kor_rt_file_write",
-        kor_rt_file_write as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_is_dir", kor_rt_is_dir as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_stdin_read",
-        kor_rt_stdin_read as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_stdout_write",
-        kor_rt_stdout_write as *const () as *const u8,
-    );
-    builder.symbol(
-        "kor_rt_list_kr_files",
-        kor_rt_list_kr_files as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_now_ms", kor_rt_now_ms as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_cpu_count",
-        kor_rt_cpu_count as *const () as *const u8,
-    );
-    builder.symbol("kor_rt_env_get", kor_rt_env_get as *const () as *const u8);
-    builder.symbol("kor_rt_cwd", kor_rt_cwd as *const () as *const u8);
-    builder.symbol("kor_rt_str_dup", kor_rt_str_dup as *const () as *const u8);
     builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
     builder.symbol(
         "__kor_pal_realloc",
@@ -247,39 +110,39 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "__kor_pal_argv_copy",
         jit_pal_argv_copy as *const () as *const u8,
     );
-    builder.symbol("__kor_pal_cwd", kor_rt_cwd as *const () as *const u8);
+    builder.symbol("__kor_pal_cwd", pal_cwd as *const () as *const u8);
     builder.symbol(
         "__kor_pal_file_size",
-        kor_rt_file_size as *const () as *const u8,
+        pal_file_size as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_file_read",
-        kor_rt_file_read_into as *const () as *const u8,
+        pal_file_read as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_file_write",
-        kor_rt_file_write as *const () as *const u8,
+        pal_file_write as *const () as *const u8,
     );
-    builder.symbol("__kor_pal_is_dir", kor_rt_is_dir as *const () as *const u8);
+    builder.symbol("__kor_pal_is_dir", pal_is_dir as *const () as *const u8);
     builder.symbol(
         "__kor_pal_mkdir_all",
-        kor_rt_mkdir_all as *const () as *const u8,
+        pal_mkdir_all as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_list_kr_files",
-        kor_rt_list_kr_files as *const () as *const u8,
+        pal_list_kr_files as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_fs_list_dir",
-        kor_rt_fs_list_dir as *const () as *const u8,
+        pal_fs_list_dir as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_fs_rename",
-        kor_rt_fs_rename as *const () as *const u8,
+        pal_fs_rename as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_fs_remove",
-        kor_rt_fs_remove as *const () as *const u8,
+        pal_fs_remove as *const () as *const u8,
     );
     builder.symbol("__kor_pal_now_ns", jit_now_ns as *const () as *const u8);
     builder.symbol("__kor_pal_wall_ms", jit_wall_ms as *const () as *const u8);
@@ -289,7 +152,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol(
         "__kor_pal_cpu_count",
-        kor_rt_cpu_count as *const () as *const u8,
+        pal_cpu_count as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_host_kind",
@@ -318,23 +181,23 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     );
     builder.symbol(
         "__kor_pal_hw_threads",
-        kor_rt_thread_hw_threads as *const () as *const u8,
+        pal_hw_threads as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_mutex_new",
-        kor_rt_mutex_new as *const () as *const u8,
+        pal_mutex_new as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_mutex_lock",
-        kor_rt_mutex_lock as *const () as *const u8,
+        pal_mutex_lock as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_mutex_unlock",
-        kor_rt_mutex_unlock as *const () as *const u8,
+        pal_mutex_unlock as *const () as *const u8,
     );
     builder.symbol(
         "__kor_pal_mutex_free",
-        kor_rt_mutex_free as *const () as *const u8,
+        pal_mutex_free as *const () as *const u8,
     );
     builder.symbol(
         "_aligned_malloc",
@@ -546,19 +409,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     Ok(JitCompiledModule { module })
 }
 
-/// Monotonic milliseconds since process start (Sprint 39 Faz 0.2
-/// phase timing). Pure: no effect, safe under any layer ceiling.
-pub(crate) extern "C" fn kor_rt_now_ms() -> i64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
 // Sprint 47: fixed-depth TLS KorContext handler stack. A foreign thread
 // starts at depth 0; overflow and mismatched pops trap deterministically.
 pub(crate) const KOR_CTX_MAX: usize = 32;
-const KOR_CTX_DIAG: u32 = 3;
-const KOR_DIAG_RING: usize = 256;
 
 struct KorCtxStack {
     channels: [u32; KOR_CTX_MAX],
@@ -579,12 +432,6 @@ impl KorCtxStack {
 std::thread_local! {
     static KOR_CTX: std::cell::RefCell<KorCtxStack> =
         const { std::cell::RefCell::new(KorCtxStack::new()) };
-}
-
-#[repr(C)]
-struct KorDiagCapture {
-    slots: [u64; KOR_DIAG_RING],
-    count: u64,
 }
 
 pub(crate) extern "C" fn kor_rt_ctx_push(channel: u32, handle: u64) -> u32 {
@@ -632,117 +479,6 @@ pub(crate) extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
     })
 }
 
-pub(crate) extern "C" fn kor_rt_ctx_depth() -> u32 {
-    KOR_CTX.with(|cell| cell.borrow().len as u32)
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_new() -> u64 {
-    let state = Box::new(KorDiagCapture {
-        slots: [0u64; KOR_DIAG_RING],
-        count: 0,
-    });
-    Box::into_raw(state) as usize as u64
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_free(handle: u64) {
-    if handle != 0 {
-        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
-        unsafe {
-            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
-        }
-    }
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
-    if handle == 0 {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
-}
-
-pub(crate) extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
-    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
-}
-
-/// Sprint 46: observability ring sink. Zero allocation, fixed-size
-/// static ring of (tag hash, value) slots; writes nothing anywhere
-/// (pure sink) so `diag.warn` is hermetic and inlinable. Returns void.
-/// Sprint 47: when a DiagCapture handler is on the TLS stack, records
-/// route into its ring instead (still zero allocation).
-pub(crate) extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
-    const RING: usize = 256;
-    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    if !tag_ptr.is_null() && tag_len > 0 {
-        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    let bits = val.to_bits() ^ hash;
-    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
-    if cap_obj != 0 {
-        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
-        // object, whose first u64 field is the KorDiagCapture handle.
-        let cap = unsafe { *((cap_obj as usize) as *const u64) };
-        if cap != 0 {
-            // SAFETY: cap is a live KorDiagCapture pointer.
-            unsafe {
-                let state = &mut *((cap as usize) as *mut KorDiagCapture);
-                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
-                state.slots[idx] = bits;
-                state.count += 1;
-            }
-            return;
-        }
-    }
-    if let Ok(mut slots) = SLOTS.lock() {
-        let idx = (hash as usize) & (RING - 1);
-        slots[idx] = bits;
-    }
-}
-
-/// Sprint 46: debug-only stderr line. Emitted calls are stripped at
-/// compile time in release mode (KOR_RELEASE=1); this shim is the
-/// debug-path sink.
-pub(crate) extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
-    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        ""
-    } else {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) })
-            .unwrap_or_default()
-    };
-    eprintln!("[kor-dbg] {msg} {val}");
-}
-
-/// Sprint 45: monotonic nanoseconds since process start.
-pub(crate) extern "C" fn kor_rt_now_ns() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-/// Sprint 45: wall-clock Unix epoch milliseconds.
-pub(crate) extern "C" fn kor_rt_wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
-}
-
-/// Sprint 45: sleep for the given milliseconds.
-pub(crate) extern "C" fn kor_rt_sleep_ms(ms: u64) {
-    std::thread::sleep(std::time::Duration::from_millis(ms));
-}
-
 /// Sprint 45: shared fs error mapping (0 ok; -1 NotFound,
 /// -2 PermissionDenied, -3 AlreadyExists, -4 IoFailure).
 fn kor_fs_err_code(error: &std::io::Error) -> i32 {
@@ -755,7 +491,7 @@ fn kor_fs_err_code(error: &std::io::Error) -> i32 {
     }
 }
 
-pub(crate) extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
+pub(crate) extern "C" fn pal_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
     let Some(path) = raw_path(path_ptr, path_len) else {
         return -4;
     };
@@ -765,7 +501,7 @@ pub(crate) extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) 
     }
 }
 
-pub(crate) extern "C" fn kor_rt_fs_rename(
+pub(crate) extern "C" fn pal_fs_rename(
     src_ptr: *const u8,
     src_len: usize,
     dst_ptr: *const u8,
@@ -783,7 +519,7 @@ pub(crate) extern "C" fn kor_rt_fs_rename(
 /// Sprint 45: sorted newline-joined entry names (each name followed
 /// by a newline). Null/small buffer returns the needed byte count;
 /// errors are negative spec codes.
-pub(crate) extern "C" fn kor_rt_fs_list_dir(
+pub(crate) extern "C" fn pal_fs_list_dir(
     path_ptr: *const u8,
     path_len: usize,
     out_ptr: *mut u8,
@@ -818,7 +554,7 @@ pub(crate) extern "C" fn kor_rt_fs_list_dir(
 
 /// Sprint 40 Faz 1.1: hardware thread count for the parallel
 /// front-end (`KOR1_JOBS`). Pure: no effect, safe under any ceiling.
-pub(crate) extern "C" fn kor_rt_cpu_count() -> u32 {
+pub(crate) extern "C" fn pal_cpu_count() -> u32 {
     std::thread::available_parallelism()
         .map(|n| u32::try_from(n.get()).unwrap_or(1))
         .unwrap_or(1)
@@ -1014,23 +750,6 @@ unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usize) {
     unsafe { kor_rt_free(ptr, size, align) }
 }
 
-unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
-    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
-}
-
-unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
-    if dst.is_null() || src.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
-    // ptr::copy matches memmove and handles overlap direction-safely.
-    unsafe { std::ptr::copy(src, dst, len) };
-}
-
 unsafe extern "C" fn libc_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if !dst.is_null() && !src.is_null() && len > 0 {
         // SAFETY: the backend emits memcpy only for non-overlapping buffers.
@@ -1056,7 +775,7 @@ unsafe extern "C" fn libc_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 
     dst
 }
 
-unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+unsafe extern "C" fn pal_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -1067,63 +786,25 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let _ = std::io::Write::flush(&mut stdout);
 }
 
-unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stderr = std::io::stderr().lock();
-    let _ = std::io::Write::write_all(&mut stderr, bytes);
-    let _ = std::io::Write::flush(&mut stderr);
-}
-
-unsafe extern "C" fn kor_rt_print_i32(value: i32) {
-    println!("{value}");
-}
-
-// Sprint 35 stdio shims for the native `kor1 lsp` JSON-RPC loop (JIT
-// copy; the AOT RUNTIME_SHIM further down carries the same pair).
-unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
-    if ptr.is_null() || cap == 0 {
-        return 0;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `cap` bytes.
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    let mut stdin = std::io::stdin().lock();
-    match std::io::Read::read(&mut stdin, buf) {
-        Ok(n) => n as isize,
-        Err(_) => -1,
-    }
-}
-
-unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() {
-        return if len == 0 { 0 } else { -1 };
-    }
-    // SAFETY: the caller passes a readable buffer for exactly `len` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stdout = std::io::stdout().lock();
-    match std::io::Write::write_all(&mut stdout, bytes)
-        .and_then(|()| std::io::Write::flush(&mut stdout))
-    {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
-}
-
-// Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
-// the JIT runtime below and the AOT RUNTIME_SHIM copy further down. No SIMD,
-// no unsafe in the hashing core itself.
+// Portable BLAKE3-256 (Sprint 32B): test-only reference implementation used
+// to cross-check `kor_base::ContentHash` parity. No SIMD, no unsafe in the
+// hashing core itself.
+#[cfg(test)]
 const B3_IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
+#[cfg(test)]
 const B3_MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+#[cfg(test)]
 const B3_CHUNK_START: u32 = 1;
+#[cfg(test)]
 const B3_CHUNK_END: u32 = 2;
+#[cfg(test)]
 const B3_PARENT: u32 = 4;
+#[cfg(test)]
 const B3_ROOT: u32 = 8;
 
+#[cfg(test)]
 fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
     state[d] = (state[d] ^ state[a]).rotate_right(16);
@@ -1135,6 +816,7 @@ fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, 
     state[b] = (state[b] ^ state[c]).rotate_right(7);
 }
 
+#[cfg(test)]
 fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
     b3_g(state, 0, 4, 8, 12, m[0], m[1]);
     b3_g(state, 1, 5, 9, 13, m[2], m[3]);
@@ -1146,6 +828,7 @@ fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
     b3_g(state, 3, 4, 9, 14, m[14], m[15]);
 }
 
+#[cfg(test)]
 fn b3_permute(m: &mut [u32; 16]) {
     let mut out = [0u32; 16];
     for i in 0..16 {
@@ -1154,6 +837,7 @@ fn b3_permute(m: &mut [u32; 16]) {
     *m = out;
 }
 
+#[cfg(test)]
 fn b3_compress(
     cv: &[u32; 8],
     block: &[u32; 16],
@@ -1192,6 +876,7 @@ fn b3_compress(
     out
 }
 
+#[cfg(test)]
 struct B3Output {
     input_cv: [u32; 8],
     block: [u32; 16],
@@ -1200,6 +885,7 @@ struct B3Output {
     flags: u32,
 }
 
+#[cfg(test)]
 impl B3Output {
     fn chaining_value(&self) -> [u32; 8] {
         let out = b3_compress(
@@ -1227,6 +913,7 @@ impl B3Output {
     }
 }
 
+#[cfg(test)]
 struct B3Chunk {
     cv: [u32; 8],
     chunk_counter: u64,
@@ -1235,6 +922,7 @@ struct B3Chunk {
     blocks: u8,
 }
 
+#[cfg(test)]
 impl B3Chunk {
     fn new(chunk_counter: u64) -> Self {
         Self {
@@ -1287,6 +975,7 @@ impl B3Chunk {
     }
 }
 
+#[cfg(test)]
 fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
     let mut block = [0u32; 16];
     block[..8].copy_from_slice(left);
@@ -1300,6 +989,7 @@ fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
     }
 }
 
+#[cfg(test)]
 fn blake3_hash(data: &[u8]) -> [u8; 32] {
     let mut chunk = B3Chunk::new(0);
     let mut stack: Vec<[u32; 8]> = Vec::new();
@@ -1329,69 +1019,11 @@ fn blake3_hash(data: &[u8]) -> [u8; 32] {
     out.root_digest()
 }
 
-unsafe extern "C" fn kor_rt_blake3(data_ptr: *const u8, data_len: usize, out_ptr: *mut u8) {
-    if out_ptr.is_null() {
-        return;
-    }
-    let data: &[u8] = if data_ptr.is_null() || data_len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller (kor1 runtime) passes a valid data slice and a
-        // writable 32-byte output buffer, per the kor_rt_blake3 contract.
-        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
-    };
-    let digest = blake3_hash(data);
-    // SAFETY: out_ptr is writable for 32 bytes per the contract above.
-    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out_ptr, 32) };
-}
-
-unsafe extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
-    if name_ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: name_ptr/name_len describe a valid UTF-8-ish env var name.
-    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-    let name = String::from_utf8_lossy(bytes);
-    match std::env::var_os(name.as_ref()) {
-        Some(_) => 1,
-        _ => 0,
-    }
-}
-
-/// Sprint 40 Faz 1.1: copies an env var value into `out_ptr`
-/// (capacity `out_cap` bytes) and returns the byte length actually
-/// copied (truncated at capacity), or -1 when unset. Lets kor1 read
-/// values like `KOR1_JOBS`, not just presence.
-unsafe extern "C" fn kor_rt_env_get(
-    name_ptr: *const u8,
-    name_len: usize,
-    out_ptr: *mut u8,
-    out_cap: usize,
-) -> i32 {
-    if name_ptr.is_null() || out_ptr.is_null() {
-        return -1;
-    }
-    // SAFETY: name_ptr/name_len describe a valid env var name;
-    // out_ptr has room for out_cap bytes per the contract.
-    let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-    let name = String::from_utf8_lossy(bytes);
-    match std::env::var(name.as_ref()) {
-        Ok(value) => {
-            let raw = value.as_bytes();
-            let n = raw.len().min(out_cap);
-            // SAFETY: out_ptr writable for out_cap bytes.
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_ptr, n) };
-            i32::try_from(n).unwrap_or(i32::MAX)
-        }
-        Err(_) => -1,
-    }
-}
-
 // Sprint 53: std.env shims (JIT copy; the AOT RUNTIME_SHIM further
-// down carries the same pair). `kor_rt_cwd` is a size query when
+// down carries the same pair). `pal_cwd` is a size query when
 // `out_ptr` is null, otherwise copies the current directory into the
 // caller's buffer; negative results are error codes.
-unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
+unsafe extern "C" fn pal_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
     let Ok(cwd) = std::env::current_dir() else {
         return -1;
     };
@@ -1412,33 +1044,7 @@ unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
     need
 }
 
-// Allocates `max(len + 1, 32)` bytes (matching String's heap layout and
-// `kor_rt_free(ptr, cap, 8)`), copies `src_len` bytes and NUL-terminates.
-// Returns null on allocation failure or null source.
-unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
-    if src_ptr.is_null() && src_len > 0 {
-        return std::ptr::null_mut();
-    }
-    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
-    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: layout has non-zero size and valid alignment.
-    let out = unsafe { std::alloc::alloc(layout) };
-    if out.is_null() {
-        return std::ptr::null_mut();
-    }
-    if src_len > 0 {
-        // SAFETY: src_ptr readable for src_len bytes; out has cap >= src_len+1
-        // bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
-    }
-    // SAFETY: out has cap > src_len bytes.
-    unsafe { *out.add(src_len) = 0 };
-    out
-}
-
-unsafe extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
+unsafe extern "C" fn pal_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
     if path_ptr.is_null() {
         return 0;
     }
@@ -1460,7 +1066,7 @@ struct RawOsMutex {
     cv: std::sync::Condvar,
 }
 
-unsafe extern "C" fn kor_rt_mutex_new() -> u64 {
+unsafe extern "C" fn pal_mutex_new() -> u64 {
     let mutex = Box::new(RawOsMutex {
         locked: std::sync::Mutex::new(false),
         cv: std::sync::Condvar::new(),
@@ -1468,11 +1074,11 @@ unsafe extern "C" fn kor_rt_mutex_new() -> u64 {
     Box::into_raw(mutex) as usize as u64
 }
 
-unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
+unsafe extern "C" fn pal_mutex_lock(handle: u64) {
     if handle == 0 {
         return;
     }
-    // SAFETY: handle comes from kor_rt_mutex_new and outlives the lock.
+    // SAFETY: handle comes from pal_mutex_new and outlives the lock.
     let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
     let mut guard = match mutex.locked.lock() {
         Ok(guard) => guard,
@@ -1487,11 +1093,11 @@ unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
     *guard = true;
 }
 
-unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
+unsafe extern "C" fn pal_mutex_unlock(handle: u64) {
     if handle == 0 {
         return;
     }
-    // SAFETY: handle comes from kor_rt_mutex_new and outlives the unlock.
+    // SAFETY: handle comes from pal_mutex_new and outlives the unlock.
     let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
     let mut guard = match mutex.locked.lock() {
         Ok(guard) => guard,
@@ -1501,16 +1107,17 @@ unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
     mutex.cv.notify_one();
 }
 
-unsafe extern "C" fn kor_rt_mutex_free(handle: u64) {
+unsafe extern "C" fn pal_mutex_free(handle: u64) {
     if handle == 0 {
         return;
     }
-    // SAFETY: handle came from kor_rt_mutex_new and is freed exactly once.
+    // SAFETY: handle came from pal_mutex_new and is freed exactly once.
     let mutex = unsafe { Box::from_raw(handle as usize as *mut RawOsMutex) };
     drop(mutex);
 }
 
-unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
+#[cfg(test)]
+unsafe extern "C" fn pal_thread_spawn(entry: usize, arg: usize) -> u64 {
     if entry == 0 {
         return 0;
     }
@@ -1522,11 +1129,12 @@ unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
     Box::into_raw(Box::new(handle)) as usize as u64
 }
 
-unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
+#[cfg(test)]
+unsafe extern "C" fn pal_thread_join(handle: u64) -> i32 {
     if handle == 0 {
         return -1;
     }
-    // SAFETY: handle came from kor_rt_thread_spawn and is joined once.
+    // SAFETY: handle came from pal_thread_spawn and is joined once.
     let boxed = unsafe { Box::from_raw(handle as usize as *mut std::thread::JoinHandle<()>) };
     match boxed.join() {
         Ok(()) => 0,
@@ -1534,11 +1142,12 @@ unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
     }
 }
 
-unsafe extern "C" fn kor_rt_thread_yield() {
+#[cfg(test)]
+unsafe extern "C" fn pal_thread_yield() {
     std::thread::yield_now();
 }
 
-unsafe extern "C" fn kor_rt_thread_hw_threads() -> usize {
+unsafe extern "C" fn pal_hw_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
@@ -1554,11 +1163,11 @@ pub(crate) fn set_jit_args(args: Vec<String>) {
     }
 }
 
-unsafe extern "C" fn kor_rt_argc() -> usize {
+unsafe extern "C" fn pal_argc() -> usize {
     args_store().lock().map(|args| args.len()).unwrap_or(0)
 }
 
-unsafe extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
+unsafe extern "C" fn pal_argv_len(idx: usize) -> usize {
     args_store()
         .lock()
         .ok()
@@ -1566,7 +1175,7 @@ unsafe extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
         .unwrap_or(0)
 }
 
-unsafe extern "C" fn kor_rt_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+unsafe extern "C" fn pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
     if dst.is_null() {
         return 0;
     }
@@ -1593,7 +1202,7 @@ fn raw_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(text))
 }
 
-unsafe extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+unsafe extern "C" fn pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
     let Some(path) = raw_path(path_ptr, path_len) else {
         return -2;
     };
@@ -1604,7 +1213,7 @@ unsafe extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i
     }
 }
 
-unsafe extern "C" fn kor_rt_file_read_into(
+unsafe extern "C" fn pal_file_read(
     path_ptr: *const u8,
     path_len: usize,
     dst: *mut u8,
@@ -1628,7 +1237,7 @@ unsafe extern "C" fn kor_rt_file_read_into(
     }
 }
 
-unsafe extern "C" fn kor_rt_file_write(
+unsafe extern "C" fn pal_file_write(
     path_ptr: *const u8,
     path_len: usize,
     data_ptr: *const u8,
@@ -1672,7 +1281,7 @@ fn collect_kr_files(dir: &std::path::Path) -> Vec<String> {
     files
 }
 
-unsafe extern "C" fn kor_rt_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
+unsafe extern "C" fn pal_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
     let Some(path) = raw_path(path_ptr, path_len) else {
         return 0;
     };
@@ -1682,7 +1291,7 @@ unsafe extern "C" fn kor_rt_is_dir(path_ptr: *const u8, path_len: usize) -> i32 
 /// Writes the sorted, newline-separated `.kr` paths under `dir` into `dst`.
 /// A null `dst` is a size query and returns the needed byte count; `-1` means
 /// the path is not a directory, `-2` an invalid path, `-3` a short buffer.
-unsafe extern "C" fn kor_rt_list_kr_files(
+unsafe extern "C" fn pal_list_kr_files(
     dir_ptr: *const u8,
     dir_len: usize,
     dst: *mut u8,
@@ -3403,13 +3012,13 @@ unsafe extern "C" fn jit_pal_save_args(argc: i32, argv: *const *const u8) {
     set_jit_args(out);
 }
 unsafe extern "C" fn jit_pal_argc() -> usize {
-    unsafe { kor_rt_argc() }
+    unsafe { pal_argc() }
 }
 unsafe extern "C" fn jit_pal_argv_len(idx: usize) -> usize {
-    unsafe { kor_rt_argv_len(idx) }
+    unsafe { pal_argv_len(idx) }
 }
 unsafe extern "C" fn jit_pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
-    unsafe { kor_rt_argv_copy(idx, dst, cap) }
+    unsafe { pal_argv_copy(idx, dst, cap) }
 }
 unsafe extern "C" fn jit_pal_sleep_ms(ms: u64) {
     jit_sleep_ms(ms);
@@ -3740,39 +3349,27 @@ pub unsafe extern "C" fn kor_rt_trap_if2(
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_test_write_stdout(ptr: *const u8, len: usize) {
-    unsafe { kor_rt_write_stdout(ptr, len) }
+    unsafe { pal_write_stdout(ptr, len) }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_now_ms() -> i64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    start.elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_now_ns() -> u64 {
+fn pal_now_ns() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_wall_ms() -> u64 {
+fn pal_wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_sleep_ms(ms: u64) {
+fn pal_sleep_ms(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 const KOR_CTX_MAX: usize = 32;
-const KOR_CTX_DIAG: u32 = 3;
-const KOR_DIAG_RING: usize = 256;
 
 struct KorCtxStack {
     channels: [u32; KOR_CTX_MAX],
@@ -3793,12 +3390,6 @@ impl KorCtxStack {
 std::thread_local! {
     static KOR_CTX: std::cell::RefCell<KorCtxStack> =
         const { std::cell::RefCell::new(KorCtxStack::new()) };
-}
-
-#[repr(C)]
-struct KorDiagCapture {
-    slots: [u64; KOR_DIAG_RING],
-    count: u64,
 }
 
 #[no_mangle]
@@ -3850,95 +3441,6 @@ pub extern "C" fn kor_rt_ctx_cur(channel: u32) -> u64 {
     })
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_ctx_depth() -> u32 {
-    KOR_CTX.with(|cell| cell.borrow().len as u32)
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_new() -> u64 {
-    let state = Box::new(KorDiagCapture {
-        slots: [0u64; KOR_DIAG_RING],
-        count: 0,
-    });
-    Box::into_raw(state) as usize as u64
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_free(handle: u64) {
-    if handle != 0 {
-        // SAFETY: handle came from kor_rt_diag_capture_new and is freed once.
-        unsafe {
-            drop(Box::from_raw(handle as usize as *mut KorDiagCapture));
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_count(handle: u64) -> u64 {
-    if handle == 0 {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer from kor_rt_diag_capture_new.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).count }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_capture_slot(handle: u64, idx: u32) -> u64 {
-    if handle == 0 || (idx as usize) >= KOR_DIAG_RING {
-        return 0;
-    }
-    // SAFETY: handle is a live capture pointer; idx is bounds-checked above.
-    unsafe { (*((handle as usize) as *const KorDiagCapture)).slots[idx as usize] }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_diag_emit(tag_ptr: *const u8, tag_len: usize, val: f64) {
-    const RING: usize = 256;
-    static SLOTS: std::sync::Mutex<[u64; RING]> = std::sync::Mutex::new([0; RING]);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    if !tag_ptr.is_null() && tag_len > 0 {
-        // SAFETY: caller passes a readable tag buffer of `tag_len` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(tag_ptr, tag_len) };
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    let bits = val.to_bits() ^ hash;
-    let cap_obj = kor_rt_ctx_cur(KOR_CTX_DIAG);
-    if cap_obj != 0 {
-        // SAFETY: the DIAG channel stores a pointer to the Kor DiagCapture
-        // object, whose first u64 field is the KorDiagCapture handle.
-        let cap = unsafe { *((cap_obj as usize) as *const u64) };
-        if cap != 0 {
-            // SAFETY: cap is a live KorDiagCapture pointer.
-            unsafe {
-                let state = &mut *((cap as usize) as *mut KorDiagCapture);
-                let idx = (state.count as usize) & (KOR_DIAG_RING - 1);
-                state.slots[idx] = bits;
-                state.count += 1;
-            }
-            return;
-        }
-    }
-    if let Ok(mut slots) = SLOTS.lock() {
-        let idx = (hash as usize) & (RING - 1);
-        slots[idx] = bits;
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_dbg_emit(msg_ptr: *const u8, msg_len: usize, val: i64) {
-    // SAFETY: caller passes a readable message buffer of `msg_len` bytes.
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        ""
-    } else {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) }).unwrap_or_default()
-    };
-    eprintln!("[kor-dbg] {msg} {val}");
-}
-
 fn kor_fs_err_code(error: &std::io::Error) -> i32 {
     use std::io::ErrorKind;
     match error.kind() {
@@ -3958,8 +3460,7 @@ fn kor_raw_path(ptr: *const u8, len: usize) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
+fn pal_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
     let Some(path) = kor_raw_path(path_ptr, path_len) else {
         return -4;
     };
@@ -3969,8 +3470,7 @@ pub extern "C" fn kor_rt_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_fs_rename(
+fn pal_fs_rename(
     src_ptr: *const u8,
     src_len: usize,
     dst_ptr: *const u8,
@@ -3985,8 +3485,7 @@ pub extern "C" fn kor_rt_fs_rename(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_fs_list_dir(
+fn pal_fs_list_dir(
     path_ptr: *const u8,
     path_len: usize,
     out_ptr: *mut u8,
@@ -4019,8 +3518,7 @@ pub extern "C" fn kor_rt_fs_list_dir(
     needed
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_cpu_count() -> u32 {
+fn pal_cpu_count() -> u32 {
     std::thread::available_parallelism()
         .map(|n| u32::try_from(n.get()).unwrap_or(1))
         .unwrap_or(1)
@@ -4046,27 +3544,7 @@ pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usiz
     unsafe { kor_rt_free(ptr, size, align) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_memset(ptr: *mut u8, val: i32, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes a writable buffer for exactly `len` bytes.
-    unsafe { std::ptr::write_bytes(ptr, val as u8, len) };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_memmove(dst: *mut u8, src: *const u8, len: usize) {
-    if dst.is_null() || src.is_null() || len == 0 {
-        return;
-    }
-    // SAFETY: the caller passes overlapping or disjoint buffers of `len` bytes;
-    // ptr::copy matches memmove and handles overlap direction-safely.
-    unsafe { std::ptr::copy(src, dst, len) };
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+unsafe fn pal_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -4076,258 +3554,7 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let _ = stdout.flush();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_write_stderr(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(bytes);
-    let _ = stderr.flush();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
-    println!("{value}");
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_stdin_read(ptr: *mut u8, cap: usize) -> isize {
-    if ptr.is_null() || cap == 0 {
-        return 0;
-    }
-    let buf = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    let mut stdin = std::io::stdin().lock();
-    match stdin.read(buf) {
-        Ok(n) => n as isize,
-        Err(_) => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_stdout_write(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() {
-        return if len == 0 { 0 } else { -1 };
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
-}
-
-// Portable BLAKE3-256 (Sprint 32B): textbook implementation used by both
-// the JIT runtime below and the AOT RUNTIME_SHIM copy further down. No SIMD,
-// no unsafe in the hashing core itself.
-const B3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-const B3_MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-const B3_CHUNK_START: u32 = 1;
-const B3_CHUNK_END: u32 = 2;
-const B3_PARENT: u32 = 4;
-const B3_ROOT: u32 = 8;
-
-fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
-}
-
-fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
-    b3_g(state, 0, 4, 8, 12, m[0], m[1]);
-    b3_g(state, 1, 5, 9, 13, m[2], m[3]);
-    b3_g(state, 2, 6, 10, 14, m[4], m[5]);
-    b3_g(state, 3, 7, 11, 15, m[6], m[7]);
-    b3_g(state, 0, 5, 10, 15, m[8], m[9]);
-    b3_g(state, 1, 6, 11, 12, m[10], m[11]);
-    b3_g(state, 2, 7, 8, 13, m[12], m[13]);
-    b3_g(state, 3, 4, 9, 14, m[14], m[15]);
-}
-
-fn b3_permute(m: &mut [u32; 16]) {
-    let mut out = [0u32; 16];
-    for i in 0..16 {
-        out[i] = m[B3_MSG_PERMUTATION[i]];
-    }
-    *m = out;
-}
-
-fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
-    let mut state = [
-        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
-        counter as u32, (counter >> 32) as u32, block_len, flags,
-    ];
-    let mut msg = *block;
-    for _ in 0..7 {
-        b3_round(&mut state, &msg);
-        b3_permute(&mut msg);
-    }
-    let mut out = [0u32; 16];
-    for i in 0..8 {
-        out[i] = state[i] ^ state[i + 8];
-        out[i + 8] = state[i + 8] ^ cv[i];
-    }
-    out
-}
-
-struct B3Output {
-    input_cv: [u32; 8],
-    block: [u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-}
-
-impl B3Output {
-    fn chaining_value(&self) -> [u32; 8] {
-        let out = b3_compress(&self.input_cv, &self.block, self.counter, self.block_len, self.flags);
-        out[..8].try_into().unwrap_or([0; 8])
-    }
-    fn root_digest(&self) -> [u8; 32] {
-        let out = b3_compress(
-            &self.input_cv,
-            &self.block,
-            self.counter,
-            self.block_len,
-            self.flags | B3_ROOT,
-        );
-        let mut digest = [0u8; 32];
-        for (i, word) in out[..8].iter().enumerate() {
-            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        digest
-    }
-}
-
-struct B3Chunk {
-    cv: [u32; 8],
-    chunk_counter: u64,
-    buf: [u8; 64],
-    buf_len: usize,
-    blocks: u8,
-}
-
-impl B3Chunk {
-    fn new(chunk_counter: u64) -> Self {
-        Self {
-            cv: B3_IV,
-            chunk_counter,
-            buf: [0; 64],
-            buf_len: 0,
-            blocks: 0,
-        }
-    }
-    fn len(&self) -> usize {
-        usize::from(self.blocks) * 64 + self.buf_len
-    }
-    fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            if self.buf_len == 64 {
-                let mut block = [0u32; 16];
-                for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
-                    *word = u32::from_le_bytes(
-                        chunk.try_into().unwrap_or([0; 4]),
-                    );
-                }
-                let start_flag = if self.blocks == 0 { B3_CHUNK_START } else { 0 };
-                let out = b3_compress(&self.cv, &block, self.chunk_counter, 64, start_flag);
-                self.cv.copy_from_slice(&out[..8]);
-                self.blocks += 1;
-                self.buf = [0; 64];
-                self.buf_len = 0;
-            }
-            let take = (64 - self.buf_len).min(input.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
-            self.buf_len += take;
-            input = &input[take..];
-        }
-    }
-    fn output(&self) -> B3Output {
-        let mut flags = B3_CHUNK_END;
-        if self.blocks == 0 {
-            flags |= B3_CHUNK_START;
-        }
-        let mut block = [0u32; 16];
-        for (word, chunk) in block.iter_mut().zip(self.buf.chunks_exact(4)) {
-            *word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
-        }
-        B3Output {
-            input_cv: self.cv,
-            block,
-            counter: self.chunk_counter,
-            block_len: self.buf_len as u32,
-            flags,
-        }
-    }
-}
-
-fn b3_parent_output(left: &[u32; 8], right: &[u32; 8]) -> B3Output {
-    let mut block = [0u32; 16];
-    block[..8].copy_from_slice(left);
-    block[8..].copy_from_slice(right);
-    B3Output {
-        input_cv: B3_IV,
-        block,
-        counter: 0,
-        block_len: 64,
-        flags: B3_PARENT,
-    }
-}
-
-fn blake3_hash(data: &[u8]) -> [u8; 32] {
-    let mut chunk = B3Chunk::new(0);
-    let mut stack: Vec<[u32; 8]> = Vec::new();
-    let mut input = data;
-    while !input.is_empty() {
-        if chunk.len() == 1024 {
-            let mut cv = chunk.output().chaining_value();
-            let mut total_chunks = chunk.chunk_counter + 1;
-            chunk = B3Chunk::new(total_chunks);
-            while total_chunks & 1 == 0 {
-                let left = stack.pop().unwrap_or(B3_IV);
-                cv = b3_parent_output(&left, &cv).chaining_value();
-                total_chunks >>= 1;
-            }
-            stack.push(cv);
-        }
-        let take = (1024 - chunk.len()).min(input.len());
-        chunk.update(&input[..take]);
-        input = &input[take..];
-    }
-    let mut out = chunk.output();
-    let mut i = stack.len();
-    while i > 0 {
-        i -= 1;
-        out = b3_parent_output(&stack[i], &out.chaining_value());
-    }
-    out.root_digest()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_blake3(data_ptr: *const u8, data_len: usize, out_ptr: *mut u8) {
-    if out_ptr.is_null() {
-        return;
-    }
-    let data: &[u8] = if data_ptr.is_null() || data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
-    };
-    let digest = blake3_hash(data);
-    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), out_ptr, 32) };
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
+fn pal_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
     if name_ptr.is_null() {
         return 0;
     }
@@ -4339,8 +3566,7 @@ pub extern "C" fn kor_rt_env_is_set(name_ptr: *const u8, name_len: usize) -> i32
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_env_get(
+unsafe fn pal_env_get(
     name_ptr: *const u8,
     name_len: usize,
     out_ptr: *mut u8,
@@ -4364,8 +3590,7 @@ pub unsafe extern "C" fn kor_rt_env_get(
 
 // Sprint 53: std.env shims (AOT copy; the JIT runtime above carries
 // identical bodies).
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
+unsafe fn pal_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
     let Ok(cwd) = std::env::current_dir() else {
         return -1;
     };
@@ -4384,28 +3609,7 @@ pub unsafe extern "C" fn kor_rt_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
     need
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_str_dup(src_ptr: *const u8, src_len: usize) -> *mut u8 {
-    if src_ptr.is_null() && src_len > 0 {
-        return std::ptr::null_mut();
-    }
-    let cap = if src_len + 1 < 32 { 32 } else { src_len + 1 };
-    let Ok(layout) = std::alloc::Layout::from_size_align(cap, 8) else {
-        return std::ptr::null_mut();
-    };
-    let out = unsafe { std::alloc::alloc(layout) };
-    if out.is_null() {
-        return std::ptr::null_mut();
-    }
-    if src_len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(src_ptr, out, src_len) };
-    }
-    unsafe { *out.add(src_len) = 0 };
-    out
-}
-
-#[no_mangle]
-pub extern "C" fn kor_rt_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
+fn pal_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
     if path_ptr.is_null() {
         return 0;
     }
@@ -4424,8 +3628,7 @@ struct RawOsMutex {
     cv: std::sync::Condvar,
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_mutex_new() -> u64 {
+fn pal_mutex_new() -> u64 {
     let mutex = Box::new(RawOsMutex {
         locked: std::sync::Mutex::new(false),
         cv: std::sync::Condvar::new(),
@@ -4433,11 +3636,11 @@ pub extern "C" fn kor_rt_mutex_new() -> u64 {
     Box::into_raw(mutex) as usize as u64
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
+unsafe fn pal_mutex_lock(handle: u64) {
     if handle == 0 {
         return;
     }
+    // SAFETY: handle comes from pal_mutex_new and outlives the lock.
     let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
     let mut guard = match mutex.locked.lock() {
         Ok(guard) => guard,
@@ -4452,11 +3655,11 @@ pub unsafe extern "C" fn kor_rt_mutex_lock(handle: u64) {
     *guard = true;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
+unsafe fn pal_mutex_unlock(handle: u64) {
     if handle == 0 {
         return;
     }
+    // SAFETY: handle comes from pal_mutex_new and outlives the unlock.
     let mutex = unsafe { &*(handle as usize as *const RawOsMutex) };
     let mut guard = match mutex.locked.lock() {
         Ok(guard) => guard,
@@ -4466,17 +3669,16 @@ pub unsafe extern "C" fn kor_rt_mutex_unlock(handle: u64) {
     mutex.cv.notify_one();
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_mutex_free(handle: u64) {
+unsafe fn pal_mutex_free(handle: u64) {
     if handle == 0 {
         return;
     }
+    // SAFETY: handle came from pal_mutex_new and is freed exactly once.
     let mutex = unsafe { Box::from_raw(handle as usize as *mut RawOsMutex) };
     drop(mutex);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
+unsafe fn pal_thread_spawn(entry: usize, arg: usize) -> u64 {
     if entry == 0 {
         return 0;
     }
@@ -4485,8 +3687,7 @@ pub unsafe extern "C" fn kor_rt_thread_spawn(entry: usize, arg: usize) -> u64 {
     Box::into_raw(Box::new(handle)) as usize as u64
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
+unsafe fn pal_thread_join(handle: u64) -> i32 {
     if handle == 0 {
         return -1;
     }
@@ -4497,32 +3698,27 @@ pub unsafe extern "C" fn kor_rt_thread_join(handle: u64) -> i32 {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_thread_yield() {
+fn pal_thread_yield() {
     std::thread::yield_now();
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_thread_hw_threads() -> usize {
+fn pal_hw_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 
-#[no_mangle]
-pub extern "C" fn kor_rt_argc() -> usize {
+fn pal_argc() -> usize {
     std::env::args_os().count()
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_argv_len(idx: usize) -> usize {
+fn pal_argv_len(idx: usize) -> usize {
     std::env::args_os()
         .nth(idx)
         .map(|argument| argument.to_string_lossy().len())
         .unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
+unsafe fn pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
     if dst.is_null() {
         return 0;
     }
@@ -4544,8 +3740,7 @@ fn shim_path(ptr: *const u8, len: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(text))
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
+fn pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
     let Some(path) = shim_path(path_ptr, path_len) else {
         return -2;
     };
@@ -4556,8 +3751,7 @@ pub extern "C" fn kor_rt_file_size(path_ptr: *const u8, path_len: usize) -> i64 
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_file_read_into(
+fn pal_file_read(
     path_ptr: *const u8,
     path_len: usize,
     dst: *mut u8,
@@ -4580,8 +3774,7 @@ pub extern "C" fn kor_rt_file_read_into(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_file_write(
+fn pal_file_write(
     path_ptr: *const u8,
     path_len: usize,
     data_ptr: *const u8,
@@ -4624,16 +3817,14 @@ fn shim_collect_kr_files(dir: &std::path::Path) -> Vec<String> {
     files
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
+fn pal_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
     let Some(path) = shim_path(path_ptr, path_len) else {
         return 0;
     };
     if path.is_dir() { 1 } else { 0 }
 }
 
-#[no_mangle]
-pub extern "C" fn kor_rt_list_kr_files(
+fn pal_list_kr_files(
     dir_ptr: *const u8,
     dir_len: usize,
     dst: *mut u8,
@@ -4718,12 +3909,12 @@ pub unsafe extern "C" fn __kor_pal_read_fd(fd: i32, ptr: *mut u8, len: usize) ->
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
-    kor_rt_env_is_set(name_ptr, name_len)
+    pal_env_is_set(name_ptr, name_len)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_env_get(name_ptr: *const u8, name_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32 {
-    unsafe { kor_rt_env_get(name_ptr, name_len, out_ptr, out_cap) }
+    unsafe { pal_env_get(name_ptr, name_len, out_ptr, out_cap) }
 }
 
 #[no_mangle]
@@ -4733,87 +3924,87 @@ pub extern "C" fn __kor_pal_save_args(argc: i32, argv: *const *const u8) {
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_argc() -> usize {
-    kor_rt_argc()
+    pal_argc()
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_argv_len(idx: usize) -> usize {
-    kor_rt_argv_len(idx)
+    pal_argv_len(idx)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_argv_copy(idx: usize, dst: *mut u8, cap: usize) -> usize {
-    unsafe { kor_rt_argv_copy(idx, dst, cap) }
+    unsafe { pal_argv_copy(idx, dst, cap) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_cwd(out_ptr: *mut u8, out_cap: usize) -> i64 {
-    unsafe { kor_rt_cwd(out_ptr, out_cap) }
+    unsafe { pal_cwd(out_ptr, out_cap) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_file_size(path_ptr: *const u8, path_len: usize) -> i64 {
-    kor_rt_file_size(path_ptr, path_len)
+    pal_file_size(path_ptr, path_len)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_file_read(path_ptr: *const u8, path_len: usize, dst: *mut u8, cap: usize) -> i64 {
-    unsafe { kor_rt_file_read_into(path_ptr, path_len, dst, cap) }
+    pal_file_read(path_ptr, path_len, dst, cap)
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_file_write(path_ptr: *const u8, path_len: usize, data_ptr: *const u8, data_len: usize) -> i64 {
-    kor_rt_file_write(path_ptr, path_len, data_ptr, data_len)
+    pal_file_write(path_ptr, path_len, data_ptr, data_len)
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_is_dir(path_ptr: *const u8, path_len: usize) -> i32 {
-    kor_rt_is_dir(path_ptr, path_len)
+    pal_is_dir(path_ptr, path_len)
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_mkdir_all(path_ptr: *const u8, path_len: usize) -> i32 {
-    kor_rt_mkdir_all(path_ptr, path_len)
+    pal_mkdir_all(path_ptr, path_len)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_list_kr_files(dir_ptr: *const u8, dir_len: usize, dst: *mut u8, cap: usize) -> i64 {
-    unsafe { kor_rt_list_kr_files(dir_ptr, dir_len, dst, cap) }
+    unsafe { pal_list_kr_files(dir_ptr, dir_len, dst, cap) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_fs_list_dir(path_ptr: *const u8, path_len: usize, out_ptr: *mut u8, out_cap: usize) -> i64 {
-    unsafe { kor_rt_fs_list_dir(path_ptr, path_len, out_ptr, out_cap) }
+    unsafe { pal_fs_list_dir(path_ptr, path_len, out_ptr, out_cap) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_fs_rename(src_ptr: *const u8, src_len: usize, dst_ptr: *const u8, dst_len: usize) -> i32 {
-    kor_rt_fs_rename(src_ptr, src_len, dst_ptr, dst_len)
+    pal_fs_rename(src_ptr, src_len, dst_ptr, dst_len)
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_fs_remove(path_ptr: *const u8, path_len: usize) -> i32 {
-    kor_rt_fs_remove(path_ptr, path_len)
+    pal_fs_remove(path_ptr, path_len)
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_now_ns() -> u64 {
-    kor_rt_now_ns()
+    pal_now_ns()
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_wall_ms() -> u64 {
-    kor_rt_wall_ms()
+    pal_wall_ms()
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_sleep_ms(ms: u64) {
-    kor_rt_sleep_ms(ms);
+    pal_sleep_ms(ms);
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_cpu_count() -> u32 {
-    kor_rt_cpu_count()
+    pal_cpu_count()
 }
 
 #[no_mangle]
@@ -4842,42 +4033,42 @@ pub extern "C" fn __kor_pal_exit(code: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn __kor_pal_thread_spawn(entry: *const u8, arg: *const u8) -> u64 {
-    unsafe { kor_rt_thread_spawn(entry as usize, arg as usize) }
+    unsafe { pal_thread_spawn(entry as usize, arg as usize) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_thread_join(handle: u64) -> i32 {
-    unsafe { kor_rt_thread_join(handle) }
+    unsafe { pal_thread_join(handle) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_thread_yield() {
-    kor_rt_thread_yield();
+    pal_thread_yield();
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_hw_threads() -> usize {
-    kor_rt_thread_hw_threads()
+    pal_hw_threads()
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_mutex_new() -> u64 {
-    kor_rt_mutex_new()
+    pal_mutex_new()
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_mutex_lock(handle: u64) {
-    unsafe { kor_rt_mutex_lock(handle) }
+    unsafe { pal_mutex_lock(handle) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_mutex_unlock(handle: u64) {
-    unsafe { kor_rt_mutex_unlock(handle) }
+    unsafe { pal_mutex_unlock(handle) }
 }
 
 #[no_mangle]
 pub extern "C" fn __kor_pal_mutex_free(handle: u64) {
-    unsafe { kor_rt_mutex_free(handle) }
+    unsafe { pal_mutex_free(handle) }
 }
 
 //__KOR_MAIN__
@@ -4928,12 +4119,6 @@ mod tests {
         for size in [0usize, 64, 1024, 1025, 3000, 100_000] {
             let data: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
             let expected = *ContentHash::of_bytes(&data).as_bytes();
-            let mut out = [0u8; 32];
-            // SAFETY: data/out are live for the call.
-            unsafe {
-                super::kor_rt_blake3(data.as_ptr(), data.len(), out.as_mut_ptr());
-            }
-            assert_eq!(out, expected, "size {size}");
             assert_eq!(super::blake3_hash(&data), expected, "size {size}");
         }
     }
@@ -4959,17 +4144,17 @@ mod tests {
         }
 
         let entry = worker as *const () as usize;
-        let h1 = unsafe { super::kor_rt_thread_spawn(entry, 500) };
-        let h2 = unsafe { super::kor_rt_thread_spawn(entry, 500) };
+        let h1 = unsafe { super::pal_thread_spawn(entry, 500) };
+        let h2 = unsafe { super::pal_thread_spawn(entry, 500) };
         assert_ne!(h1, 0);
         assert_ne!(h2, 0);
-        assert_eq!(unsafe { super::kor_rt_thread_join(h1) }, 0);
-        assert_eq!(unsafe { super::kor_rt_thread_join(h2) }, 0);
-        assert_eq!(unsafe { super::kor_rt_thread_join(0) }, -1);
+        assert_eq!(unsafe { super::pal_thread_join(h1) }, 0);
+        assert_eq!(unsafe { super::pal_thread_join(h2) }, 0);
+        assert_eq!(unsafe { super::pal_thread_join(0) }, -1);
         assert!(COUNTER.load(Ordering::Relaxed) >= 1000);
-        assert!(unsafe { super::kor_rt_thread_hw_threads() } >= 1);
+        assert!(unsafe { super::pal_hw_threads() } >= 1);
         unsafe {
-            super::kor_rt_thread_yield();
+            super::pal_thread_yield();
         }
     }
 
@@ -4983,25 +4168,25 @@ mod tests {
             let handle = arg as u64;
             for _ in 0..1000 {
                 unsafe {
-                    super::kor_rt_mutex_lock(handle);
+                    super::pal_mutex_lock(handle);
                 }
                 SUM.fetch_add(1, Ordering::Relaxed);
                 unsafe {
-                    super::kor_rt_mutex_unlock(handle);
+                    super::pal_mutex_unlock(handle);
                 }
             }
         }
 
-        let handle = unsafe { super::kor_rt_mutex_new() };
+        let handle = unsafe { super::pal_mutex_new() };
         assert_ne!(handle, 0);
         let entry = transfer as *const () as usize;
-        let h1 = unsafe { super::kor_rt_thread_spawn(entry, handle as usize) };
-        let h2 = unsafe { super::kor_rt_thread_spawn(entry, handle as usize) };
-        assert_eq!(unsafe { super::kor_rt_thread_join(h1) }, 0);
-        assert_eq!(unsafe { super::kor_rt_thread_join(h2) }, 0);
+        let h1 = unsafe { super::pal_thread_spawn(entry, handle as usize) };
+        let h2 = unsafe { super::pal_thread_spawn(entry, handle as usize) };
+        assert_eq!(unsafe { super::pal_thread_join(h1) }, 0);
+        assert_eq!(unsafe { super::pal_thread_join(h2) }, 0);
         assert_eq!(SUM.load(Ordering::Relaxed), 2000);
         unsafe {
-            super::kor_rt_mutex_free(handle);
+            super::pal_mutex_free(handle);
         }
     }
 

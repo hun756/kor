@@ -271,7 +271,7 @@ pub enum KirOp {
         op: u8,
     },
     /// `op`: 0 Add, 1 Sub, 2 Mul, 3 Div, 4 Min, 5 Max, 6 BitAnd,
-    /// 7 BitOr, 8 BitXor.
+    /// 7 BitOr, 8 BitXor, 9 Shl, 10 ShrU.
     SimdBinary {
         lhs: KirValId,
         rhs: KirValId,

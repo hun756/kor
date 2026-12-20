@@ -436,3 +436,58 @@ fn rejects_mem_copy_with_mismatched_pointees() {
             .any(|error| error.code == DiagCode::KirPortTypeMismatch)
     );
 }
+
+fn simd_binary_module(elem: crate::types::KirType, op: u8) -> Omega {
+    let mut builder = KirBuilder::new("simd-binary");
+    let elem_ty = builder.ty(elem);
+    let simd_ty = builder.ty(crate::types::KirType::Simd {
+        elem: elem_ty,
+        lanes: 4,
+    });
+    let lhs = builder.alloc_value(simd_ty);
+    let rhs = builder.alloc_value(simd_ty);
+    let region = builder.begin_region(vec![lhs, rhs]).unwrap();
+    let out = builder
+        .emit_op(KirOp::SimdBinary { lhs, rhs, op }, vec![simd_ty])
+        .unwrap()[0];
+    builder.finish_region(region, vec![out]).unwrap();
+    let sig = builder.ty_fn_sig(vec![simd_ty, simd_ty], vec![simd_ty]);
+    let main = builder.begin_lambda("main", sig, CallingConv::Kor);
+    builder.finish_lambda(main, region);
+    builder.finish()
+}
+
+#[test]
+fn accepts_simd_shifts_on_i32_and_u32_vectors() {
+    for elem in [crate::types::KirType::I32, crate::types::KirType::U32] {
+        for op in [9u8, 10u8] {
+            assert!(verify_module(&simd_binary_module(elem.clone(), op), u64::MAX).is_ok());
+        }
+    }
+}
+
+#[test]
+fn rejects_simd_shift_on_float_vectors() {
+    for op in [9u8, 10u8] {
+        let errors = verify_module(
+            &simd_binary_module(crate::types::KirType::F32, op),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == DiagCode::KirPortTypeMismatch && error.message.contains("SimdBinary")
+        }));
+    }
+}
+
+#[test]
+fn rejects_simd_binary_op_above_ten() {
+    let errors = verify_module(
+        &simd_binary_module(crate::types::KirType::U32, 11),
+        u64::MAX,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| {
+        error.code == DiagCode::KirPortTypeMismatch && error.message.contains("SimdBinary")
+    }));
+}

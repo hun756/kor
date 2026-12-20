@@ -12,6 +12,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use kor_kir::{CallingConv, KirBuilder, KirOp, KirType, KirTypeId, KirValId, Omega, emit_kbc};
+
 fn kor() -> &'static str {
     env!("CARGO_BIN_EXE_kor")
 }
@@ -358,6 +360,46 @@ const bytes = fs.readFileSync(process.argv[2]);
 })().catch((err) => { console.log('ERR', err.message); process.exit(2); });
 "##;
 
+const SIMD_SHIFT_DRIVER_JS: &str = r##"
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+(async () => {
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const e = instance.exports;
+  const expected = {
+    u32_splat_shl: 16,
+    u32_splat_shru: 0x08000000,
+    u32_rotate12: 0x67812345,
+    u32_lane_shl: 144,
+    u32_lane_shru: 4,
+    u8_splat_shl_mask: 6,
+    u8_splat_shru_mask: 0x40,
+    u8_lane_shl_mask: 6,
+    u8_lane_shru_mask: 0x40,
+    u16_splat_shl_mask: 6,
+    u16_lane_shl_mask: 6,
+    u16_lane_shru_mask: 0x4000,
+    u64_splat_shl: 16,
+    u64_splat_shru: 0x10000000,
+    u64_lane_shru: 0x10000000,
+  };
+  const fails = [];
+  for (const [name, want] of Object.entries(expected)) {
+    if (typeof e[name] !== 'function') {
+      console.log('FAIL missing export ' + name);
+      fails.push(name);
+      continue;
+    }
+    const got = e[name]();
+    const ok = (got >>> 0) === (want >>> 0);
+    console.log((ok ? 'ok   ' : 'FAIL ') + name + ' got=' + (got >>> 0) + ' want=' + (want >>> 0));
+    if (!ok) fails.push(name);
+  }
+  if (fails.length) { console.log('FAILURES:', fails.join(',')); process.exit(1); }
+  console.log('ALL_OK');
+})().catch((err) => { console.log('ERR', err.message); process.exit(2); });
+"##;
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(bytes);
@@ -412,6 +454,483 @@ fn wasm32_kabi_library_runs_live_in_node_with_dataview() {
     write(&driver, LIB_DRIVER_JS);
     let (code, out, err) = run_node(&driver, &[wasm.to_str().unwrap(), &hash]);
     assert_eq!(code, 0, "node driver failed: {out} {err}");
+    assert!(
+        out.contains("ALL_OK"),
+        "driver output missing ALL_OK: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Copy)]
+struct SimdShiftShape {
+    elem_ty: KirTypeId,
+    simd_ty: KirTypeId,
+    op: u8,
+}
+
+fn push_simd_shift_result(
+    builder: &mut KirBuilder,
+    shape: SimdShiftShape,
+    lhs: KirValId,
+    rhs: KirValId,
+    lane: u8,
+) -> KirValId {
+    let i32_ty = builder.ty_i32();
+    let shifted = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs,
+                rhs,
+                op: shape.op,
+            },
+            vec![shape.simd_ty],
+        )
+        .unwrap()[0];
+    let extracted = builder
+        .emit_op(
+            KirOp::SimdExtract { vec: shifted, lane },
+            vec![shape.elem_ty],
+        )
+        .unwrap()[0];
+    if shape.elem_ty == i32_ty {
+        extracted
+    } else {
+        builder
+            .emit_op(
+                KirOp::IntCast {
+                    val: extracted,
+                    dst_ty: i32_ty,
+                },
+                vec![i32_ty],
+            )
+            .unwrap()[0]
+    }
+}
+
+fn finish_shift_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    region: kor_kir::KirRegionId,
+    result: KirValId,
+) {
+    let i32_ty = builder.ty_i32();
+    builder.finish_region(region, vec![result]).unwrap();
+    let sig = builder.ty_fn_sig(Vec::new(), vec![i32_ty]);
+    let draft = builder.begin_lambda(name, sig, CallingConv::Kor);
+    builder.finish_lambda(draft, region);
+}
+
+fn simd_splat_shift_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    shape: SimdShiftShape,
+    lhs_value: i128,
+    rhs_value: i128,
+) {
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let lhs_scalar = builder.emit_const_int(shape.elem_ty, lhs_value).unwrap();
+    let rhs_scalar = builder.emit_const_int(shape.elem_ty, rhs_value).unwrap();
+    let lhs = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: shape.simd_ty,
+                val: lhs_scalar,
+            },
+            vec![shape.simd_ty],
+        )
+        .unwrap()[0];
+    let rhs = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: shape.simd_ty,
+                val: rhs_scalar,
+            },
+            vec![shape.simd_ty],
+        )
+        .unwrap()[0];
+    let result = push_simd_shift_result(builder, shape, lhs, rhs, 0);
+    finish_shift_lambda(builder, name, region, result);
+}
+
+fn simd_lanes(
+    builder: &mut KirBuilder,
+    elem_ty: KirTypeId,
+    simd_ty: KirTypeId,
+    lanes: &[i128],
+) -> KirValId {
+    let first = builder.emit_const_int(elem_ty, lanes[0]).unwrap();
+    let mut vec = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty,
+                val: first,
+            },
+            vec![simd_ty],
+        )
+        .unwrap()[0];
+    for (lane, value) in lanes.iter().enumerate().skip(1) {
+        let scalar = builder.emit_const_int(elem_ty, *value).unwrap();
+        vec = builder
+            .emit_op(
+                KirOp::SimdReplace {
+                    vec,
+                    val: scalar,
+                    lane: u8::try_from(lane).unwrap(),
+                },
+                vec![simd_ty],
+            )
+            .unwrap()[0];
+    }
+    vec
+}
+
+fn simd_lane_shift_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    shape: SimdShiftShape,
+    lhs_lanes: &[i128],
+    rhs_lanes: &[i128],
+    out_lane: u8,
+) {
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let lhs = simd_lanes(builder, shape.elem_ty, shape.simd_ty, lhs_lanes);
+    let rhs = simd_lanes(builder, shape.elem_ty, shape.simd_ty, rhs_lanes);
+    let result = push_simd_shift_result(builder, shape, lhs, rhs, out_lane);
+    finish_shift_lambda(builder, name, region, result);
+}
+
+fn simd_rotate_lambda(
+    builder: &mut KirBuilder,
+    name: &str,
+    u32_ty: KirTypeId,
+    u32x4: KirTypeId,
+    value: i128,
+) {
+    let i32_ty = builder.ty_i32();
+    let region = builder.begin_region(Vec::new()).unwrap();
+    let x_scalar = builder.emit_const_int(u32_ty, value).unwrap();
+    let x = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: x_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shr_scalar = builder.emit_const_int(u32_ty, 12).unwrap();
+    let shr_amt = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: shr_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shl_scalar = builder.emit_const_int(u32_ty, 20).unwrap();
+    let shl_amt = builder
+        .emit_op(
+            KirOp::SimdSplat {
+                simd_ty: u32x4,
+                val: shl_scalar,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shifted_right = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: x,
+                rhs: shr_amt,
+                op: 10,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let shifted_left = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: x,
+                rhs: shl_amt,
+                op: 9,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let rotated = builder
+        .emit_op(
+            KirOp::SimdBinary {
+                lhs: shifted_right,
+                rhs: shifted_left,
+                op: 7,
+            },
+            vec![u32x4],
+        )
+        .unwrap()[0];
+    let extracted = builder
+        .emit_op(
+            KirOp::SimdExtract {
+                vec: rotated,
+                lane: 0,
+            },
+            vec![u32_ty],
+        )
+        .unwrap()[0];
+    let result = builder
+        .emit_op(
+            KirOp::IntCast {
+                val: extracted,
+                dst_ty: i32_ty,
+            },
+            vec![i32_ty],
+        )
+        .unwrap()[0];
+    finish_shift_lambda(builder, name, region, result);
+}
+
+fn simd_shift_module() -> Omega {
+    let mut builder = KirBuilder::new("simd-shifts");
+    let u8_ty = builder.ty(KirType::U8);
+    let u8x16 = builder.ty(KirType::Simd {
+        elem: u8_ty,
+        lanes: 16,
+    });
+    let u16_ty = builder.ty(KirType::U16);
+    let u16x8 = builder.ty(KirType::Simd {
+        elem: u16_ty,
+        lanes: 8,
+    });
+    let u32_ty = builder.ty(KirType::U32);
+    let u32x4 = builder.ty(KirType::Simd {
+        elem: u32_ty,
+        lanes: 4,
+    });
+    let u64_ty = builder.ty(KirType::U64);
+    let u64x2 = builder.ty(KirType::Simd {
+        elem: u64_ty,
+        lanes: 2,
+    });
+
+    let u32_shl = SimdShiftShape {
+        elem_ty: u32_ty,
+        simd_ty: u32x4,
+        op: 9,
+    };
+    let u32_shru = SimdShiftShape {
+        elem_ty: u32_ty,
+        simd_ty: u32x4,
+        op: 10,
+    };
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u32_splat_shl",
+        u32_shl,
+        0x8000_0001,
+        4,
+    );
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u32_splat_shru",
+        u32_shru,
+        0x8000_0001,
+        4,
+    );
+    simd_rotate_lambda(
+        &mut builder,
+        "__kabi_export__u32_rotate12",
+        u32_ty,
+        u32x4,
+        0x1234_5678,
+    );
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u32_lane_shl",
+        u32_shl,
+        &[3, 5, 7, 9],
+        &[1, 2, 3, 4],
+        3,
+    );
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u32_lane_shru",
+        u32_shru,
+        &[0x10, 0x20, 0x30, 0x40],
+        &[1, 2, 3, 4],
+        3,
+    );
+
+    let u8_shl = SimdShiftShape {
+        elem_ty: u8_ty,
+        simd_ty: u8x16,
+        op: 9,
+    };
+    let u8_shru = SimdShiftShape {
+        elem_ty: u8_ty,
+        simd_ty: u8x16,
+        op: 10,
+    };
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u8_splat_shl_mask",
+        u8_shl,
+        3,
+        9,
+    );
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u8_splat_shru_mask",
+        u8_shru,
+        0x81,
+        9,
+    );
+    let mut u8_rhs_mask = [0i128; 16];
+    u8_rhs_mask[3] = 9;
+    let mut u8_lhs_shl = [0i128; 16];
+    u8_lhs_shl[3] = 3;
+    let mut u8_lhs_shru = [0i128; 16];
+    u8_lhs_shru[3] = 0x81;
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u8_lane_shl_mask",
+        u8_shl,
+        &u8_lhs_shl,
+        &u8_rhs_mask,
+        3,
+    );
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u8_lane_shru_mask",
+        u8_shru,
+        &u8_lhs_shru,
+        &u8_rhs_mask,
+        3,
+    );
+
+    let u16_shl = SimdShiftShape {
+        elem_ty: u16_ty,
+        simd_ty: u16x8,
+        op: 9,
+    };
+    let u16_shru = SimdShiftShape {
+        elem_ty: u16_ty,
+        simd_ty: u16x8,
+        op: 10,
+    };
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u16_splat_shl_mask",
+        u16_shl,
+        3,
+        17,
+    );
+    let mut u16_rhs_mask = [0i128; 8];
+    u16_rhs_mask[3] = 17;
+    let mut u16_lhs_shl = [0i128; 8];
+    u16_lhs_shl[3] = 3;
+    let mut u16_lhs_shru = [0i128; 8];
+    u16_lhs_shru[3] = 0x8001;
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u16_lane_shl_mask",
+        u16_shl,
+        &u16_lhs_shl,
+        &u16_rhs_mask,
+        3,
+    );
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u16_lane_shru_mask",
+        u16_shru,
+        &u16_lhs_shru,
+        &u16_rhs_mask,
+        3,
+    );
+
+    let u64_shl = SimdShiftShape {
+        elem_ty: u64_ty,
+        simd_ty: u64x2,
+        op: 9,
+    };
+    let u64_shru = SimdShiftShape {
+        elem_ty: u64_ty,
+        simd_ty: u64x2,
+        op: 10,
+    };
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u64_splat_shl",
+        u64_shl,
+        0x1_0000_0001,
+        4,
+    );
+    simd_splat_shift_lambda(
+        &mut builder,
+        "__kabi_export__u64_splat_shru",
+        u64_shru,
+        0x1_0000_0000,
+        4,
+    );
+    simd_lane_shift_lambda(
+        &mut builder,
+        "__kabi_export__u64_lane_shru",
+        u64_shru,
+        &[0x10, 0x1_0000_0000],
+        &[1, 4],
+        1,
+    );
+    builder.finish()
+}
+
+#[test]
+fn wasm32_simd128_shift_ops_run_live_in_node() {
+    if !node_available() {
+        return;
+    }
+    let dir = project_dir("simd-shifts");
+    let kbc = dir.join("simd_shifts.kbc");
+    let wasm = dir.join("simd_shifts.wasm");
+    let omega = simd_shift_module();
+    assert!(kor_kir::verify_module(&omega, u64::MAX).is_ok());
+    std::fs::write(&kbc, emit_kbc(&omega, u64::MAX).unwrap()).unwrap();
+    let built = Command::new(kor())
+        .args([
+            "ir",
+            "build",
+            kbc.to_str().unwrap(),
+            "-o",
+            wasm.to_str().unwrap(),
+            "--target",
+            "wasm32",
+            "--lib",
+        ])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "kor ir build --target wasm32 --lib failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let wasm_bytes = std::fs::read(&wasm).unwrap();
+    assert!(
+        wasm_bytes
+            .windows(3)
+            .any(|window| window == [0xfd, 0xab, 0x01].as_slice()),
+        "module is missing i32x4.shl (0xFD 171)"
+    );
+    assert!(
+        wasm_bytes
+            .windows(3)
+            .any(|window| window == [0xfd, 0xad, 0x01].as_slice()),
+        "module is missing i32x4.shr_u (0xFD 173)"
+    );
+    let driver = dir.join("driver.js");
+    write(&driver, SIMD_SHIFT_DRIVER_JS);
+    let (code, out, err) = run_node(&driver, &[wasm.to_str().unwrap()]);
+    assert_eq!(code, 0, "node SIMD shift driver failed: {out} {err}");
     assert!(
         out.contains("ALL_OK"),
         "driver output missing ALL_OK: {out}"

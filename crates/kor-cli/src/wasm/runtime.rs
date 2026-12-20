@@ -1,8 +1,8 @@
 //! Hand-encoded runtime bodies for the wasm32 target (Sprint 48, Faz 1):
 //! the bump+freelist allocator behind `kor_rt_alloc`/`kor_rt_free` (also
 //! exported as `kor_wasm_alloc`/`kor_wasm_free` and the `kor_kabi_*`
-//! aliases), `memory.copy`/`memory.fill` shims, a byte-loop `memeq`, the
-//! zero-returning host stubs, and the binary-mode entry wrapper.
+//! aliases), the fixed-depth KorContext stack, the zero-returning host
+//! stubs, and the binary-mode entry wrapper.
 //!
 //! Memory map (offsets are absolute byte addresses in the single linear
 //! memory): `[0, 512)` null guard, a fixed 512-byte KorContext stack in
@@ -22,14 +22,9 @@ pub(crate) const GLOBAL_FREE_HEAD: u32 = 2;
 pub(crate) const IDX_ALLOC: usize = 0;
 pub(crate) const IDX_FREE: usize = 1;
 pub(crate) const IDX_REALLOC: usize = 2;
-pub(crate) const IDX_MEMSET: usize = 3;
-pub(crate) const IDX_MEMCPY: usize = 4;
-pub(crate) const IDX_MEMZERO: usize = 5;
-pub(crate) const IDX_MEMEQ: usize = 6;
-pub(crate) const IDX_CTX_PUSH: usize = 7;
-pub(crate) const IDX_CTX_POP: usize = 8;
-pub(crate) const IDX_CTX_CUR: usize = 9;
-pub(crate) const IDX_CTX_DEPTH: usize = 10;
+pub(crate) const IDX_CTX_PUSH: usize = 3;
+pub(crate) const IDX_CTX_POP: usize = 4;
+pub(crate) const IDX_CTX_CUR: usize = 5;
 
 // Sprint 51: fixed-depth KorContext handler stack mirroring the native TLS
 // stack (channel + u64 handle per entry). Layout inside `[512, 1024)`:
@@ -75,14 +70,9 @@ pub(crate) fn runtime_signatures() -> Vec<(Vec<ValType>, Vec<ValType>)> {
         (vec![I64, I64], vec![I64]),           // alloc(bytes, align) -> ptr
         (vec![I64, I64, I64], vec![]),         // free(ptr, bytes, align)
         (vec![I64, I64, I64, I64], vec![I64]), // realloc(ptr, old, new, align)
-        (vec![I64, I32, I64], vec![]),         // memset(ptr, val, len)
-        (vec![I64, I64, I64], vec![]),         // memcpy(dst, src, len)
-        (vec![I64, I64], vec![]),              // memzero(ptr, len)
-        (vec![I64, I64, I64], vec![I32]),      // memeq(a, b, len) -> i32
         (vec![I32, I64], vec![I32]),           // ctx_push(channel, handle) -> depth
         (vec![I32], vec![]),                   // ctx_pop(channel)
         (vec![I32], vec![I64]),                // ctx_cur(channel) -> handle
-        (vec![], vec![I32]),                   // ctx_depth() -> depth
     ]
 }
 
@@ -93,14 +83,9 @@ pub(crate) fn runtime_bodies(base: u32) -> Vec<Vec<u8>> {
         alloc_body(),
         free_body(),
         realloc_body(base + IDX_ALLOC as u32, base + IDX_FREE as u32),
-        memset_body(),
-        memcpy_body(),
-        memzero_body(),
-        memeq_body(),
         ctx_push_body(),
         ctx_pop_body(),
         ctx_cur_body(),
-        ctx_depth_body(),
     ]
 }
 
@@ -327,83 +312,6 @@ fn realloc_body(alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     function_body(&locals, &c)
 }
 
-fn memset_body() -> Vec<u8> {
-    let mut c: Vec<u8> = Vec::new();
-    local_get(&mut c, 0);
-    wrap_i64(&mut c);
-    local_get(&mut c, 1);
-    local_get(&mut c, 2);
-    wrap_i64(&mut c);
-    misc(&mut c, 11, &[0]); // memory.fill
-    function_body(&[], &c)
-}
-
-// memory.copy is specified with memmove semantics, so it backs both
-// kor_rt_memcpy and kor_rt_memmove (overlapping ranges copy direction-safely).
-fn memcpy_body() -> Vec<u8> {
-    let mut c: Vec<u8> = Vec::new();
-    for p in 0..3 {
-        local_get(&mut c, p);
-        wrap_i64(&mut c);
-    }
-    misc(&mut c, 10, &[0, 0]); // memory.copy
-    function_body(&[], &c)
-}
-
-fn memzero_body() -> Vec<u8> {
-    let mut c: Vec<u8> = Vec::new();
-    local_get(&mut c, 0);
-    wrap_i64(&mut c);
-    i32_const(&mut c, 0);
-    local_get(&mut c, 1);
-    wrap_i64(&mut c);
-    misc(&mut c, 11, &[0]);
-    function_body(&[], &c)
-}
-
-fn memeq_body() -> Vec<u8> {
-    // locals: 3 i(i32)
-    use ValType::I32;
-    let locals = [I32];
-    let mut c: Vec<u8> = Vec::new();
-    i32_const(&mut c, 0);
-    local_set(&mut c, 3);
-    block(&mut c);
-    loop_(&mut c);
-    local_get(&mut c, 3);
-    local_get(&mut c, 2);
-    wrap_i64(&mut c);
-    c.push(0x4f); // i32.ge_u
-    br_if(&mut c, 1);
-    local_get(&mut c, 0);
-    wrap_i64(&mut c);
-    local_get(&mut c, 3);
-    c.push(0x6a);
-    c.push(0x2d); // i32.load8_u
-    memarg(&mut c, 0, 0);
-    local_get(&mut c, 1);
-    wrap_i64(&mut c);
-    local_get(&mut c, 3);
-    c.push(0x6a);
-    c.push(0x2d);
-    memarg(&mut c, 0, 0);
-    c.push(0x47); // i32.ne
-    if_(&mut c);
-    i32_const(&mut c, 0);
-    return_(&mut c);
-    end(&mut c);
-    local_get(&mut c, 3);
-    i32_const(&mut c, 1);
-    c.push(0x6a);
-    local_set(&mut c, 3);
-    br(&mut c, 0);
-    end(&mut c);
-    end(&mut c);
-    i32_const(&mut c, 1);
-    return_(&mut c);
-    function_body(&locals, &c)
-}
-
 fn ctx_push_body() -> Vec<u8> {
     // params: 0 channel(i32), 1 handle(i64); locals: 2 len(i32)
     use ValType::I32;
@@ -524,13 +432,6 @@ fn ctx_cur_body() -> Vec<u8> {
     end(&mut c);
     i64_const(&mut c, 0);
     function_body(&locals, &c)
-}
-
-fn ctx_depth_body() -> Vec<u8> {
-    let mut c: Vec<u8> = Vec::new();
-    i32_const(&mut c, i64::from(CTX_LEN));
-    load32(&mut c);
-    function_body(&[], &c)
 }
 
 /// Body for a host stub: push a zero constant per declared result.

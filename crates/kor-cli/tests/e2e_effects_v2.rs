@@ -194,12 +194,12 @@ fn effects_v2_export_ceiling_violation_reports_e0573_with_chain() {
 const FOREIGN_BARE_PROGRAM: &str = r#"@profile(.native)
 module main
 
-raw extern "C" func kor_rt_file_size(pathPtr: u8 ro*, pathLen: usize): i64
+raw extern "C" func __kor_pal_file_size(pathPtr: u8 ro*, pathLen: usize): i64
 
 export func probe(): i64 forbids { Foreign } {
     let path: str = "x.txt"
     return raw {
-        kor_rt_file_size(path.ptr, path.len)
+        __kor_pal_file_size(path.ptr, path.len)
     }
 }
 
@@ -211,7 +211,7 @@ func main(): i32 ! Alloc {
 const FOREIGN_TRUSTED_FOREIGN_OK: &str = r#"@profile(.native)
 module main
 
-export raw @trust_effects(Fs.Read) extern "C" func kor_rt_file_size(
+export raw @trust_effects(Fs.Read) extern "C" func __kor_pal_file_size(
     pathPtr: u8 ro*,
     pathLen: usize
 ): i64 ! Fs
@@ -219,7 +219,7 @@ export raw @trust_effects(Fs.Read) extern "C" func kor_rt_file_size(
 export func probe(): i64 forbids { Foreign } {
     let path: str = "x.txt"
     let size = raw {
-        kor_rt_file_size(path.ptr, path.len)
+        __kor_pal_file_size(path.ptr, path.len)
     }
     return size
 }
@@ -232,7 +232,7 @@ func main(): i32 ! Alloc {
 const FOREIGN_TRUSTED_BLOCKING_BAD: &str = r#"@profile(.native)
 module main
 
-export raw @trust_effects(Fs.Read) extern "C" func kor_rt_file_size(
+export raw @trust_effects(Fs.Read) extern "C" func __kor_pal_file_size(
     pathPtr: u8 ro*,
     pathLen: usize
 ): i64 ! Fs
@@ -240,7 +240,7 @@ export raw @trust_effects(Fs.Read) extern "C" func kor_rt_file_size(
 export func probe(): i64 forbids { Blocking } {
     let path: str = "x.txt"
     let size = raw {
-        kor_rt_file_size(path.ptr, path.len)
+        __kor_pal_file_size(path.ptr, path.len)
     }
     return size
 }
