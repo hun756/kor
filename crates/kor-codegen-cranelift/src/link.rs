@@ -158,9 +158,10 @@ pub struct LinkTimings {
     pub exports: usize,
 }
 
-/// Sprint 39 Faz 2.3: linker selection. `KOR_LINKER` wins;
-/// otherwise `lld-link` (Windows) / `mold` then `lld` (Unix) from
-/// PATH when present; `None` keeps the rustc-driver default.
+/// Sprint 39 Faz 2.3: linker selection. `KOR_LINKER` wins; on Windows
+/// `lld-link` is auto-detected; on Unix the rustc default C compiler driver
+/// stays selected because invoking raw `lld`/`mold` bypasses distro
+/// multiarch system-library search paths.
 fn choose_linker() -> Option<String> {
     if let Ok(value) = std::env::var("KOR_LINKER") {
         let value = value.trim().to_string();
@@ -171,7 +172,7 @@ fn choose_linker() -> Option<String> {
     let candidates: &[&str] = if cfg!(windows) {
         &["lld-link.exe", "lld-link"]
     } else {
-        &["mold", "lld", "ld.lld"]
+        &[]
     };
     for cand in candidates {
         if find_in_path(cand).is_some() {
