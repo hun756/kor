@@ -964,7 +964,7 @@ fn runs_large_state_machine_on_the_host() {
     assert!(build.status.success(), "{build:?}");
     let run = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_file(&exe);
-    assert_eq!(run.status.code(), Some(1467), "{run:?}");
+    assert_eq!(run.status.code(), expected_exit(1467), "{run:?}");
 }
 
 #[test]
@@ -1843,6 +1843,17 @@ fn checks_workspaces_with_kor1_sema() {
     assert_eq!(kor1_stdout(&broken_check).trim(), "KOR1_CHECK_PARSE_FAIL");
 }
 
+/// Unix process exit codes are 8-bit, so a KOR `i32` return value is
+/// truncated by the OS (720 exits as 208, 1467 as 187). Windows keeps
+/// the full 32-bit code.
+fn expected_exit(code: i32) -> Option<i32> {
+    if cfg!(windows) {
+        Some(code)
+    } else {
+        Some(code & 0xFF)
+    }
+}
+
 fn host_exe(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "kor-e2e-{}-{label}{}",
@@ -1887,7 +1898,7 @@ fn builds_executable_returning(source: &Path, label: &str, expected: i32) {
     assert!(build.status.success(), "{build:?}");
     let run = Command::new(&exe).output().unwrap();
     remove_exe_debuginfo(&exe);
-    assert_eq!(run.status.code(), Some(expected), "{run:?}");
+    assert_eq!(run.status.code(), expected_exit(expected), "{run:?}");
 }
 
 fn emits_and_verifies_kbc(source: &Path, label: &str) {
@@ -2061,7 +2072,7 @@ fn runs_and_builds_verified_kbc_via_kor_ir_subcommands() {
     let native = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_file(&path);
     remove_exe_debuginfo(&exe);
-    assert_eq!(native.status.code(), Some(720), "{native:?}");
+    assert_eq!(native.status.code(), expected_exit(720), "{native:?}");
 }
 
 // ---------------------------------------------------------------- Sprint 22A · Stage-0 Q5
@@ -2476,7 +2487,11 @@ fn emits_and_runs_stage1_kir_programs() {
         let native = Command::new(&exe).output().unwrap();
         let _ = std::fs::remove_file(&kbc);
         remove_exe_debuginfo(&exe);
-        assert_eq!(native.status.code(), Some(expected), "{name}: {native:?}");
+        assert_eq!(
+            native.status.code(),
+            expected_exit(expected),
+            "{name}: {native:?}"
+        );
         if let Some(needle) = marker {
             assert!(
                 String::from_utf8_lossy(&native.stdout).contains(needle),
