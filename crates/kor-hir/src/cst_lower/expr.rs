@@ -538,8 +538,6 @@ impl HirLowerer<'_> {
             HirExprKind::ByteLit(parse_byte_literal(token.text()))
         } else if let Some(token) = literal.float_number() {
             HirExprKind::FloatLit(token.text().parse().unwrap_or(0.0))
-        } else if let Some(token) = literal.dec_number() {
-            HirExprKind::FloatLit(token.text().parse().unwrap_or(0.0))
         } else if literal.true_().is_some() {
             HirExprKind::BoolLit(true)
         } else if literal.false_().is_some() {

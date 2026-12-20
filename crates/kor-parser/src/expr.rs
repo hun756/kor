@@ -149,7 +149,6 @@ impl Parser<'_> {
             }
             SyntaxKind::IntNumber
             | SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::ByteLit
             | SyntaxKind::True
@@ -435,7 +434,6 @@ impl Parser<'_> {
                 self.finish_range_or_literal(checkpoint);
             }
             SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::True
             | SyntaxKind::False
@@ -750,7 +748,6 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
         SyntaxKind::Ident
             | SyntaxKind::IntNumber
             | SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::ByteLit
             | SyntaxKind::True
