@@ -85,6 +85,56 @@ impl FunctionLowerer<'_, '_, '_> {
         self.builder.ins().load(target, MemFlags::new(), addr, 0)
     }
 
+    fn rhs_is_splat(&self, rhs: KirValId) -> bool {
+        self.omega
+            .values
+            .get(rhs)
+            .and_then(|value| value.producer)
+            .and_then(|node| self.omega.nodes.get(node))
+            .is_some_and(|node| matches!(&node.op, KirOp::SimdSplat { .. }))
+    }
+
+    fn lower_simd_shift(
+        &mut self,
+        shape: &Shape,
+        lhs: Value,
+        rhs: Value,
+        rhs_id: KirValId,
+        op: u8,
+    ) -> Result<Value, CodegenError> {
+        let shift_scalar =
+            |this: &mut Self, value: Value, amount: Value| -> Result<Value, CodegenError> {
+                match op {
+                    9 => Ok(this.builder.ins().ishl(value, amount)),
+                    10 => Ok(this.builder.ins().ushr(value, amount)),
+                    _ => Err(CodegenError::UnsupportedOp(
+                        "invalid SimdBinary shift op".into(),
+                    )),
+                }
+            };
+        // Cranelift vector shifts take one scalar shift count per vector, so a
+        // splatted amount (the BLAKE3 use) lowers to a single vector shift.
+        if self.rhs_is_splat(rhs_id) {
+            let amount = self.builder.ins().extractlane(rhs, 0);
+            return shift_scalar(self, lhs, amount);
+        }
+        let mut out: Option<Value> = None;
+        for lane in 0..shape.lanes {
+            let lane = u8::try_from(lane)
+                .map_err(|_| CodegenError::UnsupportedOp("SIMD lane count exceeds u8".into()))?;
+            let lhs_lane = self.builder.ins().extractlane(lhs, lane);
+            let rhs_lane = self.builder.ins().extractlane(rhs, lane);
+            let shifted = shift_scalar(self, lhs_lane, rhs_lane)?;
+            out = Some(match out {
+                None => self.builder.ins().splat(shape.clif, shifted),
+                Some(vec) => self.builder.ins().insertlane(vec, shifted, lane),
+            });
+        }
+        out.ok_or_else(|| {
+            CodegenError::UnsupportedOp("SimdBinary shift on zero-lane vector".into())
+        })
+    }
+
     pub(super) fn lower_simd(
         &mut self,
         op: &KirOp,
@@ -166,6 +216,10 @@ impl FunctionLowerer<'_, '_, '_> {
                 let shape = self.result_shape(result)?;
                 let a = self.eval_operand(*lhs)?;
                 let b = self.eval_operand(*rhs)?;
+                if matches!(*op, 9 | 10) && shape.kind != ElemKind::Float {
+                    let out = self.lower_simd_shift(&shape, a, b, *rhs, *op)?;
+                    return Ok(single_scalar(out));
+                }
                 let out = match (shape.kind, *op) {
                     (ElemKind::Float, 0) => self.builder.ins().fadd(a, b),
                     (ElemKind::Float, 1) => self.builder.ins().fsub(a, b),
