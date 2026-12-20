@@ -530,6 +530,7 @@ pub fn link_executable_timed(
     link_inner(omega, output, extra_link_args, preverified)
 }
 
+#[cfg(windows)]
 fn find_msvc_toolchain() -> Option<(PathBuf, PathBuf)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(vc) = std::env::var("VCToolsInstallDir") {
@@ -599,6 +600,7 @@ fn find_msvc_toolchain() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+#[cfg(windows)]
 fn find_windows_kits_libs() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(sdk) = std::env::var("WindowsSdkDir") {
@@ -1080,6 +1082,8 @@ fn link_static_archive(
     shim_lib: &Path,
     dummy_file: &Path,
 ) -> std::io::Result<std::process::Output> {
+    #[cfg(not(windows))]
+    let _ = dummy_file;
     #[cfg(windows)]
     {
         if let Some(llvm_lib) = find_in_path("llvm-lib.exe").or_else(|| find_in_path("llvm-lib")) {

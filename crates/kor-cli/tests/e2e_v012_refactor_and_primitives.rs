@@ -271,7 +271,7 @@ fn needs_drop_and_drop_in_place_work_native_and_wasm32() {
     let pod_kbc = dir.join("pod.kbc");
     let pod_bytes = emit_to(&pod, &pod_kbc, &kor1_root(), false);
     let pod_omega = decode_verified(&pod_bytes);
-    let pod_source = std::fs::read_to_string(&pod).unwrap();
+    let pod_source = std::fs::read_to_string(&pod).unwrap().replace("\r\n", "\n");
     let without_drop = pod_source
         .replace(
             "    raw {\n        dropInPlace<i64>(ptrAddrOf(inout local))\n    }\n",
@@ -419,7 +419,7 @@ fn release_inliner_respects_inline_never_and_always() {
 
     // Without `@inline(.always)`, the >24-node body stays out-of-line in
     // release; this proves the relaxed cap came from the attribute.
-    let source = std::fs::read_to_string(&src).unwrap();
+    let source = std::fs::read_to_string(&src).unwrap().replace("\r\n", "\n");
     let plain_attr = source.replace("@inline(.always)\n", "");
     assert_ne!(source, plain_attr);
     let plain_src = dir.join("no_always.kr");
