@@ -984,12 +984,12 @@ pub fn link_library(
     let dummy_file = temp.join("kor_lib_anchor.rs");
     std::fs::write(&dummy_file, "pub fn kor_lib_anchor() {}\n")
         .map_err(|error| format!("cannot write {}: {error}", dummy_file.display()))?;
-    let crate_stem = output
+    #[cfg(not(unix))]
+    let crate_name: String = output
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "korlib".to_string());
-    let crate_name: String = crate_stem
+        .unwrap_or_else(|| "korlib".to_string())
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -1006,32 +1006,83 @@ pub fn link_library(
         .unwrap_or_else(|| default_linker_name().to_string());
     let link_started = Instant::now();
     let result = if shared {
-        let mut command = Command::new("rustc");
-        command
-            .arg("--edition=2021")
-            .arg("-O")
-            .arg("--crate-type")
-            .arg("cdylib")
-            .arg(format!("--crate-name={crate_name}"))
-            .arg(&dummy_file)
-            .arg(format!("-Clink-arg={}", shim_lib.display()));
-        for object in &object_files {
-            command.arg(format!("-Clink-arg={}", object.display()));
-        }
-        if let Some(linker) = &chosen_linker {
-            command.arg(format!("-Clinker={linker}"));
-        }
-        if cfg!(windows) {
-            command.arg("-Clink-arg=/Brepro");
-            command.arg("-Clink-arg=/TIMESTAMP:0");
-            command.arg("-Clink-arg=/DEBUG:NONE");
-            // MSVC-flavoured lld-link does not auto-export regular
-            // object globals into a DLL; name each thunk explicitly.
-            for sym in &exports {
-                command.arg(format!("-Clink-arg=/EXPORT:{sym}"));
+        #[cfg(unix)]
+        {
+            let driver = std::env::var("CC")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if find_in_path("cc").is_some() {
+                        "cc".to_string()
+                    } else if find_in_path("clang").is_some() {
+                        "clang".to_string()
+                    } else {
+                        "gcc".to_string()
+                    }
+                });
+            let mut command = Command::new(driver);
+            if cfg!(target_os = "macos") {
+                command.arg("-dynamiclib");
+            } else {
+                command.arg("-shared");
+                command.arg("-Wl,--build-id=none");
             }
+            command.arg("-o").arg(output);
+            for object in &object_files {
+                command.arg(object);
+            }
+            command.arg(&shim_lib);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let map_file = temp.join("exports.map");
+                let mut map = String::from("{\n  global:\n");
+                for sym in &exports {
+                    map.push_str("    ");
+                    map.push_str(sym);
+                    map.push_str(";\n");
+                }
+                map.push_str("  local: *;\n};\n");
+                std::fs::write(&map_file, map)
+                    .map_err(|error| format!("cannot write {}: {error}", map_file.display()))?;
+                command.arg(format!("-Wl,--version-script={}", map_file.display()));
+            }
+            command
+                .arg("-lpthread")
+                .arg("-ldl")
+                .arg("-lm")
+                .arg("-lrt")
+                .arg("-lutil")
+                .output()
         }
-        command.arg("-o").arg(output).output()
+        #[cfg(not(unix))]
+        {
+            let mut command = Command::new("rustc");
+            command
+                .arg("--edition=2021")
+                .arg("-O")
+                .arg("--crate-type")
+                .arg("cdylib")
+                .arg(format!("--crate-name={crate_name}"))
+                .arg(&dummy_file)
+                .arg(format!("-Clink-arg={}", shim_lib.display()));
+            for object in &object_files {
+                command.arg(format!("-Clink-arg={}", object.display()));
+            }
+            if let Some(linker) = &chosen_linker {
+                command.arg(format!("-Clinker={linker}"));
+            }
+            if cfg!(windows) {
+                command.arg("-Clink-arg=/Brepro");
+                command.arg("-Clink-arg=/TIMESTAMP:0");
+                command.arg("-Clink-arg=/DEBUG:NONE");
+                // MSVC-flavoured lld-link does not auto-export regular
+                // object globals into a DLL; name each thunk explicitly.
+                for sym in &exports {
+                    command.arg(format!("-Clink-arg=/EXPORT:{sym}"));
+                }
+            }
+            command.arg("-o").arg(output).output()
+        }
     } else {
         link_static_archive(output, &object_files, &shim_lib, &dummy_file)
     };
