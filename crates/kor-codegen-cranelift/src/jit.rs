@@ -57,7 +57,7 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
     // this name to avoid clashing with a user sys.rt import).
     builder.symbol(
         "kor_test_write_stdout",
-        kor_rt_write_stdout as *const () as *const u8,
+        pal_write_stdout as *const () as *const u8,
     );
     builder.symbol(
         "kor_alloc_aligned",
@@ -71,17 +71,9 @@ pub(crate) fn compile_verified(omega: &Omega) -> Result<JitCompiledModule, Codeg
         "kor_free_aligned",
         kor_free_aligned as *const () as *const u8,
     );
-    builder.symbol(
-        "kor_rt_write_stdout",
-        kor_rt_write_stdout as *const () as *const u8,
-    );
     builder.symbol("memcpy", libc_memcpy as *const () as *const u8);
     builder.symbol("memmove", libc_memmove as *const () as *const u8);
     builder.symbol("memset", libc_memset as *const () as *const u8);
-    builder.symbol(
-        "kor_rt_print_i32",
-        kor_rt_print_i32 as *const () as *const u8,
-    );
     builder.symbol("__kor_pal_alloc", jit_pal_alloc as *const () as *const u8);
     builder.symbol(
         "__kor_pal_realloc",
@@ -783,7 +775,7 @@ unsafe extern "C" fn libc_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 
     dst
 }
 
-unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+unsafe extern "C" fn pal_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -792,10 +784,6 @@ unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = std::io::Write::write_all(&mut stdout, bytes);
     let _ = std::io::Write::flush(&mut stdout);
-}
-
-unsafe extern "C" fn kor_rt_print_i32(value: i32) {
-    println!("{value}");
 }
 
 // Portable BLAKE3-256 (Sprint 32B): test-only reference implementation used
@@ -3361,7 +3349,7 @@ pub unsafe extern "C" fn kor_rt_trap_if2(
 
 #[no_mangle]
 pub unsafe extern "C" fn kor_test_write_stdout(ptr: *const u8, len: usize) {
-    unsafe { kor_rt_write_stdout(ptr, len) }
+    unsafe { pal_write_stdout(ptr, len) }
 }
 
 fn pal_now_ns() -> u64 {
@@ -3556,8 +3544,7 @@ pub unsafe extern "C" fn kor_free_aligned(ptr: *mut u8, size: usize, align: usiz
     unsafe { kor_rt_free(ptr, size, align) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
+unsafe fn pal_write_stdout(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
@@ -3565,11 +3552,6 @@ pub unsafe extern "C" fn kor_rt_write_stdout(ptr: *const u8, len: usize) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(bytes);
     let _ = stdout.flush();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn kor_rt_print_i32(value: i32) {
-    println!("{value}");
 }
 
 fn pal_env_is_set(name_ptr: *const u8, name_len: usize) -> i32 {
