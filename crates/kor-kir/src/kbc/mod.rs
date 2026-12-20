@@ -58,6 +58,9 @@ pub const SECTION_RODATA_AND_VTABLES: u32 = 0x08;
 /// Optional per-delta extension records (align + function relocations).
 /// Absent in gen-26 containers; the legacy 0x08 section is unchanged.
 pub const SECTION_RODATA_EXTENSIONS: u32 = 0x09;
+/// Writable static-storage delta indices (added after gen88; absent in
+/// older containers, where every delta is read-only rodata).
+pub const SECTION_WRITABLE_DELTAS: u32 = 0x0A;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KbcHeader {
@@ -137,6 +140,9 @@ pub fn emit_kbc(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErro
     {
         sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions(omega)));
     }
+    if let Some(writable) = encode_writable_deltas(omega) {
+        sections.push((SECTION_WRITABLE_DELTAS, writable));
+    }
     sections.sort_by_key(|(id, _)| *id);
     encode_container(
         omega,
@@ -173,6 +179,9 @@ pub fn emit_kbc3(omega: &Omega, allowed_cap_mask: u64) -> Result<Vec<u8>, KbcErr
         .any(|(_, delta)| delta.align != 1 || !delta.relocs.is_empty())
     {
         sections.push((SECTION_RODATA_EXTENSIONS, encode_delta_extensions_v3(omega)));
+    }
+    if let Some(writable) = encode_writable_deltas_v3(omega) {
+        sections.push((SECTION_WRITABLE_DELTAS, writable));
     }
     sections.sort_by_key(|(id, _)| *id);
     encode_container(
@@ -301,6 +310,7 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
     let mut proof_counts = None;
     let mut deltas = None;
     let mut delta_patches: Vec<DeltaExtension> = Vec::new();
+    let mut writable_deltas: Vec<u32> = Vec::new();
     for (id, _flags, offset, length) in entries {
         let offset = usize::try_from(offset)
             .map_err(|_| KbcError::MalformedHeader("section offset overflow".into()))?;
@@ -337,6 +347,13 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
                     decode_delta_extensions(payload)?
                 };
             }
+            SECTION_WRITABLE_DELTAS => {
+                writable_deltas = if header.abi_version == KBC3_ABI_VERSION {
+                    decode_writable_deltas_v3(payload)?
+                } else {
+                    decode_writable_deltas(payload)?
+                };
+            }
             SECTION_PROOF_CERTS => {
                 if payload.len() != 24 {
                     return Err(KbcError::MalformedHeader(
@@ -363,6 +380,20 @@ pub fn decode_kbc(bytes: &[u8]) -> Result<DecodedKbc, KbcError> {
         omega.ok_or_else(|| KbcError::MalformedHeader("missing RVSDG_CODE_BODY".into()))?;
     if let Some(deltas) = deltas {
         omega.deltas = deltas;
+    }
+    for index in writable_deltas {
+        let Some(delta_idx) = kor_base::Idx::from_usize(index as usize) else {
+            return Err(KbcError::MalformedHeader(
+                "writable delta index out of range".into(),
+            ));
+        };
+        let Some(check) = omega.deltas.get(delta_idx) else {
+            return Err(KbcError::MalformedHeader(
+                "writable delta index out of range".into(),
+            ));
+        };
+        let _ = check;
+        omega.deltas[delta_idx].writable = true;
     }
     for DeltaExtension {
         index,
@@ -474,6 +505,7 @@ fn decode_deltas(payload: &[u8]) -> Result<Arena<KirDelta>, KbcError> {
             name,
             bytes,
             align: 1,
+            writable: false,
             relocs: Vec::new(),
         });
     }
@@ -523,6 +555,64 @@ fn decode_delta_extensions(payload: &[u8]) -> Result<Vec<DeltaExtension>, KbcErr
         });
     }
     Ok(patches)
+}
+
+fn encode_writable_deltas(omega: &Omega) -> Option<Vec<u8>> {
+    let mut indices: Vec<u32> = omega
+        .deltas
+        .iter()
+        .filter(|(_, delta)| delta.writable)
+        .map(|(id, _)| id.raw_u32())
+        .collect();
+    if indices.is_empty() {
+        return None;
+    }
+    indices.sort_unstable();
+    let mut output = Vec::new();
+    write_u32(&mut output, indices.len() as u32);
+    for index in indices {
+        write_u32(&mut output, index);
+    }
+    Some(output)
+}
+
+fn encode_writable_deltas_v3(omega: &Omega) -> Option<Vec<u8>> {
+    let mut indices: Vec<u32> = omega
+        .deltas
+        .iter()
+        .filter(|(_, delta)| delta.writable)
+        .map(|(id, _)| id.raw_u32())
+        .collect();
+    if indices.is_empty() {
+        return None;
+    }
+    indices.sort_unstable();
+    let mut output = Vec::new();
+    write_uleb32(&mut output, indices.len() as u32);
+    for index in indices {
+        write_uleb32(&mut output, index);
+    }
+    Some(output)
+}
+
+fn decode_writable_deltas(payload: &[u8]) -> Result<Vec<u32>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u32()? as usize;
+    let mut indices = Vec::with_capacity(count);
+    for _ in 0..count {
+        indices.push(reader.u32()?);
+    }
+    Ok(indices)
+}
+
+fn decode_writable_deltas_v3(payload: &[u8]) -> Result<Vec<u32>, KbcError> {
+    let mut reader = Reader::new(payload);
+    let count = reader.uleb32()? as usize;
+    let mut indices = Vec::with_capacity(count);
+    for _ in 0..count {
+        indices.push(reader.uleb32()?);
+    }
+    Ok(indices)
 }
 
 fn encode_omega(omega: &Omega) -> Vec<u8> {
@@ -870,6 +960,7 @@ fn decode_deltas_v3(payload: &[u8]) -> Result<Arena<KirDelta>, KbcError> {
             name,
             bytes,
             align: 1,
+            writable: false,
             relocs: Vec::new(),
         });
     }

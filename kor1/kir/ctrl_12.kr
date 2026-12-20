@@ -44,6 +44,7 @@ import kir.ctx_lookup {
     optInnerOf,
     paramCountOf,
     placeE,
+    placeEId,
     ptrIsMut,
     retOf,
     sigResult,
@@ -86,7 +87,7 @@ import kir.emit_ops {
     loadAggregate,
     memStore
 }
-import kir.emit_flow { emitTrap, fieldPtr, gammaTy, internFnSig, memLoad }
+import kir.emit_flow { emitTrap, fieldPtr, gammaTy, internFnSig, memLoad, staticAddr }
 import kir.emit_inst {
     beginStateRegion,
     castPtr,
@@ -113,6 +114,7 @@ import kir.emit_str { sliceBoundsCheck, slotStoreE, stackSlot }
 import kir.mono { NONE_MONO }
 import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
 import kir.tymap_mono { semaTyFromToks }
+import kir.tymap { valueTyKir }
 import kir.types {
     KCC_C,
     KOP_ADD_EXACT,
@@ -131,6 +133,7 @@ import sema.ty { TY_NONE, TY_UNKNOWN }
 import std.interner { Interner }
 import std.list { List, SmallList }
 import std.str { strEq }
+import std.string { String }
 import syntax.ast { argValueOf }
 import syntax.kind { NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
@@ -588,6 +591,75 @@ export func lowerInitCall(
         return placeE(retTy, valOf(inout m, n, 0), dstPtr, structTy, true)
     }
     return placeE(structTy, dstPtr, dstPtr, structTy, true)
+}
+
+// Writable static object for a `private static mut` item: zero-initialized
+// `.bss`-style delta keyed by "<module>.<name>" so same-named statics in
+// different modules never collide.
+export func ensureStaticDelta(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32
+): u32 uses { Alloc.Heap } {
+    const it = c.module.items.asSlice()[itemIdx.toUsize()]
+    let key = String.new()
+    if c.module.modIdx.toUsize() < c.module.mods.len {
+        key.appendBytes(interner.resolve(c.module.mods.asSlice()[c.module.modIdx.toUsize()].modSym))
+    }
+    key.appendBytes(".")
+    key.appendBytes(interner.resolve(it.nameSym))
+    const sym = interner.intern(key.asStr())
+    (move key).free()
+    let found = m.staticFind(sym)
+    if found == 0xFFFFFFFF {
+        const rawTy = valueTyKir(inout m, inout c, it.retTy, 0)
+        const ty = if typeTagOf(m, rawTy) == KTY_PTR {
+            pointeeOf(m, rawTy)
+        } else {
+            rawTy
+        }
+        const sz = kirTypeSizeOf(m, ty)
+        const al = kirTypeAlignOf(m, ty)
+        found = m.staticIntern(sym, sz.toU32(), (if al == 0 {
+                1
+            } else {
+                al
+            }).toU32())
+    }
+    return found
+}
+
+// A `private static mut` place: aggregates/arrays stay addressed by pointer,
+// scalars load their current value (writes go through the place pointer).
+export func staticPlaceE(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    itemIdx: u32
+): EVal uses { Alloc.Heap } {
+    const it = c.module.items.asSlice()[itemIdx.toUsize()]
+    const rawTy = valueTyKir(inout m, inout c, it.retTy, 0)
+    const ty = if typeTagOf(m, rawTy) == KTY_PTR {
+        pointeeOf(m, rawTy)
+    } else {
+        rawTy
+    }
+    if ty == NO_TY {
+        return badE()
+    }
+    const deltaId = ensureStaticDelta(inout m, inout c, inout interner, itemIdx)
+    if deltaId == 0xFFFFFFFF {
+        return badE()
+    }
+    const basePtr = staticAddr(inout m, inout c, deltaId)
+    const ptrTy = internPtr(inout m, ty, true)
+    const ptr = castPtr(inout m, inout c, basePtr, ptrTy)
+    if isAggregateKir(m, ty) || typeTagOf(m, ty) == KTY_ARRAY {
+        return placeEId(ty, ptr, ptr, ty, true, it.retTy)
+    }
+    const loaded = memLoad(inout m, inout c, ptr, ty)
+    return placeEId(ty, loaded, ptr, ty, true, it.retTy)
 }
 
 export func lowerIntrinsicCallNode(

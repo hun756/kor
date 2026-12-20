@@ -540,7 +540,12 @@ pub(crate) fn lower_module<M: Module>(
             }
             let pal_state_import = delta.bytes.starts_with(b"__kor_pal_state_v1__");
             let id = module
-                .declare_data(&delta.name, Linkage::Import, false, false)
+                .declare_data(
+                    &delta.name,
+                    Linkage::Import,
+                    delta.writable || pal_state_import,
+                    false,
+                )
                 .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
             let _ = pal_state_import;
             data_ids.push(id);
@@ -553,7 +558,7 @@ pub(crate) fn lower_module<M: Module>(
         };
         let pal_state = delta.bytes.starts_with(b"__kor_pal_state_v1__");
         let id = module
-            .declare_data(&delta.name, linkage, pal_state, false)
+            .declare_data(&delta.name, linkage, delta.writable || pal_state, false)
             .map_err(|error| CodegenError::CraneliftError(error.to_string()))?;
         let mut description = DataDescription::new();
         // The PAL state marker string is only a compile-time sentinel: the

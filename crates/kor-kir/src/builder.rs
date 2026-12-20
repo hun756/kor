@@ -82,6 +82,7 @@ impl KirBuilder {
             name: name.into(),
             bytes,
             align: 1,
+            writable: false,
             relocs: Vec::new(),
         })
     }
@@ -97,7 +98,25 @@ impl KirBuilder {
             name: name.into(),
             bytes,
             align: align.max(1),
+            writable: false,
             relocs,
+        })
+    }
+
+    /// Writable static-storage object (zero-initialized `.bss` when
+    /// `bytes` is all zeros): `GlobalDataAddr` yields a mutable pointer.
+    pub fn add_delta_writable(
+        &mut self,
+        name: impl Into<String>,
+        bytes: Vec<u8>,
+        align: u32,
+    ) -> KirDeltaId {
+        self.omega.deltas.alloc(KirDelta {
+            name: name.into(),
+            bytes,
+            align: align.max(1),
+            writable: true,
+            relocs: Vec::new(),
         })
     }
 
