@@ -148,7 +148,7 @@ func checkScope(inout ro: DirReadOnly): i64 {
     return ro.writeText("x", "y")
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Fs.Write } {
     let ro = DirReadOnly.at(".")
     if checkScope(inout ro) != 0 {
         return -1
@@ -330,7 +330,7 @@ export func writeJson<W: IWriter, Err: error = never, E: effects = { Fs.Read }>(
     dst.writeBytes(msg)
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let fb = FixedBuf { count: 0 }
     writeJson(inout fb, "hi".bytes)
     if fb.count != 2 {

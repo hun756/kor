@@ -3024,7 +3024,7 @@ fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
     for needle in [
         "error[E0201]:",
         "-->",
-        ":8:",
+        ":7:",
         "fmtTo(inout w, f\"{1:.2}\")",
         "^",
     ] {

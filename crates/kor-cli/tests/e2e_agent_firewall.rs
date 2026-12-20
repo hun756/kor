@@ -405,7 +405,7 @@ export func use(): i64 {
     }
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     if use() != 0 {
         return 1
     }

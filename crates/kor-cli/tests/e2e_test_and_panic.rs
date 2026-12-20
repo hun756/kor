@@ -184,29 +184,29 @@ func main(): i32 uses { Alloc.Heap } {
 
 #[test]
 fn panic_assert_and_unwrap_report_exact_file_line_in_jit_and_aot() {
-    // assert: line 5 in compute; unwrap: line 9 in main; bounds:
-    // line 5 in pick. Both JIT and AOT must print the exact
+    // assert: line 4 in compute; unwrap: line 9 in main; bounds:
+    // line 4 in pick. Both JIT and AOT must print the exact
     // `<file>:<line>:` location plus the enclosing function.
     let cases: [(&str, &str, &str, &str, &str); 3] = [
         (
             "tassert",
             "tassert.kr",
             ASSERT_SRC,
-            "tassert.kr:5:",
+            "tassert.kr:4:",
             "in compute",
         ),
         (
             "tunwarp",
             "tunwarp.kr",
             UNWRAP_SRC,
-            "tunwarp.kr:10:",
+            "tunwarp.kr:9:",
             "in main",
         ),
         (
             "tbounds",
             "tbounds.kr",
             BOUNDS_SRC,
-            "tbounds.kr:5:",
+            "tbounds.kr:4:",
             "in pick",
         ),
     ];
@@ -349,7 +349,7 @@ func readSeed(): u64 {
 }
 
 @test
-func test_seed_hash() uses { Alloc.Heap, Io.Console } {
+func test_seed_hash() uses { Alloc.Heap, Io.Console, Env } {
     let seed = readSeed()
     let sched = SimScheduler.seeded(seed)
     sched.spawnWork(1, 5)

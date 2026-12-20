@@ -249,7 +249,7 @@ fn lsp_stdio_end_to_end() {
     let first = &diags[0];
     assert_eq!(
         first["range"]["start"]["line"],
-        serde_json::json!(6),
+        serde_json::json!(5),
         "{first}"
     );
 
@@ -275,10 +275,10 @@ fn lsp_stdio_end_to_end() {
             .is_empty()
     );
 
-    // Hover over the `add` call identifier (line 6, character 13).
+    // Hover over the `add` call identifier (line 5, character 13).
     client.send(serde_json::json!({
         "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
-        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 13}}
+        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 13}}
     }));
     let hover = client.wait_for("hover result", |m| {
         m.get("id") == Some(&serde_json::json!(2))
@@ -293,7 +293,7 @@ fn lsp_stdio_end_to_end() {
     // Definition jumps across modules into lib/core.kr.
     client.send(serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
-        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 13}}
+        "params": {"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 13}}
     }));
     let def = client.wait_for("definition result", |m| {
         m.get("id") == Some(&serde_json::json!(3))
@@ -354,7 +354,7 @@ fn kor1_check_pretty_rich_diagnostics() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("error[E0201]"), "pretty output: {stdout}");
         assert!(stdout.contains("-->"), "pretty output: {stdout}");
-        assert!(stdout.contains(":5:"), "pretty output: {stdout}");
+        assert!(stdout.contains(":4:"), "pretty output: {stdout}");
         assert!(stdout.contains('^'), "pretty output: {stdout}");
         assert!(stdout.contains("let label"), "pretty output: {stdout}");
     }

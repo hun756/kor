@@ -113,7 +113,7 @@ const CHAIN_PROGRAM: &str = r#"module main
 
 import sys.rt { println }
 
-func dumpLog(): void uses { Io.Console } {
+func dumpLog(): void {
     println("log")
 }
 
@@ -166,7 +166,7 @@ func helper(): i64 uses { Fs.Read, Fs.Write } {
     return writeText("fxceil_e2e.txt", "x")
 }
 
-export func pub(): i64 uses { Alloc.Heap, Fs.Read, Fs.Write } {
+export func pub(): i64 {
     return helper()
 }
 
