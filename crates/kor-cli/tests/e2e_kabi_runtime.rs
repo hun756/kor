@@ -75,8 +75,7 @@ fn build_kor1_stage1() -> &'static PathBuf {
     })
 }
 
-const SAMPLE_LIB: &str = r#"@profile(.native)
-module samplelib
+const SAMPLE_LIB: &str = r#"module samplelib
 
 @kabi
 export enum EngineErr: u8 {
@@ -711,11 +710,7 @@ fn kabi_library_mode_no_main_required_and_exports_present() {
     );
     // An export-free program is rejected in library mode.
     let bare = dir.join("bare.kr");
-    std::fs::write(
-        &bare,
-        "@profile(.native)\nmodule bare\n\nexport func one(): i32 => 1\n",
-    )
-    .unwrap();
+    std::fs::write(&bare, "module bare\n\nexport func one(): i32 => 1\n").unwrap();
     let worker = build_kor1_stage1().clone();
     let (code, out, err) = run_output(
         Command::new(&worker)

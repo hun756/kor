@@ -144,25 +144,23 @@ fn run_jit_and_aot(dir: &Path, entry: &Path) -> ((i32, String, String), (i32, St
     (jit, aot)
 }
 
-const ASSERT_SRC: &str = r#"@profile(.native)
-module main
+const ASSERT_SRC: &str = r#"module main
 
 func compute(x: i32): i32 {
     assert(x > 100)
     return x
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return compute(1)
 }
 "#;
 
-const UNWRAP_SRC: &str = r#"@profile(.native)
-module main
+const UNWRAP_SRC: &str = r#"module main
 
 import std.map { IntMap }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let m = IntMap<i32>.new()
     let key: u64 = 424242
     let got = m.get(key)
@@ -172,14 +170,13 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const BOUNDS_SRC: &str = r#"@profile(.native)
-module main
+const BOUNDS_SRC: &str = r#"module main
 
 func pick(xs: i32[], i: usize): i32 {
     return xs[i]
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let xs = [10, 20, 30]
     return pick(xs, 9)
 }
@@ -237,8 +234,7 @@ fn panic_assert_and_unwrap_report_exact_file_line_in_jit_and_aot() {
     }
 }
 
-const MULTI_TEST_SRC: &str = r#"@profile(.native)
-module main
+const MULTI_TEST_SRC: &str = r#"module main
 
 @test
 func test_alpha() {
@@ -255,7 +251,7 @@ func test_gamma() {
     assertMsg("kor".len == 3, "len")
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
@@ -281,8 +277,7 @@ fn kor_test_runs_multiple_tests_with_filter_and_zero_link_jit() {
     );
 }
 
-const FAILING_TEST_SRC: &str = r#"@profile(.native)
-module main
+const FAILING_TEST_SRC: &str = r#"module main
 
 enum MyErr {
     Boom
@@ -298,20 +293,19 @@ func test_throws() ! MyErr {
     throw MyErr.Boom
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
 
-const ASSERT_FAIL_SRC: &str = r#"@profile(.native)
-module main
+const ASSERT_FAIL_SRC: &str = r#"module main
 
 @test
 func test_asserts() {
     assert(1 > 2)
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;
@@ -333,8 +327,7 @@ fn kor_test_reports_failure_and_nonzero_exit_on_throw_or_assert() {
     assert!(out.contains("FAILED"), "missing FAILED report: {out} {err}");
 }
 
-const SEED_TEST_SRC: &str = r#"@profile(.native)
-module main
+const SEED_TEST_SRC: &str = r#"module main
 
 import std.sim { SimScheduler }
 import sys.rt { envCopy, println, print, printI32 }
@@ -356,7 +349,7 @@ func readSeed(): u64 {
 }
 
 @test
-func test_seed_hash() ! Alloc + Io {
+func test_seed_hash() uses { Alloc.Heap, Io.Console } {
     let seed = readSeed()
     let sched = SimScheduler.seeded(seed)
     sched.spawnWork(1, 5)
@@ -368,7 +361,7 @@ func test_seed_hash() ! Alloc + Io {
     println("")
 }
 
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     return 42
 }
 "#;

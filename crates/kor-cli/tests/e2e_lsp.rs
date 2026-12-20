@@ -198,10 +198,10 @@ fn lsp_stdio_end_to_end() {
     .unwrap();
     std::fs::write(
         ws.join("lib/core.kr"),
-        "module lib.core\n\nexport func add(a: i32, b: i32): i32 ! Alloc {\n    return a + b\n}\n",
+        "module lib.core\n\nexport func add(a: i32, b: i32): i32 uses { Alloc.Heap } {\n    return a + b\n}\n",
     )
     .unwrap();
-    let bad = "@profile(.native)\nmodule app.main\n\nimport lib.core { add }\n\nfunc main(): i32 ! Alloc {\n    let v = add(1, \"x\")\n    return v\n}\n";
+    let bad = "module app.main\n\nimport lib.core { add }\n\nfunc main(): i32 uses { Alloc.Heap } {\n    let v = add(1, \"x\")\n    return v\n}\n";
     let good = bad.replace("add(1, \"x\")", "add(1, 2) + add(1, 1) - 1");
     let main_path = ws.join("app/main.kr");
     std::fs::write(&main_path, bad).unwrap();
@@ -337,7 +337,7 @@ fn kor1_check_pretty_rich_diagnostics() {
     let dir = std::env::temp_dir().join(format!("kor-e2e-pretty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let bad_lf = "@profile(.native)\nmodule main\n\nfunc main(): i32 ! Alloc {\n    let label: i32 = \"x\"\n    let v = label + 1\n    return v\n}\n";
+    let bad_lf = "module main\n\nfunc main(): i32 uses { Alloc.Heap } {\n    let label: i32 = \"x\"\n    let v = label + 1\n    return v\n}\n";
     let lf_path = dir.join("lf.kr");
     std::fs::write(&lf_path, bad_lf).unwrap();
     let crlf_path = dir.join("crlf.kr");

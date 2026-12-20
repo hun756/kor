@@ -1794,11 +1794,11 @@ fn checks_workspaces_with_kor1_sema() {
         &[
             (
                 "main.kr",
-                "@profile(.native)\nmodule app.main\n\nimport core.leaf { leafValue }\n\nexport func main(): i32 {\n    return leafValue()\n}\n",
+                "module app.main\n\nimport core.leaf { leafValue }\n\nexport func main(): i32 {\n    return leafValue()\n}\n",
             ),
             (
                 "core/leaf.kr",
-                "@profile(.native)\nmodule core.leaf\n\nexport func leafValue(): i32 => 41\n",
+                "module core.leaf\n\nexport func leafValue(): i32 => 41\n",
             ),
         ],
     );
@@ -2123,8 +2123,7 @@ fn reported_result(bytes: &[u8]) -> Option<String> {
 fn keeps_record_field_types_across_trailing_and_leading_comments() {
     let source = temp_source(
         "commented-fields",
-        r#"@profile(.native)
-module q5.commented_fields
+        r#"module q5.commented_fields
 
 export struct Triple {
     export a: u32 // trailing comment after a scalar field
@@ -2181,8 +2180,7 @@ export func main(): u32 {
 fn verifies_aggregate_binding_carried_through_a_loop() {
     let source = temp_source(
         "borrowed-carried",
-        r#"@profile(.native)
-module q5.borrowed_carried
+        r#"module q5.borrowed_carried
 
 export struct Pair {
     export lo: i32
@@ -2234,8 +2232,7 @@ export func main(): i32 {
 fn verifies_nested_early_return_of_aggregate_and_in_param() {
     let source = temp_source(
         "nested-early-agg",
-        r#"@profile(.native)
-module q5.nested_early_agg
+        r#"module q5.nested_early_agg
 
 export struct EVal {
     export f0: i32
@@ -2710,8 +2707,7 @@ fn bootstraps_kor1_standalone_stage1_to_stage2_to_stage3() {
 fn gates_statements_after_if_else_early_return_and_stage1_enum_switch() {
     let source = temp_source(
         "if-else-early-return-enum-switch",
-        r#"@profile(.native)
-module q5.early_return_enum_switch
+        r#"module q5.early_return_enum_switch
 
 enum K {
     Func
@@ -2981,7 +2977,7 @@ fn formats_kor1_and_0_0_2_corpus_idempotently_and_renders_spans() {
     let ugly = scratch.join("ugly.kr");
     std::fs::write(
         &ugly,
-        "@profile(.native)\nmodule main\n\n\n// keep me\n/* block */\nowned class T {\n    export id: i32\n    export inout func drop() { this.id=0 }\n}\nview struct V {\n    export left: i32[]\n}\nenum First { A, Shared }\nfunc main(): i32 {\n    let a: i32[2] = [1;2]\n    {\n        let t = T { id: 7 }\n    }\n    const f: First = First.Shared\n    if f==.Shared { return a[0]+6 }\n    return 0\n}\n",
+        "module main\n\n\n// keep me\n/* block */\nowned class T {\n    export id: i32\n    export inout func drop() { this.id=0 }\n}\nview struct V {\n    export left: i32[]\n}\nenum First { A, Shared }\nfunc main(): i32 {\n    let a: i32[2] = [1;2]\n    {\n        let t = T { id: 7 }\n    }\n    const f: First = First.Shared\n    if f==.Shared { return a[0]+6 }\n    return 0\n}\n",
     )
     .unwrap();
     let formatted = fmt_once(&ugly);
