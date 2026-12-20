@@ -272,7 +272,7 @@ func clean(inout w: poly<IWBytes<never, {}> forbids { Blocking, Unbounded, Forei
     w.writeBytes(data)
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let m = M { count: 40 }
     let p: poly<IW<never, {}>> = m
     let q: poly<IW<WErr, {}>> = p
@@ -353,7 +353,7 @@ func unwindWith(): i32 ! Boom uses { Alloc.Heap } {
     }
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Fs.Read } {
     let k: i32 = 20
     let f: fn(i32): i32 uses { Fs.Read } = (x: i32) => x + k + 2
     if apply<{ Fs.Read }>(f, 20) != 42 { return -1 }
@@ -387,7 +387,7 @@ pure func sumSlice(s: i32[]): i32 {
     return acc
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
     let a: i32[3] = [10, 20, 12]
     if sumSlice(a) != 42 { return -1 }
 

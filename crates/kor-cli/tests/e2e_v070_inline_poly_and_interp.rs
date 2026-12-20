@@ -238,7 +238,7 @@ func graph(inout arena: Arena, inout logs: i32[]): i32 uses { Alloc.Frame } forb
     return 42
 }
 
-func main(): i32 uses { Alloc.Heap } {
+func main(): i32 uses { Alloc.Heap, Alloc.Frame } {
     let arena = Arena.withCapacity(1024)
     let logs = [0]
     const r = graph(inout arena, inout logs)

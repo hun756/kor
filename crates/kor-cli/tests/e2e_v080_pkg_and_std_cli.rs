@@ -279,7 +279,7 @@ import std.env { argAt, argCount, getVar }
 import std.cli { ArgParser }
 import std.io { println }
 
-func main(): i32 uses { Alloc.Heap, Io.Console } {
+func main(): i32 uses { Alloc.Heap, Io.Console, Env } {
     const n = argCount()
     if n < 4 { return 1 }
     guard const tok = getVar("KOR_DEMO_TOKEN") else { return 2 }

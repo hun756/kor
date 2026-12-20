@@ -395,7 +395,7 @@ func main(): i32 uses { Alloc.Heap } {
     assert!(text2.contains("E0274"), "expected legacy E0274: {text2}");
     assert!(
         text2.contains("Clock"),
-        "legacy uses { Clock } collision fix must infer Clock: {text2}"
+        "legacy uses {{ Clock }} collision fix must infer Clock: {text2}"
     );
     let _ = run_native_fixture("effects_legacy_clock_rand_and_with_strip_chain", &dir);
     let _ = std::fs::remove_dir_all(&dir);
