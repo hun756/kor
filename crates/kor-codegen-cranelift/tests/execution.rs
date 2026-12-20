@@ -809,12 +809,12 @@ fn rodata_extern_module() -> Omega {
         vec![usize_ty, usize_ty, state_ty],
         vec![mut_u8_ptr_ty, state_ty],
     );
-    let alloc = builder.declare_extern("kor_rt_alloc", alloc_sig, CallingConv::C);
+    let alloc = builder.declare_extern("__kor_pal_alloc", alloc_sig, CallingConv::C);
     let free_sig = builder.ty_fn_sig(
         vec![mut_u8_ptr_ty, usize_ty, usize_ty, state_ty],
         vec![void_ty, state_ty],
     );
-    let free = builder.declare_extern("kor_rt_free", free_sig, CallingConv::C);
+    let free = builder.declare_extern("__kor_pal_free", free_sig, CallingConv::C);
     let delta = builder.add_delta("__kor_rodata_roundtrip", b"KOR".to_vec());
 
     let memory = builder.alloc_value(state_ty);
