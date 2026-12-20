@@ -352,7 +352,10 @@ fn classify_extern(name: &str) -> WResult<ExternKind> {
         "pal_wasm_stdout_write"
         | "pal_wasm_stderr_write"
         | "pal_wasm_stdin_read"
-        | "pal_wasm_panic_write" => ExternKind::Stub,
+        | "pal_wasm_panic_write"
+        | "kor_wasm_fd_write"
+        | "kor_wasm_fd_read"
+        | "kor_wasm_panic_write" => ExternKind::Stub,
         "pal_wasm_exit" | "pal_wasm_trap" => ExternKind::TrapAt,
         // Implemented as zero-returning runtime shims in this backend.
         "kor_rt_diag_emit"

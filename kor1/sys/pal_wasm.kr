@@ -1,215 +1,453 @@
 module sys.pal
 
-// Wasm32 PAL: linear-memory allocator built on the internal Wasm runtime;
-// unsupported host capabilities return clean negative status codes.
+// Wasm32 PAL: allocator + TLS + exit on the Wasm VM itself (zero allocator
+// FFI). The only host boundary is console I/O: three minimal imports the
+// wasm backend satisfies with runtime stubs. Signatures follow
+// sys.pal.contract exactly.
+
+import core.intrinsics { memCopy, trap, wasmMemoryGrow }
+import sys.pal.contract { PalErr, PalHandle }
 
 export type Str = u8[]
 
-meta const STATE_TLS_VAL: usize = 32
+// =============================================================================
+// Minimal Wasm host I/O boundary (console only — no allocator/exit/TLS FFI).
+// fd: 0 = stdin, 1 = stdout, 2 = stderr. Negative return is a host errno.
+// =============================================================================
 
-raw @trust_effects(Alloc.Heap) extern "C" func pal_wasm_alloc(bytes: usize, align: usize): u8*
-raw @trust_effects(Alloc.Heap) extern "C" func pal_wasm_realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8*
-raw @trust_effects() extern "C" func pal_wasm_free(ptr: u8*, bytes: usize, align: usize): void
-raw @trust_effects(Io.Console) extern "C" func pal_wasm_stdout_write(ptr: u8 ro*, len: usize): i32
-raw @trust_effects(Io.Console) extern "C" func pal_wasm_stderr_write(ptr: u8 ro*, len: usize): void
-raw @trust_effects(Io.Console) extern "C" func pal_wasm_stdin_read(ptr: u8*, cap: usize): isize
-raw @trust_effects() extern "C" func pal_wasm_panic_write(ptr: u8 ro*, len: usize): void
-raw @trust_effects() extern "C" func pal_wasm_exit(code: i32): void
+private meta const FD_STDIN: u32 = 0
+private meta const FD_STDOUT: u32 = 1
+private meta const FD_STDERR: u32 = 2
 
-func stateAddr(): usize {
-    const s: str = "__kor_pal_state_v1__xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    let p = s.ptr
+raw @trust_effects(Io.Console) extern "C" func kor_wasm_fd_write(
+    fd: u32,
+    ptr: u8 ro*,
+    len: usize
+): isize
+
+raw @trust_effects(Io.Console) extern "C" func kor_wasm_fd_read(
+    fd: u32,
+    ptr: u8*,
+    cap: usize
+): isize
+
+// rt.panic is reachable from pure functions, so the abort sink is pure.
+raw @trust_effects() extern "C" func kor_wasm_panic_write(
+    ptr: u8 ro*,
+    len: usize
+): void
+
+func ptrAddr(p: u8 ro*): usize {
+    let q = p
     return raw {
-        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout p)))
+        ptrRead<usize>(ptrCast<usize>(ptrAddrOf(inout q)))
     }
 }
 
-func stateBuf(): u8* {
-    return raw {
-        ptrFromAddr<u8>(stateAddr())
+// =============================================================================
+// Aligned `.bss` PAL state (no rodata string hack).
+//   - 12 size classes: 16 B, 32 B, ..., 32768 B (`16 << cls`).
+//   - Wasm pages are 65536 B aligned, so blocks <= 32768 B are naturally
+//     aligned to their size class and to any requested alignment.
+//   - > 32768 B blocks use whole pages and recycle through a first-fit
+//     tail-carve free list (`largeFreeHead`).
+// =============================================================================
+
+private meta const WASM_PAGE_SIZE: usize = 65536
+private meta const MIN_BLOCK_SIZE: usize = 16
+private meta const MAX_SMALL_BLOCK: usize = 32768
+private meta const MAX_ALLOC_BYTES: usize = 0x7FFF0000
+
+@layout(.c)
+private struct LargeFreeNode {
+    next: usize
+    pages: usize
+}
+
+private struct WasmPalState {
+    tlsSlot: u64
+    slabFree: usize[12]
+    slabCur: usize[12]
+    slabEnd: usize[12]
+    largeFreeHead: usize
+}
+
+private static mut PAL_STATE: WasmPalState = WasmPalState {
+    tlsSlot: 0,
+    slabFree: [0; 12],
+    slabCur: [0; 12],
+    slabEnd: [0; 12],
+    largeFreeHead: 0
+}
+
+// =============================================================================
+// Pure-KOR Wasm linear-memory allocator core (0 host FFI)
+// =============================================================================
+
+@inline(.always)
+private pure func isValidAlign(align: usize): bool =>
+align != 0 && (align & (align - 1)) == 0
+
+@inline(.always)
+private pure func maxUsize(a: usize, b: usize): usize =>
+if a > b { a } else { b }
+
+@inline(.always)
+private pure func minUsize(a: usize, b: usize): usize =>
+if a < b { a } else { b }
+
+/// Size class index for `1 <= n <= 32768` (`blockSize = 16 << cls`).
+@inline(.always)
+private pure func sizeClassIndex(n: usize): usize {
+    if n <= MIN_BLOCK_SIZE {
+        return 0
+    }
+    let v = n - 1
+    let cls: usize = 0
+    while v >= MIN_BLOCK_SIZE {
+        v = v >> 1
+        cls += 1
+    }
+    return cls
+}
+
+@inline(.always)
+private pure func classBlockSize(cls: usize): usize =>
+MIN_BLOCK_SIZE << cls
+
+@inline(.always)
+private pure func pagesForBytes(bytes: usize): usize =>
+(bytes + (WASM_PAGE_SIZE - 1)) / WASM_PAGE_SIZE
+
+@cold @inline(.never)
+private func refillSlab(cls: usize, blockSize: usize): u8*? uses { Alloc.Heap } {
+    const prev = raw { wasmMemoryGrow(1) }
+    if prev < 0 {
+        return null
+    }
+    const pageBase = prev.toUsize() * WASM_PAGE_SIZE
+    // Page 0 of a zero-initialized module is a guard page: never hand out
+    // address 0 as a valid block.
+    const firstBlock = if pageBase == 0 { blockSize } else { pageBase }
+    PAL_STATE.slabCur[cls] = firstBlock + blockSize
+    PAL_STATE.slabEnd[cls] = pageBase + WASM_PAGE_SIZE
+    return raw { ptrFromAddr<u8>(firstBlock) }
+}
+
+private func allocSmall(cls: usize): u8*? uses { Alloc.Heap } {
+    const freeAddr = PAL_STATE.slabFree[cls]
+    if freeAddr != 0 {
+        const ptr = raw { ptrFromAddr<u8>(freeAddr) }
+        PAL_STATE.slabFree[cls] = raw { ptrRead<usize>(ptrCast<usize>(ptr)) }
+        return ptr
+    }
+    const bs = classBlockSize(cls)
+    const cur = PAL_STATE.slabCur[cls]
+    if cur < PAL_STATE.slabEnd[cls] {
+        PAL_STATE.slabCur[cls] = cur + bs
+        return raw { ptrFromAddr<u8>(cur) }
+    }
+    return refillSlab(cls, bs)
+}
+
+private func allocLarge(needPages: usize): u8*? uses { Alloc.Heap } {
+    // 1) First-fit over the free large-block list with tail carving.
+    let prevAddr: usize = 0
+    let curAddr = PAL_STATE.largeFreeHead
+    while curAddr != 0 {
+        const nodePtr = raw { ptrCast<LargeFreeNode>(ptrFromAddr<u8>(curAddr)) }
+        const node = raw { ptrRead<LargeFreeNode>(nodePtr) }
+        if node.pages == needPages {
+            if prevAddr == 0 {
+                PAL_STATE.largeFreeHead = node.next
+            } else {
+                const prevPtr = raw { ptrCast<LargeFreeNode>(ptrFromAddr<u8>(prevAddr)) }
+                let prevNode = raw { ptrRead<LargeFreeNode>(prevPtr) }
+                prevNode.next = node.next
+                raw { ptrWrite(prevPtr, prevNode) }
+            }
+            return raw { ptrFromAddr<u8>(curAddr) }
+        }
+        if node.pages > needPages {
+            const remain = node.pages - needPages
+            const updated = LargeFreeNode { next: node.next, pages: remain }
+            raw { ptrWrite(nodePtr, updated) }
+            return raw { ptrFromAddr<u8>(curAddr + remain * WASM_PAGE_SIZE) }
+        }
+        prevAddr = curAddr
+        curAddr = node.next
+    }
+
+    // 2) Grow fresh pages (including the page-0 guard page).
+    const prev = raw { wasmMemoryGrow(needPages) }
+    if prev < 0 {
+        return null
+    }
+    if prev == 0 {
+        const grown1 = raw { wasmMemoryGrow(1) }
+        if grown1 < 0 {
+            return null
+        }
+        return raw { ptrFromAddr<u8>(WASM_PAGE_SIZE) }
+    }
+    return raw { ptrFromAddr<u8>(prev.toUsize() * WASM_PAGE_SIZE) }
+}
+
+/// `bytes == 0` or OOM yields `null`; an invalid alignment traps.
+export func alloc(bytes: usize, align: usize): u8*? uses { Alloc.Heap } {
+    if !isValidAlign(align) {
+        raw { trap() }
+    }
+    if bytes == 0 || bytes > MAX_ALLOC_BYTES || align > WASM_PAGE_SIZE {
+        return null
+    }
+    const effective = maxUsize(bytes, align)
+    if effective <= MAX_SMALL_BLOCK {
+        return allocSmall(sizeClassIndex(effective))
+    }
+    return allocLarge(pagesForBytes(bytes))
+}
+
+/// Strong OOM guarantee: on allocation failure `ptr` is untouched and
+/// `null` is returned. Same size class / page count reallocates in place.
+export func realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8*? uses { Alloc.Heap } {
+    if !isValidAlign(align) {
+        raw { trap() }
+    }
+    if newBytes == 0 {
+        dealloc(ptr, oldBytes, align)
+        return null
+    }
+    if oldBytes == 0 {
+        return alloc(newBytes, align)
+    }
+    if newBytes > MAX_ALLOC_BYTES || align > WASM_PAGE_SIZE {
+        return null
+    }
+
+    const oldEff = maxUsize(oldBytes, align)
+    const newEff = maxUsize(newBytes, align)
+    if oldEff <= MAX_SMALL_BLOCK && newEff <= MAX_SMALL_BLOCK {
+        if sizeClassIndex(oldEff) == sizeClassIndex(newEff) {
+            return ptr
+        }
+    } else if oldEff > MAX_SMALL_BLOCK && newEff > MAX_SMALL_BLOCK {
+        if pagesForBytes(oldBytes) == pagesForBytes(newBytes) {
+            return ptr
+        }
+    }
+
+    if const fresh = alloc(newBytes, align) {
+        raw { memCopy(fresh, ptr, minUsize(oldBytes, newBytes)) }
+        dealloc(ptr, oldBytes, align)
+        return fresh
+    }
+    return null
+}
+
+/// Pure dealloc: returns the block to its size class or the large list.
+export pure func dealloc(ptr: u8*, bytes: usize, align: usize) {
+    if bytes == 0 {
+        return
+    }
+    if !isValidAlign(align) || align > WASM_PAGE_SIZE {
+        raw { trap() }
+    }
+    const addr = ptrAddr(ptr)
+    const effective = maxUsize(bytes, align)
+    if effective <= MAX_SMALL_BLOCK {
+        const cls = sizeClassIndex(effective)
+        raw { ptrWrite(ptrCast<usize>(ptr), PAL_STATE.slabFree[cls]) }
+        PAL_STATE.slabFree[cls] = addr
+        return
+    }
+    const pages = pagesForBytes(bytes)
+    const node = LargeFreeNode { next: PAL_STATE.largeFreeHead, pages }
+    raw { ptrWrite(ptrCast<LargeFreeNode>(ptr), node) }
+    PAL_STATE.largeFreeHead = addr
+}
+
+// =============================================================================
+// Console I/O & panic
+// =============================================================================
+
+private pure func mapHostIoErr(code: isize): PalErr {
+    if code == -2 {
+        return PalErr.NotFound
+    }
+    if code == -13 {
+        return PalErr.PermissionDenied
+    }
+    if code == -22 {
+        return PalErr.InvalidInput
+    }
+    if code == -34 {
+        return PalErr.BufferTooSmall
+    }
+    if code == -38 {
+        return PalErr.Unsupported
+    }
+    return PalErr.Io
+}
+
+export func stdoutWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
+        return 0
+    }
+    const n = raw { kor_wasm_fd_write(FD_STDOUT, data.ptr, data.len) }
+    if n < 0 {
+        throw mapHostIoErr(n)
+    }
+    return n.toUsize()
+}
+
+export func stderrWrite(data: u8[]): usize ! PalErr uses { Io.Console } {
+    if data.len == 0 {
+        return 0
+    }
+    const n = raw { kor_wasm_fd_write(FD_STDERR, data.ptr, data.len) }
+    if n < 0 {
+        throw mapHostIoErr(n)
+    }
+    return n.toUsize()
+}
+
+export func stdinRead(inout buf: u8[]): usize ! PalErr uses { Io.Console } {
+    if buf.len == 0 {
+        return 0
+    }
+    const n = raw { kor_wasm_fd_read(FD_STDIN, buf.mutPtr(), buf.len) }
+    if n < 0 {
+        throw mapHostIoErr(n)
+    }
+    return n.toUsize()
+}
+
+export pure func panicWrite(data: u8[]) {
+    if data.len > 0 {
+        raw { kor_wasm_panic_write(data.ptr, data.len) }
     }
 }
 
-func stateRead(off: usize): u64 {
-    return raw {
-        ptrRead<u64>(ptrCast<u64>(ptrAdd(stateBuf(), off)))
-    }
+// =============================================================================
+// Process, TLS & environment (no rodata hack, no fake infinite loop)
+// =============================================================================
+
+export pure func exitProcess(code: i32): never {
+    raw { trap() }
 }
 
-func stateWrite(off: usize, v: u64) {
-    raw {
-        ptrWrite(ptrCast<u64>(ptrAdd(stateBuf(), off)), v)
-    }
+@inline(.always)
+export pure func tlsGet(): u64 { return PAL_STATE.tlsSlot }
+
+@inline(.always)
+export pure func tlsSet(v: u64) {
+    PAL_STATE.tlsSlot = v
 }
 
-export func alloc(bytes: usize, align: usize): u8* uses { Alloc.Heap } {
-    return raw {
-        pal_wasm_alloc(bytes, align)
-    }
+export func envIsSet(name: u8[]): bool uses { Env } => false
+
+export func envRead(name: u8[], inout out: u8[]): usize ! PalErr uses { Env } {
+    throw PalErr.Unsupported
 }
 
-export func realloc(ptr: u8*, oldBytes: usize, newBytes: usize, align: usize): u8* uses { Alloc.Heap } {
-    return raw {
-        pal_wasm_realloc(ptr, oldBytes, newBytes, align)
-    }
+export func saveArgs(count: i32, argv: u8*?) uses { Env } {}
+export func argc(): usize uses { Env } => 0
+export func argvLen(idx: usize): usize uses { Env } => 0
+
+export func argvRead(idx: usize, inout out: u8[]): usize ! PalErr uses { Env } {
+    throw PalErr.Unsupported
 }
 
-export pure func palFree(ptr: u8*, bytes: usize, align: usize) {
-    raw {
-        pal_wasm_free(ptr, bytes, align)
-    }
+export func cpuCount(): u32 uses { Env } => 1
+export pure func hostName(): u8[] { return "wasm32" }
+
+// =============================================================================
+// Filesystem (honest effects; unsupported on wasm32)
+// =============================================================================
+
+export func cwd(inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    throw PalErr.Unsupported
 }
 
-export func stdoutWrite(ptr: u8 ro*, len: usize): i32 uses { Io.Console } {
-    return raw {
-        pal_wasm_stdout_write(ptr, len)
-    }
+export func fileSize(path: u8[]): u64 ! PalErr uses { Fs.Read } {
+    throw PalErr.Unsupported
 }
 
-export func stderrWrite(ptr: u8 ro*, len: usize): void uses { Io.Console } {
-    raw {
-        pal_wasm_stderr_write(ptr, len)
-    }
+export func fileRead(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    throw PalErr.Unsupported
 }
 
-export func panicWrite(ptr: u8 ro*, len: usize) {
-    raw {
-        pal_wasm_panic_write(ptr, len)
-    }
+export func isDir(path: u8[]): bool ! PalErr uses { Fs.Read } {
+    throw PalErr.Unsupported
 }
 
-export func stdinRead(ptr: u8*, cap: usize): isize uses { Io.Console } {
-    return raw {
-        pal_wasm_stdin_read(ptr, cap)
-    }
+export func listDir(path: u8[], inout out: u8[]): usize ! PalErr uses { Fs.Read } {
+    throw PalErr.Unsupported
 }
 
-export func envIsSet(namePtr: u8 ro*, nameLen: usize): i32 uses { Env } {
+export func fileWrite(path: u8[], data: u8[]): usize ! PalErr uses { Fs.Write } {
+    throw PalErr.Unsupported
+}
+
+export func mkdirAll(path: u8[]): void ! PalErr uses { Fs.Write } {
+    throw PalErr.Unsupported
+}
+
+export func rename(src: u8[], dst: u8[]): void ! PalErr uses { Fs.Write } {
+    throw PalErr.Unsupported
+}
+
+export func remove(path: u8[]): void ! PalErr uses { Fs.Write } {
+    throw PalErr.Unsupported
+}
+
+// =============================================================================
+// Clock & concurrency (single-threaded honest semantics)
+// =============================================================================
+
+export func nowMonotonicMs(): u64 uses { Clock } => 0
+export func nowMonotonicNs(): u64 uses { Clock } => 0
+export func nowWallMs(): u64 uses { Clock } => 0
+export func sleepMs(ms: u64) uses { Clock, Suspend } {}
+
+export func threadSpawn(entry: u8 ro*, arg: u8*?): PalHandle ! PalErr uses { Spawn, Alloc.Heap } {
+    throw PalErr.Unsupported
+}
+
+export func threadJoin(handle: PalHandle): i32 ! PalErr uses { Spawn, Suspend } {
+    throw PalErr.Unsupported
+}
+
+export func threadYield() uses { Suspend } {}
+
+// Single-threaded wasm: mutexes unsupported, honestly.
+export func mutexCreate(): PalHandle ! PalErr uses { Alloc.Heap } {
+    throw PalErr.Unsupported
+}
+
+export func mutexLock(handle: PalHandle) uses { Suspend } {
+    raw { trap() }
+}
+
+export pure func mutexUnlock(handle: PalHandle) {}
+export pure func mutexDestroy(handle: PalHandle) {}
+
+// Raw u64 handle fast paths for the Thread.spawn / lock (...) lowering
+// interceptions (see sys.pal). Single-threaded wasm: spawn/create fail
+// with the invalid handle 0, lock traps, unlock/destroy are no-ops.
+export func threadSpawnRaw(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Heap } {
     return 0
 }
 
-export func envGet(namePtr: u8 ro*, nameLen: usize, outPtr: u8*, outCap: usize): i32 uses { Env } {
-    return -1
-}
-
-export func saveArgs(argc: i32, argv: u8*) uses { Env } {
-}
-
-export func argc(): usize uses { Env } {
+export func mutexCreateRaw(): u64 uses { Alloc.Heap } {
     return 0
 }
 
-export func argvLen(idx: usize): usize uses { Env } {
-    return 0
+export func mutexLockRaw(handle: u64) uses { Suspend } {
+    raw { trap() }
 }
 
-export func argvCopy(idx: usize, dst: u8*, cap: usize): usize uses { Env } {
-    return 0
-}
+export pure func mutexUnlockRaw(handle: u64) {}
 
-export func cwd(outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
-    return -4
-}
-
-export func fileSize(path: u8 ro*, pathLen: usize): i64 uses { Fs.Read, Fs.Write } {
-    return -1
-}
-
-export func fileReadInto(path: u8 ro*, pathLen: usize, dst: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
-    return -1
-}
-
-export func fileWrite(path: u8 ro*, pathLen: usize, data: u8 ro*, dataLen: usize): i64 uses { Fs.Read, Fs.Write } {
-    return -1
-}
-
-export func isDir(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    return 0
-}
-
-export func mkdirAll(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    return 0
-}
-
-export func listKrFiles(dir: u8 ro*, dirLen: usize, dst: u8*, cap: usize): i64 uses { Fs.Read, Fs.Write } {
-    return -1
-}
-
-export func fs_list_dir(path: u8 ro*, pathLen: usize, outPtr: u8*, outCap: usize): i64 uses { Fs.Read } {
-    return -4
-}
-
-export func fs_rename(src: u8 ro*, srcLen: usize, dst: u8 ro*, dstLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    return -4
-}
-
-export func fs_remove(path: u8 ro*, pathLen: usize): i32 uses { Fs.Read, Fs.Write } {
-    return -4
-}
-
-export func nowMs(): i64 uses { Clock } {
-    return 0
-}
-
-export func nowNs(): u64 uses { Clock } {
-    return 0
-}
-
-export func wallMs(): u64 uses { Clock } {
-    return 0
-}
-
-export func sleepMs(ms: u64) uses { Clock, Suspend } {
-}
-
-export func cpuCount(): u32 uses { Env } {
-    return 1
-}
-
-export func hostName(): u8[] uses { Fs.Read } {
-    return "wasm32"
-}
-
-export func tlsGet(): u64 {
-    return stateRead(STATE_TLS_VAL)
-}
-
-export func tlsSet(v: u64) {
-    stateWrite(STATE_TLS_VAL, v)
-}
-
-export func exitProcess(code: i32): never {
-    raw {
-        pal_wasm_exit(code)
-    }
-    loop {
-    }
-}
-
-export func threadSpawn(entry: u8 ro*, arg: u8 ro*): u64 uses { Spawn, Alloc.Heap } {
-    return 0
-}
-
-export func threadJoin(handle: u64): i32 uses { Spawn } {
-    return 0
-}
-
-export func threadYield() uses { Spawn } {
-}
-
-export func hwThreads(): usize uses { Spawn } {
-    return 1
-}
-
-export func mutexNew(): u64 uses { Alloc.Heap } {
-    return 0
-}
-
-export func mutexLock(handle: u64) {
-}
-
-export func mutexUnlock(handle: u64) {
-}
-
-export func mutexFree(handle: u64) uses { Alloc.Heap } {
-}
+export pure func mutexDestroyRaw(handle: u64) {}
