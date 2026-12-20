@@ -124,8 +124,7 @@ fn write_math_core_pkg(core_dir: &Path, vec_body: &str) {
     write(&core_dir.join("src/math_core/vec.kr"), vec_body);
 }
 
-const APP_MAIN: &str = r#"@profile(.native)
-module main
+const APP_MAIN: &str = r#"module main
 
 import math_core.vec { dot }
 
@@ -134,20 +133,18 @@ export func main(): i32 {
 }
 "#;
 
-const MATH_CORE_CLEAN: &str = r#"@profile(.native)
-module math_core.vec
+const MATH_CORE_CLEAN: &str = r#"module math_core.vec
 
 export func dot(a: i32, b: i32): i32 => a * b + 2
 "#;
 
-const MATH_CORE_BLOCKING: &str = r#"@profile(.native)
-module math_core.vec
+const MATH_CORE_BLOCKING: &str = r#"module math_core.vec
 
 import std.fs { exists }
 
 export func dot(a: i32, b: i32): i32 => a * b + 2
 
-export func probe(): bool ! Fs => exists(".")
+export func probe(): bool uses { Fs.Read } => exists(".")
 "#;
 
 #[test]
@@ -247,11 +244,11 @@ fn kor_pkg_cyclic_dependency_rejected_with_e0562() {
     );
     write(
         &pkg_a.join("src/main.kr"),
-        "@profile(.native)\nmodule main\n\nexport func main(): i32 => 42\n",
+        "module main\n\nexport func main(): i32 => 42\n",
     );
     write(
         &pkg_b.join("src/lib.kr"),
-        "@profile(.native)\nmodule pkg_b.lib\n\nexport func one(): i32 => 1\n",
+        "module pkg_b.lib\n\nexport func one(): i32 => 1\n",
     );
     let entry_s = pkg_a.join("src/main.kr").to_string_lossy().to_string();
     let (code, out, err) = run_kor(&["check", &entry_s], &root);
@@ -276,14 +273,13 @@ fn std_env_and_std_cli_end_to_end_native_binary() {
     );
     write(
         &app.join("src/main.kr"),
-        r#"@profile(.native)
-module main
+        r#"module main
 
 import std.env { argAt, argCount, getVar }
 import std.cli { ArgParser }
 import std.io { println }
 
-func main(): i32 ! Alloc + Io {
+func main(): i32 uses { Alloc.Heap, Io.Console } {
     const n = argCount()
     if n < 4 { return 1 }
     guard const tok = getVar("KOR_DEMO_TOKEN") else { return 2 }
@@ -397,12 +393,11 @@ fn kor_pkg_contract_runtime_none_rejects_hosted_imports() {
     );
     write(
         &app.join("src/main.kr"),
-        r#"@profile(.native)
-module main
+        r#"module main
 
 import std.io { println }
 
-export func main(): i32 ! Io {
+export func main(): i32 uses { Io.Console } {
     println("hosted")
     return 0
 }
@@ -432,12 +427,11 @@ fn kor_pkg_contract_forbids_blocks_blocking_effect_with_e0572() {
     );
     write(
         &app.join("src/main.kr"),
-        r#"@profile(.native)
-module main
+        r#"module main
 
 import std.io { println }
 
-export func main(): i32 ! Io {
+export func main(): i32 uses { Io.Console } {
     println("blocked")
     return 0
 }
@@ -491,8 +485,7 @@ export func main(): i32 ! Io {
 fn kor_pkg_core_package_and_core_module_cannot_import_sys_pal() {
     let root = kor1_root();
     let dir = stage_root("pkg-contract-core-pal");
-    let pal_import = r#"@profile(.native)
-module main
+    let pal_import = r#"module main
 
 import sys.pal { hostName }
 

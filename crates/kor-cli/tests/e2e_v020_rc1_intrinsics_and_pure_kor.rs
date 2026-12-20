@@ -209,8 +209,7 @@ fn wasm32_emits_bulk_memory_copy_fill_with_zero_rt_mem_imports() {
     let root = kor1_root();
     let dir = stage_root("bulk-mem");
     let src_path = dir.join("bulk_mem.kr");
-    let src = r#"@profile(.native)
-module main
+    let src = r#"module main
 
 import core.intrinsics { memCopy, memMove, memSet }
 

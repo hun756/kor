@@ -598,8 +598,7 @@ fn dogfooded_gen76_compiles_flagship_wasm_bit_exact() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const EFFECT_REJECT_SRC: &str = r#"@profile(.native)
-module main
+const EFFECT_REJECT_SRC: &str = r#"module main
 
 import std.list { List }
 
@@ -703,8 +702,7 @@ fn dogfooded_gen76_preserves_effects_hygiene_and_determinism() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const DOGFOOD_STRESS_SRC: &str = r#"@profile(.native)
-module main
+const DOGFOOD_STRESS_SRC: &str = r#"module main
 
 import std.deque { Deque }
 import std.flat_map { FlatMap }

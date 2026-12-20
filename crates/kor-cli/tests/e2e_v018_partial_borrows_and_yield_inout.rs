@@ -358,11 +358,10 @@ fn yield_inout_accessors_and_epilogue_bit_exact_native_and_wasm32() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const CLEAR_LIVE_LOAN_SRC: &str = r#"@profile(.native)
-module main
+const CLEAR_LIVE_LOAN_SRC: &str = r#"module main
 import std.list { List }
 func consume(s: i32[]): i32 => s[0]
-func main(): i32 ! Alloc {
+func main(): i32 uses { Alloc.Heap } {
     let xs = List<i32>.withCapacity(2)
     defer { (move xs).free() }
     xs.push(1)
@@ -372,8 +371,7 @@ func main(): i32 ! Alloc {
 }
 "#;
 
-const FILLBYTES_UB_SRC: &str = r#"@profile(.native)
-module main
+const FILLBYTES_UB_SRC: &str = r#"module main
 import std.list { List }
 class Owned {
     v: i32
@@ -422,8 +420,7 @@ fn as_slice_loan_uaf_and_escape_rejected_compile_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const YIELD_ZERO_HEAP_SRC: &str = r#"@profile(.native)
-module main
+const YIELD_ZERO_HEAP_SRC: &str = r#"module main
 
 export class Cell {
     export a: i32
