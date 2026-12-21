@@ -34,6 +34,7 @@ import syntax.kind {
 }
 import syntax.tree { findChildKind, firstChildOf, nextSiblingOf }
 import sema.scan {
+    MetaEval,
     isTypeTok,
     tokText,
     isTrivia,
@@ -46,7 +47,8 @@ import sema.scan {
     skipFxBrace
 }
 import sema.scan_spec { pushTypeSpec }
-import sema.scan_decl { isFuncSigEnd, findKeyword }
+import sema.scan_decl { isFuncSigEnd, findKeyword, metaLookupValue, evalMetaExprSpan }
+import std.list { List }
 
 export func findRetColon(src: Str, toks: Token[], from: usize, to: usize): usize {
     const stop = if to > toks.len {
@@ -588,7 +590,10 @@ export func scanLayoutAttrs(
     inout bfBackingSpec: u32,
     inout explicitAlign: u32,
     inout prog: SemaProgram,
-    modSym: u32
+    modSym: u32,
+    modSyms: u32[],
+    modStarts: usize[],
+    modEnds: usize[]
 ) uses { Alloc.Heap } {
     let alignTokStart: usize = 0
     let alignVal: u32 = 0
@@ -640,19 +645,23 @@ export func scanLayoutAttrs(
         let aname = tokText(src, toks[nameIdx])
         if strEq(aname, "cacheAligned") {
             cacheAligned = true
-        } else if strEq(aname, "align") && open < argsEnd {
-            let t = open + 1
-            while t < argsEnd {
-                if toks[t].kind == .IntLit {
-                    let txt = tokText(src, toks[t])
-                    let val: u32 = 0
-                    let bad = false
+        } else if strEq(aname, "align") {
+            let bad = false
+            let val: u32 = 0
+            if open == nameIdx || open >= argsEnd {
+                bad = true
+            } else {
+                const t = nextSig(toks, open + 1)
+                if t >= argsEnd || nextSig(toks, t + 1) < argsEnd {
+                    bad = true
+                } else if toks[t].kind == .IntLit {
+                    const txt = tokText(src, toks[t])
                     let ci: usize = 0
                     if txt.len > 2 && txt[0] == b'0' && (txt[1] == b'x' || txt[1] == b'X') {
                         ci = 2
                         while ci < txt.len {
-                            let ch = txt[ci]
-                            let digit: u32 = if ch >= b'0' && ch <= b'9' {
+                            const ch = txt[ci]
+                            const digit: u32 = if ch >= b'0' && ch <= b'9' {
                                 (ch - b'0').toU32()
                             } else if ch >= b'a' && ch <= b'f' {
                                 (ch - b'a' + 10).toU32()
@@ -667,7 +676,7 @@ export func scanLayoutAttrs(
                         }
                     } else {
                         while ci < txt.len {
-                            let ch = txt[ci]
+                            const ch = txt[ci]
                             if ch >= b'0' && ch <= b'9' {
                                 val = val *% 10 +% (ch - b'0').toU32()
                             } else if ch != b'_' {
@@ -676,22 +685,43 @@ export func scanLayoutAttrs(
                             ci += 1
                         }
                     }
-                    if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
-                        prog.deferred.push(SemaDiag { msgSym: 0,
-                                kind: .InvalidAlign,
-                                modSym,
-                                subjectSym: 0,
-                                tokStart: toks[nameIdx].start
-                                tokLen: 0,
-                            })
-                    } else {
-                        explicitAlign = val
-                        alignVal = val
-                        alignTokStart = toks[nameIdx].start
+                } else if toks[t].kind == .Ident || toks[t].kind == .Keyword {
+                    let st = MetaEval {
+                        ok: true,
+                        divZero: false,
+                        evalErr: false
                     }
-                    break
+                    const mv = metaLookupValue(
+                        prog,
+                        src,
+                        toks,
+                        toks[t].sym,
+                        modSyms,
+                        modStarts,
+                        modEnds,
+                        inout st
+                    )
+                    if !st.ok || st.divZero || st.evalErr || mv <= 0 || mv > 4096 {
+                        bad = true
+                    } else {
+                        val = mv.toU32()
+                    }
+                } else {
+                    bad = true
                 }
-                t += 1
+            }
+            if bad || val == 0 || val > 4096 || (val & (val - 1)) != 0 {
+                prog.deferred.push(SemaDiag { msgSym: 0,
+                        kind: .InvalidAlign,
+                        modSym,
+                        subjectSym: 0,
+                        tokStart: toks[nameIdx].start
+                        tokLen: 0,
+                    })
+            } else {
+                explicitAlign = val
+                alignVal = val
+                alignTokStart = toks[nameIdx].start
             }
         } else if strEq(aname, "layout") && open < argsEnd {
             let t = open + 1
