@@ -47,6 +47,19 @@ pub(super) fn ty_from_summary(
     typed: &kor_sema::TypedModule,
     interner: &kor_base::Interner,
 ) -> Ty {
+    if let Some(elements) = &summary.tuple {
+        let ty = Ty::Tuple(
+            elements
+                .iter()
+                .map(|element| ty_from_summary(element, typed, interner))
+                .collect(),
+        );
+        return if summary.optional {
+            Ty::Option(Box::new(ty))
+        } else {
+            ty
+        };
+    }
     let base = alias_target(typed, interner, summary.name.trim())
         .or_else(|| resolve_named_ty(typed, interner, summary.name.trim()))
         .unwrap_or_else(|| ty_from_name(&summary.name));
@@ -160,7 +173,10 @@ fn ty_from_name(name: &str) -> Ty {
 }
 
 pub(super) fn monoty_is_aggregate(ty: &MonoTy) -> bool {
-    matches!(ty, MonoTy::Aggregate(_) | MonoTy::GenericApp { .. })
+    matches!(
+        ty,
+        MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } | MonoTy::Tuple(_)
+    )
 }
 
 /// Tagged-union metadata for an enum value type.
@@ -201,7 +217,7 @@ pub(super) fn kir_scalar_from_mono(builder: &mut KirBuilder, ty: &MonoTy) -> Kir
         MonoTy::F32 => KirType::F32,
         MonoTy::F64 => KirType::F64,
         MonoTy::Ptr { .. } | MonoTy::Aggregate(_) | MonoTy::Enum(_) => KirType::U8,
-        MonoTy::GenericApp { .. } => KirType::I32,
+        MonoTy::GenericApp { .. } | MonoTy::Tuple(_) => KirType::I32,
         MonoTy::Array { .. } | MonoTy::Slice { .. } => KirType::I32,
         MonoTy::Option(inner) => KirType::Option(kir_scalar_from_mono(builder, inner)),
     };
@@ -370,12 +386,18 @@ pub(super) fn kir_struct_from_mono(
         return Ok(cached);
     }
     let layout = arena.layout_of(ty)?;
-    let fields = arena
-        .concrete_fields(ty)
-        .ok_or_else(|| LowerError::new(format!("aggregate type has no field layout: {ty:?}")))?;
-    let mut field_tys = Vec::with_capacity(fields.len());
-    for (_, field) in &fields {
-        field_tys.push(kir_field_from_mono(builder, arena, mono, field)?);
+    let mut field_tys = Vec::new();
+    if let MonoTy::Tuple(elements) = ty {
+        for element in elements {
+            field_tys.push(kir_field_from_mono(builder, arena, mono, element)?);
+        }
+    } else {
+        let fields = arena.concrete_fields(ty).ok_or_else(|| {
+            LowerError::new(format!("aggregate type has no field layout: {ty:?}"))
+        })?;
+        for (_, field) in &fields {
+            field_tys.push(kir_field_from_mono(builder, arena, mono, field)?);
+        }
     }
     let id = builder.ty(KirType::Struct {
         name: key.clone(),
@@ -467,6 +489,10 @@ pub(super) fn mono_size_align(arena: &GlobalTypeArena, ty: &MonoTy) -> (u32, u32
             (size.saturating_mul(count), align)
         }
         MonoTy::Slice { .. } => (16, 8),
+        MonoTy::Tuple(_) => arena
+            .layout_of(ty)
+            .map(|layout| (layout.size, layout.align))
+            .unwrap_or((0, 1)),
         MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } => arena
             .layout_of(ty)
             .map(|layout| (layout.size, layout.align))

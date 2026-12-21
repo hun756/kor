@@ -126,6 +126,114 @@ pub(super) fn lower_struct_lit(
     Ok(base)
 }
 
+pub(super) fn lower_tuple_lit(
+    lowerer: &mut Lowerer<'_>,
+    expr: HirExprId,
+    elems: &[HirExprId],
+) -> Result<KirValId, LowerError> {
+    let mono = lowerer.expr_ty(expr);
+    let struct_ty = kir_struct_from_mono(&mut lowerer.builder, lowerer.arena, lowerer.mono, &mono)?;
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: struct_ty,
+        mutable: true,
+    });
+    let base = lowerer
+        .builder
+        .emit_op(KirOp::StackSlot { elem_ty: struct_ty }, vec![ptr_ty])
+        .map_err(build_error)?[0];
+    let layout = lowerer.arena.layout_of(&mono)?;
+    let elements = match &mono {
+        MonoTy::Tuple(elements) => elements.clone(),
+        _ => return Err(LowerError::new("tuple literal has no tuple type")),
+    };
+    for (index, element) in elems.iter().enumerate() {
+        let Some(element_ty) = elements.get(index).cloned() else {
+            return Err(LowerError::new("tuple element index is out of range"));
+        };
+        let value = lower_expr(lowerer, *element)?;
+        let offset = layout.field_offsets.get(index).copied().unwrap_or(0);
+        let field_elem = kir_field_from_mono(
+            &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
+            &element_ty,
+        )?;
+        let field_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: field_elem,
+            mutable: true,
+        });
+        let pointer = lowerer
+            .builder
+            .emit_op(
+                KirOp::FieldPtr {
+                    base_ptr: base,
+                    field_index: u32::try_from(index).unwrap_or(u32::MAX),
+                    byte_offset: offset,
+                },
+                vec![field_ptr_ty],
+            )
+            .map_err(build_error)?[0];
+        if crate::lower::types::monoty_is_place_value(lowerer.arena, &element_ty) {
+            let src_mutable = place_mutability(lowerer, *element);
+            copy_aggregate(lowerer, pointer, value, &element_ty, true, src_mutable)?;
+        } else {
+            store(lowerer, pointer, value)?;
+        }
+    }
+    Ok(base)
+}
+
+pub(super) fn lower_tuple_field(
+    lowerer: &mut Lowerer<'_>,
+    base: HirExprId,
+    index: u32,
+) -> Result<KirValId, LowerError> {
+    let base_ty = lowerer.expr_ty(base);
+    let MonoTy::Tuple(elements) = &base_ty else {
+        return Err(LowerError::new("tuple field access requires a tuple value"));
+    };
+    let Some(element_ty) = elements.get(index as usize).cloned() else {
+        return Err(LowerError::new("tuple field index is out of range"));
+    };
+    let layout = lowerer.arena.layout_of(&base_ty)?;
+    let offset = layout
+        .field_offsets
+        .get(index as usize)
+        .copied()
+        .unwrap_or(0);
+    let base_ptr = lower_expr(lowerer, base)?;
+    let field_elem = kir_field_from_mono(
+        &mut lowerer.builder,
+        lowerer.arena,
+        lowerer.mono,
+        &element_ty,
+    )?;
+    let mutable = place_mutability(lowerer, base);
+    let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+        pointee: field_elem,
+        mutable,
+    });
+    let pointer = lowerer
+        .builder
+        .emit_op(
+            KirOp::FieldPtr {
+                base_ptr,
+                field_index: index,
+                byte_offset: offset,
+            },
+            vec![ptr_ty],
+        )
+        .map_err(build_error)?
+        .first()
+        .copied()
+        .ok_or_else(|| LowerError::new("tuple field access produced no pointer"))?;
+    if crate::lower::types::monoty_is_place_value(lowerer.arena, &element_ty) {
+        Ok(pointer)
+    } else {
+        load(lowerer, pointer, element_ty)
+    }
+}
+
 pub(super) fn lower_dot_variant(
     lowerer: &mut Lowerer<'_>,
     expr: HirExprId,
@@ -364,12 +472,19 @@ fn place_expr_type(lowerer: &Lowerer<'_>, expr: HirExprId) -> Option<MonoTy> {
                 .find(|(name, _)| name == field)
                 .map(|(_, ty)| ty.clone())
         }
+        HirExprKind::TupleField { base, index } => {
+            let base_ty = place_expr_type(lowerer, *base)?;
+            match base_ty {
+                MonoTy::Tuple(elements) => elements.get(*index as usize).cloned(),
+                _ => None,
+            }
+        }
         HirExprKind::Move(inner) | HirExprKind::Inout(inner) => place_expr_type(lowerer, *inner),
         _ => None,
     }
 }
 
-fn lower_field_ptr(
+pub(super) fn lower_field_ptr(
     lowerer: &mut Lowerer<'_>,
     base: HirExprId,
     field: SymId,
@@ -426,6 +541,7 @@ pub(super) fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
             .unwrap_or(true),
         Some(
             HirExprKind::FieldAccess { base, .. }
+            | HirExprKind::TupleField { base, .. }
             | HirExprKind::Inout(base)
             | HirExprKind::Move(base),
         ) => place_mutability(lowerer, *base),
@@ -504,6 +620,49 @@ pub(crate) fn lower_place_ptr(
             Ok((slot.ptr, slot.ty))
         }
         HirExprKind::FieldAccess { base, field } => lower_field_ptr(lowerer, base, field),
+        HirExprKind::TupleField { base, index } => {
+            let base_ty = place_expr_type(lowerer, base).unwrap_or_else(|| lowerer.expr_ty(base));
+            let MonoTy::Tuple(elements) = &base_ty else {
+                return Err(LowerError::new("tuple field access requires a tuple place"));
+            };
+            let element_ty = elements
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| LowerError::new("tuple field index is out of range"))?;
+            let layout = lowerer.arena.layout_of(&base_ty)?;
+            let offset = layout
+                .field_offsets
+                .get(index as usize)
+                .copied()
+                .unwrap_or(0);
+            let (base_ptr, _) = lower_place_ptr(lowerer, base)?;
+            let field_elem = kir_field_from_mono(
+                &mut lowerer.builder,
+                lowerer.arena,
+                lowerer.mono,
+                &element_ty,
+            )?;
+            let mutable = place_mutability(lowerer, base);
+            let ptr_ty = lowerer.builder.ty(KirType::Ptr {
+                pointee: field_elem,
+                mutable,
+            });
+            let pointer = lowerer
+                .builder
+                .emit_op(
+                    KirOp::FieldPtr {
+                        base_ptr,
+                        field_index: index,
+                        byte_offset: offset,
+                    },
+                    vec![ptr_ty],
+                )
+                .map_err(build_error)?
+                .first()
+                .copied()
+                .ok_or_else(|| LowerError::new("tuple field pointer was not produced"))?;
+            Ok((pointer, element_ty))
+        }
         HirExprKind::Index { base, index } => lower_index_ptr(lowerer, base, index),
         HirExprKind::Deref(inner) => {
             let pointer = lower_expr(lowerer, inner)?;

@@ -66,6 +66,7 @@ pub(super) enum MonoTy {
         elem: Box<MonoTy>,
         mutable: bool,
     },
+    Tuple(Vec<MonoTy>),
     Aggregate(GlobalTypeId),
     GenericApp {
         base: GlobalTypeId,
@@ -324,6 +325,12 @@ impl GlobalTypeArena {
                 elem: Box::new(self.mono_of(module_idx, elem)),
                 mutable: *mutable,
             },
+            Ty::Tuple(elements) => MonoTy::Tuple(
+                elements
+                    .iter()
+                    .map(|element| self.mono_of(module_idx, element))
+                    .collect(),
+            ),
             Ty::Unit { backing, .. } | Ty::AffineUnit { backing, .. } => {
                 self.mono_of(module_idx, backing)
             }
@@ -450,6 +457,23 @@ impl GlobalTypeArena {
                     .ok_or_else(|| LowerError::new("unknown generic base"))?;
                 Ok(self.layout_fields(&info.fields, args, depth)?)
             }
+            MonoTy::Tuple(elements) => {
+                let mut offsets = Vec::with_capacity(elements.len());
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                for element in elements {
+                    let (size, align) = self.size_align(element, &[], depth + 1)?;
+                    offset = align_up(offset, align);
+                    offsets.push(offset);
+                    offset = offset.saturating_add(size);
+                    max_align = max_align.max(align);
+                }
+                Ok(GlobalLayout {
+                    size: align_up(offset, max_align),
+                    align: max_align,
+                    field_offsets: offsets,
+                })
+            }
             other => {
                 let (size, align) = self.size_align(other, &[], depth)?;
                 Ok(GlobalLayout {
@@ -521,6 +545,17 @@ impl GlobalTypeArena {
                 (size.saturating_mul(count), align)
             }
             MonoTy::Slice { .. } => (16, 8),
+            MonoTy::Tuple(elements) => {
+                let mut offset = 0u32;
+                let mut max_align = 1u32;
+                for element in elements {
+                    let (size, align) = self.size_align(element, &[], depth + 1)?;
+                    offset = align_up(offset, align);
+                    offset = offset.saturating_add(size);
+                    max_align = max_align.max(align);
+                }
+                (align_up(offset, max_align), max_align)
+            }
             MonoTy::Aggregate(_) | MonoTy::GenericApp { .. } => {
                 let layout = self.layout_of_depth(&ty, depth + 1)?;
                 (layout.size, layout.align)
@@ -582,6 +617,12 @@ pub(super) fn substitute_mono_ty(ty: &MonoTy, args: &[MonoArg]) -> MonoTy {
             elem: Box::new(substitute_mono_ty(elem, args)),
             mutable: *mutable,
         },
+        MonoTy::Tuple(elements) => MonoTy::Tuple(
+            elements
+                .iter()
+                .map(|element| substitute_mono_ty(element, args))
+                .collect(),
+        ),
         _ => ty.clone(),
     }
 }
@@ -627,6 +668,14 @@ pub(super) fn mangle_mono_ty(ty: &MonoTy, arena: &GlobalTypeArena) -> String {
             format!("arr_{len}_{}", mangle_mono_ty(elem, arena))
         }
         MonoTy::Slice { elem, .. } => format!("slice_{}", mangle_mono_ty(elem, arena)),
+        MonoTy::Tuple(elements) => format!(
+            "tuple_{}",
+            elements
+                .iter()
+                .map(|element| mangle_mono_ty(element, arena))
+                .collect::<Vec<_>>()
+                .join("_")
+        ),
         MonoTy::Aggregate(id) => arena
             .type_info(*id)
             .map(|info| info.name_text.clone())
