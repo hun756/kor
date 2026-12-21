@@ -189,20 +189,39 @@ pub(crate) fn format_enum(
         output.push_str(&format_type_ref(engine, backing));
     }
     output.push_str(" {\n");
+    if !enumeration.common_fields.is_empty() {
+        output.push_str("    common {\n");
+        for field in &enumeration.common_fields {
+            output.push_str("        ");
+            output.push_str(&name_of(engine, field.name));
+            output.push_str(": ");
+            output.push_str(&format_type_ref(engine, &field.ty));
+            output.push('\n');
+        }
+        output.push_str("    }\n");
+    }
     for variant in &enumeration.variants {
         output.push_str("    ");
         output.push_str(&name_of(engine, variant.name));
         if !variant.fields.is_empty() {
-            output.push('(');
+            let named = variant.fields.iter().any(|field| field.name.is_some());
+            output.push(if named { '{' } else { '(' });
             output.push_str(
                 &variant
                     .fields
                     .iter()
-                    .map(|field| format_type_ref(engine, field))
+                    .map(|field| match field.name {
+                        Some(name) => format!(
+                            "{}: {}",
+                            name_of(engine, name),
+                            format_type_ref(engine, &field.ty)
+                        ),
+                        None => format_type_ref(engine, &field.ty),
+                    })
                     .collect::<Vec<_>>()
                     .join(", "),
             );
-            output.push(')');
+            output.push(if named { '}' } else { ')' });
         }
         output.push('\n');
     }
