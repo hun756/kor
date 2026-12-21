@@ -33,6 +33,7 @@ const KNOWN_INTRINSICS: &[&str] = &[
     "memSet",
     "trap",
     "wasmMemoryGrow",
+    "wasmMemorySize",
     // v0.2.4 atomic / thread / string intrinsic names.
     "atomic.fence",
     "atomic.compiler_fence",
@@ -134,37 +135,61 @@ impl Checker<'_> {
                 }
                 let lo = lo.unwrap_or(None);
                 let hi = hi.unwrap_or(None);
-                if let (Some(lo), Some(hi)) = (lo, hi)
-                    && lo > hi
-                {
-                    pending.push((
-                        refinement.span,
-                        DiagCode::RefinementRangeViolation,
-                        format!("inverted refinement range `{lo}..{hi}`"),
-                    ));
-                }
-                if let Some((min, max)) = base.and_then(|ty| ty.int_range()) {
-                    if let Some(lo) = lo
-                        && lo < min
-                    {
+                if let (Some(lo), Some(hi)) = (lo, hi) {
+                    if lo > hi {
                         pending.push((
                             refinement.span,
                             DiagCode::RefinementRangeViolation,
-                            format!(
-                                "refinement lower bound {lo} is below `{base_name}` minimum {min}"
-                            ),
+                            format!("inverted refinement range `{lo}..{hi}`"),
+                        ));
+                    } else if !refinement.inclusive && lo == hi {
+                        pending.push((
+                            refinement.span,
+                            DiagCode::RefinementRangeViolation,
+                            format!("empty refinement range `{lo}..{hi}`"),
                         ));
                     }
-                    if let Some(hi) = hi
-                        && hi > max
-                    {
-                        pending.push((
-                            refinement.span,
-                            DiagCode::RefinementRangeViolation,
-                            format!(
-                                "refinement upper bound {hi} is above `{base_name}` maximum {max}"
-                            ),
-                        ));
+                }
+                if let Some((min, max)) = base.and_then(|ty| ty.int_range()) {
+                    // An exclusive upper bound may be one past the maximum.
+                    let hi_limit = if refinement.inclusive { max } else { max + 1 };
+                    if let Some(lo) = lo {
+                        if lo < min {
+                            pending.push((
+                                refinement.span,
+                                DiagCode::RefinementRangeViolation,
+                                format!(
+                                    "refinement lower bound {lo} is below `{base_name}` minimum {min}"
+                                ),
+                            ));
+                        } else if lo > max {
+                            pending.push((
+                                refinement.span,
+                                DiagCode::RefinementRangeViolation,
+                                format!(
+                                    "refinement lower bound {lo} is above `{base_name}` maximum {max}"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(hi) = hi {
+                        if hi < min {
+                            pending.push((
+                                refinement.span,
+                                DiagCode::RefinementRangeViolation,
+                                format!(
+                                    "refinement upper bound {hi} is below `{base_name}` minimum {min}"
+                                ),
+                            ));
+                        } else if hi > hi_limit {
+                            pending.push((
+                                refinement.span,
+                                DiagCode::RefinementRangeViolation,
+                                format!(
+                                    "refinement upper bound {hi} is above `{base_name}` maximum {max}"
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -197,11 +222,9 @@ impl Checker<'_> {
                         DiagCode::MetaConstEvalError,
                         "meta assertion condition is not a boolean".to_string(),
                     )),
-                    Err(code) => pending.push((
-                        assertion.span,
-                        code,
-                        "cannot evaluate meta assertion".to_string(),
-                    )),
+                    // Unresolved generic or local bindings cannot be decided
+                    // in module scope; defer instead of misreporting E0260.
+                    Err(_) => {}
                 }
             }
         }

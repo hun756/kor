@@ -1102,6 +1102,7 @@ fn refinement_bounds_are_checked() {
         "type Ok = u8 in 0..=127\n",
         "type LowOpen = u8 in ..=127\n",
         "type HighOpen = u8 in 0..\n",
+        "type ExclusiveFull = u8 in 0..256\n",
     ] {
         let (_, diagnostics) = check(source);
         assert!(
@@ -1114,6 +1115,8 @@ fn refinement_bounds_are_checked() {
         "type Out = u8 in ..=300\n",
         "type Inverted = u8 in 10..=5\n",
         "type Negative = u8 in -1..=5\n",
+        "type Empty = u8 in 5..5\n",
+        "type LoAbove = u8 in 300..\n",
     ] {
         let (_, diagnostics) = check(source);
         assert!(
@@ -1139,6 +1142,10 @@ fn meta_asserts_are_evaluated() {
         "{:?}",
         codes(&diagnostics)
     );
+
+    // Conditions depending on unresolved generic bindings are deferred.
+    let (_, diagnostics) = check("func generic<meta N: usize>() { meta assert(N > 0) }\n");
+    assert!(!diagnostics.has_errors(), "{:?}", codes(&diagnostics));
 }
 
 #[test]
