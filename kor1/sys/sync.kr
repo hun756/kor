@@ -163,6 +163,10 @@ export class OsMutex<T> {
     }
 }
 
+// ------------------------------------------------------------------
+// Threads
+// ------------------------------------------------------------------
+
 export linear class JoinHandle {
     private rawHandle: u64
 
@@ -198,10 +202,28 @@ export class Thread {
 // cannot import std.list (List<u64>) without crossing the layer DAG.
 // ------------------------------------------------------------------
 
+// The cancellation cell is a heap-allocated u64 (8 bytes). Every access
+// goes through `core.atomic` as `Atomic<u64>` so the parent's cancel()
+// and workers' isCancelled()/check() are data-race-free: cancel stores
+// Release, readers load Acquire. The raw cell pointer keeps
+// CancelToken.new(cell: u64*) source-compatible.
+private func loadCancelCell(cell: u64*): u64 {
+    const atom: Atomic<u64>* = raw {
+        ptrCast<Atomic<u64>> (cell)
+    }
+    return atom.*.load(Ordering.Acquire)
+}
 
-// The token shares the scope's cancellation cell by pointer value:
-// copying the u64* cell handle is what makes the flag shared (an
-// Atomic<u32> class field would copy by value into the token).
+private func storeCancelCell(cell: u64*, v: u64) {
+    const atom: Atomic<u64>* = raw {
+        ptrCast<Atomic<u64>> (cell)
+    }
+    atom.*.store(v, Ordering.Release)
+}
+
+// The token shares the scope's cancellation cell by pointer value: copying
+// the cell pointer is what makes the flag shared. A null cell (the default
+// placeholder token used in fixtures) reads as never cancelled.
 export class CancelToken {
     private cell: u64*
 
@@ -210,17 +232,14 @@ export class CancelToken {
     }
 
     export func isCancelled(): bool {
-        let v = raw {
-            ptrRead(this.cell)
+        if this.cell == raw { ptrNull<u64>() } {
+            return false
         }
-        return v != 0
+        return loadCancelCell(this.cell) != 0
     }
 
     export func check() ! CancelErr {
-        let v = raw {
-            ptrRead(this.cell)
-        }
-        if v != 0 {
+        if this.isCancelled() {
             throw CancelErr.Cancelled
         }
     }
@@ -267,12 +286,20 @@ export class TaskScope {
             let newCap: usize = if this.handleCap == 0 {
                 HANDLE_INIT_CAP
             } else {
+                if this.handleCap > USIZE_MAX / 2 {
+                    trap()
+                }
                 this.handleCap * 2
             }
+            if newCap > USIZE_MAX / sizeOf<u64>() {
+                trap()
+            }
+            const oldBytes = this.handleCap * sizeOf<u64>()
+            const newBytes = newCap * sizeOf<u64>()
             let fresh = realloc(
                 raw { ptrCast<u8>(this.handles) },
-                this.handleCap * sizeOf<u64>(),
-                newCap * sizeOf<u64>(),
+                oldBytes,
+                newBytes,
                 alignOf<u64>()
             )
             if const rawNew = fresh {
@@ -293,16 +320,17 @@ export class TaskScope {
     export func token(): CancelToken => CancelToken { cell: this.cancelledCell }
 
     export inout func cancel() {
-        raw {
-            ptrWrite(this.cancelledCell, 1)
+        if this.cancelledCell == raw { ptrNull<u64>() } {
+            return
         }
+        storeCancelCell(this.cancelledCell, 1)
     }
 
     export func isCancelled(): bool {
-        let v = raw {
-            ptrRead(this.cancelledCell)
+        if this.cancelledCell == raw { ptrNull<u64>() } {
+            return false
         }
-        return v != 0
+        return loadCancelCell(this.cancelledCell) != 0
     }
 
     export inout func joinAll(): i32 {
@@ -320,18 +348,21 @@ export class TaskScope {
         return joined
     }
 
+    // Callers must joinAll() before the scope is dropped: destroy traps
+    // while worker handles are still live so the cancellation cell can
+    // never be freed out from under a running worker.
     destroy {
-        if this.handleCap > 0 {
+        if this.handleCount != 0 {
+            trap()
+        }
+        if this.handleCap > 0 && this.handles != raw { ptrNull<u64>() } {
             dealloc(
                 raw { ptrCast<u8>(this.handles) },
                 this.handleCap * sizeOf<u64>(),
                 alignOf<u64>()
             )
         }
-        let nullCell = raw {
-            ptrNull<u64>()
-        }
-        if this.cancelledCell != nullCell {
+        if this.cancelledCell != raw { ptrNull<u64>() } {
             dealloc(
                 raw { ptrCast<u8>(this.cancelledCell) },
                 CELL_BYTES,
