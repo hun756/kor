@@ -855,3 +855,38 @@ fn rejects_thread_local_duplicate_arguments_and_slot_overflow() {
         codes(&diagnostics)
     );
 }
+
+// Rust Stage-0 parity for the Sprint 79 KOR-1 surfaces: `core.atomic` owns
+// `Ordering`/`Atomic<T>`, and `sys.sync.Mutex<T>` carries a single type
+// parameter (numeric lock rank is retired).
+#[test]
+fn accepts_core_atomic_module_and_single_parameter_mutex() {
+    let atomic = Source {
+        path: "core.atomic",
+        code: "module core.atomic\n\nexport enum Ordering: u8 { Relaxed, Acquire, Release, AcqRel, SeqCst }\n\nexport class Atomic<T> {\n    private value: T\n\n    export static func new(v: T): Atomic<T> {\n        return Atomic<T> { value: v }\n    }\n\n    export func load(ord: Ordering): T => this.value\n\n    export inout func store(v: T, ord: Ordering) {\n        this.value = v\n    }\n}\n",
+        imports: &[],
+    };
+    let sync = Source {
+        path: "sys.sync",
+        code: "module sys.sync\n\nexport class Mutex<T> {\n    private handle: u64\n    private value: T\n\n    export static func new(v: T): Mutex<T> {\n        return Mutex<T> { handle: 0, value: v }\n    }\n}\n",
+        imports: &[],
+    };
+    let app = Source {
+        path: "app",
+        code: "module app\n\nimport core.atomic { Atomic, Ordering }\nimport sys.sync { Mutex }\n\nexport func run(): i64 {\n    let a = Atomic<i64>.new(0)\n    let v = a.load(Ordering.Relaxed)\n    a.store(v + 1, Ordering.Release)\n    let m = Mutex<i64>.new(0)\n    return a.load(Ordering.Acquire)\n}\n",
+        imports: &[
+            ("core.atomic", &["Atomic", "Ordering"]),
+            ("sys.sync", &["Mutex"]),
+        ],
+    };
+    let (_, diagnostics) = check_workspace(&[atomic, sync, app]);
+    assert!(
+        !diagnostics.has_errors(),
+        "{:?}",
+        diagnostics
+            .items()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.clone()))
+            .collect::<Vec<_>>()
+    );
+}
