@@ -37,13 +37,15 @@ import kir.ctx_types {
     typeTagOf
 }
 import kir.ctx_lookup {
+    fwdImplRowOf,
     methodItemOf,
-    needsVptrHeader,
     moduleAliasTarget,
     optInnerOf,
     placeE,
+    semaFieldTypeAt,
     sliceElemOf,
     sliceIsMut,
+    thisOf,
     u8Of,
     usizeOf,
     valE,
@@ -56,6 +58,7 @@ import kir.emit { internPtr, internSlice, valOf }
 import kir.emit_ops { atomicFence, coerce, elemPtr }
 import kir.emit_flow {
     ensureErrSlots,
+    fieldPtr,
     gammaTy,
     internFnSig,
     loadSlotIdx,
@@ -93,7 +96,7 @@ import kir.emit_str { slotEVal, stackSlot }
 import kir.mono { NONE_MONO }
 import kir.tymap { applySubst, isSimdAppTy, isUninitAppTy, structTyOf, valueTyKir }
 import kir.tymap_types { ensureMonoForTyId, ensureMonoMethod, ensureMonoType, returnShape }
-import kir.tymap_generics { kirStructHasHeader, fillGenericDefaults }
+import kir.tymap_generics { fillGenericDefaults }
 import kir.tymap_extra { semaTyOfKir }
 import kir.tymap_mono { parseTypeArgsFromToks }
 import kir.types {
@@ -120,9 +123,7 @@ import syntax.tree { firstChildOf, nextSiblingOf, findChildKind }
 import syntax.parser_core { tokIs }
 import hir.types {
     FN_INIT,
-    HirItemKind,
-    MOD_OPEN,
-    MOD_SEALED
+    HirItemKind
 }
 import kir.ctrl_00 {
     CG_AS_SLICE,
@@ -144,7 +145,7 @@ import kir.ctrl_03 { deriveOwnerOf, deriveSinkMethodLam }
 import kir.ctrl_05 { deriveZeroFields, emitFxDiagCall, lowerDeriveWriteJson }
 import kir.ctrl_06 { emitTrapIf2Call }
 import kir.ctrl_07 { finishItemCallNode }
-import kir.poly_dispatch { finishPolyCallNode, finishVirtualCallNode }
+import kir.poly_dispatch { finishPolyCallNode }
 import kir.ctrl_08 { lowerAtomicMethodNode, orderingOfExpr }
 import kir.ctrl_04 { lowerDeriveFromJsonInto }
 import kir.ctrl_09 { lowerDirectClosureCall }
@@ -152,7 +153,7 @@ import kir.interp_lower { lowerFmtStringNode, lowerStrMethodNode }
 import kir.ctrl_11 { lowerHofParamCall }
 import kir.ctrl_12 { lowerInitCall, lowerIntrinsicCallNode }
 import kir.ctrl_13 { lowerScopeSpawnNode, simdArgIds, simdKirTyOf }
-import kir.ctrl_14 { lowerSimdMethodNode, lowerSuperCallNode, lowerUninitMethodNode }
+import kir.ctrl_14 { lowerSimdMethodNode, lowerUninitMethodNode }
 import kir.ctrl_15 {
     lowerThreadSpawnNode,
     lowerTrapBuiltin,
@@ -297,15 +298,11 @@ export func lowerCallNode(
             }
             return badE()
         }
-        if c.symbols.superSym == 0xFFFFFFFF {
-            c.symbols.superSym = interner.intern("super")
+        if c.symbols.spawnSym == 0xFFFFFFFF {
             c.symbols.spawnSym = interner.intern("spawn")
             c.symbols.diagSym = interner.intern("diag")
             c.symbols.polyListSym = interner.intern("PolyList")
             c.symbols.clearSym = interner.intern("clear")
-        }
-        if callee.sym == c.symbols.superSym {
-            return lowerSuperCallNode(inout m, inout c, inout interner, callee.member, argListId, want, mv, hook)
         }
         let gateMask: u32 = 0
         let tag: u32 = NO_TY
@@ -781,6 +778,21 @@ export func lowerCallNode(
         if mitem == NO_ITEM {
             return valE(want, zeroOf(inout m, inout c, want))
         }
+        // A forward-synthesized item has no source body: lower directly as a
+        // call on the concrete forwarding field's method.
+        const fwdRow = fwdImplRowOf(c, mitem)
+        if fwdRow != NO_ITEM && fwdRow.toUsize() < c.itemInfo.fwdImplFieldIdx.len && owner != NO_ITEM {
+            return lowerForwardDispatch(
+                inout m,
+                inout c,
+                inout interner,
+                owner,
+                c.itemInfo.fwdImplFieldIdx[fwdRow.toUsize()],
+                c.module.items[mitem.toUsize()].nameSym,
+                callee,
+                argListId,
+                want, mv, hook)
+        }
         let monoMIdx = NONE_MONO
         if ownerMono != NONE_MONO {
             const me = c.types.mono.types.asSlice()[ownerMono.toUsize()]
@@ -822,15 +834,6 @@ export func lowerCallNode(
         }
         if owner != NO_ITEM && owner.toUsize() < c.module.items.len && c.module.items[owner.toUsize()].kind == HirItemKind.Interface {
             return finishPolyCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, owner, mv, hook)
-        }
-        let slotIdxV = c.module.items[mitem.toUsize()].vtableSlotIdx
-        if slotIdxV != NO_ITEM && owner != NO_ITEM && owner.toUsize() < c.module.items.len {
-            let oMods = c.module.items[owner.toUsize()].classMods
-            if (oMods & MOD_OPEN) != 0 || (oMods & MOD_SEALED) != 0 {
-                if needsVptrHeader(c, owner) && kirStructHasHeader(inout m, inout c, owner) {
-                    return finishVirtualCallNode(inout m, inout c, inout interner, mitem, monoMIdx, callee, argListId, want, slotIdxV, owner, mv, hook)
-                }
-            }
         }
         return finishItemCallNode(
             inout m,
@@ -1153,19 +1156,141 @@ export func lowerQualCallNode(
     if c.slots.curItem != NO_ITEM && c.slots.curItem.toUsize() < c.module.items.len {
         owner = c.module.items[c.slots.curItem.toUsize()].ownerItemIdx
     }
-    let mixin: u32 = NO_ITEM
-    if owner != NO_ITEM && qsym != 0 {
-        mixin = findTypeItem(c, qsym)
+    // Mixin-qualified calls are retired; forward dispatch is handled in
+    // lowerForwardQualCallNode (see the forward lowering pass below).
+    return lowerForwardQualCall(inout m, inout c, inout interner, owner, qsym, member, argListId, want, mv, hook)
+}
+
+// Concrete receiver + method behind a forwarded field. The forward clause
+// adds no storage: the field lives inline in the owner's struct layout (or as
+// a pointer for a class/linear-class field), and the synthesized method simply
+// delegates to the field type's own method.
+func lowerForwardDispatch(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    owner: u32,
+    fieldIdx: u32,
+    methodSym: u32,
+    recvE: EVal,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    if owner == NO_ITEM || owner.toUsize() >= c.module.items.len || methodSym == 0 {
+        return badE()
     }
-    let synth: u32 = NO_ITEM
-    if mixin != NO_ITEM && member != 0 {
-        for i in 0..c.itemInfo.mixinImplOwner.len {
-            if c.itemInfo.mixinImplOwner[i] == owner && i < c.itemInfo.mixinImplMixin.len && c.itemInfo.mixinImplMixin[i] == mixin && i < c.itemInfo.mixinImplMethodSym.len && c.itemInfo.mixinImplMethodSym[i] == member && i < c.itemInfo.mixinImplItem.len {
-                synth = c.itemInfo.mixinImplItem[i]
-            }
+    const ownerIt = c.module.items[owner.toUsize()]
+    if fieldIdx.toUsize() >= ownerIt.fieldCount || ownerIt.fieldStart + fieldIdx.toUsize() >= c.module.sfields.len {
+        return badE()
+    }
+    const fieldSemaRaw = c.module.sfields[ownerIt.fieldStart + fieldIdx.toUsize()].tyId
+    const fieldSema = applySubst(inout c, fieldSemaRaw)
+    if fieldSema == TY_NONE || fieldSema.toUsize() >= c.types.pool.nodes.len() {
+        return badE()
+    }
+    const fieldNode = c.types.pool.get(fieldSema)
+    if fieldNode.kind != .Aggregate && fieldNode.kind != .GenericApp {
+        return badE()
+    }
+    const fieldOwner = fieldNode.data
+    const concreteItem = methodItemOf(c, fieldOwner, methodSym)
+    if concreteItem == NO_ITEM {
+        return badE()
+    }
+    const ownerStruct = structTyOf(inout m, inout c, owner)
+    if ownerStruct == NO_TY {
+        return badE()
+    }
+    let recvPtr = if recvE.ty != NO_TY && typeTagOf(m, recvE.ty) == KTY_PTR {
+        recvE.v
+    } else if recvE.ptr != NO_VAL {
+        recvE.ptr
+    } else {
+        recvE.v
+    }
+    if recvPtr == NO_VAL {
+        return badE()
+    }
+    const ownerPtrTy = internPtr(inout m, ownerStruct, true)
+    if valueType(m, recvPtr) != ownerPtrTy {
+        recvPtr = castPtr(inout m, inout c, recvPtr, ownerPtrTy)
+    }
+    if recvPtr == NO_VAL {
+        return badE()
+    }
+    const fp = fieldPtr(inout m, inout c, recvPtr, fieldIdx, true)
+    if fp == NO_VAL {
+        return badE()
+    }
+    const fieldKirTy = semaFieldTypeAt(m, c, ownerStruct, fieldIdx)
+    if fieldKirTy == NO_TY {
+        return badE()
+    }
+    let fieldRecv = fp
+    let fieldRecvTy = valueType(m, fp)
+    if typeTagOf(m, fieldKirTy) == KTY_PTR {
+        fieldRecv = memLoad(inout m, inout c, fp, fieldKirTy)
+        fieldRecvTy = fieldKirTy
+    }
+    if fieldRecv == NO_VAL {
+        return badE()
+    }
+    const concreteThis = thisOf(c, concreteItem)
+    if concreteThis != NO_TY && fieldRecvTy != concreteThis {
+        const casted = castPtr(inout m, inout c, fieldRecv, concreteThis)
+        if casted != NO_VAL {
+            fieldRecv = casted
+            fieldRecvTy = concreteThis
         }
     }
-    if synth == NO_ITEM || synth.toUsize() >= c.module.items.len {
+    let callee2 = withMember(placeE(fieldRecvTy, fieldRecv, fieldRecv, fieldRecvTy, true), methodSym)
+    callee2.placeId = fieldSema
+    return finishItemCallNode(
+        inout m,
+        inout c,
+        inout interner,
+        concreteItem,
+        NONE_MONO,
+        callee2,
+        argListId,
+        want, mv, false, hook)
+}
+
+// Qualified forward call (`IFoo::method()` inside a type that forwards IFoo):
+// the leading identifier names the interface, and the matching fwdImpl row
+// resolves to the forwarding field's concrete method.
+func lowerForwardQualCall(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    owner: u32,
+    qsym: u32,
+    member: u32,
+    argListId: u32,
+    want: u32, mv: ModView, inout hook: poly<LowerHook>): EVal uses { Alloc.Heap, Env } {
+    if owner == NO_ITEM || member == 0 {
+        return badE()
+    }
+    let iface = NO_ITEM
+    if qsym != 0 {
+        iface = findTypeItem(c, qsym)
+    }
+    let synth: u32 = NO_ITEM
+    let fieldIdx: u32 = 0xFFFFFFFF
+    for i in 0..c.itemInfo.fwdImplItem.len {
+        if i >= c.itemInfo.fwdImplOwner.len || i >= c.itemInfo.fwdImplMethodSym.len || i >= c.itemInfo.fwdImplIface.len || i >= c.itemInfo.fwdImplFieldIdx.len {
+            break
+        }
+        if c.itemInfo.fwdImplOwner[i] != owner || c.itemInfo.fwdImplMethodSym[i] != member {
+            continue
+        }
+        if iface != NO_ITEM && c.itemInfo.fwdImplIface[i] != iface {
+            continue
+        }
+        synth = c.itemInfo.fwdImplItem[i]
+        fieldIdx = c.itemInfo.fwdImplFieldIdx[i]
+        break
+    }
+    if synth == NO_ITEM || fieldIdx == 0xFFFFFFFF || synth.toUsize() >= c.module.items.len {
         return badE()
     }
     let thisSym = interner.intern("this")
@@ -1174,6 +1299,14 @@ export func lowerQualCallNode(
         return badE()
     }
     let thisE = slotEVal(inout m, inout c, slot, thisSym)
-    let callee = withMember(thisE, c.module.items[synth.toUsize()].nameSym)
-    return lowerCallNode(inout m, inout c, inout interner, callee, argListId, want, mv, hook)
+    return lowerForwardDispatch(
+        inout m,
+        inout c,
+        inout interner,
+        owner,
+        fieldIdx,
+        member,
+        thisE,
+        argListId,
+        want, mv, hook)
 }
