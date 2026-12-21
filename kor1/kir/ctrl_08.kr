@@ -59,6 +59,7 @@ import kir.emit_ops {
     memStore
 }
 import kir.emit_flow {
+    emitTrap,
     fieldPtr,
     internArray,
     loadSlotIdx,
@@ -73,7 +74,8 @@ import kir.emit_inst {
     internOption,
     optionIsSome,
     optionUnwrap,
-    setResults2
+    setResults2,
+    zeroOf
 }
 import kir.emit_mem {
     binOp,
@@ -100,6 +102,7 @@ import kir.types {
     KTY_ARRAY,
     KTY_PTR,
     KTY_SLICE,
+    TRAP_PANIC,
     KirModule
 }
 import sema.ty { TY_NONE, TyKind }
@@ -354,12 +357,13 @@ export func syncFieldIndexOf(inout m: KirModule, inout c: LCtx, structTy: u32, n
     return 0xFFFFFFFF
 }
 
-// Ordering argument extraction: the last Ident/Keyword token in the
-// expression span names the variant (or an integer literal). Falls
-// back to SeqCst (4) — the strongest ordering, always safe.
+// Ordering argument extraction: the ordering argument must be a statically
+// known variant or integer literal 0..4. Returns 0xFFFFFFFF when no valid
+// ordering token is found — there is no silent SeqCst fallback; sema rejects
+// non-constant/illegal orderings (E0620) and KIR traps on an invalid shape.
 export func orderingOfExpr(mv: ModView, nodeId: u32, inout interner: Interner): u32 {
     const n = mv.nodes[nodeId.toUsize()]
-    let ord: u32 = 4
+    let ord: u32 = 0xFFFFFFFF
     let i = n.firstTok
     let stop = n.firstTok + n.tokCount
     while i < stop && i < mv.toks.len {
@@ -391,6 +395,16 @@ export func orderingOfExpr(mv: ModView, nodeId: u32, inout interner: Interner): 
     return ord
 }
 
+func atomicTrapE(inout m: KirModule, inout c: LCtx, want: u32): EVal uses { Alloc.Heap } {
+    emitTrap(inout m, inout c, TRAP_PANIC)
+    const tty: u32 = if want != NO_TY {
+        want
+    } else {
+        i32Of(c)
+    }
+    return valE(tty, zeroOf(inout m, inout c, tty))
+}
+
 export func lowerAtomicMethodNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -405,7 +419,7 @@ export func lowerAtomicMethodNode(
     }
     const fIdx = syncFieldIndexOf(inout m, inout c, recvTy, interner.intern("value"), interner.intern("Atomic"), inout interner)
     if fIdx == 0xFFFFFFFF {
-        return badE()
+        return atomicTrapE(inout m, inout c, want)
     }
     const basePtr = if callee.ptr != NO_VAL {
         callee.ptr
@@ -413,7 +427,7 @@ export func lowerAtomicMethodNode(
         callee.v
     }
     if basePtr == NO_VAL {
-        return badE()
+        return atomicTrapE(inout m, inout c, want)
     }
     const fp = fieldPtr(inout m, inout c, basePtr, fIdx, true)
     // The field's own KIR type is the element type (fieldPtr yields Ptr<elemTy>).
@@ -422,7 +436,7 @@ export func lowerAtomicMethodNode(
         elemTy = fieldTypeAt(m, recvTy, fIdx)
     }
     if elemTy == NO_TY {
-        return badE()
+        return atomicTrapE(inout m, inout c, want)
     }
     let argIds = List<u32>.new()
     defer {
@@ -442,16 +456,22 @@ export func lowerAtomicMethodNode(
         }
     }
     if argIds.len() == 0 {
-        return badE()
+        return atomicTrapE(inout m, inout c, want)
     }
     const ord = orderingOfExpr(mv, argIds.asSlice()[argIds.len() - 1], inout interner)
+    if ord == 0xFFFFFFFF {
+        return atomicTrapE(inout m, inout c, want)
+    }
     if strEq(mname, "load") {
+        if argIds.len() != 1 {
+            return atomicTrapE(inout m, inout c, want)
+        }
         const v = atomicLoad(inout m, inout c, fp, elemTy, ord)
         return valE(elemTy, v)
     }
     if strEq(mname, "store") {
-        if argIds.len() < 2 {
-            return badE()
+        if argIds.len() != 2 {
+            return atomicTrapE(inout m, inout c, want)
         }
         let av = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
         const avV = coerce(inout m, inout c, av, elemTy)
@@ -473,8 +493,8 @@ export func lowerAtomicMethodNode(
         rmwOp = 5
     }
     if rmwOp != 0xFFFFFFFF {
-        if argIds.len() < 2 {
-            return badE()
+        if argIds.len() != 2 {
+            return atomicTrapE(inout m, inout c, want)
         }
         let av2 = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
         const avV2 = coerce(inout m, inout c, av2, elemTy)
@@ -482,15 +502,15 @@ export func lowerAtomicMethodNode(
         return valE(elemTy, old)
     }
     if strEq(mname, "compareExchange") {
-        if argIds.len() < 3 {
-            return badE()
+        if argIds.len() != 3 {
+            return atomicTrapE(inout m, inout c, want)
         }
         let ev = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[0], elemTy, true, mv, inout hook)
         let dv = hook.expr(inout m, inout c, inout interner, argIds.asSlice()[1], elemTy, true, mv, inout hook)
         const old2 = atomicCas(inout m, inout c, fp, coerce(inout m, inout c, ev, elemTy), coerce(inout m, inout c, dv, elemTy), elemTy, ord)
         return valE(elemTy, old2)
     }
-    return badE()
+    return atomicTrapE(inout m, inout c, want)
 }
 
 // Node form of lowerReturnValue: the arrow body's single expression child
