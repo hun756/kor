@@ -108,6 +108,8 @@ impl Checker<'_> {
             let env = ConstEnv {
                 meta: &self.meta_values,
                 consts: &self.const_params,
+                interner: self.interner,
+                target: self.target,
             };
             let hir = self.hir;
             for refinement in refinements {
@@ -199,6 +201,104 @@ impl Checker<'_> {
         }
     }
 
+    /// Enforces the sealed-interface rule for `union` conformances, which do
+    /// not flow through the item-tree type list. Emits `E0281`.
+    pub(crate) fn check_union_conformances(&mut self) {
+        let unions = self
+            .hir
+            .unions
+            .iter()
+            .map(|(_, decl)| (decl.name, decl.conforms_to.clone(), decl.span))
+            .collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        for (name, conforms, span) in unions {
+            for bound in conforms.iter().flatten() {
+                if let Some(interface) = self.interfaces.get(bound)
+                    && interface.is_sealed
+                    && interface.is_external
+                {
+                    pending.push((name, *bound, span));
+                }
+            }
+        }
+        for (name, bound, span) in pending {
+            self.error(
+                DiagCode::SealedInterfaceViolation,
+                span,
+                format!(
+                    "type `{}` cannot conform to sealed interface `{}` outside its defining module",
+                    self.resolve(name),
+                    self.resolve(bound)
+                ),
+            );
+        }
+    }
+
+    /// Rejects a constant value outside an annotated `T in lo..=hi` range.
+    ///
+    /// Non-constant values and bounds (generic parameters, unresolved meta
+    /// consts) are skipped: only provable violations report `E0265`.
+    pub(crate) fn check_refined_value(
+        &mut self,
+        ty: &kor_hir::TypeRefSummary,
+        value: kor_hir::HirExprId,
+        span: TextSpan,
+    ) {
+        let Some(refinement) = &ty.refinement else {
+            return;
+        };
+        let (lo, hi, value) = {
+            let env = ConstEnv {
+                meta: &self.meta_values,
+                consts: &self.const_params,
+                interner: self.interner,
+                target: self.target,
+            };
+            let bound = |expr: Option<kor_hir::HirExprId>| match expr {
+                Some(expr) => match eval_const_expr(self.hir, expr, &env) {
+                    Ok(ConstVal::Int(value)) => Some(value),
+                    _ => None,
+                },
+                None => None,
+            };
+            let lo = bound(refinement.lo);
+            let hi = bound(refinement.hi);
+            if lo.is_none() && hi.is_none() {
+                return;
+            }
+            let value = match eval_const_expr(self.hir, value, &env) {
+                Ok(ConstVal::Int(value)) => value,
+                _ => return,
+            };
+            (lo, hi, value)
+        };
+        let above = match hi {
+            Some(hi) if refinement.inclusive => value > hi,
+            Some(hi) => value >= hi,
+            None => false,
+        };
+        if lo.is_some_and(|lo| value < lo) || above {
+            self.error(
+                DiagCode::RefinementRangeViolation,
+                span,
+                format!("value {value} is outside refinement range `{}`", ty.name),
+            );
+        }
+    }
+
+    /// Checks refined values on module-level `meta const` declarations.
+    pub(crate) fn check_refinement_values(&mut self) {
+        let decls = self
+            .hir
+            .meta_consts
+            .iter()
+            .map(|(_, decl)| (decl.ty.clone(), decl.value, decl.span))
+            .collect::<Vec<_>>();
+        for (ty, value, span) in decls {
+            self.check_refined_value(&ty, value, span);
+        }
+    }
+
     /// Evaluates `meta assert(cond)` with the existing const evaluator.
     pub(crate) fn check_meta_asserts(&mut self) {
         let asserts = self.hir.meta_asserts.clone();
@@ -207,6 +307,8 @@ impl Checker<'_> {
             let env = ConstEnv {
                 meta: &self.meta_values,
                 consts: &self.const_params,
+                interner: self.interner,
+                target: self.target,
             };
             let hir = self.hir;
             for assertion in asserts {
@@ -242,6 +344,8 @@ impl Checker<'_> {
             let env = ConstEnv {
                 meta: &self.meta_values,
                 consts: &self.const_params,
+                interner: self.interner,
+                target: self.target,
             };
             let hir = self.hir;
             for clause in clauses {
@@ -291,6 +395,8 @@ impl Checker<'_> {
         let env = ConstEnv {
             meta: &meta,
             consts: &consts,
+            interner: self.interner,
+            target: self.target,
         };
         let hir = self.hir;
         let mut failures = Vec::new();

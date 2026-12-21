@@ -208,10 +208,13 @@ pub fn check_module_with_imports(
         type_aliases,
         module_type_aliases: BTreeMap::new(),
         forward_methods: BTreeMap::new(),
+        target: crate::const_eval::TargetDesc::from_env(),
     };
     checker.merge_imports(imports);
+    checker.check_union_conformances();
     checker.check_intrinsic_attrs();
     checker.check_refinements();
+    checker.check_refinement_values();
     checker.check_meta_asserts();
     checker.check_where_decls();
     layout::refresh_type_fields(
@@ -227,6 +230,7 @@ pub fn check_module_with_imports(
         },
         &mut checker.types,
     );
+    checker.check_union_fields();
     checker.check_statics();
     let function_ctx = TypeResolveCtx {
         type_ids: &checker.type_ids,
@@ -438,6 +442,8 @@ struct Checker<'a> {
     type_aliases: BTreeMap<SymId, Ty>,
     module_type_aliases: BTreeMap<(SymId, SymId), Ty>,
     forward_methods: BTreeMap<(SymId, SymId), ty::ForwardMethodInfo>,
+    /// Active compile target, exposed to meta evaluation as `Target.*`.
+    target: crate::const_eval::TargetDesc,
 }
 
 impl Checker<'_> {
@@ -466,6 +472,42 @@ impl Checker<'_> {
                 span,
                 format!(
                     "value struct `{}` cannot contain class field `{}`",
+                    self.resolve(owner),
+                    self.resolve(field)
+                ),
+            );
+        }
+    }
+
+    /// Union fields must be `Trivial`: an untagged union has no active-variant
+    /// tag, so it cannot decide which field to drop.
+    fn check_union_fields(&mut self) {
+        let unions = self
+            .hir
+            .unions
+            .iter()
+            .map(|(_, decl)| (decl.name, decl.span))
+            .collect::<Vec<_>>();
+        let mut diagnostics = Vec::new();
+        for (name, span) in unions {
+            let Some(type_id) = self.type_ids.get(&name).copied() else {
+                continue;
+            };
+            let Some(info) = self.types.get(type_id) else {
+                continue;
+            };
+            for (field, ty) in &info.fields {
+                if !self.is_trivial_ty(ty) {
+                    diagnostics.push((name, *field, span));
+                }
+            }
+        }
+        for (owner, field, span) in diagnostics {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                format!(
+                    "union `{}` field `{}` must be Trivial",
                     self.resolve(owner),
                     self.resolve(field)
                 ),

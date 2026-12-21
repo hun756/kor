@@ -139,10 +139,11 @@ impl HirLowerer<'_> {
             .map(|list| self.generic_args(&list))
             .unwrap_or_default();
         let array_len = self.array_len(ty);
-        if let Some(refinement) = ty.range_refinement() {
-            self.lower_range_refinement(&refinement, &name);
-        }
+        let refinement = ty
+            .range_refinement()
+            .map(|refinement| self.lower_range_refinement(&refinement, &name));
         TypeRefSummary {
+            refinement,
             name,
             type_args,
             pointer: ty
@@ -188,7 +189,11 @@ impl HirLowerer<'_> {
     /// relative to the range operator because the generated `lo()`/`hi()`
     /// accessors are positional by node type: for `u8 in ..=127`, `lo()` would
     /// return `127`.
-    fn lower_range_refinement(&mut self, refinement: &ast::RangeRefinement, base: &str) {
+    fn lower_range_refinement(
+        &mut self,
+        refinement: &ast::RangeRefinement,
+        base: &str,
+    ) -> crate::item::TypeRefinementSummary {
         let span = span_of(refinement.syntax());
         let mut seen_op = false;
         let mut inclusive = false;
@@ -225,6 +230,12 @@ impl HirLowerer<'_> {
             inclusive,
             span,
         });
+        crate::item::TypeRefinementSummary {
+            lo,
+            hi,
+            inclusive,
+            span,
+        }
     }
 }
 
@@ -240,10 +251,12 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             slice: None,
             array_len: None,
             tuple: None,
+            refinement: None,
         };
     };
     let has_tuple = ty.tuple_type().is_some();
     TypeRefSummary {
+        refinement: None,
         name: ty
             .qual_ident()
             .map(|path| path.syntax().text().to_string())

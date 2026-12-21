@@ -33,6 +33,8 @@ pub(crate) fn combine_dims(
 pub enum ConstVal {
     Int(i128),
     Bool(bool),
+    /// Enum-like compile-time tag (`.x86_64`, `.little`, `.Relaxed`, ...).
+    Symbol(SymId),
     /// Const generic parameter index (e.g. `N`).
     Param(u32),
 }
@@ -41,7 +43,7 @@ impl ConstVal {
     pub fn as_int(&self) -> Option<i128> {
         match self {
             Self::Int(value) => Some(*value),
-            Self::Param(_) | Self::Bool(_) => None,
+            Self::Symbol(_) | Self::Param(_) | Self::Bool(_) => None,
         }
     }
 }

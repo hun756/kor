@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use kor_base::{Arena, FileId, Interner, SymId};
+use kor_base::{Arena, FileId, Interner, SymId, TextSpan};
 use kor_diag::{DiagCode, DiagnosticBag};
 use kor_hir::{
-    ArrayLenSummary, HirExprKind, HirGenericArg, HirGenericParamKind, HirModule, HirTypeDecl,
-    TypeDeclKind, TypeRefSummary,
+    ArrayLenSummary, HirExprKind, HirFieldDecl, HirGenericArg, HirGenericParam,
+    HirGenericParamKind, HirModule, HirTypeDecl, HirUnionDecl, TypeDeclKind, TypeRefSummary,
 };
 
 use crate::ty::{ArrayLen, ConstVal, GenericArgVal, GenericParamInfo, Ty, substitute_fields};
@@ -57,13 +57,48 @@ pub(crate) struct LayoutInputs<'a> {
     pub(crate) aliases: &'a BTreeMap<SymId, Ty>,
 }
 
+/// A nominal container participating in the type table: an ordinary type
+/// declaration or an untagged `union`.
+#[derive(Clone)]
+enum ContainerDecl {
+    Type(HirTypeDecl),
+    Union(HirUnionDecl),
+}
+
+impl ContainerDecl {
+    fn generic_params(&self) -> &[HirGenericParam] {
+        match self {
+            Self::Type(decl) => &decl.generic_params,
+            Self::Union(decl) => &decl.generic_params,
+        }
+    }
+
+    fn fields(&self) -> &[HirFieldDecl] {
+        match self {
+            Self::Type(decl) => &decl.fields,
+            Self::Union(decl) => &decl.fields,
+        }
+    }
+
+    fn span(&self) -> TextSpan {
+        match self {
+            Self::Type(decl) => decl.span,
+            Self::Union(decl) => decl.span,
+        }
+    }
+
+    fn is_union(&self) -> bool {
+        matches!(self, Self::Union(_))
+    }
+}
+
 /// Everything the cyclic-type walk reads and writes while resolving a field.
 ///
 /// The walk threads the same values through four mutually recursive helpers;
 /// owning them here keeps each helper to the arguments it actually varies.
 struct TypeVisitCtx<'a> {
     hir: &'a HirModule,
-    decls: &'a BTreeMap<SymId, HirTypeDecl>,
+    decls: &'a BTreeMap<SymId, ContainerDecl>,
     ids: &'a BTreeMap<SymId, TypeId>,
     types: &'a mut Arena<TypeInfo>,
     enums: &'a Arena<EnumInfo>,
@@ -80,7 +115,7 @@ impl<'a> TypeVisitCtx<'a> {
     /// Layers the mutable walk state over the shared read-only inputs.
     fn new(
         inputs: &LayoutInputs<'a>,
-        decls: &'a BTreeMap<SymId, HirTypeDecl>,
+        decls: &'a BTreeMap<SymId, ContainerDecl>,
         types: &'a mut Arena<TypeInfo>,
         states: &'a mut BTreeMap<SymId, VisitState>,
         diagnostics: &'a mut DiagnosticBag,
@@ -111,31 +146,31 @@ pub fn build_type_table(
     file: FileId,
     aliases: &BTreeMap<SymId, Ty>,
 ) -> (Arena<TypeInfo>, BTreeMap<SymId, TypeId>, DiagnosticBag) {
-    let decls = hir
-        .types
-        .iter()
-        .map(|(_, decl)| (decl.name, decl.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let decls = container_decls(hir);
     let mut types = Arena::new();
     let mut ids = BTreeMap::new();
     for (_, decl) in hir.types.iter() {
         let id = types.alloc(TypeInfo {
             name: decl.name,
             kind: decl.kind,
-            generic_params: decl
-                .generic_params
-                .iter()
-                .map(|param| match &param.kind {
-                    HirGenericParamKind::Type { bounds } => GenericParamInfo::Type {
-                        name: param.name,
-                        bounds: bounds.iter().flatten().copied().collect(),
-                    },
-                    HirGenericParamKind::MetaConst { ty } => GenericParamInfo::MetaConst {
-                        name: param.name,
-                        ty: primitive_of_summary(ty),
-                    },
-                })
-                .collect(),
+            generic_params: generic_param_infos(&decl.generic_params),
+            fields: Vec::new(),
+            origin_module: None,
+            layout: TypeLayout {
+                size: 0,
+                align: 1,
+                field_offsets: Vec::new(),
+            },
+        });
+        ids.insert(decl.name, id);
+    }
+    for (_, decl) in hir.unions.iter() {
+        let id = types.alloc(TypeInfo {
+            name: decl.name,
+            // A union shares the value-type treatment of a struct; its
+            // overlapping layout is selected by `ContainerDecl::is_union`.
+            kind: TypeDeclKind::Struct,
+            generic_params: generic_param_infos(&decl.generic_params),
             fields: Vec::new(),
             origin_module: None,
             layout: TypeLayout {
@@ -163,7 +198,37 @@ pub fn build_type_table(
     for (_, decl) in hir.types.iter() {
         visit_type(&mut ctx, decl.name);
     }
+    for (_, decl) in hir.unions.iter() {
+        visit_type(&mut ctx, decl.name);
+    }
     (types, ids, diagnostics)
+}
+
+fn container_decls(hir: &HirModule) -> BTreeMap<SymId, ContainerDecl> {
+    let mut decls = BTreeMap::new();
+    for (_, decl) in hir.types.iter() {
+        decls.insert(decl.name, ContainerDecl::Type(decl.clone()));
+    }
+    for (_, decl) in hir.unions.iter() {
+        decls.insert(decl.name, ContainerDecl::Union(decl.clone()));
+    }
+    decls
+}
+
+fn generic_param_infos(params: &[HirGenericParam]) -> Vec<GenericParamInfo> {
+    params
+        .iter()
+        .map(|param| match &param.kind {
+            HirGenericParamKind::Type { bounds } => GenericParamInfo::Type {
+                name: param.name,
+                bounds: bounds.iter().flatten().copied().collect(),
+            },
+            HirGenericParamKind::MetaConst { ty } => GenericParamInfo::MetaConst {
+                name: param.name,
+                ty: primitive_of_summary(ty),
+            },
+        })
+        .collect()
 }
 
 fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
@@ -177,11 +242,12 @@ fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
     }
     if ctx.states.get(&name) == Some(&VisitState::Visiting) {
         if let Some(decl) = ctx.decls.get(&name) {
+            let span = decl.span();
             ctx.diagnostics.error(
                 DiagCode::CyclicDefinition,
                 ctx.file,
-                decl.span.start,
-                decl.span.end,
+                span.start,
+                span.end,
                 "cyclic aggregate value type",
             );
         }
@@ -192,13 +258,17 @@ fn visit_type(ctx: &mut TypeVisitCtx<'_>, name: SymId) -> Ty {
         ctx.states.insert(name, VisitState::Done);
         return Ty::Error;
     };
-    let generic = generic_bindings(&decl.generic_params, ctx.meta);
-    let mut fields = Vec::with_capacity(decl.fields.len());
-    for field in &decl.fields {
+    let generic = generic_bindings(decl.generic_params(), ctx.meta);
+    let mut fields = Vec::with_capacity(decl.fields().len());
+    for field in decl.fields() {
         let ty = resolve_field_type(ctx, &field.ty, &generic);
         fields.push((field.name, ty));
     }
-    let layout = layout_fields(&fields, ctx.types, ctx.enums);
+    let layout = if decl.is_union() {
+        layout_union_fields(&fields, ctx.types, ctx.enums)
+    } else {
+        layout_fields(&fields, ctx.types, ctx.enums)
+    };
     if let Some(id) = ctx.ids.get(&name).copied() {
         let slot = &mut ctx.types[id];
         slot.fields = fields;
@@ -247,16 +317,14 @@ fn primitive_of_summary(summary: &TypeRefSummary) -> Ty {
 /// `ids`. Field types that name an imported aggregate resolve through the
 /// `ids` fallback in `resolve_named_type` instead of degrading to `Ty::Error`.
 pub(crate) fn refresh_type_fields(inputs: &LayoutInputs<'_>, types: &mut Arena<TypeInfo>) {
-    let decls = inputs
-        .hir
-        .types
-        .iter()
-        .map(|(_, decl)| (decl.name, decl.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let decls = container_decls(inputs.hir);
     let mut states = BTreeMap::new();
     let mut diagnostics = DiagnosticBag::default();
     let mut ctx = TypeVisitCtx::new(inputs, &decls, types, &mut states, &mut diagnostics);
     for (_, decl) in inputs.hir.types.iter() {
+        visit_type(&mut ctx, decl.name);
+    }
+    for (_, decl) in inputs.hir.unions.iter() {
         visit_type(&mut ctx, decl.name);
     }
 }
@@ -407,7 +475,7 @@ fn eval_len_expr(
             }
             match meta.get(name)? {
                 ConstVal::Int(value) => u64::try_from(*value).ok().map(ArrayLen::Concrete),
-                ConstVal::Bool(_) | ConstVal::Param(_) => None,
+                ConstVal::Bool(_) | ConstVal::Symbol(_) | ConstVal::Param(_) => None,
             }
         }
         HirExprKind::Unary {
@@ -445,6 +513,27 @@ pub(crate) fn layout_fields(
 ) -> TypeLayout {
     let tys = fields.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
     layout_ty_list(&tys, types, enums)
+}
+
+/// C-style untagged union layout: every field starts at offset 0, the size is
+/// the largest field rounded up to the largest field alignment.
+pub(crate) fn layout_union_fields(
+    fields: &[(SymId, Ty)],
+    types: &Arena<TypeInfo>,
+    enums: &Arena<EnumInfo>,
+) -> TypeLayout {
+    let mut size = 0u32;
+    let mut align = 1u32;
+    for (_, ty) in fields {
+        let (field_size, field_align) = ty_size_align(ty, types, enums);
+        size = size.max(field_size);
+        align = align.max(field_align);
+    }
+    TypeLayout {
+        size: align_up(size, align),
+        align,
+        field_offsets: vec![0; fields.len()],
+    }
 }
 
 pub(crate) fn layout_ty_list(

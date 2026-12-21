@@ -370,6 +370,13 @@ impl HirLowerer<'_> {
             };
         }
         let cond = self.expr_or_missing(if_expr.cond(), span);
+        if if_expr.meta().is_some() {
+            return HirExprKind::IfMeta {
+                cond,
+                then_block,
+                else_branch,
+            };
+        }
         HirExprKind::If {
             cond,
             then_block,

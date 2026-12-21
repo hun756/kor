@@ -414,6 +414,10 @@ impl Checker<'_> {
                         let matches = match (&value, ty) {
                             (crate::ty::ConstVal::Int(_), declared) => declared.is_integer(),
                             (crate::ty::ConstVal::Bool(_), declared) => *declared == Ty::Bool,
+                            // Enum tags resolve to their declared type only once
+                            // enum meta types are in the type table; accept them
+                            // for every non-integer declaration meanwhile.
+                            (crate::ty::ConstVal::Symbol(_), declared) => !declared.is_integer(),
                             (crate::ty::ConstVal::Param(_), declared) => declared.is_integer(),
                         };
                         if !matches {

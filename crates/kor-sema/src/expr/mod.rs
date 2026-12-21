@@ -150,6 +150,14 @@ impl Checker<'_> {
                 self.check_field_access(*base, *field, span, locals)
             }
             HirExprKind::Deref(base) => self.check_deref(*base, span, locals),
+            HirExprKind::IfMeta { .. } => {
+                self.error(
+                    DiagCode::NonConstantMetaExpr,
+                    span,
+                    "`if meta` is only allowed in compile-time contexts",
+                );
+                Ty::Error
+            }
             HirExprKind::If {
                 cond,
                 then_block,

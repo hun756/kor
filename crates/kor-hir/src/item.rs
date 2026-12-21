@@ -58,6 +58,19 @@ pub struct TypeRefSummary {
     pub array_len: Option<ArrayLenSummary>,
     /// `Some(elements)` for an anonymous product type `(T1, T2)`.
     pub tuple: Option<Vec<TypeRefSummary>>,
+    /// `T in lo..=hi` bounds attached to this type reference, when the
+    /// reference carries a range refinement.
+    pub refinement: Option<TypeRefinementSummary>,
+}
+
+/// Range bounds of a `T in lo..=hi` refinement on a type reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRefinementSummary {
+    pub lo: Option<HirExprId>,
+    pub hi: Option<HirExprId>,
+    /// `true` for `..=`, `false` for `..`.
+    pub inclusive: bool,
+    pub span: TextSpan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
