@@ -29,6 +29,7 @@ import kir.ctx_eval {
 }
 import kir.ctx_types {
     fieldIndexByName,
+    fieldTypeAt,
     i32Of,
     isAggregateKir,
     kirTypeAlignOf,
@@ -54,6 +55,7 @@ import kir.ctx_lookup {
     u8Of,
     usizeOf,
     valE,
+    valueType,
     voidOf
 }
 import kir.capability {
@@ -87,14 +89,17 @@ import kir.emit_ops {
     loadAggregate,
     memStore
 }
-import kir.emit_flow { emitTrap, fieldPtr, gammaTy, internFnSig, memLoad, staticAddr }
+import kir.emit_flow { emitTrap, fieldPtr, fieldPtrRaw, gammaTy, internFnSig, memLoad, staticAddr }
 import kir.emit_inst {
     beginStateRegion,
     castPtr,
     constInt,
     copyAggregate,
     endRegion,
+    internOption,
     optionIsSome,
+    optionNone,
+    optionSome,
     optionUnwrap,
     setResults2,
     sliceLen,
@@ -104,6 +109,7 @@ import kir.emit_inst {
 }
 import kir.emit_mem {
     binOp,
+    boolAnd,
     boundsCheck,
     callExtern,
     callRet,
@@ -113,11 +119,13 @@ import kir.emit_mem {
 import kir.emit_str { sliceBoundsCheck, slotStoreE, stackSlot }
 import kir.mono { NONE_MONO }
 import kir.tymap_extra { semaTyOfKir, typeKirFromToks }
-import kir.tymap_mono { semaTyFromToks }
-import kir.tymap { valueTyKir }
+import kir.tymap_mono { polyVTableStructTyOf, semaTyFromToks }
+import kir.tymap { applySubst, valueTyKir }
+import kir.tymap_generics { ifaceMethodCount, isAnyInterface, typeHash16OfItem }
 import kir.types {
     KCC_C,
     KOP_ADD_EXACT,
+    KOP_CMP_EQ,
     KOP_CMP_SGE,
     KOP_SUB_EXACT,
     KTY_ARRAY,
@@ -126,10 +134,11 @@ import kir.types {
     KTY_PTR,
     KTY_RESULT,
     KTY_SLICE,
+    KTY_U64,
     TRAP_PANIC,
     KirModule
 }
-import sema.ty { TY_NONE, TY_UNKNOWN }
+import sema.ty { TY_NONE, TY_UNKNOWN, TyId, wrappedTy }
 import std.interner { Interner }
 import std.list { List, SmallList }
 import std.str { strEq }
@@ -662,6 +671,28 @@ export func staticPlaceE(
     return placeEId(ty, loaded, ptr, ty, true, it.retTy)
 }
 
+func hashReadU64(bytes: u8[], off: usize): u64 {
+    let v: u64 = 0
+    let i: usize = 0
+    while i < 8 {
+        const sh = (i * 8).toU64()
+        v = v | (bytes[off + i].toU64() << sh)
+        i += 1
+    }
+    return v
+}
+
+func itemOfAggSemaTy(c: LCtx, ty: TyId): u32 {
+    if ty == TY_NONE || ty.toUsize() >= c.types.pool.nodes.len() {
+        return NO_ITEM
+    }
+    const n = c.types.pool.get(ty)
+    if n.kind == .Aggregate || n.kind == .GenericApp || n.kind == .Enum {
+        return n.data
+    }
+    return NO_ITEM
+}
+
 export func lowerIntrinsicCallNode(
     inout m: KirModule,
     inout c: LCtx,
@@ -676,7 +707,7 @@ export func lowerIntrinsicCallNode(
     let isIntrin = strEq(name, "ptrNull") || strEq(name, "ptrIsNull") || strEq(
         name,
         "ptrCast"
-    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert") || strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet") || strEq(name, "trap") || strEq(name, "wasmMemorySize") || strEq(name, "wasmMemoryGrow")
+    ) || strEq(name, "ptrAdd") || strEq(name, "ptrRead") || strEq(name, "ptrWrite") || isPtrSliceName(name) || strEq(name, "sizeOf") || strEq(name, "alignOf") || strEq(name, "ptrFromAddr") || strEq(name, "ptrAddrOf") || strEq(name, "needsDrop") || strEq(name, "dropInPlace") || strEq(name, "isPinned") || strEq(name, "isLinear") || strEq(name, "isTrivial") || strEq(name, "isZeroable") || strEq(name, "isPod") || strEq(name, "hasPadding") || strEq(name, "ptrDangling") || strEq(name, "staticAssert") || strEq(name, "memCopy") || strEq(name, "memMove") || strEq(name, "memSet") || strEq(name, "trap") || strEq(name, "wasmMemorySize") || strEq(name, "wasmMemoryGrow") || strEq(name, "downcast")
     if !isIntrin {
         return badE()
     }
@@ -723,6 +754,117 @@ export func lowerIntrinsicCallNode(
         }
     }
     const sl = args.asSlice()
+    if strEq(name, "downcast") {
+        if sl.len < 1 || callee.hi <= callee.lo {
+            return badE()
+        }
+        const typedArg = sl[0]
+        let ifaceItem: u32 = NO_ITEM
+        if typedArg.placeId != TY_NONE && typedArg.placeId.toUsize() < c.types.pool.nodes.len() {
+            const pnArg = c.types.pool.get(typedArg.placeId)
+            if pnArg.kind == .Poly {
+                ifaceItem = pnArg.data
+            }
+        }
+        if ifaceItem == NO_ITEM && typedArg.ty != NO_TY {
+            ifaceItem = structOwner(m, c, typedArg.ty)
+            if ifaceItem == NO_ITEM && typeTagOf(m, typedArg.ty) == KTY_PTR {
+                ifaceItem = structOwner(m, c, pointeeOf(m, typedArg.ty))
+            }
+        }
+        if ifaceItem == NO_ITEM || !isAnyInterface(c, inout interner, ifaceItem) {
+            return badE()
+        }
+        const tyT = applySubst(inout c, semaTyFromToks(inout m, inout c, callee.lo.toUsize(), callee.hi.toUsize(), inout interner, mv))
+        const tItem = itemOfAggSemaTy(c, tyT)
+        if tyT == TY_NONE || tItem == NO_ITEM {
+            return badE()
+        }
+        const fatPtr = if typedArg.ptr != NO_VAL {
+            typedArg.ptr
+        } else {
+            typedArg.v
+        }
+        if fatPtr == NO_VAL {
+            return badE()
+        }
+        const fatTy = pointeeOf(m, valueType(m, fatPtr))
+        if fatTy == NO_TY {
+            return badE()
+        }
+        const dataTyF = fieldTypeAt(m, fatTy, 0)
+        const vtTyF = fieldTypeAt(m, fatTy, 1)
+        if dataTyF == NO_TY || vtTyF == NO_TY {
+            return badE()
+        }
+        const dataPtr = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 0, false), dataTyF)
+        const vtPtr = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, fatPtr, 1, false), vtTyF)
+        const vtStructTy = polyVTableStructTyOf(inout m, inout c, inout interner, ifaceItem)
+        if vtStructTy == NO_TY {
+            return badE()
+        }
+        const vtCast = castPtr(inout m, inout c, vtPtr, internPtr(inout m, vtStructTy, false))
+        const slotCount = ifaceMethodCount(c, ifaceItem)
+        const u64ty = scalarOf(c, KTY_U64)
+        const gotLo = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, vtCast, 3 + slotCount, false), u64ty)
+        const gotHi = memLoad(inout m, inout c, fieldPtrRaw(inout m, inout c, vtCast, 4 + slotCount, false), u64ty)
+        const hb = typeHash16OfItem(inout c, inout interner, tItem)
+        defer {
+            (move hb).free()
+        }
+        const wantLo = hashReadU64(hb.asSlice(), 0)
+        const wantHi = hashReadU64(hb.asSlice(), 8)
+        const segLo = cmpOp(
+            inout m,
+            inout c,
+            KOP_CMP_EQ,
+            gotLo,
+            constInt(inout m, inout c, u64ty, wantLo, 0)
+        )
+        const segHi = cmpOp(
+            inout m,
+            inout c,
+            KOP_CMP_EQ,
+            gotHi,
+            constInt(inout m, inout c, u64ty, wantHi, 0)
+        )
+        const cond = boolAnd(inout m, inout c, segLo, segHi)
+        const innerTy = valueTyKir(inout m, inout c, tyT, 0)
+        if innerTy == NO_TY {
+            return badE()
+        }
+        const optTy = internOption(inout m, innerTy)
+        let payload = NO_VAL
+        if typeTagOf(m, innerTy) == KTY_PTR {
+            payload = castPtr(inout m, inout c, dataPtr, innerTy)
+        } else {
+            const pTy = internPtr(inout m, innerTy, true)
+            const pCast = castPtr(inout m, inout c, dataPtr, pTy)
+            payload = memLoad(inout m, inout c, pCast, innerTy)
+        }
+        if payload == NO_VAL {
+            return badE()
+        }
+        const st0 = c.flow.state
+        const scope = bindScope(c)
+        const thenReg = beginStateRegion(inout m, inout c)
+        const someV = optionSome(inout m, inout c, payload, innerTy)
+        setResults2(inout m, thenReg, someV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const elseReg = beginStateRegion(inout m, inout c)
+        const noneV = optionNone(inout m, inout c, innerTy)
+        setResults2(inout m, elseReg, noneV, c.flow.state)
+        bindRestore(inout c, scope)
+        endRegion(inout c)
+        c.flow.state = st0
+        const g = gammaTy(inout m, inout c, cond, st0, thenReg, elseReg, optTy)
+        c.flow.state = valOf(inout m, g, 1)
+        let outV = valE(optTy, valOf(inout m, g, 0))
+        outV.placeId = c.types.pool.intern(wrappedTy(.Option, tyT, 0, false))
+        return outV
+    }
     if strEq(name, "trap") {
         emitTrap(inout m, inout c, TRAP_PANIC)
         const tty: u32 = if want != NO_TY {
