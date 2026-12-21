@@ -19,6 +19,8 @@ import kir.ctx_eval {
     boolOf,
     enumIsTagged,
     enumVariantBase,
+    enumVariantFieldCount,
+    enumVariantPayloadIndexByName,
     enumVariantTag
 }
 import kir.ctx_types {
@@ -93,7 +95,7 @@ import sema.ty { TY_NONE }
 import std.interner { Interner }
 import std.list { List }
 import std.str { Str, strEq }
-import syntax.parser_core { tokIs, tokText }
+import syntax.parser_core { skipTrivia, tokIs, tokText }
 import syntax.kind { NodeKind, NO_NODE }
 import syntax.tree { firstChildOf, nextSiblingOf }
 
@@ -577,6 +579,9 @@ export func bindVariantPayloads(
                 break
             }
             const sym = bl[at]
+            if sym == 0 {
+                continue
+            }
             const fIdx = fieldBase + i.toU32() + 1
             const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
             if fTy == NO_TY {
@@ -624,6 +629,9 @@ func patBindsSymBefore(
     upto: u32,
     sym: u32
 ): bool uses { Alloc.Heap } {
+    if sym == 0 {
+        return false
+    }
     const sl = pats.asSlice()
     const bl = binds.asSlice()
     let k: u32 = 0
@@ -705,7 +713,7 @@ func bindOrPayloadSlot(
             let i: u32 = 0
             while i < p.top.toU32() {
                 const at = (p.hi.toU32() + i).toUsize()
-                if at < bl.len && bl[at] == sym && slot == NO_SLOT {
+                if sym != 0 && at < bl.len && bl[at] == sym && slot == NO_SLOT {
                     const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
                     const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
                     if fTy != NO_TY {
@@ -735,7 +743,7 @@ func bindOrPayloadSlot(
             let i: u32 = 0
             while i < p.top.toU32() {
                 const at = (p.hi.toU32() + i).toUsize()
-                if at < bl.len && bl[at] == sym {
+                if sym != 0 && at < bl.len && bl[at] == sym {
                     const fIdx = enumVariantBase(c, enumItem, p.lo.toU32()) + i + 1
                     const fTy = semaFieldTypeAt(m, c, aggTy, fIdx)
                     if fTy != NO_TY {
@@ -802,7 +810,7 @@ func bindVariantPayloadsOr(
                 const at = (p.hi.toU32() + i).toUsize()
                 if at < bl.len {
                     const sym = bl[at]
-                    if !patBindsSymBefore(pats, binds, start, k, sym) {
+                    if sym != 0 && !patBindsSymBefore(pats, binds, start, k, sym) {
                         bindOrPayloadSlot(
                             inout m,
                             inout c,
@@ -1321,6 +1329,9 @@ func pushVariantPatNode(
         const bindStart = binds.len().toU32()
         const pn = mv.nodes[patId.toUsize()]
         let stop = pn.firstTok + pn.tokCount
+        if stop > mv.toks.len {
+            stop = mv.toks.len
+        }
         let p2 = nameTok + 1
         while p2 < stop && p2 < mv.toks.len {
             const k = mv.toks[p2].kind
@@ -1346,6 +1357,99 @@ func pushVariantPatNode(
                 }
                 p2 += 1
             }
+            pats.push(Pat {
+                    kind: PAT_VARIANT,
+                    lo: variant,
+                    hi: bindStart.toU64(),
+                    top: (binds.len().toU32() - bindStart).toU64(),
+                    topHi: 0,
+                    incl: false,
+                    bindSym: 0
+                })
+            return
+        }
+        if p2 < stop && p2 < mv.toks.len && tokIs(mv.src, mv.toks, p2, "{") {
+            const v32 = variant.toU32()
+            const payloadCount = enumVariantFieldCount(c, enumItem, v32)
+            for pi in 0..payloadCount {
+                binds.push(0)
+            }
+            let i = p2 + 1
+            while i < stop {
+                skipTrivia(mv.toks, inout i)
+                if i >= stop {
+                    break
+                }
+                const txt = tokText(mv.src, mv.toks[i])
+                if strEq(txt, "}") {
+                    break
+                }
+                if strEq(txt, ",") {
+                    i += 1
+                    continue
+                }
+                if strEq(txt, "..") {
+                    i += 1
+                    continue
+                }
+                const tk = mv.toks[i].kind
+                if tk == .Ident || tk == .Keyword {
+                    const fldSym = mv.toks[i].sym
+                    let bindSym = fldSym
+                    let j = i + 1
+                    skipTrivia(mv.toks, inout j)
+                    if j < stop && tokIs(mv.src, mv.toks, j, ":") {
+                        j += 1
+                        skipTrivia(mv.toks, inout j)
+                        if j < stop && (mv.toks[j].kind == .Ident || mv.toks[j].kind == .Keyword) && !tokIs(mv.src, mv.toks, j, "_") {
+                            bindSym = mv.toks[j].sym
+                            i = j
+                        } else {
+                            bindSym = 0
+                        }
+                    }
+                    const ord = enumVariantPayloadIndexByName(c, enumItem, v32, fldSym)
+                    if ord != 0xFFFFFFFF && ord < payloadCount {
+                        const at = bindStart.toUsize() + ord.toUsize()
+                        if at < binds.len() {
+                            const _ = binds.set(at, bindSym)
+                        }
+                    }
+                    i += 1
+                    let inner: i32 = 0
+                    while i < stop {
+                        const itxt = tokText(mv.src, mv.toks[i])
+                        if strEq(itxt, "(") || strEq(itxt, "[") || strEq(itxt, "{") {
+                            inner += 1
+                        } else if strEq(itxt, ")") || strEq(itxt, "]") {
+                            if inner > 0 {
+                                inner -= 1
+                            }
+                        } else if strEq(itxt, "}") {
+                            if inner > 0 {
+                                inner -= 1
+                            } else {
+                                break
+                            }
+                        } else if inner == 0 && strEq(itxt, ",") {
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                i += 1
+            }
+            pats.push(Pat {
+                    kind: PAT_VARIANT,
+                    lo: variant,
+                    hi: bindStart.toU64(),
+                    top: payloadCount.toU64(),
+                    topHi: 0,
+                    incl: false,
+                    bindSym: 0
+                })
+            return
         }
         pats.push(Pat {
                 kind: PAT_VARIANT,
