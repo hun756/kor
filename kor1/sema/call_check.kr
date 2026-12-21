@@ -21,18 +21,22 @@ import sema.bctx {
     appArgAt,
     bindLocal,
     findMethodOf,
+    aggregateOf,
     intLitValue,
+    internTy,
     poolGet,
     refreshPool
 }
 import sema.bctx_types {
     blankE,
     compat,
+    conformsToItem,
     divRes,
     emitTok,
     isArrayTy,
     isVague,
     kindOf,
+    litE,
     paramSpan
 }
 import sema.bctx_walk { upgradeCapture, recordViewDeps, strLike, recordSliceLoan }
@@ -51,8 +55,17 @@ import sema.bctx_preds {
 import sema.check_top { resolveTypeRefNode }
 import sema.scan { tokText }
 import sema.scan_spec { pushTypeSpec }
-import sema.model { ParamMode, SemaProgram, fxCallKey, isSubclassOf }
-import sema.ty { ARRAY_LEN_PARAM, TY_NONE, TY_UNKNOWN, TY_VOID, TyId, TyKind }
+import sema.model { ParamMode, SemaProgram, fxCallKey, isAnyIface, isSubclassOf, ownerSpanOf }
+import sema.check_extra { resolveTypeRefSpecForItem }
+import sema.ty {
+    ARRAY_LEN_PARAM,
+    TY_NONE,
+    TY_UNKNOWN,
+    TY_VOID,
+    TyId,
+    TyKind,
+    wrappedTy
+}
 import std.interner { Interner }
 import std.list { List }
 import std.str { strEq }
@@ -290,6 +303,28 @@ export func walkCallNode(
         const stripRes = fxAllocStripForCall(inout prog, inout interner, c, callee, itemIdx)
         const packedRes = (stripRes << 32) | itemIdx.toU64()
         const _ = prog.fxCallTarget.insert(keyRes, packedRes)
+        if callee.member != 0 && callee.sym != 0 && itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+            const recvSlotP = findLocal(c, callee.sym)
+            if recvSlotP < c.localTop {
+                const recvTyP = c.locals.asSlice()[recvSlotP].tyId
+                if kindOf(c, recvTyP) == TyKind.Poly {
+                    const rpP = poolGet(c, recvTyP)
+                    const ifaceP = rpP.data
+                    const mitP = c.items[itemIdx.toUsize()]
+                    if ifaceP.toUsize() < c.items.len && mitP.ownerItemIdx == ifaceP && rpP.inner != TY_NONE && kindOf(c, rpP.inner) == TyKind.GenericApp {
+                        const gcP = c.items[ifaceP.toUsize()].genericCount
+                        if prog.pool.genericArgCount(rpP.inner) > gcP + 1 {
+                            const fxP = prog.pool.genericArgAt(rpP.inner, gcP + 1)
+                            let mP: u64 = 0
+                            if kindOf(c, fxP) == TyKind.ConstIntArg {
+                                mP = (poolGet(c, fxP).data & 0xFFFF).toU64()
+                            }
+                            const _ = prog.fxCallUses.insert(keyRes, 0x8000000000000000 | mP)
+                        }
+                    }
+                }
+            }
+        }
     }
     const calleeName = if callee.member != 0 {
         interner.resolve(callee.member)
@@ -301,6 +336,114 @@ export func walkCallNode(
     // Sprint 55 (Yasa 7): dbg(...) stays effect-free for pure functions; the
     // forbids { Observability } rejection lives in fxWalkBody (sema.effects),
     // keeping this hot call walk free of extra branches.
+    // Distinct struct tuple/base constructor: `CiEmail(address)` builds the
+    // nominal wrapper from a single base-typed argument (no implicit conversion).
+    if callee.member == 0 && callee.typeName != NO_ITEM && callee.typeName.toUsize() < c.items.len && c.items[callee.typeName.toUsize()].kind == HirItemKind.DistinctStruct {
+        let argcD: usize = 0
+        let argTyD: TyId = TY_UNKNOWN
+        if argListId != NO_NODE {
+            let acD = firstChildOf(c.nodes, argListId)
+            while acD != NO_NODE {
+                const valD = argValueOf(c.nodes, acD)
+                const eD = hook.walk(inout prog, inout interner, inout c, valD, inout hook)
+                if argcD == 0 {
+                    argTyD = eD.ty
+                }
+                argcD += 1
+                acD = nextSiblingOf(c.nodes, acD)
+            }
+        }
+        const ditD = c.items[callee.typeName.toUsize()]
+        let baseTyD: TyId = TY_UNKNOWN
+        if ditD.fieldCount > 0 && ditD.fieldStart < c.fields.len {
+            baseTyD = c.fields[ditD.fieldStart].tyId
+        }
+        if argcD != 1 {
+            emitTok(inout c, .TypeMismatch, callee.typeName, at)
+        } else if baseTyD != TY_UNKNOWN && baseTyD != TY_NONE && !compat(inout prog, c, baseTyD, argTyD) {
+            emitTok(inout c, .TypeMismatch, callee.typeName, at)
+        }
+        let outD = litE(aggregateOf(inout prog, inout c, callee.typeName))
+        outD.isFreshInit = true
+        return outD
+    }
+    // Builtin `downcast<T>(in poly<I>)`: only any-derived interfaces carry
+    // the 128-bit type_hash vtable slot; result is T? checked against I.
+    if callee.member == 0 && calleeName == "downcast" && callNode != NO_NODE {
+        let talId: u32 = NO_NODE
+        const calleeExprIdD = firstChildOf(c.nodes, callNode)
+        if calleeExprIdD != NO_NODE {
+            talId = findChildKind(c.nodes, calleeExprIdD, NodeKind.TypeArgList)
+        }
+        let targetTD: TyId = TY_UNKNOWN
+        if talId != NO_NODE {
+            const talND = c.nodes[talId.toUsize()]
+            const trIdD = findChildKind(c.nodes, talId, NodeKind.TypeRef)
+            if trIdD != NO_NODE {
+                targetTD = resolveTypeRefNode(inout prog, c.src, c.toks, c.nodes, trIdD.toUsize(), c.itemIdx, inout interner)
+                refreshPool(inout prog, inout c)
+            } else if talND.tokCount >= 2 && c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+                const specD = pushTypeSpec(c.src, c.toks, talND.firstTok + 1, talND.firstTok + talND.tokCount - 1, inout prog)
+                const itD = c.items[c.itemIdx.toUsize()]
+                const owD = ownerSpanOf(prog, itD)
+                const specValD = prog.typeSpecs.asSlice()[specD.toUsize()]
+                targetTD = resolveTypeRefSpecForItem(
+                    inout prog,
+                    c.modIdx,
+                    specValD,
+                    owD.start,
+                    owD.count,
+                    itD.genericStart,
+                    itD.genericCount,
+                    c.itemIdx,
+                    inout interner
+                )
+                refreshPool(inout prog, inout c)
+            }
+        }
+        let argCountD: usize = 0
+        let argED = blankE()
+        if argListId != NO_NODE {
+            let acD2 = firstChildOf(c.nodes, argListId)
+            while acD2 != NO_NODE {
+                const valD2 = argValueOf(c.nodes, acD2)
+                const eD2 = hook.walk(inout prog, inout interner, inout c, valD2, inout hook)
+                if argCountD == 0 {
+                    argED = eD2
+                }
+                argCountD += 1
+                acD2 = nextSiblingOf(c.nodes, acD2)
+            }
+        }
+        let okDown = argCountD == 1 && targetTD != TY_UNKNOWN && targetTD != TY_NONE
+        if okDown && kindOf(c, argED.ty) == .Poly {
+            const polyNodeD = poolGet(c, argED.ty)
+            const ifaceD = polyNodeD.data
+            if !isAnyIface(prog, ifaceD) {
+                okDown = false
+            } else {
+                const tNodeD = poolGet(c, targetTD)
+                if tNodeD.kind == .Aggregate || tNodeD.kind == .GenericApp {
+                    const tItemD = tNodeD.data
+                    if tItemD != ifaceD && !conformsToItem(prog, tItemD, ifaceD) {
+                        okDown = ifaceD == prog.ianyItem
+                    }
+                } else {
+                    okDown = false
+                }
+            }
+        } else {
+            okDown = false
+        }
+        if !okDown {
+            emitTok(inout c, .TypeMismatch, 0, at)
+        }
+        let outDownTy: TyId = TY_UNKNOWN
+        if targetTD != TY_UNKNOWN && targetTD != TY_NONE {
+            outDownTy = internTy(inout prog, inout c, wrappedTy(.Option, targetTD, 0, false))
+        }
+        return litE(outDownTy)
+    }
     // Sprint 59: staticAssert(cond, msg) — walk args for side
     // diagnostics, then register/evaluate the condition.
     if callee.member == 0 && calleeName == "staticAssert" {
@@ -1096,6 +1239,9 @@ export func walkVarNode(
         if init.fallible {
             emitTok(inout c, .UnhandledErrorCall, nameSym, kwIdx)
         }
+        if annTy != TY_NONE && kindOf(c, annTy) == .Poly && isAnyIface(prog, poolGet(c, annTy).data) && nodeMentionsCbRegion(c, initId, 0) {
+            emitTok(inout c, .SliceEscape, nameSym, kwIdx)
+        }
         if isArrayTy(c, annTy) && c.nodes[initId.toUsize()].kind == NodeKind.ArrayLitExpr {
             const ann = poolGet(c, annTy)
             if (ann.data & ARRAY_LEN_PARAM) == 0 {
@@ -1174,7 +1320,7 @@ export func walkVarNode(
     }
     const nameByte = c.toks[nameTok].start
     bindLocal(inout c, nameSym, ty, isLet, initProv, nameByte)
-    if c.capCloId != 0xFFFFFFFF && initId != NO_NODE && cbRegionTy(c, ty) && nodeMentionsCbRegion(c, initId, 0) {
+    if c.capCloId != 0xFFFFFFFF && initId != NO_NODE && nodeMentionsCbRegion(c, initId, 0) {
         c.cbTainted.push(nameSym)
     }
     // Sprint 47: propagate the with-alloc region taint through locals so
