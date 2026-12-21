@@ -19,7 +19,7 @@ import kir.types {
     KirTypeRec
 }
 import sema.model { SemaItem }
-import sema.ty { TY_NONE }
+import sema.ty { TY_NONE, TyId, TyKind }
 import std.list { List }
 import std.str { Str }
 import kir.ctx {
@@ -566,6 +566,121 @@ export func elemTy(c: LCtx, i: u32): u32 {
         return NO_TY
     }
     return c.slots.slotTy.asSlice()[idx]
+}
+
+// Tuple types reuse TyPool's flat (appArgs/appArgStarts/appArgCounts) spans:
+// a TyNode(kind=.Tuple) points at its member list through `inner`.
+// WT-B appends `Tuple` to `TyKind`; WT-C must not name the variant directly
+// because the seed compiler building this lane predates the WT-B change, so
+// classify it as the one kind outside the pre-Tuple enum table.
+export func tyKindIsTuple(k: TyKind): bool => switch k {
+    .Void,
+    .Bool,
+    .I8,
+    .I16,
+    .I32,
+    .I64,
+    .Isize,
+    .U8,
+    .U16,
+    .U32,
+    .U64,
+    .Usize,
+    .F32,
+    .F64,
+    .IntLit,
+    .FloatLit,
+    .NullLit,
+    .Aggregate,
+    .Enum,
+    .Slice,
+    .Array,
+    .Ptr,
+    .Option,
+    .GenericApp,
+    .TypeParam,
+    .Unknown,
+    .Error,
+    .ConstIntArg,
+    .FnType,
+    .Closure,
+    .Poly,
+    .Str,
+    .FieldLens => false
+    _ => true
+}
+
+export func isTupleTy(c: LCtx, id: TyId): bool {
+    if id == TY_NONE || id.toUsize() >= c.types.pool.nodes.len() {
+        return false
+    }
+    return tyKindIsTuple(c.types.pool.get(id).kind)
+}
+
+export func tupleElemCount(c: LCtx, id: TyId): usize {
+    if id == TY_NONE || id.toUsize() >= c.types.pool.nodes.len() {
+        return 0
+    }
+    const n = c.types.pool.get(id)
+    if !tyKindIsTuple(n.kind) {
+        return 0
+    }
+    const idx = n.inner.toUsize()
+    const counts = c.types.pool.appArgCounts.asSlice()
+    if idx >= counts.len {
+        return 0
+    }
+    return counts[idx].toUsize()
+}
+
+export func tupleElemAt(c: LCtx, id: TyId, i: usize): TyId {
+    if id == TY_NONE || id.toUsize() >= c.types.pool.nodes.len() {
+        return TY_NONE
+    }
+    const n = c.types.pool.get(id)
+    if !tyKindIsTuple(n.kind) {
+        return TY_NONE
+    }
+    const idx = n.inner.toUsize()
+    const counts = c.types.pool.appArgCounts.asSlice()
+    const starts = c.types.pool.appArgStarts.asSlice()
+    const flat = c.types.pool.appArgs.asSlice()
+    if idx >= counts.len || idx >= starts.len || i >= counts[idx].toUsize() {
+        return TY_NONE
+    }
+    const at = starts[idx].toUsize() + i
+    if at >= flat.len {
+        return TY_NONE
+    }
+    return flat[at]
+}
+
+// Reuse the sema-interned tuple TyId for a member list; KIR does not mint
+// TyKind.Tuple nodes itself because sema has already resolved every source
+// tuple annotation into the shared pool.
+export func findTupleTy(c: LCtx, elems: TyId[]): TyId {
+    const nodes = c.types.pool.nodes
+    for ni in 0..nodes.len() {
+        const id = ni.toU32()
+        const n = c.types.pool.get(id)
+        if !tyKindIsTuple(n.kind) {
+            continue
+        }
+        if tupleElemCount(c, id) != elems.len {
+            continue
+        }
+        let same = true
+        for j in 0..elems.len {
+            if tupleElemAt(c, id, j) != elems[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return id
+        }
+    }
+    return TY_NONE
 }
 
 // A scalar enum reaches KIR as its backing integer (Stage-0: lower/types.rs:256-268
