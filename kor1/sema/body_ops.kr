@@ -13,8 +13,13 @@ import sema.effects {
     oldMaskToNew,
     lowestEffBit,
     effNameOfBit,
+    propMaskOf,
     FXF_HAS_USES,
     FXF_PURE
+}
+import sema.effects.mask {
+    fxUsesEffMask,
+    fxUsesPropMask
 }
 import sema.assoc { findInterfaceMethodDeep }
 import sema.bctx {
@@ -105,6 +110,32 @@ func polyAssocTyAt(prog: SemaProgram, c: BCtx, polyTy: TyId, slot: u32): TyId {
         return TY_NONE
     }
     return prog.pool.genericArgAt(rp.inner, idx)
+}
+
+export func syncLockIntrinsicKind(c: BCtx, interner: Interner, itemIdx: u32): u8 {
+    if itemIdx == NO_ITEM || itemIdx.toUsize() >= c.items.len {
+        return 0
+    }
+    const it = c.items[itemIdx.toUsize()]
+    if it.ownerItemIdx == NO_ITEM || it.ownerItemIdx.toUsize() >= c.items.len {
+        return 0
+    }
+    const owner = c.items[it.ownerItemIdx.toUsize()]
+    if owner.modIdx.toUsize() >= c.mods.len || c.mods[owner.modIdx.toUsize()].modSym != c.syncModSym {
+        return 0
+    }
+    const oname = interner.resolve(owner.nameSym)
+    const mname = interner.resolve(it.nameSym)
+    if strEq(oname, "Mutex") && strEq(mname, "withLock") {
+        return 1
+    }
+    if strEq(oname, "Mutex") && strEq(mname, "withLockPair") {
+        return 2
+    }
+    if strEq(oname, "OsMutex") && strEq(mname, "withLock") {
+        return 3
+    }
+    return 0
 }
 
 export func finishCall(
@@ -320,6 +351,40 @@ export func finishCall(
     let isFxBuiltin: bool = (callee.member == 0 && callee.sym != 0 && callee.sym == c.dbgSym) || (callee.member != 0 && callee.sym != 0 && callee.sym == c.diagNameSym)
     if !callerFxDecl && !isFxBuiltin && (need & ~allowEff) != 0 {
         emitTok(inout c, .UnhandledEffect, it.nameSym, at)
+    }
+    // Lock contract: a legacy lock body forbids Suspend/Blocking/Foreign/Lock;
+    // the withLock intrinsics require their declared effect/property set and
+    // reject it under a matching caller forbids clause.
+    const lockForbidsActive = c.lockForbidsMask != 0 || c.lockForbidsProp != 0
+    const lockIntrinsicKind = syncLockIntrinsicKind(c, interner, itemIdx)
+    const reqEffMask = fxUsesEffMask(it.fxUses)
+    const reqPropMask = fxUsesPropMask(it.fxUses)
+    const reqCheckEff = reqEffMask | oldMaskToNew(it.declaredEff) | oldMaskToNew(it.transEff)
+    if lockForbidsActive && ((reqCheckEff & c.lockForbidsMask) != 0 || (propMaskOf(reqCheckEff) & c.lockForbidsProp) != 0) {
+        emitTok(inout c, .EffectPropertyForbidden, it.nameSym, at)
+    } else if lockIntrinsicKind > 0 {
+        let callerEff: u64 = 0
+        let callerProp: u32 = 0
+        let callerForbEff: u64 = 0
+        let callerForbProp: u32 = 0
+        if c.itemIdx != NO_ITEM && c.itemIdx.toUsize() < c.items.len {
+            const callerIt = c.items[c.itemIdx.toUsize()]
+            callerEff = fxUsesEffMask(callerIt.fxUses) | oldMaskToNew(callerIt.declaredEff)
+            callerProp = fxUsesPropMask(callerIt.fxUses)
+            callerForbEff = callerIt.fxForbids
+            callerForbProp = callerIt.fxForbidsProp
+        }
+        const reqIneq = reqEffMask | oldMaskToNew(it.declaredEff)
+        const reqProps = reqPropMask | propMaskOf(reqIneq)
+        if (reqIneq & callerForbEff) != 0 || (reqProps & callerForbProp) != 0 {
+            emitTok(inout c, .EffectPropertyForbidden, it.nameSym, at)
+        } else {
+            const missingEff = reqIneq & ~callerEff
+            const missingProp = reqPropMask & ~callerProp
+            if missingEff != 0 || missingProp != 0 {
+                emitTok(inout c, .UnhandledEffect, it.nameSym, at)
+            }
+        }
     }
     // Sprint 47: `with` family closure. A call inside a handler block may
     // not use an effect in the handler's closed family that the handler
