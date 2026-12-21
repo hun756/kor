@@ -44,6 +44,57 @@ import syntax.tree { firstChildOf, nextSiblingOf }
 import sema.body_hook { ExprWalkHook }
 import sema.effect_audit { fieldNameSymOf, firstSigTok }
 
+// Statically resolve an atomic ordering argument: a path ending in one
+// of the five Ordering variants (`Ordering.Release`, `.Release`). A
+// runtime variable or any other expression yields -1 (E0620).
+func atomicOrderingVariant(c: BCtx, interner: Interner, valId: u32): i32 {
+    if valId == NO_NODE || valId.toUsize() >= c.nodes.len {
+        return -1
+    }
+    const n = c.nodes[valId.toUsize()]
+    let i = n.firstTok
+    const stop = n.firstTok + n.tokCount
+    let lastIdent: usize = stop
+    while i < stop && i < c.toks.len {
+        const tk = c.toks[i]
+        if tk.kind == TokKind.Ident || tk.kind == TokKind.Keyword {
+            lastIdent = i
+        }
+        i += 1
+    }
+    if lastIdent >= stop || lastIdent == n.firstTok {
+        return -1
+    }
+    let p = lastIdent
+    while p > n.firstTok {
+        p -= 1
+        const pt = c.toks[p]
+        if pt.kind != TokKind.Whitespace && pt.kind != TokKind.Newline && pt.kind != TokKind.LineComment && pt.kind != TokKind.DocComment && pt.kind != TokKind.BlockComment {
+            break
+        }
+    }
+    if !tokIs(c.src, c.toks, p, ".") {
+        return -1
+    }
+    const name = interner.resolve(c.toks[lastIdent].sym)
+    if strEq(name, "Relaxed") {
+        return 0
+    }
+    if strEq(name, "Acquire") {
+        return 1
+    }
+    if strEq(name, "Release") {
+        return 2
+    }
+    if strEq(name, "AcqRel") {
+        return 3
+    }
+    if strEq(name, "SeqCst") {
+        return 4
+    }
+    return -1
+}
+
 export func propAccessorKw(c: BCtx, propNodeId: u32, kw: Str): usize {
     let n = c.nodes[propNodeId.toUsize()]
     let stop = n.firstTok + n.tokCount
@@ -315,12 +366,14 @@ export func syncChecksAtCall(
     // slowed cold emits of the kor1 tree.
     let rawArgc: usize = 0
     let firstArgId: u32 = NO_NODE
+    let lastArgId: u32 = NO_NODE
     if argListId != NO_NODE {
         let cur: u32 = firstChildOf(c.nodes, argListId)
         while cur != NO_NODE {
             if rawArgc == 0 {
                 firstArgId = cur
             }
+            lastArgId = cur
             rawArgc += 1
             cur = nextSiblingOf(c.nodes, cur)
         }
@@ -330,11 +383,10 @@ export func syncChecksAtCall(
     } else {
         ""
     }
-    // E0618: Atomic<T> methods and atomicFence require an Ordering arg.
-    // Returns true when E0618 fired so walkCallNode can suppress the
-    // generic missing-parameter E0201 for the trailing Ordering param.
-    // The owner is resolved through the callee item first: receiver
-    // types of imported generic apps are often TY_UNKNOWN at walk time.
+    // E0618/E0620: Atomic<T> methods and core.atomic.atomicFence require
+    // a statically known, operation-legal Ordering arg. Returns true when
+    // E0618 fired so walkCallNode can suppress the generic missing-
+    // parameter E0201 for the trailing Ordering param.
     let orderingMissing = false
     let ownerItem0 = if callee.typeName != NO_ITEM {
         callee.typeName
@@ -348,28 +400,57 @@ export func syncChecksAtCall(
     } else {
         NO_ITEM
     }
-    if syncOwnerIs(c, ownerItem, c.atomicSym, c.atomicModSym) && callee.member != 0 {
-        let need: usize = if strEq(mname, "load") {
-            1
-        } else if strEq(mname, "store") || strEq(mname, "fetchAdd") || strEq(mname, "fetchSub") || strEq(mname, "fetchAnd") || strEq(mname, "fetchOr") || strEq(mname, "fetchXor") || strEq(mname, "swap") {
-            2
-        } else if strEq(mname, "compareExchange") {
-            3
-        } else {
-            0
-        }
-        if need > 0 && rawArgc < need {
-            emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
-            orderingMissing = true
+    let isAtomicOwner = syncOwnerIs(c, ownerItem, c.atomicSym, c.coreModSym) && callee.member != 0
+    let isAtomicFence = false
+    if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+        const ci = c.items[itemIdx.toUsize()]
+        if ci.ownerItemIdx == NO_ITEM && ci.nameSym == interner.intern("atomicFence") && ci.modIdx.toUsize() < c.mods.len && c.mods[ci.modIdx.toUsize()].modSym == c.coreModSym {
+            isAtomicFence = true
         }
     }
-    if callee.member != 0 && strEq(mname, "atomicFence") && rawArgc < 1 {
-        emitTok(inout c, .MissingAtomicOrdering, callee.member, at)
-        orderingMissing = true
+    let need: usize = 0
+    if isAtomicOwner {
+        if strEq(mname, "load") {
+            need = 1
+        } else if strEq(mname, "store") || strEq(mname, "fetchAdd") || strEq(mname, "fetchSub") || strEq(mname, "fetchAnd") || strEq(mname, "fetchOr") || strEq(mname, "fetchXor") || strEq(mname, "swap") {
+            need = 2
+        } else if strEq(mname, "compareExchange") {
+            need = 3
+        }
+    } else if isAtomicFence {
+        need = 1
+    }
+    if need > 0 {
+        const subj = if callee.member != 0 {
+            callee.member
+        } else {
+            if itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+                c.items[itemIdx.toUsize()].nameSym
+            } else {
+                callee.sym
+            }
+        }
+        if rawArgc < need {
+            emitTok(inout c, .MissingAtomicOrdering, subj, at)
+            orderingMissing = true
+        } else if lastArgId != NO_NODE {
+            const valId = argValueOf(c.nodes, lastArgId)
+            const ordIdx = atomicOrderingVariant(c, interner, valId)
+            let legal = ordIdx >= 0
+            if legal && isAtomicOwner && strEq(mname, "load") && (ordIdx == 2 || ordIdx == 3) {
+                legal = false
+            }
+            if legal && isAtomicOwner && strEq(mname, "store") && (ordIdx == 1 || ordIdx == 3) {
+                legal = false
+            }
+            if !legal {
+                emitTok(inout c, .InvalidAtomicOrdering, subj, c.nodes[valId.toUsize()].firstTok)
+            }
+        }
     }
     // E0610: Thread.spawn must not take a ! MainThread worker. The
     // receiver type is the `Thread` type item in sys.sync.
-    if callee.member != 0 && strEq(mname, "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.atomicModSym) {
+    if callee.member != 0 && strEq(mname, "spawn") && ownerItem != NO_ITEM && syncOwnerIs(c, ownerItem, interner.intern("Thread"), c.syncModSym) {
         if firstArgId != NO_NODE {
             const argNode = c.nodes[argValueOf(c.nodes, firstArgId).toUsize()]
             if argNode.kind == NodeKind.IdentExpr && argNode.firstTok < c.toks.len {
