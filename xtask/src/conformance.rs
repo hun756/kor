@@ -237,8 +237,8 @@ fn run_stage0(jobs: Option<usize>) -> Result<(), String> {
     let fixtures = root.join("tests/conformance");
     let mut paths = Vec::new();
     collect_files(&fixtures, &mut paths)?;
-    // The 0.0.2/0.0.3/0.0.4 corpora are Stage-1 only: they carry their own expectation headers.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4"]
+    // Versioned corpora are Stage-1 only: they carry their own expectation headers.
+    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4", "0.2.2-alpha.2"]
         .iter()
         .map(|name| fixtures.join(name))
         .collect();
@@ -345,11 +345,11 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
     let kor1 = build_stage1_binary(&root, &kor)?;
 
     let fixtures = root.join("tests/conformance");
-    // Versioned Stage-1-only corpora (0.0.2 today, 0.0.3 when present): each
+    // Versioned Stage-1-only corpora (0.0.2..0.0.4, 0.2.2-alpha.2): each
     // carries its own expectation headers and shares the same machinery. A
     // missing version directory is skipped silently, so future corpora need
     // no runner change.
-    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4"]
+    let versioned: Vec<PathBuf> = ["0.0.2", "0.0.3", "0.0.4", "0.2.2-alpha.2"]
         .iter()
         .map(|name| fixtures.join(name))
         .filter(|dir| dir.exists())
@@ -520,7 +520,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
                     v2_pos_passed += 1;
                 }
                 (
-                    "0.0.2 Positive - expectation headers",
+                    "Versioned Positive - expectation headers",
                     v2_pos_prepared[fixture_index].original.clone(),
                 )
             }
@@ -530,7 +530,7 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
                     v2_neg_passed += 1;
                 }
                 (
-                    "0.0.2 Compile-Fail - expected EXXXX",
+                    "Versioned Compile-Fail - expected EXXXX",
                     v2_neg_prepared[fixture_index].original.clone(),
                 )
             }
@@ -550,8 +550,8 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
     println!("Total:          {passed} / {total} passed");
     println!("0.0.1 Positive:  {v1_pos_passed} / {v1_pos_total} passed");
     println!("0.0.1 Compile-F: {v1_neg_passed} / {v1_neg_total} passed");
-    println!("0.0.2 Positive:  {v2_pos_passed} / {v2_pos_total} passed");
-    println!("0.0.2 Compile-F: {v2_neg_passed} / {v2_neg_total} passed");
+    println!("Versioned Positive:  {v2_pos_passed} / {v2_pos_total} passed");
+    println!("Versioned Compile-F: {v2_neg_passed} / {v2_neg_total} passed");
     println!();
     if failures.is_empty() {
         println!("Remaining Failures by Category: none");
@@ -560,8 +560,8 @@ fn run_stage1(report: bool, positive_only: bool, jobs: Option<usize>) -> Result<
         for category in [
             "0.0.1 Positive - parse/sema/emit/run",
             "0.0.1 Compile-Fail - expected EXXXX",
-            "0.0.2 Positive - expectation headers",
-            "0.0.2 Compile-Fail - expected EXXXX",
+            "Versioned Positive - expectation headers",
+            "Versioned Compile-Fail - expected EXXXX",
         ] {
             println!("  [{category}]");
             let mut any = false;
@@ -786,7 +786,7 @@ fn run_v2_positive(kor1: &Path, root: &Path, fixture: &PreparedFixture) -> Resul
     }
     let Some(want_result) = expect_result else {
         return Err(format!(
-            "0.0.2+ positive {} has neither #expect_result nor #check_only",
+            "versioned positive {} has neither #expect_result nor #check_only",
             fixture.original.display()
         ));
     };
