@@ -68,10 +68,13 @@ import kir.capability {
 }
 import kir.drop {
     emitDropValue,
+    emitOwnedDropsFrom,
     emitOwnedFlagInitFalse,
     isLinearTyId,
+    isOwnedTyId,
     isPinnedTyId,
     needsDropTyId,
+    ownedPush,
     ownedStateJoinSnap,
     ownedStateRestorePrefix,
     ownedStateSnapshot
@@ -226,15 +229,36 @@ export func lowerIfNode(
     if isConst && nameSym != 0 {
         const inner = optInnerOf(m, opt.ty)
         const unwrapped = optionUnwrap(inout m, inout c, opt.v)
+        let payloadTy = TY_NONE
+        if opt.placeId != TY_NONE && opt.placeId.toUsize() < c.types.pool.nodes.len() {
+            const pn = c.types.pool.get(opt.placeId)
+            if pn.kind == .Option {
+                payloadTy = pn.inner
+            }
+        }
         if typeTagOf(m, inner) == KTY_PTR && isAggregateKir(m, pointeeOf(m, inner)) {
             const aggTy = pointeeOf(m, inner)
+            if payloadTy == TY_NONE {
+                payloadTy = semaTyOfKir(inout m, inout c, aggTy)
+            }
             const slot = allocKirSlot(inout m, inout c, nameSym, aggTy)
             copyAggregate(inout m, inout c, slotPtrFor(inout m, inout c, slot), unwrapped, aggTy)
             bindPush(inout c, nameSym, slot)
+            // A payload bound by `if const` is owned by the then-branch local:
+            // without this push it was allocated but never dropped.
+            if payloadTy != TY_NONE && isOwnedTyId(inout m, inout c, inout interner, payloadTy) {
+                ownedPush(inout m, inout c, slot, payloadTy)
+            }
         } else {
+            if payloadTy == TY_NONE {
+                payloadTy = semaTyOfKir(inout m, inout c, inner)
+            }
             const slot = allocKirSlot(inout m, inout c, nameSym, inner)
             slotStoreE(inout m, inout c, slot, valE(inner, unwrapped))
             bindPush(inout c, nameSym, slot)
+            if payloadTy != TY_NONE && isOwnedTyId(inout m, inout c, inout interner, payloadTy) {
+                ownedPush(inout m, inout c, slot, payloadTy)
+            }
         }
     }
     let t1 = badE()
@@ -282,6 +306,12 @@ export func lowerIfNode(
     const thenMayRet = c.flow.mayReturn
     const thenMayBrk = c.flow.mayBreak
     const thenMayCont = c.flow.mayContinue
+    // The `if const` payload dies at the end of the then-branch, not at
+    // function exit: drop it here and retire the entries before the join.
+    if c.owned.ownedCount > ownedBeforeThen {
+        emitOwnedDropsFrom(inout m, inout c, inout interner, ownedBeforeThen)
+        c.owned.ownedCount = ownedBeforeThen
+    }
     const snapThen = ownedStateSnapshot(inout c)
     setResults2(inout m, thenReg, thenV, c.flow.state)
     bindRestore(inout c, scope)
