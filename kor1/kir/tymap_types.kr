@@ -19,7 +19,7 @@ import kir.ctx_eval {
     enumIsTagged,
     isTupleTy
 }
-import kir.ctx { GEN_DEFAULT_MISSING, LCtx, NO_TY, NO_VAL }
+import kir.ctx { GEN_DEFAULT_MISSING, LCtx, NO_ITEM, NO_TY, NO_VAL }
 import kir.ctx_types {
     genDefaultArgOf,
     isAggregateKir,
@@ -27,16 +27,21 @@ import kir.ctx_types {
     pointeeOf,
     lambdaOf,
     lambdaSigOf,
-    typeTag
+    typeTag,
+    typeTagOf
 }
 import kir.ctx_lookup {
+    methodItemOf,
     optionDecl,
     scalarDecl,
+    semaFieldTypeAt,
     sliceDecl,
     sliceElemOf,
     sigResult,
+    thisOf,
     u32Of,
     u8Of,
+    valueType,
     voidOf
 }
 import kir.emit {
@@ -57,9 +62,11 @@ import kir.emit_inst {
 }
 import kir.emit_mem { callRet }
 import kir.emit_flow {
+    fieldPtr,
     internArray,
     internFnSig,
     internResult,
+    memLoad,
     pushAux,
     resultOk
 }
@@ -824,6 +831,258 @@ export func polyWrapNameSym(
     polyWrapTagDec(inout b, dm)
     polyWrapTagDec(inout b, cm)
     return interner.intern(b.asStr())
+}
+
+// Companion of polyOkWrapLambda for a forward-synthesized method item: the
+// concrete method lives on the forwarding field's type, so the adapter loads
+// the field from the owner receiver, casts it to the field's receiver pointer
+// and tail-calls the field method with the same interface signature.
+func polyCanonErrFor(c: LCtx, item: u32): bool {
+    if item == NO_ITEM || item.toUsize() >= c.module.items.len {
+        return false
+    }
+    const ety = c.module.items[item.toUsize()].errTy
+    if ety == TY_NONE || ety == TY_VOID {
+        return false
+    }
+    const n = c.types.pool.get(ety)
+    if n.kind == .TypeParam {
+        return true
+    }
+    return n.kind == .Enum && !enumIsTagged(c, n.data)
+}
+
+export func forwardWrapLambda(
+    inout m: KirModule,
+    inout c: LCtx,
+    inout interner: Interner,
+    concreteItem: u32,
+    ifaceItem: u32,
+    dm: u32,
+    cm: u32,
+    fieldIdx: u32
+): u32 uses { Alloc.Heap } {
+    if concreteItem.toUsize() >= c.module.items.len || ifaceItem.toUsize() >= c.module.items.len || dm.toUsize() >= c.module.items.len {
+        return NO_VAL
+    }
+    const cIt = c.module.items[concreteItem.toUsize()]
+    const dmIt = c.module.items[dm.toUsize()]
+    if fieldIdx.toUsize() >= cIt.fieldCount || cIt.fieldStart + fieldIdx.toUsize() >= c.module.sfields.len {
+        return NO_VAL
+    }
+    let nameBuf = StrBuf.new()
+    defer {
+        (move nameBuf).free()
+    }
+    nameBuf.pushStr("__fwd_wrap_")
+    nameBuf.pushStr(interner.resolve(cIt.nameSym))
+    nameBuf.pushByte(b'_')
+    nameBuf.pushStr(interner.resolve(c.module.items[ifaceItem.toUsize()].nameSym))
+    nameBuf.pushByte(b'_')
+    nameBuf.pushStr(interner.resolve(dmIt.nameSym))
+    polyWrapTagDec(inout nameBuf, concreteItem)
+    polyWrapTagDec(inout nameBuf, ifaceItem)
+    polyWrapTagDec(inout nameBuf, dm)
+    polyWrapTagDec(inout nameBuf, cm)
+    polyWrapTagDec(inout nameBuf, fieldIdx)
+    const nameSym = interner.intern(nameBuf.asStr())
+    for li in 0..m.lambdas.len() {
+        if m.lambdas.asSlice()[li].nameSym == nameSym {
+            return li.toU32()
+        }
+    }
+    const fieldSemaRaw = c.module.sfields[cIt.fieldStart + fieldIdx.toUsize()].tyId
+    const fieldSema = applySubst(inout c, fieldSemaRaw)
+    if fieldSema == TY_NONE || fieldSema.toUsize() >= c.types.pool.nodes.len() {
+        return NO_VAL
+    }
+    const fieldNode = c.types.pool.get(fieldSema)
+    if fieldNode.kind != .Aggregate && fieldNode.kind != .GenericApp {
+        return NO_VAL
+    }
+    const fieldMethod = methodItemOf(c, fieldNode.data, dmIt.nameSym)
+    if fieldMethod == NO_ITEM {
+        return NO_VAL
+    }
+    const fieldLam = lambdaOf(c, fieldMethod)
+    if fieldLam == NO_VAL {
+        return NO_VAL
+    }
+    const fieldSig = lambdaSigOf(inout m, fieldLam)
+    if fieldSig == NO_TY {
+        return NO_VAL
+    }
+    const ownerStruct = structTyOf(inout m, inout c, concreteItem)
+    if ownerStruct == NO_TY {
+        return NO_VAL
+    }
+    const retSema = applySubst(inout c, dmIt.retTy)
+    const shape = returnShape(c, retSema)
+    if shape != RS_VALUE && shape != RS_SRET && shape != RS_OPTION_SRET {
+        return NO_VAL
+    }
+    const errSema = applySubst(inout c, dmIt.errTy)
+    const canonErr = polyCanonErrFor(c, dm)
+    let errKir = NO_TY
+    if canonErr {
+        errKir = u8Of(c)
+    } else if errSema != TY_NONE && errSema != TY_VOID {
+        errKir = valueTyKir(inout m, inout c, errSema, 0)
+        if errKir == NO_TY {
+            return NO_VAL
+        }
+    }
+    let sretStruct = NO_TY
+    let retKir = NO_TY
+    if shape == RS_SRET {
+        const innerRet = valueTyKir(inout m, inout c, retSema, 0)
+        sretStruct = pointeeOf(m, innerRet)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retKir = voidOf(c)
+    } else if shape == RS_OPTION_SRET {
+        const innerRetTy = declInner(inout c, retSema)
+        const innerRet = valueTyKir(inout m, inout c, innerRetTy, 0)
+        sretStruct = pointeeOf(m, innerRet)
+        if sretStruct == NO_TY {
+            return NO_VAL
+        }
+        retKir = boolOf(c)
+    } else {
+        retKir = valueTyKir(inout m, inout c, retSema, 0)
+        if retKir == NO_TY {
+            return NO_VAL
+        }
+    }
+    if errKir != NO_TY {
+        retKir = internResult(inout m, retKir, errKir)
+    }
+    const thisTy = internPtr(inout m, ownerStruct, dmIt.recvMode != .In)
+    if thisTy == NO_TY || retKir == NO_TY {
+        return NO_VAL
+    }
+    let ps = SmallList<u32, 8>.new()
+    defer {
+        (move ps).free()
+    }
+    let vals = SmallList<u32, 8>.new()
+    defer {
+        (move vals).free()
+    }
+    let sretVal: u32 = NO_VAL
+    if sretStruct != NO_TY {
+        const spTy = internPtr(inout m, sretStruct, true)
+        sretVal = allocVal(inout m, spTy)
+        ps.pushSmall(spTy)
+        vals.pushSmall(sretVal)
+    }
+    const recvVal = allocVal(inout m, thisTy)
+    ps.pushSmall(thisTy)
+    vals.pushSmall(recvVal)
+    const pstart = dmIt.paramStart
+    const pcount = dmIt.paramCount
+    if pstart + pcount > c.module.sparams.len() {
+        return NO_VAL
+    }
+    for pi in 0..pcount {
+        const prm = c.module.sparams[pstart + pi]
+        const ptySub = applySubst(inout c, prm.tyId)
+        const pky = paramTyKir(inout m, inout c, ptySub, prm.mode)
+        if pky == NO_TY {
+            return NO_VAL
+        }
+        ps.pushSmall(pky)
+        vals.pushSmall(allocVal(inout m, pky))
+    }
+    ps.pushSmall(c.types.kState)
+    const stVal = allocVal(inout m, c.types.kState)
+    vals.pushSmall(stVal)
+    let rs = SmallList<u32, 8>.new()
+    defer {
+        (move rs).free()
+    }
+    rs.pushSmall(retKir)
+    rs.pushSmall(c.types.kState)
+    const sig = internFnSig(inout m, ps.asSlice(), rs.asSlice())
+    const savedState = c.flow.state
+    const root = beginRegion(inout m, inout c, vals.asSlice())
+    c.flow.state = stVal
+    const fp = fieldPtr(inout m, inout c, recvVal, fieldIdx, true)
+    if fp == NO_VAL {
+        endRegion(inout c)
+        c.flow.state = savedState
+        return NO_VAL
+    }
+    const fieldKirTy = semaFieldTypeAt(m, c, ownerStruct, fieldIdx)
+    if fieldKirTy == NO_TY {
+        endRegion(inout c)
+        c.flow.state = savedState
+        return NO_VAL
+    }
+    let fieldRecv = fp
+    let fieldRecvTy = valueType(m, fp)
+    if typeTagOf(m, fieldKirTy) == KTY_PTR {
+        fieldRecv = memLoad(inout m, inout c, fp, fieldKirTy)
+        fieldRecvTy = fieldKirTy
+    }
+    if fieldRecv == NO_VAL {
+        endRegion(inout c)
+        c.flow.state = savedState
+        return NO_VAL
+    }
+    const concreteThis = thisOf(c, fieldMethod)
+    if concreteThis != NO_TY && fieldRecvTy != concreteThis {
+        const casted = castPtr(inout m, inout c, fieldRecv, concreteThis)
+        if casted != NO_VAL {
+            fieldRecv = casted
+            fieldRecvTy = concreteThis
+        }
+    }
+    let cargs = SmallList<u32, 8>.new()
+    defer {
+        (move cargs).free()
+    }
+    if sretStruct != NO_TY {
+        cargs.pushSmall(sretVal)
+    }
+    cargs.pushSmall(fieldRecv)
+    const vOff: usize = if sretStruct != NO_TY {
+        2
+    } else {
+        1
+    }
+    for pi in 0..pcount {
+        cargs.pushSmall(vals.asSlice()[vOff + pi])
+    }
+    cargs.pushSmall(stVal)
+    const fieldRet = sigResult(inout m, fieldSig, 0)
+    const cn = callRet(inout m, inout c, fieldLam, cargs.asSlice(), fieldRet)
+    c.flow.state = valOf(inout m, cn, 1)
+    const outVal = if fieldRet == voidOf(c) {
+        c.types.voidVal
+    } else {
+        valOf(inout m, cn, 0)
+    }
+    let finalVal = outVal
+    if errKir != NO_TY && !canonErr {
+        // Non-canonical errors: the concrete method carries the same result
+        // type as the interface declaration.
+        finalVal = outVal
+    } else if errKir != NO_TY && canonErr {
+        // Canonical u8 error slots: wrap an infallible concrete return in ok.
+        if fieldRet == retKir {
+            finalVal = outVal
+        } else if fieldRet != NO_TY && typeTagOf(m, fieldRet) != KTY_RESULT {
+            finalVal = resultOk(inout m, inout c, outVal, retKir)
+        } else if shape == RS_VALUE && fieldRet == retKir {
+            finalVal = outVal
+        }
+    }
+    setResults2(inout m, root, finalVal, c.flow.state)
+    endRegion(inout c)
+    c.flow.state = savedState
+    return addLambda(inout m, nameSym, sig, root)
 }
 
 // Synthesizes an adapter lambda matching the canonical interface slot
