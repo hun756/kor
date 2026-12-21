@@ -158,139 +158,6 @@ export func sliceHasU32(vals: u32[], v: u32): bool {
     return false
 }
 
-func usesTargetsOf(prog: SemaProgram, ownerIdx: u32): List<u32> uses { Alloc.Heap } {
-    let result = List<u32>.new()
-    if ownerIdx.toUsize() >= prog.items.len() {
-        return move result
-    }
-    let modIdx = prog.items.asSlice()[ownerIdx.toUsize()].modIdx
-    let owners = prog.usesOwner.asSlice()
-    let syms = prog.usesTargetSym.asSlice()
-    for i in 0..owners.len {
-        if owners[i] == ownerIdx && i < syms.len {
-            let t = findTypeItem(prog, modIdx, syms[i])
-            if t != NONE_ITEM {
-                result.push(t)
-            }
-        }
-    }
-    return move result
-}
-
-export func c3Linearize(
-    prog: SemaProgram,
-    itemIdx: u32,
-    inout diags: List<SemaDiag>,
-    inout stack: List<u32>
-): List<u32> uses { Alloc.Heap } {
-    let result = List<u32>.new()
-    if sliceHasU32(stack.asSlice(), itemIdx) {
-        if itemIdx.toUsize() < prog.items.len() {
-            let it0 = prog.items.asSlice()[itemIdx.toUsize()]
-            diags.push(SemaDiag { msgSym: 0,
-                    kind: .CyclicDefinition,
-                    modSym: modSymOfItem(prog, it0),
-                    subjectSym: it0.nameSym,
-                    tokStart: it0.tokStart
-                    tokLen: 0,
-                })
-        }
-        return move result
-    }
-    stack.push(itemIdx)
-    let direct = usesTargetsOf(prog, itemIdx)
-    let seqs = List<u32>.new()
-    defer {
-        (move seqs).free()
-    }
-    let starts = List<u32>.new()
-    defer {
-        (move starts).free()
-    }
-    let counts = List<u32>.new()
-    defer {
-        (move counts).free()
-    }
-    let lens = List<u32>.new()
-    defer {
-        (move lens).free()
-    }
-    let dsl = direct.asSlice()
-    for di in 0..dsl.len {
-        let sub = c3Linearize(prog, dsl[di], inout diags, inout stack)
-        starts.push(seqs.len().toU32())
-        counts.push(sub.len().toU32())
-        lens.push(0)
-        let ssl = sub.asSlice()
-        for k in 0..ssl.len {
-            seqs.push(ssl[k])
-        }
-        (move sub).free()
-    }
-    if stack.len() > 0 {
-        stack.truncate(stack.len() - 1)
-    }
-    starts.push(seqs.len().toU32())
-    counts.push(dsl.len.toU32())
-    lens.push(0)
-    for k in 0..dsl.len {
-        seqs.push(dsl[k])
-    }
-    (move direct).free()
-    loop {
-        let allDone = true
-        for s in 0..lens.len() {
-            if lens.asSlice()[s] < counts.asSlice()[s] {
-                allDone = false
-            }
-        }
-        if allDone {
-            break
-        }
-        let candidate: u32 = NONE_ITEM
-        for s in 0..lens.len() {
-            if lens.asSlice()[s] >= counts.asSlice()[s] {
-                continue
-            }
-            let cand = seqs.asSlice()[(starts.asSlice()[s] + lens.asSlice()[s]).toUsize()]
-            let blocked = false
-            for s2 in 0..lens.len() {
-                let lo = (lens.asSlice()[s2] + 1).toUsize()
-                let hi = counts.asSlice()[s2].toUsize()
-                for p in lo..hi {
-                    if seqs.asSlice()[starts.asSlice()[s2].toUsize() + p] == cand {
-                        blocked = true
-                    }
-                }
-            }
-            if !blocked {
-                candidate = cand
-                break
-            }
-        }
-        if candidate == NONE_ITEM {
-            if itemIdx.toUsize() < prog.items.len() {
-                let it1 = prog.items.asSlice()[itemIdx.toUsize()]
-                diags.push(SemaDiag { msgSym: 0,
-                        kind: .ForwardPartialOverride,
-                        modSym: modSymOfItem(prog, it1),
-                        subjectSym: it1.nameSym,
-                        tokStart: it1.tokStart
-                        tokLen: 0,
-                    })
-            }
-            break
-        }
-        result.push(candidate)
-        for s in 0..lens.len() {
-            if lens.asSlice()[s] < counts.asSlice()[s] && seqs.asSlice()[(starts.asSlice()[s] + lens.asSlice()[s]).toUsize()] == candidate {
-                let _ = lens.set(s, lens.asSlice()[s] + 1)
-            }
-        }
-    }
-    return move result
-}
-
 // A type that declares it conforms to an interface must define every method
 // that interface requires.
 export func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
@@ -316,6 +183,15 @@ export func checkInterfaces(prog: SemaProgram, inout diags: List<SemaDiag>) uses
         }
         const tit = items[target.toUsize()]
         if tit.kind != HirItemKind.Interface {
+            if tit.kind == HirItemKind.Class || tit.kind == HirItemKind.LinearClass || tit.kind == HirItemKind.Struct || tit.kind == HirItemKind.ViewStruct || tit.kind == HirItemKind.SealedStruct {
+                diags.push(SemaDiag { msgSym: 0,
+                        kind: .InheritFromFinalClass,
+                        modSym: modSymOfItem(prog, oit),
+                        subjectSym: oit.nameSym,
+                        tokStart: oit.tokStart
+                        tokLen: 0,
+                    })
+            }
             continue
         }
         let missing = false
@@ -535,31 +411,14 @@ export func checkImportCycles(prog: SemaProgram, inout diags: List<SemaDiag>) us
 export func checkClassMods(prog: SemaProgram, inout diags: List<SemaDiag>) uses { Alloc.Heap } {
     for i in 0..prog.items.len() {
         let it = prog.items.asSlice()[i]
-        let mods = it.classMods
+        const mods = it.classMods
         let bad: bool = false
         if it.kind == HirItemKind.Class || it.kind == HirItemKind.LinearClass {
-            let inhCount: u32 = 0
-            if (mods & MOD_OPEN) != 0 {
-                inhCount += 1
-            }
-            if (mods & MOD_SEALED) != 0 {
-                inhCount += 1
-            }
-            if (mods & MOD_FINAL) != 0 {
-                inhCount += 1
-            }
-            if inhCount > 1 {
-                bad = true
-            }
-            if it.kind == HirItemKind.LinearClass && (mods & (MOD_OPEN | MOD_SEALED)) != 0 {
+            if (mods & (MOD_OPEN | MOD_SEALED | MOD_FINAL)) != 0 {
                 bad = true
             }
         } else if it.kind == HirItemKind.Struct || it.kind == HirItemKind.ViewStruct {
             if (mods & (MOD_PINNED | MOD_OPEN | MOD_SEALED | MOD_FINAL | MOD_THIN | MOD_ISOLATED)) != 0 {
-                bad = true
-            }
-        } else if it.kind == HirItemKind.SealedStruct {
-            if (mods & (MOD_PINNED | MOD_OPEN | MOD_FINAL | MOD_THIN | MOD_ISOLATED)) != 0 {
                 bad = true
             }
         }
