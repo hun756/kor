@@ -473,6 +473,8 @@ const KOR_TOKENS: &[(&str, &str)] = &[
     ("}", "RBrace"),
     ("[", "LBracket"),
     ("]", "RBracket"),
+    ("common", "Common"),
+    ("forward", "Forward"),
 ];
 
 fn token_variant(text: &str) -> String {
@@ -819,6 +821,21 @@ const KOR1_NODE_KINDS: &[&str] = &[
     "ConstraintExpr",
     "FnType",
     "ErrorUnion",
+    "PolyTypeRef",
+    "ThinTypeRef",
+    "LockStmt",
+    "LensExpr",
+    "LensAccessExpr",
+    "ScopeStmt",
+    "WithStmt",
+    "WithBinding",
+    "StaticDecl",
+    "EnumCommon",
+    "EnumVariantFields",
+    "ForwardClause",
+    "TupleTypeRef",
+    "TupleExpr",
+    "TupleFieldExpr",
 ];
 
 const KOR1_KEYWORDS: &[&str] = &[
@@ -826,6 +843,7 @@ const KOR1_KEYWORDS: &[&str] = &[
     "break",
     "catch",
     "class",
+    "common",
     "const",
     "continue",
     "defer",
@@ -837,6 +855,7 @@ const KOR1_KEYWORDS: &[&str] = &[
     "extern",
     "false",
     "for",
+    "forward",
     "func",
     "guard",
     "if",
