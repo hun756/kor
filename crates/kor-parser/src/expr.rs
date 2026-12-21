@@ -149,7 +149,6 @@ impl Parser<'_> {
             }
             SyntaxKind::IntNumber
             | SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::ByteLit
             | SyntaxKind::True
@@ -435,7 +434,6 @@ impl Parser<'_> {
                 self.finish_range_or_literal(checkpoint);
             }
             SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::True
             | SyntaxKind::False
@@ -735,11 +733,28 @@ fn continues_after_newline(kind: SyntaxKind, newline_before: bool) -> bool {
             | SyntaxKind::Minus
             | SyntaxKind::Star
             | SyntaxKind::Slash
+            | SyntaxKind::Percent
             | SyntaxKind::PlusPercent
+            | SyntaxKind::MinusPercent
+            | SyntaxKind::StarPercent
             | SyntaxKind::PlusPipe
+            | SyntaxKind::MinusPipe
+            | SyntaxKind::StarPipe
             | SyntaxKind::PlusQuestion
+            | SyntaxKind::MinusQuestion
+            | SyntaxKind::StarQuestion
+            | SyntaxKind::SlashQuestion
+            | SyntaxKind::Amp
+            | SyntaxKind::Pipe
+            | SyntaxKind::Caret
+            | SyntaxKind::Shl
+            | SyntaxKind::Shr
             | SyntaxKind::EqEq
             | SyntaxKind::BangEq
+            | SyntaxKind::Lt
+            | SyntaxKind::LtEq
+            | SyntaxKind::Gt
+            | SyntaxKind::GtEq
             | SyntaxKind::Catch
     )
 }
@@ -750,7 +765,6 @@ pub(super) fn can_start_expression(kind: SyntaxKind) -> bool {
         SyntaxKind::Ident
             | SyntaxKind::IntNumber
             | SyntaxKind::FloatNumber
-            | SyntaxKind::DecNumber
             | SyntaxKind::String
             | SyntaxKind::ByteLit
             | SyntaxKind::True

@@ -303,6 +303,7 @@ pub struct HirFunc {
     pub ret_ty: Option<TypeRefSummary>,
     pub effects: crate::item::EffectRowSummary,
     pub is_raw: bool,
+    pub is_destroy: bool,
     pub visibility: Visibility,
     pub profiles: ProfileSet,
     pub owner_type: Option<SymId>,
@@ -320,6 +321,7 @@ pub struct HirTypeDecl {
     pub conforms_to: Vec<Vec<SymId>>,
     pub fields: Vec<HirFieldDecl>,
     pub methods: Vec<HirFuncId>,
+    pub destroy: Option<HirFuncId>,
     pub span: TextSpan,
 }
 

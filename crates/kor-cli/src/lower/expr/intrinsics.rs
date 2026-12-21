@@ -161,7 +161,7 @@ fn lower_ptr_add_intrinsic(
         return Err(LowerError::new("ptrAdd expects a pointer and an index"));
     };
     let (element, mutable) = match lowerer.expr_ty(*pointer_expr) {
-        MonoTy::Ptr { inner, mutable } => (*inner, mutable),
+        MonoTy::Ptr { inner, mutable, .. } => (*inner, mutable),
         _ => return Err(LowerError::new("ptrAdd pointer type is not a pointer")),
     };
     let pointer = lower_expr(lowerer, *pointer_expr)?;

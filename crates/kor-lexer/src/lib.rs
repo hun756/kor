@@ -134,7 +134,14 @@ fn offset_u32(offset: usize) -> u32 {
 }
 
 fn classify_word(text: &str) -> SyntaxKind {
-    SyntaxKind::from_token_text(text).unwrap_or(SyntaxKind::Ident)
+    match SyntaxKind::from_token_text(text) {
+        // `destroy` and `pure` are contextual: they keep working as ordinary
+        // identifiers (e.g. an explicit `move func destroy()`) and are only
+        // treated as modifiers by the parser in the matching positions.
+        Some(SyntaxKind::Destroy | SyntaxKind::Pure) => SyntaxKind::Ident,
+        Some(kind) => kind,
+        None => SyntaxKind::Ident,
+    }
 }
 
 fn classify_comment(text: &str) -> SyntaxKind {
@@ -461,7 +468,6 @@ fn scan_number(text: &str) -> NumberScan {
         character.is_ascii_digit() || character == '_'
     });
     let mut has_float = false;
-    let mut has_decimal = false;
 
     if length < text.len()
         && text.as_bytes()[length] == b'.'
@@ -475,7 +481,6 @@ fn scan_number(text: &str) -> NumberScan {
             character.is_ascii_digit() || character == '_'
         });
         has_float = true;
-        has_decimal = true;
     }
 
     if text
@@ -510,16 +515,13 @@ fn scan_number(text: &str) -> NumberScan {
     });
     let suffix = &text[suffix_start..length];
     has_float |= matches!(suffix, "f16" | "bf16" | "f32" | "f64");
-    has_decimal |= suffix == "d";
-    let valid = if has_float || has_decimal {
-        suffix.is_empty() || matches!(suffix, "f16" | "bf16" | "f32" | "f64" | "d")
+    let valid = if has_float {
+        suffix.is_empty() || matches!(suffix, "f16" | "bf16" | "f32" | "f64")
     } else {
         suffix.is_empty() || INT_SUFFIXES.contains(&suffix)
     };
     let kind = if !valid {
         SyntaxKind::ErrorToken
-    } else if has_decimal {
-        SyntaxKind::DecNumber
     } else if has_float {
         SyntaxKind::FloatNumber
     } else {
@@ -690,12 +692,13 @@ mod tests {
     #[test]
     fn lexes_numeric_forms_without_consuming_field_or_range_dots() {
         assert_eq!(
-            significant_kinds("0xFF 0b1010 0o755 99.95d 10.ms 1e3 2f32 3i64"),
+            significant_kinds("0xFF 0b1010 0o755 99.95 99.95d 10.ms 1e3 2f32 3i64"),
             vec![
                 SyntaxKind::IntNumber,
                 SyntaxKind::IntNumber,
                 SyntaxKind::IntNumber,
-                SyntaxKind::DecNumber,
+                SyntaxKind::FloatNumber,
+                SyntaxKind::ErrorToken,
                 SyntaxKind::IntNumber,
                 SyntaxKind::Dot,
                 SyntaxKind::Ident,

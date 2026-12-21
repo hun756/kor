@@ -135,6 +135,10 @@ impl HirLowerer<'_> {
                 .type_suffixs()
                 .find_map(|suffix| suffix.ptr_suffix())
                 .is_none_or(|suffix| suffix.ro().is_none()),
+            pointer_many: ty
+                .type_suffixs()
+                .find_map(|suffix| suffix.ptr_suffix())
+                .is_some_and(|suffix| suffix.l_bracket().is_some()),
             optional: ty
                 .type_suffixs()
                 .any(|suffix| suffix.opt_suffix().is_some()),
@@ -170,6 +174,7 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             type_args: Vec::new(),
             pointer: false,
             pointer_mutable: true,
+            pointer_many: false,
             optional: false,
             slice: None,
             array_len: None,
@@ -203,6 +208,10 @@ pub(super) fn type_ref_summary(ty: Option<&ast::TypeRef>) -> TypeRefSummary {
             .type_suffixs()
             .find_map(|suffix| suffix.ptr_suffix())
             .is_none_or(|suffix| suffix.ro().is_none()),
+        pointer_many: ty
+            .type_suffixs()
+            .find_map(|suffix| suffix.ptr_suffix())
+            .is_some_and(|suffix| suffix.l_bracket().is_some()),
         optional: ty
             .type_suffixs()
             .any(|suffix| suffix.opt_suffix().is_some()),

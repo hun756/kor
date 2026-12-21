@@ -99,9 +99,14 @@ pub fn substitute_ty(ty: &Ty, args: &[GenericArgVal]) -> Ty {
                 .map(|arg| substitute_generic_arg(arg, args))
                 .collect(),
         },
-        Ty::Ptr { inner, mutable } => Ty::Ptr {
+        Ty::Ptr {
+            inner,
+            mutable,
+            many,
+        } => Ty::Ptr {
             inner: Box::new(substitute_ty(inner, args)),
             mutable: *mutable,
+            many: *many,
         },
         Ty::Option(inner) => Ty::Option(Box::new(substitute_ty(inner, args))),
         Ty::Array { elem, len } => Ty::Array {
@@ -236,6 +241,7 @@ pub enum Ty {
     Ptr {
         inner: Box<Ty>,
         mutable: bool,
+        many: bool,
     },
     Option(Box<Ty>),
     Array {

@@ -427,9 +427,12 @@ pub(super) fn place_mutability(lowerer: &Lowerer<'_>, expr: HirExprId) -> bool {
         Some(
             HirExprKind::FieldAccess { base, .. }
             | HirExprKind::Inout(base)
-            | HirExprKind::Move(base)
-            | HirExprKind::Deref(base),
+            | HirExprKind::Move(base),
         ) => place_mutability(lowerer, *base),
+        Some(HirExprKind::Deref(base)) => match lowerer.expr_ty(*base) {
+            MonoTy::Ptr { mutable, .. } => mutable,
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -502,6 +505,11 @@ pub(crate) fn lower_place_ptr(
         }
         HirExprKind::FieldAccess { base, field } => lower_field_ptr(lowerer, base, field),
         HirExprKind::Index { base, index } => lower_index_ptr(lowerer, base, index),
+        HirExprKind::Deref(inner) => {
+            let pointer = lower_expr(lowerer, inner)?;
+            let pointee = lowerer.expr_ty(expr);
+            Ok((pointer, pointee))
+        }
         HirExprKind::Inout(inner) | HirExprKind::Move(inner) => lower_place_ptr(lowerer, inner),
         _ => Err(LowerError::new(format!(
             "expression is not an addressable place: {:?} in `{}`",
@@ -544,6 +552,13 @@ pub(crate) fn lower_local_ref(
             resolve(lowerer.interner, name)
         ))
     })?;
+    if let Some(option) = &slot.option
+        && !matches!(ty, MonoTy::Option(_))
+    {
+        // The checker narrowed an optional local (e.g. after `if p == null`
+        // diverged); read the payload slot directly.
+        return load(lowerer, option.val_ptr, option.inner_ty.clone());
+    }
     if slot.aggregate {
         Ok(slot.ptr)
     } else {
@@ -633,6 +648,11 @@ pub(crate) fn lower_deref(
     ty: &MonoTy,
 ) -> Result<KirValId, LowerError> {
     let pointer = lower_expr(lowerer, base)?;
+    if monoty_is_aggregate_like(lowerer.arena, ty) || matches!(ty, MonoTy::Array { .. }) {
+        // Aggregates and arrays are represented as pointers to inline storage:
+        // dereferencing yields the original place pointer.
+        return Ok(pointer);
+    }
     let result_ty = mono_kir(lowerer, ty)?;
     let results = lowerer
         .builder
@@ -649,4 +669,33 @@ pub(crate) fn lower_deref(
         .first()
         .copied()
         .ok_or_else(|| LowerError::new("dereference produced no value"))
+}
+
+/// Reads the pointee at `pointer`, copying aggregate-like values into a fresh
+/// stack slot so the result can own its storage (`ptrRead` / `readMove`).
+pub(crate) fn read_pointee(
+    lowerer: &mut Lowerer<'_>,
+    pointer: KirValId,
+    value_ty: &MonoTy,
+) -> Result<KirValId, LowerError> {
+    if monoty_is_aggregate_like(lowerer.arena, value_ty) {
+        let inline_ty = crate::lower::types::kir_inline_aggregate_from_mono(
+            &mut lowerer.builder,
+            lowerer.arena,
+            lowerer.mono,
+            value_ty,
+        )?;
+        let dest_ptr_ty = lowerer.builder.ty(KirType::Ptr {
+            pointee: inline_ty,
+            mutable: true,
+        });
+        let dest = lowerer
+            .builder
+            .emit_op(KirOp::StackSlot { elem_ty: inline_ty }, vec![dest_ptr_ty])
+            .map_err(build_error)?[0];
+        copy_aggregate(lowerer, dest, pointer, value_ty, true, true)?;
+        Ok(dest)
+    } else {
+        load(lowerer, pointer, value_ty.clone())
+    }
 }

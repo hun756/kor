@@ -76,8 +76,109 @@ impl Checker<'_> {
             return ty;
         }
         let lhs_ty = self.check_expr(lhs, None, locals);
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub) && matches!(lhs_ty, Ty::Ptr { .. }) {
+            return self.check_pointer_arith(lhs_ty, rhs, span, locals);
+        }
         let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
         self.check_mixed_operands(op, lhs_ty, rhs_ty, rhs, span)
+    }
+
+    fn check_pointer_arith(
+        &mut self,
+        lhs_ty: Ty,
+        rhs: HirExprId,
+        span: TextSpan,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let Ty::Ptr {
+            inner,
+            mutable,
+            many,
+        } = lhs_ty
+        else {
+            return Ty::Error;
+        };
+        let rhs_ty = self.check_expr(rhs, Some(Ty::Usize), locals);
+        self.require_type(rhs_ty, Ty::Usize, rhs);
+        if !many {
+            self.error(
+                DiagCode::InvalidPointerOp,
+                span,
+                "pointer arithmetic requires a multi-element pointer `T[*]`; `T*` is a single-element pointer",
+            );
+            return Ty::Error;
+        }
+        if !self.in_raw_context {
+            self.error(
+                DiagCode::RawOperationRequiresRawContext,
+                span,
+                "pointer arithmetic is only available inside a raw context",
+            );
+            return Ty::Error;
+        }
+        Ty::Ptr {
+            inner,
+            mutable,
+            many: true,
+        }
+    }
+
+    /// True when the assignment target goes through a raw pointer dereference.
+    fn is_pointer_deref_place(&self, expr: HirExprId) -> bool {
+        match self.hir.exprs.get(expr).map(|node| &node.kind) {
+            Some(HirExprKind::Deref(_)) => true,
+            Some(HirExprKind::FieldAccess { base, .. }) => self.is_pointer_deref_place(*base),
+            _ => false,
+        }
+    }
+
+    fn stored_expr_ty(&self, expr: HirExprId) -> Option<&Ty> {
+        self.typed_exprs.get(expr.into_usize())
+    }
+
+    fn pointer_index_place(&self, expr: HirExprId) -> bool {
+        let Some(HirExprKind::Index { base, .. }) = self.hir.exprs.get(expr).map(|node| &node.kind)
+        else {
+            return false;
+        };
+        matches!(self.stored_expr_ty(*base), Some(Ty::Ptr { .. }))
+    }
+
+    /// Rejects writes through read-only pointers. Mutability of the pointer
+    /// value governs pointee writes, not mutability of the binding holding it.
+    fn pointer_write_violation(&mut self, expr: HirExprId, span: TextSpan) -> bool {
+        match self.hir.exprs.get(expr).map(|node| node.kind.clone()) {
+            Some(HirExprKind::Deref(base)) => {
+                if matches!(
+                    self.stored_expr_ty(base),
+                    Some(Ty::Ptr { mutable: false, .. })
+                ) {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "cannot write through a read-only pointer",
+                    );
+                    return true;
+                }
+                false
+            }
+            Some(HirExprKind::Index { base, .. }) => {
+                if matches!(
+                    self.stored_expr_ty(base),
+                    Some(Ty::Ptr { mutable: false, .. })
+                ) {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "cannot write through a read-only pointer",
+                    );
+                    return true;
+                }
+                false
+            }
+            Some(HirExprKind::FieldAccess { base, .. }) => self.pointer_write_violation(base, span),
+            _ => false,
+        }
     }
 
     /// Plain and arithmetic compound assignment; the target must be a place.
@@ -99,11 +200,26 @@ impl Checker<'_> {
         ) {
             return None;
         }
-        if matches!(
+        let index_place = matches!(
             self.hir.exprs.get(lhs).map(|expr| &expr.kind),
             Some(HirExprKind::Index { .. })
-        ) {
+        );
+        if index_place {
             let _ = self.check_expr(lhs, None, locals);
+        }
+        let pointer_place = self.is_pointer_deref_place(lhs) || self.pointer_index_place(lhs);
+        if pointer_place {
+            let lhs_ty = if self.is_pointer_deref_place(lhs) {
+                self.check_expr(lhs, None, locals)
+            } else {
+                self.stored_expr_ty(lhs).cloned().unwrap_or(Ty::Error)
+            };
+            if self.pointer_write_violation(lhs, span) {
+                return Some(Ty::Void);
+            }
+            let rhs_ty = self.check_expr(rhs, Some(lhs_ty.clone()), locals);
+            self.require_type(rhs_ty, lhs_ty, rhs);
+            return Some(Ty::Void);
         }
         let lhs_ty = self.check_assignment_target(lhs, locals);
         if op == BinaryOp::Assign {

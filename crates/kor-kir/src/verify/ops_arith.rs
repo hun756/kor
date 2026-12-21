@@ -98,8 +98,9 @@ pub(super) fn int_cast(ctx: &mut NodeCheckCtx<'_>, val: KirValId, dst_ty: KirTyp
         ctx.fail("unknown IntCast destination type");
         return;
     };
-    if !is_integer_kir_type(src_ty) || !is_integer_kir_type(dst) {
-        ctx.fail("IntCast requires integer source and destination types");
+    let castable = |ty: &KirType| is_integer_kir_type(ty) || matches!(ty, KirType::Ptr { .. });
+    if !castable(src_ty) || !castable(dst) {
+        ctx.fail("IntCast requires integer or pointer source and destination types");
     }
     if !ctx.result_matches_kind(|ty| omega.types.get(dst_ty) == Some(ty)) {
         ctx.fail("IntCast result type mismatch");

@@ -63,6 +63,17 @@ impl Parser<'_> {
         }
     }
 
+    /// Emits the current token under a contextual keyword kind while keeping
+    /// its source text intact (lossless CST).
+    fn bump_as(&mut self, kind: SyntaxKind) {
+        let token = &self.tokens[self.position];
+        if token.kind != SyntaxKind::Eof {
+            let text = token.text;
+            self.builder.token(kind.into(), text);
+            self.position += 1;
+        }
+    }
+
     fn consume_trivia(&mut self) {
         while self.peek().is_trivia() {
             self.bump();
@@ -97,6 +108,25 @@ impl Parser<'_> {
         } else {
             self.error_here(DiagCode::UnexpectedToken, format!("expected `{kind:?}`"));
             self.builder.token(SyntaxKind::Missing.into(), "");
+        }
+    }
+
+    /// Consumes an identifier used as a field or parameter name, rejecting
+    /// the reserved contract keywords from RFC-0002 with a clear diagnostic.
+    fn expect_member_name(&mut self, role: &str) {
+        const RESERVED_NAMES: &[&str] = &[
+            "raw", "move", "in", "inout", "pure", "uses", "forbids", "with", "try",
+        ];
+        self.consume_trivia();
+        if RESERVED_NAMES.contains(&self.current().text) {
+            let name = self.current().text;
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                format!("`{name}` is reserved and cannot be used as a {role} name"),
+            );
+            self.bump();
+        } else {
+            self.expect(SyntaxKind::Ident);
         }
     }
 

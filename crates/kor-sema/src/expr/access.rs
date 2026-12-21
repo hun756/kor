@@ -40,6 +40,11 @@ impl Checker<'_> {
                     Ty::Error
                 }
                 Some(local) => {
+                    if self.defer_depth > 0
+                        && (self.is_linear_ty(&local.ty) || self.is_move_only_ty(&local.ty))
+                    {
+                        self.defer_referenced.insert(name);
+                    }
                     if let Some(crate::ownership::SliceProvenance::Local(owners)) =
                         &local.provenance
                     {
@@ -112,7 +117,33 @@ impl Checker<'_> {
     ) -> Ty {
         let base_ty = self.check_expr(base, None, locals);
         match base_ty {
-            Ty::Ptr { inner, .. } => *inner,
+            Ty::Ptr { inner, many, .. } => {
+                if many {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "`p.*` requires a single-element pointer `T*`; use `p[i]` for `T[*]`",
+                    );
+                    return Ty::Error;
+                }
+                if !self.is_trivial_ty(&inner) {
+                    self.error(
+                        DiagCode::CapabilityMismatch,
+                        span,
+                        "`p.*` requires a Trivial pointee type; use `readMove`/`writeInit`/`dropInPlace` for non-Trivial values",
+                    );
+                    return Ty::Error;
+                }
+                *inner
+            }
+            Ty::Option(inner) if matches!(inner.as_ref(), Ty::Ptr { .. }) => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "cannot dereference a nullable pointer without narrowing it first",
+                );
+                Ty::Error
+            }
             Ty::Error => Ty::Error,
             _ => {
                 self.error(
@@ -162,6 +193,16 @@ impl Checker<'_> {
             );
             return Ty::Error;
         }
+        if matches!(base_ty, Ty::Ptr { .. })
+            || matches!(&base_ty, Ty::Option(inner) if matches!(inner.as_ref(), Ty::Ptr { .. }))
+        {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "implicit field access on a raw pointer is forbidden; dereference with `p.*.field`",
+            );
+            return Ty::Error;
+        }
         if let Ty::GenericApp { base, args } = &base_ty {
             let Some(info) = self.types.get(*base).cloned() else {
                 return Ty::Error;
@@ -196,6 +237,7 @@ impl Checker<'_> {
             return Ty::Ptr {
                 inner: elem.clone(),
                 mutable: *mutable,
+                many: false,
             };
         }
         if self.resolve(field) == "value" {
@@ -270,6 +312,41 @@ impl Checker<'_> {
         let index_ty = self.check_expr(index, Some(Ty::Usize), locals);
         self.require_type(index_ty, Ty::Usize, index);
         match base_ty {
+            Ty::Ptr { inner, many, .. } => {
+                if !many {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "indexing requires a multi-element pointer `T[*]`; `T*` is a single-element pointer",
+                    );
+                    return Ty::Error;
+                }
+                if !self.in_raw_context {
+                    self.error(
+                        DiagCode::RawOperationRequiresRawContext,
+                        span,
+                        "pointer indexing is only available inside a raw context",
+                    );
+                    return Ty::Error;
+                }
+                if !self.is_trivial_ty(&inner) {
+                    self.error(
+                        DiagCode::CapabilityMismatch,
+                        span,
+                        "pointer indexing requires a Trivial element type; use `readMove`/`writeInit`/`dropInPlace` for non-Trivial values",
+                    );
+                    return Ty::Error;
+                }
+                *inner
+            }
+            Ty::Option(inner) if matches!(inner.as_ref(), Ty::Ptr { .. }) => {
+                self.error(
+                    DiagCode::TypeMismatch,
+                    span,
+                    "cannot index a nullable pointer without narrowing it first",
+                );
+                Ty::Error
+            }
             Ty::Array { elem, len } => {
                 if let (Some(constant), crate::ty::ArrayLen::Concrete(concrete)) =
                     (self.const_index(index), len)

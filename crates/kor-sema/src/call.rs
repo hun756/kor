@@ -165,6 +165,7 @@ impl Checker<'_> {
                 Some(Ty::Ptr {
                     inner: Box::new(inner),
                     mutable: true,
+                    many: false,
                 })
             }
             "ptrIsNull" => {
@@ -183,7 +184,7 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { mutable, .. } = pointer else {
+                let Ty::Ptr { mutable, many, .. } = pointer else {
                     return Some(Ty::Error);
                 };
                 self.instantiated_calls
@@ -191,6 +192,7 @@ impl Checker<'_> {
                 Some(Ty::Ptr {
                     inner: Box::new(target),
                     mutable,
+                    many,
                 })
             }
             "ptrAdd" => {
@@ -198,7 +200,12 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { inner, mutable } = pointer else {
+                let Ty::Ptr {
+                    inner,
+                    mutable,
+                    many,
+                } = pointer
+                else {
                     return Some(Ty::Error);
                 };
                 let Some(index) = args.get(1) else {
@@ -207,7 +214,11 @@ impl Checker<'_> {
                 };
                 let actual = self.check_expr(*index, Some(Ty::Usize), locals);
                 self.require_type(actual, Ty::Usize, *index);
-                Some(Ty::Ptr { inner, mutable })
+                Some(Ty::Ptr {
+                    inner,
+                    mutable,
+                    many,
+                })
             }
             "ptrSlice" => {
                 self.require_raw_context(span, &name);
@@ -260,7 +271,7 @@ impl Checker<'_> {
                 let Some(pointer) = self.single_pointer_arg(args, span, &name, locals) else {
                     return Some(Ty::Error);
                 };
-                let Ty::Ptr { inner, mutable } = pointer else {
+                let Ty::Ptr { inner, mutable, .. } = pointer else {
                     return Some(Ty::Error);
                 };
                 if !mutable {
@@ -362,6 +373,10 @@ impl Checker<'_> {
             Some(HirExprKind::Move(inner)) => *inner,
             _ => receiver,
         };
+        let method_name = self.resolve(method);
+        if method_name == "fromAddr" && self.is_ptr_module_receiver(target, locals) {
+            return self.check_from_addr_method(site, locals);
+        }
         if self.resolve(method) == "truncToI32" {
             let receiver_ty = self.check_expr(target, None, locals);
             if receiver_ty == Ty::Error {
@@ -453,6 +468,12 @@ impl Checker<'_> {
         }
 
         let receiver_ty = self.check_expr(target, None, locals);
+        if matches!(receiver_ty, Ty::Ptr { .. })
+            && let Some(ty) =
+                self.check_pointer_method(target, &method_name, &receiver_ty, site, locals)
+        {
+            return ty;
+        }
         if let Ty::TypeParam { bounds, .. } = &receiver_ty {
             let bounds = bounds.clone();
             for bound in &bounds {
@@ -565,6 +586,269 @@ impl Checker<'_> {
         }
         self.check_signature(&info, site, locals);
         info.ret
+    }
+
+    fn is_ptr_module_receiver(
+        &self,
+        target: HirExprId,
+        locals: &BTreeMap<SymId, LocalInfo>,
+    ) -> bool {
+        matches!(
+            self.hir.exprs.get(target).map(|expr| &expr.kind),
+            Some(HirExprKind::LocalRef(name))
+                if self.resolve(*name) == "ptr" && !locals.contains_key(name)
+        )
+    }
+
+    fn simple_local_root(&self, target: HirExprId) -> Option<SymId> {
+        let path = self.place_path(target)?;
+        path.segments.is_empty().then_some(path.root)
+    }
+
+    fn check_from_addr_method(
+        &mut self,
+        site: &CallSite<'_>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Ty {
+        let span = site.span;
+        self.require_raw_context(span, "ptr.fromAddr");
+        let Some(target) = self.intrinsic_type_arg(site.type_args, span) else {
+            return Ty::Error;
+        };
+        if site.args.len() != 1 {
+            self.error(
+                DiagCode::TypeMismatch,
+                span,
+                "ptr.fromAddr expects one address argument",
+            );
+            return Ty::Error;
+        }
+        let actual = self.check_expr(site.args[0], Some(Ty::Usize), locals);
+        self.require_type(actual, Ty::Usize, site.args[0]);
+        self.instantiated_calls
+            .insert(site.expr_id, vec![GenericArgVal::Ty(target.clone())]);
+        Ty::Option(Box::new(Ty::Ptr {
+            inner: Box::new(target),
+            mutable: true,
+            many: false,
+        }))
+    }
+
+    fn check_pointer_len_arg(
+        &mut self,
+        site: &CallSite<'_>,
+        method: &str,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> bool {
+        let Some(length) = site.args.first() else {
+            self.error(
+                DiagCode::TypeMismatch,
+                site.span,
+                format!("{method} expects a length argument"),
+            );
+            return false;
+        };
+        let actual = self.check_expr(*length, Some(Ty::Usize), locals);
+        self.require_type(actual, Ty::Usize, *length);
+        site.args.len() == 1
+    }
+
+    fn check_pointer_method(
+        &mut self,
+        target: HirExprId,
+        method: &str,
+        receiver_ty: &Ty,
+        site: &CallSite<'_>,
+        locals: &mut BTreeMap<SymId, LocalInfo>,
+    ) -> Option<Ty> {
+        let span = site.span;
+        let Ty::Ptr {
+            inner,
+            mutable,
+            many,
+        } = receiver_ty.clone()
+        else {
+            return None;
+        };
+        let inner = *inner;
+        match method {
+            "addr" => {
+                if !site.args.is_empty() {
+                    self.error(DiagCode::TypeMismatch, span, "addr expects no arguments");
+                }
+                Some(Ty::Usize)
+            }
+            "withAddr" => {
+                if !self.check_pointer_len_arg(site, "withAddr", locals) {
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Option(Box::new(Ty::Ptr {
+                    inner: Box::new(inner),
+                    mutable,
+                    many,
+                })))
+            }
+            "wrappingAdd" => {
+                if !self.check_pointer_len_arg(site, "wrappingAdd", locals) {
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Option(Box::new(Ty::Ptr {
+                    inner: Box::new(inner),
+                    mutable,
+                    many: true,
+                })))
+            }
+            "writeInit" => {
+                self.require_raw_context(span, "writeInit");
+                if !mutable {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "writeInit requires a mutable pointer",
+                    );
+                    return Some(Ty::Error);
+                }
+                let Some(arg) = site.args.first() else {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "writeInit expects a value argument",
+                    );
+                    return Some(Ty::Error);
+                };
+                let is_move = matches!(
+                    self.hir.exprs.get(*arg).map(|expr| &expr.kind),
+                    Some(HirExprKind::Move(_))
+                );
+                if !is_move && self.is_move_only_ty(&inner) {
+                    self.error(
+                        DiagCode::ImplicitCopyOfMoveOnly,
+                        span,
+                        "writeInit requires an explicit move for a move-only value",
+                    );
+                }
+                let actual = self.check_expr(*arg, Some(inner.clone()), locals);
+                self.require_type(actual, inner, *arg);
+                if let Some(root) = self.simple_local_root(target) {
+                    self.pointer_consumed.remove(&root);
+                }
+                Some(Ty::Void)
+            }
+            "readMove" => {
+                self.require_raw_context(span, "readMove");
+                if !mutable {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "readMove requires a mutable pointer",
+                    );
+                    return Some(Ty::Error);
+                }
+                if !site.args.is_empty() {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "readMove expects no arguments",
+                    );
+                }
+                if let Some(root) = self.simple_local_root(target)
+                    && !self.pointer_consumed.insert(root)
+                {
+                    self.error(
+                        DiagCode::UseAfterMove,
+                        span,
+                        "value behind pointer was already moved or dropped",
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(inner)
+            }
+            "dropInPlace" => {
+                self.require_raw_context(span, "dropInPlace");
+                if !mutable {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "dropInPlace requires a mutable pointer",
+                    );
+                    return Some(Ty::Error);
+                }
+                if !site.args.is_empty() {
+                    self.error(
+                        DiagCode::TypeMismatch,
+                        span,
+                        "dropInPlace expects no arguments",
+                    );
+                }
+                if let Some(root) = self.simple_local_root(target)
+                    && !self.pointer_consumed.insert(root)
+                {
+                    self.error(
+                        DiagCode::UseAfterMove,
+                        span,
+                        "value behind pointer was already moved or dropped",
+                    );
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Void)
+            }
+            "cast" => {
+                self.require_raw_context(span, "cast");
+                let Some(target_ty) = self.intrinsic_type_arg(site.type_args, span) else {
+                    return Some(Ty::Error);
+                };
+                if !site.args.is_empty() {
+                    self.error(DiagCode::TypeMismatch, span, "cast expects no arguments");
+                }
+                self.instantiated_calls
+                    .insert(site.expr_id, vec![GenericArgVal::Ty(target_ty.clone())]);
+                Some(Ty::Ptr {
+                    inner: Box::new(target_ty),
+                    mutable,
+                    many,
+                })
+            }
+            "castMut" => {
+                self.require_raw_context(span, "castMut");
+                if !site.args.is_empty() {
+                    self.error(DiagCode::TypeMismatch, span, "castMut expects no arguments");
+                }
+                Some(Ty::Ptr {
+                    inner: Box::new(inner),
+                    mutable: true,
+                    many,
+                })
+            }
+            "asSlice" => {
+                self.require_raw_context(span, "asSlice");
+                if !self.check_pointer_len_arg(site, "asSlice", locals) {
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Slice {
+                    elem: Box::new(inner),
+                    mutable: false,
+                })
+            }
+            "asMutSlice" => {
+                self.require_raw_context(span, "asMutSlice");
+                if !(mutable && many) {
+                    self.error(
+                        DiagCode::InvalidPointerOp,
+                        span,
+                        "asMutSlice requires a writable multi-element pointer `T[*]`",
+                    );
+                    return Some(Ty::Error);
+                }
+                if !self.check_pointer_len_arg(site, "asMutSlice", locals) {
+                    return Some(Ty::Error);
+                }
+                Some(Ty::Slice {
+                    elem: Box::new(inner),
+                    mutable: true,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn check_receiver_mode(
@@ -836,7 +1120,31 @@ impl Checker<'_> {
         if !info.error_effects.is_empty() {
             self.observed_errors
                 .extend(info.error_effects.iter().copied());
-            if self.catch_depth == 0 {
+        }
+        if self.in_destroy_contract {
+            let error_violation = !info.error_effects.is_empty() && self.catch_depth == 0;
+            let effect_violation = info.allowed.iter().any(|symbol| {
+                let name = self.resolve(*symbol);
+                matches!(
+                    name.as_str(),
+                    "Alloc.Heap"
+                        | "Alloc"
+                        | "Unbounded"
+                        | "Blocking"
+                        | "Suspend"
+                        | "Spawn"
+                        | "Io.Console"
+                ) || name.starts_with("Alloc.")
+            });
+            if error_violation || effect_violation {
+                self.error(
+                    DiagCode::EffectPropertyForbidden,
+                    span,
+                    "destroy contract requires `! never` and forbids { Alloc.Heap, Unbounded, Blocking, Suspend, Spawn }",
+                );
+            }
+        } else {
+            if !info.error_effects.is_empty() && self.catch_depth == 0 {
                 if self.try_depth > 0 {
                     for effect in &info.error_effects {
                         if !self.error_effects.contains(effect) {
@@ -855,25 +1163,25 @@ impl Checker<'_> {
                     );
                 }
             }
-        }
-        let non_error_allowed = info
-            .allowed
-            .difference(&info.error_symbols)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        if non_error_allowed.difference(&self.allowed).next().is_some() {
-            self.error(
-                DiagCode::UnhandledEffect,
-                span,
-                "callee requires an effect not declared by the caller",
-            );
-        }
-        if info.allowed.intersection(&self.forbidden).next().is_some() {
-            self.error(
-                DiagCode::EffectCeilingBreach,
-                span,
-                "callee effect violates the caller's negative ceiling",
-            );
+            let non_error_allowed = info
+                .allowed
+                .difference(&info.error_symbols)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            if non_error_allowed.difference(&self.allowed).next().is_some() {
+                self.error(
+                    DiagCode::UnhandledEffect,
+                    span,
+                    "callee requires an effect not declared by the caller",
+                );
+            }
+            if info.allowed.intersection(&self.forbidden).next().is_some() {
+                self.error(
+                    DiagCode::EffectCeilingBreach,
+                    span,
+                    "callee effect violates the caller's negative ceiling",
+                );
+            }
         }
         if args.len() != info.params.len() {
             self.error(

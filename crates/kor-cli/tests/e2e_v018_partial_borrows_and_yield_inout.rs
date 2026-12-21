@@ -460,7 +460,7 @@ fn yield_inout_zero_heap_and_hygiene_gates_verified() {
     let kbc = dir.join("zero_heap.kbc");
     let bytes = emit_to(&zero_src, &kbc, &root);
     let _ = decode_verified(&bytes);
-    for symbol in [b"kor_rt_alloc".as_slice(), b"kor_rt_free".as_slice()] {
+    for symbol in [b"__kor_pal_alloc".as_slice(), b"__kor_pal_free".as_slice()] {
         assert!(
             !bytes.windows(symbol.len()).any(|window| window == symbol),
             "yield inout accessor emitted heap symbol {:?}",

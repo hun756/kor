@@ -131,6 +131,12 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Ident if self.current().text == "pure" => {
+                self.parse_function_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
+                self.builder.finish_node();
+            }
             _ => {
                 self.error_here(DiagCode::MalformedAttribute, "expected an attributed item");
                 self.builder
@@ -417,11 +423,14 @@ impl Parser<'_> {
         while matches!(
             self.peek(),
             SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
-        ) {
+        ) || self.at_soft_pure()
+        {
             if self.peek() == SyntaxKind::Inout
                 && self.peek_significant(1) == Some(SyntaxKind::LParen)
             {
                 self.parse_field_proj();
+            } else if self.at_soft_pure() {
+                self.bump_as(SyntaxKind::Pure);
             } else {
                 self.bump();
             }
@@ -618,7 +627,12 @@ impl Parser<'_> {
                 break;
             }
             let before = self.position;
-            if self.body_item_is_func() {
+            if self.peek() == SyntaxKind::Ident
+                && self.current().text == "destroy"
+                && self.peek_significant(1) == Some(SyntaxKind::LBrace)
+            {
+                self.parse_destroy_decl();
+            } else if self.body_item_is_func() {
                 self.function_decl();
             } else {
                 self.parse_field_decl();
@@ -681,6 +695,9 @@ impl Parser<'_> {
                         }
                     }
                 }
+                SyntaxKind::Ident if token.text == "pure" => {
+                    position += 1;
+                }
                 SyntaxKind::Func => return true,
                 _ => return false,
             }
@@ -698,7 +715,7 @@ impl Parser<'_> {
             self.bump();
             self.builder.finish_node();
         }
-        self.expect(SyntaxKind::Ident);
+        self.expect_member_name("field");
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
         self.consume_trivia();
@@ -708,6 +725,18 @@ impl Parser<'_> {
         }
         self.finish_statement();
         self.builder.finish_node();
+    }
+
+    fn parse_destroy_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::DestroyDecl.into());
+        self.bump_as(SyntaxKind::Destroy);
+        self.consume_trivia();
+        self.parse_block();
+        self.builder.finish_node();
+    }
+
+    fn at_soft_pure(&self) -> bool {
+        self.peek() == SyntaxKind::Ident && self.current().text == "pure"
     }
 
     fn parse_attributes(&mut self) {
@@ -823,11 +852,14 @@ impl Parser<'_> {
         while matches!(
             self.peek(),
             SyntaxKind::Inout | SyntaxKind::Move | SyntaxKind::Raw | SyntaxKind::Static
-        ) {
+        ) || self.at_soft_pure()
+        {
             if self.peek() == SyntaxKind::Inout
                 && self.peek_significant(1) == Some(SyntaxKind::LParen)
             {
                 self.parse_field_proj();
+            } else if self.at_soft_pure() {
+                self.bump_as(SyntaxKind::Pure);
             } else {
                 self.bump();
             }
@@ -906,10 +938,12 @@ impl Parser<'_> {
         if matches!(
             self.peek(),
             SyntaxKind::In | SyntaxKind::Inout | SyntaxKind::Move
-        ) {
+        ) && self.peek_significant(1) != Some(SyntaxKind::Colon)
+        {
             self.bump();
+            self.consume_trivia();
         }
-        self.expect(SyntaxKind::Ident);
+        self.expect_member_name("parameter");
         self.expect(SyntaxKind::Colon);
         self.parse_type_ref();
         self.builder.finish_node();
@@ -1118,6 +1152,17 @@ impl Parser<'_> {
                 }
                 SyntaxKind::Ident
                     if self.current().text == "ro"
+                        && self.peek_significant(1) == Some(SyntaxKind::LBracket)
+                        && self.peek_significant(2) == Some(SyntaxKind::Star) =>
+                {
+                    self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                    self.bump();
+                    self.consume_trivia();
+                    self.parse_ptr_bracket_suffix();
+                    self.builder.finish_node();
+                }
+                SyntaxKind::Ident
+                    if self.current().text == "ro"
                         && self.peek_significant(1) == Some(SyntaxKind::LBracket) =>
                 {
                     self.error_here(
@@ -1154,7 +1199,11 @@ impl Parser<'_> {
                     self.builder.finish_node();
                 }
                 SyntaxKind::LBracket => {
-                    if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
+                    if self.peek_significant(1) == Some(SyntaxKind::Star) {
+                        self.builder.start_node(SyntaxKind::PtrSuffix.into());
+                        self.parse_ptr_bracket_suffix();
+                        self.builder.finish_node();
+                    } else if self.peek_significant(1) == Some(SyntaxKind::RBracket) {
                         self.builder.start_node(SyntaxKind::SliceSuffix.into());
                         self.bump();
                         self.bump();
@@ -1179,5 +1228,26 @@ impl Parser<'_> {
             }
         }
         self.builder.finish_node();
+    }
+
+    /// Parses the `[*]` half of a multi-element pointer suffix. `T[*:0]` is
+    /// retired and rejected with E0101 while still consuming losslessly.
+    fn parse_ptr_bracket_suffix(&mut self) {
+        self.expect(SyntaxKind::LBracket);
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::Star {
+            self.bump();
+        }
+        self.consume_trivia();
+        if self.peek() != SyntaxKind::RBracket {
+            self.error_here(
+                DiagCode::UnexpectedToken,
+                "zero-terminated pointer suffix `T[*:0]` is retired; use `distinct struct CStr(u8 ro[*])`",
+            );
+            while !matches!(self.peek(), SyntaxKind::RBracket | SyntaxKind::Eof) {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBracket);
     }
 }

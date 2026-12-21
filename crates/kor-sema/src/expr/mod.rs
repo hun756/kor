@@ -51,6 +51,24 @@ fn coerce_expected(ty: Ty, expected: &Option<Ty>) -> Ty {
     {
         return expected_slice.clone();
     }
+    if let Some(expected_ptr) = expected
+        && let (
+            Ty::Ptr {
+                inner: actual_inner,
+                mutable: true,
+                many: actual_many,
+            },
+            Ty::Ptr {
+                inner: expected_inner,
+                mutable: false,
+                many: expected_many,
+            },
+        ) = (&ty, expected_ptr)
+        && actual_inner == expected_inner
+        && actual_many == expected_many
+    {
+        return expected_ptr.clone();
+    }
     ty
 }
 
