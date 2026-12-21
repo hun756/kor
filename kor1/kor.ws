@@ -48,7 +48,7 @@ workspace "kor1" {
     }
     layer kir {
         modules = ["kir.types", "kir.layout", "kir.mono", "kir.ctx", "kir.drop", "kir.capability", "kir.fmt", "kir.pat", "kir.ctrl", "kir.opt", "kir.opt_helpers", "kir.opt_workers", "kir.opt_release", "kir.opt_bce", "kir.emit", "kir.emit_inst", "kir.emit_ops", "kir.emit_mem", "kir.emit_flow", "kir.emit_str", "kir.emit_low", "kir.emit_types", "kir.encode", "kir.encode_ops", "kir.encode_kbc", "kir.encode_extra", "kir.tymap", "kir.tymap_types", "kir.tymap_generics", "kir.tymap_mono", "kir.tymap_extra", "kir.lower", "kir.lower_body", "kir.lower_decl", "kir.lower_meta", "kir.lower_hook", "kir.poly_dispatch", "kir.call_lower", "kir.interp_lower", "kir.ctrl_00", "kir.ctrl_01", "kir.ctrl_02", "kir.ctrl_03", "kir.ctrl_04", "kir.ctrl_05", "kir.ctrl_06", "kir.ctrl_07", "kir.ctrl_08", "kir.ctrl_09", "kir.ctrl_10", "kir.ctrl_11", "kir.ctrl_12", "kir.ctrl_13", "kir.ctrl_14", "kir.ctrl_15", "kir.ctrl_16", "kir.ctx_eval", "kir.ctx_types", "kir.ctx_lookup", "kir.ctx_meta"]
-        allow = ["std", "syntax", "hir", "sema", "sys"]
+        allow = ["core", "std", "syntax", "hir", "sema", "sys"]
         ceilings = ["-Io", "-Fs"]
     }
     layer fmt {
@@ -58,7 +58,7 @@ workspace "kor1" {
     }
     layer app {
         modules = ["app.main", "app.audit", "app.context", "app.doc", "app.lsp_snapshot", "app.fs_walk", "bind.kabi", "bind.emit", "bind.run", "app.loader", "app.loader_db", "app.loader_emit", "app.loader_pkg", "app.loader_cache", "app.loader_extra", "app.loader_top", "app.selftest_core", "app.selftest_misc"]
-        allow = ["sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
+        allow = ["core", "sys", "std", "syntax", "hir", "ws", "sema", "query", "kir", "fmt", "lsp"]
     }
     layer lsp {
         modules = ["lsp.json", "lsp.server", "lsp.server_doc", "lsp.server_rpc", "lsp.server_state", "lsp.server_extra"]
