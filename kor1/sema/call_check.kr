@@ -6,7 +6,8 @@ import hir.types {
     FN_ITER,
     HirItemKind
 }
-import sema.effects { EFF_IO, CH_ALLOC, EFF_ALLOC_HEAP }
+import sema.effects { EFF_IO, CH_ALLOC, EFF_ALLOC_HEAP, EFF_MAIN_THREAD, EFF_MAIN_THREAD_V2 }
+import sema.check_send_share { checkThreadBoundarySend, checkThreadBoundaryShare }
 import sema.bctx {
     BCtx,
     DEF_NORMAL,
@@ -50,7 +51,8 @@ import sema.bctx_preds {
     isViewTy,
     noDiv,
     nodeEnd,
-    noteConsume
+    noteConsume,
+    syncOwnerIs
 }
 import sema.check_top { resolveTypeRefNode }
 import sema.scan { tokText }
@@ -640,6 +642,31 @@ export func walkCallNode(
         }
     }
     const isSinkCall = sinkName && sinkOwnerOk
+    let spawnKind: u8 = 0
+    let spawnSkipBoundary = false
+    if strEq(calleeName, "spawn") && itemIdx != NO_ITEM && itemIdx.toUsize() < c.items.len {
+        const spIt = c.items[itemIdx.toUsize()]
+        if spIt.ownerItemIdx != NO_ITEM {
+            if syncOwnerIs(c, spIt.ownerItemIdx, interner.intern("Thread"), c.syncModSym) {
+                spawnKind = 1
+            } else if syncOwnerIs(c, spIt.ownerItemIdx, interner.intern("TaskScope"), c.syncModSym) {
+                spawnKind = 2
+            }
+        }
+    }
+    if spawnKind > 0 && argListId != NO_NODE {
+        const arg0 = firstChildOf(c.nodes, argListId)
+        if arg0 != NO_NODE {
+            const v0 = argValueOf(c.nodes, arg0)
+            if v0 != NO_NODE && c.nodes[v0.toUsize()].kind == NodeKind.IdentExpr {
+                const wSym = c.toks[c.nodes[v0.toUsize()].firstTok].sym
+                const wItem = findAnyTopItem(c, wSym)
+                if wItem != NO_ITEM && ((c.items[wItem.toUsize()].transEff & EFF_MAIN_THREAD) != 0 || (c.items[wItem.toUsize()].fxUses & EFF_MAIN_THREAD_V2) != 0) {
+                    spawnSkipBoundary = true
+                }
+            }
+        }
+    }
     let fmtWriter = blankE()
     let valArgs = List<CallValArg>.new()
     defer {
@@ -864,6 +891,21 @@ export func walkCallNode(
                             }
                         }
                     }
+                }
+            }
+            if spawnKind > 0 && argc == 0 && argNode.kind == NodeKind.ClosureExpr && !isVague(c, arg.ty) && !checkThreadBoundarySend(prog, interner, arg.ty) {
+                emitTok(inout c, .NonSendAcrossFiber, arg.sym, argStart)
+            }
+            if spawnKind > 0 && argc == 1 && !spawnSkipBoundary {
+                let spawnTy = arg.ty
+                if !isVague(c, spawnTy) && kindOf(c, spawnTy) == .Ptr {
+                    spawnTy = poolGet(c, spawnTy).inner
+                }
+                if !isVague(c, spawnTy) && !checkThreadBoundaryShare(prog, interner, spawnTy) {
+                    emitTok(inout c, .NonShareAcrossThread, arg.sym, argStart)
+                }
+                if tokIs(c.src, c.toks, argStart, "move") && !isVague(c, spawnTy) && !checkThreadBoundarySend(prog, interner, spawnTy) {
+                    emitTok(inout c, .NonSendAcrossFiber, arg.sym, argStart)
                 }
             }
             if isFmtTo && argc == 0 {
