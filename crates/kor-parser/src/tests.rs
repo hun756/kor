@@ -2308,6 +2308,81 @@ fn intrinsic_attribute_on_nested_paren_args_still_licenses_bodyless() {
 }
 
 #[test]
+fn v024_productions_never_lose_text_when_truncated() {
+    let fragments = [
+        "union\n",
+        "union Broken\n",
+        "union Broken {\n",
+        "union Broken { a\n",
+        "union Broken { a: \n",
+        "meta assert(\n",
+        "meta assert(SIZE\n",
+        "meta assert(SIZE >\n",
+        "meta assert(SIZE > 0\n",
+        "export meta assert()\n",
+        "type T = u8 in\n",
+        "type T = u8 in ..\n",
+        "type T = u8 in ..=\n",
+        "type T = u8 in 0..\n",
+        "type T = u8 in 0..=\n",
+        "type T = u8 in (1+2)..=9\n",
+        "func f() where\n",
+        "func f() where n >\n",
+        "func f() requires\n",
+        "func f() ensures\n",
+        "func f(): u8 in 0..=3 where\n",
+        "@intrinsic( func f()\n",
+        "@intrinsic(\"a\" func f()\n",
+        "@intrinsic(\"a\") func f()\n",
+        "@intrinsic(\"a\")\n",
+        "meta type\n",
+        "meta type X\n",
+        "meta type X<\n",
+        "meta type X<T\n",
+        "sealed interface\n",
+        "export sealed\n",
+        "export sealed interface\n",
+        "func f() {\n    meta assert(1 ==\n",
+        "func f() {\n    if meta\n",
+        "func f<meta\n",
+        "func f<meta const\n",
+    ];
+    for source in fragments {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert_eq!(
+            root.to_string(),
+            source,
+            "lossless CST violated for {source:?}"
+        );
+    }
+}
+
+#[test]
+fn contextual_keyword_words_survive_as_names_everywhere() {
+    let fragments = [
+        "export func f(union: u32, where: u32, requires: u32, ensures: u32, assert: u32): u32 {\n    union = where\n    return assert.union(requires).union(ensures)\n}\n",
+        "struct Box {\n    union: u32\n    requires: u32\n}\n",
+        "enum E {\n    ensures(u32)\n    where\n}\n",
+        "export func g() {\n    let assert = 1\n    assert(assert == 1)\n    for i in 0..assert { }\n}\n",
+    ];
+    for source in fragments {
+        let mut diagnostics = DiagnosticBag::default();
+        let root = parse(source, FileId(0), &mut diagnostics);
+        assert!(
+            !diagnostics.has_errors(),
+            "{source:?} -> {:?}",
+            diagnostics.items()
+        );
+        assert_eq!(
+            root.to_string(),
+            source,
+            "lossless CST violated for {source:?}"
+        );
+    }
+}
+
+#[test]
 fn v024_productions_round_trip_together_in_one_file() {
     let source = "module repr.core\n\nexport sealed interface IRepr {\n    func bits<N: u32>(): u32\n}\n\nexport union SsoRepr {\n    small: u8[3]\n    heap: u32\n}\n\nexport meta type CompactLen<Cap: u32> = u8 in 0..=127\n\nmeta assert(sizeOf<SsoRepr>() == 4)\n\nexport func init<cap: u32>(byte: u8 in 0..=127): u8 where byte != 0 requires byte > 0 ensures true {\n    if meta cap > 1 { return byte }\n    return 0\n}\n";
     let mut diagnostics = DiagnosticBag::default();
