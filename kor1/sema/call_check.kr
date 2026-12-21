@@ -88,7 +88,7 @@ import sema.effect_audit {
     firstSigTok,
     nodeMentionsCbRegion
 }
-import sema.body_ops { finishCall, fmtWriterSupports, isPackedUnalignedInfo, lookupLensBindSema }
+import sema.body_ops { finishCall, fmtWriterSupports, isPackedUnalignedInfo, lookupLensBindSema, syncLockIntrinsicKind }
 import sema.body_expr {
     recordLensBindSema,
     resolveCallee,
@@ -254,6 +254,27 @@ export func fxAllocStripForCall(
     }
     const _ = prog.fxStripCache.insert(recvTy, 0)
     return 0
+}
+
+func closureArgFallible(c: BCtx, argListId: u32): bool {
+    if argListId == NO_NODE || argListId.toUsize() >= c.nodes.len {
+        return false
+    }
+    let cur = firstChildOf(c.nodes, argListId)
+    while cur != NO_NODE {
+        const vid = argValueOf(c.nodes, cur)
+        if vid != NO_NODE && vid.toUsize() < c.nodes.len && c.nodes[vid.toUsize()].kind == NodeKind.ClosureExpr {
+            const cn = c.nodes[vid.toUsize()]
+            const stop = cn.firstTok + cn.tokCount
+            for ti in cn.firstTok..stop {
+                if ti < c.toks.len && (tokIs(c.src, c.toks, ti, "try") || tokIs(c.src, c.toks, ti, "throw")) {
+                    return true
+                }
+            }
+        }
+        cur = nextSiblingOf(c.nodes, cur)
+    }
+    return false
 }
 
 export func walkCallNode(
@@ -1198,7 +1219,10 @@ export func walkCallNode(
     if itemIdx != NO_ITEM {
         effErr = effectiveCallErrTy(inout prog, inout c, itemIdx, callee, callGenArgs.asSlice())
         if callOut.fallible && (effErr == TY_NONE || effErr == TY_VOID || effErr == TY_UNKNOWN) {
-            callOut.fallible = false
+            let keepFallible = syncLockIntrinsicKind(c, interner, itemIdx) > 0 && closureArgFallible(c, argListId)
+            if !keepFallible {
+                callOut.fallible = false
+            }
         }
     }
     c.lastCallErrTy = effErr
