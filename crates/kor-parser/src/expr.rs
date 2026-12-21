@@ -275,6 +275,13 @@ impl Parser<'_> {
         self.builder.start_node(SyntaxKind::IfExpr.into());
         self.expect(SyntaxKind::If);
         self.consume_trivia();
+        // `if meta COND` marks the condition as compile-time only. `meta` is a
+        // keyword that cannot start an expression, so claiming it here is
+        // unambiguous and leaves every runtime `if` untouched.
+        if self.peek() == SyntaxKind::Meta {
+            self.bump();
+            self.consume_trivia();
+        }
         if self.peek() == SyntaxKind::Const {
             self.parse_if_const_binding();
         } else {

@@ -9,6 +9,7 @@ use crate::Parser;
 impl Parser<'_> {
     pub(super) fn attributed_item(&mut self) {
         let checkpoint = self.builder.checkpoint();
+        let has_intrinsic = self.looks_like_intrinsic_attr();
         self.parse_attributes();
         self.consume_trivia();
         match self.peek() {
@@ -41,6 +42,7 @@ impl Parser<'_> {
                             | SyntaxKind::Distinct
                             | SyntaxKind::Interface
                             | SyntaxKind::Enum
+                            | SyntaxKind::Sealed
                     )
                 }) =>
             {
@@ -55,10 +57,34 @@ impl Parser<'_> {
                     .start_node_at(checkpoint, SyntaxKind::ExternFuncDecl.into());
                 self.builder.finish_node();
             }
+            SyntaxKind::Meta if self.at_meta_assert(0) => {
+                self.parse_meta_assert_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::MetaAssertDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Meta if self.at_meta_type_alias(0) => {
+                self.parse_type_alias_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
             SyntaxKind::Meta => {
                 self.parse_meta_const_contents();
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::MetaConstDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Ident if self.at_union_decl(0) => {
+                self.parse_union_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::UnionDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Sealed if self.at_sealed_interface(0) => {
+                let kind = self.type_decl_kind();
+                self.parse_type_contents();
+                self.builder.start_node_at(checkpoint, kind.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
@@ -93,11 +119,43 @@ impl Parser<'_> {
                 self.builder.finish_node();
             }
             SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_meta_assert(1) =>
+            {
+                self.parse_meta_assert_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::MetaAssertDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_meta_type_alias(1) =>
+            {
+                self.parse_type_alias_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::TypeAliasDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
                 if self.peek_significant(1) == Some(SyntaxKind::Meta) =>
             {
                 self.parse_meta_const_contents();
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::MetaConstDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_union_decl(1) =>
+            {
+                self.parse_union_contents();
+                self.builder
+                    .start_node_at(checkpoint, SyntaxKind::UnionDecl.into());
+                self.builder.finish_node();
+            }
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+                if self.at_sealed_interface(1) =>
+            {
+                let kind = self.type_decl_kind();
+                self.parse_type_contents();
+                self.builder.start_node_at(checkpoint, kind.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Unit => {
@@ -143,13 +201,13 @@ impl Parser<'_> {
             | SyntaxKind::Move
             | SyntaxKind::Raw
             | SyntaxKind::Static => {
-                self.parse_function_contents();
+                self.parse_function_contents(has_intrinsic);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
             }
             SyntaxKind::Ident if self.current().text == "pure" => {
-                self.parse_function_contents();
+                self.parse_function_contents(has_intrinsic);
                 self.builder
                     .start_node_at(checkpoint, SyntaxKind::FuncDecl.into());
                 self.builder.finish_node();
@@ -183,8 +241,13 @@ impl Parser<'_> {
             self.builder.finish_node();
         }
         self.consume_trivia();
+        if self.peek() == SyntaxKind::Meta {
+            self.bump();
+            self.consume_trivia();
+        }
         self.expect(SyntaxKind::Type);
         self.expect(SyntaxKind::Ident);
+        self.parse_generic_param_list_opt();
         self.expect(SyntaxKind::Eq);
         self.parse_type_ref();
         self.finish_statement();
@@ -257,6 +320,12 @@ impl Parser<'_> {
                 SyntaxKind::Enum => return SyntaxKind::EnumDecl,
                 SyntaxKind::Class | SyntaxKind::Linear | SyntaxKind::Pinned => {
                     return SyntaxKind::ClassDecl;
+                }
+                // `sealed` only ever prefixes an interface here; anything else
+                // keeps falling through to the class default so existing
+                // `sealed class` rejections are untouched.
+                SyntaxKind::Sealed => {
+                    position += 1;
                 }
                 SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private => {
                     position += 1;
@@ -475,6 +544,12 @@ impl Parser<'_> {
             self.bump();
             self.consume_trivia();
         }
+        if self.peek() == SyntaxKind::Sealed
+            && self.peek_significant(1) == Some(SyntaxKind::Interface)
+        {
+            self.bump();
+            self.consume_trivia();
+        }
         if self.peek() == SyntaxKind::Enum {
             self.bump();
             self.expect(SyntaxKind::Ident);
@@ -669,6 +744,7 @@ impl Parser<'_> {
         }
         self.expect(SyntaxKind::Func);
         self.expect(SyntaxKind::Ident);
+        self.parse_generic_param_list_opt();
         self.parse_param_list();
         self.consume_trivia();
         if self.peek() == SyntaxKind::Colon {
@@ -678,7 +754,20 @@ impl Parser<'_> {
         if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
-        self.finish_statement();
+        self.parse_where_clause_opt();
+        self.parse_contract_clauses();
+        self.consume_trivia();
+        if self.peek() == SyntaxKind::LBrace {
+            self.parse_block();
+        } else if self.peek() == SyntaxKind::FatArrow {
+            self.builder.start_node(SyntaxKind::ArrowBody.into());
+            self.expect(SyntaxKind::FatArrow);
+            self.expression(0, true);
+            self.finish_statement();
+            self.builder.finish_node();
+        } else {
+            self.finish_statement();
+        }
         self.builder.finish_node();
     }
 
@@ -712,7 +801,10 @@ impl Parser<'_> {
             self.builder
                 .start_node(SyntaxKind::ConstGenericParam.into());
             self.expect(SyntaxKind::Meta);
-            self.expect(SyntaxKind::Const);
+            self.consume_trivia();
+            if self.peek() == SyntaxKind::Const {
+                self.bump();
+            }
             self.expect(SyntaxKind::Ident);
             self.expect(SyntaxKind::Colon);
             self.parse_type_ref();
@@ -1166,12 +1258,13 @@ impl Parser<'_> {
 
     pub(super) fn function_decl(&mut self) {
         self.builder.start_node(SyntaxKind::FuncDecl.into());
+        let has_intrinsic = self.looks_like_intrinsic_attr();
         self.parse_attributes();
-        self.parse_function_contents();
+        self.parse_function_contents(has_intrinsic);
         self.builder.finish_node();
     }
 
-    fn parse_function_contents(&mut self) {
+    fn parse_function_contents(&mut self, has_intrinsic: bool) {
         self.consume_trivia();
         if matches!(
             self.peek(),
@@ -1214,6 +1307,8 @@ impl Parser<'_> {
         if self.looks_like_effect_clause() {
             self.parse_effect_clause();
         }
+        self.parse_where_clause_opt();
+        self.parse_contract_clauses();
         self.consume_trivia();
         if self.peek() == SyntaxKind::LBrace {
             self.parse_block();
@@ -1223,9 +1318,204 @@ impl Parser<'_> {
             self.expression(0, true);
             self.finish_statement();
             self.builder.finish_node();
+        } else if has_intrinsic {
+            // A bodyless declaration is only legal behind `@intrinsic`; the
+            // header still has to end at a semicolon or a line break.
+            if self.peek() == SyntaxKind::Semicolon {
+                self.bump();
+            } else {
+                self.finish_statement();
+            }
         } else {
             self.expect(SyntaxKind::LBrace);
         }
+    }
+
+    /// True when the attribute run ahead of the cursor contains
+    /// `@intrinsic(...)`. Nothing is consumed: the caller still parses the
+    /// attributes normally, and the flag only licenses a bodyless function.
+    fn looks_like_intrinsic_attr(&self) -> bool {
+        let mut position = self.position;
+        loop {
+            position = self.skip_trivia_from(position);
+            if self.kind_at(position) != Some(SyntaxKind::At) {
+                return false;
+            }
+            position = self.skip_trivia_from(position + 1);
+            if self
+                .tokens
+                .get(position)
+                .is_some_and(|token| token.kind == SyntaxKind::Ident && token.text == "intrinsic")
+            {
+                return true;
+            }
+            position += 1;
+            position = self.skip_trivia_from(position);
+            if self.kind_at(position) != Some(SyntaxKind::LParen) {
+                continue;
+            }
+            let mut depth = 0usize;
+            while let Some(token) = self.tokens.get(position) {
+                match token.kind {
+                    SyntaxKind::LParen => depth += 1,
+                    SyntaxKind::RParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                position += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn skip_trivia_from(&self, mut position: usize) -> usize {
+        while self
+            .tokens
+            .get(position)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            position += 1;
+        }
+        position
+    }
+
+    /// `where EXPR` — newline-terminated, matching the RFC-0012 header rule.
+    fn parse_where_clause_opt(&mut self) {
+        self.consume_trivia();
+        if !self.at_contextual(0, "where") {
+            return;
+        }
+        self.builder.start_node(SyntaxKind::WhereClause.into());
+        self.bump_as(SyntaxKind::Where);
+        self.consume_trivia();
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = true;
+        self.expression(0, false);
+        self.stop_at_newline = saved;
+        self.builder.finish_node();
+    }
+
+    /// `requires EXPR` / `ensures EXPR`, repeated to the end of the header.
+    fn parse_contract_clauses(&mut self) {
+        loop {
+            self.consume_trivia();
+            let keyword = if self.at_contextual(0, "requires") {
+                SyntaxKind::Requires
+            } else if self.at_contextual(0, "ensures") {
+                SyntaxKind::Ensures
+            } else {
+                return;
+            };
+            self.builder.start_node(SyntaxKind::ContractClause.into());
+            self.bump_as(keyword);
+            self.consume_trivia();
+            let saved = self.stop_at_newline;
+            self.stop_at_newline = true;
+            self.expression(0, false);
+            self.stop_at_newline = saved;
+            self.builder.finish_node();
+        }
+    }
+
+    /// True when the `skip`th significant token starts a `union NAME` item.
+    /// `union` is only a keyword here, so a `mask.union(other)` call or a
+    /// field named `union` keeps parsing as an ordinary identifier.
+    pub(super) fn at_union_decl(&self, skip: usize) -> bool {
+        self.at_contextual(skip, "union")
+            && self.peek_significant(skip + 1) == Some(SyntaxKind::Ident)
+    }
+
+    /// True when the `skip`th significant token starts `meta assert(...)`.
+    pub(super) fn at_meta_assert(&self, skip: usize) -> bool {
+        self.peek_significant(skip) == Some(SyntaxKind::Meta)
+            && self.at_contextual(skip + 1, "assert")
+            && self.peek_significant(skip + 2) == Some(SyntaxKind::LParen)
+    }
+
+    /// True when the `skip`th significant token starts a `meta TYPE NAME` alias.
+    pub(super) fn at_meta_type_alias(&self, skip: usize) -> bool {
+        self.peek_significant(skip) == Some(SyntaxKind::Meta)
+            && self.peek_significant(skip + 1) == Some(SyntaxKind::Type)
+    }
+
+    /// True when the `skip`th significant token starts `sealed interface NAME`.
+    pub(super) fn at_sealed_interface(&self, skip: usize) -> bool {
+        self.peek_significant(skip) == Some(SyntaxKind::Sealed)
+            && self.peek_significant(skip + 1) == Some(SyntaxKind::Interface)
+    }
+
+    pub(super) fn union_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::UnionDecl.into());
+        self.parse_attributes();
+        self.parse_union_contents();
+        self.builder.finish_node();
+    }
+
+    /// Union bodies hold fields only; methods belong in an `extend` block.
+    fn parse_union_block(&mut self) {
+        self.expect(SyntaxKind::LBrace);
+        loop {
+            self.consume_trivia();
+            if matches!(self.peek(), SyntaxKind::RBrace | SyntaxKind::Eof) {
+                break;
+            }
+            let before = self.position;
+            self.parse_field_decl();
+            if self.position == before {
+                self.bump();
+            }
+        }
+        self.expect(SyntaxKind::RBrace);
+    }
+
+    pub(super) fn parse_union_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.bump_as(SyntaxKind::Union);
+        self.expect(SyntaxKind::Ident);
+        self.parse_generic_param_list_opt();
+        self.parse_conformance_list_opt();
+        self.parse_union_block();
+    }
+
+    pub(super) fn meta_assert_decl(&mut self) {
+        self.builder.start_node(SyntaxKind::MetaAssertDecl.into());
+        self.parse_attributes();
+        self.parse_meta_assert_contents();
+        self.builder.finish_node();
+    }
+
+    pub(super) fn parse_meta_assert_contents(&mut self) {
+        self.consume_trivia();
+        if matches!(
+            self.peek(),
+            SyntaxKind::Export | SyntaxKind::Internal | SyntaxKind::Private
+        ) {
+            self.builder.start_node(SyntaxKind::Visibility.into());
+            self.bump();
+            self.builder.finish_node();
+            self.consume_trivia();
+        }
+        self.expect(SyntaxKind::Meta);
+        self.consume_trivia();
+        self.bump_as(SyntaxKind::Assert);
+        self.expect(SyntaxKind::LParen);
+        self.consume_trivia();
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = false;
+        self.expression(0, false);
+        self.stop_at_newline = saved;
+        self.expect(SyntaxKind::RParen);
+        self.finish_statement();
     }
 
     fn parse_field_proj(&mut self) {
@@ -1625,7 +1915,89 @@ impl Parser<'_> {
                 _ => break,
             }
         }
+        if self.looks_like_range_refinement() {
+            self.parse_range_refinement();
+        }
         self.builder.finish_node();
+    }
+
+    /// True when an `in` at the cursor opens a refinement range rather than
+    /// belonging to anything else, i.e. a `..`/`..=` operator follows on the
+    /// same logical line before the type ends.
+    fn looks_like_range_refinement(&self) -> bool {
+        if self.peek() != SyntaxKind::In {
+            return false;
+        }
+        let mut position = self.position + 1;
+        while let Some(token) = self.tokens.get(position) {
+            if token.newline_before {
+                return false;
+            }
+            match token.kind {
+                SyntaxKind::DotDot | SyntaxKind::DotDotEq => return true,
+                SyntaxKind::RParen
+                | SyntaxKind::RBrace
+                | SyntaxKind::RBracket
+                | SyntaxKind::LBrace
+                | SyntaxKind::Comma
+                | SyntaxKind::Colon
+                | SyntaxKind::Semicolon
+                | SyntaxKind::Eof => return false,
+                _ => {}
+            }
+            position += 1;
+        }
+        false
+    }
+
+    /// `T in lo..hi`, `T in lo..=hi`, and the half-open `T in ..=hi` forms.
+    fn parse_range_refinement(&mut self) {
+        self.builder.start_node(SyntaxKind::RangeRefinement.into());
+        self.bump();
+        self.consume_trivia();
+        if self.current().newline_before {
+            self.builder.finish_node();
+            return;
+        }
+        if !matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
+            self.parse_refinement_bound();
+            self.consume_trivia();
+        }
+        if matches!(self.peek(), SyntaxKind::DotDot | SyntaxKind::DotDotEq) {
+            self.bump();
+        } else {
+            self.expect(SyntaxKind::DotDotEq);
+            self.builder.finish_node();
+            return;
+        }
+        self.consume_trivia();
+        if self.current().newline_before {
+            self.builder.finish_node();
+            return;
+        }
+        if !matches!(
+            self.peek(),
+            SyntaxKind::RParen
+                | SyntaxKind::RBrace
+                | SyntaxKind::RBracket
+                | SyntaxKind::Comma
+                | SyntaxKind::Semicolon
+                | SyntaxKind::Eof
+        ) {
+            self.parse_refinement_bound();
+        }
+        self.builder.finish_node();
+    }
+
+    /// Bounds stop just below the range operator's binding power (45) so the
+    /// `..`/`..=` stays with the refinement node instead of folding into a
+    /// `RangeExpr`, and a newline may not cut a bound short the way it does a
+    /// contract clause.
+    fn parse_refinement_bound(&mut self) {
+        let saved = self.stop_at_newline;
+        self.stop_at_newline = false;
+        self.expression(46, false);
+        self.stop_at_newline = saved;
     }
 
     /// Parses the `[*]` half of a multi-element pointer suffix. `T[*:0]` is
