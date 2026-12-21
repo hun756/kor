@@ -4,6 +4,7 @@ import hir.types { Visibility }
 import sema.diag { SemaDiag }
 import sema.ty { TY_NONE, TY_UNKNOWN }
 import sema.model {
+    FIELD_ROLE_COMMON,
     FIELD_ROLE_NORMAL,
     FIELD_ROLE_PAYLOAD,
     FIELD_ROLE_TAG,
@@ -24,12 +25,14 @@ import std.str { Str }
 import syntax.kind { NO_NODE, SyntaxNode, Token }
 import syntax.tree { firstChildOf, nextSiblingOf, nodeEnd }
 import sema.scan {
+    angleDelta,
     isTypeTok,
     matchAngle,
     isTrivia,
     intLitU32,
     nextSig,
     tokIs,
+    tokText,
     delimDelta,
     matchDelim
 }
@@ -449,6 +452,9 @@ export func isTypeStop(src: Str, toks: Token[], i: usize): bool {
     if tokIs(src, toks, i, ";") {
         return true
     }
+    if tokIs(src, toks, i, "forward") {
+        return true
+    }
     // Sprint 46: v2 trailer keywords terminate a type span.
     if tokIs(src, toks, i, "uses") || tokIs(src, toks, i, "forbids") {
         return true
@@ -505,9 +511,80 @@ export func typeSpanEnd(src: Str, toks: Token[], from: usize, limit: usize): usi
     return stop
 }
 
-// One field per variant name, followed by one unnamed field per payload type in
-// declaration order. Grouping is positional: an unnamed field belongs to the most
-// recent named one, which is how kir reads the payload of a variant back.
+func scanEnumFieldBlock(
+    src: Str,
+    toks: Token[],
+    open: usize,
+    close: usize,
+    role: u8,
+    variant: u16,
+    defaultVis: Visibility,
+    inout prog: SemaProgram
+) uses { Alloc.Heap } {
+    let p = nextSig(toks, open + 1)
+    while p < close {
+        if tokIs(src, toks, p, ",") || tokIs(src, toks, p, ";") {
+            p = nextSig(toks, p + 1)
+            continue
+        }
+        let vis = defaultVis
+        if tokIs(src, toks, p, "export") {
+            vis = .Export
+            p = nextSig(toks, p + 1)
+        } else if tokIs(src, toks, p, "private") {
+            vis = .Private
+            p = nextSig(toks, p + 1)
+        }
+        if p >= close {
+            break
+        }
+        if toks[p].kind != .Ident && toks[p].kind != .Keyword {
+            p += 1
+            continue
+        }
+        const nameSym = toks[p].sym
+        const colon = nextSig(toks, p + 1)
+        if colon < close && tokIs(src, toks, colon, ":") {
+            const tyFrom = nextSig(toks, colon + 1)
+            const tyTo = typeSpanEnd(src, toks, tyFrom, close)
+            let specIdx = NO_SPEC
+            if tyTo > tyFrom {
+                specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
+            }
+            prog.fields.push(SemaField {
+                    nameSym,
+                    vis,
+                    tyId: TY_NONE,
+                    specIdx,
+                    hasDefault: false,
+                    defaultExprNode: 0,
+                    defaultExprModIdx: 0,
+                    defaultNameSym: 0,
+                    bitWidth: 0,
+                    bitOffset: 0,
+                    bitSigned: false,
+                    discrValue: 0,
+                    hasDiscr: false,
+                    variantIdx: variant,
+                    fieldRole: role
+                })
+            p = tyTo
+        } else {
+            p += 1
+        }
+        while p < close && !tokIs(src, toks, p, ",") && !tokIs(src, toks, p, ";") && toks[p].kind != .Newline {
+            p += 1
+        }
+        if p < close && (tokIs(src, toks, p, ",") || tokIs(src, toks, p, ";")) {
+            p += 1
+        }
+        p = nextSig(toks, p)
+    }
+}
+
+// One field per variant tag followed by its payload/common fields, all tagged
+// with FIELD_ROLE_* and (for payloads) variantIdx. `common { ... }` fields are
+// role COMMON with NO_VARIANT and are not variants for exhaustiveness.
 export func scanEnumVariants(
     src: Str,
     toks: Token[],
@@ -526,26 +603,65 @@ export func scanEnumVariants(
     const start = prog.fields.len()
     let i = bodyStart + 1
     let nextDiscr: u64 = 0
+    let variantIdx: u16 = 0
     while i < stop {
-        if isTrivia(toks[i].kind) {
-            i += 1
+        i = nextSig(toks, i)
+        if i >= stop {
+            break
+        }
+        if tokIs(src, toks, i, ",") || tokIs(src, toks, i, ";") {
+            i = nextSig(toks, i + 1)
             continue
+        }
+        if tokIs(src, toks, i, "common") {
+            const commonOpen = nextSig(toks, i + 1)
+            if commonOpen < stop && tokIs(src, toks, commonOpen, "{") {
+                const commonClose = matchDelim(src, toks, commonOpen, stop, "{", "}")
+                const cstop = if commonClose < stop {
+                    commonClose
+                } else {
+                    stop
+                }
+                scanEnumFieldBlock(src, toks, commonOpen, cstop, FIELD_ROLE_COMMON, NO_VARIANT, .Private, inout prog)
+                i = if commonClose < stop {
+                    commonClose + 1
+                } else {
+                    stop
+                }
+                continue
+            }
         }
         if toks[i].kind != .Ident && toks[i].kind != .Keyword {
             i += 1
             continue
         }
-        let explicitVal: u64 = 0
-        let hasExplicit = false
-        let dprobe = nextSig(toks, i + 1)
-        if dprobe < stop && tokIs(src, toks, dprobe, "(") {
-            const dclose = matchDelim(src, toks, dprobe, stop, "(", ")")
-            dprobe = if dclose < stop {
-                nextSig(toks, dclose + 1)
+        const variantName = toks[i].sym
+        i = nextSig(toks, i + 1)
+        let payloadKind: u8 = 0
+        let payloadOpen: usize = 0
+        let payloadClose: usize = 0
+        if i < stop && tokIs(src, toks, i, "(") {
+            payloadKind = 1
+            payloadOpen = i
+            payloadClose = matchDelim(src, toks, i, stop, "(", ")")
+            i = if payloadClose < stop {
+                payloadClose + 1
+            } else {
+                stop
+            }
+        } else if i < stop && tokIs(src, toks, i, "{") {
+            payloadKind = 2
+            payloadOpen = i
+            payloadClose = matchDelim(src, toks, i, stop, "{", "}")
+            i = if payloadClose < stop {
+                payloadClose + 1
             } else {
                 stop
             }
         }
+        let explicitVal: u64 = 0
+        let hasExplicit = false
+        const dprobe = nextSig(toks, i)
         if dprobe < stop && tokIs(src, toks, dprobe, "=") {
             let neg = false
             let vt = nextSig(toks, dprobe + 1)
@@ -554,12 +670,21 @@ export func scanEnumVariants(
                 vt = nextSig(toks, vt + 1)
             }
             if vt < stop && toks[vt].kind == .IntLit {
-                let tstart = toks[vt].start
-                let tend = toks[vt].start + toks[vt].len
-                let isHex = tend >= tstart + 2 && src[tstart] == b'0' && (src[tstart + 1] == b'x' || src[tstart + 1] == b'X')
-                let base: u64 = if isHex { 16 } else { 10 }
-                let k: usize = if isHex { tstart + 2 } else { tstart }
+                const tstart = toks[vt].start
+                const tend = toks[vt].start + toks[vt].len
+                const isHex = tend >= tstart + 2 && src[tstart] == b'0' && (src[tstart + 1] == b'x' || src[tstart + 1] == b'X')
+                const base: u64 = if isHex {
+                    16
+                } else {
+                    10
+                }
+                const k0: usize = if isHex {
+                    tstart + 2
+                } else {
+                    tstart
+                }
                 let v: u64 = 0
+                let k = k0
                 while k < tend {
                     const ch = src[k]
                     let dig: u64 = if ch >= b'0' && ch <= b'9' {
@@ -581,8 +706,13 @@ export func scanEnumVariants(
                     }
                     k += 1
                 }
-                explicitVal = if neg { 0 -% v } else { v }
+                explicitVal = if neg {
+                    0 -% v
+                } else {
+                    v
+                }
                 hasExplicit = true
+                i = nextSig(toks, vt + 1)
             }
         }
         const discrValue = if hasExplicit {
@@ -592,7 +722,7 @@ export func scanEnumVariants(
         }
         nextDiscr = discrValue +% 1
         prog.fields.push(SemaField {
-                nameSym: toks[i].sym,
+                nameSym: variantName,
                 vis: Visibility.Export,
                 tyId: TY_UNKNOWN,
                 specIdx: NO_SPEC,
@@ -605,20 +735,21 @@ export func scanEnumVariants(
                 bitSigned: false,
                 discrValue: discrValue.toI64(),
                 hasDiscr: true,
-                variantIdx: NO_VARIANT,
+                variantIdx,
                 fieldRole: FIELD_ROLE_TAG
             })
-        i += 1
-        let probe = nextSig(toks, i)
-        if probe < stop && tokIs(src, toks, probe, "(") {
-            const pclose = matchDelim(src, toks, probe, stop, "(", ")")
-            let p = probe + 1
-            while p < pclose {
+        if payloadKind == 1 && payloadOpen < payloadClose {
+            let p = nextSig(toks, payloadOpen + 1)
+            while p < payloadClose {
                 p = nextSig(toks, p)
-                if p >= pclose {
+                if p >= payloadClose {
                     break
                 }
-                const tyTo = typeSpanEnd(src, toks, p, pclose)
+                if tokIs(src, toks, p, ",") {
+                    p = nextSig(toks, p + 1)
+                    continue
+                }
+                const tyTo = typeSpanEnd(src, toks, p, payloadClose)
                 if tyTo <= p {
                     p += 1
                     continue
@@ -636,32 +767,26 @@ export func scanEnumVariants(
                         bitWidth: 0,
                         bitOffset: 0,
                         bitSigned: false,
-                        variantIdx: NO_VARIANT,
+                        discrValue: 0,
+                        hasDiscr: false,
+                        variantIdx,
                         fieldRole: FIELD_ROLE_PAYLOAD
                     })
                 p = tyTo
                 const after = nextSig(toks, p)
-                if after < pclose && tokIs(src, toks, after, ",") {
+                if after < payloadClose && tokIs(src, toks, after, ",") {
                     p = after + 1
                 } else {
-                    p = pclose
+                    p = payloadClose
                 }
             }
-            i = if pclose < stop {
-                pclose + 1
-            } else {
-                stop
-            }
-            continue
+        } else if payloadKind == 2 && payloadOpen < payloadClose {
+            scanEnumFieldBlock(src, toks, payloadOpen, payloadClose, FIELD_ROLE_PAYLOAD, variantIdx, .Export, inout prog)
         }
-        if probe < stop && tokIs(src, toks, probe, "{") {
-            const fclose = matchDelim(src, toks, probe, stop, "{", "}")
-            i = if fclose < stop {
-                fclose + 1
-            } else {
-                stop
-            }
-            continue
+        variantIdx += 1
+        i = nextSig(toks, i)
+        if i < stop && tokIs(src, toks, i, ",") {
+            i = nextSig(toks, i + 1)
         }
     }
     return ArenaSpan { start, count: prog.fields.len() - start }
@@ -693,11 +818,61 @@ export func scanDeclGenerics(
     return scanGenericSpan(src, toks, after, stop, inout prog)
 }
 
+func scanForwardClauseOfField(
+    src: Str,
+    toks: Token[],
+    from: usize,
+    we: usize,
+    ownerItemIdx: u32,
+    nameSym: u32,
+    inout prog: SemaProgram
+) uses { Alloc.Heap } {
+    let fwd = from
+    while fwd < we && !tokIs(src, toks, fwd, "forward") {
+        fwd += 1
+    }
+    if fwd >= we {
+        return
+    }
+    const tokStart = if fwd < toks.len {
+        toks[fwd].start
+    } else {
+        0
+    }
+    let p = nextSig(toks, fwd + 1)
+    let added = false
+    while p < we {
+        if tokIs(src, toks, p, ",") {
+            p = nextSig(toks, p + 1)
+            continue
+        }
+        if !isTypeTok(toks[p]) {
+            break
+        }
+        const sym = consumeTypeHead(src, toks, inout p, we)
+        if sym != 0 {
+            prog.fwdOwner.push(ownerItemIdx)
+            prog.fwdFieldNameSym.push(nameSym)
+            prog.fwdIfaceSym.push(sym)
+            prog.fwdTokStart.push(tokStart)
+            added = true
+        }
+        p = nextSig(toks, p)
+    }
+    if !added {
+        prog.fwdOwner.push(ownerItemIdx)
+        prog.fwdFieldNameSym.push(nameSym)
+        prog.fwdIfaceSym.push(0)
+        prog.fwdTokStart.push(tokStart)
+    }
+}
+
 export func scanFieldMember(
     src: Str,
     toks: Token[],
     ws: usize,
     we: usize,
+    ownerItemIdx: u32,
     inout prog: SemaProgram
 ) uses { Alloc.Heap } {
     let i = nextSig(toks, ws)
@@ -783,6 +958,7 @@ export func scanFieldMember(
                 })
         }
     }
+    scanForwardClauseOfField(src, toks, tyTo, we, ownerItemIdx, nameSym, inout prog)
     if specIdx == NO_SPEC {
         specIdx = pushTypeSpec(src, toks, tyFrom, tyTo, inout prog)
     }
@@ -807,13 +983,14 @@ export func scanFields(
     toks: Token[],
     open: usize,
     close: usize,
+    ownerItemIdx: u32,
     inout prog: SemaProgram
 ) uses { Alloc.Heap } {
     let depth: i32 = 1
     let i = open + 1
     let ws = i
     while i < close {
-        const d = memberDelta(src, toks, i)
+        const d = memberDelta(src, toks, i) + angleDelta(tokText(src, toks[i]))
         if d != 0 {
             depth += d
             if depth < 0 {
@@ -822,10 +999,10 @@ export func scanFields(
             i += 1
             continue
         }
-        if toks[i].kind == .Newline {
+        if toks[i].kind == .Newline || (depth == 1 && tokIs(src, toks, i, ",")) {
             if depth == 1 {
                 if !isAssocDeclHead(src, toks, ws, i) {
-                    scanFieldMember(src, toks, ws, i, inout prog)
+                    scanFieldMember(src, toks, ws, i, ownerItemIdx, inout prog)
                 }
                 ws = i + 1
             }
@@ -834,7 +1011,7 @@ export func scanFields(
     }
     if depth == 1 {
         if !isAssocDeclHead(src, toks, ws, close) {
-            scanFieldMember(src, toks, ws, close, inout prog)
+            scanFieldMember(src, toks, ws, close, ownerItemIdx, inout prog)
         }
     }
 }
@@ -845,6 +1022,7 @@ export func scanContainerFields(
     nodes: SyntaxNode[],
     ownerNodeId: u32,
     bodyStart: usize,
+    ownerItemIdx: u32,
     inout prog: SemaProgram
 ): ArenaSpan uses { Alloc.Heap } {
     if bodyStart >= toks.len || !tokIs(src, toks, bodyStart, "{") {
@@ -857,7 +1035,7 @@ export func scanContainerFields(
         toks.len
     }
     const start = prog.fields.len()
-    scanFields(src, toks, bodyStart, stop, inout prog)
+    scanFields(src, toks, bodyStart, stop, ownerItemIdx, inout prog)
     const count = prog.fields.len() - start
     if false {
         return ArenaSpan { start, count }
