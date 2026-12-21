@@ -1,7 +1,13 @@
 module kir.tymap_generics
 
 import hir.types { HirItemKind }
-import kir.ctx_eval { enumIsTagged, scalarOf }
+import kir.ctx_eval {
+    enumIsTagged,
+    isTupleTy,
+    scalarOf,
+    tupleElemAt,
+    tupleElemCount
+}
 import kir.ctx {
     LCtx,
     ModView,
@@ -60,6 +66,7 @@ import std.str { Str, StrBuf, strEq }
 import syntax.kind { TokKind }
 import syntax.parser_core { skipTrivia, tokIs, tokText }
 import kir.tymap_types { forwardWrapLambda, polyOkWrapLambda }
+import std.hash.blake3 { blake3Digest16 }
 import kir.tymap {
     enumStructTyOf,
     applySubst,
@@ -81,6 +88,262 @@ export func polySlotCanonErrTy(c: LCtx, item: u32): u32 {
 
 export func polySlotCanonErr(c: LCtx, item: u32): bool {
     return polyCanonErrKirTy(c, item) != NO_TY
+}
+
+// Sprint 78: deterministic 16-byte BLAKE3 type_hash helpers for IAny
+// interface vtables and downcast<T>. Input is a canonical, symbol-order
+// independent rendering of the type's qualified name, kind, and fields.
+func hashPushStr(inout bytes: List<u8>, s: Str) uses { Alloc.Heap } {
+    for i in 0..s.len {
+        bytes.push(s[i])
+    }
+    bytes.push(0)
+}
+
+func hashPushU32(inout bytes: List<u8>, v: u32) uses { Alloc.Heap } {
+    bytes.push((v & 0xFF).toU8())
+    bytes.push(((v >> 8) & 0xFF).toU8())
+    bytes.push(((v >> 16) & 0xFF).toU8())
+    bytes.push(((v >> 24) & 0xFF).toU8())
+}
+
+func hashItemKindCode(k: HirItemKind): u32 => switch k {
+    .Func => 1
+    .ExternFunc => 2
+    .Struct => 3
+    .Class => 4
+    .LinearClass => 5
+    .ViewStruct => 6
+    .Enum => 7
+    .Interface => 8
+    .TypeAlias => 9
+    .Unit => 10
+    .MetaConst => 11
+    .SealedStruct => 12
+    .Mixin => 13
+    .Extend => 14
+    .StaticVar => 15
+    _ => 16
+}
+
+func hashTyKindCode(k: TyKind): u32 => switch k {
+    .Void => 1
+    .Bool => 2
+    .I8 => 3
+    .I16 => 4
+    .I32 => 5
+    .I64 => 6
+    .Isize => 7
+    .U8 => 8
+    .U16 => 9
+    .U32 => 10
+    .U64 => 11
+    .Usize => 12
+    .F32 => 13
+    .F64 => 14
+    .IntLit => 15
+    .FloatLit => 16
+    .NullLit => 17
+    .Aggregate => 18
+    .Enum => 19
+    .Slice => 20
+    .Array => 21
+    .Ptr => 22
+    .Option => 23
+    .GenericApp => 24
+    .TypeParam => 25
+    .Unknown => 26
+    .Error => 27
+    .ConstIntArg => 28
+    .FnType => 29
+    .Closure => 30
+    .Poly => 31
+    .Str => 32
+    .FieldLens => 33
+    .Tuple => 34
+    _ => 35
+}
+
+func hashQualifiedItem(
+    inout bytes: List<u8>,
+    c: LCtx,
+    inout interner: Interner,
+    item: u32
+) uses { Alloc.Heap } {
+    if item == NO_ITEM || item.toUsize() >= c.module.items.len {
+        hashPushStr(inout bytes, "?")
+        return
+    }
+    const it = c.module.items[item.toUsize()]
+    if it.modIdx.toUsize() < c.module.mods.len {
+        hashPushStr(inout bytes, interner.resolve(c.module.mods[it.modIdx.toUsize()].modSym))
+    } else {
+        hashPushStr(inout bytes, "?mod")
+    }
+    hashPushStr(inout bytes, interner.resolve(it.nameSym))
+    hashPushU32(inout bytes, hashItemKindCode(it.kind))
+}
+
+func hashCanonicalTy(
+    inout bytes: List<u8>,
+    inout c: LCtx,
+    inout interner: Interner,
+    tyRaw: TyId,
+    depth: u32
+) uses { Alloc.Heap } {
+    if tyRaw == TY_NONE || depth > 12 {
+        hashPushU32(inout bytes, 0)
+        return
+    }
+    const ty = applySubst(inout c, tyRaw)
+    if ty == TY_NONE || ty.toUsize() >= c.types.pool.nodes.len() {
+        hashPushU32(inout bytes, 0)
+        return
+    }
+    const n = c.types.pool.get(ty)
+    hashPushU32(inout bytes, hashTyKindCode(n.kind))
+    if n.kind == .Aggregate || n.kind == .Enum {
+        hashQualifiedItem(inout bytes, c, inout interner, n.data)
+        return
+    }
+    if n.kind == .GenericApp {
+        hashQualifiedItem(inout bytes, c, inout interner, n.data)
+        const cnt = c.types.pool.genericArgCount(ty)
+        hashPushU32(inout bytes, cnt.toU32())
+        for gi in 0..cnt {
+            hashCanonicalTy(
+                inout bytes,
+                inout c,
+                inout interner,
+                c.types.pool.genericArgAt(ty, gi),
+                depth + 1
+            )
+        }
+        return
+    }
+    if isTupleTy(c, ty) {
+        const tcnt = tupleElemCount(c, ty)
+        hashPushU32(inout bytes, tcnt.toU32())
+        for ti in 0..tcnt {
+            hashCanonicalTy(
+                inout bytes,
+                inout c,
+                inout interner,
+                tupleElemAt(c, ty, ti),
+                depth + 1
+            )
+        }
+        return
+    }
+    if n.kind == .Slice || n.kind == .Ptr {
+        hashPushU32(inout bytes, if n.isMut {
+                1
+            } else {
+                0
+            })
+        hashCanonicalTy(inout bytes, inout c, inout interner, n.inner, depth + 1)
+        return
+    }
+    if n.kind == .Array {
+        hashPushU32(inout bytes, n.data)
+        hashCanonicalTy(inout bytes, inout c, inout interner, n.inner, depth + 1)
+        return
+    }
+    if n.kind == .Option || n.kind == .Poly || n.kind == .Closure || n.kind == .FnType {
+        hashPushU32(inout bytes, n.inlineCap)
+        hashCanonicalTy(inout bytes, inout c, inout interner, n.inner, depth + 1)
+        return
+    }
+    if n.kind == .ConstIntArg || n.kind == .TypeParam {
+        hashPushU32(inout bytes, n.data)
+        return
+    }
+    if n.kind == .Str || n.kind == .FieldLens {
+        return
+    }
+    // Primitive scalar kinds and appended error-set kinds are fully identified
+    // by their kind code.
+}
+
+export func typeHash16OfItem(
+    inout c: LCtx,
+    inout interner: Interner,
+    item: u32
+): List<u8> uses { Alloc.Heap } {
+    let bytes = List<u8>.withCapacity(128)
+    defer {
+        (move bytes).free()
+    }
+    hashPushStr(inout bytes, "kor1.typehash.v1")
+    if item != NO_ITEM && item.toUsize() < c.module.items.len {
+        hashQualifiedItem(inout bytes, c, inout interner, item)
+        const it = c.module.items[item.toUsize()]
+        hashPushU32(inout bytes, it.genericCount.toU32())
+        const fend = if it.fieldStart + it.fieldCount > c.module.sfields.len {
+            c.module.sfields.len
+        } else {
+            it.fieldStart + it.fieldCount
+        }
+        hashPushU32(inout bytes, (fend - it.fieldStart).toU32())
+        for f in it.fieldStart..fend {
+            const fld = c.module.sfields[f]
+            hashPushStr(inout bytes, interner.resolve(fld.nameSym))
+            hashCanonicalTy(inout bytes, inout c, inout interner, fld.tyId, 0)
+        }
+    }
+    let out = List<u8>.withCapacity(16)
+    for i in 0..16 {
+        out.push(0)
+    }
+    let outView = raw {
+        ptrSlice<u8>(out.bufPtr(), out.len())
+    }
+    blake3Digest16(bytes.asSlice(), inout outView)
+    return move out
+}
+
+func ifaceIsAnyDepth(c: LCtx, inout interner: Interner, ifaceItem: u32, depth: u32): bool {
+    if ifaceItem == NO_ITEM || ifaceItem.toUsize() >= c.module.items.len || depth > 16 {
+        return false
+    }
+    const it = c.module.items[ifaceItem.toUsize()]
+    if it.kind != HirItemKind.Interface {
+        return false
+    }
+    if strEq(interner.resolve(it.nameSym), "IAny") {
+        return true
+    }
+    const owners = c.module.conformOwner
+    const ifaces = c.module.conformIface
+    const n = if owners.len < ifaces.len {
+        owners.len
+    } else {
+        ifaces.len
+    }
+    for i in 0..n {
+        if owners[i] != ifaceItem {
+            continue
+        }
+        const isym = ifaces[i]
+        if strEq(interner.resolve(isym), "IAny") {
+            return true
+        }
+        for j in 0..c.module.items.len {
+            const cand = c.module.items[j]
+            if cand.kind == HirItemKind.Interface && cand.nameSym == isym {
+                if ifaceIsAnyDepth(c, inout interner, j.toU32(), depth + 1) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// True when `ifaceItem` is the marker interface IAny, declared `: IAny`, or
+// transitively derives from IAny through an interface conformance edge.
+export func isAnyInterface(c: LCtx, inout interner: Interner, ifaceItem: u32): bool {
+    return ifaceIsAnyDepth(c, inout interner, ifaceItem, 0)
 }
 
 export func polyVTableNameSym(inout interner: Interner, c: LCtx, concreteItem: u32, ifaceItem: u32): u32 uses { Alloc.Heap } {
@@ -154,6 +417,7 @@ export func ensurePolyVTable(inout m: KirModule, inout c: LCtx, inout interner: 
     if found != NONE_INDEX {
         return found
     }
+    const anyIface = isAnyInterface(c, inout interner, ifaceItem)
     let sty = structTyOf(inout m, inout c, concreteItem)
     let lay = layoutOf(inout m, sty)
     let bytes = List<u8>.new()
@@ -216,6 +480,15 @@ export func ensurePolyVTable(inout m: KirModule, inout c: LCtx, inout interner: 
         }
         pushU64Le(inout bytes, zero64)
         si += 1
+    }
+    if anyIface {
+        let hbytes = typeHash16OfItem(inout c, inout interner, concreteItem)
+        defer {
+            (move hbytes).free()
+        }
+        for hi in 0..16 {
+            bytes.push(hbytes.asSlice()[hi])
+        }
     }
     return m.rodataInternAligned(vName, bytes.asSlice(), 8, offs.asSlice(), lams.asSlice())
 }
