@@ -289,7 +289,7 @@ summary = "BiDi controls are forbidden."
     fn diagnostic_registry_is_exact() {
         let source = include_str!("../../spec/diagnostics/error-registry.toml");
         let registry: RegistryFile = toml::from_str(source).unwrap();
-        assert_eq!(registry.diag.len(), 78);
+        assert_eq!(registry.diag.len(), 87);
         assert!(
             registry
                 .diag
@@ -297,12 +297,39 @@ summary = "BiDi controls are forbidden."
                 .any(|entry| entry.name == "InvalidToken")
         );
         assert!(registry.diag.iter().all(|entry| entry.code != "E0005"));
+        assert!(
+            registry
+                .diag
+                .iter()
+                .all(|entry| entry.code != "E0602"),
+            "E0602 is retired and must not be registered"
+        );
         for code in [
             "E0274", "E0201", "E0320", "E0250", "E0101", "E0410", "E0302", "E0289",
         ] {
             assert!(
                 registry.diag.iter().any(|entry| entry.code == code),
                 "missing sprint 78 diagnostic code {code}"
+            );
+        }
+        for (code, name) in [
+            ("E0601", "LockRankOrderViolation"),
+            ("E0604", "IsolatedStateEscape"),
+            ("E0606", "CancelErrWildcardForbidden"),
+            ("E0610", "MainThreadAffinityBreach"),
+            ("E0615", "NonSendAcrossFiber"),
+            ("E0616", "NonShareAcrossThread"),
+            ("E0618", "MissingAtomicOrdering"),
+            ("E0619", "UnsupportedAtomicType"),
+            ("E0620", "InvalidAtomicOrdering"),
+            ("E0621", "InvalidThreadLocal"),
+        ] {
+            assert!(
+                registry
+                    .diag
+                    .iter()
+                    .any(|entry| entry.code == code && entry.name == name),
+                "missing sprint 79 diagnostic {code} {name}"
             );
         }
     }

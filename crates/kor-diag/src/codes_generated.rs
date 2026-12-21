@@ -87,6 +87,24 @@ pub enum DiagCode {
     SupplyChainCapabilityBreach,
     /// E0601 (RFC-0007): Lock rank order violated (potential deadlock).
     LockRankOrderViolation,
+    /// E0604 (RFC-0007): isolated class state escapes its actor lock.
+    IsolatedStateEscape,
+    /// E0606 (RFC-0007): CancelErr is swallowed by wildcard catch (_) or switch _ arm.
+    CancelErrWildcardForbidden,
+    /// E0610 (RFC-0007): function requiring MainThread is invoked off the main thread.
+    MainThreadAffinityBreach,
+    /// E0615 (RFC-0007): non-Send value crosses a thread, fiber, or channel boundary.
+    NonSendAcrossFiber,
+    /// E0616 (RFC-0007): non-Share reference is aliased across a thread boundary.
+    NonShareAcrossThread,
+    /// E0618 (RFC-0007): atomic operation omits its explicit Ordering argument.
+    MissingAtomicOrdering,
+    /// E0619 (RFC-0007): Atomic<T> element type is not a supported scalar atomic width.
+    UnsupportedAtomicType,
+    /// E0620 (RFC-0007): Atomic ordering is non-constant or illegal for the operation.
+    InvalidAtomicOrdering,
+    /// E0621 (RFC-0007): @thread_local target, type, initializer, or slot count is invalid.
+    InvalidThreadLocal,
     /// G0101 (RFC-0009): @convergent(.workgroup) called inside divergent (varying) branch.
     DivergentWorkgroupBarrier,
     /// K0120 (RFC-0014): RVSDG linear value or state token was not consumed exactly once.
@@ -209,6 +227,15 @@ impl DiagCode {
             Self::ArchitecturalLayerViolation => "E0570",
             Self::SupplyChainCapabilityBreach => "E0572",
             Self::LockRankOrderViolation => "E0601",
+            Self::IsolatedStateEscape => "E0604",
+            Self::CancelErrWildcardForbidden => "E0606",
+            Self::MainThreadAffinityBreach => "E0610",
+            Self::NonSendAcrossFiber => "E0615",
+            Self::NonShareAcrossThread => "E0616",
+            Self::MissingAtomicOrdering => "E0618",
+            Self::UnsupportedAtomicType => "E0619",
+            Self::InvalidAtomicOrdering => "E0620",
+            Self::InvalidThreadLocal => "E0621",
             Self::DivergentWorkgroupBarrier => "G0101",
             Self::KirLinearEdgeViolation => "K0120",
             Self::KbcMalformedHeader => "K0100",
@@ -292,6 +319,15 @@ impl DiagCode {
             Self::ArchitecturalLayerViolation => "RFC-0010",
             Self::SupplyChainCapabilityBreach => "RFC-0010",
             Self::LockRankOrderViolation => "RFC-0007",
+            Self::IsolatedStateEscape => "RFC-0007",
+            Self::CancelErrWildcardForbidden => "RFC-0007",
+            Self::MainThreadAffinityBreach => "RFC-0007",
+            Self::NonSendAcrossFiber => "RFC-0007",
+            Self::NonShareAcrossThread => "RFC-0007",
+            Self::MissingAtomicOrdering => "RFC-0007",
+            Self::UnsupportedAtomicType => "RFC-0007",
+            Self::InvalidAtomicOrdering => "RFC-0007",
+            Self::InvalidThreadLocal => "RFC-0007",
             Self::DivergentWorkgroupBarrier => "RFC-0009",
             Self::KirLinearEdgeViolation => "RFC-0014",
             Self::KbcMalformedHeader => "RFC-0014",
@@ -375,6 +411,15 @@ impl DiagCode {
             Self::ArchitecturalLayerViolation => "Import violates workspace layer boundaries.",
             Self::SupplyChainCapabilityBreach => "Package or transitive dependency exceeds workspace capability ceiling.",
             Self::LockRankOrderViolation => "Lock rank order violated (potential deadlock).",
+            Self::IsolatedStateEscape => "isolated class state escapes its actor lock.",
+            Self::CancelErrWildcardForbidden => "CancelErr is swallowed by wildcard catch (_) or switch _ arm.",
+            Self::MainThreadAffinityBreach => "function requiring MainThread is invoked off the main thread.",
+            Self::NonSendAcrossFiber => "non-Send value crosses a thread, fiber, or channel boundary.",
+            Self::NonShareAcrossThread => "non-Share reference is aliased across a thread boundary.",
+            Self::MissingAtomicOrdering => "atomic operation omits its explicit Ordering argument.",
+            Self::UnsupportedAtomicType => "Atomic<T> element type is not a supported scalar atomic width.",
+            Self::InvalidAtomicOrdering => "Atomic ordering is non-constant or illegal for the operation.",
+            Self::InvalidThreadLocal => "@thread_local target, type, initializer, or slot count is invalid.",
             Self::DivergentWorkgroupBarrier => "@convergent(.workgroup) called inside divergent (varying) branch.",
             Self::KirLinearEdgeViolation => "RVSDG linear value or state token was not consumed exactly once.",
             Self::KbcMalformedHeader => "Invalid KBC2 magic, unsupported ABI version, or corrupted section table.",
@@ -458,6 +503,15 @@ impl DiagCode {
             Self::ArchitecturalLayerViolation => Severity::Error,
             Self::SupplyChainCapabilityBreach => Severity::Error,
             Self::LockRankOrderViolation => Severity::Error,
+            Self::IsolatedStateEscape => Severity::Error,
+            Self::CancelErrWildcardForbidden => Severity::Error,
+            Self::MainThreadAffinityBreach => Severity::Error,
+            Self::NonSendAcrossFiber => Severity::Error,
+            Self::NonShareAcrossThread => Severity::Error,
+            Self::MissingAtomicOrdering => Severity::Error,
+            Self::UnsupportedAtomicType => Severity::Error,
+            Self::InvalidAtomicOrdering => Severity::Error,
+            Self::InvalidThreadLocal => Severity::Error,
             Self::DivergentWorkgroupBarrier => Severity::Error,
             Self::KirLinearEdgeViolation => Severity::Error,
             Self::KbcMalformedHeader => Severity::Error,
@@ -500,7 +554,7 @@ impl DiagCode {
     }
 
     pub const fn all() -> &'static [Self] {
-        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, ]
+        &[Self::InvalidUtf8Source, Self::InvalidToken, Self::ForbiddenBidiControlChar, Self::ConfusableIdentifier, Self::LiteralOutOfRange, Self::RuntimeGlobalInitializerForbidden, Self::UnexpectedToken, Self::UnclosedDelimiter, Self::MissingExpression, Self::MalformedAttribute, Self::CyclicDefinition, Self::ImplicitNumericConversion, Self::UncheckedShiftAmount, Self::CapabilityMismatch, Self::ArrayIndexOutOfBounds, Self::ArrayLengthMismatch, Self::NotIndexable, Self::IncompatibleUnitDimensions, Self::InvalidAffineUnitOp, Self::UnsatisfiedGenericBound, Self::InterfaceMethodMissing, Self::GenericArityMismatch, Self::NonConstantMetaExpr, Self::MetaConstEvalError, Self::ModuleNotFound, Self::SymbolNotExported, Self::CyclicModuleImport, Self::UseAfterMove, Self::ImplicitCopyOfMoveOnly, Self::UnconsumedLinearResource, Self::ExclusivityViolation, Self::FieldProjectionViolation, Self::NonExhaustiveSwitch, Self::UnreachableSwitchArm, Self::PatternArityMismatch, Self::UnhandledErrorCall, Self::ProfileEffectForbidden, Self::ArchitecturalLayerViolation, Self::SupplyChainCapabilityBreach, Self::LockRankOrderViolation, Self::IsolatedStateEscape, Self::CancelErrWildcardForbidden, Self::MainThreadAffinityBreach, Self::NonSendAcrossFiber, Self::NonShareAcrossThread, Self::MissingAtomicOrdering, Self::UnsupportedAtomicType, Self::InvalidAtomicOrdering, Self::InvalidThreadLocal, Self::DivergentWorkgroupBarrier, Self::KirLinearEdgeViolation, Self::KbcMalformedHeader, Self::KbcChecksumOrCapMismatch, Self::KirPortTypeMismatch, Self::KirGpuProfileViolation, Self::TypeMismatch, Self::UndefinedSymbol, Self::UnhandledEffect, Self::EffectCeilingBreach, Self::AssignToImmutable, Self::EscapingLocalSlice, Self::IfBranchTypeMismatch, Self::NonBoolCondition, Self::ProfileConstructForbidden, Self::AsymmetricLinearBranch, Self::GuardElseMustDiverge, Self::BreakOrContinueOutsideLoop, Self::ExpectedOptionalType, Self::RedundantTry, Self::ControlFlowEscapesDefer, Self::RawOperationRequiresRawContext, Self::InvalidExternSignature, Self::InvalidPointerOp, Self::EffectPropertyForbidden, Self::EmptyUsesForbidden, Self::InvalidEffectOrProperty, Self::WithFamilyCapabilityDenied, Self::DestroyOnValueStruct, Self::RegionEscapeViolation, Self::PublicEffectExpansion, Self::InterfaceNotObjectSafe, Self::PolyInlineCapacityExceeded, Self::ForwardPartialOverride, Self::ForwardWithoutInterface, Self::ForwardSelfMethod, Self::ForwardMoveThis, Self::ClassFieldInValueStruct, ]
     }
 
     pub fn try_from_code(code: &str) -> Option<Self> {
@@ -545,6 +599,15 @@ impl DiagCode {
             "E0570" => Some(Self::ArchitecturalLayerViolation),
             "E0572" => Some(Self::SupplyChainCapabilityBreach),
             "E0601" => Some(Self::LockRankOrderViolation),
+            "E0604" => Some(Self::IsolatedStateEscape),
+            "E0606" => Some(Self::CancelErrWildcardForbidden),
+            "E0610" => Some(Self::MainThreadAffinityBreach),
+            "E0615" => Some(Self::NonSendAcrossFiber),
+            "E0616" => Some(Self::NonShareAcrossThread),
+            "E0618" => Some(Self::MissingAtomicOrdering),
+            "E0619" => Some(Self::UnsupportedAtomicType),
+            "E0620" => Some(Self::InvalidAtomicOrdering),
+            "E0621" => Some(Self::InvalidThreadLocal),
             "G0101" => Some(Self::DivergentWorkgroupBarrier),
             "K0120" => Some(Self::KirLinearEdgeViolation),
             "K0100" => Some(Self::KbcMalformedHeader),
