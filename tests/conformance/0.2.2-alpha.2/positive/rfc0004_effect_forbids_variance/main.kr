@@ -1,0 +1,69 @@
+// #check_only
+module conformance.rfc0004_effect_forbids_variance
+
+export enum IoErr: u8 { Io }
+export enum ParseErr: u8 { BadHeader }
+
+export interface IReader {
+    type Err: error = IoErr
+    type Effects: effects = { Fs.Read }
+    type Forbids: forbids = {}
+
+    inout func read(inout dst: u8[]): usize ! Err uses Effects forbids Forbids
+}
+
+// Sözleşme sessizce devralınmaz: imzada açık `! Err uses Effects forbids Forbids` yazılır.
+export struct MemReader : IReader {
+    type Err = ParseErr
+    type Effects = {}                                   // ilişkili-tip bağlamında "efekt yok"
+    type Forbids = { Blocking, Unbounded, Foreign, Suspend }
+
+    private data: u8[]
+    private off: usize
+
+    export inout func read(inout dst: u8[]): usize ! Err uses Effects forbids Forbids {
+        const rem = this.data.len - this.off
+        const n = if rem < dst.len { rem } else { dst.len }
+        for i in 0..n {
+            dst[i] = this.data[this.off + i]
+        }
+        this.off += n
+        return n
+    }
+}
+
+// Kovaryans: ParseErr ⊆ IoErr | ParseErr ve {} ⊆ { Fs.Read };
+// Kontravaryans: { Blocking, Unbounded, Foreign, Suspend } ⊇ { Blocking }.
+export func readHeader(
+    inout r: poly<IReader<Err = IoErr | ParseErr, Effects = { Fs.Read }, Forbids = { Blocking }>>,
+    inout out: u8[]
+): usize ! IoErr | ParseErr uses { Fs.Read } forbids { Blocking } {
+    return try r.read(inout out)
+}
+
+// `forbids` tek başına pozitif tavan değildir; burada pozitif efekt yok (`pure`).
+export pure func pullAudioSamples(
+    inout src: poly<IReader<Err = ParseErr, Effects = {}, Forbids = { Blocking, Unbounded, Foreign, Suspend }>>,
+    inout pcm: u8[]
+): usize ! ParseErr forbids { Blocking, Unbounded, Foreign, Suspend } {
+    return try src.read(inout pcm)
+}
+
+export func consumeReaders(
+    in data: u8[],
+    inout header: u8[],
+    inout pcm: u8[]
+): usize ! IoErr | ParseErr uses { Fs.Read } forbids { Blocking, Unbounded, Foreign, Suspend } {
+    // MemReader -> poly<IReader<...>> koersiyonu (0 heap + 1 statik thunk).
+    const a = {
+        let mem = MemReader { data: data, off: 0 }
+        let r: poly<IReader<Err = IoErr | ParseErr, Effects = { Fs.Read }, Forbids = { Blocking }>> = mem
+        try readHeader(inout r, inout header)
+    }
+    const b = {
+        let mem = MemReader { data: data, off: 0 }
+        let r: poly<IReader<Err = ParseErr, Effects = {}, Forbids = { Blocking, Unbounded, Foreign, Suspend }>> = mem
+        try pullAudioSamples(inout r, inout pcm)
+    }
+    return a + b
+}
