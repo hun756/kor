@@ -531,9 +531,7 @@ const KOR_TOKENS: &[(&str, &str)] = &[
 // `Ident` with `bump_as`, but they are withheld from `from_token_text`, so
 // `kor1` code such as `mask.union(other)` or a call to `assert(..)` keeps
 // parsing exactly as before.
-const CONTEXTUAL_TOKENS: &[&str] = &[
-    "union", "where", "requires", "ensures", "assert",
-];
+const CONTEXTUAL_TOKENS: &[&str] = &["union", "where", "requires", "ensures", "assert"];
 
 fn is_contextual_token(text: &str) -> bool {
     CONTEXTUAL_TOKENS.contains(&text)
