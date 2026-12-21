@@ -193,8 +193,61 @@ export func parseFuncDecl(
     // token stream by sema; both reuse the UsesClause node kind.
     parseFxClause(src, toks, inout pos, inout b, "uses")
     parseFxClause(src, toks, inout pos, inout b, "forbids")
+    // v0.2.4 header clauses. `where` / `requires` / `ensures` are contextual:
+    // they only become syntax after a complete signature and when an
+    // expression actually follows, so fields, params and methods keep their
+    // names (`where: u32`, `requires(x)`).
+    let sawClause = false
+    let wherePos = pos
+    skipInline(toks, inout wherePos)
+    if wherePos < toks.len && tokIs(src, toks, wherePos, "where") {
+        let exprPos = wherePos + 1
+        skipTrivia(toks, inout exprPos)
+        if atClauseExpr(src, toks, exprPos) {
+            const _wc = b.startNode(NodeKind.WhereClause, wherePos)
+            pos = wherePos + 1
+            skipTrivia(toks, inout pos)
+            parseClauseExpr(src, toks, inout pos, inout b)
+            b.finishNode(pos)
+            sawClause = true
+        }
+    }
+    loop {
+        let clausePos = pos
+        if sawClause {
+            skipTrivia(toks, inout clausePos)
+        } else {
+            skipInline(toks, inout clausePos)
+        }
+        let isContract = false
+        if clausePos < toks.len && (tokIs(src, toks, clausePos, "requires") || tokIs(
+            src,
+            toks,
+            clausePos,
+            "ensures"
+            )) {
+            let exprPos = clausePos + 1
+            skipTrivia(toks, inout exprPos)
+            if atClauseExpr(src, toks, exprPos) {
+                isContract = true
+            }
+        }
+        if !isContract {
+            break
+        }
+        const _cc = b.startNode(NodeKind.ContractClause, clausePos)
+        pos = clausePos + 1
+        skipTrivia(toks, inout pos)
+        parseClauseExpr(src, toks, inout pos, inout b)
+        b.finishNode(pos)
+        sawClause = true
+    }
     let body = pos
-    skipInline(toks, inout body)
+    if sawClause {
+        skipTrivia(toks, inout body)
+    } else {
+        skipInline(toks, inout body)
+    }
     if body < toks.len && tokIs(src, toks, body, "=>") {
         const _ab = b.startNode(NodeKind.ArrowBody, body)
         pos = body + 1
@@ -209,8 +262,61 @@ export func parseFuncDecl(
             inout pos,
             inout b, NodeKind.Block
         )
+    } else if body < toks.len && tokIs(src, toks, body, ";") {
+        // Bodyless `@intrinsic` signature with an explicit terminator; the
+        // attribute/intrinsic rule itself is enforced by sema.
+        pos = body + 1
     }
     b.finishNode(pos)
+}
+
+// True when `pos` starts something an expression can parse. Clause keywords
+// are contextual: a following `:`/`,`/`=` means the word was a field or a
+// local name, not a contract.
+func atClauseExpr(src: Str, toks: Token[], pos: usize): bool {
+    if pos >= toks.len || toks[pos].kind == .Newline {
+        return false
+    }
+    return ! (tokIs(src, toks, pos, "{") || tokIs(src, toks, pos, "=>") || tokIs(
+        src,
+        toks,
+        pos,
+        ";"
+        ) || tokIs(src, toks, pos, "}") || tokIs(src, toks, pos, ":") || tokIs(
+        src,
+        toks,
+        pos,
+        ","
+        ) || tokIs(src, toks, pos, ")") || tokIs(src, toks, pos, "]") || tokIs(
+        src,
+        toks,
+        pos,
+        "="
+        ) || tokIs(src, toks, pos, ">") || tokIs(src, toks, pos, ">>"))
+}
+
+// One `where` / `requires` / `ensures` operand. Newline-terminated unless the
+// caller's clause is empty, in which case the header is truncated and we stop
+// before eating the following body or item.
+func parseClauseExpr(
+    src: Str,
+    toks: Token[],
+    inout pos: usize,
+    inout b: TreeBuilder
+) uses { Alloc.Heap } {
+    if pos >= toks.len || toks[pos].kind == .Newline || tokIs(src, toks, pos, "{") || tokIs(
+        src,
+        toks,
+        pos,
+        "=>"
+    ) || tokIs(src, toks, pos, ";") || tokIs(src, toks, pos, "}") {
+        b.errorCount += 1
+        return
+    }
+    const saved = b.stopAtNewline
+    b.stopAtNewline = true
+    parseExprAt(src, toks, inout pos, inout b, 1, false)
+    b.stopAtNewline = saved
 }
 
 // Sprint 46: `uses <Alias | { Names }>` / `forbids { Names }` trailer.
@@ -1052,177 +1158,6 @@ export func parsePropDecl(
         }
         b.errorCount += 1
         pos += 1
-    }
-    b.finishNode(pos)
-}
-
-func parseEnumMemberField(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-) uses { Alloc.Heap } {
-    const fStart = pos
-    if pos < toks.len && (tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private")) {
-        pos += 1
-        skipTrivia(toks, inout pos)
-    }
-    parseFieldDecl(src, toks, inout pos, inout b, fStart)
-    let sep = pos
-    skipTrivia(toks, inout sep)
-    if sep < toks.len && (tokIs(src, toks, sep, ",") || tokIs(src, toks, sep, ";")) {
-        pos = sep + 1
-    }
-}
-
-export func parseEnumDecl(
-    src: Str,
-    toks: Token[],
-    inout pos: usize,
-    inout b: TreeBuilder,
-    declStart: usize
-) uses { Alloc.Heap } {
-    const id = b.startNode(NodeKind.EnumDecl, declStart)
-    if tokIs(src, toks, pos, "export") || tokIs(src, toks, pos, "private") {
-        pos += 1
-        skipTrivia(toks, inout pos)
-    }
-    if pos < toks.len && tokIs(src, toks, pos, "enum") {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    skipTrivia(toks, inout pos)
-    if pos < toks.len && toks[pos].kind == .Ident {
-        pos += 1
-    } else {
-        b.errorCount += 1
-    }
-    parseGenericParams(src, toks, inout pos, inout b) // optional underlying type `: u8`
-    let base = pos
-    skipTrivia(toks, inout base)
-    if base < toks.len && tokIs(src, toks, base, ":") {
-        pos = base + 1
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && toks[pos].kind == .Ident {
-            pos += 1
-        }
-    }
-    skipTrivia(toks, inout pos)
-    if pos >= toks.len || !tokIs(src, toks, pos, "{") {
-        b.errorCount += 1
-        b.finishNode(pos)
-        return
-    }
-    pos += 1
-    while pos < toks.len {
-        skipTrivia(toks, inout pos)
-        if pos >= toks.len {
-            b.errorCount += 1
-            break
-        }
-        if tokIs(src, toks, pos, "}") {
-            pos += 1
-            break
-        }
-        if tokIs(src, toks, pos, "common") {
-            let afterCommon = pos + 1
-            skipTrivia(toks, inout afterCommon)
-            if afterCommon < toks.len && tokIs(src, toks, afterCommon, "{") {
-                const _ec = b.startNode(NodeKind.EnumCommon, pos)
-                pos = afterCommon + 1
-                loop {
-                    skipTrivia(toks, inout pos)
-                    if pos >= toks.len {
-                        b.errorCount += 1
-                        break
-                    }
-                    if tokIs(src, toks, pos, "}") {
-                        pos += 1
-                        break
-                    }
-                    if tokIs(src, toks, pos, ",") || tokIs(src, toks, pos, ";") {
-                        pos += 1
-                        continue
-                    }
-                    parseEnumMemberField(src, toks, inout pos, inout b)
-                }
-                b.finishNode(pos)
-                continue
-            }
-        }
-        const vStart = pos
-        const vId = b.startNode(NodeKind.EnumVariant, vStart)
-        if pos < toks.len && toks[pos].kind == .Ident {
-            pos += 1
-        } else {
-            b.errorCount += 1
-        }
-        let paren = pos
-        skipTrivia(toks, inout paren)
-        if paren < toks.len && tokIs(src, toks, paren, "(") {
-            const _vp = b.startNode(NodeKind.VariantPayload, paren)
-            pos = paren + 1
-            skipTrivia(toks, inout pos)
-            if pos < toks.len && tokIs(src, toks, pos, ")") {
-                pos += 1
-            } else {
-                loop {
-                    skipTrivia(toks, inout pos)
-                    parseTypeRef(src, toks, inout pos, inout b)
-                    skipTrivia(toks, inout pos)
-                    if pos < toks.len && tokIs(src, toks, pos, ",") {
-                        pos += 1
-                        continue
-                    }
-                    if pos < toks.len && tokIs(src, toks, pos, ")") {
-                        pos += 1
-                    } else {
-                        b.errorCount += 1
-                    }
-                    break
-                }
-            }
-            b.finishNode(pos)
-        } else if paren < toks.len && tokIs(src, toks, paren, "{") {
-            const _vf = b.startNode(NodeKind.EnumVariantFields, paren)
-            pos = paren + 1
-            loop {
-                skipTrivia(toks, inout pos)
-                if pos >= toks.len {
-                    b.errorCount += 1
-                    break
-                }
-                if tokIs(src, toks, pos, "}") {
-                    pos += 1
-                    break
-                }
-                if tokIs(src, toks, pos, ",") || tokIs(src, toks, pos, ";") {
-                    pos += 1
-                    continue
-                }
-                parseEnumMemberField(src, toks, inout pos, inout b)
-            }
-            b.finishNode(pos)
-        }
-        let assign = pos
-        skipTrivia(toks, inout assign)
-        if assign < toks.len && tokIs(src, toks, assign, "=") {
-            pos = assign + 1
-            skipTrivia(toks, inout pos)
-            parseExprAt(
-                src,
-                toks,
-                inout pos,
-                inout b, 1,
-                true
-            )
-        }
-        b.finishNode(pos)
-        skipTrivia(toks, inout pos)
-        if pos < toks.len && tokIs(src, toks, pos, ",") {
-            pos += 1
-        }
     }
     b.finishNode(pos)
 }
